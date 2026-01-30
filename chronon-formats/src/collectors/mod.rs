@@ -1,0 +1,38 @@
+//! Collectors and binary profile format.
+
+mod binary;
+mod flamegraph;
+pub mod gecko;
+mod speedscope;
+pub mod utils;
+
+pub use binary::BinaryCollector;
+pub use flamegraph::FlamegraphCollector;
+pub use gecko::{GeckoCollector, GeckoOptions};
+pub use speedscope::SpeedscopeCollector;
+
+use chronon_unwind::python::stack::ThreadStatus;
+use chronon_unwind::types::FrameList;
+
+/// Trait for collecting profiling samples and producing output.
+pub trait Collector {
+    /// Collect a single sample with thread status.
+    fn collect(
+        &mut self,
+        thread_id: u64,
+        timestamp_us: u64,
+        frame_list: &FrameList,
+        status: ThreadStatus,
+    );
+
+    /// Finalize and write output.
+    ///
+    /// # Errors
+    /// Returns an I/O error if writing the output fails.
+    fn finish(self: Box<Self>, output: &str) -> std::io::Result<()>;
+
+    /// Get current sample count.
+    fn sample_count(&self) -> u64;
+}
+
+pub mod binary_format;

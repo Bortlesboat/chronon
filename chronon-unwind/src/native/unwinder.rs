@@ -1,0 +1,345 @@
+//! Native stack unwinding orchestration.
+//!
+//! This wrapper keeps platform module discovery in `chronon-unwind` while
+//! delegating framehop unwinding and symbolization to `chronon-native-engine`.
+
+use crate::native::{
+    CapturedState, CapturedThreadState, NativeConfig, NativeStack, NativeUnwinderStats,
+};
+use chronon_native_engine::{ModuleSource, NativeUnwinderCore, SymModule};
+use chronon_process::{Error, Result};
+
+#[cfg(target_os = "linux")]
+use chronon_native_engine::linux::{CoreModuleLoader, LinkMapReader, ModuleManager};
+#[cfg(target_os = "linux")]
+use chronon_process::process::corefile::SharedLibrary;
+
+#[cfg(target_os = "macos")]
+use chronon_native_engine::macos::DyldModuleManager;
+#[cfg(target_os = "macos")]
+use mach2::port::mach_port_t;
+
+#[cfg(target_os = "linux")]
+use chronon_process::CapturedRegs;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct RDebugReaderAdapter<'a, P>(&'a super::r_debug::RDebugReader<P>);
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl<P: crate::ProcessMemory> LinkMapReader for RDebugReaderAdapter<'_, P> {
+    fn is_consistent(&self) -> bool {
+        self.0.is_consistent()
+    }
+
+    fn read_link_map_next(&self, addr: u64) -> Option<u64> {
+        self.0.read_link_map_next(addr).ok()
+    }
+
+    fn link_map_tail(&self) -> Option<u64> {
+        self.0.link_map_tail().ok()
+    }
+}
+
+/// Main native stack unwinder.
+pub struct NativeUnwinder {
+    #[cfg(target_os = "linux")]
+    module_manager: ModuleManager,
+
+    #[cfg(target_os = "macos")]
+    module_manager: DyldModuleManager,
+
+    #[cfg(target_os = "linux")]
+    core_module_loader: Option<CoreModuleLoader>,
+
+    core: NativeUnwinderCore,
+}
+
+impl NativeUnwinder {
+    #[cfg(target_os = "linux")]
+    #[tracing::instrument(name = "Initialize native unwinder", level = "debug", skip(config), fields(pid = %pid))]
+    /// Create a native unwinder for a live Linux process.
+    ///
+    /// # Errors
+    /// Returns an error if initialization fails.
+    pub fn new(pid: i32, config: NativeConfig) -> Result<Self> {
+        Ok(Self {
+            module_manager: ModuleManager::new(pid),
+            core_module_loader: None,
+            core: NativeUnwinderCore::new(pid, config),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tracing::instrument(name = "Initialize native unwinder", level = "debug", skip(task, config), fields(pid = %pid))]
+    /// Create a native unwinder for a live macOS process.
+    ///
+    /// # Errors
+    /// Returns an error if initialization fails.
+    pub fn new(pid: i32, task: mach_port_t, config: NativeConfig) -> Result<Self> {
+        Ok(Self {
+            module_manager: DyldModuleManager::new(task, pid),
+            core: NativeUnwinderCore::new(pid, config),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tracing::instrument(
+        name = "Initialize core file unwinder",
+        level = "debug",
+        skip(shared_libs, config)
+    )]
+    /// Create a native unwinder for core-file shared library metadata.
+    ///
+    /// # Errors
+    /// Returns an error if core module loading fails.
+    pub fn for_core_file(shared_libs: &[SharedLibrary], config: NativeConfig) -> Result<Self> {
+        let core_loader = CoreModuleLoader::from_shared_libs(shared_libs)
+            .map_err(|e| Error::RuntimeError(e.to_string()))?;
+
+        let mut core = NativeUnwinderCore::new(-1, config);
+        let sym_modules: Vec<SymModule> = core_loader
+            .modules()
+            .iter()
+            .map(|m| SymModule {
+                path: m.path.clone(),
+                avma_range: m.avma_range.clone(),
+                base_avma: m.base_avma,
+                base_svma: m.base_svma,
+            })
+            .collect();
+        core.set_symbol_modules(sym_modules);
+        core.replace_framehop_modules(core_loader.build_framehop_modules());
+
+        Ok(Self {
+            module_manager: ModuleManager::new(-1),
+            core_module_loader: Some(core_loader),
+            core,
+        })
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &NativeConfig {
+        self.core.config()
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> &NativeUnwinderStats {
+        self.core.stats()
+    }
+
+    #[tracing::instrument(name = "Refresh loaded modules", level = "debug", skip(self))]
+    /// Refresh module mappings and rebuild internal unwind/symbol maps if changed.
+    ///
+    /// # Errors
+    /// Returns an error if module refresh fails.
+    pub fn refresh_modules(&mut self) -> Result<()> {
+        if self
+            .module_manager
+            .refresh()
+            .map_err(|e| Error::RuntimeError(e.to_string()))?
+        {
+            self.core
+                .replace_framehop_modules(self.module_manager.build_framehop_modules());
+
+            let sym_modules: Vec<SymModule> = self
+                .module_manager
+                .modules()
+                .iter()
+                .map(|m| {
+                    #[cfg(target_os = "linux")]
+                    let base_svma = m.base_svma;
+                    #[cfg(target_os = "macos")]
+                    let base_svma = m.section_info.as_ref().map_or(0, |s| s.base_svma);
+                    SymModule {
+                        path: m.path.clone(),
+                        avma_range: m.avma_range.clone(),
+                        base_avma: m.base_avma,
+                        base_svma,
+                    }
+                })
+                .collect();
+            self.core.set_symbol_modules(sym_modules);
+        }
+
+        Ok(())
+    }
+
+    #[tracing::instrument(
+        name = "Unwind native stack (captured)",
+        level = "debug",
+        skip(self, captured)
+    )]
+    /// Unwind a stack from pre-captured register/stack state.
+    ///
+    /// # Errors
+    /// Returns an error when unwinding fails.
+    pub fn unwind_from_captured(&mut self, captured: &CapturedThreadState) -> Result<NativeStack> {
+        self.core
+            .unwind_from_captured(captured, |addr| self.module_manager.is_python_address(addr))
+            .map_err(Error::RuntimeError)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tracing::instrument(
+        name = "Unwind native stack (core file)",
+        level = "debug",
+        skip(self, regs, read_memory)
+    )]
+    /// Unwind using a caller-provided memory reader, typically for core files.
+    ///
+    /// # Errors
+    /// Returns an error when unwinding fails.
+    pub fn unwind_with_memory_reader<F>(
+        &mut self,
+        regs: &CapturedRegs,
+        mut read_memory: F,
+    ) -> Result<NativeStack>
+    where
+        F: FnMut(u64) -> std::result::Result<u64, ()>,
+    {
+        crate::debug_log!(
+            "Native unwind start",
+            "unwind_with_memory_reader: Starting unwind from regs"
+        );
+
+        let result = self
+            .core
+            .unwind_with_memory_reader(regs, &mut read_memory, |addr| {
+                if let Some(ref loader) = self.core_module_loader {
+                    loader.is_python_address(addr)
+                } else {
+                    self.module_manager.is_python_address(addr)
+                }
+            })
+            .map_err(Error::RuntimeError);
+
+        if let Ok(ref stack) = result {
+            crate::debug_log!(
+                "Native unwind complete",
+                "unwind_with_memory_reader: Unwound {} frames",
+                stack.frames.len()
+            );
+        }
+
+        result
+    }
+
+    #[tracing::instrument(name = "Unwind native stack", level = "debug", skip(self, captured))]
+    /// Unwind native frames from captured state.
+    ///
+    /// # Errors
+    /// Returns an error when unwinding fails.
+    pub fn unwind(&mut self, captured: &mut CapturedState) -> Result<NativeStack> {
+        #[cfg(target_os = "linux")]
+        {
+            self.core
+                .unwind(captured, |addr| {
+                    if let Some(ref loader) = self.core_module_loader {
+                        loader.is_python_address(addr)
+                    } else {
+                        self.module_manager.is_python_address(addr)
+                    }
+                })
+                .map_err(Error::RuntimeError)
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            self.core
+                .unwind(captured, |addr| self.module_manager.is_python_address(addr))
+                .map_err(Error::RuntimeError)
+        }
+    }
+
+    #[must_use]
+    pub fn is_python_address(&self, addr: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(ref loader) = self.core_module_loader {
+            return loader.is_python_address(addr);
+        }
+        self.module_manager.is_python_address(addr)
+    }
+
+    #[must_use]
+    pub fn pid(&self) -> i32 {
+        self.core.pid()
+    }
+
+    #[must_use]
+    pub fn loaded_module_names(&self) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        if let Some(ref loader) = self.core_module_loader {
+            return loader.modules().iter().map(|m| m.name.clone()).collect();
+        }
+
+        self.module_manager
+            .modules()
+            .iter()
+            .map(|m| m.name.clone())
+            .collect()
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn check_and_refresh_modules<P: crate::ProcessMemory>(
+        &mut self,
+        r_debug_reader: Option<&super::r_debug::RDebugReader<P>>,
+    ) -> bool {
+        if let Some(reader) = r_debug_reader {
+            let adapter = RDebugReaderAdapter(reader);
+            if self.module_manager.check_for_changes(Some(&adapter)) {
+                match self.refresh_modules() {
+                    Ok(()) => {
+                        self.module_manager.update_link_map_tail(Some(&adapter));
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Failed to refresh native modules after change detection: {err}"
+                        );
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn check_and_refresh_modules(&mut self) -> bool {
+        if self.module_manager.check_for_changes() {
+            let _ = self.refresh_modules();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_native_config_default() {
+        let config = NativeConfig::default();
+        let expected = NativeConfig {
+            stack_size: chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE as u32,
+            symbolize: true,
+            inline_frames: true,
+            max_frames: 1024,
+        };
+        assert_eq!(config, expected);
+    }
+}

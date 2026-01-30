@@ -1,0 +1,27 @@
+[package]
+name = "chronon-python-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Python runtime discovery and frame walking engine for chronon"
+license = "MIT"
+repository = "https://github.com/pablogsal/chronon"
+readme = "../README.md"
+keywords = ["profiler", "python", "engine", "runtime"]
+categories = ["development-tools::profiling"]
+
+[lints]
+workspace = true
+
+[dependencies]
+chronon-process = { path = "../chronon-process" }
+chronon-suspend = { path = "../chronon-suspend" }
+bytemuck = { version = "1.14", features = ["derive"] }
+libc = "0.2"
+goblin = "0.9"
+memmap2 = "0.9"
+memchr = "2.7"
+tracing = "0.1"
+thiserror = "1.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.4"

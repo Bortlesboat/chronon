@@ -1,0 +1,746 @@
+//! CLI Integration Tests for chronon
+//!
+//! These tests verify the CLI commands (`run`, `dump`, `benchmark`) work correctly
+//! with real Python processes. Uses socket-based synchronization.
+//!
+//! ## Running Tests
+//!
+//! ```bash
+//! cargo build
+//! CHRONON_TEST_PYTHON=/path/to/python3.13+ cargo test --test test_cli
+//! ```
+
+mod common;
+
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+use tempfile::{NamedTempFile, TempDir};
+
+use common::{accept_with_timeout, create_server_socket_ephemeral, wait_for_signal, PythonFixture};
+
+/// Read a file and parse it as JSON.
+fn read_json_file(path: &str) -> serde_json::Value {
+    let content = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("Failed to read file '{path}': {e}"));
+    serde_json::from_str(&content).unwrap_or_else(|e| {
+        panic!(
+            "Failed to parse JSON: {}\nContent preview: {}",
+            e,
+            &content[..content.len().min(500)]
+        )
+    })
+}
+
+fn socket_ready_script(port: u16, sleep_secs: u64) -> String {
+    format!(
+        r"
+import socket, time
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+sock.sendall(b'ready\n')
+time.sleep({sleep_secs})
+"
+    )
+}
+
+#[must_use]
+pub fn socket_ready_script_with_body(port: u16, body: &str, sleep_secs: u64) -> String {
+    format!(
+        r"
+import socket, time
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+sock.sendall(b'ready\n')
+{body}
+time.sleep({sleep_secs})
+"
+    )
+}
+
+/// # Panics
+/// Panics if setting up the Python fixture or socket connection fails.
+#[must_use]
+pub fn setup_python_with_socket(sleep_secs: u64) -> (PythonFixture, TcpStream) {
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = socket_ready_script(port, sleep_secs);
+    let fixture = PythonFixture::spawn_script(&script);
+    let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+    wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+    (fixture, stream)
+}
+
+/// Get the path to the chronon binary built by cargo.
+fn chronon_binary_path() -> PathBuf {
+    if let Ok(path) = std::env::var("CARGO_BIN_EXE_chronon") {
+        return PathBuf::from(path);
+    }
+
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+    let base = PathBuf::from(&manifest_dir);
+
+    // Check various target directories (llvm-cov uses a different target dir)
+    let candidates = [
+        base.join("target/debug/chronon"),
+        base.join("target/release/chronon"),
+        base.join("target/llvm-cov-target/debug/chronon"),
+        base.join("target/llvm-cov-target/release/chronon"),
+    ];
+
+    for path in &candidates {
+        if path.exists() {
+            return path.clone();
+        }
+    }
+
+    panic!(
+        "Cannot find chronon binary. Set CARGO_BIN_EXE_chronon or build first with `cargo build`.\n\
+         Searched: {candidates:?}",
+    );
+}
+
+/// Run the chronon binary with the given arguments.
+fn run_chronon(args: &[&str]) -> Output {
+    Command::new(chronon_binary_path())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("Failed to execute chronon")
+}
+
+/// Run chronon profiling on a PID with the specified format and duration.
+fn run_chronon_profile(pid: i32, format: &str, output_path: &str, duration_secs: u64) -> Output {
+    run_chronon(&[
+        "run",
+        "-p",
+        &pid.to_string(),
+        "-f",
+        format,
+        "-o",
+        output_path,
+        "-d",
+        &duration_secs.to_string(),
+    ])
+}
+
+/// Assert that a chronon command succeeded, with helpful error output on failure.
+fn assert_chronon_success(output: &Output, context: &str) {
+    assert!(
+        output.status.success(),
+        "{} failed with status {:?}\nstdout: {}\nstderr: {}",
+        context,
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Assert that output contains any of the specified patterns (case-insensitive).
+fn assert_output_contains_any(output: &Output, patterns: &[&str], context: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}{stderr}").to_lowercase();
+
+    assert!(
+        patterns
+            .iter()
+            .any(|p| combined.contains(&p.to_lowercase())),
+        "{}: expected one of {:?} in output.\nGot: {}",
+        context,
+        patterns,
+        &combined[..combined.len().min(500)]
+    );
+}
+
+/// Compile a minimal C program that sleeps forever.
+/// Returns the child process and a guard that keeps the temp dir alive.
+/// Uses a compiled-from-source binary to avoid macOS SIP restrictions on
+/// system binaries like `/bin/sleep`.
+fn spawn_native_sleeper() -> (std::process::Child, TempDir) {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let src = temp_dir.path().join("sleeper.c");
+    let bin = temp_dir.path().join("sleeper");
+    std::fs::write(&src, "int main(void) { for(;;) {} return 0; }\n")
+        .expect("Failed to write sleeper.c");
+
+    let output = Command::new("cc")
+        .args(["-o", bin.to_str().unwrap(), src.to_str().unwrap()])
+        .output()
+        .expect("Failed to run cc");
+    assert!(
+        output.status.success(),
+        "C compilation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let child = Command::new(&bin)
+        .spawn()
+        .unwrap_or_else(|e| panic!("Failed to spawn {}: {e}", bin.display()));
+    (child, temp_dir)
+}
+
+mod run_output_formats {
+    use super::*;
+
+    #[test]
+    fn test_run_flamegraph_output() {
+        let (fixture, _stream) = setup_python_with_socket(10);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon_profile(fixture.pid(), "flamegraph", &output_path, 1);
+
+        assert_chronon_success(&output, "Flamegraph profiling");
+        let content =
+            std::fs::read_to_string(&output_path).expect("Failed to read flamegraph output");
+        assert!(content.contains("<svg"), "Output should be SVG format");
+        assert!(
+            content.contains("&lt;module&gt;"),
+            "Flamegraph should contain '&lt;module&gt;' from profiled Python frames.\n\
+             Content preview: {}",
+            &content[..content.len().min(500)]
+        );
+    }
+
+    #[test]
+    fn test_run_binary_output() {
+        let (fixture, _stream) = setup_python_with_socket(10);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon_profile(fixture.pid(), "binary", &output_path, 1);
+
+        assert_chronon_success(&output, "Binary profiling");
+        let bytes = std::fs::read(&output_path).expect("Failed to read binary output");
+        assert!(
+            bytes.len() >= 4 && (&bytes[0..4] == b"TACH" || &bytes[0..4] == b"HCAT"),
+            "Binary should start with TACH/HCAT magic. Got: {:?}",
+            &bytes[..bytes.len().min(20)]
+        );
+        assert!(
+            bytes.len() > 100,
+            "Binary output should contain actual profiling data, got only {} bytes",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn test_run_gecko_output() {
+        let (fixture, _stream) = setup_python_with_socket(10);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon_profile(fixture.pid(), "gecko", &output_path, 1);
+
+        assert_chronon_success(&output, "Gecko profiling");
+        let json = read_json_file(&output_path);
+        assert!(json.get("meta").is_some(), "Gecko JSON should have 'meta'");
+        let threads = json
+            .get("threads")
+            .and_then(|v| v.as_array())
+            .expect("Gecko JSON should have 'threads' array");
+        assert!(
+            !threads.is_empty(),
+            "Gecko JSON should have at least one thread"
+        );
+    }
+
+    #[test]
+    fn test_run_speedscope_output() {
+        let (fixture, _stream) = setup_python_with_socket(10);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon_profile(fixture.pid(), "speedscope", &output_path, 1);
+
+        assert_chronon_success(&output, "Speedscope profiling");
+        let json = read_json_file(&output_path);
+        assert!(json.get("$schema").is_some(), "Should have '$schema'");
+        let profiles = json
+            .get("profiles")
+            .and_then(|v| v.as_array())
+            .expect("Should have 'profiles' array");
+        assert!(!profiles.is_empty(), "Should have at least one profile");
+        let frames = json
+            .pointer("/shared/frames")
+            .and_then(|v| v.as_array())
+            .expect("Should have shared frames");
+        assert!(
+            !frames.is_empty(),
+            "Should have at least one frame definition"
+        );
+    }
+}
+
+mod run_error_cases {
+    use super::*;
+
+    #[test]
+    fn test_run_invalid_pid() {
+        let output = run_chronon(&["run", "-p", "999999999", "-d", "1"]);
+        assert!(!output.status.success(), "Should fail for invalid PID");
+    }
+
+    #[test]
+    #[cfg(feature = "native")]
+    fn test_run_non_python_pid_falls_back_to_native() {
+        let (child, _temp_dir) = spawn_native_sleeper();
+        let pid = child.id();
+        let _guard = scopeguard::guard(child, |mut c| {
+            let _ = c.kill();
+            let _ = c.wait();
+        });
+
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon(&[
+            "run",
+            "--native",
+            "-p",
+            &pid.to_string(),
+            "-d",
+            "1",
+            "-o",
+            &output_path,
+        ]);
+
+        assert_chronon_success(&output, "Native fallback for non-Python process");
+        assert_output_contains_any(
+            &output,
+            &["native", "not a python", "falling back"],
+            "Should warn about native fallback",
+        );
+    }
+
+    #[test]
+    fn test_run_non_python_pid_without_native_fails() {
+        let (child, _temp_dir) = spawn_native_sleeper();
+        let pid = child.id();
+        let _guard = scopeguard::guard(child, |mut c| {
+            let _ = c.kill();
+            let _ = c.wait();
+        });
+
+        let output = run_chronon(&["run", "-p", &pid.to_string(), "-d", "1"]);
+
+        assert!(!output.status.success(), "Should fail without --native");
+        assert_output_contains_any(
+            &output,
+            &["not a python process", "--native", "--native-only"],
+            "Should suggest --native or --native-only",
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "native")]
+    fn test_run_native_blocking_warning() {
+        let (fixture, _stream) = setup_python_with_socket(10);
+        let tmp = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = tmp.path().to_str().unwrap();
+
+        let output = run_chronon(&[
+            "run",
+            "-p",
+            &fixture.pid().to_string(),
+            "--native",
+            "--blocking",
+            "-o",
+            output_path,
+            "-d",
+            "1",
+        ]);
+
+        assert_chronon_success(&output, "Native+blocking profiling");
+        assert_output_contains_any(
+            &output,
+            &["warning", "slowdown"],
+            "Should warn about native+blocking",
+        );
+    }
+
+    #[test]
+    fn test_run_no_pid_no_command() {
+        let output = run_chronon(&["run", "-d", "1"]);
+        assert!(
+            !output.status.success(),
+            "Should fail without PID or command"
+        );
+        assert_output_contains_any(
+            &output,
+            &["pid", "command", "required", "usage", "error"],
+            "Missing PID/command error",
+        );
+    }
+
+    #[test]
+    fn test_native_and_native_only_conflict() {
+        // WHEN
+        let output = run_chronon(&["run", "--native", "--native-only", "-p", "1", "-d", "1"]);
+
+        // THEN
+        assert!(
+            !output.status.success(),
+            "Should fail when both --native and --native-only are specified"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        assert!(
+            stderr.contains("cannot be used with"),
+            "Clap should report a conflict error, got: {stderr}"
+        );
+    }
+}
+
+mod dump_command {
+    use super::*;
+
+    #[test]
+    fn test_dump_basic_stack_trace() {
+        // GIVEN
+        let (listener, port) = create_server_socket_ephemeral();
+        let script = format!(
+            r"
+import socket, time
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def deep_function():
+    sock.sendall(b'ready\n')
+    time.sleep(30)
+
+def middle_function():
+    deep_function()
+
+def outer_function():
+    middle_function()
+
+outer_function()
+"
+        );
+        let fixture = PythonFixture::spawn_script(&script);
+        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+
+        // WHEN
+        let output = run_chronon(&["dump", "-p", &fixture.pid().to_string()]);
+
+        // THEN
+        assert_chronon_success(&output, "Dump command");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for func in &["deep_function", "middle_function", "outer_function"] {
+            assert!(
+                combined.contains(func),
+                "Dump output should contain '{func}' in the call stack.\nGot: {}",
+                &combined[..combined.len().min(1000)]
+            );
+        }
+    }
+
+    #[test]
+    fn test_dump_no_source_flag() {
+        // GIVEN
+        let (fixture, _stream) = setup_python_with_socket(30);
+
+        // WHEN
+        let with_source = run_chronon(&["dump", "-p", &fixture.pid().to_string()]);
+        let without_source =
+            run_chronon(&["dump", "-p", &fixture.pid().to_string(), "--no-source"]);
+
+        // THEN
+        assert_chronon_success(&with_source, "Dump with source");
+        assert_chronon_success(&without_source, "Dump with --no-source");
+
+        let out_with = format!(
+            "{}{}",
+            String::from_utf8_lossy(&with_source.stdout),
+            String::from_utf8_lossy(&with_source.stderr)
+        );
+        let out_without = format!(
+            "{}{}",
+            String::from_utf8_lossy(&without_source.stdout),
+            String::from_utf8_lossy(&without_source.stderr)
+        );
+
+        assert!(
+            !out_with.is_empty(),
+            "Dump with-source output should not be empty"
+        );
+        assert!(
+            out_without.len() < out_with.len(),
+            "--no-source output ({} bytes) should be shorter than with-source output ({} bytes)",
+            out_without.len(),
+            out_with.len()
+        );
+    }
+
+    #[test]
+    fn test_dump_thread_info() {
+        // GIVEN
+        let (listener, port) = create_server_socket_ephemeral();
+        let script = format!(
+            r"
+import socket, time, threading
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+barrier = threading.Barrier(3)
+
+def worker():
+    barrier.wait()
+    time.sleep(30)
+
+t1 = threading.Thread(target=worker, name='Worker1')
+t2 = threading.Thread(target=worker, name='Worker2')
+t1.start()
+t2.start()
+barrier.wait()
+sock.sendall(b'ready\n')
+t1.join()
+t2.join()
+"
+        );
+        let fixture = PythonFixture::spawn_script(&script);
+        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+
+        // WHEN
+        let output = run_chronon(&["dump", "-p", &fixture.pid().to_string()]);
+
+        // THEN
+        assert_chronon_success(&output, "Dump multi-threaded");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            combined.contains("worker"),
+            "Dump should show 'worker' function in thread stacks.\nGot: {}",
+            &combined[..combined.len().min(1000)]
+        );
+    }
+
+    #[test]
+    fn test_dump_invalid_pid() {
+        let output = run_chronon(&["dump", "-p", "999999999"]);
+        assert!(!output.status.success(), "Dump should fail for invalid PID");
+    }
+}
+
+mod benchmark_command {
+    use super::*;
+
+    #[test]
+    fn test_benchmark_basic_output() {
+        let (fixture, _stream) = setup_python_with_socket(30);
+
+        let output = run_chronon(&["benchmark", &fixture.pid().to_string(), "-d", "1"]);
+
+        assert_chronon_success(&output, "Benchmark");
+        assert_output_contains_any(
+            &output,
+            &["benchmark", "sample", "rate", "/s"],
+            "Benchmark results",
+        );
+    }
+
+    #[test]
+    fn test_benchmark_threads_all() {
+        let (fixture, _stream) = setup_python_with_socket(30);
+        let output = run_chronon(&[
+            "benchmark",
+            &fixture.pid().to_string(),
+            "-d",
+            "1",
+            "--threads",
+            "all",
+        ]);
+        assert_chronon_success(&output, "Benchmark --threads all");
+        assert_output_contains_any(
+            &output,
+            &["sample", "/s"],
+            "Benchmark should report sampling rate",
+        );
+    }
+
+    #[test]
+    fn test_benchmark_threads_main() {
+        let (fixture, _stream) = setup_python_with_socket(30);
+        let output = run_chronon(&[
+            "benchmark",
+            &fixture.pid().to_string(),
+            "-d",
+            "1",
+            "--threads",
+            "main",
+        ]);
+        assert_chronon_success(&output, "Benchmark --threads main");
+        assert_output_contains_any(
+            &output,
+            &["sample", "/s"],
+            "Benchmark should report sampling rate",
+        );
+    }
+
+    #[test]
+    fn test_benchmark_no_cache() {
+        let (fixture, _stream) = setup_python_with_socket(30);
+        let output = run_chronon(&[
+            "benchmark",
+            &fixture.pid().to_string(),
+            "-d",
+            "1",
+            "--no-cache",
+        ]);
+        assert_chronon_success(&output, "Benchmark --no-cache");
+        assert_output_contains_any(
+            &output,
+            &["sample", "/s"],
+            "Benchmark should report sampling rate",
+        );
+    }
+
+    #[test]
+    fn test_benchmark_show_stats() {
+        let (fixture, _stream) = setup_python_with_socket(30);
+        let output = run_chronon(&[
+            "benchmark",
+            &fixture.pid().to_string(),
+            "-d",
+            "1",
+            "--show-stats",
+        ]);
+        assert_chronon_success(&output, "Benchmark --show-stats");
+        assert_output_contains_any(
+            &output,
+            &["sample", "/s"],
+            "Benchmark should report sampling rate",
+        );
+        assert_output_contains_any(
+            &output,
+            &[
+                "unwinder statistics",
+                "sample error statistics",
+                "frame cache",
+            ],
+            "show-stats should display unwinder/error statistics sections",
+        );
+    }
+
+    #[test]
+    fn test_benchmark_invalid_pid() {
+        let output = run_chronon(&["benchmark", "999999999", "-d", "1"]);
+        assert!(
+            !output.status.success(),
+            "Benchmark should fail for invalid PID"
+        );
+    }
+}
+
+mod run_spawn_process {
+    use super::*;
+
+    #[test]
+    fn test_run_spawn_python_script() {
+        // GIVEN
+        let python = common::python_path();
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let script_path = temp_dir.path().join("test_script.py");
+        std::fs::write(&script_path, socket_ready_script(port, 30))
+            .expect("Failed to write script");
+
+        let temp_output = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_output.path().to_string_lossy().to_string();
+
+        // WHEN
+        let child = Command::new(chronon_binary_path())
+            .args([
+                "run",
+                "-o",
+                &output_path,
+                "-d",
+                "2",
+                "--",
+                &python,
+                script_path.to_str().unwrap(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Failed to spawn chronon");
+
+        let mut stream = accept_with_timeout(&listener).expect("Python script did not connect");
+        wait_for_signal(&mut stream, b"ready").expect("Python script did not send ready");
+
+        let output = child
+            .wait_with_output()
+            .expect("Failed to wait for chronon");
+
+        // THEN
+        assert_chronon_success(&output, "Spawn Python script");
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read output file");
+        assert!(
+            content.contains("<svg"),
+            "Output should be SVG flamegraph, got: {}",
+            &content[..content.len().min(200)]
+        );
+    }
+
+    #[test]
+    fn test_run_spawn_python_inline_code() {
+        // GIVEN
+        let python = common::python_path();
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_output = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_output.path().to_string_lossy().to_string();
+
+        let inline_code = format!(
+            "import socket,time; s=socket.socket(); \
+             s.connect(('localhost',{port})); s.sendall(b'ready\\n'); \
+             time.sleep(30)"
+        );
+
+        // WHEN
+        let child = Command::new(chronon_binary_path())
+            .args([
+                "run",
+                "-o",
+                &output_path,
+                "-d",
+                "2",
+                "--",
+                &python,
+                "-c",
+                &inline_code,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Failed to spawn chronon");
+
+        let mut stream = accept_with_timeout(&listener).expect("Python -c did not connect");
+        wait_for_signal(&mut stream, b"ready").expect("Python -c did not send ready");
+
+        let output = child
+            .wait_with_output()
+            .expect("Failed to wait for chronon");
+
+        // THEN
+        assert_chronon_success(&output, "Spawn Python with -c");
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read output file");
+        assert!(
+            content.contains("<svg"),
+            "Output should be SVG flamegraph, got: {}",
+            &content[..content.len().min(200)]
+        );
+    }
+}

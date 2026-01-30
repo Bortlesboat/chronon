@@ -1,0 +1,1080 @@
+//! Frame cache - the most important optimization for high-frequency profiling.
+//!
+//! Reading a Python stack trace requires walking a linked list of frames in remote
+//! memory. Each frame read costs ~1μs, and a typical stack is 10-50 frames deep.
+//! At 1000 samples/sec across 10 threads, that's 100,000-500,000 memory reads/sec.
+//! Most samples find threads in the same call stack as the previous sample - a
+//! thread blocked on I/O, waiting for a lock, or in a tight loop will have an
+//! identical stack trace for thousands of consecutive samples.
+//!
+//! We write a `last_profiled_frame` pointer into each thread's state in the target
+//! process, recording where we saw this thread last time. On the next sample, if
+//! `current_frame == last_profiled_frame`, we have a full cache hit and return the
+//! cached frame list with zero remote reads. If `last_profiled_frame` is found
+//! deeper in the stack, we have a partial hit - read only the new frames and
+//! concatenate with the cached tail. Otherwise, the stack has completely changed
+//! and we read everything.
+//!
+//! Even on a full cache hit, we re-read the top frame from memory because the
+//! instruction pointer (and thus line number) changes even when the call stack
+//! doesn't. Frame data is stored in `Rc<Vec<FrameInfo>>` so cache hits can return
+//! references without copying.
+//!
+//! # How `last_profiled_frame` Works
+//!
+//! This is a cooperative mechanism between the profiler and `CPython`:
+//!
+//! 1. **Profiler writes**: Each sample writes the current frame pointer into
+//!    `CPython`'s thread state (`tstate->last_profiled_frame`).
+//!
+//! 2. **`CPython` updates on frame pop**: When a frame is popped in `_PyEval_FrameClearAndPop`,
+//!    if it matches `last_profiled_frame`, `CPython` updates the pointer to the parent frame.
+//!    This keeps the cache valid when functions return between samples.
+//!
+//! 3. **Profiler reads back**: The next sample reads `last_profiled_frame` to detect
+//!    if the stack is unchanged or partially cached.
+//!
+//! ```text
+//!     Sample N              (between samples)              Sample N+1
+//!     ────────              ─────────────────              ──────────
+//!
+//!   ┌─────────────────┐    ┌─────────────────┐          ┌─────────────────┐
+//!   │  ThreadState    │    │  ThreadState    │          │  ThreadState    │
+//!   │                 │    │                 │          │                 │
+//!   │  last_prof      │    │  last_prof      │          │  last_prof      │
+//!   │  = NULL         │    │  = 0x1000       │          │  = 0x2000       │
+//!   │       ▲         │    │       │         │          │       │         │
+//!   │       │         │    │       │ if frame│          │       │         │
+//!   │  profiler       │    │       │ popped, │          │  profiler       │
+//!   │  writes 0x1000  │    │       ▼ update  │          │  reads back     │
+//!   │                 │    │  = parent frame │          │                 │
+//!   │  current_frame  │    │  current_frame  │          │  current_frame  │
+//!   │  = 0x1000       │    │  = 0x2000       │          │  = 0x2000       │
+//!   └─────────────────┘    └─────────────────┘          └─────────────────┘
+//!                                                                │
+//!                                                                ▼
+//!                                                       current == last_prof?
+//!                                                       0x2000 == 0x2000 → HIT!
+//! ```
+//!
+//! Without `CPython`'s cooperation, returning from 0x1000→0x2000 between samples
+//! would cause a cache miss (`last_prof=0x1000`, current=0x2000). But `CPython`
+//! updates `last_prof` when the profiled frame pops, keeping the cache valid.
+//!
+//! # Case 1: Full Cache Hit (stack unchanged)
+//!
+//! Stack unchanged since last sample - return cached frames (re-read top for line number).
+//!
+//! ```text
+//!     Cached (from Sample N)                   Current (Sample N+1)
+//!
+//!     ┌──────────────────┐                     ┌──────────────────┐
+//!     │ main()  @ 0x5000 │                     │ main()  @ 0x5000 │
+//!     ├──────────────────┤                     ├──────────────────┤
+//!     │ foo()   @ 0x4000 │                     │ foo()   @ 0x4000 │
+//!     ├──────────────────┤                     ├──────────────────┤
+//!     │ bar()   @ 0x3000 │                     │ bar()   @ 0x3000 │
+//!     ├──────────────────┤                     ├──────────────────┤
+//!     │ baz()   @ 0x2000 │                     │ baz()   @ 0x2000 │
+//!     ├──────────────────┤                     ├──────────────────┤
+//!     │ qux()   @ 0x1000 │ ◄── last_profiled   │ qux()   @ 0x1000 │ ◄── current_frame
+//!     └──────────────────┘                     └──────────────────┘
+//!
+//!     current_frame == last_profiled_frame == 0x1000  →  FULL HIT
+//!     Return cached [qux, baz, bar, foo, main], re-read qux() for line number
+//!     Remote reads: 1 (instead of 5)
+//! ```
+//!
+//! # Case 2: Full Cache Hit (frames returned, `CPython` tracked)
+//!
+//! Functions returned between samples, but `CPython` updated `last_profiled_frame`.
+//!
+//! ```text
+//!     Sample N                    (between samples)           Sample N+1
+//!
+//!     ┌──────────────────┐        ┌──────────────────┐        ┌──────────────────┐
+//!     │ main()  @ 0x5000 │        │ main()  @ 0x5000 │        │ main()  @ 0x5000 │
+//!     ├──────────────────┤        ├──────────────────┤        ├──────────────────┤
+//!     │ foo()   @ 0x4000 │        │ foo()   @ 0x4000 │        │ foo()   @ 0x4000 │
+//!     ├──────────────────┤        ├──────────────────┤        ├──────────────────┤
+//!     │ bar()   @ 0x3000 │        │ bar()   @ 0x3000 │        │ bar()   @ 0x3000 │ ◄── current_frame
+//!     ├──────────────────┤        └──────────────────┘        └──────────────────┘
+//!     │ baz()   @ 0x2000 │              ▲
+//!     ├──────────────────┤              │ baz, qux returned
+//!     │ qux()   @ 0x1000 │ ◄── profiler │ CPython updates:
+//!     └──────────────────┘     wrote    │ last_prof = 0x2000 (baz's parent = bar)
+//!                              0x1000   │ then 0x3000 (when baz pops)
+//!
+//!     last_profiled_frame = 0x3000 (CPython tracked the returns)
+//!     current_frame = 0x3000  →  FULL HIT despite functions returning!
+//!     Remote reads: 1 (instead of 3)
+//! ```
+//!
+//! # Case 3: Partial Cache Hit
+//!
+//! New frames pushed onto the stack - read only the new ones, reuse cached tail.
+//!
+//! ```text
+//!     Cached (from Sample N)                   Current (Sample N+1)
+//!
+//!     ┌──────────────────┐                     ┌──────────────────┐
+//!     │ main()  @ 0x5000 │                     │ main()  @ 0x5000 │ ─┐
+//!     ├──────────────────┤                     ├──────────────────┤  │ reuse from
+//!     │ foo()   @ 0x4000 │                     │ foo()   @ 0x4000 │  │ cache
+//!     ├──────────────────┤                     ├──────────────────┤ ─┘
+//!     │ bar()   @ 0x3000 │ ◄── last_profiled   │ bar()   @ 0x3000 │ ◄── found in cache!
+//!     └──────────────────┘                     ├──────────────────┤
+//!                                              │ new1() @ 0x2000  │ ─┐ read from
+//!                                              ├──────────────────┤  │ memory
+//!                                              │ new2() @ 0x1000  │ ─┘
+//!                                              └──────────────────┘
+//!                                                       ▲
+//!                                                current_frame
+//!
+//!     last_profiled_frame (0x3000) found in cache  →  PARTIAL HIT
+//!     Read [new2, new1] from memory, append cached [foo, main]
+//!     Skip bar() - it was executing, line number may have changed
+//!     Remote reads: 2 (instead of 5)
+//! ```
+//!
+//! # Case 4: Cache Miss
+//!
+//! Stack completely changed - must read everything from memory.
+//!
+//! ```text
+//!     Cached (from Sample N)                   Current (Sample N+1)
+//!
+//!     ┌──────────────────┐                     ┌──────────────────┐
+//!     │ main()  @ 0x5000 │                     │ main()  @ 0x5000 │
+//!     ├──────────────────┤                     ├──────────────────┤
+//!     │ foo()   @ 0x4000 │                     │ other() @ 0x8000 │ ◄── different path!
+//!     ├──────────────────┤                     ├──────────────────┤
+//!     │ bar()   @ 0x3000 │ ◄── last_profiled   │ stuff() @ 0x7000 │ ◄── current_frame
+//!     └──────────────────┘                     └──────────────────┘
+//!
+//!     last_profiled_frame (0x3000) NOT in current stack  →  MISS
+//!     foo() and bar() returned, took different code path
+//!     Remote reads: 3 (full stack)
+//! ```
+//!
+//! # Why We Skip the Matched Frame
+//!
+//! The executing frame's line number changes even when the call stack doesn't.
+//! We only trust caller frames (above the match point) which are frozen.
+//!
+//! ```text
+//!     Sample N                                     Sample N+1
+//!
+//!     ┌────────────────────────────┐               ┌────────────────────────────┐
+//!     │ bar():                     │               │ bar():                     │
+//!     │   line 10: x = 1           │               │   line 10: x = 1           │
+//!     │   line 11: y = 2           │               │   line 11: y = 2           │
+//!     │ → line 12: foo(x, y)       │  (frozen)     │   line 12: foo(x, y)       │ (frozen)
+//!     │   line 13: return          │               │   line 13: return          │
+//!     └────────────────────────────┘               └────────────────────────────┘
+//!                  │                                            │
+//!                  ▼                                            ▼
+//!     ┌────────────────────────────┐               ┌────────────────────────────┐
+//!     │ foo() @ 0x1000:            │               │ foo() @ 0x1000:            │
+//!     │ → line 5: a = arg1         │  executing    │   line 5: a = arg1         │
+//!     │   line 6: b = arg2         │               │   line 6: b = arg2         │
+//!     │   line 7: process(a, b)    │               │ → line 7: process(a, b)    │ IP moved!
+//!     │   line 8: return result    │               │   line 8: return result    │
+//!     └────────────────────────────┘               └────────────────────────────┘
+//!
+//!     If we returned cached foo(), line would be 5, not 7!
+//!     Solution: skip the matched frame, re-read it from memory.
+//!     Trust bar() (frozen), re-read foo() (was executing).
+//! ```
+//!
+//! # `lookup_and_extend`
+//!
+//! When frame walking stops at a cached frame, `lookup_and_extend` appends the
+//! cached frames above the match point to the caller's vectors. It skips the
+//! matched frame itself (for the reasons above) and respects capacity limits.
+//!
+//! # Cache Invalidation
+//!
+//! Stale entries for dead threads are removed every 1024 samples to avoid memory
+//! leaks and incorrect hits on recycled thread IDs. At 1000 samples/sec, this runs
+//! roughly once per second.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::types::{FrameInfo, FrameList};
+use chronon_python_engine::FrameAddr;
+
+pub const DEFAULT_MAX_THREADS: usize = 32;
+pub const DEFAULT_MAX_FRAMES: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameCacheConfig {
+    pub max_threads: usize,
+    pub max_frames: usize,
+}
+
+impl Default for FrameCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_threads: DEFAULT_MAX_THREADS,
+            max_frames: DEFAULT_MAX_FRAMES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameCacheStats {
+    pub hits: u64,
+    pub partial_hits: u64,
+    pub misses: u64,
+    pub frames_from_cache: u64,
+    pub stale_invalidations: u64,
+}
+
+#[derive(Debug)]
+pub enum FrameCacheLookup {
+    FullHit(FrameList),
+    PartialHit {
+        cached_tail: Rc<Vec<FrameInfo>>,
+        start_idx: usize,
+    },
+    Miss,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    thread_id: u64,
+    addrs: Vec<FrameAddr>,
+    frames: Rc<Vec<FrameInfo>>,
+}
+
+/// Frame cache - stores frame stacks per thread for fast lookup.
+///
+/// Provides `lookup()` to check for cached frames and `store()` to cache new ones.
+pub struct FrameCache {
+    slot_index: HashMap<u64, usize>,
+    entries: Vec<Option<Entry>>,
+    config: FrameCacheConfig,
+    stats: FrameCacheStats,
+    invalidation_counter: u32,
+}
+
+impl FrameCache {
+    #[must_use]
+    pub fn new(config: FrameCacheConfig) -> Self {
+        let entries = (0..config.max_threads).map(|_| None).collect();
+        Self {
+            slot_index: HashMap::with_capacity(config.max_threads),
+            entries,
+            config,
+            stats: FrameCacheStats::default(),
+            invalidation_counter: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &FrameCacheConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> &FrameCacheStats {
+        &self.stats
+    }
+
+    /// Throttles expensive cache invalidation to run every 1024 calls to amortize cost.
+    pub fn should_run_invalidation(&mut self) -> bool {
+        self.invalidation_counter += 1;
+        if self.invalidation_counter >= 1024 {
+            self.invalidation_counter = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn find(&self, thread_id: u64) -> Option<&Entry> {
+        if thread_id == 0 {
+            return None;
+        }
+        let slot_idx = *self.slot_index.get(&thread_id)?;
+        self.entries.get(slot_idx)?.as_ref()
+    }
+
+    fn find_or_alloc_slot(&mut self, thread_id: u64) -> Option<usize> {
+        if thread_id == 0 {
+            return None;
+        }
+
+        if let Some(&idx) = self.slot_index.get(&thread_id) {
+            return Some(idx);
+        }
+
+        self.entries.iter().position(std::option::Option::is_none)
+    }
+
+    /// Checks cache for stack trace starting at `frame_addr`.
+    ///
+    /// Uses `last_profiled_frame` (written to `CPython`'s thread state during last sample)
+    /// to detect unchanged stacks without reading remote memory.
+    #[tracing::instrument(name = "Frame cache: lookup", level = "trace", skip(self))]
+    pub fn lookup(
+        &mut self,
+        thread_id: u64,
+        frame_addr: FrameAddr,
+        last_profiled_frame: FrameAddr,
+    ) -> FrameCacheLookup {
+        if last_profiled_frame.is_null() {
+            self.stats.misses += 1;
+            return FrameCacheLookup::Miss;
+        }
+
+        let result = self.lookup_inner(thread_id, frame_addr, last_profiled_frame);
+
+        match &result {
+            FrameCacheLookup::FullHit(frame_list) => {
+                self.stats.hits += 1;
+                self.stats.frames_from_cache += frame_list.len().saturating_sub(1) as u64;
+            }
+            FrameCacheLookup::PartialHit {
+                cached_tail,
+                start_idx,
+            } => {
+                self.stats.partial_hits += 1;
+                self.stats.frames_from_cache += (cached_tail.len() - start_idx) as u64;
+            }
+            FrameCacheLookup::Miss => {
+                self.stats.misses += 1;
+            }
+        }
+
+        result
+    }
+
+    /// Internal lookup that avoids cloning address vectors.
+    ///
+    /// By taking `&self` instead of `&mut self`, we can borrow the entry directly
+    /// and only clone the Rc<Vec<FrameInfo>> (cheap reference count increment),
+    /// not the Vec<FrameAddr> (expensive full copy).oteAddress> (expensive full copy).
+    fn lookup_inner(
+        &self,
+        thread_id: u64,
+        frame_addr: FrameAddr,
+        last_profiled_frame: FrameAddr,
+    ) -> FrameCacheLookup {
+        let Some(entry) = self.find(thread_id) else {
+            return FrameCacheLookup::Miss;
+        };
+
+        let addrs = &entry.addrs;
+        let frames = &entry.frames;
+
+        if frame_addr == last_profiled_frame && !addrs.is_empty() && addrs[0] == frame_addr {
+            return FrameCacheLookup::FullHit(FrameList::from_cache(frames.clone()));
+        }
+
+        if let Some(idx) = addrs.iter().position(|&a| a == last_profiled_frame) {
+            // Skip the matched frame - only trust frames ABOVE it (callers)
+            // The frame at last_profiled_frame was executing, so its line number may have changed
+            return FrameCacheLookup::PartialHit {
+                cached_tail: frames.clone(),
+                start_idx: idx + 1,
+            };
+        }
+
+        FrameCacheLookup::Miss
+    }
+
+    /// Extends `frame_info` and `frame_addrs` with cached frames ABOVE `last_profiled_frame`.
+    ///
+    /// We skip the frame at `last_profiled_frame` itself because that frame was executing
+    /// when it was cached, so its line number may have changed. Only its callers (frames
+    /// above it in the stack) are frozen and can be trusted.
+    ///
+    /// Returns `Some(n)` with the number of frames extended on cache hit, or `None` on cache miss.
+    #[tracing::instrument(
+        name = "Frame cache: extend from cached",
+        level = "trace",
+        skip(self, frame_info, frame_addrs)
+    )]
+    pub fn lookup_and_extend(
+        &self,
+        thread_id: u64,
+        last_profiled_frame: FrameAddr,
+        frame_info: &mut Vec<FrameInfo>,
+        frame_addrs: &mut Vec<FrameAddr>,
+        max_addrs: usize,
+    ) -> Option<usize> {
+        if last_profiled_frame.is_null() {
+            return None;
+        }
+
+        let entry = self.find(thread_id)?;
+
+        let match_idx = entry.addrs.iter().position(|&a| a == last_profiled_frame)?;
+
+        // Skip the matched frame - only trust frames ABOVE it (callers)
+        let start_idx = match_idx + 1;
+
+        if start_idx >= entry.frames.len() {
+            // No frames above the matched one
+            return Some(0);
+        }
+
+        let remaining_capacity = max_addrs.saturating_sub(frame_addrs.len());
+
+        let frames_extended = if remaining_capacity > 0 {
+            let frames_to_add = &entry.frames[start_idx..];
+            let frames_to_take = frames_to_add.len().min(remaining_capacity);
+            frame_info.extend(frames_to_add[..frames_to_take].iter().cloned());
+            frames_to_take
+        } else {
+            0
+        };
+
+        for &addr in entry.addrs[start_idx..].iter().take(frames_extended) {
+            frame_addrs.push(addr);
+        }
+
+        Some(frames_extended)
+    }
+
+    /// Store frames in cache. Returns the Rc-wrapped frames for zero-copy sharing.
+    ///
+    /// Note: Validation that the frame walk reached `base_frame` should happen BEFORE
+    /// calling `store()`, by checking `FrameChainTermination::is_incomplete()`.
+    #[tracing::instrument(
+        name = "Frame cache: store new entry",
+        level = "trace",
+        skip(self, frames, addrs)
+    )]
+    pub fn store(
+        &mut self,
+        thread_id: u64,
+        frames: Vec<FrameInfo>,
+        addrs: Vec<FrameAddr>,
+    ) -> Rc<Vec<FrameInfo>> {
+        if thread_id == 0 {
+            return Rc::new(frames);
+        }
+
+        let Some(slot_idx) = self.find_or_alloc_slot(thread_id) else {
+            return Rc::new(frames);
+        };
+
+        if let Some(old_entry) = &self.entries[slot_idx] {
+            if old_entry.thread_id != thread_id {
+                self.slot_index.remove(&old_entry.thread_id);
+            }
+        }
+
+        // Clamp addresses for lookup efficiency, but keep all frames for correctness.
+        // The cache should return the same results as non-cached sampling.
+        let max = self.config.max_frames;
+        let clamped_addrs: Vec<FrameAddr> = addrs.into_iter().take(max).collect();
+        let rc = Rc::new(frames);
+
+        self.entries[slot_idx] = Some(Entry {
+            thread_id,
+            addrs: clamped_addrs,
+            frames: rc.clone(),
+        });
+
+        self.slot_index.insert(thread_id, slot_idx);
+
+        rc
+    }
+
+    #[tracing::instrument(
+        name = "Frame cache: invalidate stale",
+        level = "trace",
+        skip(self, seen_thread_ids)
+    )]
+    pub fn invalidate_stale(&mut self, seen_thread_ids: &[u64]) {
+        let to_remove: Vec<u64> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.as_ref())
+            .filter(|e| !seen_thread_ids.contains(&e.thread_id))
+            .map(|e| e.thread_id)
+            .collect();
+
+        for thread_id in to_remove {
+            if let Some(&slot_idx) = self.slot_index.get(&thread_id) {
+                self.entries[slot_idx] = None;
+                self.slot_index.remove(&thread_id);
+                self.stats.stale_invalidations += 1;
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.slot_index.clear();
+        for entry in &mut self.entries {
+            *entry = None;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().all(std::option::Option::is_none)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.iter().filter(|e| e.is_some()).count()
+    }
+}
+
+impl Default for FrameCache {
+    fn default() -> Self {
+        Self::new(FrameCacheConfig::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::LocationInfo;
+
+    fn make_frame(name: &str) -> FrameInfo {
+        FrameInfo::new(
+            "test.py".to_string(),
+            LocationInfo::default(),
+            name.to_string(),
+            None,
+            false, // is_entry
+        )
+    }
+
+    fn addr(val: usize) -> FrameAddr {
+        FrameAddr::new(val)
+    }
+
+    #[test]
+    fn test_store_and_lookup_miss() {
+        let mut cache = FrameCache::default();
+
+        let frames = vec![make_frame("foo"), make_frame("bar")];
+        let addrs = vec![addr(0x1000), addr(0x2000)];
+        cache.store(1, frames, addrs);
+
+        let result = cache.lookup(1, addr(0x1000), FrameAddr::NULL);
+        assert!(
+            matches!(result, FrameCacheLookup::Miss),
+            "Expected miss, got {result:?}",
+        );
+    }
+
+    #[test]
+    fn test_store_and_full_hit() {
+        let mut cache = FrameCache::default();
+
+        let frames = vec![make_frame("foo"), make_frame("bar")];
+        let addrs = vec![addr(0x1000), addr(0x2000)];
+        cache.store(1, frames, addrs);
+
+        let result = cache.lookup(1, addr(0x1000), addr(0x1000));
+        let FrameCacheLookup::FullHit(list) = result else {
+            panic!("Expected full hit, got {result:?}")
+        };
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn test_partial_hit() {
+        let mut cache = FrameCache::default();
+
+        let frames = vec![make_frame("foo"), make_frame("bar"), make_frame("baz")];
+        let addrs = vec![addr(0x1000), addr(0x2000), addr(0x3000)];
+        cache.store(1, frames, addrs);
+
+        // last_profiled_frame is at 0x2000 (index 1), so we skip it and start at index 2
+        let result = cache.lookup(1, addr(0x500), addr(0x2000));
+        let FrameCacheLookup::PartialHit { start_idx, .. } = result else {
+            panic!("Expected partial hit, got {result:?}")
+        };
+        assert_eq!(start_idx, 2); // Skip the matched frame, trust only frames above
+    }
+
+    #[test]
+    fn test_invalidate_stale() {
+        let mut cache = FrameCache::default();
+
+        cache.store(1, vec![make_frame("a")], vec![addr(0x1000)]);
+        cache.store(2, vec![make_frame("b")], vec![addr(0x2000)]);
+        cache.store(3, vec![make_frame("c")], vec![addr(0x3000)]);
+
+        assert_eq!(cache.len(), 3);
+
+        cache.invalidate_stale(&[1, 3]);
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.find(1).is_some());
+        assert!(cache.find(2).is_none());
+        assert!(cache.find(3).is_some());
+    }
+
+    #[test]
+    fn test_should_run_invalidation() {
+        let mut cache = FrameCache::default();
+
+        for _ in 0..1023 {
+            assert!(!cache.should_run_invalidation());
+        }
+        assert!(cache.should_run_invalidation());
+
+        assert!(!cache.should_run_invalidation());
+    }
+
+    #[test]
+    fn test_store_clamps_addrs_but_keeps_all_frames() {
+        // Addresses are clamped for lookup efficiency, but frames are kept
+        // intact for correctness (cache should return same results as non-cached).
+        let config = FrameCacheConfig {
+            max_threads: 4,
+            max_frames: 3,
+        };
+        let mut cache = FrameCache::new(config);
+
+        let frames = vec![
+            make_frame("a"),
+            make_frame("b"),
+            make_frame("c"),
+            make_frame("d"),
+            make_frame("e"),
+        ];
+        let addrs = vec![
+            addr(0x1000),
+            addr(0x2000),
+            addr(0x3000),
+            addr(0x4000),
+            addr(0x5000),
+        ];
+        let rc = cache.store(1, frames.clone(), addrs);
+
+        // All frames are kept
+        assert_eq!(rc.len(), 5);
+        assert_eq!(&*rc, &frames[..]);
+
+        let entry = cache.find(1).expect("should find entry");
+        // Addrs are clamped to max_frames
+        assert_eq!(entry.addrs.len(), 3);
+        assert_eq!(entry.addrs[0], addr(0x1000));
+        assert_eq!(entry.addrs[2], addr(0x3000));
+        // Frames are NOT clamped
+        assert_eq!(entry.frames.len(), 5);
+    }
+
+    #[test]
+    fn test_lookup_and_extend_respects_max_addrs() {
+        let mut cache = FrameCache::default();
+
+        // Cache has frames [a, b, c, d, e] at addrs [0x1000, 0x2000, 0x3000, 0x4000, 0x5000]
+        let frames = vec![
+            make_frame("a"),
+            make_frame("b"),
+            make_frame("c"),
+            make_frame("d"),
+            make_frame("e"),
+        ];
+        let addrs = vec![
+            addr(0x1000),
+            addr(0x2000),
+            addr(0x3000),
+            addr(0x4000),
+            addr(0x5000),
+        ];
+        cache.store(1, frames, addrs);
+
+        let mut frame_info = vec![make_frame("existing")];
+        let mut frame_addrs = vec![addr(0x9999)];
+        let max_addrs = 3;
+
+        // Match at 0x2000 (frame "b" at index 1)
+        // We skip "b" and extend with frames above it: "c", "d" (limited by capacity)
+        let extended = cache.lookup_and_extend(
+            1,
+            addr(0x2000),
+            &mut frame_info,
+            &mut frame_addrs,
+            max_addrs,
+        );
+
+        assert_eq!(extended, Some(2), "Should extend by 2 frames (c, d)");
+        assert_eq!(frame_info.len(), 3, "frame_info should have 3 total");
+        assert_eq!(frame_addrs.len(), 3, "frame_addrs should have 3 total");
+        assert_eq!(frame_info.len(), frame_addrs.len());
+
+        let expected_frames = vec![make_frame("existing"), make_frame("c"), make_frame("d")];
+        assert_eq!(frame_info, expected_frames);
+
+        assert_eq!(frame_addrs[0], addr(0x9999));
+        assert_eq!(frame_addrs[1], addr(0x3000)); // Skip 0x2000, start at 0x3000
+        assert_eq!(frame_addrs[2], addr(0x4000));
+    }
+
+    #[test]
+    fn test_lookup_and_extend_at_capacity() {
+        let mut cache = FrameCache::default();
+
+        let frames = vec![make_frame("a"), make_frame("b")];
+        let addrs = vec![addr(0x1000), addr(0x2000)];
+        cache.store(1, frames, addrs);
+
+        let mut frame_info = vec![make_frame("x"), make_frame("y"), make_frame("z")];
+        let mut frame_addrs = vec![addr(0x100), addr(0x200), addr(0x300)];
+        let max_addrs = 3;
+
+        let extended = cache.lookup_and_extend(
+            1,
+            addr(0x1000),
+            &mut frame_info,
+            &mut frame_addrs,
+            max_addrs,
+        );
+
+        assert_eq!(extended, Some(0), "Should extend by 0 when at capacity");
+        assert_eq!(frame_info.len(), 3, "frame_info unchanged");
+        assert_eq!(frame_addrs.len(), 3, "frame_addrs unchanged");
+    }
+
+    #[test]
+    fn test_stats_tracking_accuracy() {
+        let mut cache = FrameCache::default();
+
+        let frames = vec![make_frame("a"), make_frame("b"), make_frame("c")];
+        let addrs = vec![addr(0x1000), addr(0x2000), addr(0x3000)];
+        cache.store(1, frames, addrs);
+
+        cache.lookup(1, addr(0x1000), FrameAddr::NULL);
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.stats().hits, 0);
+
+        cache.lookup(1, addr(0x1000), addr(0x1000));
+        assert_eq!(cache.stats().hits, 1);
+        // frames_from_cache = 2 (3 frames - 1 for re-read top frame)
+        assert_eq!(cache.stats().frames_from_cache, 2);
+
+        // Partial hit (match at 0x2000, skip it, get frame at 0x3000)
+        cache.lookup(1, addr(0x500), addr(0x2000));
+        assert_eq!(cache.stats().partial_hits, 1);
+        // 1 more frame from cache (index 2)
+        assert_eq!(cache.stats().frames_from_cache, 3);
+
+        cache.lookup(999, addr(0x1000), addr(0x1000));
+        assert_eq!(cache.stats().misses, 2);
+    }
+
+    #[test]
+    fn test_lookup_thread_id_zero() {
+        let mut cache = FrameCache::default();
+
+        // Store for thread 0 (should not actually cache)
+        cache.store(0, vec![make_frame("a")], vec![addr(0x1000)]);
+
+        let result = cache.lookup(0, addr(0x1000), addr(0x1000));
+        assert!(matches!(result, FrameCacheLookup::Miss));
+
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn test_store_thread_id_zero() {
+        let mut cache = FrameCache::default();
+
+        // Store for thread 0 should return Rc-wrapped frames but not cache
+        let frames = vec![make_frame("test")];
+        let rc = cache.store(0, frames, vec![addr(0x1000)]);
+
+        assert_eq!(rc.len(), 1);
+        assert_eq!(&*rc, &[make_frame("test")][..]);
+
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn test_lookup_and_extend_thread_id_zero() {
+        let mut cache = FrameCache::default();
+
+        // Store for a real thread
+        cache.store(1, vec![make_frame("a")], vec![addr(0x1000)]);
+
+        let mut frame_info = Vec::new();
+        let mut frame_addrs = Vec::new();
+
+        // lookup_and_extend for thread 0 should return None
+        let result =
+            cache.lookup_and_extend(0, addr(0x1000), &mut frame_info, &mut frame_addrs, 10);
+        assert!(result.is_none());
+        assert!(frame_info.is_empty());
+        assert!(frame_addrs.is_empty());
+    }
+
+    #[test]
+    fn test_lookup_wrong_thread() {
+        let mut cache = FrameCache::default();
+
+        cache.store(1, vec![make_frame("a")], vec![addr(0x1000)]);
+
+        // Lookup for thread 2 (doesn't exist) should miss
+        let result = cache.lookup(2, addr(0x1000), addr(0x1000));
+        assert!(matches!(result, FrameCacheLookup::Miss));
+    }
+
+    #[test]
+    fn test_lookup_frame_addr_mismatch() {
+        let mut cache = FrameCache::default();
+
+        let frames = vec![make_frame("a"), make_frame("b"), make_frame("c")];
+        let addrs = vec![addr(0x1000), addr(0x2000), addr(0x3000)];
+        cache.store(1, frames, addrs);
+
+        // frame_addr (0x500) != last_profiled (0x2000), but last_profiled is in cache
+        // This should be a partial hit, not a full hit
+        let result = cache.lookup(1, addr(0x500), addr(0x2000));
+        let FrameCacheLookup::PartialHit { start_idx, .. } = result else {
+            panic!("Expected PartialHit, got {result:?}");
+        };
+        // Skip frame at index 1 (0x2000), start at index 2
+        assert_eq!(start_idx, 2);
+    }
+
+    #[test]
+    fn test_full_hit_requires_first_addr_match() {
+        let mut cache = FrameCache::default();
+
+        let frames = vec![make_frame("a"), make_frame("b")];
+        let addrs = vec![addr(0x1000), addr(0x2000)];
+        cache.store(1, frames, addrs);
+
+        // Full hit requires: frame_addr == last_profiled AND addrs[0] == frame_addr
+        // Case 1: frame_addr == last_profiled == addrs[0] -> Full hit
+        let result = cache.lookup(1, addr(0x1000), addr(0x1000));
+        assert!(matches!(result, FrameCacheLookup::FullHit(_)));
+
+        // Case 2: frame_addr == last_profiled but != addrs[0] -> Miss (stack changed)
+        // last_profiled=0x2000 is in cache but at index 1, not 0
+        let result = cache.lookup(1, addr(0x2000), addr(0x2000));
+        // This is actually a partial hit since 0x2000 is found in cache
+        let FrameCacheLookup::PartialHit { start_idx, .. } = result else {
+            panic!("Expected PartialHit, got {result:?}");
+        };
+        // Skip frame at index 1, no frames above
+        assert_eq!(start_idx, 2);
+    }
+
+    #[test]
+    fn test_partial_hit_at_last_frame() {
+        let mut cache = FrameCache::default();
+
+        let frames = vec![make_frame("a"), make_frame("b")];
+        let addrs = vec![addr(0x1000), addr(0x2000)];
+        cache.store(1, frames, addrs);
+
+        // Match at last frame (0x2000 at index 1)
+        let result = cache.lookup(1, addr(0x500), addr(0x2000));
+        let FrameCacheLookup::PartialHit {
+            start_idx,
+            cached_tail,
+        } = result
+        else {
+            panic!("Expected PartialHit, got {result:?}");
+        };
+
+        // start_idx should be 2, which is >= len (no usable frames above)
+        assert_eq!(start_idx, 2);
+        assert_eq!(cached_tail.len(), 2);
+    }
+
+    #[test]
+    fn test_store_overwrite_same_thread() {
+        let mut cache = FrameCache::default();
+
+        // Store initial frames
+        cache.store(1, vec![make_frame("old")], vec![addr(0x1000)]);
+        assert_eq!(cache.len(), 1);
+
+        // Store new frames for same thread
+        cache.store(1, vec![make_frame("new")], vec![addr(0x2000)]);
+        assert_eq!(cache.len(), 1);
+
+        // Verify new frames are stored
+        let result = cache.lookup(1, addr(0x2000), addr(0x2000));
+        let FrameCacheLookup::FullHit(list) = result else {
+            panic!("Expected FullHit");
+        };
+        let expected = vec![make_frame("new")];
+        let actual: Vec<_> = list.iter().cloned().collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_store_slot_reuse() {
+        let config = FrameCacheConfig {
+            max_threads: 2,
+            max_frames: 10,
+        };
+        let mut cache = FrameCache::new(config);
+
+        // Fill both slots
+        cache.store(1, vec![make_frame("a")], vec![addr(0x1000)]);
+        cache.store(2, vec![make_frame("b")], vec![addr(0x2000)]);
+        assert_eq!(cache.len(), 2);
+
+        // Invalidate thread 1
+        cache.invalidate_stale(&[2]);
+        assert_eq!(cache.len(), 1);
+
+        // Thread 3 should take the freed slot
+        cache.store(3, vec![make_frame("c")], vec![addr(0x3000)]);
+        assert_eq!(cache.len(), 2);
+
+        // Verify thread 3 is accessible
+        let result = cache.lookup(3, addr(0x3000), addr(0x3000));
+        assert!(matches!(result, FrameCacheLookup::FullHit(_)));
+    }
+
+    #[test]
+    fn test_store_no_available_slots() {
+        let config = FrameCacheConfig {
+            max_threads: 2,
+            max_frames: 10,
+        };
+        let mut cache = FrameCache::new(config);
+
+        // Fill all slots
+        cache.store(1, vec![make_frame("a")], vec![addr(0x1000)]);
+        cache.store(2, vec![make_frame("b")], vec![addr(0x2000)]);
+
+        // Try to store thread 3 - no slots available
+        let frames = vec![make_frame("c")];
+        let rc = cache.store(3, frames, vec![addr(0x3000)]);
+
+        // Frames should still be returned wrapped in Rc
+        assert_eq!(rc.len(), 1);
+        assert_eq!(&*rc, &[make_frame("c")][..]);
+
+        // But thread 3 should not be cached
+        assert_eq!(cache.len(), 2);
+        let result = cache.lookup(3, addr(0x3000), addr(0x3000));
+        assert!(matches!(result, FrameCacheLookup::Miss));
+    }
+
+    #[test]
+    fn test_store_evicts_different_thread() {
+        let config = FrameCacheConfig {
+            max_threads: 2,
+            max_frames: 10,
+        };
+        let mut cache = FrameCache::new(config);
+
+        // Store for thread 1 in slot 0
+        cache.store(1, vec![make_frame("a")], vec![addr(0x1000)]);
+
+        // Manually clear slot but leave slot_index pointing to it
+        // This simulates an edge case in the eviction logic
+        cache.invalidate_stale(&[]); // Remove all threads
+
+        // Now slot 0 is free, store thread 2 there
+        cache.store(2, vec![make_frame("b")], vec![addr(0x2000)]);
+
+        // Thread 1 should not be findable
+        assert!(cache.find(1).is_none());
+        // Thread 2 should be findable
+        assert!(cache.find(2).is_some());
+    }
+
+    #[test]
+    fn test_lookup_and_extend_null_last_profiled() {
+        let mut cache = FrameCache::default();
+
+        cache.store(1, vec![make_frame("a")], vec![addr(0x1000)]);
+
+        let mut frame_info = Vec::new();
+        let mut frame_addrs = Vec::new();
+
+        let result =
+            cache.lookup_and_extend(1, FrameAddr::NULL, &mut frame_info, &mut frame_addrs, 10);
+
+        assert!(result.is_none());
+        assert!(frame_info.is_empty());
+    }
+
+    #[test]
+    fn test_lookup_and_extend_thread_not_found() {
+        let mut cache = FrameCache::default();
+
+        cache.store(1, vec![make_frame("a")], vec![addr(0x1000)]);
+
+        let mut frame_info = Vec::new();
+        let mut frame_addrs = Vec::new();
+
+        // Thread 999 doesn't exist
+        let result =
+            cache.lookup_and_extend(999, addr(0x1000), &mut frame_info, &mut frame_addrs, 10);
+
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_lookup_and_extend_match_at_end() {
+        let mut cache = FrameCache::default();
+
+        let frames = vec![make_frame("a"), make_frame("b")];
+        let addrs = vec![addr(0x1000), addr(0x2000)];
+        cache.store(1, frames, addrs);
+
+        let mut frame_info = Vec::new();
+        let mut frame_addrs = Vec::new();
+
+        // Match at last frame (0x2000 at index 1)
+        // Skip it, no frames above -> Some(0)
+        let result =
+            cache.lookup_and_extend(1, addr(0x2000), &mut frame_info, &mut frame_addrs, 10);
+
+        assert_eq!(result, Some(0));
+        assert!(frame_info.is_empty());
+        assert!(frame_addrs.is_empty());
+    }
+
+    #[test]
+    fn test_lookup_and_extend_empty_vectors() {
+        let mut cache = FrameCache::default();
+
+        let frames = vec![make_frame("a"), make_frame("b"), make_frame("c")];
+        let addrs = vec![addr(0x1000), addr(0x2000), addr(0x3000)];
+        cache.store(1, frames, addrs);
+
+        let mut frame_info = Vec::new();
+        let mut frame_addrs = Vec::new();
+
+        // Match at 0x1000 (index 0), skip it, get frames b and c
+        let result =
+            cache.lookup_and_extend(1, addr(0x1000), &mut frame_info, &mut frame_addrs, 10);
+
+        assert_eq!(result, Some(2));
+        let expected_frames = vec![make_frame("b"), make_frame("c")];
+        assert_eq!(frame_info, expected_frames);
+        assert_eq!(frame_addrs, vec![addr(0x2000), addr(0x3000)]);
+    }
+
+    #[test]
+    fn test_clear_empties_cache() {
+        let mut cache = FrameCache::default();
+
+        cache.store(1, vec![make_frame("a")], vec![addr(0x1000)]);
+        cache.store(2, vec![make_frame("b")], vec![addr(0x2000)]);
+        assert_eq!(cache.len(), 2);
+
+        cache.clear();
+
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+
+        // Previously cached threads should miss
+        let result = cache.lookup(1, addr(0x1000), addr(0x1000));
+        assert!(matches!(result, FrameCacheLookup::Miss));
+    }
+}

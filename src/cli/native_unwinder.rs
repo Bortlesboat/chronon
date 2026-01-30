@@ -1,0 +1,404 @@
+//! Native-only unwinder for non-Python processes.
+//!
+//! Uses `ProcessController` for seize-once pattern with polling-based
+//! library load notification.
+use chronon::python::stack::ThreadStatus;
+use chronon::types::FrameList;
+use chronon::{
+    CapturedState, HybridFrame, HybridStack, NativeConfig, NativeThreadId, NativeUnwinder, Result,
+    UnwinderStats,
+};
+
+#[cfg(target_os = "linux")]
+use chronon::LinuxLiveCapture;
+
+#[cfg(target_os = "linux")]
+use chronon_suspend::ProcessController;
+
+#[cfg(target_os = "macos")]
+use chronon::MacOSLiveCapture;
+
+#[cfg(target_os = "macos")]
+use chronon_suspend::ProcessController;
+
+use chronon::native::ThreadCapture;
+
+/// Native-only unwinder for profiling non-Python processes.
+#[cfg(target_os = "linux")]
+pub struct NativeOnlyUnwinder {
+    /// Target process ID.
+    pub pid: i32,
+    native_unwinder: NativeUnwinder,
+    /// Unwinder statistics.
+    pub stats: UnwinderStats,
+    sample_count: u64,
+    capture: LinuxLiveCapture,
+    controller: ProcessController,
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    r_debug_reader: Option<
+        chronon::native::r_debug::RDebugReader<chronon_process::process::linux::LinuxProcess>,
+    >,
+}
+
+#[cfg(target_os = "macos")]
+pub struct NativeOnlyUnwinder {
+    /// Target process ID.
+    pub pid: i32,
+    native_unwinder: NativeUnwinder,
+    /// Unwinder statistics.
+    pub stats: UnwinderStats,
+    sample_count: u64,
+    capture: MacOSLiveCapture,
+    controller: ProcessController,
+}
+
+#[cfg(target_os = "linux")]
+impl NativeOnlyUnwinder {
+    pub fn new(pid: i32) -> Result<Self> {
+        let config = NativeConfig::default();
+        let native_unwinder = NativeUnwinder::new(pid, config)?;
+        let capture = LinuxLiveCapture::new(pid, chronon::DEFAULT_NATIVE_STACK_SIZE);
+        let controller = ProcessController::new(pid);
+
+        Ok(Self {
+            pid,
+            native_unwinder,
+            stats: UnwinderStats::default(),
+            sample_count: 0,
+            capture,
+            controller,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            r_debug_reader: None,
+        })
+    }
+
+    pub fn init(&mut self) -> Result<()> {
+        self.native_unwinder.refresh_modules()?;
+        self.setup_process_controller()?;
+        Ok(())
+    }
+
+    fn setup_process_controller(&mut self) -> Result<()> {
+        // Seize all threads
+        self.controller.seize_all_threads()?;
+
+        // Create r_debug reader for polling-based library change detection
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            if let Ok(process) = chronon_process::process::linux::LinuxProcess::new(self.pid) {
+                self.r_debug_reader =
+                    chronon::native::r_debug::RDebugReader::new(self.pid, process);
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn maybe_refresh_modules(&mut self) {
+        if self
+            .native_unwinder
+            .check_and_refresh_modules(self.r_debug_reader.as_ref())
+        {
+            tracing::debug!("Library change detected via r_debug polling");
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    fn maybe_refresh_modules(&mut self) {
+        // No polling support on this architecture
+    }
+
+    fn drain_events(&mut self) {
+        let _ = self.controller.drain_events();
+    }
+
+    fn enumerate_threads(&self) -> Vec<i32> {
+        self.controller.enumerate_threads().unwrap_or_default()
+    }
+
+    fn get_thread_cpu_status(&self, tid: i32) -> ThreadStatus {
+        use std::io::Read;
+
+        let stat_path = format!("/proc/{}/task/{}/stat", self.pid, tid);
+        let Ok(mut file) = std::fs::File::open(&stat_path) else {
+            return ThreadStatus::UNKNOWN;
+        };
+
+        let mut buffer = [0u8; 2048];
+        let Ok(bytes_read) = file.read(&mut buffer[..2047]) else {
+            return ThreadStatus::UNKNOWN;
+        };
+
+        if bytes_read == 0 {
+            return ThreadStatus::UNKNOWN;
+        }
+
+        let bytes = &buffer[..bytes_read];
+        let Some(p) = memchr::memchr(b')', bytes) else {
+            return ThreadStatus::UNKNOWN;
+        };
+
+        let mut idx = p + 2;
+        if idx < bytes.len() && bytes[idx] == b' ' {
+            idx += 1;
+        }
+
+        if idx >= bytes.len() {
+            return ThreadStatus::UNKNOWN;
+        }
+
+        match bytes[idx] {
+            b'R' => ThreadStatus::ON_CPU,
+            b'S' | b'D' | b'T' | b't' | b'Z' | b'I' | b'X' => ThreadStatus::empty(),
+            _ => ThreadStatus::UNKNOWN,
+        }
+    }
+
+    fn capture_thread(&self, tid: NativeThreadId) -> Option<CapturedState> {
+        self.capture.capture_inner(tid)
+    }
+
+    /// Sample all threads and invoke the callback for each thread's stack.
+    pub fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
+    where
+        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
+    {
+        // Drain any pending events first
+        self.drain_events();
+        self.maybe_refresh_modules();
+
+        self.sample_count += 1;
+        self.stats.total_samples += 1;
+
+        let thread_ids = self.enumerate_threads();
+
+        // Phase 1: Capture each thread
+        let mut captures: Vec<(i32, CapturedState, ThreadStatus)> =
+            Vec::with_capacity(thread_ids.len());
+
+        for tid in thread_ids {
+            let cpu_status = self.get_thread_cpu_status(tid);
+
+            // Stop thread using ProcessController (PTRACE_INTERRUPT)
+            if self.controller.stop_thread(tid).is_err() {
+                continue;
+            }
+
+            // Capture while stopped
+            let native_tid = NativeThreadId::new(tid as u64);
+            if let Some(captured) = self.capture_thread(native_tid) {
+                captures.push((tid, captured, cpu_status));
+            }
+
+            // Resume thread
+            let _ = self.controller.continue_thread(tid, None);
+        }
+
+        // Phase 2: Unwind + symbolize (all threads running)
+        for (tid, mut captured, status) in captures {
+            let native_stack = match self.native_unwinder.unwind(&mut captured) {
+                Ok(stack) => stack,
+                Err(e) => {
+                    tracing::trace!("Unwind failed for {}: {}", tid, e);
+                    continue;
+                }
+            };
+
+            if native_stack.is_empty() {
+                continue;
+            }
+
+            let hybrid_frames: Vec<HybridFrame> = native_stack
+                .frames
+                .into_iter()
+                .map(HybridFrame::Native)
+                .collect();
+            let hybrid_stack = HybridStack::with_frames(hybrid_frames);
+            let frame_list = FrameList::from_hybrid(hybrid_stack);
+
+            if !frame_list.is_empty() {
+                callback(tid as u64, &frame_list, status)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl NativeOnlyUnwinder {
+    pub fn new(pid: i32) -> Result<Self> {
+        let process = chronon::attach(pid)?;
+        let task = process.task();
+        let config = NativeConfig::default();
+        let native_unwinder = NativeUnwinder::new(pid, task, config)?;
+        let capture = MacOSLiveCapture::new(task, chronon::DEFAULT_NATIVE_STACK_SIZE);
+        let controller = ProcessController::new(pid, task);
+
+        Ok(Self {
+            pid,
+            native_unwinder,
+            stats: UnwinderStats::default(),
+            sample_count: 0,
+            capture,
+            controller,
+        })
+    }
+
+    pub fn init(&mut self) -> Result<()> {
+        self.native_unwinder.refresh_modules()?;
+        self.setup_process_controller()?;
+        Ok(())
+    }
+
+    fn setup_process_controller(&mut self) -> Result<()> {
+        // Seize all threads
+        self.controller.seize_all_threads()?;
+        Ok(())
+    }
+
+    fn maybe_refresh_modules(&mut self) {
+        if self.native_unwinder.check_and_refresh_modules() {
+            tracing::debug!("Library change detected via dyld timestamp polling");
+        }
+    }
+
+    fn drain_events(&mut self) {
+        let _ = self.controller.drain_events();
+    }
+
+    /// Get thread_act_t values and their corresponding thread IDs.
+    fn enumerate_threads_with_acts(&self) -> Vec<(u32, u64)> {
+        self.controller
+            .enumerate_threads()
+            .into_iter()
+            .filter_map(|thread_act| {
+                let tid = chronon::native::mach::get_thread_id(thread_act).ok()?;
+                Some((thread_act, tid))
+            })
+            .collect()
+    }
+
+    fn get_thread_cpu_status(&self, tid: u64) -> ThreadStatus {
+        use libc::proc_pidinfo;
+
+        const PROC_PIDTHREADINFO: i32 = 5;
+        const TH_STATE_RUNNING: i32 = 1;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct ProcThreadInfo {
+            user_time: u64,
+            system_time: u64,
+            cpu_usage: i32,
+            policy: i32,
+            run_state: i32,
+            flags: i32,
+            sleep_time: i32,
+        }
+
+        let mut ti = ProcThreadInfo::default();
+        let result = unsafe {
+            proc_pidinfo(
+                self.pid,
+                PROC_PIDTHREADINFO,
+                tid,
+                std::ptr::from_mut(&mut ti).cast::<libc::c_void>(),
+                std::mem::size_of::<ProcThreadInfo>() as i32,
+            )
+        };
+        if result as usize != std::mem::size_of::<ProcThreadInfo>() {
+            return ThreadStatus::UNKNOWN;
+        }
+
+        if ti.run_state == TH_STATE_RUNNING {
+            ThreadStatus::ON_CPU
+        } else {
+            ThreadStatus::empty()
+        }
+    }
+
+    fn stop_thread_act(&mut self, thread_act: u32) -> Result<()> {
+        self.controller
+            .stop_thread(thread_act)
+            .map(|_| ())
+            .map_err(|e| chronon::Error::RuntimeError(format!("stop_thread failed: {e}")))
+    }
+
+    fn continue_thread_act(&mut self, thread_act: u32) -> Result<()> {
+        self.controller
+            .continue_thread(thread_act, None)
+            .map_err(|e| chronon::Error::RuntimeError(format!("continue_thread failed: {e}")))
+    }
+
+    fn capture_thread(&self, tid: NativeThreadId) -> Option<CapturedState> {
+        self.capture.capture_inner(tid)
+    }
+
+    /// Sample all threads and invoke the callback for each thread's stack.
+    pub fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
+    where
+        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
+    {
+        // Drain any pending events first
+        self.drain_events();
+        self.maybe_refresh_modules();
+
+        self.sample_count += 1;
+        self.stats.total_samples += 1;
+
+        // Get threads with their thread_act and thread_id
+        let threads = self.enumerate_threads_with_acts();
+        let mut captures: Vec<(u32, u64, CapturedState, ThreadStatus)> =
+            Vec::with_capacity(threads.len());
+
+        for (thread_act, tid) in threads {
+            let cpu_status = self.get_thread_cpu_status(tid);
+            let native_tid = NativeThreadId::new(tid);
+
+            // Stop thread using ProcessController
+            if let Err(e) = self.stop_thread_act(thread_act) {
+                tracing::debug!("Failed to stop thread {}: {:?}", tid, e);
+                continue;
+            }
+
+            // Capture while stopped
+            if let Some(captured) = self.capture_thread(native_tid) {
+                captures.push((thread_act, tid, captured, cpu_status));
+            }
+
+            // Resume thread
+            if let Err(e) = self.continue_thread_act(thread_act) {
+                tracing::warn!("Failed to resume thread {}: {:?}", tid, e);
+            }
+        }
+
+        // Phase 2: Unwind + symbolize (all threads running)
+        for (_thread_act, tid, mut captured, status) in captures {
+            let native_stack = match self.native_unwinder.unwind(&mut captured) {
+                Ok(stack) => stack,
+                Err(_) => continue,
+            };
+
+            if native_stack.is_empty() {
+                continue;
+            }
+
+            let hybrid_frames: Vec<HybridFrame> = native_stack
+                .frames
+                .into_iter()
+                .map(HybridFrame::Native)
+                .collect();
+            let hybrid_stack = HybridStack::with_frames(hybrid_frames);
+            let frame_list = FrameList::from_hybrid(hybrid_stack);
+
+            if !frame_list.is_empty() {
+                callback(tid, &frame_list, status)?;
+            }
+        }
+
+        Ok(())
+    }
+}

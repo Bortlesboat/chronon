@@ -1,0 +1,423 @@
+//! Code Object Parsing - Reading Python Function Metadata.
+//!
+//! `PyCodeObject` contains function name, filename, and linetable (PEP 626 format).
+//! In free-threaded Python, each thread may have its own bytecode copy via `co_tlbc`.
+
+use crate::cache::CachedCodeMetadata;
+use crate::debug_log;
+use crate::stats::SampleErrorKind;
+use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
+use crate::ProcessMemory;
+use chronon_process::capture::ThreadCapture;
+use chronon_process::{ErrorContext, RemoteAddress, Result};
+pub use chronon_python_engine::objects::code::{
+    make_frame_info, make_location_info, parse_linetable,
+};
+use chronon_python_engine::objects::reading::{read_py_bytes, read_py_str};
+use chronon_python_engine::objects::remote::RemoteCodeObject;
+use chronon_python_engine::{CodeObjectAddr, FrameInfo, LocationInfo, TLBCIndex};
+
+/// Specific error types for TLBC operations.
+#[derive(Debug)]
+enum TlbcError {
+    /// `co_tlbc` field or array pointer is NULL
+    NullPointer,
+    /// TLBC array size is invalid (<=0 or too large)
+    InvalidSize,
+    /// Failed to read code object
+    CodeObjectRead,
+    /// Failed to read memory
+    MemoryRead,
+    /// Failed to parse data
+    ParseError,
+}
+
+/// Get the TLBC bytecode address for a given code object and `tlbc_index`.
+/// Handles the TLBC cache lookup and population for free-threaded builds.
+#[tracing::instrument(
+    name = "Resolve TLBC bytecode address",
+    level = "trace",
+    skip(unwinder)
+)]
+fn get_tlbc_bytecode_addr<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    code_addr: CodeObjectAddr,
+    tlbc_index: TLBCIndex,
+) -> Option<RemoteAddress> {
+    debug_assert!(unwinder.runtime.is_free_threaded());
+    debug_assert!(tlbc_index.is_thread_local());
+
+    let current_generation = unwinder.tlbc_generation;
+    let tlbc_idx_usize = tlbc_index.as_usize();
+
+    if let Some(cache) = unwinder.tlbc_cache_mut() {
+        if let Some(entry) = cache.get(code_addr, current_generation) {
+            return entry.get(tlbc_idx_usize);
+        }
+    }
+
+    let (tlbc_array, tlbc_size) = match read_tlbc_array(unwinder, code_addr) {
+        Ok(result) => result,
+        Err(e) => {
+            debug_log!("TLBC lookup failed", "TLBC lookup failed: {:?}", e);
+            if unwinder.debug_config.collect_stats {
+                unwinder.stats.tlbc_lookup_failures += 1;
+            }
+            match e {
+                TlbcError::NullPointer => {
+                    unwinder
+                        .stats
+                        .error_stats
+                        .record(SampleErrorKind::CodeObjectTlbcNull);
+                }
+                TlbcError::InvalidSize => {
+                    unwinder
+                        .stats
+                        .error_stats
+                        .record(SampleErrorKind::CodeObjectTlbcInvalidSize);
+                }
+                TlbcError::CodeObjectRead | TlbcError::MemoryRead | TlbcError::ParseError => {}
+            }
+            return None;
+        }
+    };
+
+    let result = tlbc_array
+        .get(tlbc_idx_usize)
+        .copied()
+        .filter(|addr| !addr.is_null());
+
+    if let Some(cache) = unwinder.tlbc_cache_mut() {
+        cache.insert(
+            code_addr,
+            crate::cache::TLBCCacheEntry {
+                tlbc_array,
+                tlbc_array_size: tlbc_size,
+                generation: current_generation,
+            },
+        );
+    }
+
+    result
+}
+
+/// Read the TLBC array for a code object from remote memory.
+/// Returns (array of bytecode addresses, array size).
+#[tracing::instrument(name = "Read TLBC array from remote", level = "trace", skip(unwinder), fields(code_addr = %format!("0x{:x}", code_addr.as_usize())))]
+fn read_tlbc_array<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
+    unwinder: &RemoteUnwinder<P, C, S, N>,
+    code_addr: CodeObjectAddr,
+) -> std::result::Result<(Vec<RemoteAddress>, usize), TlbcError> {
+    let code_object = RemoteCodeObject::read(&unwinder.handle, code_addr, &unwinder.debug_offsets)
+        .map_err(|_| TlbcError::CodeObjectRead)?;
+
+    let tlbc_field_addr = code_object.addr_co_tlbc();
+    if tlbc_field_addr.is_null() {
+        return Err(TlbcError::NullPointer);
+    }
+
+    let tlbc_array_ptr = unwinder
+        .handle
+        .read_ptr(tlbc_field_addr)
+        .map_err(|_| TlbcError::MemoryRead)?;
+
+    if tlbc_array_ptr.is_null() {
+        return Err(TlbcError::NullPointer);
+    }
+
+    let size_bytes = unwinder
+        .handle
+        .read_memory(tlbc_array_ptr, std::mem::size_of::<isize>())
+        .map_err(|_| TlbcError::MemoryRead)?;
+
+    let tlbc_size: isize = isize::from_ne_bytes(
+        size_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| TlbcError::ParseError)?,
+    );
+    // tlbc_size <= 0 is checked first, short-circuiting the as usize
+    if tlbc_size <= 0 || tlbc_size as usize > crate::cache::MAX_TLBC_SIZE {
+        return Err(TlbcError::InvalidSize);
+    }
+    let tlbc_size = tlbc_size as usize;
+
+    let ptr_size = std::mem::size_of::<usize>();
+    let total_size = std::mem::size_of::<isize>() + tlbc_size * ptr_size;
+
+    let tlbc_data = unwinder
+        .handle
+        .read_memory(tlbc_array_ptr, total_size)
+        .map_err(|_| TlbcError::MemoryRead)?;
+
+    let entries_start = std::mem::size_of::<isize>();
+    let tlbc_array: Vec<RemoteAddress> = (0..tlbc_size)
+        .map(|i| {
+            let offset = entries_start + i * ptr_size;
+            if offset + ptr_size <= tlbc_data.len() {
+                tlbc_data[offset..offset + ptr_size]
+                    .try_into()
+                    .map(|bytes| RemoteAddress::new(usize::from_ne_bytes(bytes)))
+                    .unwrap_or(RemoteAddress::NULL)
+            } else {
+                RemoteAddress::NULL
+            }
+        })
+        .collect();
+
+    Ok((tlbc_array, tlbc_size))
+}
+
+/// Read code object metadata from memory and cache it.
+///
+/// This helper function handles the cache lookup and population for code object
+/// metadata (function name, filename, linetable, etc.). If the metadata is
+/// already cached, it returns the cached version. Otherwise, it reads from
+/// remote memory, caches the result, and returns it.
+#[tracing::instrument(name = "Get/read code object metadata", level = "trace", skip(unwinder), fields(code_addr = %format!("0x{:x}", cache_key)))]
+fn get_or_read_code_metadata<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    cache_key: usize,
+    real_address: CodeObjectAddr,
+) -> Result<CachedCodeMetadata> {
+    if let Some(cached) = unwinder.code_object_cache_mut().get(cache_key).cloned() {
+        return Ok(cached);
+    }
+
+    let code_object =
+        RemoteCodeObject::read(&unwinder.handle, real_address, &unwinder.debug_offsets)
+            .with_context(|| {
+                format!(
+                    "failed to read code object at 0x{:x}",
+                    real_address.as_usize()
+                )
+            })?;
+
+    let qualname_addr = code_object.qualname();
+    let func = read_py_str(
+        &unwinder.handle,
+        &unwinder.debug_offsets,
+        qualname_addr,
+        1024,
+    )
+    .with_context(|| {
+        format!(
+            "failed to read function name from code object at 0x{:x}",
+            real_address.as_usize()
+        )
+    })?;
+
+    let filename_addr = code_object.filename();
+    let file = read_py_str(
+        &unwinder.handle,
+        &unwinder.debug_offsets,
+        filename_addr,
+        1024,
+    )
+    .with_context(|| {
+        format!(
+            "failed to read filename from code object at 0x{:x}",
+            real_address.as_usize()
+        )
+    })?;
+
+    let linetable_addr = code_object.linetable();
+    let linetable = read_py_bytes(
+        &unwinder.handle,
+        &unwinder.debug_offsets,
+        linetable_addr,
+        4096,
+    )
+    .with_context(|| {
+        format!(
+            "failed to read linetable from code object at 0x{:x}",
+            real_address.as_usize()
+        )
+    })?;
+
+    let first_lineno = code_object.firstlineno();
+    let addr_code_adaptive = code_object.addr_code_adaptive();
+
+    let new_meta = CachedCodeMetadata {
+        func_name: func.into(),
+        file_name: file.into(),
+        first_lineno,
+        linetable: linetable.into(),
+        addr_code_adaptive,
+    };
+
+    unwinder
+        .code_object_cache_mut()
+        .insert(cache_key, new_meta.clone());
+
+    Ok(new_meta)
+}
+
+/// Calculate the bytecode address offset for line table lookup.
+///
+/// For free-threaded builds with thread-local bytecode, this function looks up
+/// the TLBC bytecode address. Otherwise, it uses the main code adaptive address.
+#[tracing::instrument(name = "Calculate bytecode offset", level = "trace", skip(unwinder))]
+fn calculate_bytecode_offset<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    real_address: CodeObjectAddr,
+    instruction_pointer: RemoteAddress,
+    tlbc_index: TLBCIndex,
+    addr_code_adaptive: RemoteAddress,
+) -> isize {
+    if unwinder.runtime.is_free_threaded() && tlbc_index.is_thread_local() {
+        let code_obj_addr = CodeObjectAddr::from_remote(real_address.as_remote());
+        let tlbc_bytecode_addr = get_tlbc_bytecode_addr(unwinder, code_obj_addr, tlbc_index);
+
+        if let Some(bytecode_addr) = tlbc_bytecode_addr {
+            debug_log!(
+                "TLBC bytecode resolved",
+                "calculate_bytecode_offset: using TLBC bytecode at {} for tlbc_index={}",
+                bytecode_addr,
+                tlbc_index
+            );
+            (instruction_pointer - bytecode_addr).as_instruction_offset()
+        } else {
+            debug_log!(
+                "TLBC fallback to main bytecode",
+                "calculate_bytecode_offset: TLBC lookup failed, falling back to main bytecode"
+            );
+            (instruction_pointer - addr_code_adaptive).as_instruction_offset()
+        }
+    } else {
+        (instruction_pointer - addr_code_adaptive).as_instruction_offset()
+    }
+}
+
+/// Parse a code object from remote memory and extract frame information.
+///
+/// # Errors
+/// Returns an error if reading the code object or its fields from remote memory fails.
+#[tracing::instrument(
+    name = "Parse code object fields",
+    level = "trace",
+    skip(unwinder),
+    fields(
+        code_addr = %format!("0x{:x}", address),
+        instr_ptr = %format!("0x{:x}", instruction_pointer)
+    )
+)]
+pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    address: CodeObjectAddr,
+    instruction_pointer: RemoteAddress,
+    tlbc_index: TLBCIndex,
+    is_entry: bool,
+) -> Result<FrameInfo> {
+    debug_log!(
+        "Code object parse start",
+        "parse_code_object: address={:#x}, instruction_pointer={:#x}, tlbc_index={}",
+        address,
+        instruction_pointer,
+        tlbc_index
+    );
+
+    // In free-threaded builds, code object addresses have low bit set as immortal flag
+    let real_address = unwinder.runtime.normalize_code_addr(address);
+
+    let meta = get_or_read_code_metadata(unwinder, address.as_usize(), real_address)?;
+
+    // Calculate bytecode offset for line table lookup (division by 2 converts byte offset
+    // to instruction offset since Python 3.11+ uses 16-bit instruction words)
+    let addrq = calculate_bytecode_offset(
+        unwinder,
+        real_address,
+        instruction_pointer,
+        tlbc_index,
+        meta.addr_code_adaptive,
+    );
+
+    debug_log!(
+        "Bytecode offset calculated",
+        "parse_code_object: addrq={} (ip={:#x}, addr_code_adaptive={:#x})",
+        addrq,
+        instruction_pointer,
+        meta.addr_code_adaptive
+    );
+
+    // addrq is a bytecode offset (instruction_pointer - code_base) which is non-negative
+    // in normal operation, but the subtraction returns isize for safety.
+    let addrq_usize = addrq as usize;
+
+    let location = if let Some(cached_info) = unwinder
+        .code_object_cache_mut()
+        .get_location(address.as_usize(), addrq_usize)
+    {
+        *cached_info
+    } else {
+        let mut info = LocationInfo::default();
+        let ok = parse_linetable(addrq_usize, &meta.linetable, meta.first_lineno, &mut info);
+        debug_log!(
+            "Line table parse result",
+            "parse_code_object: parse_linetable {}",
+            if ok { "succeeded" } else { "failed" }
+        );
+
+        if !ok {
+            info.lineno = -1;
+            info.end_lineno = -1;
+            info.column = -1;
+            info.end_column = -1;
+        }
+
+        let location =
+            make_location_info(info.lineno, info.end_lineno, info.column, info.end_column);
+
+        unwinder
+            .code_object_cache_mut()
+            .insert_location(address.as_usize(), addrq_usize, location);
+
+        location
+    };
+
+    let opcode_obj = if unwinder.python_config.opcodes {
+        match unwinder.handle.read_memory(instruction_pointer, 2) {
+            Ok(data) => {
+                let instruction_word = u16::from_ne_bytes([data[0], data[1]]);
+                // Opcode is in low byte, high byte contains inline cache/operand data
+                Some((instruction_word & 0xFF) as u8)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let tuple = make_frame_info(
+        meta.file_name.clone(),
+        location,
+        meta.func_name.clone(),
+        opcode_obj,
+        is_entry,
+    );
+
+    debug_log!(
+        "Code object parsed",
+        "parse_code_object: returning FrameInfo - file='{}', func='{}', lineno={}",
+        tuple.file_name,
+        tuple.func_name,
+        tuple.location.lineno
+    );
+
+    Ok(tuple)
+}

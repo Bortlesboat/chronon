@@ -1,0 +1,745 @@
+.chronon-profile {
+    font-family: "SF Mono", "Monaco", "Menlo", "Consolas", "DejaVu Sans Mono", monospace;
+    font-size: 13px;
+    line-height: 1.5;
+    border: 1px solid #ddd;
+    border-radius: 8px;
+    overflow: hidden;
+    background: #fff;
+}
+
+/* Tab navigation */
+.chronon-profile .tab-nav {
+    display: flex;
+    background: linear-gradient(to bottom, #f8f9fa, #f0f1f2);
+    border-bottom: 1px solid #ddd;
+}
+
+.chronon-profile .tab-btn {
+    padding: 10px 20px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: #666;
+    transition: all 0.15s ease;
+    margin-bottom: -1px;
+}
+
+.chronon-profile .tab-btn:hover {
+    color: #333;
+    background: rgba(0,0,0,0.03);
+}
+
+.chronon-profile .tab-btn.active {
+    color: #4a90d9;
+    border-bottom-color: #4a90d9;
+    background: #fff;
+}
+
+.chronon-profile .tab-content {
+    display: none;
+}
+
+.chronon-profile .tab-content.active {
+    display: block;
+}
+
+/* Flamegraph container */
+.chronon-profile .flamegraph-container {
+    padding: 16px;
+    min-height: 400px;
+    background: #fafafa;
+}
+
+.chronon-profile .flamegraph-container svg {
+    width: 100%;
+    height: auto;
+}
+
+.chronon-profile .flamegraph-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 16px;
+    background: #fff;
+    border-bottom: 1px solid #eee;
+}
+
+.chronon-profile .flamegraph-toolbar button {
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    background: #fff;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    color: #666;
+    transition: all 0.15s ease;
+}
+
+.chronon-profile .flamegraph-toolbar button:hover {
+    background: #f0f0f0;
+    border-color: #999;
+}
+
+.chronon-profile .flamegraph-search {
+    flex: 1;
+    max-width: 300px;
+    padding: 4px 10px;
+    font-size: 12px;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+}
+
+.chronon-profile .flamegraph-info {
+    color: #666;
+    font-size: 12px;
+    margin-left: auto;
+}
+
+.chronon-profile .toolbar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 16px;
+    background: linear-gradient(to bottom, #f8f9fa, #f0f1f2);
+    border-bottom: 1px solid #ddd;
+}
+
+.chronon-profile .toolbar-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+}
+
+.chronon-profile .toolbar-title {
+    font-weight: 600;
+    color: #333;
+    flex-shrink: 0;
+}
+
+.chronon-profile .toolbar-stats {
+    color: #666;
+    font-size: 12px;
+}
+
+.chronon-profile .toolbar-stats strong {
+    color: #333;
+}
+
+/* Runtime stats progress bars */
+.chronon-profile .runtime-stats {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+.chronon-profile .stat-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    font-weight: 600;
+}
+
+.chronon-profile .stat-bar-label {
+    width: 24px;
+    text-align: right;
+    color: #666;
+    text-transform: uppercase;
+    font-size: 9px;
+}
+
+.chronon-profile .stat-bar-track {
+    width: 50px;
+    height: 8px;
+    background: #e9ecef;
+    border-radius: 4px;
+    overflow: hidden;
+}
+
+.chronon-profile .stat-bar-fill {
+    height: 100%;
+    border-radius: 4px;
+    transition: width 0.3s ease;
+}
+
+.chronon-profile .stat-bar-value {
+    width: 38px;
+    text-align: right;
+    font-family: monospace;
+    font-size: 10px;
+    color: #333;
+}
+
+/* Progress bar colors */
+.chronon-profile .stat-bar--gil .stat-bar-fill {
+    background: linear-gradient(90deg, #28a745, #20c997);
+}
+.chronon-profile .stat-bar--gil .stat-bar-label { color: #28a745; }
+
+.chronon-profile .stat-bar--cpu .stat-bar-fill {
+    background: linear-gradient(90deg, #007bff, #17a2b8);
+}
+.chronon-profile .stat-bar--cpu .stat-bar-label { color: #007bff; }
+
+.chronon-profile .stat-bar--gc .stat-bar-fill {
+    background: linear-gradient(90deg, #6f42c1, #9c77db);
+}
+.chronon-profile .stat-bar--gc .stat-bar-label { color: #6f42c1; }
+
+.chronon-profile .stat-bar--exc .stat-bar-fill {
+    background: linear-gradient(90deg, #dc3545, #ff6b6b);
+}
+.chronon-profile .stat-bar--exc .stat-bar-label { color: #dc3545; }
+
+.chronon-profile .stat-bar--gil-free .stat-bar-fill {
+    background: linear-gradient(90deg, #6c757d, #adb5bd);
+}
+.chronon-profile .stat-bar--gil-free .stat-bar-label { color: #6c757d; }
+
+.chronon-profile .stat-bar--gil-wait .stat-bar-fill {
+    background: linear-gradient(90deg, #fd7e14, #ffc107);
+}
+.chronon-profile .stat-bar--gil-wait .stat-bar-label { color: #fd7e14; }
+
+.chronon-profile .toolbar-controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-left: auto;
+}
+
+.chronon-profile .toggle-group {
+    display: flex;
+    background: #fff;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    overflow: hidden;
+}
+
+.chronon-profile .toggle-btn {
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    background: #fff;
+    border: none;
+    color: #666;
+    transition: all 0.15s ease;
+}
+
+.chronon-profile .toggle-btn:not(:last-child) {
+    border-right: 1px solid #ccc;
+}
+
+.chronon-profile .toggle-btn:hover {
+    background: #f0f0f0;
+}
+
+.chronon-profile .toggle-btn.active {
+    background: #4a90d9;
+    color: #fff;
+}
+
+.chronon-profile .bytecode-expand-all {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    background: #fff;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.chronon-profile .bytecode-expand-all:hover,
+.chronon-profile .bytecode-expand-all.expanded {
+    background: #4a90d9;
+    color: #fff;
+    border-color: #4a90d9;
+}
+
+.chronon-profile .bytecode-expand-all .expand-icon {
+    font-size: 10px;
+    transition: transform 0.15s ease;
+}
+
+.chronon-profile .bytecode-expand-all.expanded .expand-icon {
+    transform: rotate(90deg);
+}
+
+.chronon-profile .code-container {
+    overflow-x: auto;
+}
+
+.chronon-profile .line-wrapper {
+    display: flex;
+    flex-direction: column;
+}
+
+.chronon-profile .line {
+    display: flex;
+    align-items: stretch;
+    border-bottom: 1px solid rgba(0,0,0,0.04);
+    transition: background-color 0.15s ease;
+}
+
+.chronon-profile .line:hover {
+    filter: brightness(0.97);
+}
+
+.chronon-profile .line.hot {
+    font-weight: 500;
+}
+
+.chronon-profile .lineno {
+    width: 45px;
+    text-align: right;
+    padding: 2px 8px;
+    color: #999;
+    user-select: none;
+    flex-shrink: 0;
+    border-right: 1px solid #e8e8e8;
+    background: rgba(0,0,0,0.02);
+    font-size: 12px;
+}
+
+.chronon-profile .bytecode-toggle {
+    flex-shrink: 0;
+    width: 20px;
+    height: 100%;
+    padding: 0;
+    margin: 0 2px;
+    border: none;
+    background: transparent;
+    color: #999;
+    cursor: pointer;
+    font-size: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: color 0.15s ease;
+}
+
+.chronon-profile .bytecode-toggle:hover {
+    color: #4a90d9;
+}
+
+.chronon-profile .bytecode-toggle.expanded {
+    color: #4a90d9;
+}
+
+.chronon-profile .bytecode-toggle .toggle-icon {
+    transition: transform 0.15s ease;
+}
+
+.chronon-profile .bytecode-toggle.expanded .toggle-icon {
+    transform: rotate(90deg);
+}
+
+.chronon-profile .bytecode-spacer {
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    margin: 0 2px;
+}
+
+.chronon-profile .bar {
+    width: 70px;
+    flex-shrink: 0;
+    padding: 4px 6px;
+    display: flex;
+    align-items: center;
+}
+
+.chronon-profile .bar-fill {
+    height: 12px;
+    border-radius: 2px;
+    min-width: 2px;
+}
+
+.chronon-profile .pct {
+    width: 55px;
+    text-align: right;
+    padding: 2px 8px;
+    font-weight: 600;
+    flex-shrink: 0;
+    font-size: 11px;
+}
+
+.chronon-profile .time {
+    width: 70px;
+    text-align: right;
+    padding: 2px 8px;
+    color: #666;
+    font-size: 11px;
+    flex-shrink: 0;
+}
+
+.chronon-profile .code {
+    flex-grow: 1;
+    white-space: pre;
+    padding: 2px 12px;
+    overflow-x: auto;
+    tab-size: 4;
+}
+
+/* Color classes for percentage display */
+.chronon-profile .pct-critical { color: #c62828; }
+.chronon-profile .pct-high { color: #e65100; }
+.chronon-profile .pct-medium { color: #f57c00; }
+.chronon-profile .pct-low { color: #666; }
+
+/* Specialization percentage colors */
+.chronon-profile .pct-spec-high { color: #2e7d32; }
+.chronon-profile .pct-spec-medium { color: #689f38; }
+.chronon-profile .pct-spec-low { color: #9e9e9e; }
+
+/* Legend */
+.chronon-profile .legend {
+    display: flex;
+    gap: 12px;
+    padding: 8px 16px;
+    background: #fafafa;
+    border-top: 1px solid #eee;
+    font-size: 11px;
+    color: #666;
+}
+
+.chronon-profile .legend-item {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.chronon-profile .legend-color {
+    width: 14px;
+    height: 14px;
+    border-radius: 2px;
+    border: 1px solid rgba(0,0,0,0.1);
+}
+
+/* Bytecode panel - matches heatmap style */
+.chronon-profile .bytecode-panel {
+    display: none;
+    margin: 0;
+    padding-left: 62px; /* Align after line number column (45px + 16px padding + 1px border) */
+    background: #f8f9fa;
+    border-top: 1px solid #e0e0e0;
+    border-bottom: 1px solid #e0e0e0;
+    font-size: 12px;
+    overflow: hidden;
+}
+
+.chronon-profile .bytecode-panel.expanded {
+    display: block;
+}
+
+.chronon-profile .bytecode-header {
+    display: flex;
+    gap: 12px;
+    padding: 8px 16px;
+    font-weight: 600;
+    font-size: 11px;
+    color: #888;
+    background: linear-gradient(to bottom, #f8f9fa, #eef0f2);
+    border-bottom: 1px solid #e0e0e0;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+}
+
+.chronon-profile .bytecode-header span:first-child {
+    flex: 1;
+}
+
+.chronon-profile .bytecode-header span:nth-child(2) {
+    width: 60px;
+    text-align: right;
+}
+
+.chronon-profile .bytecode-header span:nth-child(3) {
+    width: 70px;
+}
+
+.chronon-profile .bytecode-instruction {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    padding: 6px 16px;
+    background: #fff;
+    transition: background-color 0.15s ease;
+}
+
+.chronon-profile .bytecode-instruction:nth-child(odd) {
+    background: #fafafa;
+}
+
+.chronon-profile .bytecode-instruction:hover {
+    background-color: #f0f7ff;
+}
+
+.chronon-profile .bytecode-instruction:not(:last-child) {
+    border-bottom: 1px solid #f0f0f0;
+}
+
+.chronon-profile .bytecode-opname {
+    flex: 1;
+    font-weight: 500;
+    font-family: inherit;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #333;
+}
+
+.chronon-profile .bytecode-opname.specialized {
+    color: #2e7d32;
+}
+
+.chronon-profile .bytecode-opname .base-op {
+    color: #aaa;
+    font-weight: normal;
+    font-size: 0.85em;
+    margin-left: 6px;
+}
+
+.chronon-profile .bytecode-samples {
+    width: 60px;
+    text-align: right;
+    font-weight: 600;
+    color: #666;
+    font-family: inherit;
+    font-size: 11px;
+}
+
+.chronon-profile .bytecode-samples.hot {
+    color: #c62828;
+}
+
+.chronon-profile .bytecode-heatbar {
+    width: 70px;
+    height: 8px;
+    background: #e8e8e8;
+    border-radius: 4px;
+    overflow: hidden;
+}
+
+.chronon-profile .bytecode-heatbar-fill {
+    height: 100%;
+    border-radius: 4px;
+    background: #4a90d9;
+}
+
+.chronon-profile .bytecode-empty {
+    color: #999;
+    font-style: italic;
+    padding: 12px 16px;
+    background: #fff;
+}
+
+/* Inline code highlighting */
+.chronon-profile .code-highlight {
+    background: rgba(74, 144, 217, 0.3);
+    border-radius: 2px;
+    padding: 0 1px;
+    transition: background 0.15s ease;
+}
+
+.chronon-profile .code-highlight.specialized {
+    background: rgba(46, 125, 50, 0.3);
+}
+
+.chronon-profile .code-highlight.hot {
+    background: rgba(239, 83, 80, 0.35);
+}
+
+.chronon-profile .bytecode-instruction.highlight {
+    background-color: rgba(74, 144, 217, 0.2);
+}
+
+/* Specialization summary - in bytecode panel */
+.chronon-profile .bytecode-spec-summary {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 16px;
+    margin: 0;
+    background: linear-gradient(to bottom, #f8f9fa, #eef0f2);
+    border-bottom: 1px solid #e0e0e0;
+}
+
+.chronon-profile .bytecode-spec-summary .spec-pct {
+    font-size: 14px;
+    font-weight: 700;
+    min-width: 40px;
+}
+
+.chronon-profile .bytecode-spec-summary .spec-label {
+    font-weight: 600;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: #666;
+}
+
+.chronon-profile .bytecode-spec-summary .spec-detail {
+    color: #888;
+    font-size: 11px;
+    margin-left: auto;
+}
+
+.chronon-profile .bytecode-spec-summary.high .spec-pct {
+    color: #2e7d32;
+}
+
+.chronon-profile .bytecode-spec-summary.medium .spec-pct {
+    color: #e65100;
+}
+
+.chronon-profile .bytecode-spec-summary.low .spec-pct {
+    color: #757575;
+}
+
+/* Flamegraph custom styling */
+.chronon-profile .flamegraph-container {
+    background: #fff;
+    min-height: 300px;
+}
+
+.chronon-profile .flamegraph-container svg {
+    font-family: "SF Mono", "Monaco", "Menlo", "Consolas", monospace;
+    font-size: 11px;
+}
+
+/* Override d3-flame-graph defaults for a modern look */
+.chronon-profile .d3-flame-graph rect {
+    stroke: rgba(255, 255, 255, 0.5);
+    stroke-width: 0.5px;
+    rx: 2px;
+    ry: 2px;
+}
+
+.chronon-profile .d3-flame-graph .d3-flame-graph-label {
+    font-weight: 500;
+    fill: rgba(0, 0, 0, 0.85);
+    text-shadow: 0 0 2px rgba(255, 255, 255, 0.8);
+}
+
+/* Custom color scheme - warm gradient */
+.chronon-profile .d3-flame-graph rect.d3-flame-graph-frame {
+    fill: #4a90d9;
+}
+
+/* Tooltip styling */
+.chronon-profile .d3-flame-graph-tip {
+    font-family: "SF Mono", "Monaco", "Menlo", "Consolas", monospace;
+    font-size: 12px;
+    background: rgba(30, 30, 30, 0.95) !important;
+    color: #fff !important;
+    border-radius: 4px !important;
+    padding: 8px 12px !important;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3) !important;
+    border: none !important;
+}
+
+/* Flamegraph toolbar refinement */
+.chronon-profile .flamegraph-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    background: linear-gradient(to bottom, #f8f9fa, #f0f1f2);
+    border-bottom: 1px solid #ddd;
+}
+
+.chronon-profile .flamegraph-toolbar button {
+    padding: 6px 14px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    background: #fff;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    color: #555;
+    transition: all 0.15s ease;
+}
+
+.chronon-profile .flamegraph-toolbar button:hover {
+    background: #4a90d9;
+    border-color: #4a90d9;
+    color: #fff;
+}
+
+.chronon-profile .flamegraph-search {
+    flex: 1;
+    max-width: 280px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-family: inherit;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.chronon-profile .flamegraph-search:focus {
+    border-color: #4a90d9;
+    box-shadow: 0 0 0 2px rgba(74, 144, 217, 0.2);
+}
+
+.chronon-profile .flamegraph-search::placeholder {
+    color: #999;
+}
+
+.chronon-profile .flamegraph-info {
+    color: #888;
+    font-size: 11px;
+    margin-left: auto;
+}
+
+.chronon-profile .flamegraph-invert-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.chronon-profile .flamegraph-invert-btn .invert-icon {
+    font-size: 14px;
+    font-weight: bold;
+}
+
+.chronon-profile .flamegraph-invert-btn.active {
+    background: #4a90d9;
+    border-color: #4a90d9;
+    color: #fff;
+}
+
+/* Search result highlighting */
+.chronon-profile .flamegraph-search.has-matches {
+    border-color: #28a745;
+    background-color: rgba(40, 167, 69, 0.05);
+}
+
+.chronon-profile .flamegraph-search.no-matches {
+    border-color: #dc3545;
+    background-color: rgba(220, 53, 69, 0.05);
+}
+
+.chronon-profile .d3-flame-graph rect.search-match {
+    stroke: #ff6b35 !important;
+    stroke-width: 2px !important;
+    stroke-dasharray: 4 2;
+}
+
+.chronon-profile .d3-flame-graph rect.search-dim {
+    opacity: 0.25;
+}

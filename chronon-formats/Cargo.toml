@@ -1,0 +1,28 @@
+[package]
+name = "chronon-formats"
+version = "0.1.0"
+edition = "2021"
+description = "Profile formats and collectors for chronon"
+license = "MIT"
+repository = "https://github.com/pablogsal/chronon"
+readme = "../README.md"
+keywords = ["profiler", "python", "formats", "flamegraph"]
+categories = ["development-tools::profiling"]
+
+[lints]
+workspace = true
+
+[dependencies]
+chronon-unwind = { path = "../chronon-unwind" }
+bitflags = "2.4"
+inferno = "0.12"
+itoa = "1.0"
+memchr = "2.7"
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zstd = { version = "0.13", optional = true }
+
+[features]
+default = ["compression"]
+compression = ["zstd"]

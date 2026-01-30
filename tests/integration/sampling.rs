@@ -1,0 +1,332 @@
+use std::io::Write;
+
+use chronon::{InterpreterResult, UnwinderConfig};
+
+use super::support::*;
+
+#[test]
+fn test_get_stats() {
+    // GIVEN
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = format!(
+        r#"
+import socket
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+sock.sendall(b"ready")
+sock.recv(16)
+"#
+    );
+    let fixture = PythonFixture::spawn_script(&script);
+    let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
+    wait_for_signal(&mut stream, b"ready").expect("Failed to receive ready");
+    let config = UnwinderConfig {
+        debug: chronon::DebugConfig {
+            collect_stats: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+        .expect("Failed to create unwinder");
+    let mut unwinder = unwinder
+        .init(chronon::ThreadSelection::AllThreads)
+        .expect("Failed to init");
+
+    // WHEN
+    let _ = unwinder.get_stack_trace();
+    let stats = unwinder.get_stats().expect("Should have stats");
+    let _ = stream.write_all(b"done");
+
+    // THEN
+    assert!(
+        stats.total_samples >= 1,
+        "total_samples should be at least 1"
+    );
+}
+
+#[test]
+fn test_get_stats_default() {
+    // GIVEN
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = format!(
+        r#"
+import socket
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+sock.sendall(b"ready")
+sock.recv(16)
+"#
+    );
+    let fixture = PythonFixture::spawn_script(&script);
+    let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
+    wait_for_signal(&mut stream, b"ready").expect("Failed to receive ready");
+    let config = UnwinderConfig::default();
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+        .expect("Failed to create unwinder");
+    let mut unwinder = unwinder
+        .init(chronon::ThreadSelection::AllThreads)
+        .expect("Failed to init");
+
+    // WHEN
+    let _ = unwinder.get_stack_trace();
+    let stats_result = unwinder.get_stats();
+    let _ = stream.write_all(b"done");
+
+    // THEN
+    assert!(
+        stats_result.is_err(),
+        "get_stats() should return error when collect_stats is disabled"
+    );
+}
+
+/// Generate a subinterpreter script with a single worker that connects back on the given port.
+fn single_subinterp_script(port: u16) -> String {
+    let subinterp_code = format!(
+        r#"
+import socket
+import time
+
+def sub_worker():
+    def nested_func():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.connect(('localhost', {port}))
+        sock.sendall(b"ready:sub\n")
+        time.sleep(10_000)
+    nested_func()
+
+sub_worker()
+"#
+    );
+    let escaped_code = escape_for_subinterp(&subinterp_code);
+    format!(
+        r#"
+from concurrent import interpreters
+import time
+import sys
+import socket
+import threading
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def main_worker():
+    sock.sendall(b"ready:main\n")
+    time.sleep(10_000)
+
+def run_subinterp():
+    subinterp = interpreters.create()
+    subinterp_code = """{escaped_code}"""
+    subinterp.exec(subinterp_code)
+
+sub_thread = threading.Thread(target=run_subinterp)
+sub_thread.start()
+
+main_thread = threading.Thread(target=main_worker)
+main_thread.start()
+
+main_thread.join()
+sub_thread.join()
+"#
+    )
+}
+
+/// Assert that an interpreter in a trace contains at least one of the given function names.
+fn assert_interpreter_has_func(interp: &InterpreterResult, func_names: &[&str], label: &str) {
+    let has_func = interp
+        .threads
+        .iter()
+        .flat_map(|t| t.stack.frames())
+        .any(|f| func_names.iter().any(|name| f.is_func(name)));
+    assert!(
+        has_func,
+        "{label} should have one of {func_names:?} in stack"
+    );
+}
+
+#[test]
+fn test_subinterpreter_stack_trace() {
+    if !supports_concurrent_interpreters() {
+        eprintln!(
+            "Skipping test_subinterpreter_stack_trace: Python lacks concurrent.interpreters module"
+        );
+        return;
+    }
+
+    // GIVEN
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = single_subinterp_script(port);
+    listener.set_nonblocking(false).unwrap();
+    let fixture = PythonFixture::spawn_script(&script);
+    let (_responses, _streams) = accept_ready_connections(&listener, &["ready:main", "ready:sub"]);
+
+    // WHEN
+    let trace = get_stack_trace_with_retry(fixture.pid()).expect("Failed to get stack trace");
+
+    // THEN
+    assert!(
+        !trace.is_empty(),
+        "Should have at least one interpreter result"
+    );
+    let main_interp = trace.iter().find(|i| i.interpreter_id == 0);
+    let sub_interp = trace.iter().find(|i| i.interpreter_id > 0);
+    assert!(
+        main_interp.is_some(),
+        "Main interpreter should be present (id=0)"
+    );
+    if let Some(main) = main_interp {
+        assert_interpreter_has_func(main, &["main_worker"], "Main interpreter");
+    }
+    if let Some(sub) = sub_interp {
+        assert_interpreter_has_func(sub, &["sub_worker", "nested_func"], "Subinterpreter");
+    }
+}
+
+/// Generate a subinterpreter worker script with two threads connecting back on the given port.
+fn threaded_subinterp_worker(port: u16, prefix: &str) -> String {
+    format!(
+        r#"
+import socket
+import time
+import threading
+
+def worker1():
+    def nested_func():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.connect(('localhost', {port}))
+        sock.sendall(b"ready:{prefix}-t1\n")
+        time.sleep(10_000)
+    nested_func()
+
+def worker2():
+    def nested_func():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.connect(('localhost', {port}))
+        sock.sendall(b"ready:{prefix}-t2\n")
+        time.sleep(10_000)
+    nested_func()
+
+t1 = threading.Thread(target=worker1)
+t2 = threading.Thread(target=worker2)
+t1.start()
+t2.start()
+t1.join()
+t2.join()
+"#
+    )
+}
+
+/// Generate the main script that spawns two subinterpreters plus a main worker thread.
+fn multi_subinterp_script(port: u16) -> String {
+    let escaped_code1 = escape_for_subinterp(&threaded_subinterp_worker(port, "sub1"));
+    let escaped_code2 = escape_for_subinterp(&threaded_subinterp_worker(port, "sub2"));
+    format!(
+        r#"
+from concurrent import interpreters
+import time
+import sys
+import socket
+import threading
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def main_worker():
+    sock.sendall(b"ready:main\n")
+    time.sleep(10_000)
+
+def run_subinterp1():
+    subinterp = interpreters.create()
+    subinterp_code = """{escaped_code1}"""
+    subinterp.exec(subinterp_code)
+
+def run_subinterp2():
+    subinterp = interpreters.create()
+    subinterp_code = """{escaped_code2}"""
+    subinterp.exec(subinterp_code)
+
+sub1_thread = threading.Thread(target=run_subinterp1)
+sub2_thread = threading.Thread(target=run_subinterp2)
+sub1_thread.start()
+sub2_thread.start()
+
+main_thread = threading.Thread(target=main_worker)
+main_thread.start()
+
+main_thread.join()
+sub1_thread.join()
+sub2_thread.join()
+"#
+    )
+}
+
+/// Collect all function names across all threads and interpreters in a trace.
+fn collect_all_funcnames(trace: &[InterpreterResult]) -> std::collections::HashSet<String> {
+    trace
+        .iter()
+        .flat_map(|i| i.threads.iter())
+        .flat_map(|t| t.stack.frames())
+        .map(|f| f.func_name().to_string())
+        .collect()
+}
+
+#[test]
+fn test_multiple_subinterpreters_with_threads() {
+    if !supports_concurrent_interpreters() {
+        eprintln!("Skipping test_multiple_subinterpreters_with_threads: Python lacks concurrent.interpreters module");
+        return;
+    }
+
+    // GIVEN
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = multi_subinterp_script(port);
+    listener.set_nonblocking(false).unwrap();
+    let fixture = PythonFixture::spawn_script(&script);
+    let (_responses, _streams) = accept_ready_connections(
+        &listener,
+        &[
+            "ready:main",
+            "ready:sub1-t1",
+            "ready:sub1-t2",
+            "ready:sub2-t1",
+            "ready:sub2-t2",
+        ],
+    );
+
+    // WHEN
+    let trace = get_stack_trace_with_retry(fixture.pid()).expect("Failed to get stack trace");
+
+    // THEN
+    assert!(
+        trace.len() >= 2,
+        "Should have at least 2 interpreters, got {}",
+        trace.len()
+    );
+    let interpreter_ids: std::collections::HashSet<_> =
+        trace.iter().map(|i| i.interpreter_id).collect();
+    assert!(
+        interpreter_ids.contains(&0),
+        "Main interpreter should be present"
+    );
+    assert!(
+        interpreter_ids.len() >= 3,
+        "Should have at least 3 interpreter IDs (main + 2 subs)"
+    );
+    let total_threads: usize = trace.iter().map(|i| i.threads.len()).sum();
+    assert!(
+        total_threads >= 5,
+        "Should have at least 5 threads total, got {total_threads}"
+    );
+    let all_funcnames = collect_all_funcnames(&trace);
+    let expected_funcs = ["main_worker", "worker1", "worker2", "nested_func"];
+    let found_funcs: Vec<_> = expected_funcs
+        .iter()
+        .filter(|f| all_funcnames.iter().any(|s| s == *f))
+        .collect();
+    assert!(
+        !found_funcs.is_empty(),
+        "Should find at least some expected functions"
+    );
+}

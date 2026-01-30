@@ -1,0 +1,174 @@
+//! Thread suspension for stack sampling.
+//!
+//! Per-thread suspension with RAII guards for minimal-perturbation stack capture.
+//! Both Linux (ptrace seize-once) and macOS (Mach APIs) export a `ProcessController`
+//! with the same public interface.
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[cfg(target_os = "linux")]
+pub type ThreadId = i32;
+
+#[cfg(target_os = "macos")]
+pub type ThreadId = u32;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+/// Why a thread stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// Thread was interrupted by the profiler (e.g., `PTRACE_INTERRUPT` or `thread_suspend`).
+    Interrupted,
+    /// Thread received a trap.
+    Trap,
+    /// Linux: Thread is in a group-stop state (requires `PTRACE_LISTEN` to resume).
+    #[cfg(target_os = "linux")]
+    GroupStop,
+    /// macOS: Thread stopped due to a Mach exception.
+    #[cfg(target_os = "macos")]
+    MachException,
+    /// Thread received a signal (Linux: `nix::sys::signal::Signal`, macOS: `i32`).
+    #[cfg(target_os = "linux")]
+    Signal(nix::sys::signal::Signal),
+    /// Thread received a signal.
+    #[cfg(target_os = "macos")]
+    Signal(i32),
+}
+
+/// Result of draining events from the process.
+#[derive(Debug, Default)]
+pub struct PollResult {
+    /// Number of new threads discovered.
+    pub new_threads: usize,
+}
+
+/// A recorded event from the process controller, timestamped relative to
+/// when event recording was enabled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControllerEvent {
+    pub elapsed: std::time::Duration,
+    pub thread_id: Option<ThreadId>,
+    pub kind: EventKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventKind {
+    ThreadSeized,
+    ThreadStopped {
+        reason: StopReason,
+    },
+    ThreadResumed,
+    ThreadCreated {
+        parent_tid: Option<ThreadId>,
+    },
+    ThreadDetached,
+
+    #[cfg(target_os = "linux")]
+    GroupStopDetected,
+    SignalReceived {
+        signal: i32,
+    },
+
+    #[cfg(target_os = "macos")]
+    ExceptionReceived,
+    #[cfg(target_os = "macos")]
+    ExceptionReplySent {
+        handled: bool,
+    },
+}
+
+/// Thread-safe event queue for recording controller events.
+#[derive(Clone)]
+pub struct EventQueue {
+    events: Arc<Mutex<Vec<ControllerEvent>>>,
+    start_time: Instant,
+}
+
+impl EventQueue {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            events: Arc::new(Mutex::new(Vec::new())),
+            start_time: Instant::now(),
+        }
+    }
+
+    pub fn record(&self, thread_id: Option<ThreadId>, kind: EventKind) {
+        let event = ControllerEvent {
+            elapsed: self.start_time.elapsed(),
+            thread_id,
+            kind,
+        };
+        if let Ok(mut events) = self.events.lock() {
+            events.push(event);
+        }
+    }
+
+    #[must_use]
+    pub fn events(&self) -> Vec<ControllerEvent> {
+        self.events.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut events) = self.events.lock() {
+            events.clear();
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.events.lock().map(|e| e.len()).unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn filter_by_kind(&self, kind_match: impl Fn(&EventKind) -> bool) -> Vec<ControllerEvent> {
+        self.events()
+            .into_iter()
+            .filter(|e| kind_match(&e.kind))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn count_by_kind(&self, kind_match: impl Fn(&EventKind) -> bool) -> usize {
+        self.filter_by_kind(kind_match).len()
+    }
+
+    #[must_use]
+    pub fn events_for_thread(&self, tid: ThreadId) -> Vec<ControllerEvent> {
+        self.events()
+            .into_iter()
+            .filter(|e| e.thread_id == Some(tid))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn has_event(&self, kind_match: impl Fn(&EventKind) -> bool) -> bool {
+        self.count_by_kind(kind_match) > 0
+    }
+}
+
+impl Default for EventQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for EventQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let events = self.events();
+        f.debug_struct("EventQueue")
+            .field("event_count", &events.len())
+            .field("events", &events)
+            .finish()
+    }
+}

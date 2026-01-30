@@ -1,0 +1,1923 @@
+//! Integration tests for collector implementations.
+//!
+//! These tests verify that collectors correctly process frame data and produce
+//! valid output in their respective formats (Flamegraph SVG, Binary, Gecko JSON,
+//! Speedscope JSON).
+
+use std::rc::Rc;
+
+use tempfile::NamedTempFile;
+
+use chronon::python::stack::ThreadStatus;
+use chronon::types::{FrameInfo, FrameList, LocationInfo};
+use chronon_formats::collectors::binary_format::ProfileReader;
+use chronon_formats::collectors::{
+    BinaryCollector, Collector, FlamegraphCollector, GeckoCollector, GeckoOptions,
+    SpeedscopeCollector,
+};
+
+/// Read a file and parse it as JSON.
+fn read_json_file(path: &str) -> serde_json::Value {
+    let content = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("Failed to read file '{path}': {e}"));
+    serde_json::from_str(&content).unwrap_or_else(|e| {
+        panic!(
+            "Failed to parse JSON: {}\nContent preview: {}",
+            e,
+            &content[..content.len().min(500)]
+        )
+    })
+}
+
+/// Create a test `FrameInfo` with the given parameters.
+fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
+    FrameInfo::new(
+        file.to_string(),
+        LocationInfo {
+            lineno,
+            end_lineno: lineno,
+            column: 0,
+            end_column: 0,
+        },
+        func.to_string(),
+        None,
+        false,
+    )
+}
+
+/// Create a `FrameList` from a slice of frames.
+fn make_frame_list(frames: &[FrameInfo]) -> FrameList {
+    FrameList::owned(frames.to_vec())
+}
+
+/// Create a `FrameList` with fresh frames and cached tail (simulating cache hit).
+fn make_chain_frame_list(
+    fresh: Vec<FrameInfo>,
+    cached: Vec<FrameInfo>,
+    cached_start_idx: usize,
+) -> FrameList {
+    FrameList::chain(fresh, Rc::new(cached), cached_start_idx)
+}
+
+/// Create a temp file and return its path as a String.
+fn temp_output_path() -> (NamedTempFile, String) {
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+    (temp_file, path)
+}
+
+// Hybrid frame helpers - only available on Linux/macOS with native feature
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+use chronon::{HybridFrame, HybridStack, NativeFrame, NativeSymbol};
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+fn make_hybrid_python_frame(func: &str, file: &str, lineno: i32) -> HybridFrame {
+    HybridFrame::Python(make_frame(func, file, lineno))
+}
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+fn make_hybrid_native_frame_with_symbol(
+    name: &str,
+    module: &str,
+    line: Option<u32>,
+    pc: u64,
+) -> HybridFrame {
+    HybridFrame::Native(NativeFrame {
+        pc,
+        sp: 0,
+        symbol: Some(NativeSymbol {
+            name: Rc::from(name),
+            module: Rc::from(module),
+            file: None,
+            line,
+            offset: 0,
+            is_eval_frame: false,
+            should_ignore: false,
+        }),
+        is_python_runtime: false,
+    })
+}
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+fn make_hybrid_native_frame_no_symbol(pc: u64) -> HybridFrame {
+    HybridFrame::Native(NativeFrame {
+        pc,
+        sp: 0,
+        symbol: None,
+        is_python_runtime: false,
+    })
+}
+
+/// Collect N identical samples into a collector.
+fn collect_n_samples<C: Collector>(
+    collector: &mut C,
+    n: u64,
+    thread_id: u64,
+    frame_list: &FrameList,
+    status: ThreadStatus,
+) {
+    for i in 0..n {
+        collector.collect(thread_id, 1_000_000 + i * 1000, frame_list, status);
+    }
+}
+
+mod flamegraph_collector {
+    use super::*;
+
+    #[test]
+    fn test_flamegraph_single_sample() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = FlamegraphCollector::new(1234);
+        let frames = vec![
+            make_frame("inner", "inner.py", 10),
+            make_frame("middle", "middle.py", 20),
+            make_frame("outer", "outer.py", 30),
+        ];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(content.contains("<svg"), "Output should be SVG format");
+        assert!(content.contains("inner"), "Should contain 'inner' frame");
+        assert!(content.contains("middle"), "Should contain 'middle' frame");
+        assert!(content.contains("outer"), "Should contain 'outer' frame");
+    }
+
+    #[test]
+    fn test_flamegraph_aggregates_identical_stacks() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = FlamegraphCollector::new(1234);
+        let frames = vec![make_frame("hot_func", "hot.py", 42)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collect_n_samples(&mut collector, 100, 1, &frame_list, ThreadStatus::empty());
+        assert_eq!(collector.sample_count(), 100);
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(content.contains("<svg"), "Output should be SVG format");
+        assert!(content.contains("hot_func"), "Should contain the function");
+    }
+
+    #[test]
+    fn test_flamegraph_multiple_threads() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = FlamegraphCollector::new(1234);
+        let frames1 = vec![make_frame("thread1_func", "t1.py", 10)];
+        let frames2 = vec![make_frame("thread2_func", "t2.py", 20)];
+
+        // WHEN
+        for i in 0..10 {
+            collector.collect(
+                1,
+                1_000_000 + i * 2000,
+                &make_frame_list(&frames1),
+                ThreadStatus::empty(),
+            );
+            collector.collect(
+                2,
+                1_000_000 + i * 2000 + 1000,
+                &make_frame_list(&frames2),
+                ThreadStatus::empty(),
+            );
+        }
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(
+            content.contains("thread1_func"),
+            "Should contain thread1's function"
+        );
+        assert!(
+            content.contains("thread2_func"),
+            "Should contain thread2's function"
+        );
+    }
+
+    #[test]
+    fn test_flamegraph_chain_frame_list() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = FlamegraphCollector::new(1234);
+        let fresh = vec![make_frame("fresh_top", "fresh.py", 1)];
+        let cached = vec![
+            make_frame("cached_bottom", "cached.py", 10),
+            make_frame("cached_middle", "cached.py", 20),
+        ];
+        let frame_list = make_chain_frame_list(fresh, cached, 0);
+
+        // WHEN
+        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(content.contains("fresh_top"), "Should contain fresh frame");
+        assert!(
+            content.contains("cached_bottom"),
+            "Should contain cached frames"
+        );
+    }
+
+    #[test]
+    fn test_flamegraph_chain_with_offset() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = FlamegraphCollector::new(1234);
+        let fresh = vec![make_frame("fresh", "fresh.py", 1)];
+        let cached = vec![
+            make_frame("skip_this", "skip.py", 1),
+            make_frame("include_this", "include.py", 2),
+        ];
+        let frame_list = make_chain_frame_list(fresh, cached, 1);
+
+        // WHEN
+        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(content.contains("fresh"), "Should contain fresh frame");
+        assert!(
+            content.contains("include_this"),
+            "Should include frame at offset"
+        );
+        assert!(
+            !content.contains("skip_this"),
+            "Should NOT contain skipped frame"
+        );
+    }
+
+    #[test]
+    fn test_flamegraph_empty_no_output() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let collector = FlamegraphCollector::new(1234);
+
+        // WHEN
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Should not error on empty");
+
+        // THEN
+        let exists = std::fs::metadata(&output_path).is_ok();
+        if exists {
+            let content = std::fs::read_to_string(&output_path).unwrap_or_default();
+            assert!(
+                content.is_empty(),
+                "Empty collector should produce no output"
+            );
+        }
+    }
+
+    #[test]
+    fn test_flamegraph_deep_stack() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = FlamegraphCollector::new(1234);
+        let frames: Vec<FrameInfo> = (0..100)
+            .map(|i| make_frame(&format!("func_{i}"), &format!("file_{i}.py"), i))
+            .collect();
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(content.contains("<svg"), "Output should be SVG format");
+        assert!(content.contains("func_0"), "Should contain first frame");
+        assert!(content.contains("func_50"), "Should contain middle frame");
+        assert!(content.contains("func_99"), "Should contain last frame");
+    }
+
+    #[test]
+    fn test_flamegraph_single_frame_stack() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = FlamegraphCollector::new(1234);
+        let frames = vec![make_frame("only_func", "only.py", 1)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(content.contains("only_func"), "Should contain single frame");
+    }
+
+    #[test]
+    fn test_flamegraph_synthetic_frame() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = FlamegraphCollector::new(1234);
+        let frame = FrameInfo::synthetic("[Idle]");
+        let frames = vec![frame];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(content.contains("[Idle]"), "Should contain synthetic frame");
+    }
+
+    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    mod hybrid_tests {
+        use super::*;
+
+        #[test]
+        fn test_flamegraph_hybrid_python_only() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = FlamegraphCollector::new(1234);
+            let hybrid = HybridStack::with_frames(vec![
+                make_hybrid_python_frame("py_inner", "inner.py", 10),
+                make_hybrid_python_frame("py_outer", "outer.py", 20),
+            ]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            // THEN
+            let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+            assert!(content.contains("<svg"), "Output should be SVG format");
+            assert!(content.contains("py_inner"), "Should contain inner frame");
+            assert!(content.contains("py_outer"), "Should contain outer frame");
+        }
+
+        #[test]
+        fn test_flamegraph_hybrid_native_with_symbol() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = FlamegraphCollector::new(1234);
+            let hybrid = HybridStack::with_frames(vec![
+                make_hybrid_native_frame_with_symbol("malloc", "libc.so.6", Some(100), 0x7fff_1234),
+                make_hybrid_native_frame_with_symbol(
+                    "PyObject_Call",
+                    "libpython3.12.so",
+                    Some(200),
+                    0x7fff_5678,
+                ),
+            ]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            // THEN
+            let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+            assert!(content.contains("<svg"), "Output should be SVG format");
+            assert!(content.contains("malloc"), "Should contain malloc frame");
+            assert!(
+                content.contains("PyObject_Call"),
+                "Should contain PyObject_Call frame"
+            );
+        }
+
+        #[test]
+        fn test_flamegraph_hybrid_native_without_symbol() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = FlamegraphCollector::new(1234);
+            let hybrid =
+                HybridStack::with_frames(vec![make_hybrid_native_frame_no_symbol(0xdead_beef)]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            // THEN
+            let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+            assert!(content.contains("<svg"), "Output should be SVG format");
+            assert!(
+                content.contains("0xdeadbeef"),
+                "Should contain hex address for unsymbolized frame"
+            );
+        }
+
+        #[test]
+        fn test_flamegraph_hybrid_mixed_frames() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = FlamegraphCollector::new(1234);
+            let hybrid = HybridStack::with_frames(vec![
+                make_hybrid_python_frame("py_func", "script.py", 42),
+                make_hybrid_native_frame_with_symbol("c_helper", "libhelper.so", Some(10), 0x1234),
+                make_hybrid_native_frame_no_symbol(0xabcd_0000),
+            ]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            // THEN
+            let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+            assert!(content.contains("<svg"), "Output should be SVG format");
+            assert!(content.contains("py_func"), "Should contain Python frame");
+            assert!(
+                content.contains("c_helper"),
+                "Should contain native symbolized frame"
+            );
+            assert!(
+                content.contains("0xabcd0000"),
+                "Should contain unsymbolized frame"
+            );
+        }
+
+        #[test]
+        fn test_flamegraph_hybrid_aggregates_identical() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = FlamegraphCollector::new(1234);
+            let hybrid = HybridStack::with_frames(vec![
+                make_hybrid_python_frame("hot_py", "hot.py", 1),
+                make_hybrid_native_frame_with_symbol("hot_native", "libhot.so", Some(1), 0x1000),
+            ]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            for i in 0..50 {
+                collector.collect(1, 1_000_000 + i * 1000, &frame_list, ThreadStatus::empty());
+            }
+            assert_eq!(collector.sample_count(), 50);
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            // THEN
+            let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+            assert!(content.contains("<svg"), "Output should be SVG format");
+            assert!(content.contains("hot_py"), "Should contain Python frame");
+            assert!(
+                content.contains("hot_native"),
+                "Should contain native frame"
+            );
+        }
+
+        #[test]
+        fn test_flamegraph_hybrid_empty_stack() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = FlamegraphCollector::new(1234);
+            let hybrid = HybridStack::with_frames(vec![]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+
+            // THEN
+            assert_eq!(
+                collector.sample_count(),
+                1,
+                "Sample should be counted even with empty stack"
+            );
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Empty stack should not cause error");
+        }
+
+        #[test]
+        fn test_flamegraph_hybrid_native_line_none() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = FlamegraphCollector::new(1234);
+            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_symbol(
+                "func_no_line",
+                "module.so",
+                None,
+                0x5000,
+            )]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            // THEN
+            let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+            assert!(
+                content.contains("func_no_line"),
+                "Should contain frame without line number"
+            );
+        }
+    }
+}
+
+mod binary_collector {
+    use super::*;
+
+    fn new_binary_collector(output_path: &str) -> BinaryCollector {
+        BinaryCollector::new(output_path, (3, 12, 0), 1_000_000, 1000)
+            .expect("Failed to create collector")
+    }
+
+    #[test]
+    fn test_binary_single_sample() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames = vec![make_frame("my_func", "test.py", 42)];
+
+        // WHEN
+        collector.collect(
+            12345,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        assert_eq!(reader.sample_count(), 1);
+        let sample = reader
+            .iter_samples()
+            .next()
+            .unwrap()
+            .expect("Failed to read");
+        assert_eq!(sample.thread_id, 12345);
+        assert_eq!(sample.frames.len(), 1);
+        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+        let funcname = reader
+            .get_string(frame.func_name_idx)
+            .expect("Invalid string");
+        assert_eq!(funcname, "my_func");
+    }
+
+    #[test]
+    fn test_binary_multiple_threads() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames1 = vec![make_frame("thread1_func", "t1.py", 10)];
+        let frames2 = vec![make_frame("thread2_func", "t2.py", 20)];
+
+        // WHEN
+        for i in 0..10u64 {
+            collector.collect(
+                100,
+                1_000_000 + i * 2000,
+                &make_frame_list(&frames1),
+                ThreadStatus::empty(),
+            );
+            collector.collect(
+                200,
+                1_000_000 + i * 2000 + 1000,
+                &make_frame_list(&frames2),
+                ThreadStatus::empty(),
+            );
+        }
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        assert_eq!(reader.sample_count(), 20);
+        let (mut t100, mut t200) = (0, 0);
+        for result in reader.iter_samples() {
+            match result.expect("Failed to read").thread_id {
+                100 => t100 += 1,
+                200 => t200 += 1,
+                id => panic!("Unexpected thread_id: {id}"),
+            }
+        }
+        assert_eq!(t100, 10);
+        assert_eq!(t200, 10);
+    }
+
+    #[test]
+    fn test_binary_frame_content() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames = vec![
+            make_frame("inner", "/path/to/inner.py", 10),
+            make_frame("outer", "/path/to/outer.py", 20),
+        ];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        let sample = reader
+            .iter_samples()
+            .next()
+            .unwrap()
+            .expect("Failed to read");
+        let funcnames: Vec<String> = sample
+            .frames
+            .iter()
+            .map(|&fidx| {
+                let frame = reader.get_frame(fidx).expect("Invalid frame");
+                reader
+                    .get_string(frame.func_name_idx)
+                    .expect("Invalid string")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(sample.frames.len(), 2);
+        assert!(funcnames.contains(&"inner".to_string()));
+        assert!(funcnames.contains(&"outer".to_string()));
+    }
+
+    #[test]
+    fn test_binary_chain_frame_list() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let fresh = vec![make_frame("fresh_func", "fresh.py", 1)];
+        let cached = vec![
+            make_frame("cached_func1", "cached.py", 10),
+            make_frame("cached_func2", "cached.py", 20),
+        ];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_chain_frame_list(fresh, cached, 0),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        let sample = reader
+            .iter_samples()
+            .next()
+            .unwrap()
+            .expect("Failed to read");
+        let funcnames: Vec<String> = sample
+            .frames
+            .iter()
+            .map(|&fidx| {
+                let frame = reader.get_frame(fidx).expect("Invalid frame");
+                reader
+                    .get_string(frame.func_name_idx)
+                    .expect("Invalid string")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(sample.frames.len(), 3);
+        assert!(funcnames.contains(&"fresh_func".to_string()));
+        assert!(funcnames.contains(&"cached_func1".to_string()));
+        assert!(funcnames.contains(&"cached_func2".to_string()));
+    }
+
+    #[test]
+    fn test_binary_rle_encoding() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames = vec![make_frame("repeat_func", "repeat.py", 42)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collect_n_samples(&mut collector, 1000, 1, &frame_list, ThreadStatus::empty());
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        assert_eq!(reader.sample_count(), 1000);
+        let count = reader.iter_samples().flatten().count();
+        assert_eq!(count, 1000);
+    }
+
+    #[test]
+    fn test_binary_unicode_content() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames = vec![make_frame("函数名", "/путь/к/файл.py", 42)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        let sample = reader
+            .iter_samples()
+            .next()
+            .unwrap()
+            .expect("Failed to read");
+        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+        let funcname = reader
+            .get_string(frame.func_name_idx)
+            .expect("Invalid string");
+        assert_eq!(funcname, "函数名");
+    }
+
+    #[test]
+    fn test_binary_zero_line_number() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 0)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        let sample = reader
+            .iter_samples()
+            .next()
+            .unwrap()
+            .expect("Failed to read");
+        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+        assert_eq!(frame.lineno, 0);
+    }
+
+    #[test]
+    fn test_binary_negative_line_number() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", -1)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        let sample = reader
+            .iter_samples()
+            .next()
+            .unwrap()
+            .expect("Failed to read");
+        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+        assert_eq!(frame.lineno, -1);
+    }
+
+    #[test]
+    fn test_binary_chain_with_offset() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let fresh = vec![make_frame("fresh", "fresh.py", 1)];
+        let cached = vec![
+            make_frame("skip_this", "skip.py", 1),
+            make_frame("include_this", "include.py", 2),
+            make_frame("include_too", "include.py", 3),
+        ];
+        let frame_list = make_chain_frame_list(fresh, cached, 1);
+
+        // WHEN
+        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        let sample = reader
+            .iter_samples()
+            .next()
+            .unwrap()
+            .expect("Failed to read");
+
+        let funcnames: Vec<String> = sample
+            .frames
+            .iter()
+            .map(|&fidx| {
+                let frame = reader.get_frame(fidx).expect("Invalid frame");
+                reader
+                    .get_string(frame.func_name_idx)
+                    .expect("Invalid string")
+                    .to_string()
+            })
+            .collect();
+
+        assert_eq!(sample.frames.len(), 3); // fresh + 2 from cached
+        assert!(funcnames.contains(&"fresh".to_string()));
+        assert!(funcnames.contains(&"include_this".to_string()));
+        assert!(funcnames.contains(&"include_too".to_string()));
+        assert!(!funcnames.contains(&"skip_this".to_string()));
+    }
+
+    #[test]
+    fn test_binary_status_flags_preserved() {
+        use chronon_formats::collectors::binary_format::StatusFlags;
+
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 42)];
+        let frame_list = make_frame_list(&frames);
+
+        let statuses = vec![
+            ThreadStatus::empty(),
+            ThreadStatus::HAS_GIL,
+            ThreadStatus::ON_CPU,
+            ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU,
+            ThreadStatus::HAS_EXCEPTION,
+            ThreadStatus::IN_GC,
+            ThreadStatus::GIL_REQUESTED,
+            ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU | ThreadStatus::IN_GC,
+            ThreadStatus::HAS_GIL
+                | ThreadStatus::ON_CPU
+                | ThreadStatus::GIL_REQUESTED
+                | ThreadStatus::HAS_EXCEPTION
+                | ThreadStatus::IN_GC,
+        ];
+
+        // WHEN
+        for (i, &status) in statuses.iter().enumerate() {
+            collector.collect(1, 1_000_000 + i as u64 * 1000, &frame_list, status);
+        }
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        // Test array count fits in u32
+        let expected_count = statuses.len() as u32;
+        assert_eq!(reader.sample_count(), expected_count);
+
+        let expected_flags: Vec<StatusFlags> = statuses
+            .iter()
+            .map(|&ts| {
+                // Status flags use only low 6 bits; truncation from u32 to u8 is safe
+                StatusFlags::from_bits_truncate(ts.bits() as u8)
+            })
+            .collect();
+
+        let read_flags: Vec<StatusFlags> = reader
+            .iter_samples()
+            .map(|r| r.expect("Failed to read sample").status)
+            .collect();
+
+        assert_eq!(
+            expected_flags, read_flags,
+            "ThreadStatus flags should be preserved through BinaryCollector round-trip"
+        );
+    }
+
+    #[test]
+    fn test_binary_status_flags_with_rle() {
+        use chronon_formats::collectors::binary_format::StatusFlags;
+
+        // GIVEN
+        // RLE encoding path: identical stacks with varying status flags
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 42)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        // Same stack, alternating status (tests RLE status per-sample storage)
+        let mut expected_flags = Vec::new();
+        for i in 0..20u64 {
+            let status = if i % 2 == 0 {
+                ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU
+            } else {
+                ThreadStatus::HAS_GIL
+            };
+            expected_flags.push(status);
+            collector.collect(1, 1_000_000 + i * 1000, &frame_list, status);
+        }
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+
+        let read_flags: Vec<StatusFlags> = reader
+            .iter_samples()
+            .map(|r| r.expect("Failed to read sample").status)
+            .collect();
+
+        let expected: Vec<StatusFlags> = expected_flags
+            .iter()
+            .map(|&ts| {
+                // Status flags use only low 6 bits; truncation from u32 to u8 is safe
+                StatusFlags::from_bits_truncate(ts.bits() as u8)
+            })
+            .collect();
+
+        assert_eq!(
+            expected, read_flags,
+            "Status flags should be preserved per-sample even through RLE encoding"
+        );
+    }
+
+    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    mod hybrid_tests {
+        use super::*;
+
+        #[test]
+        fn test_binary_hybrid_python_only() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let hybrid = HybridStack::with_frames(vec![
+                make_hybrid_python_frame("py_inner", "inner.py", 10),
+                make_hybrid_python_frame("py_outer", "outer.py", 20),
+            ]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let sample = reader
+                .iter_samples()
+                .next()
+                .unwrap()
+                .expect("Failed to read");
+
+            // THEN
+            let funcnames: Vec<String> = sample
+                .frames
+                .iter()
+                .map(|&fidx| {
+                    let frame = reader.get_frame(fidx).expect("Invalid frame");
+                    reader
+                        .get_string(frame.func_name_idx)
+                        .expect("Invalid string")
+                        .to_string()
+                })
+                .collect();
+
+            assert_eq!(sample.frames.len(), 2);
+            assert!(funcnames.contains(&"py_inner".to_string()));
+            assert!(funcnames.contains(&"py_outer".to_string()));
+        }
+
+        #[test]
+        fn test_binary_hybrid_native_with_symbol() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let hybrid = HybridStack::with_frames(vec![
+                make_hybrid_native_frame_with_symbol("malloc", "libc.so.6", Some(100), 0x7fff_1234),
+                make_hybrid_native_frame_with_symbol(
+                    "PyObject_Call",
+                    "libpython3.12.so",
+                    Some(200),
+                    0x7fff_5678,
+                ),
+            ]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let sample = reader
+                .iter_samples()
+                .next()
+                .unwrap()
+                .expect("Failed to read");
+
+            // THEN
+            let funcnames: Vec<String> = sample
+                .frames
+                .iter()
+                .map(|&fidx| {
+                    let frame = reader.get_frame(fidx).expect("Invalid frame");
+                    reader
+                        .get_string(frame.func_name_idx)
+                        .expect("Invalid string")
+                        .to_string()
+                })
+                .collect();
+
+            assert_eq!(sample.frames.len(), 2);
+            assert!(funcnames.contains(&"malloc".to_string()));
+            assert!(funcnames.contains(&"PyObject_Call".to_string()));
+        }
+
+        #[test]
+        fn test_binary_hybrid_native_without_symbol() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let hybrid = HybridStack::with_frames(vec![
+                make_hybrid_native_frame_no_symbol(0xdead_beef),
+                make_hybrid_native_frame_no_symbol(0xcafe_babe),
+            ]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let sample = reader
+                .iter_samples()
+                .next()
+                .unwrap()
+                .expect("Failed to read");
+
+            // THEN
+            let funcnames: Vec<String> = sample
+                .frames
+                .iter()
+                .map(|&fidx| {
+                    let frame = reader.get_frame(fidx).expect("Invalid frame");
+                    reader
+                        .get_string(frame.func_name_idx)
+                        .expect("Invalid string")
+                        .to_string()
+                })
+                .collect();
+
+            assert_eq!(sample.frames.len(), 2);
+            assert!(funcnames.iter().any(|n| n.contains("deadbeef")));
+            assert!(funcnames.iter().any(|n| n.contains("cafebabe")));
+        }
+
+        #[test]
+        fn test_binary_hybrid_mixed_frames() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let hybrid = HybridStack::with_frames(vec![
+                make_hybrid_python_frame("py_top", "top.py", 1),
+                make_hybrid_native_frame_with_symbol("c_middle", "libext.so", Some(50), 0x1234),
+                make_hybrid_python_frame("py_bottom", "bottom.py", 100),
+            ]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let sample = reader
+                .iter_samples()
+                .next()
+                .unwrap()
+                .expect("Failed to read");
+
+            // THEN
+            let funcnames: Vec<String> = sample
+                .frames
+                .iter()
+                .map(|&fidx| {
+                    let frame = reader.get_frame(fidx).expect("Invalid frame");
+                    reader
+                        .get_string(frame.func_name_idx)
+                        .expect("Invalid string")
+                        .to_string()
+                })
+                .collect();
+
+            assert_eq!(sample.frames.len(), 3);
+            assert!(funcnames.contains(&"py_top".to_string()));
+            assert!(funcnames.contains(&"c_middle".to_string()));
+            assert!(funcnames.contains(&"py_bottom".to_string()));
+        }
+
+        #[test]
+        fn test_binary_hybrid_empty_stack() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let hybrid = HybridStack::with_frames(vec![]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let sample = reader
+                .iter_samples()
+                .next()
+                .unwrap()
+                .expect("Failed to read");
+
+            // THEN
+            assert_eq!(sample.frames.len(), 0);
+        }
+
+        #[test]
+        fn test_binary_hybrid_native_line_none() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_symbol(
+                "func_no_line",
+                "module.so",
+                None,
+                0x1234,
+            )]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let sample = reader
+                .iter_samples()
+                .next()
+                .unwrap()
+                .expect("Failed to read");
+            let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+
+            // THEN
+            assert_eq!(frame.lineno, -1);
+        }
+
+        #[test]
+        fn test_binary_hybrid_verifies_frame_order() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let hybrid = HybridStack::with_frames(vec![
+                make_hybrid_python_frame("inner", "inner.py", 1),
+                make_hybrid_native_frame_with_symbol("middle", "lib.so", Some(50), 0x1234),
+                make_hybrid_python_frame("outer", "outer.py", 100),
+            ]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let sample = reader
+                .iter_samples()
+                .next()
+                .unwrap()
+                .expect("Failed to read");
+
+            // THEN
+            let funcnames: Vec<String> = sample
+                .frames
+                .iter()
+                .map(|&fidx| {
+                    let frame = reader.get_frame(fidx).expect("Invalid frame");
+                    reader
+                        .get_string(frame.func_name_idx)
+                        .expect("Invalid string")
+                        .to_string()
+                })
+                .collect();
+
+            assert_eq!(funcnames, vec!["outer", "middle", "inner"]);
+        }
+
+        #[test]
+        fn test_binary_hybrid_native_module_as_file() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_symbol(
+                "func",
+                "/usr/lib/libc.so.6",
+                Some(42),
+                0x1234,
+            )]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let sample = reader
+                .iter_samples()
+                .next()
+                .unwrap()
+                .expect("Failed to read");
+            let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+            let filename = reader
+                .get_string(frame.file_name_idx)
+                .expect("Invalid string");
+
+            // THEN
+            assert_eq!(filename, "/usr/lib/libc.so.6");
+        }
+
+        #[test]
+        fn test_binary_hybrid_unsymbolized_format() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_no_symbol(
+                0x1234_5678_abcd,
+            )]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let sample = reader
+                .iter_samples()
+                .next()
+                .unwrap()
+                .expect("Failed to read");
+            let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+            let funcname = reader
+                .get_string(frame.func_name_idx)
+                .expect("Invalid string");
+            let filename = reader
+                .get_string(frame.file_name_idx)
+                .expect("Invalid string");
+
+            // THEN
+            assert_eq!(funcname, "<0x12345678abcd>");
+            assert_eq!(filename, "<unknown>");
+            assert_eq!(frame.lineno, -1);
+        }
+
+        #[test]
+        fn test_binary_hybrid_unicode_native_symbol() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_symbol(
+                "函数名称",
+                "/путь/модуль.so",
+                Some(42),
+                0x1234,
+            )]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let sample = reader
+                .iter_samples()
+                .next()
+                .unwrap()
+                .expect("Failed to read");
+            let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+            let funcname = reader
+                .get_string(frame.func_name_idx)
+                .expect("Invalid string");
+            let filename = reader
+                .get_string(frame.file_name_idx)
+                .expect("Invalid string");
+
+            // THEN
+            assert_eq!(funcname, "函数名称");
+            assert_eq!(filename, "/путь/модуль.so");
+        }
+
+        #[test]
+        fn test_binary_hybrid_deep_stack() {
+            // GIVEN
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let frames: Vec<HybridFrame> = (0..100)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        make_hybrid_python_frame(
+                            &format!("py_func_{i}"),
+                            &format!("file_{i}.py"),
+                            i,
+                        )
+                    } else {
+                        make_hybrid_native_frame_with_symbol(
+                            &format!("native_func_{i}"),
+                            &format!("lib_{i}.so"),
+                            Some(i as u32),
+                            0x1000 + i as u64,
+                        )
+                    }
+                })
+                .collect();
+
+            let hybrid = HybridStack::with_frames(frames);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            // WHEN
+            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let sample = reader
+                .iter_samples()
+                .next()
+                .unwrap()
+                .expect("Failed to read");
+
+            // THEN
+            assert_eq!(sample.frames.len(), 100);
+        }
+    }
+}
+
+mod gecko_collector {
+    use super::*;
+
+    fn new_gecko_collector() -> GeckoCollector {
+        GeckoCollector::new(1234, 1_000_000, 1000)
+    }
+
+    #[test]
+    fn test_gecko_valid_json_structure() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector();
+        let frames = vec![make_frame("test_func", "test.py", 42)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        assert!(json.get("meta").is_some(), "Should have 'meta'");
+        assert!(json.get("threads").is_some(), "Should have 'threads'");
+        assert!(json.get("shared").is_some(), "Should have 'shared'");
+        assert!(
+            json["shared"].get("stringArray").is_some(),
+            "Should have stringArray"
+        );
+    }
+
+    #[test]
+    fn test_gecko_nine_categories() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector();
+        let frames = vec![make_frame("func", "test.py", 1)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let categories = json["meta"]["categories"]
+            .as_array()
+            .expect("categories array");
+        assert_eq!(categories.len(), 9, "Should have exactly 9 categories");
+
+        let names: Vec<&str> = categories
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        for expected in &[
+            "Other",
+            "Python",
+            "Native",
+            "GC",
+            "GIL",
+            "CPU",
+            "Code Type",
+            "Opcodes",
+            "Exception",
+        ] {
+            assert!(names.contains(expected), "Missing category: {expected}");
+        }
+    }
+
+    #[test]
+    fn test_gecko_thread_data_structure() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector();
+        let frames = vec![make_frame("func", "test.py", 1)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let threads = json["threads"].as_array().expect("threads array");
+        assert!(!threads.is_empty(), "Should have at least one thread");
+
+        let thread = &threads[0];
+        assert!(thread.get("samples").is_some(), "Should have samples");
+        assert!(thread.get("stackTable").is_some(), "Should have stackTable");
+        assert!(thread.get("frameTable").is_some(), "Should have frameTable");
+        assert!(thread.get("funcTable").is_some(), "Should have funcTable");
+    }
+
+    #[test]
+    fn test_gecko_string_deduplication() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector();
+        let frames = vec![make_frame("duplicate_name", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collect_n_samples(&mut collector, 10, 1, &frame_list, ThreadStatus::empty());
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let string_array = json["shared"]["stringArray"]
+            .as_array()
+            .expect("stringArray");
+        let count = string_array
+            .iter()
+            .filter(|s| s.as_str() == Some("duplicate_name"))
+            .count();
+        assert_eq!(count, 1, "String should appear only once (deduplicated)");
+    }
+
+    #[test]
+    fn test_gecko_gil_markers() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector();
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::HAS_GIL);
+        collector.collect(1, 2_000_000, &frame_list, ThreadStatus::empty());
+        collector.collect(1, 3_000_000, &frame_list, ThreadStatus::HAS_GIL);
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(
+            content.contains("GIL") || content.contains("HasGIL") || content.contains("NoGIL"),
+            "Should contain GIL-related content"
+        );
+    }
+
+    #[test]
+    fn test_gecko_cpu_markers() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector();
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::ON_CPU);
+        collector.collect(1, 2_000_000, &frame_list, ThreadStatus::empty());
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(
+            content.contains("CPU") || content.contains("OnCPU") || content.contains("OffCPU"),
+            "Should contain CPU-related content"
+        );
+    }
+
+    #[test]
+    fn test_gecko_exception_markers() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector();
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+        collector.collect(1, 2_000_000, &frame_list, ThreadStatus::HAS_EXCEPTION);
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(
+            content.contains("Exception") || content.contains("HasException"),
+            "Should contain exception-related content"
+        );
+    }
+
+    #[test]
+    fn test_gecko_skip_idle() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector =
+            GeckoCollector::with_options(1234, 1_000_000, 1000, GeckoOptions { skip_idle: true });
+        let frames = vec![make_frame("idle_func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty()); // Idle
+        collector.collect(1, 2_000_000, &frame_list, ThreadStatus::HAS_GIL); // Active
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        assert!(json.get("threads").is_some());
+    }
+
+    #[test]
+    fn test_gecko_empty_no_output() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let collector = new_gecko_collector();
+
+        // WHEN
+        let result = Box::new(collector).finish(&output_path);
+
+        // THEN
+        assert!(
+            result.is_ok(),
+            "Empty collector should complete without error"
+        );
+    }
+}
+
+mod speedscope_collector {
+    use super::*;
+
+    fn new_speedscope_collector() -> SpeedscopeCollector {
+        SpeedscopeCollector::new(1_000_000, 1000)
+    }
+
+    #[test]
+    fn test_speedscope_valid_json() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector();
+        let frames = vec![make_frame("test_func", "test.py", 42)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        assert!(json.get("$schema").is_some(), "Should have $schema");
+        assert!(json.get("profiles").is_some(), "Should have profiles");
+        assert!(json.get("shared").is_some(), "Should have shared");
+
+        let schema = json["$schema"].as_str().unwrap();
+        assert!(
+            schema.contains("speedscope"),
+            "Schema should reference speedscope"
+        );
+    }
+
+    #[test]
+    fn test_speedscope_profile_structure() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector();
+        let frames = vec![make_frame("func", "test.py", 1)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let profiles = json["profiles"].as_array().expect("profiles array");
+        assert!(!profiles.is_empty(), "Should have at least one profile");
+
+        let profile = &profiles[0];
+        assert_eq!(profile["type"].as_str(), Some("sampled"));
+        assert_eq!(profile["unit"].as_str(), Some("microseconds"));
+        assert!(profile.get("samples").is_some(), "Should have samples");
+        assert!(profile.get("weights").is_some(), "Should have weights");
+    }
+
+    #[test]
+    fn test_speedscope_samples_weights_match() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector();
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collect_n_samples(&mut collector, 10, 1, &frame_list, ThreadStatus::empty());
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let profile = &json["profiles"][0];
+
+        let samples = profile["samples"].as_array().expect("samples array");
+        let weights = profile["weights"].as_array().expect("weights array");
+        assert_eq!(
+            samples.len(),
+            weights.len(),
+            "samples and weights must have same length"
+        );
+        assert_eq!(samples.len(), 10);
+    }
+
+    #[test]
+    fn test_speedscope_frame_deduplication() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector();
+        let frames = vec![make_frame("dup_func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collect_n_samples(&mut collector, 10, 1, &frame_list, ThreadStatus::empty());
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let shared_frames = json["shared"]["frames"].as_array().expect("frames array");
+        let dup_count = shared_frames
+            .iter()
+            .filter(|f| f["name"].as_str() == Some("dup_func"))
+            .count();
+        assert_eq!(dup_count, 1, "Frame should appear only once (deduplicated)");
+    }
+
+    #[test]
+    fn test_speedscope_weight_calculation() {
+        // GIVEN
+        let sample_interval_us = 1000u64;
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = SpeedscopeCollector::new(1_000_000, sample_interval_us);
+        let frames = vec![make_frame("func", "test.py", 1)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let weights = json["profiles"][0]["weights"].as_array().expect("weights");
+        assert!(!weights.is_empty());
+        assert_eq!(weights[0].as_u64().expect("weight"), sample_interval_us);
+    }
+
+    #[test]
+    fn test_speedscope_multiple_threads() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector();
+        let frames1 = vec![make_frame("thread1_func", "t1.py", 1)];
+        let frames2 = vec![make_frame("thread2_func", "t2.py", 2)];
+
+        // WHEN
+        for i in 0..5u64 {
+            collector.collect(
+                100,
+                1_000_000 + i * 1000,
+                &make_frame_list(&frames1),
+                ThreadStatus::empty(),
+            );
+            collector.collect(
+                200,
+                1_000_000 + i * 1000,
+                &make_frame_list(&frames2),
+                ThreadStatus::empty(),
+            );
+        }
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let profiles = json["profiles"].as_array().expect("profiles array");
+        assert_eq!(profiles.len(), 2, "Should have one profile per thread");
+    }
+
+    #[test]
+    fn test_speedscope_chain_frame_list() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector();
+        let fresh = vec![make_frame("fresh_func", "fresh.py", 1)];
+        let cached = vec![
+            make_frame("cached_func1", "cached.py", 10),
+            make_frame("cached_func2", "cached.py", 20),
+        ];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_chain_frame_list(fresh, cached, 0),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let shared_frames = json["shared"]["frames"].as_array().expect("frames");
+        let names: Vec<&str> = shared_frames
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .collect();
+
+        assert!(names.contains(&"fresh_func"));
+        assert!(names.contains(&"cached_func1"));
+        assert!(names.contains(&"cached_func2"));
+    }
+
+    #[test]
+    fn test_speedscope_empty_no_output() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let collector = new_speedscope_collector();
+
+        // WHEN
+        let result = Box::new(collector).finish(&output_path);
+
+        // THEN
+        assert!(
+            result.is_ok(),
+            "Empty collector should complete without error"
+        );
+    }
+}

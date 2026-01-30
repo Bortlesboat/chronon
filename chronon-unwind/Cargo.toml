@@ -1,0 +1,50 @@
+[package]
+name = "chronon-unwind"
+version = "0.1.0"
+edition = "2021"
+description = "Unified Python + Native + Hybrid stack unwinding for chronon profiler"
+license = "MIT"
+repository = "https://github.com/pablogsal/chronon"
+readme = "../README.md"
+keywords = ["profiler", "python", "unwinding", "stack"]
+categories = ["development-tools::profiling"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# Required workspace crates
+chronon-native-engine = { path = "../chronon-native-engine" }
+chronon-process = { path = "../chronon-process" }
+chronon-python-engine = { path = "../chronon-python-engine" }
+chronon-suspend = { path = "../chronon-suspend" }
+
+# Core dependencies
+libc = "0.2"
+tracing = "0.1"
+bitflags = "2.4"
+goblin = "0.9"
+object = { version = "0.37", default-features = false, features = ["std", "read_core", "elf", "macho", "unaligned"] }
+memmap2 = "0.9"
+bytemuck = { version = "1.14", features = ["derive"] }
+rustc-hash = "2.1"
+memchr = "2.7"
+smallvec = { version = "1.13", features = ["const_generics"] }
+thiserror = "1.0"
+nix = { version = "0.29", features = ["process", "ptrace", "fs", "mman", "uio"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.4"
+core-foundation = "0.10"
+
+# Native stack unwinding dependencies (Linux and macOS)
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+framehop = { version = "0.13", optional = true }
+
+[features]
+default = ["native"]
+native = ["framehop"]
+debuginfod = ["chronon-native-engine/debuginfod"]
+# Expose internal APIs for advanced use cases (e.g., debugging, custom profilers).
+# These APIs are not covered by semver guarantees and may change without notice.
+internal = []

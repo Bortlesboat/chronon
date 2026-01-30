@@ -1,0 +1,983 @@
+//! Remote process unwinder implementation.
+
+use crate::cache::{CodeObjectCache, FrameCache, FrameCacheConfig, TLBCCache};
+use crate::{Process, ProcessMemory};
+use chronon_process::capture::ThreadCapture;
+use chronon_process::{Error, RemoteAddress, Result};
+use chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE;
+use chronon_python_engine::offsets::PyDebugOffsets;
+use chronon_python_engine::ProfilingMode;
+use chronon_python_engine::PythonRuntime;
+use chronon_python_engine::{InterpreterStateAddr, ThreadStateAddr};
+use std::marker::PhantomData;
+
+use super::config::{UnwinderConfig, UnwinderStats};
+use super::NoNativeCapture;
+
+/// Typestate marker for uninitialized unwinder.
+pub enum Uninitialized {}
+
+/// Typestate marker for initialized unwinder.
+///
+/// An unwinder in this state has had `init()` called and is ready
+/// for stack trace collection via `get_stack_trace()` and related methods.
+pub enum Initialized {}
+
+/// Marker trait for typestates that represent controller lifecycle.
+pub trait ControllerState {}
+
+impl ControllerState for Uninitialized {}
+impl ControllerState for Initialized {}
+
+/// Typestate markers for native unwinder availability.
+pub enum NativeDisabled {}
+pub enum NativeEnabled {}
+
+/// Marker trait for native unwinder state.
+pub trait NativeState {
+    type Storage;
+
+    fn as_ref(storage: &Self::Storage) -> Option<&crate::native::NativeUnwinder>;
+    fn as_mut(storage: &mut Self::Storage) -> Option<&mut crate::native::NativeUnwinder>;
+}
+
+impl NativeState for NativeDisabled {
+    type Storage = Option<crate::native::NativeUnwinder>;
+
+    fn as_ref(storage: &Self::Storage) -> Option<&crate::native::NativeUnwinder> {
+        storage.as_ref()
+    }
+
+    fn as_mut(storage: &mut Self::Storage) -> Option<&mut crate::native::NativeUnwinder> {
+        storage.as_mut()
+    }
+}
+
+impl NativeState for NativeEnabled {
+    type Storage = crate::native::NativeUnwinder;
+
+    fn as_ref(storage: &Self::Storage) -> Option<&crate::native::NativeUnwinder> {
+        Some(storage)
+    }
+
+    fn as_mut(storage: &mut Self::Storage) -> Option<&mut crate::native::NativeUnwinder> {
+        Some(storage)
+    }
+}
+
+/// Remote process unwinder, generic over memory access and thread capture.
+///
+/// - `P: ProcessMemory` - How to read/write process memory (live process, core file, mock)
+/// - `C: ThreadCapture` - How to capture thread state for native unwinding
+/// - `S: ControllerState` - Whether the process controller is initialized
+/// - `N: NativeState` - Whether the native unwinder is available
+pub struct RemoteUnwinder<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState = Uninitialized,
+    N: NativeState = NativeDisabled,
+> {
+    pub(crate) handle: P,
+    pub(crate) runtime_start_address: RemoteAddress,
+    pub(crate) debug_offsets: PyDebugOffsets,
+    pub(crate) interpreter_addr: InterpreterStateAddr,
+    pub(crate) tstate_addr: ThreadStateAddr,
+
+    frame_cache: Option<FrameCache>,
+    code_object_cache: CodeObjectCache,
+
+    pub(crate) seen_thread_ids: Vec<u64>,
+
+    pub(crate) runtime: PythonRuntime,
+
+    pub(crate) tlbc_generation: u32,
+    tlbc_cache: Option<TLBCCache>,
+
+    pub(crate) profiling_config: super::config::ProfilingConfig,
+    pub(crate) native_config: super::config::NativeUnwindConfig,
+    pub(crate) python_config: super::config::PythonUnwindConfig,
+    pub(crate) debug_config: super::config::DebugConfig,
+
+    pub(crate) stats: UnwinderStats,
+
+    #[cfg(target_os = "macos")]
+    pub(crate) thread_id_offset: u64,
+
+    pub(crate) native_capture: Option<C>,
+
+    native_unwinder: N::Storage,
+    pub(crate) hybrid_buf: Vec<crate::native::HybridFrame>,
+
+    pub(crate) native_sample_count: u64,
+
+    /// Process controller for seize-once thread management
+    pub(crate) process_controller: Option<chronon_suspend::ProcessController>,
+
+    /// `r_debug` reader for library change detection (Linux only)
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    r_debug_reader:
+        Option<crate::native::r_debug::RDebugReader<chronon_process::process::linux::LinuxProcess>>,
+
+    _state: PhantomData<(S, N)>,
+}
+
+pub(crate) struct UnwinderBuilder {
+    handle: Process,
+    runtime_start_address: RemoteAddress,
+    debug_offsets: PyDebugOffsets,
+    interpreter_addr: InterpreterStateAddr,
+    runtime: PythonRuntime,
+    mode: ProfilingMode,
+}
+
+impl UnwinderBuilder {
+    pub fn build(self) -> RemoteUnwinder<Process, NoNativeCapture, Uninitialized, NativeDisabled> {
+        self.build_with_capture(None)
+    }
+
+    pub fn build_with_capture<C: ThreadCapture>(
+        self,
+        capture: Option<C>,
+    ) -> RemoteUnwinder<Process, C, Uninitialized, NativeDisabled> {
+        let native_enabled = capture.is_some();
+        RemoteUnwinder {
+            handle: self.handle,
+            runtime_start_address: self.runtime_start_address,
+            debug_offsets: self.debug_offsets,
+            interpreter_addr: self.interpreter_addr,
+            tstate_addr: ThreadStateAddr::NULL,
+            frame_cache: None,
+            code_object_cache: CodeObjectCache::new(),
+            seen_thread_ids: Vec::new(),
+            runtime: self.runtime,
+            tlbc_generation: 0,
+            tlbc_cache: if self.runtime.is_free_threaded() {
+                Some(TLBCCache::new())
+            } else {
+                None
+            },
+            profiling_config: super::config::ProfilingConfig {
+                mode: self.mode,
+                ..Default::default()
+            },
+            native_config: super::config::NativeUnwindConfig {
+                enabled: native_enabled,
+                ..Default::default()
+            },
+            python_config: super::config::PythonUnwindConfig::default(),
+            debug_config: super::config::DebugConfig::default(),
+            stats: UnwinderStats::default(),
+            #[cfg(target_os = "macos")]
+            thread_id_offset: 0,
+            native_capture: capture,
+            native_unwinder: None,
+            hybrid_buf: if native_enabled {
+                Vec::with_capacity(128)
+            } else {
+                Vec::new()
+            },
+            native_sample_count: 0,
+            process_controller: None,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            r_debug_reader: None,
+            _state: PhantomData,
+        }
+    }
+
+    /// Build with native unwinding enabled.
+    pub fn build_with_native<C: ThreadCapture>(
+        self,
+        capture: C,
+        native_unwinder: crate::native::NativeUnwinder,
+    ) -> RemoteUnwinder<Process, C, Uninitialized, NativeEnabled> {
+        RemoteUnwinder {
+            handle: self.handle,
+            runtime_start_address: self.runtime_start_address,
+            debug_offsets: self.debug_offsets,
+            interpreter_addr: self.interpreter_addr,
+            tstate_addr: ThreadStateAddr::NULL,
+            frame_cache: None,
+            code_object_cache: CodeObjectCache::new(),
+            seen_thread_ids: Vec::new(),
+            runtime: self.runtime,
+            tlbc_generation: 0,
+            tlbc_cache: if self.runtime.is_free_threaded() {
+                Some(TLBCCache::new())
+            } else {
+                None
+            },
+            profiling_config: super::config::ProfilingConfig {
+                mode: self.mode,
+                ..Default::default()
+            },
+            native_config: super::config::NativeUnwindConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            python_config: super::config::PythonUnwindConfig::default(),
+            debug_config: super::config::DebugConfig::default(),
+            stats: UnwinderStats::default(),
+            #[cfg(target_os = "macos")]
+            thread_id_offset: 0,
+            native_capture: Some(capture),
+            native_unwinder,
+            hybrid_buf: Vec::with_capacity(128),
+            native_sample_count: 0,
+            process_controller: None,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            r_debug_reader: None,
+            _state: PhantomData,
+        }
+    }
+
+    #[tracing::instrument(name = "attach_process", level = "info", fields(pid = %pid))]
+    pub fn from_pid(pid: libc::pid_t) -> Result<Self> {
+        use crate::python::runtime::search::get_py_runtime_address;
+
+        let runtime_start_address_raw = get_py_runtime_address(pid)?;
+        if runtime_start_address_raw == 0 {
+            return Err(Error::NotPython(format!(
+                "Failed to locate PyRuntime address for PID {pid}"
+            )));
+        }
+        let runtime_start_address = RemoteAddress::new(runtime_start_address_raw);
+
+        let process = crate::attach(pid)?;
+
+        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)?;
+
+        // CPython offset values fit in usize on 64-bit platforms
+        let interpreter_addr_raw = process.read_ptr(
+            runtime_start_address + debug_offsets.runtime_state.interpreters_head as usize,
+        )?;
+
+        if interpreter_addr_raw.is_null() {
+            return Err(Error::RuntimeError(
+                "No interpreter state found".to_string(),
+            ));
+        }
+
+        let interpreter_addr = InterpreterStateAddr::new(interpreter_addr_raw.as_usize());
+        let runtime = PythonRuntime::from_debug_offsets(&debug_offsets);
+
+        Ok(UnwinderBuilder {
+            handle: process,
+            runtime_start_address,
+            debug_offsets,
+            interpreter_addr,
+            runtime,
+            mode: ProfilingMode::Wall,
+        })
+    }
+}
+
+/// Try to discover debug offsets from a process.
+/// First tries offset 0 (standard 3.13+), then offset 72 (patched 3.12 fork).
+/// Validates that buffer sizes are sufficient after parsing.
+#[tracing::instrument(name = "Discover Python debug offsets", level = "debug", skip(process), fields(runtime_addr = %format!("0x{:x}", runtime_start_address.as_usize())))]
+fn discover_debug_offsets<P: crate::ProcessMemory>(
+    process: &P,
+    runtime_start_address: RemoteAddress,
+) -> Result<chronon_python_engine::offsets::PyDebugOffsets> {
+    use chronon_python_engine::offsets::{
+        v312::PyDebugOffsets312, validate_buffer_sizes, PyDebugOffsetsHeader,
+        PY312_DEBUG_OFFSETS_OFFSET,
+    };
+
+    // Try standard location (offset 0)
+    let header_size = std::mem::size_of::<PyDebugOffsetsHeader>();
+    let header_data = process.read_memory(runtime_start_address, header_size)?;
+    let header: &PyDebugOffsetsHeader = bytemuck::from_bytes(&header_data);
+
+    if header.validate_cookie() {
+        // Standard Python 3.13+
+        let minor = header.minor_version();
+        let full_size = chronon_python_engine::offsets::debug_offsets_size_for_version(minor);
+        let data = process.read_memory(runtime_start_address, full_size)?;
+        let offsets =
+            chronon_python_engine::offsets::parse_debug_offsets(&data).ok_or_else(|| {
+                Error::NotPython(format!(
+                    "Failed to parse debug offsets for Python 3.{minor}"
+                ))
+            })?;
+
+        // Validate buffer sizes fit the actual Python object sizes
+        validate_buffer_sizes(&offsets).map_err(|e| Error::InvalidData(e.to_string()))?;
+
+        return Ok(offsets);
+    }
+
+    // Try patched 3.12 fork (debug_offsets at offset 72)
+    let adjusted_address = runtime_start_address + PY312_DEBUG_OFFSETS_OFFSET;
+    let data = process.read_memory(adjusted_address, std::mem::size_of::<PyDebugOffsets312>())?;
+
+    let offsets =
+        chronon_python_engine::offsets::parse_debug_offsets_312(&data).ok_or_else(|| {
+            Error::NotPython(
+                "Invalid debug offsets cookie - target may not be a Python process".to_string(),
+            )
+        })?;
+
+    // Validate buffer sizes fit the actual Python object sizes
+    validate_buffer_sizes(&offsets).map_err(|e| Error::InvalidData(e.to_string()))?;
+
+    Ok(offsets)
+}
+
+impl RemoteUnwinder<Process, NoNativeCapture, Uninitialized, NativeDisabled> {
+    /// Create a new unwinder for Python-only stack traces (no native frames).
+    ///
+    /// For native stack unwinding, use [`HybridUnwinder::attach`] instead.
+    ///
+    /// # Errors
+    /// Returns an error if the process cannot be attached to or the Python runtime cannot be found.
+    pub fn new(pid: libc::pid_t) -> Result<Self> {
+        Ok(UnwinderBuilder::from_pid(pid)?.build())
+    }
+
+    /// Create a new unwinder with configuration for Python-only stack traces.
+    ///
+    /// For native stack unwinding, use [`HybridUnwinder::attach_with_config`] instead.
+    ///
+    /// # Errors
+    /// Returns an error if the process cannot be attached to or the Python runtime cannot be found.
+    pub fn with_config(pid: libc::pid_t, config: UnwinderConfig) -> Result<Self> {
+        let mut unwinder = Self::new(pid)?;
+        unwinder.apply_config(config);
+        Ok(unwinder)
+    }
+
+    /// Create an unwinder from a core file (Python-only, no native frames).
+    ///
+    /// # Errors
+    /// Returns an error if the core file cannot be opened or the Python runtime cannot be found.
+    #[cfg(target_os = "linux")]
+    pub fn from_core_file(
+        path: &std::path::Path,
+        lib_method: chronon_process::process::corefile::LibDiscoveryMethod,
+    ) -> Result<Self> {
+        use crate::python::runtime::search::get_py_runtime_address_from_core;
+        use chronon_process::process::corefile::CoreFileProcess;
+
+        let core = CoreFileProcess::open(path, lib_method)?;
+
+        let runtime_start_address_raw = get_py_runtime_address_from_core(&core)?;
+        let runtime_start_address = RemoteAddress::new(runtime_start_address_raw);
+
+        let process = Process::CoreFile(core);
+
+        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)?;
+
+        // CPython offset values fit in usize on 64-bit platforms
+        let interpreter_addr_raw = process.read_ptr(
+            runtime_start_address + debug_offsets.runtime_state.interpreters_head as usize,
+        )?;
+
+        if interpreter_addr_raw.is_null() {
+            return Err(Error::RuntimeError(
+                "No interpreter state found in core file".to_string(),
+            ));
+        }
+
+        let interpreter_addr = InterpreterStateAddr::new(interpreter_addr_raw.as_usize());
+        let runtime = PythonRuntime::from_debug_offsets(&debug_offsets);
+
+        Ok(UnwinderBuilder {
+            handle: process,
+            runtime_start_address,
+            debug_offsets,
+            interpreter_addr,
+            runtime,
+            mode: ProfilingMode::All,
+        }
+        .build())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub type CoreFileUnwinder =
+    RemoteUnwinder<Process, crate::native::CoreFileCapture<Process>, Uninitialized, NativeDisabled>;
+
+/// Core file unwinder with native unwinding enabled.
+#[cfg(target_os = "linux")]
+pub type HybridCoreFileUnwinder =
+    RemoteUnwinder<Process, crate::native::CoreFileCapture<Process>, Uninitialized, NativeEnabled>;
+
+#[cfg(target_os = "linux")]
+impl CoreFileUnwinder {
+    /// Create an unwinder from a core file with native frame support.
+    ///
+    /// # Errors
+    /// Returns an error if the core file cannot be opened or the Python runtime cannot be found.
+    pub fn from_core_file_with_native(
+        path: &std::path::Path,
+        lib_method: chronon_process::process::corefile::LibDiscoveryMethod,
+    ) -> Result<Self> {
+        use crate::native::CoreFileCapture;
+        use crate::python::runtime::search::get_py_runtime_address_from_core;
+        use chronon_process::process::corefile::CoreFileProcess;
+
+        let core = CoreFileProcess::open(path, lib_method)?;
+
+        let thread_states = match core.parse_thread_states() {
+            Ok(states) => {
+                crate::debug_log!(
+                    "Core thread states parsed",
+                    "from_core_file_with_native: Parsed {} thread states from NT_PRSTATUS",
+                    states.len()
+                );
+                states
+            }
+            Err(e) => {
+                crate::debug_log!(
+                    "Core thread parse failed",
+                    "from_core_file_with_native: Failed to parse thread states: {}",
+                    e
+                );
+                Vec::new()
+            }
+        };
+
+        let runtime_start_address_raw = get_py_runtime_address_from_core(&core)?;
+        let runtime_start_address = RemoteAddress::new(runtime_start_address_raw);
+
+        let process = Process::CoreFile(core);
+
+        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)?;
+
+        // CPython offset values fit in usize on 64-bit platforms
+        let interpreter_addr_raw = process.read_ptr(
+            runtime_start_address + debug_offsets.runtime_state.interpreters_head as usize,
+        )?;
+
+        if interpreter_addr_raw.is_null() {
+            return Err(Error::RuntimeError(
+                "No interpreter state found in core file".to_string(),
+            ));
+        }
+
+        let interpreter_addr = InterpreterStateAddr::new(interpreter_addr_raw.as_usize());
+        let runtime = PythonRuntime::from_debug_offsets(&debug_offsets);
+
+        let capture = CoreFileCapture::new(thread_states, process.clone());
+
+        Ok(RemoteUnwinder {
+            handle: process,
+            runtime_start_address,
+            debug_offsets,
+            interpreter_addr,
+            tstate_addr: ThreadStateAddr::NULL,
+            frame_cache: None,
+            code_object_cache: CodeObjectCache::new(),
+            seen_thread_ids: Vec::new(),
+            runtime,
+            tlbc_generation: 0,
+            tlbc_cache: if runtime.is_free_threaded() {
+                Some(TLBCCache::new())
+            } else {
+                None
+            },
+            profiling_config: super::config::ProfilingConfig {
+                mode: ProfilingMode::All,
+                ..Default::default()
+            },
+            native_config: super::config::NativeUnwindConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            python_config: super::config::PythonUnwindConfig::default(),
+            debug_config: super::config::DebugConfig::default(),
+            stats: UnwinderStats::default(),
+            native_capture: Some(capture),
+            native_unwinder: None,
+            hybrid_buf: Vec::with_capacity(128),
+            native_sample_count: 0,
+            #[cfg(target_os = "linux")]
+            process_controller: None,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            r_debug_reader: None,
+            _state: PhantomData,
+        })
+    }
+
+    /// Initialize the native unwinder for core file analysis.
+    ///
+    /// Consumes self and returns an unwinder with native support enabled.
+    ///
+    /// # Errors
+    /// Returns an error if the native unwinder cannot be created from the core file's shared libraries.
+    pub fn into_native(
+        self,
+    ) -> Result<
+        RemoteUnwinder<
+            Process,
+            crate::native::CoreFileCapture<Process>,
+            Uninitialized,
+            NativeEnabled,
+        >,
+    > {
+        use crate::native::NativeUnwinder;
+
+        let shared_libs = match &self.handle {
+            Process::CoreFile(core) => core.shared_libs(),
+            _ => return Err(Error::RuntimeError("Not a core file process".to_string())),
+        };
+
+        let native_config = crate::native::NativeConfig {
+            stack_size: u32::try_from(self.native_config.stack_size).unwrap_or(u32::MAX),
+            symbolize: self.native_config.symbolize,
+            inline_frames: true,
+            max_frames: 1024,
+        };
+        let native_unwinder = NativeUnwinder::for_core_file(shared_libs, native_config)?;
+
+        Ok(RemoteUnwinder {
+            handle: self.handle,
+            runtime_start_address: self.runtime_start_address,
+            debug_offsets: self.debug_offsets,
+            interpreter_addr: self.interpreter_addr,
+            tstate_addr: self.tstate_addr,
+            frame_cache: self.frame_cache,
+            code_object_cache: self.code_object_cache,
+            seen_thread_ids: self.seen_thread_ids,
+            runtime: self.runtime,
+            tlbc_generation: self.tlbc_generation,
+            tlbc_cache: self.tlbc_cache,
+            profiling_config: self.profiling_config,
+            native_config: self.native_config,
+            python_config: self.python_config,
+            debug_config: self.debug_config,
+            stats: self.stats,
+            native_capture: self.native_capture,
+            native_unwinder,
+            hybrid_buf: if self.hybrid_buf.is_empty() {
+                Vec::with_capacity(128)
+            } else {
+                self.hybrid_buf
+            },
+            native_sample_count: self.native_sample_count,
+            #[cfg(target_os = "linux")]
+            process_controller: self.process_controller,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            r_debug_reader: self.r_debug_reader,
+            _state: PhantomData,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub type HybridUnwinder =
+    RemoteUnwinder<Process, crate::native::LinuxLiveCapture, Uninitialized, NativeEnabled>;
+
+#[cfg(target_os = "macos")]
+pub type HybridUnwinder =
+    RemoteUnwinder<Process, crate::native::MacOSLiveCapture, Uninitialized, NativeEnabled>;
+
+/// Initialized live unwinder with native stack support (Linux).
+#[cfg(target_os = "linux")]
+pub type InitializedHybridUnwinder =
+    RemoteUnwinder<Process, crate::native::LinuxLiveCapture, Initialized, NativeEnabled>;
+
+/// Initialized live unwinder with native stack support (macOS).
+#[cfg(target_os = "macos")]
+pub type InitializedHybridUnwinder =
+    RemoteUnwinder<Process, crate::native::MacOSLiveCapture, Initialized, NativeEnabled>;
+
+/// Initialized Python-only unwinder (no native frames).
+pub type InitializedPythonUnwinder =
+    RemoteUnwinder<Process, NoNativeCapture, Initialized, NativeDisabled>;
+
+/// Initialized core file unwinder (no native frames).
+#[cfg(target_os = "linux")]
+pub type InitializedCoreFileUnwinder =
+    RemoteUnwinder<Process, crate::native::CoreFileCapture<Process>, Initialized, NativeDisabled>;
+
+/// Initialized core file unwinder with native unwinding enabled.
+#[cfg(target_os = "linux")]
+pub type InitializedHybridCoreFileUnwinder =
+    RemoteUnwinder<Process, crate::native::CoreFileCapture<Process>, Initialized, NativeEnabled>;
+
+impl HybridUnwinder {
+    /// Attach to a process for unwinding with native frame support.
+    ///
+    /// # Errors
+    /// Returns an error if the process cannot be attached to or the Python runtime cannot be found.
+    #[cfg(target_os = "linux")]
+    pub fn attach(pid: libc::pid_t) -> Result<Self> {
+        use crate::native::{LinuxLiveCapture, NativeUnwinder};
+
+        let builder = UnwinderBuilder::from_pid(pid)?;
+        let capture = LinuxLiveCapture::new(pid, DEFAULT_NATIVE_STACK_SIZE);
+        let mut native_unwinder = NativeUnwinder::new(pid, crate::native::NativeConfig::default())?;
+        let _ = native_unwinder.refresh_modules();
+        Ok(builder.build_with_native(capture, native_unwinder))
+    }
+
+    /// Attach to a process for unwinding with native frame support.
+    ///
+    /// # Errors
+    /// Returns an error if the process cannot be attached to or the Python runtime cannot be found.
+    #[cfg(target_os = "macos")]
+    pub fn attach(pid: libc::pid_t) -> Result<Self> {
+        use crate::native::{MacOSLiveCapture, NativeUnwinder};
+
+        let builder = UnwinderBuilder::from_pid(pid)?;
+        let task = builder.handle.task();
+        let capture = MacOSLiveCapture::new(task, DEFAULT_NATIVE_STACK_SIZE);
+        let mut native_unwinder =
+            NativeUnwinder::new(pid, task, crate::native::NativeConfig::default())?;
+        let _ = native_unwinder.refresh_modules();
+        Ok(builder.build_with_native(capture, native_unwinder))
+    }
+
+    /// Attach to a process with configuration.
+    ///
+    /// # Errors
+    /// Returns an error if the process cannot be attached to or the Python runtime cannot be found.
+    pub fn attach_with_config(pid: libc::pid_t, config: UnwinderConfig) -> Result<Self> {
+        let mut unwinder = Self::attach(pid)?;
+        unwinder.apply_config(config);
+        Ok(unwinder)
+    }
+}
+
+impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
+    RemoteUnwinder<P, C, S, N>
+{
+    /// Get a reference to the native unwinder, if available.
+    pub fn native_unwinder_opt(&self) -> Option<&crate::native::NativeUnwinder> {
+        N::as_ref(&self.native_unwinder)
+    }
+
+    /// Get a mutable reference to the native unwinder, if available.
+    pub fn native_unwinder_opt_mut(&mut self) -> Option<&mut crate::native::NativeUnwinder> {
+        N::as_mut(&mut self.native_unwinder)
+    }
+
+    /// Get the names of all loaded native modules.
+    #[must_use]
+    pub fn loaded_module_names_opt(&self) -> Option<Vec<String>> {
+        N::as_ref(&self.native_unwinder).map(crate::native::NativeUnwinder::loaded_module_names)
+    }
+
+    pub fn apply_config(&mut self, config: UnwinderConfig) {
+        self.profiling_config = config.profiling;
+        self.native_config = config.native;
+        self.python_config = config.python;
+        self.debug_config = config.debug;
+
+        // Warn if native mode is enabled but no capture mechanism is available.
+        // This typically means the user should use HybridUnwinder instead of RemoteUnwinder.
+        if config.native.enabled && self.native_capture.is_none() {
+            tracing::warn!(
+                name: "Thread unwind failed",
+                "Native mode enabled but no thread capture mechanism available. \
+                 Native stack unwinding will not work. Use HybridUnwinder::attach() \
+                 instead of RemoteUnwinder::new() for native mode support."
+            );
+        }
+
+        if config.python.cache_frames && self.frame_cache.is_none() {
+            self.frame_cache = Some(FrameCache::new(FrameCacheConfig::default()));
+        } else if !config.python.cache_frames {
+            self.frame_cache = None;
+        }
+    }
+
+    pub fn config(&self) -> UnwinderConfig {
+        UnwinderConfig {
+            profiling: self.profiling_config,
+            native: self.native_config,
+            python: super::config::PythonUnwindConfig {
+                cache_frames: self.frame_cache.is_some(),
+                ..self.python_config
+            },
+            debug: self.debug_config,
+        }
+    }
+
+    /// Refresh native modules if needed (polling-based).
+    pub fn maybe_refresh_native_modules(&mut self) {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            if let Some(unwinder) = N::as_mut(&mut self.native_unwinder) {
+                if unwinder.check_and_refresh_modules(self.r_debug_reader.as_ref()) {
+                    tracing::debug!("Library change detected via r_debug polling");
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(unwinder) = N::as_mut(&mut self.native_unwinder) {
+            if unwinder.check_and_refresh_modules() {
+                tracing::debug!("Library change detected via dyld timestamp polling");
+            }
+        }
+    }
+
+    pub(crate) fn process_controller_mut(
+        &mut self,
+    ) -> Option<&mut chronon_suspend::ProcessController> {
+        self.process_controller.as_mut()
+    }
+
+    /// Initialize process controller (Linux only).
+    #[cfg(target_os = "linux")]
+    pub(super) fn init_process_controller(&mut self, pid: i32) {
+        use chronon_suspend::ProcessController;
+
+        let mut controller = ProcessController::new(pid);
+
+        // Seize all threads
+        if let Err(e) = controller.seize_all_threads() {
+            tracing::debug!("Failed to seize threads: {:?}", e);
+        }
+
+        // Create r_debug reader for polling-based library change detection
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            if let Ok(process) = chronon_process::process::linux::LinuxProcess::new(pid) {
+                self.r_debug_reader = crate::native::r_debug::RDebugReader::new(pid, process);
+                if self.r_debug_reader.is_some() {
+                    tracing::debug!("r_debug reader initialized for library change detection");
+                }
+            }
+        }
+
+        self.process_controller = Some(controller);
+    }
+
+    /// Initialize process controller (macOS only).
+    #[cfg(target_os = "macos")]
+    pub(super) fn init_process_controller(&mut self, pid: i32, task: mach2::port::mach_port_t) {
+        let mut controller = chronon_suspend::ProcessController::new(pid, task);
+
+        // Seize all threads
+        if let Err(e) = controller.seize_all_threads() {
+            tracing::warn!("Failed to seize threads: {:?}", e);
+        }
+
+        self.process_controller = Some(controller);
+    }
+
+    pub fn is_frame_cache_enabled(&self) -> bool {
+        // Frame cache requires last_profiled_frame offset (only available in 3.15+)
+        self.frame_cache.is_some() && self.debug_offsets.thread_state.last_profiled_frame != 0
+    }
+
+    pub fn enable_frame_cache(&mut self) {
+        if self.frame_cache.is_none() {
+            self.frame_cache = Some(FrameCache::new(FrameCacheConfig::default()));
+        }
+    }
+
+    pub fn enable_frame_cache_with_config(&mut self, config: FrameCacheConfig) {
+        self.frame_cache = Some(FrameCache::new(config));
+    }
+
+    pub fn disable_frame_cache(&mut self) {
+        self.frame_cache = None;
+    }
+
+    pub fn frame_cache(&self) -> Option<&FrameCache> {
+        self.frame_cache.as_ref()
+    }
+
+    pub fn frame_cache_mut(&mut self) -> Option<&mut FrameCache> {
+        self.frame_cache.as_mut()
+    }
+
+    pub fn code_object_cache(&self) -> &CodeObjectCache {
+        &self.code_object_cache
+    }
+
+    #[must_use]
+    pub fn debug_offsets(&self) -> &PyDebugOffsets {
+        &self.debug_offsets
+    }
+
+    #[must_use]
+    pub fn pid(&self) -> i32 {
+        self.handle.pid()
+    }
+
+    /// Get the Python version of the attached process.
+    ///
+    /// Returns (major, minor, micro) version tuple.
+    // Python version numbers fit in u8
+    #[inline]
+    pub fn python_version(&self) -> (u8, u8, u8) {
+        (
+            self.debug_offsets.major_version() as u8,
+            self.debug_offsets.minor_version() as u8,
+            self.debug_offsets.micro_version() as u8,
+        )
+    }
+
+    pub fn code_object_cache_mut(&mut self) -> &mut CodeObjectCache {
+        &mut self.code_object_cache
+    }
+
+    pub fn is_free_threaded(&self) -> bool {
+        self.runtime.is_free_threaded()
+    }
+
+    pub fn tlbc_cache(&self) -> Option<&TLBCCache> {
+        self.tlbc_cache.as_ref()
+    }
+
+    /// Convert this unwinder to a different controller state.
+    ///
+    /// This is an internal helper for state transitions (e.g., `init()`).
+    pub(super) fn into_state<S2: ControllerState>(self) -> RemoteUnwinder<P, C, S2, N> {
+        RemoteUnwinder {
+            handle: self.handle,
+            runtime_start_address: self.runtime_start_address,
+            debug_offsets: self.debug_offsets,
+            interpreter_addr: self.interpreter_addr,
+            tstate_addr: self.tstate_addr,
+            frame_cache: self.frame_cache,
+            code_object_cache: self.code_object_cache,
+            seen_thread_ids: self.seen_thread_ids,
+            runtime: self.runtime,
+            tlbc_generation: self.tlbc_generation,
+            tlbc_cache: self.tlbc_cache,
+            profiling_config: self.profiling_config,
+            native_config: self.native_config,
+            python_config: self.python_config,
+            debug_config: self.debug_config,
+            stats: self.stats,
+            #[cfg(target_os = "macos")]
+            thread_id_offset: self.thread_id_offset,
+            native_capture: self.native_capture,
+            native_unwinder: self.native_unwinder,
+            hybrid_buf: self.hybrid_buf,
+            native_sample_count: self.native_sample_count,
+            process_controller: self.process_controller,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            r_debug_reader: self.r_debug_reader,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn tlbc_cache_mut(&mut self) -> Option<&mut TLBCCache> {
+        self.tlbc_cache.as_mut()
+    }
+
+    pub fn clear_all_caches(&mut self) {
+        if let Some(cache) = self.frame_cache.as_mut() {
+            cache.clear();
+        }
+        self.code_object_cache.clear();
+        if let Some(cache) = self.tlbc_cache.as_mut() {
+            cache.clear();
+        }
+    }
+
+    pub fn check_tlbc_generation(&mut self, new_generation: u32) -> bool {
+        if let Some(cache) = self.tlbc_cache.as_mut() {
+            if cache.check_generation(new_generation) {
+                self.tlbc_generation = new_generation;
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn stats_inc(&mut self, f: impl FnOnce(&mut UnwinderStats)) {
+        if self.debug_config.collect_stats {
+            f(&mut self.stats);
+        }
+    }
+
+    #[inline]
+    pub fn stats_add(&mut self, f: impl FnOnce(&mut UnwinderStats, u64), val: u64) {
+        if self.debug_config.collect_stats {
+            f(&mut self.stats, val);
+        }
+    }
+
+    pub fn check_code_object_generation(&mut self, new_generation: u64) {
+        self.code_object_cache.check_generation(new_generation);
+    }
+}
+
+impl<P: ProcessMemory, C: ThreadCapture> RemoteUnwinder<P, C, Uninitialized, NativeDisabled> {
+    #[cfg(test)]
+    pub fn new_for_test(handle: P, debug_offsets: PyDebugOffsets) -> Self {
+        let runtime = PythonRuntime::from_debug_offsets(&debug_offsets);
+        Self {
+            handle,
+            runtime_start_address: RemoteAddress::new(0x1000),
+            debug_offsets,
+            interpreter_addr: InterpreterStateAddr::new(0x2000),
+            tstate_addr: ThreadStateAddr::NULL,
+            frame_cache: None,
+            code_object_cache: CodeObjectCache::new(),
+            seen_thread_ids: Vec::new(),
+            runtime,
+            tlbc_generation: 0,
+            tlbc_cache: None,
+            profiling_config: super::config::ProfilingConfig::default(),
+            native_config: super::config::NativeUnwindConfig::default(),
+            python_config: super::config::PythonUnwindConfig::default(),
+            debug_config: super::config::DebugConfig::default(),
+            stats: UnwinderStats::default(),
+            #[cfg(target_os = "macos")]
+            thread_id_offset: 0,
+            native_capture: None,
+            native_unwinder: None,
+            hybrid_buf: Vec::new(),
+            native_sample_count: 0,
+            process_controller: None,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            r_debug_reader: None,
+            _state: PhantomData,
+        }
+    }
+}
+
+/// Methods available only when native unwinder is available.
+impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState>
+    RemoteUnwinder<P, C, S, NativeEnabled>
+{
+    #[must_use]
+    pub fn native_unwinder(&self) -> &crate::native::NativeUnwinder {
+        &self.native_unwinder
+    }
+
+    pub fn native_unwinder_mut(&mut self) -> &mut crate::native::NativeUnwinder {
+        &mut self.native_unwinder
+    }
+
+    /// Get the names of all loaded native modules.
+    #[must_use]
+    pub fn loaded_module_names(&self) -> Vec<String> {
+        self.native_unwinder().loaded_module_names()
+    }
+}

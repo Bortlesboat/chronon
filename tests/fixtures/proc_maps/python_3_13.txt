@@ -1,0 +1,100 @@
+aaaaba2c0000-aaaaba2c1000 r-xp 00000000 00:25 60686                      /usr/bin/python3.13
+aaaaba2df000-aaaaba2e0000 r--p 0000f000 00:25 60686                      /usr/bin/python3.13
+aaaaba2e0000-aaaaba2e1000 rw-p 00010000 00:25 60686                      /usr/bin/python3.13
+aaaadf55a000-aaaadf72d000 rw-p 00000000 00:00 0                          [heap]
+ffff7f200000-ffff7f209000 r-xp 00000000 00:25 123775                     /usr/lib/libffi.so.8.2.0
+ffff7f209000-ffff7f21f000 ---p 00009000 00:25 123775                     /usr/lib/libffi.so.8.2.0
+ffff7f21f000-ffff7f220000 r--p 0000f000 00:25 123775                     /usr/lib/libffi.so.8.2.0
+ffff7f220000-ffff7f221000 rw-p 00010000 00:25 123775                     /usr/lib/libffi.so.8.2.0
+ffff7f230000-ffff7f254000 r-xp 00000000 00:25 62969                      /usr/lib/python3.13/lib-dynload/_ctypes.cpython-313-aarch64-linux-gnu.so
+ffff7f254000-ffff7f26f000 ---p 00024000 00:25 62969                      /usr/lib/python3.13/lib-dynload/_ctypes.cpython-313-aarch64-linux-gnu.so
+ffff7f26f000-ffff7f270000 r--p 0002f000 00:25 62969                      /usr/lib/python3.13/lib-dynload/_ctypes.cpython-313-aarch64-linux-gnu.so
+ffff7f270000-ffff7f272000 rw-p 00030000 00:25 62969                      /usr/lib/python3.13/lib-dynload/_ctypes.cpython-313-aarch64-linux-gnu.so
+ffff7f280000-ffff7f28a000 r-xp 00000000 00:25 62959                      /usr/lib/python3.13/lib-dynload/_blake2.cpython-313-aarch64-linux-gnu.so
+ffff7f28a000-ffff7f29f000 ---p 0000a000 00:25 62959                      /usr/lib/python3.13/lib-dynload/_blake2.cpython-313-aarch64-linux-gnu.so
+ffff7f29f000-ffff7f2a0000 r--p 0000f000 00:25 62959                      /usr/lib/python3.13/lib-dynload/_blake2.cpython-313-aarch64-linux-gnu.so
+ffff7f2a0000-ffff7f2a1000 rw-p 00010000 00:25 62959                      /usr/lib/python3.13/lib-dynload/_blake2.cpython-313-aarch64-linux-gnu.so
+ffff7f2b0000-ffff7f2be000 r-xp 00000000 00:25 62978                      /usr/lib/python3.13/lib-dynload/_hashlib.cpython-313-aarch64-linux-gnu.so
+ffff7f2be000-ffff7f2cf000 ---p 0000e000 00:25 62978                      /usr/lib/python3.13/lib-dynload/_hashlib.cpython-313-aarch64-linux-gnu.so
+ffff7f2cf000-ffff7f2d0000 r--p 0000f000 00:25 62978                      /usr/lib/python3.13/lib-dynload/_hashlib.cpython-313-aarch64-linux-gnu.so
+ffff7f2d0000-ffff7f2d1000 rw-p 00010000 00:25 62978                      /usr/lib/python3.13/lib-dynload/_hashlib.cpython-313-aarch64-linux-gnu.so
+ffff7f2e0000-ffff7f449000 r-xp 00000000 00:25 127114                     /usr/lib/libsqlite3.so.3.51.1
+ffff7f449000-ffff7f45c000 ---p 00169000 00:25 127114                     /usr/lib/libsqlite3.so.3.51.1
+ffff7f45c000-ffff7f460000 r--p 0016c000 00:25 127114                     /usr/lib/libsqlite3.so.3.51.1
+ffff7f460000-ffff7f465000 rw-p 00170000 00:25 127114                     /usr/lib/libsqlite3.so.3.51.1
+ffff7f470000-ffff7f491000 r-xp 00000000 00:25 62999                      /usr/lib/python3.13/lib-dynload/_sqlite3.cpython-313-aarch64-linux-gnu.so
+ffff7f491000-ffff7f4ae000 ---p 00021000 00:25 62999                      /usr/lib/python3.13/lib-dynload/_sqlite3.cpython-313-aarch64-linux-gnu.so
+ffff7f4ae000-ffff7f4b0000 r--p 0002e000 00:25 62999                      /usr/lib/python3.13/lib-dynload/_sqlite3.cpython-313-aarch64-linux-gnu.so
+ffff7f4b0000-ffff7f4b2000 rw-p 00030000 00:25 62999                      /usr/lib/python3.13/lib-dynload/_sqlite3.cpython-313-aarch64-linux-gnu.so
+ffff7f4c0000-ffff7f4dd000 r-xp 00000000 00:25 62973                      /usr/lib/python3.13/lib-dynload/_datetime.cpython-313-aarch64-linux-gnu.so
+ffff7f4dd000-ffff7f4ef000 ---p 0001d000 00:25 62973                      /usr/lib/python3.13/lib-dynload/_datetime.cpython-313-aarch64-linux-gnu.so
+ffff7f4ef000-ffff7f4f0000 r--p 0001f000 00:25 62973                      /usr/lib/python3.13/lib-dynload/_datetime.cpython-313-aarch64-linux-gnu.so
+ffff7f4f0000-ffff7f4f2000 rw-p 00020000 00:25 62973                      /usr/lib/python3.13/lib-dynload/_datetime.cpython-313-aarch64-linux-gnu.so
+ffff7f500000-ffff7f600000 rw-p 00000000 00:00 0 
+ffff7f600000-ffff7f617000 r-xp 00000000 00:25 123793                     /usr/lib/libz.so.1.3.1
+ffff7f617000-ffff7f626000 ---p 00017000 00:25 123793                     /usr/lib/libz.so.1.3.1
+ffff7f626000-ffff7f627000 r--p 00016000 00:25 123793                     /usr/lib/libz.so.1.3.1
+ffff7f627000-ffff7f628000 rw-p 00017000 00:25 123793                     /usr/lib/libz.so.1.3.1
+ffff7f630000-ffff7f636000 r-xp 00000000 00:25 63018                      /usr/lib/python3.13/lib-dynload/binascii.cpython-313-aarch64-linux-gnu.so
+ffff7f636000-ffff7f64f000 ---p 00006000 00:25 63018                      /usr/lib/python3.13/lib-dynload/binascii.cpython-313-aarch64-linux-gnu.so
+ffff7f64f000-ffff7f650000 r--p 0000f000 00:25 63018                      /usr/lib/python3.13/lib-dynload/binascii.cpython-313-aarch64-linux-gnu.so
+ffff7f650000-ffff7f651000 rw-p 00010000 00:25 63018                      /usr/lib/python3.13/lib-dynload/binascii.cpython-313-aarch64-linux-gnu.so
+ffff7f660000-ffff7f66b000 r-xp 00000000 00:25 63002                      /usr/lib/python3.13/lib-dynload/_struct.cpython-313-aarch64-linux-gnu.so
+ffff7f66b000-ffff7f67f000 ---p 0000b000 00:25 63002                      /usr/lib/python3.13/lib-dynload/_struct.cpython-313-aarch64-linux-gnu.so
+ffff7f67f000-ffff7f680000 r--p 0000f000 00:25 63002                      /usr/lib/python3.13/lib-dynload/_struct.cpython-313-aarch64-linux-gnu.so
+ffff7f680000-ffff7f681000 rw-p 00010000 00:25 63002                      /usr/lib/python3.13/lib-dynload/_struct.cpython-313-aarch64-linux-gnu.so
+ffff7f690000-ffff7f69f000 r-xp 00000000 00:25 63017                      /usr/lib/python3.13/lib-dynload/array.cpython-313-aarch64-linux-gnu.so
+ffff7f69f000-ffff7f6af000 ---p 0000f000 00:25 63017                      /usr/lib/python3.13/lib-dynload/array.cpython-313-aarch64-linux-gnu.so
+ffff7f6af000-ffff7f6b0000 r--p 0000f000 00:25 63017                      /usr/lib/python3.13/lib-dynload/array.cpython-313-aarch64-linux-gnu.so
+ffff7f6b0000-ffff7f6b1000 rw-p 00010000 00:25 63017                      /usr/lib/python3.13/lib-dynload/array.cpython-313-aarch64-linux-gnu.so
+ffff7f6c0000-ffff7f6c7000 r-xp 00000000 00:25 63027                      /usr/lib/python3.13/lib-dynload/select.cpython-313-aarch64-linux-gnu.so
+ffff7f6c7000-ffff7f6df000 ---p 00007000 00:25 63027                      /usr/lib/python3.13/lib-dynload/select.cpython-313-aarch64-linux-gnu.so
+ffff7f6df000-ffff7f6e0000 r--p 0000f000 00:25 63027                      /usr/lib/python3.13/lib-dynload/select.cpython-313-aarch64-linux-gnu.so
+ffff7f6e0000-ffff7f6e1000 rw-p 00010000 00:25 63027                      /usr/lib/python3.13/lib-dynload/select.cpython-313-aarch64-linux-gnu.so
+ffff7f6f0000-ffff7f704000 r-xp 00000000 00:25 63022                      /usr/lib/python3.13/lib-dynload/math.cpython-313-aarch64-linux-gnu.so
+ffff7f704000-ffff7f71f000 ---p 00014000 00:25 63022                      /usr/lib/python3.13/lib-dynload/math.cpython-313-aarch64-linux-gnu.so
+ffff7f71f000-ffff7f720000 r--p 0001f000 00:25 63022                      /usr/lib/python3.13/lib-dynload/math.cpython-313-aarch64-linux-gnu.so
+ffff7f720000-ffff7f721000 rw-p 00020000 00:25 63022                      /usr/lib/python3.13/lib-dynload/math.cpython-313-aarch64-linux-gnu.so
+ffff7f72d000-ffff7f760000 rw-p 00000000 00:00 0 
+ffff7f760000-ffff7f77b000 r-xp 00000000 00:25 62998                      /usr/lib/python3.13/lib-dynload/_socket.cpython-313-aarch64-linux-gnu.so
+ffff7f77b000-ffff7f78f000 ---p 0001b000 00:25 62998                      /usr/lib/python3.13/lib-dynload/_socket.cpython-313-aarch64-linux-gnu.so
+ffff7f78f000-ffff7f790000 r--p 0001f000 00:25 62998                      /usr/lib/python3.13/lib-dynload/_socket.cpython-313-aarch64-linux-gnu.so
+ffff7f790000-ffff7f791000 rw-p 00020000 00:25 62998                      /usr/lib/python3.13/lib-dynload/_socket.cpython-313-aarch64-linux-gnu.so
+ffff7f7a0000-ffff7fd40000 r-xp 00000000 00:25 117219                     /usr/lib/libcrypto.so.3
+ffff7fd40000-ffff7fdc0000 r--p 005a0000 00:25 117219                     /usr/lib/libcrypto.so.3
+ffff7fdc0000-ffff7fdc2000 rw-p 00620000 00:25 117219                     /usr/lib/libcrypto.so.3
+ffff7fdc2000-ffff7fdc6000 rw-p 00000000 00:00 0 
+ffff7fdd0000-ffff7fedd000 r-xp 00000000 00:25 117221                     /usr/lib/libssl.so.3
+ffff7fedd000-ffff7fee4000 ---p 0010d000 00:25 117221                     /usr/lib/libssl.so.3
+ffff7fee4000-ffff7fef0000 r--p 00114000 00:25 117221                     /usr/lib/libssl.so.3
+ffff7fef0000-ffff7fef4000 rw-p 00120000 00:25 117221                     /usr/lib/libssl.so.3
+ffff7ff00000-ffff7ff31000 r-xp 00000000 00:25 63000                      /usr/lib/python3.13/lib-dynload/_ssl.cpython-313-aarch64-linux-gnu.so
+ffff7ff31000-ffff7ff4f000 ---p 00031000 00:25 63000                      /usr/lib/python3.13/lib-dynload/_ssl.cpython-313-aarch64-linux-gnu.so
+ffff7ff4f000-ffff7ff50000 r--p 0003f000 00:25 63000                      /usr/lib/python3.13/lib-dynload/_ssl.cpython-313-aarch64-linux-gnu.so
+ffff7ff50000-ffff7ff58000 rw-p 00040000 00:25 63000                      /usr/lib/python3.13/lib-dynload/_ssl.cpython-313-aarch64-linux-gnu.so
+ffff7ff64000-ffff802c6000 rw-p 00000000 00:00 0 
+ffff802c6000-ffff80320000 r--p 00000000 00:25 7337                       /usr/lib/locale/C.utf8/LC_CTYPE
+ffff80320000-ffff803c2000 r-xp 00000000 00:25 7016                       /usr/lib/libm.so.6
+ffff803c2000-ffff803df000 ---p 000a2000 00:25 7016                       /usr/lib/libm.so.6
+ffff803df000-ffff803e0000 r--p 000af000 00:25 7016                       /usr/lib/libm.so.6
+ffff803e0000-ffff803e1000 rw-p 000b0000 00:25 7016                       /usr/lib/libm.so.6
+ffff803f0000-ffff805a0000 r-xp 00000000 00:25 6716                       /usr/lib/libc.so.6
+ffff805a0000-ffff805ad000 ---p 001b0000 00:25 6716                       /usr/lib/libc.so.6
+ffff805ad000-ffff805b0000 r--p 001bd000 00:25 6716                       /usr/lib/libc.so.6
+ffff805b0000-ffff805b2000 rw-p 001c0000 00:25 6716                       /usr/lib/libc.so.6
+ffff805b2000-ffff805b9000 rw-p 00000000 00:00 0 
+ffff805c0000-ffff80afb000 r-xp 00000000 00:25 60958                      /usr/lib/libpython3.13.so.1.0
+ffff80afb000-ffff80b0f000 ---p 0053b000 00:25 60958                      /usr/lib/libpython3.13.so.1.0
+ffff80b0f000-ffff80b60000 r--p 0053f000 00:25 60958                      /usr/lib/libpython3.13.so.1.0
+ffff80b60000-ffff80bdf000 rw-p 00590000 00:25 60958                      /usr/lib/libpython3.13.so.1.0
+ffff80bdf000-ffff80c51000 rw-p 00000000 00:00 0 
+ffff80c5a000-ffff80c85000 r-xp 00000000 00:25 6258                       /usr/lib/ld-linux-aarch64.so.1
+ffff80c85000-ffff80c89000 rw-p 00000000 00:00 0 
+ffff80c8c000-ffff80c91000 rw-p 00000000 00:00 0 
+ffff80c91000-ffff80c92000 rw-p 00000000 00:00 0 
+ffff80c92000-ffff80c96000 r--p 00000000 00:00 0                          [vvar]
+ffff80c96000-ffff80c98000 r-xp 00000000 00:00 0                          [vdso]
+ffff80c98000-ffff80c9a000 r--p 0002e000 00:25 6258                       /usr/lib/ld-linux-aarch64.so.1
+ffff80c9a000-ffff80c9b000 rw-p 00030000 00:25 6258                       /usr/lib/ld-linux-aarch64.so.1
+ffff80c9b000-ffff80c9c000 rw-p 00000000 00:00 0 
+ffffcd74f000-ffffcd770000 rw-p 00000000 00:00 0                          [stack]

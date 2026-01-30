@@ -1,0 +1,22 @@
+[package]
+name = "chronon-suspend"
+version = "0.1.0"
+edition = "2021"
+description = "Thread and process suspension for chronon profiler"
+license = "MIT"
+repository = "https://github.com/pablogsal/chronon"
+readme = "../README.md"
+keywords = ["profiler", "python", "thread", "suspension"]
+categories = ["development-tools::profiling"]
+
+[lints]
+workspace = true
+
+[dependencies]
+chronon-process = { path = "../chronon-process" }
+libc = "0.2"
+nix = { version = "0.29", features = ["process", "ptrace"] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.4"

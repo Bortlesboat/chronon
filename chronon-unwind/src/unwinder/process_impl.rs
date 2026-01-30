@@ -1,0 +1,1067 @@
+//! Process-specific unwinder implementation.
+//!
+//! This module contains the implementation of `RemoteUnwinder` for the `Process` type,
+//! providing methods like `init()` and `get_stack_trace()`.
+
+use crate::native::hybrid::MergeError;
+use crate::native::NativeFramehopErrorKind;
+use crate::python::stack::threads;
+use crate::stats::SampleErrorKind;
+use crate::types::frame::FrameList;
+use crate::{InterpreterResult, Process, ProcessMemory, ThreadInfo};
+use chronon_process::capture::ThreadCapture;
+use chronon_process::{Error, ErrorContext, NativeThreadId, Result};
+use chronon_python_engine::buffer::{
+    get_member_address, get_member_i32, get_member_i64, get_member_u32, get_member_u64,
+};
+use chronon_python_engine::constants::INTERP_STATE_BUFFER_SIZE;
+use chronon_python_engine::offsets::PyDebugOffsets;
+use chronon_python_engine::{FrameAddr, InterpreterStateAddr, ThreadSelection, ThreadStateAddr};
+
+use super::remote::{ControllerState, Initialized, NativeState, RemoteUnwinder};
+
+/// Maximum threads to prevent infinite loops from corrupted thread list.
+const MAX_THREADS: usize = 4096;
+
+/// State captured while a thread is stopped for unwinding.
+struct StoppedThreadState {
+    tid: NativeThreadId,
+    stopped: bool,
+    captured: Option<chronon_process::capture::CapturedState>,
+}
+
+/// Result of attempting to merge native and Python stacks.
+enum NativeMergeResult {
+    /// Successfully merged into a hybrid stack.
+    Hybrid(crate::native::HybridStack),
+    /// Merge failed or no native unwinder available - original Python frames returned.
+    PythonOnly(Vec<crate::types::frame::FrameInfo>),
+    /// Native/Python stack merge alignment failed.
+    MergeFailed,
+}
+
+#[inline]
+fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
+    match kind {
+        NativeFramehopErrorKind::CouldNotReadStack => SampleErrorKind::NativeStackTruncated,
+        NativeFramehopErrorKind::DidNotAdvance => SampleErrorKind::NativeFramehopDidNotAdvance,
+        NativeFramehopErrorKind::ReturnAddressIsNull => {
+            SampleErrorKind::NativeFramehopReturnAddressNull
+        }
+        NativeFramehopErrorKind::FramepointerUnwindingMovedBackwards => {
+            SampleErrorKind::NativeFramehopMovedBackwards
+        }
+        NativeFramehopErrorKind::IntegerOverflow => SampleErrorKind::NativeFramehopIntegerOverflow,
+    }
+}
+
+#[inline]
+fn classify_merge_error(
+    framehop_error_kind: Option<NativeFramehopErrorKind>,
+    merge_error: &MergeError,
+) -> SampleErrorKind {
+    if matches!(
+        framehop_error_kind,
+        Some(NativeFramehopErrorKind::CouldNotReadStack)
+    ) && matches!(merge_error, MergeError::TooManyPythonFrames { .. })
+    {
+        SampleErrorKind::NativeStackTruncated
+    } else if let Some(kind) = framehop_error_kind {
+        sample_error_for_framehop(kind)
+    } else {
+        SampleErrorKind::MergeAlignmentFailure
+    }
+}
+
+#[inline]
+fn classify_empty_native_stack_error(
+    framehop_error_kind: Option<NativeFramehopErrorKind>,
+) -> Option<SampleErrorKind> {
+    framehop_error_kind.map(sample_error_for_framehop)
+}
+
+/// Parsed interpreter state from memory buffer.
+/// This provides a clean abstraction over the raw memory layout.
+#[derive(Debug)]
+struct ParsedInterpreterState {
+    interpreter_id: i64,
+    gc_frame: FrameAddr,
+    gc_collecting: bool,
+    gil_locked: bool,
+    gil_holder_tstate: ThreadStateAddr,
+    threads_head: ThreadStateAddr,
+    next_interpreter: InterpreterStateAddr,
+}
+
+impl ParsedInterpreterState {
+    /// Parse interpreter state from a memory buffer.
+    // CPython offset values fit in usize on 64-bit platforms
+    fn from_buffer(buffer: &[u8], offsets: &PyDebugOffsets, gc_enabled: bool) -> Self {
+        let gc_frame = if gc_enabled && offsets.gc.frame != 0 {
+            let offset = offsets.interpreter_state.gc as usize + offsets.gc.frame as usize;
+            FrameAddr::new(get_member_address(buffer, offset).as_usize())
+        } else {
+            FrameAddr::NULL
+        };
+
+        // Read gc.collecting - available in 3.13+ (global flag for all threads)
+        let gc_collecting = if offsets.gc.collecting != 0 {
+            let offset = offsets.interpreter_state.gc as usize + offsets.gc.collecting as usize;
+            get_member_i32(buffer, offset) != 0
+        } else {
+            false
+        };
+
+        let interpreter_id = get_member_i64(buffer, offsets.interpreter_state.id as usize);
+
+        let gil_locked_val = get_member_i32(
+            buffer,
+            offsets.interpreter_state.gil_runtime_state_locked as usize,
+        );
+        let gil_locked = gil_locked_val != 0;
+
+        let gil_holder_tstate = if gil_locked {
+            ThreadStateAddr::new(
+                get_member_address(
+                    buffer,
+                    offsets.interpreter_state.gil_runtime_state_holder as usize,
+                )
+                .as_usize(),
+            )
+        } else {
+            ThreadStateAddr::NULL
+        };
+
+        let threads_head = ThreadStateAddr::new(
+            get_member_address(buffer, offsets.interpreter_state.threads_head as usize).as_usize(),
+        );
+
+        let next_interpreter = InterpreterStateAddr::new(
+            get_member_address(buffer, offsets.interpreter_state.next as usize).as_usize(),
+        );
+
+        Self {
+            interpreter_id,
+            gc_frame,
+            gc_collecting,
+            gil_locked,
+            gil_holder_tstate,
+            threads_head,
+            next_interpreter,
+        }
+    }
+
+    /// Determine the starting thread state address based on unwinder configuration.
+    fn get_starting_tstate<
+        P: ProcessMemory,
+        C: ThreadCapture,
+        S: ControllerState,
+        N: NativeState,
+    >(
+        &self,
+        unwinder: &RemoteUnwinder<P, C, S, N>,
+    ) -> Option<ThreadStateAddr> {
+        if unwinder.profiling_config.only_active_thread {
+            if !self.gil_locked {
+                return None; // Skip this interpreter - no active thread
+            }
+            Some(self.gil_holder_tstate)
+        } else if unwinder.tstate_addr.is_null() {
+            Some(self.threads_head)
+        } else {
+            Some(unwinder.tstate_addr)
+        }
+    }
+
+    /// Create a thread sample context for the given thread state address.
+    fn make_thread_context(&self, tstate_addr: ThreadStateAddr) -> threads::ThreadSampleContext {
+        threads::ThreadSampleContext {
+            tstate_addr,
+            gil_holder_tstate: self.gil_holder_tstate,
+            gc_frame: self.gc_frame,
+            gc_collecting: self.gc_collecting,
+        }
+    }
+}
+
+/// Methods that require optional controller state (can initialize controller).
+impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Process, C, S, N> {
+    /// Initialize the unwinder with the given thread selection.
+    ///
+    /// Consumes self and returns an initialized unwinder that can perform
+    /// stack trace collection. This enforces at compile time that `init()`
+    /// must be called before `get_stack_trace()`.
+    ///
+    /// # Errors
+    /// Returns an error if validating debug offsets or reading initial state fails.
+    pub fn init(
+        mut self,
+        selection: ThreadSelection,
+    ) -> Result<RemoteUnwinder<Process, C, Initialized, N>> {
+        crate::validate_debug_offsets(&self.debug_offsets)?;
+
+        self.profiling_config.only_active_thread = selection == ThreadSelection::OnlyActive;
+
+        let all_threads = selection == ThreadSelection::AllThreads;
+        let runtime_start_address = self.runtime_start_address;
+        let (interpreter_addr, tstate_addr) =
+            threads::populate_initial_state_data(all_threads, &mut self, runtime_start_address)?;
+        self.interpreter_addr = interpreter_addr;
+        self.tstate_addr = tstate_addr;
+
+        if self.is_frame_cache_enabled() {
+            let _ = crate::python::stack::frames::clear_last_profiled_frames(&mut self);
+        }
+
+        // Initialize process controller for blocking mode or native unwinding.
+        // Core files never use a live controller.
+        let needs_controller = self.profiling_config.blocking || self.native_config.enabled;
+
+        #[cfg(target_os = "linux")]
+        if needs_controller
+            && !matches!(self.handle, Process::CoreFile(_))
+            && self.process_controller_mut().is_none()
+        {
+            let pid = self.handle.pid();
+            self.init_process_controller(pid);
+        }
+
+        #[cfg(target_os = "macos")]
+        if needs_controller && self.process_controller_mut().is_none() {
+            let pid = self.handle.pid();
+            let task = self.handle.task();
+            self.init_process_controller(pid, task);
+        }
+
+        // Convert to Initialized state using the helper in remote.rs
+        Ok(self.into_state())
+    }
+}
+
+/// Core sampling methods only available on Initialized unwinders.
+///
+/// These methods require the unwinder to have been initialized via `init()`,
+/// which is enforced at compile time through the `Initialized` typestate.
+impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N> {
+    /// Run frame cache invalidation if needed.
+    ///
+    /// This removes stale cache entries for threads that were not seen in the current sample.
+    /// Called after each sampling pass to clean up dead thread entries.
+    #[tracing::instrument(name = "Invalidate frame cache", level = "debug", skip(self))]
+    fn maybe_invalidate_frame_cache(&mut self) {
+        let should_invalidate = self
+            .frame_cache_mut()
+            .is_some_and(super::super::cache::frame::FrameCache::should_run_invalidation);
+
+        if should_invalidate {
+            let seen = std::mem::take(&mut self.seen_thread_ids);
+            if let Some(cache) = self.frame_cache_mut() {
+                cache.invalidate_stale(&seen);
+            }
+            self.seen_thread_ids = seen;
+        }
+    }
+
+    /// Collect stack traces from all Python threads.
+    ///
+    /// # Errors
+    /// Returns an error if reading interpreter or thread state from remote memory fails.
+    #[tracing::instrument(name = "Collect all stack traces", level = "debug", skip(self))]
+    pub fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
+        self.stats.total_samples += 1;
+
+        #[cfg(target_os = "linux")]
+        if let Some(controller) = self.process_controller_mut() {
+            let _ = controller.drain_events();
+        }
+
+        crate::debug_log!(
+            "Interpreter address",
+            "interpreter_addr = 0x{:x}",
+            self.interpreter_addr.as_usize()
+        );
+
+        self.maybe_refresh_native_modules();
+        self.seen_thread_ids.clear();
+
+        let mut results: Vec<InterpreterResult> = Vec::new();
+        let mut current_interpreter = self.interpreter_addr;
+
+        while !current_interpreter.is_null() {
+            let (interp_result, next_interp, should_break) =
+                self.process_single_interpreter(current_interpreter)?;
+
+            if let Some(result) = interp_result {
+                results.push(result);
+            }
+
+            if should_break {
+                break;
+            }
+            current_interpreter = next_interp;
+        }
+
+        self.maybe_invalidate_frame_cache();
+
+        Ok(results)
+    }
+
+    /// Process a single interpreter: read state, update caches, collect threads.
+    /// Returns (Option<InterpreterResult>, `next_interpreter_addr`, `should_break`).
+    #[tracing::instrument(
+        name = "Process interpreter",
+        level = "debug",
+        skip(self),
+        fields(interp_addr = %format!("0x{:x}", interp_addr.as_usize()))
+    )]
+    fn process_single_interpreter(
+        &mut self,
+        interp_addr: InterpreterStateAddr,
+    ) -> Result<(Option<InterpreterResult>, InterpreterStateAddr, bool)> {
+        let buffer = self.read_interpreter_buffer(interp_addr)?;
+        let parsed = ParsedInterpreterState::from_buffer(
+            &buffer,
+            &self.debug_offsets,
+            self.python_config.gc,
+        );
+        self.update_caches_from_interpreter(&buffer);
+
+        let Some(starting_tstate) = parsed.get_starting_tstate(self) else {
+            return Ok((None, parsed.next_interpreter, false));
+        };
+
+        let threads = self.collect_threads_for_interpreter(&parsed, starting_tstate)?;
+
+        let result = InterpreterResult {
+            interpreter_id: parsed.interpreter_id,
+            threads,
+        };
+
+        let should_break = !self.tstate_addr.is_null();
+
+        Ok((Some(result), parsed.next_interpreter, should_break))
+    }
+
+    /// Read interpreter state buffer from remote process.
+    #[tracing::instrument(name = "Read interpreter state", level = "trace", skip(self), fields(addr = %format!("0x{:x}", addr.as_usize())))]
+    fn read_interpreter_buffer(&self, addr: InterpreterStateAddr) -> Result<Vec<u8>> {
+        self.handle
+            .read_memory(addr.as_remote(), INTERP_STATE_BUFFER_SIZE)
+            .with_context(|| {
+                format!(
+                    "failed to read interpreter state at 0x{:x}",
+                    addr.as_usize()
+                )
+            })
+    }
+
+    /// Update code object and TLBC caches based on generation counters.
+    // CPython offset values fit in usize on 64-bit platforms
+    #[tracing::instrument(name = "Check cache generations", level = "trace", skip(self, buffer))]
+    fn update_caches_from_interpreter(&mut self, buffer: &[u8]) {
+        let code_gen = get_member_u64(
+            buffer,
+            self.debug_offsets.interpreter_state.code_object_generation as usize,
+        );
+        self.check_code_object_generation(code_gen);
+
+        if self
+            .runtime
+            .should_check_tlbc_generation(&self.debug_offsets)
+        {
+            let tlbc_gen = get_member_u32(
+                buffer,
+                self.debug_offsets.interpreter_state.tlbc_generation as usize,
+            );
+            self.check_tlbc_generation(tlbc_gen);
+        }
+    }
+
+    #[tracing::instrument(
+        name = "Walk thread list",
+        level = "debug",
+        skip(self, parsed),
+        fields(starting_tstate = %format!("0x{:x}", starting_tstate.as_usize()))
+    )]
+    fn collect_threads_for_interpreter(
+        &mut self,
+        parsed: &ParsedInterpreterState,
+        starting_tstate: ThreadStateAddr,
+    ) -> Result<Vec<ThreadInfo>> {
+        let mut threads = Vec::new();
+        let mut current_tstate = starting_tstate;
+        let mut thread_count: usize = 0;
+
+        while !current_tstate.is_null() {
+            let prev_tstate = current_tstate;
+            let unwind_result =
+                self.unwind_thread_complete(parsed.make_thread_context(current_tstate))?;
+
+            if let Some(thread_info) = unwind_result.thread_info {
+                self.seen_thread_ids.push(thread_info.thread_id.as_u64());
+                threads.push(thread_info);
+            }
+
+            current_tstate = unwind_result.next_tstate;
+            thread_count += 1;
+
+            if self.check_thread_list_health(current_tstate, prev_tstate, thread_count)? {
+                break;
+            }
+        }
+
+        Ok(threads)
+    }
+
+    /// Unwind a single thread, capturing both Python and native frames together.
+    ///
+    /// - `--blocking`: suspend -> unwind Python -> resume
+    /// - `--native`: suspend -> capture native + unwind Python -> resume -> merge
+    #[tracing::instrument(
+        name = "Unwind thread (full)",
+        level = "debug",
+        skip(self),
+        fields(tstate = %format!("0x{:x}", ctx.tstate_addr.as_usize()))
+    )]
+    fn unwind_thread_complete(
+        &mut self,
+        ctx: threads::ThreadSampleContext,
+    ) -> Result<threads::ThreadUnwindResult> {
+        if !self.needs_thread_suspension() {
+            return threads::unwind_stack_for_thread(self, ctx);
+        }
+
+        let state = self.prepare_thread_for_unwind(ctx.tstate_addr)?;
+        let _span = state
+            .stopped
+            .then(|| tracing::debug_span!("Thread stopped", tid = %state.tid).entered());
+
+        let unwind_result = threads::unwind_stack_for_thread(self, ctx);
+        self.finish_thread_unwind(&state);
+        let mut unwind_result = unwind_result?;
+
+        if let (Some(captured), Some(ref mut thread_info)) =
+            (state.captured, &mut unwind_result.thread_info)
+        {
+            self.merge_native_stack(thread_info, captured)?;
+        }
+
+        Ok(unwind_result)
+    }
+
+    /// Get native thread ID from thread state address.
+    #[tracing::instrument(name = "Read native thread ID", level = "trace", skip(self), fields(tstate = %format!("0x{:x}", tstate_addr.as_usize())))]
+    fn get_thread_id_for_tstate(&self, tstate_addr: ThreadStateAddr) -> Result<NativeThreadId> {
+        let ts = chronon_python_engine::RemoteThreadState::read(
+            &self.handle,
+            tstate_addr,
+            &self.debug_offsets,
+        )?;
+        Ok(NativeThreadId::from(ts.native_thread_id()))
+    }
+
+    /// Stop a thread using `ProcessController` (Linux) or `ThreadStopper` (macOS).
+    ///
+    /// Returns true if the thread was successfully stopped.
+    /// For core files, threads are already frozen so this always returns true.
+    /// Caller must call `resume_thread` when done.
+    #[tracing::instrument(name = "Stop thread", level = "debug", skip(self), fields(tid = %tid))]
+    fn stop_thread(&mut self, tid: NativeThreadId) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            // Core file threads are already frozen — no suspension needed.
+            if matches!(self.handle, Process::CoreFile(_)) {
+                return true;
+            }
+
+            let tid_i32 = tid.as_u64() as i32;
+
+            if let Some(controller) = self.process_controller_mut() {
+                return controller.stop_thread(tid_i32).is_ok();
+            }
+
+            if self.profiling_config.blocking {
+                tracing::debug!("Blocking enabled but process controller not initialized");
+            }
+
+            false
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // Find thread_act for this thread_id
+            let Some(controller) = self.process_controller_mut() else {
+                if self.profiling_config.blocking {
+                    tracing::debug!("Blocking enabled but process controller not initialized");
+                }
+                return false;
+            };
+
+            // Find thread_act matching the thread_id
+            let thread_acts = controller.enumerate_threads();
+            let Some(thread_act) = thread_acts.into_iter().find(|&t| {
+                crate::native::mach::get_thread_id(t).is_ok_and(|id| id == tid.as_u64())
+            }) else {
+                return false;
+            };
+
+            controller.stop_thread(thread_act).is_ok()
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = tid;
+            false
+        }
+    }
+
+    /// Resume a stopped thread.
+    #[cfg(target_os = "linux")]
+    fn resume_thread(&mut self, tid: NativeThreadId) {
+        let tid_i32 = tid.as_u64() as i32;
+
+        if let Some(controller) = self.process_controller_mut() {
+            let _ = controller.continue_thread(tid_i32, None);
+        }
+    }
+
+    /// Resume a stopped thread.
+    #[cfg(target_os = "macos")]
+    fn resume_thread(&mut self, tid: NativeThreadId) {
+        let Some(controller) = self.process_controller_mut() else {
+            return;
+        };
+
+        // Find thread_act matching the thread_id
+        let thread_acts = controller.enumerate_threads();
+        let Some(thread_act) = thread_acts
+            .into_iter()
+            .find(|&t| crate::native::mach::get_thread_id(t).is_ok_and(|id| id == tid.as_u64()))
+        else {
+            return;
+        };
+
+        let _ = controller.continue_thread(thread_act, None);
+    }
+
+    /// Capture native state for a thread (assumes thread is already suspended).
+    #[tracing::instrument(name = "Capture native registers+stack", level = "debug", skip(self), fields(tid = %tid))]
+    fn capture_native_state(
+        &self,
+        tid: NativeThreadId,
+    ) -> Option<chronon_process::capture::CapturedState> {
+        let capture = self.native_capture.as_ref()?;
+        let result = capture.capture_inner(tid);
+        if result.is_none() {
+            self.stats
+                .error_stats
+                .record(SampleErrorKind::NativeRegisterCapture);
+        }
+        result
+    }
+
+    /// Prepare a thread for unwinding by stopping it and capturing native state.
+    ///
+    /// Returns state that must be passed to `finish_thread_unwind` after unwinding.
+    fn prepare_thread_for_unwind(
+        &mut self,
+        tstate_addr: ThreadStateAddr,
+    ) -> Result<StoppedThreadState> {
+        let tid = self.get_thread_id_for_tstate(tstate_addr)?;
+        let stopped = self.stop_thread(tid);
+        let captured = if self.native_config.enabled && stopped {
+            self.capture_native_state(tid)
+        } else {
+            None
+        };
+        Ok(StoppedThreadState {
+            tid,
+            stopped,
+            captured,
+        })
+    }
+
+    /// Resume a thread after unwinding. Must be called even if unwinding failed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn finish_thread_unwind(&mut self, state: &StoppedThreadState) {
+        if state.stopped {
+            self.resume_thread(state.tid);
+        }
+    }
+
+    /// Resume a thread after unwinding (no-op on unsupported platforms).
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn finish_thread_unwind(&mut self, _state: &StoppedThreadState) {}
+
+    /// Check if thread suspension is needed for unwinding.
+    fn needs_thread_suspension(&self) -> bool {
+        self.native_config.enabled || self.profiling_config.blocking
+    }
+
+    /// Common implementation for merging native stack with Python frames.
+    ///
+    /// Handles native unwinding, error recording, and debug output.
+    #[tracing::instrument(
+        name = "Merge native into Python stack",
+        level = "debug",
+        skip(self, python_frames, captured)
+    )]
+    fn merge_with_native(
+        &mut self,
+        python_frames: Vec<crate::types::frame::FrameInfo>,
+        mut captured: chronon_process::capture::CapturedState,
+    ) -> NativeMergeResult {
+        let unwind_result = self
+            .native_unwinder_opt_mut()
+            .map(|nu| nu.unwind(&mut captured));
+
+        match unwind_result {
+            Some(Err(_)) => {
+                self.stats
+                    .error_stats
+                    .record(SampleErrorKind::NativeStackRead);
+                NativeMergeResult::PythonOnly(python_frames)
+            }
+            Some(Ok(native_stack)) => {
+                let framehop_error_kind = native_stack.framehop_error_kind();
+                let mut hybrid_buf = std::mem::take(&mut self.hybrid_buf);
+                match crate::native::hybrid::merge_stacks_into(
+                    python_frames,
+                    native_stack,
+                    &mut hybrid_buf,
+                ) {
+                    Ok(()) => NativeMergeResult::Hybrid(crate::native::HybridStack::with_frames(
+                        hybrid_buf,
+                    )),
+                    Err((err, python_frames)) => {
+                        tracing::debug!(name: "Stack merge failed", "{}", err);
+                        self.hybrid_buf = hybrid_buf;
+                        let error_kind = classify_merge_error(framehop_error_kind, &err);
+                        self.stats.error_stats.record(error_kind);
+                        drop(python_frames);
+                        NativeMergeResult::MergeFailed
+                    }
+                }
+            }
+            None => NativeMergeResult::PythonOnly(python_frames),
+        }
+    }
+
+    /// Merge native stack frames into thread info.
+    fn merge_native_stack(
+        &mut self,
+        thread_info: &mut ThreadInfo,
+        captured: chronon_process::capture::CapturedState,
+    ) -> Result<()> {
+        let python_frames: Vec<crate::types::frame::FrameInfo> = thread_info
+            .stack
+            .iter()
+            .filter_map(|f| f.as_python().cloned())
+            .collect();
+
+        match self.merge_with_native(python_frames, captured) {
+            NativeMergeResult::Hybrid(hybrid_stack) => {
+                thread_info.stack = crate::stack::Stack::from(hybrid_stack);
+                Ok(())
+            }
+            NativeMergeResult::PythonOnly(_) => Ok(()),
+            NativeMergeResult::MergeFailed => Err(Error::RuntimeError(
+                "Native/Python stack merge alignment failed".to_string(),
+            )),
+        }
+    }
+
+    /// Get statistics collected during unwinding.
+    ///
+    /// # Errors
+    /// Returns an error if statistics collection was not enabled.
+    pub fn get_stats(&self) -> Result<&super::config::UnwinderStats> {
+        if !self.debug_config.collect_stats {
+            return Err(Error::RuntimeError(
+                "Statistics collection was not enabled. Create RemoteUnwinder with collect_stats=true to collect statistics.".to_string(),
+            ));
+        }
+
+        Ok(&self.stats)
+    }
+
+    /// Clean up all caches.
+    pub fn cleanup(&mut self) {
+        self.code_object_cache_mut().clear();
+        if let Some(cache) = self.frame_cache_mut() {
+            cache.clear();
+        }
+        if let Some(cache) = self.tlbc_cache_mut() {
+            cache.clear();
+        }
+    }
+
+    /// Check thread list health: detect cycles and excessive thread counts.
+    ///
+    /// Returns `Ok(true)` if iteration should stop (single thread mode),
+    /// `Ok(false)` to continue, or `Err` if corruption detected.
+    fn check_thread_list_health(
+        &mut self,
+        current_tstate: ThreadStateAddr,
+        prev_tstate: ThreadStateAddr,
+        thread_count: usize,
+    ) -> Result<bool> {
+        if current_tstate == prev_tstate {
+            self.stats
+                .error_stats
+                .record(SampleErrorKind::ThreadListCycle);
+            return Err(Error::RuntimeError(
+                "Thread list cycle detected (corrupted remote memory)".to_string(),
+            ));
+        }
+
+        if thread_count > MAX_THREADS {
+            self.stats
+                .error_stats
+                .record(SampleErrorKind::ThreadListTooMany);
+            return Err(Error::RuntimeError(format!(
+                "Too many threads ({thread_count}) - possible corrupted thread list"
+            )));
+        }
+
+        Ok(!self.tstate_addr.is_null() || self.profiling_config.only_active_thread)
+    }
+
+    /// Stream stack traces without allocating `Vec<ThreadInfo>`.
+    ///
+    /// This is the zero-allocation API for high-frequency sampling. The callback
+    /// receives each thread's `FrameList` and `ThreadStatus` directly, which can write
+    /// to a pre-allocated String buffer without any intermediate allocations.
+    ///
+    /// # Errors
+    /// Returns an error if reading thread/frame state fails or the callback returns an error.
+    #[tracing::instrument(
+        name = "Enumerate thread stacks",
+        level = "debug",
+        skip(self, callback)
+    )]
+    pub fn for_each_thread_stack<F>(&mut self, mut callback: F) -> Result<()>
+    where
+        F: FnMut(u64, &FrameList, threads::ThreadStatus) -> Result<()>,
+    {
+        self.stats.total_samples += 1;
+
+        #[cfg(target_os = "linux")]
+        if let Some(controller) = self.process_controller_mut() {
+            let _ = controller.drain_events();
+        }
+
+        self.maybe_refresh_native_modules();
+
+        self.seen_thread_ids.clear();
+
+        let mut current_interpreter = self.interpreter_addr;
+
+        while !current_interpreter.is_null() {
+            let buffer = self.read_interpreter_buffer(current_interpreter)?;
+            let parsed = ParsedInterpreterState::from_buffer(
+                &buffer,
+                &self.debug_offsets,
+                self.python_config.gc,
+            );
+
+            self.update_caches_from_interpreter(&buffer);
+
+            let Some(starting_tstate) = parsed.get_starting_tstate(self) else {
+                current_interpreter = parsed.next_interpreter;
+                continue;
+            };
+
+            // Stream threads without collecting into Vec
+            let mut current_tstate = starting_tstate;
+            let mut thread_count: usize = 0;
+
+            while !current_tstate.is_null() {
+                let prev_tstate = current_tstate;
+
+                let (frame_list, next_tstate, thread_id, status) =
+                    self.unwind_thread_frames_only(parsed.make_thread_context(current_tstate))?;
+
+                if !frame_list.is_empty() {
+                    self.seen_thread_ids.push(thread_id);
+                    callback(thread_id, &frame_list, status)?;
+                }
+
+                current_tstate = next_tstate;
+                thread_count += 1;
+
+                if self.check_thread_list_health(current_tstate, prev_tstate, thread_count)? {
+                    break;
+                }
+            }
+
+            if !self.tstate_addr.is_null() {
+                break;
+            }
+            current_interpreter = parsed.next_interpreter;
+        }
+
+        // Sample pure native threads (not registered with Python) if enabled
+        if self.native_config.enabled && self.native_config.include_native_threads {
+            self.sample_native_only_threads(&mut callback)?;
+        }
+
+        self.maybe_invalidate_frame_cache();
+
+        Ok(())
+    }
+
+    /// Unwind a thread and return just the `FrameList` (no `ThreadInfo` allocation).
+    #[tracing::instrument(
+        name = "Unwind thread (frames only)",
+        level = "debug",
+        skip(self),
+        fields(tstate = %format!("0x{:x}", ctx.tstate_addr.as_usize()))
+    )]
+    fn unwind_thread_frames_only(
+        &mut self,
+        ctx: threads::ThreadSampleContext,
+    ) -> Result<(FrameList, ThreadStateAddr, u64, threads::ThreadStatus)> {
+        if !self.needs_thread_suspension() {
+            return threads::unwind_frames_only(self, ctx);
+        }
+
+        let state = self.prepare_thread_for_unwind(ctx.tstate_addr)?;
+        let _span = state
+            .stopped
+            .then(|| tracing::debug_span!("Thread stopped", tid = %state.tid).entered());
+
+        let unwind_result = threads::unwind_frames_only(self, ctx);
+        self.finish_thread_unwind(&state);
+        let (frame_list, next_tstate, thread_id, status) = unwind_result?;
+
+        let frame_list = match state.captured {
+            Some(captured) => self.merge_native_to_frame_list(frame_list, captured)?,
+            None => frame_list,
+        };
+
+        Ok((frame_list, next_tstate, thread_id, status))
+    }
+
+    /// Merge native frames with Python frames, returning as `FrameList`.
+    fn merge_native_to_frame_list(
+        &mut self,
+        frame_list: FrameList,
+        captured: chronon_process::capture::CapturedState,
+    ) -> Result<FrameList> {
+        let python_frames = frame_list.into_vec();
+        match self.merge_with_native(python_frames, captured) {
+            NativeMergeResult::Hybrid(hybrid) => Ok(FrameList::from_hybrid(hybrid)),
+            NativeMergeResult::PythonOnly(frames) => Ok(FrameList::owned(frames)),
+            NativeMergeResult::MergeFailed => Err(Error::RuntimeError(
+                "Native/Python stack merge alignment failed".to_string(),
+            )),
+        }
+    }
+
+    /// Unwind a native-only thread (no Python frames).
+    fn unwind_native_only_thread(&mut self, tid: NativeThreadId) -> Option<FrameList> {
+        let stopped = self.stop_thread(tid);
+        if !stopped {
+            return None;
+        }
+
+        let captured = self.capture_native_state(tid);
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.resume_thread(tid);
+
+        let mut captured = captured?;
+
+        let native_stack = match self
+            .native_unwinder_opt_mut()
+            .map(|nu| nu.unwind(&mut captured))
+        {
+            Some(Ok(stack)) if !stack.is_empty() => stack,
+            Some(Ok(stack)) => {
+                if let Some(error_kind) =
+                    classify_empty_native_stack_error(stack.framehop_error_kind())
+                {
+                    self.stats.error_stats.record(error_kind);
+                }
+                return None;
+            }
+            Some(Err(_)) => {
+                self.stats
+                    .error_stats
+                    .record(SampleErrorKind::NativeStackRead);
+                return None;
+            }
+            _ => return None,
+        };
+
+        let hybrid_frames: Vec<crate::native::HybridFrame> = native_stack
+            .frames
+            .into_iter()
+            .map(crate::native::HybridFrame::Native)
+            .collect();
+        let hybrid_stack = crate::native::HybridStack::with_frames(hybrid_frames);
+        Some(FrameList::from_hybrid(hybrid_stack))
+    }
+
+    /// Sample pure native threads (not registered with Python's interpreter).
+    ///
+    /// These are threads created via `pthread_create`, `std::thread`, etc. that
+    /// don't have a Python thread state.
+    #[tracing::instrument(
+        name = "Sample native-only threads",
+        level = "debug",
+        skip(self, callback)
+    )]
+    fn sample_native_only_threads<F>(&mut self, callback: &mut F) -> Result<()>
+    where
+        F: FnMut(u64, &FrameList, threads::ThreadStatus) -> Result<()>,
+    {
+        let all_tids = self.enumerate_os_threads();
+        if all_tids.is_empty() {
+            return Ok(());
+        }
+
+        // Filter out threads we already sampled (Python threads)
+        let native_only_tids: Vec<u64> = all_tids
+            .into_iter()
+            .filter(|tid| !self.seen_thread_ids.contains(tid))
+            .collect();
+
+        if native_only_tids.is_empty() {
+            return Ok(());
+        }
+
+        tracing::debug!(
+            "Sampling {} native-only threads (out of {} total, {} Python)",
+            native_only_tids.len(),
+            native_only_tids.len() + self.seen_thread_ids.len(),
+            self.seen_thread_ids.len()
+        );
+
+        for tid in native_only_tids {
+            if let Some(frame_list) = self.unwind_native_only_thread(NativeThreadId::new(tid)) {
+                if !frame_list.is_empty() {
+                    self.seen_thread_ids.push(tid);
+                    callback(tid, &frame_list, threads::ThreadStatus::empty())?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Enumerate all OS-level threads for the target process.
+    #[cfg(target_os = "linux")]
+    fn enumerate_os_threads(&mut self) -> Vec<u64> {
+        if let Some(controller) = self.process_controller_mut() {
+            controller
+                .enumerate_threads()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|tid| tid as u64)
+                .collect()
+        } else {
+            // Fallback: read /proc/PID/task directly
+            let task_path = format!("/proc/{}/task", self.handle.pid());
+            std::fs::read_dir(&task_path)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u64>().ok())
+                .collect()
+        }
+    }
+
+    /// Enumerate all OS-level threads for the target process.
+    #[cfg(target_os = "macos")]
+    fn enumerate_os_threads(&mut self) -> Vec<u64> {
+        let Some(controller) = self.process_controller_mut() else {
+            return Vec::new();
+        };
+        controller
+            .enumerate_threads()
+            .into_iter()
+            .filter_map(|t| crate::native::mach::get_thread_id(t).ok())
+            .collect()
+    }
+
+    /// Enumerate all OS-level threads for the target process.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn enumerate_os_threads(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sample_error_for_framehop_mapping() {
+        assert_eq!(
+            sample_error_for_framehop(NativeFramehopErrorKind::CouldNotReadStack),
+            SampleErrorKind::NativeStackTruncated
+        );
+        assert_eq!(
+            sample_error_for_framehop(NativeFramehopErrorKind::DidNotAdvance),
+            SampleErrorKind::NativeFramehopDidNotAdvance
+        );
+        assert_eq!(
+            sample_error_for_framehop(NativeFramehopErrorKind::ReturnAddressIsNull),
+            SampleErrorKind::NativeFramehopReturnAddressNull
+        );
+        assert_eq!(
+            sample_error_for_framehop(NativeFramehopErrorKind::FramepointerUnwindingMovedBackwards),
+            SampleErrorKind::NativeFramehopMovedBackwards
+        );
+        assert_eq!(
+            sample_error_for_framehop(NativeFramehopErrorKind::IntegerOverflow),
+            SampleErrorKind::NativeFramehopIntegerOverflow
+        );
+    }
+
+    #[test]
+    fn test_classify_merge_error_prefers_truncated_for_too_many_python_frames() {
+        let err = MergeError::TooManyPythonFrames {
+            python_groups: 3,
+            eval_frames: 1,
+        };
+        assert_eq!(
+            classify_merge_error(Some(NativeFramehopErrorKind::CouldNotReadStack), &err),
+            SampleErrorKind::NativeStackTruncated
+        );
+    }
+
+    #[test]
+    fn test_classify_merge_error_uses_framehop_kind_when_present() {
+        let err = MergeError::TooFewPythonFrames {
+            python_groups: 1,
+            eval_frames: 3,
+        };
+        assert_eq!(
+            classify_merge_error(Some(NativeFramehopErrorKind::DidNotAdvance), &err),
+            SampleErrorKind::NativeFramehopDidNotAdvance
+        );
+    }
+
+    #[test]
+    fn test_classify_merge_error_falls_back_to_alignment_mismatch() {
+        let err = MergeError::TooFewPythonFrames {
+            python_groups: 1,
+            eval_frames: 2,
+        };
+        assert_eq!(
+            classify_merge_error(None, &err),
+            SampleErrorKind::MergeAlignmentFailure
+        );
+    }
+
+    #[test]
+    fn test_classify_empty_native_stack_error_maps_framehop_kind() {
+        assert_eq!(
+            classify_empty_native_stack_error(Some(NativeFramehopErrorKind::IntegerOverflow)),
+            Some(SampleErrorKind::NativeFramehopIntegerOverflow)
+        );
+        assert_eq!(classify_empty_native_stack_error(None), None);
+    }
+}

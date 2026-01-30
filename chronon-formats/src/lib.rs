@@ -1,0 +1,172 @@
+//! Profile output formats and sample collectors.
+//!
+//! After `chronon-unwind` captures stack traces, this crate transforms them
+//! into output files suitable for visualization and analysis. The CLI
+//! (`chronon run`) does this automatically; use this crate directly when
+//! building a custom profiler or when you need programmatic access to
+//! collected profiles.
+//!
+//! # How do I turn stack traces into an output file?
+//!
+//! Pick a collector for your desired output format, feed it samples from
+//! `chronon-unwind`, and call `finish()` to write the file. All collectors
+//! implement the [`Collector`](collectors::Collector) trait with three
+//! methods: `collect()` to record a sample, `sample_count()` to query
+//! progress, and `finish()` to write the output.
+//!
+//! Here is the typical pipeline -- create an unwinder, create a collector,
+//! and wire them together in a sampling loop:
+//!
+//! ```rust,ignore
+//! use chronon_formats::collectors::{Collector, FlamegraphCollector};
+//! use chronon_unwind::{PythonUnwinder, ThreadSelection};
+//!
+//! // Set up the unwinder (see chronon-unwind docs for variants).
+//! let mut unwinder = PythonUnwinder::new(12345)?
+//!     .init(ThreadSelection::AllThreads)?;
+//!
+//! // Pick your output format.
+//! let mut collector = FlamegraphCollector::new(12345);
+//!
+//! // Sample loop: get_stack_trace() → collect each thread → repeat.
+//! for _ in 0..100 {
+//!     let timestamp_us = std::time::SystemTime::now()
+//!         .duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+//!
+//!     for interp in unwinder.get_stack_trace()? {
+//!         for thread in &interp.threads {
+//!             collector.collect(
+//!                 thread.thread_id as u64,
+//!                 timestamp_us,
+//!                 &thread.stack,
+//!                 thread.status,
+//!             );
+//!         }
+//!     }
+//!     std::thread::sleep(std::time::Duration::from_millis(10));
+//! }
+//!
+//! println!("{} samples collected", collector.sample_count());
+//! Box::new(collector).finish("flamegraph.svg")?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Which output format should I use?
+//!
+//! [`FlamegraphCollector`](collectors::FlamegraphCollector) writes
+//! self-contained SVG flamegraphs viewable in any browser.
+//! [`SpeedscopeCollector`](collectors::SpeedscopeCollector) writes JSON
+//! for [speedscope.app](https://www.speedscope.app) -- good for
+//! interactive timeline exploration.
+//! [`GeckoCollector`](collectors::GeckoCollector) writes JSON for Firefox
+//! Profiler -- good if you already use Firefox dev tools.
+//! [`BinaryCollector`](collectors::BinaryCollector) writes chronon's own
+//! `.chronon` binary format, which you can read back programmatically with
+//! `chronon_formats::binary_format`. Use this for archiving or building
+//! custom analysis tools.
+//!
+//! Each collector's constructor takes different arguments (PID,
+//! timestamps, sample interval) depending on the format's needs:
+//!
+//! ```rust,ignore
+//! use chronon_formats::collectors::*;
+//!
+//! // Flamegraph: just needs the PID for the title.
+//! let fg = FlamegraphCollector::new(12345);
+//!
+//! // Speedscope: needs a start timestamp and sample interval (microseconds).
+//! let ss = SpeedscopeCollector::new(1_700_000_000_000_000, 1_000);
+//!
+//! // Gecko: needs PID, start timestamp, and sample interval.
+//! let gecko = GeckoCollector::new(12345, 1_700_000_000_000_000, 1_000);
+//! ```
+//!
+//! # Chronon binary format
+//!
+//! Write a profile and read it back:
+//!
+//! ```rust,ignore
+//! use chronon_formats::binary_format::{
+//!     ProfileReader, ProfileWriter, StatusFlags, WriteOptions,
+//! };
+//!
+//! let mut writer = ProfileWriter::create("run.chronon", WriteOptions::no_compression())?;
+//! writer.set_python_version(3, 13, 0);
+//! writer.set_start_timestamp(1_700_000_000_000_000);
+//! writer.set_sample_interval(1_000);
+//!
+//! writer.write_sample(
+//!     9001,
+//!     0,
+//!     1_700_000_000_000_000,
+//!     StatusFlags::HAS_GIL | StatusFlags::ON_CPU,
+//!     &[
+//!         ("/app/worker.py", "run_job", 42),
+//!         ("/app/main.py", "main", 10),
+//!     ],
+//! );
+//! writer.finish()?;
+//!
+//! let reader = ProfileReader::open("run.chronon")?;
+//! let profile = reader.read_profile()?;
+//!
+//! println!("python {}.{}.{}", profile.python_version.0,
+//!     profile.python_version.1, profile.python_version.2);
+//! println!("{} samples", profile.samples.len());
+//!
+//! for sample in &profile.samples {
+//!     let status = sample.status;
+//!     println!("  tid={} ts={} gil={} cpu={}",
+//!         sample.thread_id,
+//!         sample.timestamp_us,
+//!         status.contains(StatusFlags::HAS_GIL),
+//!         status.contains(StatusFlags::ON_CPU),
+//!     );
+//!     for &frame_idx in &sample.frames {
+//!         if let Some(f) = profile.resolve_frame(frame_idx) {
+//!             println!("    {}:{} {}", f.file_name, f.lineno, f.func_name);
+//!         }
+//!     }
+//! }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # In-memory collection
+//!
+//! [`ProfileCollector`](profiling::ProfileCollector) accumulates samples with
+//! string interning and stack deduplication:
+//!
+//! ```rust,ignore
+//! use chronon_formats::profiling::{self, StoredFrame};
+//! use chronon_unwind::FrameInfo;
+//!
+//! let mut collector = profiling::ProfileCollector::new();
+//! collector.record_sample_raw(9001, &[FrameInfo::synthetic("<idle>")], &[], 0);
+//!
+//! let profile = profiling::FinalizedProfile::from_collector(collector);
+//!
+//! for sample in &profile.samples {
+//!     let frame_ids = profile
+//!         .python_stacks
+//!         .reconstruct_stack_flamegraph_order(sample.python_stack_id);
+//!     for frame_id in frame_ids {
+//!         if let Some(StoredFrame::Python {
+//!             file_name_id,
+//!             func_name_id,
+//!             lineno,
+//!             ..
+//!         }) = profile.frames.get(frame_id)
+//!         {
+//!             let file = profile.strings.get(*file_name_id).unwrap_or("<unknown>");
+//!             let func = profile.strings.get(*func_name_id).unwrap_or("<unknown>");
+//!             println!("{file}:{lineno} {func}");
+//!         }
+//!     }
+//! }
+//! ```
+pub mod collectors;
+pub mod output;
+pub mod profiling;
+
+pub use collectors::binary_format;
+pub use output::formatting;

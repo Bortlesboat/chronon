@@ -1,0 +1,112 @@
+[workspace]
+members = [
+    ".",
+    "chronon-formats",
+    "chronon-native-engine",
+    "chronon-py",
+    "chronon-python-engine",
+    "chronon-process",
+    "chronon-suspend",
+    "chronon-unwind",
+]
+resolver = "2"
+
+[package]
+name = "chronon"
+version = "0.1.0"
+edition = "2021"
+description = "A Rust port of CPython's chronon sampling profiler for remote Python process debugging"
+license = "MIT"
+repository = "https://github.com/pablogsal/chronon"
+keywords = ["profiler", "python", "sampling", "performance"]
+categories = ["development-tools::profiling"]
+
+[lints]
+workspace = true
+
+[lib]
+name = "chronon"
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "chronon"
+path = "src/main.rs"
+
+[dependencies]
+# Workspace crates
+chronon-process = { path = "chronon-process" }
+chronon-suspend = { path = "chronon-suspend" }
+chronon-unwind = { path = "chronon-unwind" }
+chronon-formats = { path = "chronon-formats" }
+
+# Core dependencies
+libc = "0.2"
+nix = { version = "0.29", features = ["process", "fs", "mman", "uio", "ptrace"] }
+thiserror = "1.0"
+memmap2 = "0.9"
+goblin = "0.9"
+object = { version = "0.37", default-features = false, features = ["std", "read_core", "elf", "macho", "unaligned"] }
+bitflags = "2.4"
+tracing = { version = "0.1", features = ["release_max_level_warn"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-error = "0.2"
+colored = "2.1"
+once_cell = "1.19"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3.4"
+bytemuck = { version = "1.14", features = ["derive"] }
+rustc-hash = "2.1"
+memchr = "2.7"
+
+# Binary format compression
+zstd = { version = "0.13", optional = true }
+
+# Self-tracing (Chrome Trace Event JSON for Perfetto UI)
+tracing-chrome = { version = "0.7", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.4"
+core-foundation = "0.10"
+
+# Native stack unwinding dependencies (Linux and macOS)
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+framehop = { version = "0.13", optional = true }
+blazesym = { version = "0.2", optional = true }
+
+# Debuginfod support (Linux only)
+[target.'cfg(target_os = "linux")'.dependencies]
+debuginfod = { version = "0.2.1", features = ["fs-cache"], optional = true }
+
+[features]
+default = ["native", "compression", "debuginfod"]
+# Note: debug_log feature removed - use RUST_LOG=trace for debug logging via the tracing crate
+# Native stack unwinding support (Linux and macOS)
+native = ["framehop", "blazesym", "chronon-unwind/native"]
+# Binary format compression support (zstd)
+compression = ["zstd"]
+# Debuginfod support for fetching debug symbols (Linux only)
+debuginfod = ["dep:debuginfod", "chronon-unwind/debuginfod"]
+# Self-tracing support (emits Chrome Trace Event JSON for Perfetto UI)
+self-trace = ["tracing-chrome", "tracing/max_level_trace"]
+
+[dev-dependencies]
+divan = "0.1"
+scopeguard = "1.2.0"
+tempfile = "3.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[[bench]]
+name = "integration"
+harness = false
+
+[workspace.lints.clippy]
+# Enable lint groups (priority -1 so specific lints take precedence)
+all = { level = "warn", priority = -1 }
+cognitive_complexity = "warn"
+
+
+[profile.release]
+opt-level = 3
+lto = false

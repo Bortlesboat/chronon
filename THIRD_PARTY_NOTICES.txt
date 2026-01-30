@@ -1,0 +1,19 @@
+Third-party notices
+===================
+
+CPython
+-------
+The integration code in tests/integration/ includes adaptations of
+CPython's Lib/test/test_external_inspection.py. Earlier versions use
+tests/test_cli.rs and tests/integration.rs for this code.
+
+Source: https://github.com/python/cpython/blob/v3.15.0/Lib/test/test_external_inspection.py
+License text: LICENSES/CPython.txt
+Copyright (c) 2001 Python Software Foundation. All Rights Reserved.
+
+The adaptation uses Rust to run Chronon and inspect the results.
+It uses socket synchronization between the parent and child processes.
+It adds cases for Chronon features and supported platforms.
+
+This notice supplements the project license. Each external dependency
+retains its own license and copyright notices.

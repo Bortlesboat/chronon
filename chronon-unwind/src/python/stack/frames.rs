@@ -1,0 +1,1404 @@
+//! Frame Walking - Collecting Python Stack Traces from Remote Memory.
+//!
+//! Frames live in "stack chunks" (large contiguous memory regions) and are linked
+//! via the `previous` pointer. For efficiency, we bulk-copy entire stack chunks
+//! to local memory to avoid per-frame syscalls.
+
+use crate::cache::FrameCacheLookup;
+use crate::debug_log;
+use crate::python::objects::code::parse_code_object;
+use crate::stats::SampleErrorKind;
+use crate::types::frame::FrameList;
+use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
+use crate::ProcessMemory;
+use chronon_process::capture::ThreadCapture;
+use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
+use chronon_python_engine::buffer::get_member_usize;
+use chronon_python_engine::constants::FRAME_CACHE_MAX_FRAMES;
+use chronon_python_engine::objects::reading::read_ptr;
+use chronon_python_engine::objects::remote::RemoteInterpreterFrame;
+use chronon_python_engine::offsets::{
+    FRAME_OWNED_BY_GENERATOR, FRAME_OWNED_BY_INTERPRETER, FRAME_OWNED_BY_THREAD,
+    PY_DATA_STACK_CHUNK_SIZE, STACK_CHUNK_DATA_OFFSET, STACK_CHUNK_PREVIOUS_OFFSET,
+    STACK_CHUNK_SIZE_OFFSET,
+};
+use chronon_python_engine::{
+    CodeObjectAddr, FrameAddr, FrameInfo, FrameWalkContext, InterpreterStateAddr, StackChunkInfo,
+    StackChunkList, ThreadStateAddr,
+};
+
+/// A frame walker that processes Python stack frames from remote memory.
+///
+/// This is the primary abstraction for frame collection. It encapsulates:
+/// - The unwinder (for memory access and cache)
+/// - Stack chunks (for optimized local access)
+/// - Walk context (addresses, thread info, limits)
+pub struct FrameWalker<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState> {
+    unwinder: &'a mut RemoteUnwinder<P, C, S, N>,
+    chunks: &'a StackChunkList,
+    ctx: FrameWalkContext,
+}
+
+impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
+    FrameWalker<'a, P, C, S, N>
+{
+    pub fn new(
+        unwinder: &'a mut RemoteUnwinder<P, C, S, N>,
+        ctx: FrameWalkContext,
+        chunks: &'a StackChunkList,
+    ) -> Self {
+        Self {
+            unwinder,
+            chunks,
+            ctx,
+        }
+    }
+
+    #[must_use]
+    pub fn context(&self) -> &FrameWalkContext {
+        &self.ctx
+    }
+
+    /// Collect all frames, using cache if available. Returns zero-copy `FrameList` when possible.
+    ///
+    /// # Errors
+    /// Returns an error if reading frame data from remote memory fails.
+    #[tracing::instrument(name = "Collect frames", level = "debug", skip(self))]
+    pub fn collect(self) -> Result<FrameList> {
+        if self.unwinder.is_frame_cache_enabled() {
+            self.collect_with_cache()
+        } else {
+            self.collect_uncached()
+        }
+    }
+
+    /// Collect frames without using the cache.
+    ///
+    /// # Errors
+    /// Returns an error if reading frame data from remote memory fails.
+    #[tracing::instrument(name = "Collect frames (uncached)", level = "debug", skip(self))]
+    pub fn collect_uncached(self) -> Result<FrameList> {
+        let (frames, _) = self.collect_uncached_with_status()?;
+        Ok(frames)
+    }
+
+    /// Collect frames without cache, returning both frames and incomplete reason (if any).
+    ///
+    /// # Errors
+    /// Returns an error if reading frame data from remote memory fails.
+    pub fn collect_uncached_with_status(self) -> Result<(FrameList, Option<String>)> {
+        let mut frames = Vec::new();
+        let result = self.collect_into(&mut frames)?;
+        let incomplete_reason = if let FrameChainTermination::IncompleteWalk {
+            expected_base,
+            got,
+            ..
+        } = result
+        {
+            Some(format!(
+                "did not reach base frame (expected 0x{:x}, got 0x{:x}) - possibly missing memory in core file",
+                expected_base.as_usize(),
+                got.as_usize()
+            ))
+        } else {
+            None
+        };
+        Ok((FrameList::owned(frames), incomplete_reason))
+    }
+
+    /// Low-level method that walks the frame chain and returns termination info.
+    ///
+    /// # Errors
+    /// Returns an error if reading frame data from remote memory fails.
+    pub fn collect_into(self, frames: &mut Vec<FrameInfo>) -> Result<FrameChainTermination> {
+        let mut frame_addrs = Vec::new();
+        process_frame_chain_impl(
+            self.unwinder,
+            self.chunks,
+            &self.ctx,
+            frames,
+            &mut frame_addrs,
+        )
+    }
+
+    fn collect_with_cache(self) -> Result<FrameList> {
+        collect_frames_with_cache_impl(self.unwinder, self.chunks, &self.ctx)
+    }
+}
+
+/// Maximum reasonable size for a stack chunk (64 MB).
+/// This prevents OOM if we read a corrupted/garbage size value.
+const MAX_STACK_CHUNK_SIZE: usize = 64 * 1024 * 1024;
+
+#[tracing::instrument(
+    level = "trace",
+    skip(unwinder),
+    fields(chunk_addr = %format!("0x{:x}", chunk_addr.as_usize()))
+)]
+fn process_single_stack_chunk<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    chunk_addr: RemoteAddress,
+) -> Result<StackChunkInfo> {
+    let mut current_size = PY_DATA_STACK_CHUNK_SIZE;
+
+    let mut this_chunk = match unwinder.handle.read_memory(chunk_addr, current_size) {
+        Ok(data) => data,
+        Err(e) => {
+            unwinder
+                .stats
+                .error_stats
+                .record(SampleErrorKind::StackChunkReadFailure);
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to read {} bytes of stack chunk at address 0x{:x}",
+                    current_size,
+                    chunk_addr.as_usize()
+                )
+            });
+        }
+    };
+
+    let actual_size = get_member_usize(&this_chunk, STACK_CHUNK_SIZE_OFFSET);
+
+    debug_log!(
+        "Stack chunk metadata",
+        "process_single_stack_chunk: chunk at 0x{:x}, actual_size={} (0x{:x})",
+        chunk_addr.as_usize(),
+        actual_size,
+        actual_size
+    );
+
+    // Sanity check: reject obviously invalid sizes to prevent OOM
+    if actual_size == 0 || actual_size > MAX_STACK_CHUNK_SIZE {
+        unwinder
+            .stats
+            .error_stats
+            .record(SampleErrorKind::StackChunkInvalidSize);
+        return Err(Error::RuntimeError(format!(
+            "invalid stack chunk size {} (0x{:x}) at address 0x{:x} (expected <= {})",
+            actual_size,
+            actual_size,
+            chunk_addr.as_usize(),
+            MAX_STACK_CHUNK_SIZE
+        )));
+    }
+
+    // Chunks can vary in size; re-read with correct size if our initial guess was wrong
+    if actual_size != current_size {
+        this_chunk = match unwinder.handle.read_memory(chunk_addr, actual_size) {
+            Ok(data) => data,
+            Err(e) => {
+                unwinder
+                    .stats
+                    .error_stats
+                    .record(SampleErrorKind::StackChunkReadFailure);
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to reread {} bytes of stack chunk at address 0x{:x}",
+                        actual_size,
+                        chunk_addr.as_usize()
+                    )
+                });
+            }
+        };
+        current_size = actual_size;
+    }
+
+    Ok(StackChunkInfo {
+        remote_addr: chunk_addr,
+        size: current_size,
+        local_copy: this_chunk,
+    })
+}
+
+/// Copy stack chunks from remote process memory.
+///
+/// # Errors
+/// Returns an error if reading stack chunk data from the remote process fails.
+#[tracing::instrument(
+    name = "Copy stack chunks from remote",
+    level = "trace",
+    skip(unwinder),
+    fields(tstate_addr = %format!("0x{:x}", tstate_addr.as_usize()))
+)]
+pub fn copy_stack_chunks<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    tstate_addr: ThreadStateAddr,
+) -> Result<StackChunkList> {
+    // Maximum stack chunks to prevent infinite loops from corrupted chunk list
+    const MAX_STACK_CHUNKS: usize = 1024;
+
+    debug_log!(
+        "Stack chunk copy start",
+        "copy_stack_chunks: tstate_addr=0x{:x}, datastack_chunk offset={}",
+        tstate_addr.as_usize(),
+        unwinder.debug_offsets.thread_state.datastack_chunk
+    );
+
+    let mut chunks: Vec<StackChunkInfo> = Vec::with_capacity(16);
+
+    // CPython offset values fit in usize on 64-bit platforms
+    let mut chunk_addr = read_ptr(
+        &unwinder.handle,
+        tstate_addr.as_remote() + unwinder.debug_offsets.thread_state.datastack_chunk as usize,
+    )
+    .with_context(|| {
+        format!(
+            "failed to read initial stack chunk address for thread at 0x{:x}",
+            tstate_addr.as_usize()
+        )
+    })?;
+
+    debug_log!(
+        "Initial chunk address",
+        "copy_stack_chunks: initial chunk_addr=0x{:x}",
+        chunk_addr.as_usize()
+    );
+
+    while !chunk_addr.is_null() {
+        let prev_addr = chunk_addr;
+
+        let chunk_info = process_single_stack_chunk(unwinder, chunk_addr).with_context(|| {
+            format!(
+                "failed to process stack chunk at 0x{:x}",
+                chunk_addr.as_usize()
+            )
+        })?;
+
+        chunk_addr = RemoteAddress::new(get_member_usize(
+            &chunk_info.local_copy,
+            STACK_CHUNK_PREVIOUS_OFFSET,
+        ));
+        chunks.push(chunk_info);
+
+        if chunk_addr == prev_addr {
+            return Err(Error::RuntimeError(
+                "Stack chunk cycle detected (corrupted remote memory)".to_string(),
+            ));
+        }
+
+        if chunks.len() > MAX_STACK_CHUNKS {
+            return Err(Error::RuntimeError(format!(
+                "Too many stack chunks ({}) - possible corrupted chunk list",
+                chunks.len()
+            )));
+        }
+    }
+
+    debug_log!(
+        "Stack chunks copied",
+        "copy_stack_chunks: copied {} chunks",
+        chunks.len()
+    );
+    Ok(chunks)
+}
+
+#[tracing::instrument(name = "Find frame in local chunks", level = "trace", skip(chunks), fields(frame = %format!("0x{:x}", remote_ptr.as_usize())))]
+pub fn find_frame_in_chunks(chunks: &StackChunkList, remote_ptr: FrameAddr) -> Option<&[u8]> {
+    let remote_ptr = remote_ptr.as_usize();
+    debug_log!(
+        "Frame chunk search",
+        "find_frame_in_chunks: searching for remote_ptr=0x{:x}",
+        remote_ptr
+    );
+
+    for chunk in chunks {
+        let chunk_addr = chunk.remote_addr.as_usize();
+        // Chunks have metadata header followed by frame data. Calculate data region bounds.
+        // Skip malformed chunks where size is smaller than header.
+        let Some(payload) = chunk.size.checked_sub(STACK_CHUNK_DATA_OFFSET) else {
+            continue;
+        };
+        let base = chunk_addr + STACK_CHUNK_DATA_OFFSET;
+
+        if remote_ptr >= base && remote_ptr < base + payload {
+            let offset = remote_ptr - chunk_addr;
+            if offset < chunk.local_copy.len() {
+                debug_log!(
+                    "Frame chunk match",
+                    "find_frame_in_chunks: found match at chunk remote_addr={}, offset={}",
+                    chunk.remote_addr,
+                    offset
+                );
+                return Some(&chunk.local_copy[offset..]);
+            }
+        }
+    }
+    debug_log!("Frame chunk miss", "find_frame_in_chunks: no match found");
+    None
+}
+
+/// Result of parsing a single frame from memory.
+/// Provides named fields instead of an error-prone 3-tuple.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ParsedFrame {
+    /// The parsed frame info, or None if frame was owned by interpreter
+    pub frame_info: Option<FrameInfo>,
+    /// Address of the next (caller) frame in the chain
+    pub next_frame_addr: FrameAddr,
+}
+
+/// Validate whether a frame object is valid for unwinding.
+///
+/// # Errors
+/// Returns an error if the frame has an unhandled owner type.
+#[tracing::instrument(name = "Validate frame object", level = "trace", skip(frame), fields(code_addr = %format!("0x{:x}", code_object_addr.as_usize())))]
+pub fn is_frame_valid(
+    frame: &RemoteInterpreterFrame,
+    code_object_addr: CodeObjectAddr,
+) -> Result<bool> {
+    let owner = frame.owner();
+
+    debug_log!(
+        "Frame validation check",
+        "is_frame_valid: code_object_addr=0x{:x}, owner={}",
+        code_object_addr.as_usize(),
+        owner
+    );
+
+    if code_object_addr.is_null() {
+        debug_log!(
+            "Frame invalid null code",
+            "is_frame_valid: invalid - code_object_addr is null"
+        );
+        return Ok(false);
+    }
+
+    if owner == FRAME_OWNED_BY_INTERPRETER {
+        debug_log!(
+            "Frame owned by interpreter",
+            "is_frame_valid: invalid - FRAME_OWNED_BY_INTERPRETER"
+        );
+        return Ok(false);
+    }
+
+    if owner != FRAME_OWNED_BY_GENERATOR && owner != FRAME_OWNED_BY_THREAD {
+        debug_log!(
+            "Frame unknown owner",
+            "is_frame_valid: error - unhandled owner type {}",
+            owner
+        );
+        return Err(Error::RuntimeError(format!(
+            "Unhandled frame owner {owner}"
+        )));
+    }
+
+    debug_log!("Frame valid", "is_frame_valid: valid");
+    Ok(true)
+}
+
+/// Parse a frame by reading from remote process memory.
+///
+/// # Errors
+/// Returns an error if reading the frame from remote memory fails.
+#[tracing::instrument(
+    name = "Parse frame from remote memory",
+    level = "trace",
+    skip(unwinder),
+    fields(addr = %format!("0x{:x}", address.as_usize()))
+)]
+pub fn parse_frame_object<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    address: FrameAddr,
+    is_entry: bool,
+) -> Result<ParsedFrame> {
+    debug_log!(
+        "Frame object parse",
+        "parse_frame_object: parsing address=0x{:x}",
+        address.as_usize()
+    );
+
+    let frame = RemoteInterpreterFrame::read(&unwinder.handle, address, &unwinder.debug_offsets)?;
+
+    unwinder.stats.memory_reads += 1;
+    unwinder.stats.memory_bytes_read += RemoteInterpreterFrame::buffer_size() as u64;
+
+    process_interpreter_frame(unwinder, &frame, is_entry)
+}
+
+/// Parse a frame from cached stack chunks (faster than remote memory read).
+///
+/// # Errors
+/// Returns an error if the frame is not found in chunks or if parsing fails.
+#[tracing::instrument(
+    name = "Parse frame from local chunks",
+    level = "trace",
+    skip(unwinder, chunks),
+    fields(addr = %format!("0x{:x}", address.as_usize()))
+)]
+pub fn parse_frame_from_chunks<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    address: FrameAddr,
+    chunks: &StackChunkList,
+    is_entry: bool,
+) -> Result<ParsedFrame> {
+    let frame_data = find_frame_in_chunks(chunks, address).ok_or_else(|| {
+        Error::RuntimeError(format!(
+            "Frame at 0x{:x} not found in {} stack chunks",
+            address.as_usize(),
+            chunks.len()
+        ))
+    })?;
+
+    let frame = RemoteInterpreterFrame::from_slice(frame_data, &unwinder.debug_offsets)?;
+
+    process_interpreter_frame(unwinder, &frame, is_entry)
+}
+
+/// Process an interpreter frame and extract frame info.
+///
+/// Common logic shared by `parse_frame_object` and `parse_frame_from_chunks`.
+#[tracing::instrument(name = "Decode single frame", level = "trace", skip(unwinder, frame))]
+fn process_interpreter_frame<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    frame: &RemoteInterpreterFrame,
+    is_entry: bool,
+) -> Result<ParsedFrame> {
+    let previous_frame = frame.previous();
+    let code_object = frame.executable();
+
+    let frame_valid = match is_frame_valid(frame, code_object) {
+        Ok(valid) => valid,
+        Err(e) => {
+            unwinder
+                .stats
+                .error_stats
+                .record(SampleErrorKind::FrameUnknownOwner);
+            return Err(e);
+        }
+    };
+    if !frame_valid {
+        return Ok(ParsedFrame {
+            frame_info: None,
+            next_frame_addr: previous_frame,
+        });
+    }
+
+    let instruction_pointer = frame.instr_ptr();
+
+    debug_log!(
+        "Interpreter frame decode",
+        "process_interpreter_frame: code_object=0x{:x}, instruction_pointer=0x{:x}, previous_frame=0x{:x}",
+        code_object.as_usize(),
+        instruction_pointer.as_usize(),
+        previous_frame.as_usize()
+    );
+
+    // Free-threaded builds have per-thread code caches (TLBC = Thread-Local Bytecode Cache)
+    let tlbc_index = unwinder.runtime.get_tlbc_index(frame);
+
+    let frame_info = parse_code_object(
+        unwinder,
+        code_object,
+        instruction_pointer,
+        tlbc_index,
+        is_entry,
+    )?;
+    Ok(ParsedFrame {
+        frame_info: Some(frame_info),
+        next_frame_addr: previous_frame,
+    })
+}
+
+/// Explicit termination reason for frame chain walking.
+///
+/// Makes the termination reason explicit at the type level, preventing bugs where
+/// a boolean flag might be forgotten or misinterpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameChainTermination {
+    FullyWalked,
+    StoppedAtCachedFrame,
+    /// Incomplete walk - did not reach expected base frame (e.g., missing memory in core file)
+    IncompleteWalk {
+        expected_base: FrameAddr,
+        got: FrameAddr,
+    },
+}
+
+impl FrameChainTermination {
+    #[inline]
+    #[must_use]
+    pub fn stopped_at_cache(&self) -> bool {
+        matches!(self, Self::StoppedAtCachedFrame)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_incomplete(&self) -> bool {
+        matches!(self, Self::IncompleteWalk { .. })
+    }
+}
+
+/// Result of validating and recording a single frame in the chain.
+enum FrameAction {
+    /// Frame was recorded; continue walking.
+    Continue,
+    /// Frame matched the last profiled frame; stop walking (cache hit).
+    StoppedAtCache,
+}
+
+/// Output buffers for collecting frame data during a chain walk.
+struct FrameOutputBuffers<'a> {
+    info: &'a mut Vec<FrameInfo>,
+    addrs: &'a mut Vec<FrameAddr>,
+}
+
+/// Mutable state accumulated while recording frames during a chain walk.
+struct FrameRecorder<'a> {
+    frame_info: &'a mut Vec<FrameInfo>,
+    frame_addrs: &'a mut Vec<FrameAddr>,
+    max_addrs: usize,
+    stats: &'a mut crate::stats::SampleErrorStats,
+}
+
+/// Validate a frame against the expected chain pointer and record it.
+///
+/// Returns `FrameAction::StoppedAtCache` when the frame matches `last_profiled_frame`,
+/// indicating the rest of the stack can be retrieved from cache.
+fn validate_and_record_frame(
+    frame: FrameInfo,
+    frame_addr: FrameAddr,
+    prev_frame_addr: FrameAddr,
+    last_profiled_frame: FrameAddr,
+    recorder: &mut FrameRecorder<'_>,
+) -> Result<FrameAction> {
+    if !prev_frame_addr.is_null() && frame_addr != prev_frame_addr {
+        recorder.stats.record(SampleErrorKind::FrameChainBroken);
+        return Err(Error::RuntimeError(format!(
+            "Broken frame chain: expected frame at 0x{:x}, got 0x{:x}",
+            prev_frame_addr.as_usize(),
+            frame_addr.as_usize()
+        )));
+    }
+
+    debug_log!(
+        "Frame added",
+        "process_frame_chain: adding frame to frame_info (frame_addr=0x{:x})",
+        frame_addr.as_usize()
+    );
+    recorder.frame_info.push(frame);
+
+    if recorder.frame_addrs.len() < recorder.max_addrs {
+        recorder.frame_addrs.push(frame_addr);
+    }
+
+    if !last_profiled_frame.is_null() && frame_addr == last_profiled_frame {
+        Ok(FrameAction::StoppedAtCache)
+    } else {
+        Ok(FrameAction::Continue)
+    }
+}
+
+/// Outcome of processing a single frame in the chain walk.
+enum SingleFrameOutcome {
+    /// Frame processed; continue walking.
+    Continue {
+        next_frame_addr: FrameAddr,
+        was_native: bool,
+    },
+    /// Frame matched the last profiled frame; stop walking (cache hit).
+    StoppedAtCache,
+}
+
+/// Process a single frame during the chain walk: parse, validate, and record it.
+///
+/// This handles parsing from stack chunks or remote memory, GC frame injection,
+/// and cache-hit detection for a single frame address.
+fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    frame_addr: FrameAddr,
+    prev_frame_addr: FrameAddr,
+    chunks: &StackChunkList,
+    ctx: &FrameWalkContext,
+    prev_was_native: bool,
+    output: &mut FrameOutputBuffers,
+) -> Result<SingleFrameOutcome> {
+    let is_entry = prev_was_native;
+    let max_addrs = if ctx.max_addrs == 0 {
+        FRAME_CACHE_MAX_FRAMES
+    } else {
+        ctx.max_addrs
+    };
+
+    let parsed = match parse_frame_from_chunks(unwinder, frame_addr, chunks, is_entry) {
+        Ok(result) => result,
+        Err(_) => parse_frame_object(unwinder, frame_addr, is_entry)
+            .with_context(|| format!("failed to parse frame at 0x{:x}", frame_addr.as_usize()))?,
+    };
+
+    if parsed.frame_info.is_none() && output.info.is_empty() {
+        return Err(Error::RuntimeError(
+            "Failed to parse initial frame in chain".to_string(),
+        ));
+    }
+
+    let was_native = parsed.frame_info.is_none();
+
+    if unwinder.python_config.gc && frame_addr == ctx.gc_frame {
+        debug_log!(
+            "GC synthetic frame",
+            "process_frame_chain: adding GC synthetic frame to frame_info"
+        );
+        output.info.push(FrameInfo::synthetic("<GC>"));
+        if output.addrs.len() < max_addrs {
+            output.addrs.push(FrameAddr::NULL);
+        }
+    }
+
+    if let Some(f) = parsed.frame_info {
+        let mut recorder = FrameRecorder {
+            frame_info: output.info,
+            frame_addrs: output.addrs,
+            max_addrs,
+            stats: &mut unwinder.stats.error_stats,
+        };
+        match validate_and_record_frame(
+            f,
+            frame_addr,
+            prev_frame_addr,
+            ctx.last_profiled_frame,
+            &mut recorder,
+        )? {
+            FrameAction::StoppedAtCache => return Ok(SingleFrameOutcome::StoppedAtCache),
+            FrameAction::Continue => {}
+        }
+    }
+
+    Ok(SingleFrameOutcome::Continue {
+        next_frame_addr: parsed.next_frame_addr,
+        was_native,
+    })
+}
+
+/// Determine the final termination status after the frame chain walk completes.
+fn determine_chain_termination<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    stopped_at_cached_frame: bool,
+    base_frame_addr: FrameAddr,
+    last_frame_addr: FrameAddr,
+) -> FrameChainTermination {
+    if !stopped_at_cached_frame && !base_frame_addr.is_null() && last_frame_addr != base_frame_addr
+    {
+        unwinder
+            .stats
+            .error_stats
+            .record(SampleErrorKind::FrameChainIncomplete);
+        return FrameChainTermination::IncompleteWalk {
+            expected_base: base_frame_addr,
+            got: last_frame_addr,
+        };
+    }
+
+    if stopped_at_cached_frame {
+        FrameChainTermination::StoppedAtCachedFrame
+    } else {
+        FrameChainTermination::FullyWalked
+    }
+}
+
+/// Implementation used by `FrameWalker`. Use `FrameWalker` for the idiomatic API.
+#[tracing::instrument(
+    name = "Walk frame chain",
+    level = "trace",
+    skip(unwinder, chunks, ctx, frame_info, frame_addrs),
+    fields(
+        initial_frame = %format!("0x{:x}", ctx.initial_frame.as_usize()),
+        base_frame = %format!("0x{:x}", ctx.base_frame.as_usize())
+    )
+)]
+fn process_frame_chain_impl<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    chunks: &StackChunkList,
+    ctx: &FrameWalkContext,
+    frame_info: &mut Vec<FrameInfo>,
+    frame_addrs: &mut Vec<FrameAddr>,
+) -> Result<FrameChainTermination> {
+    let initial_frame_addr = ctx.initial_frame;
+    let base_frame_addr = ctx.base_frame;
+    let last_profiled_frame = ctx.last_profiled_frame;
+
+    debug_log!(
+        "Frame chain start",
+        "process_frame_chain_impl: initial_frame_addr=0x{:x}, base_frame_addr=0x{:x}, gc_frame=0x{:x}, last_profiled_frame=0x{:x}",
+        initial_frame_addr.as_usize(),
+        base_frame_addr.as_usize(),
+        ctx.gc_frame.as_usize(),
+        last_profiled_frame.as_usize()
+    );
+
+    let mut frame_addr = initial_frame_addr;
+    let mut prev_frame_addr = FrameAddr::NULL;
+    let mut last_frame_addr = FrameAddr::NULL;
+    // Limit at 1536 frames: typical stacks are < 100 frames. This catches bugs like
+    // circular frame chains or corrupted memory before consuming excessive resources.
+    const MAX_FRAMES: usize = 1024 + 512;
+    let mut frame_count: usize = 0;
+    let mut stopped_at_cached_frame = false;
+    let mut prev_was_native = false;
+
+    // Optimization: If the initial frame is already cached, the entire stack is cached
+    if !last_profiled_frame.is_null() && initial_frame_addr == last_profiled_frame {
+        return Ok(FrameChainTermination::StoppedAtCachedFrame);
+    }
+
+    // Walk the frame chain: each frame's `previous` pointer leads to its caller
+    while !frame_addr.is_null() {
+        debug_log!(
+            "Frame chain step",
+            "process_frame_chain: processing frame_addr=0x{:x}",
+            frame_addr.as_usize()
+        );
+
+        last_frame_addr = frame_addr;
+
+        frame_count += 1;
+        if frame_count > MAX_FRAMES {
+            unwinder
+                .stats
+                .error_stats
+                .record(SampleErrorKind::FrameChainTooMany);
+            return Err(Error::RuntimeError(
+                "Too many stack frames (possible infinite loop)".to_string(),
+            ));
+        }
+
+        let mut output = FrameOutputBuffers {
+            info: frame_info,
+            addrs: frame_addrs,
+        };
+        match process_single_frame(
+            unwinder,
+            frame_addr,
+            prev_frame_addr,
+            chunks,
+            ctx,
+            prev_was_native,
+            &mut output,
+        )? {
+            SingleFrameOutcome::StoppedAtCache => {
+                stopped_at_cached_frame = true;
+                break;
+            }
+            SingleFrameOutcome::Continue {
+                next_frame_addr,
+                was_native,
+            } => {
+                prev_was_native = was_native;
+                prev_frame_addr = next_frame_addr;
+                frame_addr = next_frame_addr;
+            }
+        }
+    }
+
+    debug_log!(
+        "Frame chain complete",
+        "process_frame_chain_impl: completed with frame_count={}, stopped_at_cached_frame={}",
+        frame_count,
+        stopped_at_cached_frame
+    );
+
+    Ok(determine_chain_termination(
+        unwinder,
+        stopped_at_cached_frame,
+        base_frame_addr,
+        last_frame_addr,
+    ))
+}
+
+/// Clear last-profiled-frame pointers for all threads.
+///
+/// # Errors
+/// Returns an error if writing to remote memory fails or the interpreter/thread list is corrupted.
+#[tracing::instrument(
+    name = "Clear last-profiled-frame pointers",
+    level = "debug",
+    skip(unwinder)
+)]
+// CPython offset values fit in usize on 64-bit platforms
+pub fn clear_last_profiled_frames<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+) -> Result<()> {
+    // Limits to prevent infinite loops from corrupted interpreter/thread lists
+    const MAX_INTERPRETERS: usize = 64;
+    const MAX_THREADS_PER_INTERP: usize = 4096;
+
+    let mut current_interp = unwinder.interpreter_addr;
+    let zero: usize = 0;
+    let mut interp_count = 0;
+
+    while !current_interp.is_null() {
+        interp_count += 1;
+        if interp_count > MAX_INTERPRETERS {
+            return Err(Error::RuntimeError(
+                "Too many interpreters - possible corrupted interpreter list".to_string(),
+            ));
+        }
+
+        let tstate_addr_raw = unwinder
+            .handle
+            .read_ptr(
+                current_interp.as_remote()
+                    + unwinder.debug_offsets.interpreter_state.threads_head as usize,
+            )
+            .unwrap_or(RemoteAddress::NULL);
+
+        let mut tstate_addr = ThreadStateAddr::new(tstate_addr_raw.as_usize());
+        let mut thread_count = 0;
+
+        while !tstate_addr.is_null() {
+            thread_count += 1;
+            if thread_count > MAX_THREADS_PER_INTERP {
+                return Err(Error::RuntimeError(
+                    "Too many threads - possible corrupted thread list".to_string(),
+                ));
+            }
+
+            let lpf_addr = tstate_addr.as_remote()
+                + unwinder.debug_offsets.thread_state.last_profiled_frame as usize;
+            let _ = unwinder.handle.write_memory(lpf_addr, &zero.to_ne_bytes());
+
+            let next_raw = unwinder
+                .handle
+                .read_ptr(
+                    tstate_addr.as_remote() + unwinder.debug_offsets.thread_state.next as usize,
+                )
+                .unwrap_or(RemoteAddress::NULL);
+            tstate_addr = ThreadStateAddr::new(next_raw.as_usize());
+        }
+
+        let next_interp_raw = unwinder
+            .handle
+            .read_ptr(
+                current_interp.as_remote() + unwinder.debug_offsets.interpreter_state.next as usize,
+            )
+            .unwrap_or(RemoteAddress::NULL);
+        current_interp = InterpreterStateAddr::new(next_interp_raw.as_usize());
+    }
+
+    Ok(())
+}
+
+/// Try a full cache hit. Returns Some(Ok(frames)) on hit, Some(Err(())) on error, None on miss.
+#[tracing::instrument(
+    name = "Check frame cache hit",
+    level = "trace",
+    skip(unwinder),
+    fields(frame_addr = %format!("0x{:x}", frame_addr.as_usize()))
+)]
+fn try_full_cache_hit<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    frame_addr: FrameAddr,
+    last_profiled_frame: FrameAddr,
+    thread_id: u64,
+) -> Option<std::result::Result<FrameList, ()>> {
+    let cache_result =
+        unwinder
+            .frame_cache_mut()?
+            .lookup(thread_id, frame_addr, last_profiled_frame);
+
+    match cache_result {
+        FrameCacheLookup::FullHit(cached_frames) => {
+            let cached_rc = cached_frames.as_cached_rc()?.clone();
+
+            // Re-read current frame for updated line numbers (parent frames are stable)
+            let parsed = match parse_frame_object(unwinder, frame_addr, false) {
+                Ok(result) => result,
+                Err(e) => {
+                    debug_log!(
+                        "Cache hit parse failed",
+                        "try_full_cache_hit: parse_frame_object failed: {:?}",
+                        e
+                    );
+                    return Some(Err(()));
+                }
+            };
+
+            unwinder.stats.frames_read_from_memory += 1;
+
+            let result = if let Some(current_frame) = parsed.frame_info {
+                if cached_rc.len() > 1 {
+                    FrameList::chain(vec![current_frame], cached_rc, 1)
+                } else {
+                    FrameList::owned(vec![current_frame])
+                }
+            } else if cached_rc.len() > 1 {
+                FrameList::chain(vec![], cached_rc, 1)
+            } else {
+                FrameList::new()
+            };
+
+            Some(Ok(result))
+        }
+        FrameCacheLookup::PartialHit { .. } | FrameCacheLookup::Miss => None,
+    }
+}
+
+/// Extend frame list from cache or walk the remaining chain from memory.
+///
+/// After a partial cache hit (stopped at a previously profiled frame), tries to
+/// extend the frame list from the cache. If the cache entry was evicted, falls back
+/// to walking the remaining chain from memory.
+///
+/// Returns `Ok(true)` on success, `Ok(false)` if the continuation walk was incomplete
+/// (caller should return an empty `FrameList`).
+fn extend_from_cache_or_walk<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    chunks: &StackChunkList,
+    ctx: &FrameWalkContext,
+    frame_info: &mut Vec<FrameInfo>,
+    frame_addrs: &mut Vec<FrameAddr>,
+) -> Result<bool> {
+    let thread_id = ctx.thread_id.as_u64();
+    let last_profiled_frame = ctx.last_profiled_frame;
+
+    let cache_hit = unwinder.frame_cache().and_then(|cache| {
+        cache.lookup_and_extend(
+            thread_id,
+            last_profiled_frame,
+            frame_info,
+            frame_addrs,
+            FRAME_CACHE_MAX_FRAMES,
+        )
+    });
+
+    if cache_hit.is_some() {
+        return Ok(true);
+    }
+
+    // Cache miss during partial hit: the cached frame was evicted or invalidated.
+    // Fall back to walking the rest of the chain from memory.
+    let frames_before_walk = frame_info.len();
+
+    let continuation_ctx = FrameWalkContext {
+        initial_frame: last_profiled_frame,
+        base_frame: ctx.base_frame,
+        gc_frame: ctx.gc_frame,
+        last_profiled_frame: FrameAddr::NULL,
+        thread_id: ctx.thread_id,
+        max_addrs: FRAME_CACHE_MAX_FRAMES,
+    };
+
+    let chain_result =
+        process_frame_chain_impl(unwinder, chunks, &continuation_ctx, frame_info, frame_addrs)?;
+
+    if chain_result.is_incomplete() {
+        debug_log!(
+            "Continuation walk rejected",
+            "extend_from_cache_or_walk: continuation walk incomplete - sample rejected"
+        );
+        return Ok(false);
+    }
+
+    unwinder.stats.frames_read_from_memory += (frame_info.len() - frames_before_walk) as u64;
+
+    Ok(true)
+}
+
+/// Implementation used by `FrameWalker`. Use `FrameWalker` for the idiomatic API.
+#[tracing::instrument(
+    name = "Collect frames (cached)",
+    level = "debug",
+    skip(unwinder, chunks, ctx),
+    fields(frame = %format!("0x{:x}", ctx.initial_frame.as_usize()))
+)]
+fn collect_frames_with_cache_impl<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    chunks: &StackChunkList,
+    ctx: &FrameWalkContext,
+) -> Result<FrameList> {
+    let frame_addr = ctx.initial_frame;
+    let base_frame_addr = ctx.base_frame;
+    let gc_frame = ctx.gc_frame;
+    let last_profiled_frame = ctx.last_profiled_frame;
+    let thread_id = ctx.thread_id.as_u64();
+
+    debug_log!(
+        "Cached collect start",
+        "collect_frames_with_cache_impl: frame_addr=0x{:x}, base_frame=0x{:x}, gc_frame=0x{:x}, last_profiled_frame=0x{:x}, thread_id={}",
+        frame_addr.as_usize(),
+        base_frame_addr.as_usize(),
+        gc_frame.as_usize(),
+        last_profiled_frame.as_usize(),
+        thread_id
+    );
+
+    match try_full_cache_hit(unwinder, frame_addr, last_profiled_frame, thread_id) {
+        Some(Ok(frame_list)) => {
+            debug_log!(
+                "Full cache hit",
+                "collect_frames_with_cache_impl: full cache hit"
+            );
+            return Ok(frame_list);
+        }
+        Some(Err(())) => {
+            debug_log!(
+                "Cache hit validation failed",
+                "collect_frames_with_cache_impl: full cache hit failed"
+            );
+            unwinder
+                .stats
+                .error_stats
+                .record(SampleErrorKind::CodeObjectReadFailure);
+            return Err(Error::RuntimeError("Full cache hit failed".to_string()));
+        }
+        None => {
+            debug_log!(
+                "Cache miss",
+                "collect_frames_with_cache_impl: cache miss, processing frame chain"
+            );
+        }
+    }
+
+    let mut frame_info: Vec<FrameInfo> = Vec::new();
+    let mut frame_addrs: Vec<FrameAddr> = Vec::with_capacity(FRAME_CACHE_MAX_FRAMES);
+
+    let initial_ctx = FrameWalkContext {
+        initial_frame: frame_addr,
+        base_frame: base_frame_addr,
+        gc_frame,
+        last_profiled_frame,
+        thread_id: ctx.thread_id,
+        max_addrs: FRAME_CACHE_MAX_FRAMES,
+    };
+
+    let chain_result = process_frame_chain_impl(
+        unwinder,
+        chunks,
+        &initial_ctx,
+        &mut frame_info,
+        &mut frame_addrs,
+    )?;
+
+    // Check if frame walk reached base_frame. If not (incomplete walk), reject the sample.
+    // This happens when base_frame is specified but the walk didn't reach it (e.g., missing memory).
+    if chain_result.is_incomplete() {
+        debug_log!(
+            "Incomplete walk rejected",
+            "collect_frames_with_cache_impl: incomplete walk - sample rejected"
+        );
+        return Ok(FrameList::new());
+    }
+
+    let stopped_at_cached = chain_result.stopped_at_cache();
+
+    unwinder.stats.frames_read_from_memory += frame_info.len() as u64;
+
+    if stopped_at_cached {
+        let extended =
+            extend_from_cache_or_walk(unwinder, chunks, ctx, &mut frame_info, &mut frame_addrs)?;
+        if !extended {
+            return Ok(FrameList::new());
+        }
+    }
+
+    // Store in cache - validation already done above via is_incomplete() check
+    if let Some(cache) = unwinder.frame_cache_mut() {
+        let rc = cache.store(thread_id, frame_info, frame_addrs);
+        Ok(FrameList::from_cache(rc))
+    } else {
+        Ok(FrameList::owned(frame_info))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{StackChunkInfo, StackChunkList};
+    use chronon_process::RemoteAddress;
+    use chronon_python_engine::offsets::STACK_CHUNK_DATA_OFFSET;
+
+    fn addr(val: usize) -> FrameAddr {
+        FrameAddr::new(val)
+    }
+
+    /// Create a test stack chunk with specified parameters
+    fn create_test_chunk(remote_addr: usize, size: usize) -> StackChunkInfo {
+        let local_copy = vec![0u8; size];
+        StackChunkInfo {
+            remote_addr: RemoteAddress::new(remote_addr),
+            size,
+            local_copy,
+        }
+    }
+
+    /// Create a chunk list with the specified chunks
+    fn create_chunk_list(chunks: Vec<StackChunkInfo>) -> StackChunkList {
+        chunks
+    }
+
+    #[test]
+    fn test_find_frame_in_chunks_empty_list() {
+        let chunks = create_chunk_list(vec![]);
+        let result = find_frame_in_chunks(&chunks, addr(0x1000));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_find_frame_in_chunks_null_address() {
+        let chunks = create_chunk_list(vec![create_test_chunk(0x1000, 4096)]);
+        let result = find_frame_in_chunks(&chunks, FrameAddr::NULL);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_find_frame_in_chunks_found_in_single_chunk() {
+        let chunk_addr = 0x1000;
+        let chunk_size = 4096;
+        let mut chunk = create_test_chunk(chunk_addr, chunk_size);
+
+        // Put recognizable data in the data region
+        chunk.local_copy[STACK_CHUNK_DATA_OFFSET + 100] = 0xAB;
+        chunk.local_copy[STACK_CHUNK_DATA_OFFSET + 101] = 0xCD;
+
+        let chunks = create_chunk_list(vec![chunk]);
+
+        let frame_addr = addr(chunk_addr + STACK_CHUNK_DATA_OFFSET + 100);
+        let result = find_frame_in_chunks(&chunks, frame_addr);
+
+        assert!(result.is_some());
+        let data = result.unwrap();
+        assert_eq!(data[0], 0xAB);
+        assert_eq!(data[1], 0xCD);
+    }
+
+    #[test]
+    fn test_find_frame_in_chunks_found_at_data_boundary() {
+        let chunk_addr = 0x1000;
+        let chunk_size = 4096;
+        let mut chunk = create_test_chunk(chunk_addr, chunk_size);
+        chunk.local_copy[STACK_CHUNK_DATA_OFFSET] = 0x42;
+
+        let chunks = create_chunk_list(vec![chunk]);
+
+        let frame_addr = addr(chunk_addr + STACK_CHUNK_DATA_OFFSET);
+        let result = find_frame_in_chunks(&chunks, frame_addr);
+
+        assert!(result.is_some());
+        assert_eq!(result.unwrap()[0], 0x42);
+    }
+
+    #[test]
+    fn test_find_frame_in_chunks_found_in_second_chunk() {
+        let chunk1 = create_test_chunk(0x1000, 4096);
+        let mut chunk2 = create_test_chunk(0x5000, 4096);
+        chunk2.local_copy[STACK_CHUNK_DATA_OFFSET + 50] = 0xEF;
+
+        let stack_chunks = create_chunk_list(vec![chunk1, chunk2]);
+
+        let frame_addr = addr(0x5000 + STACK_CHUNK_DATA_OFFSET + 50);
+        let result = find_frame_in_chunks(&stack_chunks, frame_addr);
+
+        assert!(result.is_some());
+        assert_eq!(result.unwrap()[0], 0xEF);
+    }
+
+    #[test]
+    fn test_find_frame_in_chunks_before_chunk() {
+        let chunks = create_chunk_list(vec![create_test_chunk(0x5000, 1024)]);
+        let result = find_frame_in_chunks(&chunks, addr(0x4000));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_find_frame_in_chunks_after_chunk() {
+        let chunks = create_chunk_list(vec![create_test_chunk(0x6000, 1024)]);
+        let result = find_frame_in_chunks(&chunks, addr(0x6000 + 2000));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_find_frame_in_chunks_in_metadata_region() {
+        let chunks = create_chunk_list(vec![create_test_chunk(0x7000, 1024)]);
+        // Address in the metadata region (before STACK_CHUNK_DATA_OFFSET)
+        let frame_addr = addr(0x7000 + 8);
+        let result = find_frame_in_chunks(&chunks, frame_addr);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_find_frame_in_chunks_at_exact_chunk_end() {
+        let chunk_addr = 0xc000;
+        let chunk_size = 1024;
+        let chunks = create_chunk_list(vec![create_test_chunk(chunk_addr, chunk_size)]);
+
+        // Frame exactly at chunk end boundary (exclusive)
+        let frame_addr = addr(chunk_addr + chunk_size);
+        let result = find_frame_in_chunks(&chunks, frame_addr);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_find_frame_in_chunks_in_gap_between_chunks() {
+        let chunk1 = create_test_chunk(0x1000, 1024);
+        let chunk2 = create_test_chunk(0x3000, 1024);
+        let stack_chunks = create_chunk_list(vec![chunk1, chunk2]);
+
+        // Address in the gap between chunks
+        let result = find_frame_in_chunks(&stack_chunks, addr(0x2000));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_find_frame_in_chunks_last_byte() {
+        let chunk_addr = 0x4000;
+        let chunk_size = 1024;
+        let mut chunk = create_test_chunk(chunk_addr, chunk_size);
+        chunk.local_copy[chunk_size - 1] = 0xFF;
+
+        let chunks = create_chunk_list(vec![chunk]);
+
+        // Frame at the very last valid byte
+        let frame_addr = addr(chunk_addr + chunk_size - 1);
+        let result = find_frame_in_chunks(&chunks, frame_addr);
+
+        assert!(result.is_some());
+        let slice = result.unwrap();
+        assert_eq!(slice.len(), 1);
+        assert_eq!(slice[0], 0xFF);
+    }
+
+    #[test]
+    fn test_frame_chain_termination_incomplete() {
+        let term = FrameChainTermination::IncompleteWalk {
+            expected_base: addr(0x9000),
+            got: addr(0x1000),
+        };
+
+        assert!(!term.stopped_at_cache());
+        assert!(term.is_incomplete());
+    }
+
+    #[test]
+    fn test_find_frame_malformed_chunk_size() {
+        // Chunk with size smaller than STACK_CHUNK_DATA_OFFSET
+        // This is malformed - should be skipped
+        let chunk = StackChunkInfo {
+            remote_addr: RemoteAddress::new(0x8000),
+            size: STACK_CHUNK_DATA_OFFSET - 1, // Smaller than header
+            local_copy: vec![0u8; STACK_CHUNK_DATA_OFFSET - 1],
+        };
+
+        let chunks = create_chunk_list(vec![chunk]);
+
+        // Any address in this malformed chunk should not be found
+        let result = find_frame_in_chunks(&chunks, addr(0x8000 + STACK_CHUNK_DATA_OFFSET));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_find_frame_multiple_chunks_last() {
+        // Create multiple chunks and find frame in the last one
+        let chunk1 = create_test_chunk(0x1000, 1024);
+        let chunk2 = create_test_chunk(0x3000, 1024);
+        let mut chunk3 = create_test_chunk(0x5000, 1024);
+        chunk3.local_copy[STACK_CHUNK_DATA_OFFSET + 10] = 0x99;
+
+        let stack_chunks = create_chunk_list(vec![chunk1, chunk2, chunk3]);
+
+        let frame_addr = addr(0x5000 + STACK_CHUNK_DATA_OFFSET + 10);
+        let result = find_frame_in_chunks(&stack_chunks, frame_addr);
+
+        assert!(result.is_some());
+        assert_eq!(result.unwrap()[0], 0x99);
+    }
+
+    #[test]
+    fn test_find_frame_first_byte_of_data() {
+        // Test finding the very first valid byte of data region
+        let chunk_addr = 0xa000;
+        let chunk_size = 2048;
+        let mut chunk = create_test_chunk(chunk_addr, chunk_size);
+        chunk.local_copy[STACK_CHUNK_DATA_OFFSET] = 0x11;
+
+        let chunks = create_chunk_list(vec![chunk]);
+
+        let frame_addr = addr(chunk_addr + STACK_CHUNK_DATA_OFFSET);
+        let result = find_frame_in_chunks(&chunks, frame_addr);
+
+        assert!(result.is_some());
+        assert_eq!(result.unwrap()[0], 0x11);
+    }
+
+    #[test]
+    fn test_find_frame_chunk_size_equals_header() {
+        // Chunk size exactly equals STACK_CHUNK_DATA_OFFSET (zero payload)
+        let chunk = StackChunkInfo {
+            remote_addr: RemoteAddress::new(0xb000),
+            size: STACK_CHUNK_DATA_OFFSET,
+            local_copy: vec![0u8; STACK_CHUNK_DATA_OFFSET],
+        };
+
+        let chunks = create_chunk_list(vec![chunk]);
+
+        // No valid data region, so any lookup should fail
+        let result = find_frame_in_chunks(&chunks, addr(0xb000 + STACK_CHUNK_DATA_OFFSET));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_find_frame_large_offset_within_chunk() {
+        // Test with large offset near end of chunk
+        let chunk_addr = 0xd000;
+        let chunk_size = 8192;
+        let mut chunk = create_test_chunk(chunk_addr, chunk_size);
+
+        // Put data near the end
+        let offset = chunk_size - 10;
+        chunk.local_copy[offset] = 0x77;
+
+        let chunks = create_chunk_list(vec![chunk]);
+
+        let frame_addr = addr(chunk_addr + offset);
+        let result = find_frame_in_chunks(&chunks, frame_addr);
+
+        assert!(result.is_some());
+        let slice = result.unwrap();
+        assert_eq!(slice[0], 0x77);
+        assert_eq!(slice.len(), 10); // Should have 10 bytes remaining
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "chronon-py"
+version = "0.1.0"
+edition = "2021"
+description = "Python bindings for chronon profiler"
+license = "MIT"
+repository = "https://github.com/pablogsal/chronon"
+readme = "../README.md"
+keywords = ["profiler", "python", "bindings", "pyo3"]
+categories = ["development-tools::profiling"]
+
+[lints]
+workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py39"] }
+chronon = { path = ".." }
+chronon-formats = { path = "../chronon-formats" }
+nix = { version = "0.29", features = ["signal"] }

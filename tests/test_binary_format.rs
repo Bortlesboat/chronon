@@ -1,0 +1,1781 @@
+//! Integration tests for binary format round-trip functionality.
+//!
+//! These tests mirror the Python tests at:
+//! `Lib/test/test_profiling/test_sampling_profiler/test_binary_format.py`
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use tempfile::NamedTempFile;
+
+use chronon_formats::collectors::binary_format::{
+    ProfileReader, ProfileWriter, StatusFlags, WriteOptions,
+};
+
+/// Standard test filenames for parameterized tests.
+const TEST_FILENAMES: &[&str] = &[
+    "f0.py", "f1.py", "f2.py", "f3.py", "f4.py", "f5.py", "f6.py", "f7.py", "f8.py", "f9.py",
+];
+
+/// Standard test function names for parameterized tests.
+const TEST_FUNCNAMES: &[&str] = &[
+    "func0", "func1", "func2", "func3", "func4", "func5", "func6", "func7", "func8", "func9",
+];
+
+/// Simple deterministic pseudo-random generator for reproducible tests.
+fn pseudo_random(seed: u64, i: usize) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    seed.hash(&mut hasher);
+    i.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Get a test frame tuple using the standard test data arrays.
+fn get_test_frame(idx: usize, lineno: i32) -> (&'static str, &'static str, i32) {
+    (
+        TEST_FILENAMES[idx % TEST_FILENAMES.len()],
+        TEST_FUNCNAMES[idx % TEST_FUNCNAMES.len()],
+        lineno,
+    )
+}
+
+/// Create a test frame tuple (filename, funcname, lineno)
+fn make_frame<'a>(filename: &'a str, funcname: &'a str, lineno: i32) -> (&'a str, &'a str, i32) {
+    (filename, funcname, lineno)
+}
+
+/// Sample representation for testing
+#[derive(Debug, Clone, PartialEq)]
+struct TestSample {
+    thread_id: u64,
+    interpreter_id: u32,
+    status: StatusFlags,
+    frames: Vec<(String, String, i32)>, // (filename, funcname, lineno)
+}
+
+impl TestSample {
+    fn new(
+        thread_id: u64,
+        interpreter_id: u32,
+        status: StatusFlags,
+        frames: Vec<(&str, &str, i32)>,
+    ) -> Self {
+        Self {
+            thread_id,
+            interpreter_id,
+            status,
+            frames: frames
+                .into_iter()
+                .map(|(f, func, l)| (f.to_string(), func.to_string(), l))
+                .collect(),
+        }
+    }
+}
+
+/// Round-trip helper: write samples to a temp file and read them back
+/// Returns the read samples and the temp file handle (for automatic cleanup)
+fn roundtrip(
+    samples: &[TestSample],
+    interval: u64,
+    compression: bool,
+) -> (Vec<TestSample>, NamedTempFile) {
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+
+    let options = if compression {
+        WriteOptions::zstd()
+    } else {
+        WriteOptions::no_compression()
+    };
+    let mut writer = ProfileWriter::create(&path, options).expect("Failed to create writer");
+    writer.set_python_version(3, 12, 0);
+    writer.set_start_timestamp(1_000_000);
+    writer.set_sample_interval(interval);
+
+    let mut timestamp = 1_000_000u64;
+    for sample in samples {
+        let frames: Vec<(&str, &str, i32)> = sample
+            .frames
+            .iter()
+            .map(|(f, func, l)| (f.as_str(), func.as_str(), *l))
+            .collect();
+        writer.write_sample(
+            sample.thread_id,
+            sample.interpreter_id,
+            timestamp,
+            sample.status,
+            &frames,
+        );
+        timestamp += interval;
+    }
+    writer.finish().expect("Failed to finish writing");
+
+    let reader = ProfileReader::open(&path).expect("Failed to open reader");
+    let mut read_samples = Vec::new();
+
+    for result in reader.iter_samples() {
+        let sample = result.expect("Failed to read sample");
+        let frames: Vec<(String, String, i32)> = sample
+            .frames
+            .iter()
+            .map(|&fidx| {
+                let frame = reader.get_frame(fidx).expect("Invalid frame index");
+                let filename = reader
+                    .get_string(frame.file_name_idx)
+                    .expect("Invalid string");
+                let funcname = reader
+                    .get_string(frame.func_name_idx)
+                    .expect("Invalid string");
+                (filename.to_string(), funcname.to_string(), frame.lineno)
+            })
+            .collect();
+
+        read_samples.push(TestSample {
+            thread_id: sample.thread_id,
+            interpreter_id: sample.interpreter_id,
+            status: sample.status,
+            frames,
+        });
+    }
+
+    (read_samples, temp_file)
+}
+
+/// Assert that two sample lists are equal, with detailed error messages
+fn assert_samples_equal(expected: &[TestSample], actual: &[TestSample]) {
+    assert_eq!(
+        expected.len(),
+        actual.len(),
+        "Sample count mismatch: expected {}, got {}",
+        expected.len(),
+        actual.len()
+    );
+
+    for (i, (exp, act)) in expected.iter().zip(actual.iter()).enumerate() {
+        assert_eq!(
+            exp.thread_id, act.thread_id,
+            "Sample {}: thread_id mismatch (expected {}, got {})",
+            i, exp.thread_id, act.thread_id
+        );
+        assert_eq!(
+            exp.interpreter_id, act.interpreter_id,
+            "Sample {}: interpreter_id mismatch (expected {}, got {})",
+            i, exp.interpreter_id, act.interpreter_id
+        );
+        assert_eq!(
+            exp.status, act.status,
+            "Sample {}: status mismatch (expected {:?}, got {:?})",
+            i, exp.status, act.status
+        );
+        assert_eq!(
+            exp.frames.len(),
+            act.frames.len(),
+            "Sample {}: frame count mismatch (expected {}, got {})",
+            i,
+            exp.frames.len(),
+            act.frames.len()
+        );
+
+        for (j, (exp_frame, act_frame)) in exp.frames.iter().zip(act.frames.iter()).enumerate() {
+            assert_eq!(
+                exp_frame.0, act_frame.0,
+                "Sample {}, frame {}: filename mismatch (expected '{}', got '{}')",
+                i, j, exp_frame.0, act_frame.0
+            );
+            assert_eq!(
+                exp_frame.1, act_frame.1,
+                "Sample {}, frame {}: funcname mismatch (expected '{}', got '{}')",
+                i, j, exp_frame.1, act_frame.1
+            );
+            assert_eq!(
+                exp_frame.2, act_frame.2,
+                "Sample {}, frame {}: lineno mismatch (expected {}, got {})",
+                i, j, exp_frame.2, act_frame.2
+            );
+        }
+    }
+}
+
+#[test]
+fn test_single_sample_single_frame() {
+    // GIVEN
+    let samples = vec![TestSample::new(
+        12345,
+        0,
+        StatusFlags::empty(),
+        vec![make_frame("test.py", "myfunc", 42)],
+    )];
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_single_sample_multi_frame() {
+    // GIVEN
+    let samples = vec![TestSample::new(
+        100,
+        0,
+        StatusFlags::empty(),
+        vec![
+            make_frame("inner.py", "inner", 10),
+            make_frame("middle.py", "middle", 20),
+            make_frame("outer.py", "outer", 30),
+        ],
+    )];
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_multiple_samples_same_stack() {
+    // GIVEN
+    // Tests RLE encoding
+    let samples: Vec<TestSample> = (0..100)
+        .map(|_| {
+            TestSample::new(
+                1,
+                0,
+                StatusFlags::HAS_GIL,
+                vec![make_frame("hot.py", "hot_func", 99)],
+            )
+        })
+        .collect();
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_multiple_samples_varying_stacks() {
+    // GIVEN
+    let samples: Vec<TestSample> = (0..20)
+        .map(|i| {
+            let depth = (i % 5) + 1;
+            let frames: Vec<(&str, &str, i32)> = (0..depth)
+                .map(|j| {
+                    // Use static strings for frames
+                    let filename = match j {
+                        0 => "f0.py",
+                        1 => "f1.py",
+                        2 => "f2.py",
+                        3 => "f3.py",
+                        _ => "f4.py",
+                    };
+                    let funcname = match j {
+                        0 => "func0",
+                        1 => "func1",
+                        2 => "func2",
+                        3 => "func3",
+                        _ => "func4",
+                    };
+                    (filename, funcname, j * 10 + i)
+                })
+                .collect();
+            TestSample::new(1, 0, StatusFlags::empty(), frames)
+        })
+        .collect();
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_thread_ids_preserved() {
+    // GIVEN
+    let thread_ids: Vec<u64> = vec![1, 12345, 0x7FFF_1234_5678, 999_999];
+    let samples: Vec<TestSample> = thread_ids
+        .iter()
+        .map(|&tid| {
+            TestSample::new(
+                tid,
+                0,
+                StatusFlags::empty(),
+                vec![make_frame("t.py", "f", 10)],
+            )
+        })
+        .collect();
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_interpreter_ids_preserved() {
+    // GIVEN
+    let interp_ids: Vec<u32> = vec![0, 1, 5, 100];
+    let samples: Vec<TestSample> = interp_ids
+        .iter()
+        .map(|&iid| {
+            TestSample::new(
+                1,
+                iid,
+                StatusFlags::empty(),
+                vec![make_frame("i.py", "f", 10)],
+            )
+        })
+        .collect();
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_status_flags_preserved() {
+    // GIVEN
+    let statuses = vec![
+        StatusFlags::empty(),
+        StatusFlags::HAS_GIL,
+        StatusFlags::ON_CPU,
+        StatusFlags::UNKNOWN,
+        StatusFlags::GIL_REQUESTED,
+        StatusFlags::HAS_EXCEPTION,
+        StatusFlags::HAS_GIL | StatusFlags::ON_CPU,
+        StatusFlags::HAS_GIL | StatusFlags::HAS_EXCEPTION,
+        StatusFlags::HAS_GIL | StatusFlags::ON_CPU | StatusFlags::GIL_REQUESTED,
+    ];
+    let samples: Vec<TestSample> = statuses
+        .iter()
+        .enumerate()
+        .map(|(i, &status)| {
+            // Small test index won't exceed i32::MAX
+            TestSample::new(1, 0, status, vec![make_frame("s.py", "f", 10 + i as i32)])
+        })
+        .collect();
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_multiple_threads_per_sample() {
+    // GIVEN
+    // Each sample has multiple threads - we write them as separate samples
+    // since our API is per-thread
+    let mut samples = Vec::new();
+    for _ in 0..10 {
+        samples.push(TestSample::new(
+            1,
+            0,
+            StatusFlags::HAS_GIL,
+            vec![make_frame("t1.py", "t1", 10)],
+        ));
+        samples.push(TestSample::new(
+            2,
+            0,
+            StatusFlags::ON_CPU,
+            vec![make_frame("t2.py", "t2", 20)],
+        ));
+        samples.push(TestSample::new(
+            3,
+            0,
+            StatusFlags::empty(),
+            vec![make_frame("t3.py", "t3", 30)],
+        ));
+    }
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_multiple_interpreters_per_sample() {
+    // GIVEN
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        samples.push(TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![make_frame("i0.py", "i0", 10)],
+        ));
+        samples.push(TestSample::new(
+            2,
+            1,
+            StatusFlags::empty(),
+            vec![make_frame("i1.py", "i1", 20)],
+        ));
+    }
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_same_thread_id_different_interpreters() {
+    // GIVEN
+    // Same thread_id in different interpreters must be tracked separately
+    let mut samples = Vec::new();
+    for i in 0..20 {
+        let interp_id = (i % 2) as u32;
+        let filename = if interp_id == 0 {
+            "interp0.py"
+        } else {
+            "interp1.py"
+        };
+        let funcname = if interp_id == 0 { "func0" } else { "func1" };
+        samples.push(TestSample::new(
+            1, // Same thread_id
+            interp_id,
+            StatusFlags::empty(),
+            vec![make_frame(filename, funcname, 10 + i)],
+        ));
+    }
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+
+    // Group by (interpreter_id, thread_id) and verify
+    let mut by_interp: HashMap<u32, Vec<&TestSample>> = HashMap::new();
+    for sample in &read_samples {
+        by_interp
+            .entry(sample.interpreter_id)
+            .or_default()
+            .push(sample);
+    }
+    assert_eq!(by_interp.get(&0).map(std::vec::Vec::len), Some(10));
+    assert_eq!(by_interp.get(&1).map(std::vec::Vec::len), Some(10));
+}
+
+#[test]
+fn test_deep_call_stack() {
+    // GIVEN
+    let depth = 100;
+    let frames: Vec<(&str, &str, i32)> = (0..depth)
+        .map(|i| {
+            // Use a fixed set of filenames/funcnames
+            let idx = i % 10;
+            let filename = match idx {
+                0 => "f0.py",
+                1 => "f1.py",
+                2 => "f2.py",
+                3 => "f3.py",
+                4 => "f4.py",
+                5 => "f5.py",
+                6 => "f6.py",
+                7 => "f7.py",
+                8 => "f8.py",
+                _ => "f9.py",
+            };
+            let funcname = match idx {
+                0 => "func0",
+                1 => "func1",
+                2 => "func2",
+                3 => "func3",
+                4 => "func4",
+                5 => "func5",
+                6 => "func6",
+                7 => "func7",
+                8 => "func8",
+                _ => "func9",
+            };
+            (filename, funcname, i + 1)
+        })
+        .collect();
+    let samples = vec![TestSample::new(1, 0, StatusFlags::empty(), frames)];
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_line_numbers_preserved() {
+    // GIVEN
+    let linenos = [1, 100, 1000, 65535, 100_000, -1, -100];
+
+    for &lineno in &linenos {
+        // GIVEN
+        let samples = vec![TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![make_frame("l.py", "f", lineno)],
+        )];
+
+        // WHEN
+        let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+        // THEN
+        assert_samples_equal(&samples, &read_samples);
+    }
+}
+
+#[test]
+#[cfg(feature = "compression")]
+fn test_zstd_compression_roundtrip() {
+    // GIVEN
+    let samples: Vec<TestSample> = (0..200)
+        .map(|i| {
+            let frames: Vec<(&str, &str, i32)> = (0..3)
+                .map(|j| {
+                    let filename = match j {
+                        0 => "z0.py",
+                        1 => "z1.py",
+                        _ => "z2.py",
+                    };
+                    let funcname = match j {
+                        0 => "zfunc0",
+                        1 => "zfunc1",
+                        _ => "zfunc2",
+                    };
+                    (filename, funcname, j * 10 + i + 1)
+                })
+                .collect();
+            TestSample::new(1, 0, StatusFlags::empty(), frames)
+        })
+        .collect();
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, true);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_sample_interval_preserved() {
+    // GIVEN
+    let intervals = vec![100, 500, 1000, 5000, 10000];
+
+    for interval in intervals {
+        // GIVEN
+        let samples = [TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![make_frame("i.py", "f", 1)],
+        )];
+
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let path = temp_file.path().to_string_lossy().to_string();
+
+        // WHEN
+        let mut writer =
+            ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
+        writer.set_python_version(3, 12, 0);
+        writer.set_start_timestamp(1_000_000);
+        writer.set_sample_interval(interval);
+        writer.write_sample(
+            samples[0].thread_id,
+            samples[0].interpreter_id,
+            1_000_000,
+            samples[0].status,
+            &[("i.py", "f", 1)],
+        );
+        writer.finish().expect("Failed to finish");
+
+        let reader = ProfileReader::open(&path).expect("Failed to open");
+
+        // THEN
+        assert_eq!(
+            reader.sample_interval(),
+            interval,
+            "Sample interval {interval} should be preserved"
+        );
+    }
+}
+
+#[test]
+fn test_unicode_filenames() {
+    // GIVEN
+    let filenames = vec![
+        "/\u{043f}\u{0443}\u{0442}\u{044c}/\u{0444}\u{0430}\u{0439}\u{043b}.py",
+        "/\u{8def}\u{5f84}/\u{6587}\u{4ef6}.py",
+        "/\u{30d1}\u{30b9}/\u{30d5}\u{30a1}\u{30a4}\u{30eb}.py",
+        "/chemin/caf\u{00e9}.py",
+    ];
+
+    for filename in filenames {
+        // GIVEN
+        let samples = vec![TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![(filename, "func", 1)],
+        )];
+
+        // WHEN
+        let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+        // THEN
+        assert_samples_equal(&samples, &read_samples);
+    }
+}
+
+#[test]
+fn test_unicode_funcnames() {
+    // GIVEN
+    let funcnames = vec![
+        "\u{0444}\u{0443}\u{043d}\u{043a}\u{0446}\u{0438}\u{044f}",
+        "\u{51fd}\u{6570}",
+        "\u{95a2}\u{6570}",
+        "funci\u{00f3}n",
+    ];
+
+    for funcname in funcnames {
+        // GIVEN
+        let samples = vec![TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![("test.py", funcname, 1)],
+        )];
+
+        // WHEN
+        let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+        // THEN
+        assert_samples_equal(&samples, &read_samples);
+    }
+}
+
+#[test]
+fn test_special_char_filenames() {
+    // GIVEN
+    let filenames = vec![
+        "/path/with spaces/file.py",
+        "/path/with\ttab/file.py",
+        "/path/with'quote/file.py",
+        "/path/with\"double/file.py",
+        "/path/with\\backslash/file.py",
+    ];
+
+    for filename in filenames {
+        // GIVEN
+        let samples = vec![TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![(filename, "func", 1)],
+        )];
+
+        // WHEN
+        let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+        // THEN
+        assert_samples_equal(&samples, &read_samples);
+    }
+}
+
+#[test]
+fn test_special_funcnames() {
+    // GIVEN
+    let funcnames = vec![
+        "<lambda>",
+        "<listcomp>",
+        "<genexpr>",
+        "<module>",
+        "__init__",
+        "func.inner",
+    ];
+
+    for funcname in funcnames {
+        // GIVEN
+        let samples = vec![TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![("test.py", funcname, 1)],
+        )];
+
+        // WHEN
+        let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+        // THEN
+        assert_samples_equal(&samples, &read_samples);
+    }
+}
+
+#[test]
+fn test_long_filename() {
+    // GIVEN
+    let long_file = format!("/very/long/path/{}/file.py", "sub/".repeat(50));
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        StatusFlags::empty(),
+        vec![(&long_file, "func", 1)],
+    )];
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_long_funcname() {
+    // GIVEN
+    let long_func = format!("very_long_function_name_{}", "x".repeat(200));
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        StatusFlags::empty(),
+        vec![("test.py", &long_func, 1)],
+    )];
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_empty_funcname() {
+    // GIVEN
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        StatusFlags::empty(),
+        vec![("test.py", "", 1)],
+    )];
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+#[cfg(feature = "compression")]
+fn test_large_sample_count() {
+    // GIVEN
+    let num = 5000;
+    let samples: Vec<TestSample> = (0..num)
+        .map(|i| {
+            TestSample::new(
+                1,
+                0,
+                StatusFlags::empty(),
+                vec![("test.py", "func", (i % 100) + 1)],
+            )
+        })
+        .collect();
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, true);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_stack_full_encoding() {
+    // GIVEN
+    // First sample always uses FULL encoding
+    let frames: Vec<(&str, &str, i32)> = (0..5)
+        .map(|i| {
+            let filename = match i {
+                0 => "f0.py",
+                1 => "f1.py",
+                2 => "f2.py",
+                3 => "f3.py",
+                _ => "f4.py",
+            };
+            let funcname = match i {
+                0 => "func0",
+                1 => "func1",
+                2 => "func2",
+                3 => "func3",
+                _ => "func4",
+            };
+            (filename, funcname, i + 1)
+        })
+        .collect();
+    let samples = vec![TestSample::new(1, 0, StatusFlags::empty(), frames)];
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_stack_repeat_encoding() {
+    // GIVEN
+    // Identical consecutive samples use RLE
+    let samples: Vec<TestSample> = (0..1000)
+        .map(|_| {
+            TestSample::new(
+                1,
+                0,
+                StatusFlags::empty(),
+                vec![make_frame("repeat.py", "repeat_func", 42)],
+            )
+        })
+        .collect();
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_stack_suffix_encoding() {
+    // GIVEN
+    // Samples sharing suffix use SUFFIX encoding
+    let samples: Vec<TestSample> = (0..10)
+        .map(|i| {
+            let mut frames: Vec<(&str, &str, i32)> = vec![];
+            // New frame at top
+            let new_filename = match i % 10 {
+                0 => "new0.py",
+                1 => "new1.py",
+                2 => "new2.py",
+                3 => "new3.py",
+                4 => "new4.py",
+                5 => "new5.py",
+                6 => "new6.py",
+                7 => "new7.py",
+                8 => "new8.py",
+                _ => "new9.py",
+            };
+            let new_funcname = match i % 10 {
+                0 => "new0",
+                1 => "new1",
+                2 => "new2",
+                3 => "new3",
+                4 => "new4",
+                5 => "new5",
+                6 => "new6",
+                7 => "new7",
+                8 => "new8",
+                _ => "new9",
+            };
+            frames.push((new_filename, new_funcname, i + 1));
+            // Shared suffix
+            for j in 0..5 {
+                let filename = match j {
+                    0 => "shared0.py",
+                    1 => "shared1.py",
+                    2 => "shared2.py",
+                    3 => "shared3.py",
+                    _ => "shared4.py",
+                };
+                let funcname = match j {
+                    0 => "shared0",
+                    1 => "shared1",
+                    2 => "shared2",
+                    3 => "shared3",
+                    _ => "shared4",
+                };
+                frames.push((filename, funcname, j + 1));
+            }
+            TestSample::new(1, 0, StatusFlags::empty(), frames)
+        })
+        .collect();
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_stack_pop_push_encoding() {
+    // GIVEN
+    // Samples with pop+push pattern
+    let base_frame = make_frame("base.py", "base", 10);
+
+    let samples = vec![
+        // Initial stack
+        TestSample::new(1, 0, StatusFlags::empty(), vec![base_frame]),
+        // Call deeper
+        TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![make_frame("call1.py", "call1", 20), base_frame],
+        ),
+        // Call even deeper
+        TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![
+                make_frame("call2.py", "call2", 30),
+                make_frame("call1.py", "call1", 20),
+                base_frame,
+            ],
+        ),
+        // Return (pop + push different)
+        TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![make_frame("call1.py", "call1", 25), base_frame],
+        ),
+        // Return to base
+        TestSample::new(1, 0, StatusFlags::empty(), vec![base_frame]),
+    ];
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_mixed_encodings() {
+    // GIVEN
+    let mut samples = Vec::new();
+
+    // Some repeated samples (RLE)
+    for _ in 0..20 {
+        samples.push(TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![make_frame("hot.py", "hot", 1)],
+        ));
+    }
+
+    // Some varying samples (FULL/SUFFIX/POP_PUSH)
+    for i in 0..20 {
+        let filename = match i % 5 {
+            0 => "vary0.py",
+            1 => "vary1.py",
+            2 => "vary2.py",
+            3 => "vary3.py",
+            _ => "vary4.py",
+        };
+        let funcname = match i % 5 {
+            0 => "vary0",
+            1 => "vary1",
+            2 => "vary2",
+            3 => "vary3",
+            _ => "vary4",
+        };
+        samples.push(TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![(filename, funcname, i + 1)],
+        ));
+    }
+
+    // More repeated
+    for _ in 0..20 {
+        samples.push(TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![make_frame("hot.py", "hot", 1)],
+        ));
+    }
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_alternating_threads_status_changes() {
+    // GIVEN
+    let mut samples = Vec::new();
+    for i in 0..50 {
+        let status1 = if i % 2 == 0 {
+            StatusFlags::HAS_GIL
+        } else {
+            StatusFlags::empty()
+        };
+        let status2 = if i % 3 == 0 {
+            StatusFlags::ON_CPU
+        } else {
+            StatusFlags::HAS_GIL
+        };
+        samples.push(TestSample::new(
+            1,
+            0,
+            status1,
+            vec![make_frame("t1.py", "t1", 10)],
+        ));
+        samples.push(TestSample::new(
+            2,
+            0,
+            status2,
+            vec![make_frame("t2.py", "t2", 20)],
+        ));
+    }
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+#[cfg(feature = "compression")]
+fn test_random_samples_stress() {
+    // GIVEN Random samples using pseudo-random generator
+    let seed = 42u64;
+    let filenames = [
+        "file0.py", "file1.py", "file2.py", "file3.py", "file4.py", "file5.py", "file6.py",
+        "file7.py", "file8.py", "file9.py",
+    ];
+    let funcnames = [
+        "func0", "func1", "func2", "func3", "func4", "func5", "func6", "func7", "func8", "func9",
+    ];
+    let statuses = [
+        StatusFlags::empty(),
+        StatusFlags::HAS_GIL,
+        StatusFlags::ON_CPU,
+        StatusFlags::HAS_GIL | StatusFlags::ON_CPU,
+        StatusFlags::HAS_EXCEPTION,
+    ];
+
+    let mut samples = Vec::new();
+    for i in 0..1000 {
+        let r = pseudo_random(seed, i);
+        let tid = (r % 50) + 1;
+        // Test value fits in u32
+        let iid = ((r >> 8) % 10) as u32;
+        // 64-bit platform: u64 fits in usize
+        let status = statuses[(r as usize >> 16) % statuses.len()];
+        let depth = ((r >> 24) % 10) + 1;
+
+        let frames: Vec<(&str, &str, i32)> = (0..depth)
+            .map(|j| {
+                // 64-bit platform: u64 fits in usize
+                let r2 = pseudo_random(seed + r, j as usize);
+                // 64-bit platform: u64 fits in usize
+                let filename = filenames[(r2 as usize) % filenames.len()];
+                // 64-bit platform: u64 fits in usize
+                let funcname = funcnames[(r2 as usize >> 8) % funcnames.len()];
+                let lineno = ((r2 >> 16) % 5000) as i32 + 1;
+                (filename, funcname, lineno)
+            })
+            .collect();
+
+        samples.push(TestSample::new(tid, iid, status, frames));
+    }
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, true);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+fn test_rle_stress() {
+    // GIVEN Samples with repeated stacks using pseudo-random selection
+    let seed = 123u64;
+
+    // Create a few distinct stacks
+    let stacks: Vec<Vec<(&str, &str, i32)>> = vec![
+        vec![("rle0.py", "rle0", 0)],
+        vec![("rle0.py", "rle0", 0), ("rle1.py", "rle1", 10)],
+        vec![
+            ("rle0.py", "rle0", 0),
+            ("rle1.py", "rle1", 10),
+            ("rle2.py", "rle2", 20),
+        ],
+        vec![
+            ("rle0.py", "rle0", 0),
+            ("rle1.py", "rle1", 10),
+            ("rle2.py", "rle2", 20),
+            ("rle3.py", "rle3", 30),
+        ],
+        vec![
+            ("rle0.py", "rle0", 0),
+            ("rle1.py", "rle1", 10),
+            ("rle2.py", "rle2", 20),
+            ("rle3.py", "rle3", 30),
+            ("rle4.py", "rle4", 40),
+        ],
+    ];
+
+    // Generate samples with repeated stacks
+    let mut samples = Vec::new();
+    for i in 0..100 {
+        let r = pseudo_random(seed, i);
+        // 64-bit platform: u64 fits in usize
+        let stack = &stacks[(r as usize) % stacks.len()];
+        let repeat = ((r >> 8) % 50) + 1;
+        for _ in 0..repeat {
+            samples.push(TestSample::new(1, 0, StatusFlags::empty(), stack.clone()));
+        }
+    }
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+#[cfg(feature = "compression")]
+fn test_multi_thread_stress() {
+    // GIVEN Multi-threaded samples using pseudo-random selection
+    let seed = 456u64;
+    let thread_ids: Vec<u64> = (1..20).collect();
+
+    let mut samples = Vec::new();
+    for i in 0..300 {
+        let r = pseudo_random(seed, i);
+        // 64-bit platform: u64 fits in usize
+        let num_threads = ((r % 5) + 1) as usize;
+
+        for j in 0..num_threads {
+            let r2 = pseudo_random(seed + r, j);
+            // 64-bit platform: u64 fits in usize
+            let tid = thread_ids[(r2 as usize) % thread_ids.len()];
+            let status = if r2.is_multiple_of(3) {
+                StatusFlags::HAS_GIL
+            } else if r2 % 3 == 1 {
+                StatusFlags::ON_CPU
+            } else {
+                StatusFlags::empty()
+            };
+            let depth = ((r2 >> 8) % 5) + 1;
+
+            // Small test indices won't exceed i32::MAX
+            let frames: Vec<(&str, &str, i32)> = (0..depth)
+                .map(|k| get_test_frame(k as usize, i as i32 + k as i32))
+                .collect();
+
+            samples.push(TestSample::new(tid, 0, status, frames));
+        }
+    }
+
+    // WHEN
+    let (read_samples, _temp) = roundtrip(&samples, 1000, true);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+}
+
+#[test]
+#[cfg(feature = "compression")]
+fn test_read_real_profile_file() {
+    // GIVEN
+    // Test reading the actual profile.bin from Python repo
+    let path = "/home/pablogsal/github/python/main/profile.bin";
+    if !Path::new(path).exists() {
+        eprintln!("Skipping test: {path} not found");
+        return;
+    }
+
+    // WHEN
+    let reader = ProfileReader::open(path).expect("Failed to open profile.bin");
+
+    // THEN
+    // Verify basic metadata
+    let (major, minor, _micro) = reader.python_version();
+    assert!(major >= 3, "Python major version should be >= 3");
+    assert!(minor >= 10, "Python minor version should be >= 10");
+
+    // Verify we can iterate all samples
+    let mut count = 0;
+    for result in reader.iter_samples() {
+        let _sample = result.expect("Failed to read sample");
+        count += 1;
+    }
+
+    assert!(count > 0, "Should have at least some samples");
+    assert_eq!(
+        count,
+        reader.sample_count() as usize,
+        "Iterator count should match header"
+    );
+
+    println!("Successfully read {count} samples from profile.bin");
+}
+
+#[test]
+fn test_read_uncompressed_profile() {
+    // GIVEN
+    let samples: Vec<TestSample> = (0..50)
+        .map(|i| {
+            TestSample::new(
+                1,
+                0,
+                StatusFlags::HAS_GIL,
+                vec![make_frame("uncomp.py", "func", i)],
+            )
+        })
+        .collect();
+
+    // WHEN
+    let (read_samples, temp) = roundtrip(&samples, 1000, false);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+
+    // Verify compression type
+    let reader = ProfileReader::open(temp.path()).expect("Failed to open");
+    assert_eq!(reader.compression_type(), "none");
+}
+
+#[test]
+#[cfg(feature = "compression")]
+fn test_read_compressed_profile() {
+    // GIVEN
+    let samples: Vec<TestSample> = (0..50)
+        .map(|i| {
+            TestSample::new(
+                1,
+                0,
+                StatusFlags::HAS_GIL,
+                vec![make_frame("comp.py", "func", i)],
+            )
+        })
+        .collect();
+
+    // WHEN
+    let (read_samples, temp) = roundtrip(&samples, 1000, true);
+
+    // THEN
+    assert_samples_equal(&samples, &read_samples);
+
+    // Verify compression type
+    let reader = ProfileReader::open(temp.path()).expect("Failed to open");
+    assert_eq!(reader.compression_type(), "zstd");
+}
+
+#[test]
+fn test_timestamp_preservation() {
+    // GIVEN
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+
+    let timestamps = vec![1_000_000u64, 2_000_000, 3_000_000];
+
+    // WHEN
+    let mut writer =
+        ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
+    writer.set_python_version(3, 12, 0);
+    writer.set_start_timestamp(1_000_000);
+    writer.set_sample_interval(1000);
+
+    for ts in &timestamps {
+        writer.write_sample(1, 0, *ts, StatusFlags::empty(), &[("test.py", "func", 10)]);
+    }
+    writer.finish().expect("Failed to finish");
+
+    let reader = ProfileReader::open(&path).expect("Failed to open");
+    let mut read_timestamps = Vec::new();
+    for result in reader.iter_samples() {
+        let sample = result.expect("Failed to read");
+        read_timestamps.push(sample.timestamp_us);
+    }
+
+    // THEN
+    assert_eq!(timestamps, read_timestamps);
+}
+
+#[test]
+fn test_timestamp_preservation_with_rle() {
+    // GIVEN
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+
+    // Identical samples (triggers RLE) with different timestamps
+    let mut writer =
+        ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
+    writer.set_python_version(3, 12, 0);
+    writer.set_start_timestamp(1_000_000);
+    writer.set_sample_interval(100);
+
+    let mut expected_timestamps = Vec::new();
+
+    // WHEN
+    for i in 0..50 {
+        let ts = 1_000_000u64 + i * 100;
+        expected_timestamps.push(ts);
+        writer.write_sample(
+            1,
+            0,
+            ts,
+            StatusFlags::empty(),
+            &[("rle.py", "rle_func", 42)],
+        );
+    }
+    writer.finish().expect("Failed to finish");
+
+    let reader = ProfileReader::open(&path).expect("Failed to open");
+    let mut read_timestamps = Vec::new();
+    for result in reader.iter_samples() {
+        let sample = result.expect("Failed to read");
+        read_timestamps.push(sample.timestamp_us);
+    }
+
+    // THEN
+    assert_eq!(expected_timestamps, read_timestamps);
+}
+
+#[test]
+fn test_reader_header_accessor() {
+    // GIVEN
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        StatusFlags::empty(),
+        vec![make_frame("test.py", "func", 1)],
+    )];
+    let (_read_samples, temp) = roundtrip(&samples, 1000, false);
+
+    // WHEN
+    let reader = ProfileReader::open(temp.path()).expect("Failed to open");
+    let header = reader.header();
+
+    // THEN
+    assert_eq!(header.sample_count, 1);
+    assert_eq!(header.sample_interval_us, 1000);
+}
+
+#[test]
+fn test_reader_start_timestamp_accessor() {
+    // GIVEN A profile file with specific start timestamp
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+
+    let mut writer =
+        ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
+    writer.set_python_version(3, 13, 0);
+    writer.set_start_timestamp(5_000_000);
+    writer.set_sample_interval(500);
+    writer.write_sample(1, 0, 5_000_000, StatusFlags::empty(), &[("t.py", "f", 1)]);
+    writer.finish().expect("Failed to finish");
+
+    // WHEN: We access start_timestamp
+    let reader = ProfileReader::open(&path).expect("Failed to open");
+
+    // THEN: The value matches what we set
+    assert_eq!(reader.start_timestamp(), 5_000_000);
+}
+
+#[test]
+fn test_reader_sample_interval_accessor() {
+    // GIVEN A profile file with specific sample interval
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+
+    let mut writer =
+        ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
+    writer.set_python_version(3, 13, 0);
+    writer.set_start_timestamp(1_000_000);
+    writer.set_sample_interval(2500);
+    writer.write_sample(1, 0, 1_000_000, StatusFlags::empty(), &[("t.py", "f", 1)]);
+    writer.finish().expect("Failed to finish");
+
+    // WHEN: We access sample_interval
+    let reader = ProfileReader::open(&path).expect("Failed to open");
+
+    // THEN: The value matches what we set
+    assert_eq!(reader.sample_interval(), 2500);
+}
+
+#[test]
+fn test_reader_thread_count_accessor() {
+    // GIVEN
+    let samples = vec![
+        TestSample::new(
+            1,
+            0,
+            StatusFlags::empty(),
+            vec![make_frame("t.py", "f1", 1)],
+        ),
+        TestSample::new(
+            2,
+            0,
+            StatusFlags::empty(),
+            vec![make_frame("t.py", "f2", 2)],
+        ),
+        TestSample::new(
+            3,
+            0,
+            StatusFlags::empty(),
+            vec![make_frame("t.py", "f3", 3)],
+        ),
+    ];
+    let (_read_samples, temp) = roundtrip(&samples, 1000, false);
+
+    // WHEN
+    let reader = ProfileReader::open(temp.path()).expect("Failed to open");
+
+    // THEN
+    assert_eq!(reader.thread_count(), 3);
+}
+
+#[test]
+fn test_reader_strings_accessor() {
+    // GIVEN
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        StatusFlags::empty(),
+        vec![
+            make_frame("unique_file.py", "unique_func", 1),
+            make_frame("another_file.py", "another_func", 2),
+        ],
+    )];
+    let (_read_samples, temp) = roundtrip(&samples, 1000, false);
+
+    // WHEN
+    let reader = ProfileReader::open(temp.path()).expect("Failed to open");
+    let strings = reader.strings();
+
+    // THEN
+    assert!(strings.iter().any(|s| s == "unique_file.py"));
+    assert!(strings.iter().any(|s| s == "unique_func"));
+    assert!(strings.iter().any(|s| s == "another_file.py"));
+    assert!(strings.iter().any(|s| s == "another_func"));
+}
+
+#[test]
+fn test_reader_frames_accessor() {
+    // GIVEN
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        StatusFlags::empty(),
+        vec![
+            make_frame("f1.py", "func1", 10),
+            make_frame("f2.py", "func2", 20),
+            make_frame("f3.py", "func3", 30),
+        ],
+    )];
+    let (_read_samples, temp) = roundtrip(&samples, 1000, false);
+
+    // WHEN
+    let reader = ProfileReader::open(temp.path()).expect("Failed to open");
+    let frames = reader.frames();
+
+    // THEN
+    assert_eq!(frames.len(), 3);
+}
+
+#[test]
+fn test_reader_sample_count_accessor() {
+    // GIVEN
+    let samples: Vec<TestSample> = (0..25)
+        .map(|i| TestSample::new(1, 0, StatusFlags::empty(), vec![make_frame("t.py", "f", i)]))
+        .collect();
+    let (_read_samples, temp) = roundtrip(&samples, 1000, false);
+
+    // WHEN
+    let reader = ProfileReader::open(temp.path()).expect("Failed to open");
+
+    // THEN
+    assert_eq!(reader.sample_count(), 25);
+}
+
+#[test]
+fn test_reader_stats() {
+    // GIVEN
+    let samples = vec![
+        TestSample::new(1, 0, StatusFlags::empty(), vec![make_frame("a.py", "a", 1)]),
+        TestSample::new(2, 0, StatusFlags::empty(), vec![make_frame("b.py", "b", 2)]),
+    ];
+    let (_read_samples, temp) = roundtrip(&samples, 1000, false);
+
+    // WHEN
+    let reader = ProfileReader::open(temp.path()).expect("Failed to open");
+    let stats = reader.stats();
+
+    // THEN
+    assert!(stats.file_size > 0);
+    assert_eq!(stats.sample_count, 2);
+    assert_eq!(stats.thread_count, 2);
+    assert!(stats.string_count >= 4, "At least filenames and funcnames");
+    assert_eq!(stats.frame_count, 2);
+    assert!(stats.sample_data_size > 0);
+    assert_eq!(stats.compression, "none");
+}
+
+#[test]
+fn test_error_invalid_file_path() {
+    // GIVEN A non-existent file path
+    let path = "/nonexistent/path/to/profile.bin";
+
+    // WHEN: We try to open it
+    let result = ProfileReader::open(path);
+
+    // THEN: An appropriate error is returned
+    assert!(result.is_err(), "Should fail for non-existent path");
+}
+
+#[test]
+fn test_error_empty_file() {
+    // GIVEN An empty file
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+    // File is empty by default
+
+    // WHEN: We try to open it
+    let result = ProfileReader::open(&path);
+
+    // THEN: An error is returned (can't read header)
+    assert!(result.is_err(), "Should fail for empty file");
+}
+
+#[test]
+fn test_error_invalid_magic_bytes() {
+    // GIVEN A file with invalid magic bytes
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+    std::fs::write(&path, b"NOT_A_PROFILE_FILE_AT_ALL").expect("Failed to write");
+
+    // WHEN: We try to open it
+    let result = ProfileReader::open(&path);
+
+    // THEN: An error is returned for invalid magic
+    assert!(result.is_err(), "Should fail for invalid magic bytes");
+}
+
+#[test]
+fn test_error_truncated_header() {
+    // GIVEN A file with partial header (only magic bytes)
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+    // Write valid magic but incomplete header
+    std::fs::write(&path, b"TACH").expect("Failed to write");
+
+    // WHEN: We try to open it
+    let result = ProfileReader::open(&path);
+
+    // THEN: An error is returned for truncated header
+    assert!(result.is_err(), "Should fail for truncated header");
+}
+
+#[test]
+fn test_error_truncated_file() {
+    // GIVEN A valid profile file that gets truncated
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+
+    // First create a valid profile
+    {
+        let mut writer = ProfileWriter::create(&path, WriteOptions::no_compression())
+            .expect("Failed to create writer");
+        writer.set_python_version(3, 13, 0);
+        writer.set_start_timestamp(1_000_000);
+        writer.set_sample_interval(1000);
+        for i in 0..100 {
+            // Small test index fits in i32
+            let lineno = i as i32;
+            writer.write_sample(
+                1,
+                0,
+                1_000_000 + i * 1000,
+                StatusFlags::empty(),
+                &[("test.py", "func", lineno)],
+            );
+        }
+        writer.finish().expect("Failed to finish");
+    }
+
+    // Read the file and truncate it
+    let data = std::fs::read(&path).expect("Failed to read");
+    let truncated_len = data.len() / 2; // Cut file in half
+    std::fs::write(&path, &data[..truncated_len]).expect("Failed to write truncated");
+
+    // WHEN: We try to open the truncated file
+    let result = ProfileReader::open(&path);
+
+    // THEN: An error is returned (footer missing or data corrupted)
+    assert!(result.is_err(), "Should fail for truncated file");
+}
+
+#[test]
+fn test_boundary_empty_profile() {
+    // GIVEN A profile with zero samples
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+
+    let mut writer = ProfileWriter::create(&path, WriteOptions::no_compression())
+        .expect("Failed to create writer");
+    writer.set_python_version(3, 13, 0);
+    writer.set_start_timestamp(1_000_000);
+    writer.set_sample_interval(1000);
+    // Write NO samples
+    writer.finish().expect("Failed to finish");
+
+    // WHEN: We read the empty profile
+    let reader = ProfileReader::open(&path).expect("Failed to open");
+
+    // THEN: It should be valid but empty
+    assert_eq!(reader.sample_count(), 0);
+    assert_eq!(reader.thread_count(), 0);
+    let samples: Vec<_> = reader.iter_samples().collect();
+    assert!(samples.is_empty());
+}
+
+#[test]
+fn test_boundary_max_line_number() {
+    // GIVEN A sample with maximum i32 line number
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        StatusFlags::empty(),
+        vec![make_frame("test.py", "func", i32::MAX)],
+    )];
+
+    // WHEN: We round-trip
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN: Max line number is preserved
+    assert_eq!(read_samples[0].frames[0].2, i32::MAX);
+}
+
+#[test]
+fn test_boundary_min_line_number() {
+    // GIVEN A sample with minimum i32 line number
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        StatusFlags::empty(),
+        vec![make_frame("test.py", "func", i32::MIN)],
+    )];
+
+    // WHEN: We round-trip
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN: Min line number is preserved
+    assert_eq!(read_samples[0].frames[0].2, i32::MIN);
+}
+
+#[test]
+fn test_boundary_large_thread_id() {
+    // GIVEN A sample with large thread ID
+    let large_tid = 0x7FFF_FFFF_FFFF_FFFFu64;
+    let samples = vec![TestSample::new(
+        large_tid,
+        0,
+        StatusFlags::empty(),
+        vec![make_frame("test.py", "func", 1)],
+    )];
+
+    // WHEN: We round-trip
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN: Large thread ID is preserved
+    assert_eq!(read_samples[0].thread_id, large_tid);
+}
+
+#[test]
+fn test_boundary_all_status_flags() {
+    // GIVEN A sample with all status flags set
+    let all_flags = StatusFlags::HAS_GIL
+        | StatusFlags::ON_CPU
+        | StatusFlags::GIL_REQUESTED
+        | StatusFlags::HAS_EXCEPTION
+        | StatusFlags::UNKNOWN;
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        all_flags,
+        vec![make_frame("test.py", "func", 1)],
+    )];
+
+    // WHEN: We round-trip
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN: All flags are preserved
+    assert_eq!(read_samples[0].status, all_flags);
+}
+
+#[test]
+fn test_boundary_very_long_strings() {
+    // GIVEN A sample with very long filename and function name
+    let long_filename = format!("/very/long/path/{}/file.py", "subdir/".repeat(100));
+    let long_funcname = format!("very_long_function_name_{}", "x".repeat(500));
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        StatusFlags::empty(),
+        vec![(long_filename.as_str(), long_funcname.as_str(), 1)],
+    )];
+
+    // WHEN: We round-trip
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN: Long strings are preserved
+    assert_eq!(read_samples[0].frames[0].0, long_filename);
+    assert_eq!(read_samples[0].frames[0].1, long_funcname);
+}
+
+#[test]
+fn test_boundary_empty_strings() {
+    // GIVEN A sample with empty filename and function name
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        StatusFlags::empty(),
+        vec![("", "", 1)],
+    )];
+
+    // WHEN: We round-trip
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN: Empty strings are preserved
+    assert_eq!(read_samples[0].frames[0].0, "");
+    assert_eq!(read_samples[0].frames[0].1, "");
+}
+
+#[test]
+fn test_boundary_single_frame_zero_depth() {
+    // GIVEN A sample with a single frame (minimum valid depth)
+    let samples = vec![TestSample::new(
+        1,
+        0,
+        StatusFlags::empty(),
+        vec![make_frame("single.py", "single", 1)],
+    )];
+
+    // WHEN: We round-trip
+    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
+
+    // THEN: Single frame is preserved
+    assert_eq!(read_samples[0].frames.len(), 1);
+    assert_eq!(read_samples[0].frames[0].1, "single");
+}

@@ -1,0 +1,198 @@
+//! Shared test utilities for chronon integration tests.
+use std::io::Read;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn python_path() -> String {
+    std::env::var("CHRONON_TEST_PYTHON").expect(
+        "CHRONON_TEST_PYTHON environment variable must be set to Python 3.12+ interpreter path",
+    )
+}
+
+#[must_use]
+/// # Panics
+/// Panics if binding to an ephemeral port fails.
+pub fn create_server_socket_ephemeral() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to ephemeral port");
+    let port = listener
+        .local_addr()
+        .expect("Failed to get local address")
+        .port();
+    listener
+        .set_nonblocking(false)
+        .expect("Failed to set blocking mode");
+    (listener, port)
+}
+
+/// Wait for a client to connect to `listener` within `ACCEPT_TIMEOUT`.
+///
+/// # Errors
+/// Returns an error if no connection arrives before timeout.
+pub fn accept_with_timeout(listener: &TcpListener) -> Result<TcpStream, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Failed to set nonblocking accept: {e}"))?;
+
+    let start = std::time::Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                let _ = listener.set_nonblocking(false);
+                return Ok(stream);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if start.elapsed() >= ACCEPT_TIMEOUT {
+                    let _ = listener.set_nonblocking(false);
+                    let addr: Option<SocketAddr> = listener.local_addr().ok();
+                    return Err(format!(
+                        "Timeout waiting for Python process connection after {:?} on {:?}",
+                        ACCEPT_TIMEOUT, addr
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = listener.set_nonblocking(false);
+                return Err(format!("Failed to accept connection: {e}"));
+            }
+        }
+    }
+}
+
+/// # Errors
+/// Returns an error if the expected signal is not received within the timeout.
+pub fn wait_for_signal(stream: &mut TcpStream, expected: &[u8]) -> Result<Vec<u8>, String> {
+    stream
+        .set_read_timeout(Some(SHORT_TIMEOUT))
+        .map_err(|e| format!("Failed to set timeout: {e}"))?;
+
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        if buffer.windows(expected.len()).any(|w| w == expected) {
+            return Ok(buffer);
+        }
+
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err(format!(
+                    "Connection closed before receiving expected signal. Expected: {:?}, Got: {:?}",
+                    String::from_utf8_lossy(expected),
+                    String::from_utf8_lossy(&buffer[buffer.len().saturating_sub(200)..])
+                ));
+            }
+            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(format!(
+                    "Timeout waiting for signal. Expected: {:?}, Got: {:?}",
+                    String::from_utf8_lossy(expected),
+                    String::from_utf8_lossy(&buffer[buffer.len().saturating_sub(200)..])
+                ));
+            }
+            Err(e) => return Err(format!("Read error: {e}")),
+        }
+    }
+}
+
+pub struct PythonFixture {
+    child: Child,
+    pid: i32,
+    _temp_dir: Option<tempfile::TempDir>,
+}
+
+impl PythonFixture {
+    #[must_use]
+    /// # Panics
+    /// Panics if the Python process cannot be spawned.
+    pub fn spawn_script(script: &str) -> Self {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp directory");
+        let script_path = temp_dir.path().join("test_script.py");
+        std::fs::write(&script_path, script).expect("Failed to write script");
+
+        let python = python_path();
+        let mut child = Command::new(&python)
+            .arg(&script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("Failed to spawn Python at '{python}': {e}"));
+        let pid = child.id() as i32;
+
+        std::thread::sleep(Duration::from_millis(50));
+
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("Python process exited immediately with status: {status}");
+        }
+
+        Self {
+            child,
+            pid,
+            _temp_dir: Some(temp_dir),
+        }
+    }
+
+    #[must_use]
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    fn dump_output(&mut self) {
+        let mut out = Vec::new();
+        if let Some(mut stdout) = self.child.stdout.take() {
+            let _ = stdout.read_to_end(&mut out);
+        }
+        let mut err = Vec::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = stderr.read_to_end(&mut err);
+        }
+
+        if !out.is_empty() {
+            eprintln!(
+                "Python fixture stdout (pid {}):\n{}",
+                self.pid,
+                String::from_utf8_lossy(&out)
+            );
+        }
+        if !err.is_empty() {
+            eprintln!(
+                "Python fixture stderr (pid {}):\n{}",
+                self.pid,
+                String::from_utf8_lossy(&err)
+            );
+        }
+    }
+}
+
+impl Drop for PythonFixture {
+    fn drop(&mut self) {
+        let panicking = std::thread::panicking();
+
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+        }
+
+        let start = std::time::Instant::now();
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if start.elapsed() < SHORT_TIMEOUT => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) | Err(_) => {
+                    let _ = self.child.wait();
+                    break;
+                }
+            }
+        }
+
+        if panicking {
+            self.dump_output();
+        }
+    }
+}

@@ -1,0 +1,274 @@
+name: Test
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - name: "3.13"
+            version: "3.13"
+          - name: "3.14"
+            version: "3.14"
+          - name: "3.14t"
+            version: "3.14t"
+          - name: "3.15"
+            version: "3.15-dev"
+          - name: "3.15t"
+            version: "3.15-dev"
+            freethreaded: true
+
+    name: Test (Python ${{ matrix.python-version.name }})
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version.name }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version.version }}
+          allow-prereleases: true
+          freethreaded: ${{ matrix.python-version.freethreaded || false }}
+
+      - name: Verify Python
+        run: python --version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ matrix.python-version.name }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ matrix.python-version.name }}-
+
+      - name: Build
+        run: cargo build --verbose
+
+      - name: Run tests
+        run: cargo test --verbose
+        env:
+          CHRONON_TEST_PYTHON: python
+
+  test-macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - name: "3.13"
+            version: "3.13"
+          - name: "3.14"
+            version: "3.14"
+          - name: "3.14t"
+            version: "3.14t"
+          - name: "3.15"
+            version: "3.15-dev"
+          - name: "3.15t"
+            version: "3.15-dev"
+            freethreaded: true
+
+    name: Test macOS (Python ${{ matrix.python-version.name }})
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version.name }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version.version }}
+          allow-prereleases: true
+          freethreaded: ${{ matrix.python-version.freethreaded || false }}
+
+      - name: Verify Python
+        run: python --version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ matrix.python-version.name }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ matrix.python-version.name }}-
+
+      - name: Build
+        run: cargo build --verbose
+
+      - name: Run tests
+        run: sudo -E cargo test --verbose
+        env:
+          CHRONON_TEST_PYTHON: python
+
+  coverage:
+    runs-on: ubuntu-latest
+    name: Coverage
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        id: py313
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Python 3.14
+        id: py314
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          allow-prereleases: true
+
+      - name: Set up Python 3.14t
+        id: py314t
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14t"
+          allow-prereleases: true
+
+      - name: Set up Python 3.15-dev
+        id: py315
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.15-dev"
+          allow-prereleases: true
+
+      - name: Set up Python 3.15t-dev
+        id: py315t
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.15-dev"
+          allow-prereleases: true
+          freethreaded: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-coverage-
+
+      - name: Run coverage with Python 3.13
+        run: cargo llvm-cov --all-features --no-report
+        env:
+          CHRONON_TEST_PYTHON: ${{ steps.py313.outputs.python-path }}
+
+      - name: Run coverage with Python 3.14
+        run: cargo llvm-cov --all-features --no-report
+        env:
+          CHRONON_TEST_PYTHON: ${{ steps.py314.outputs.python-path }}
+
+      - name: Run coverage with Python 3.14t
+        run: cargo llvm-cov --all-features --no-report
+        env:
+          CHRONON_TEST_PYTHON: ${{ steps.py314t.outputs.python-path }}
+
+      - name: Run coverage with Python 3.15-dev
+        run: cargo llvm-cov --all-features --no-report
+        env:
+          CHRONON_TEST_PYTHON: ${{ steps.py315.outputs.python-path }}
+
+      - name: Run coverage with Python 3.15t-dev
+        run: cargo llvm-cov --all-features --no-report
+        env:
+          CHRONON_TEST_PYTHON: ${{ steps.py315t.outputs.python-path }}
+
+      - name: Install gdb and enable ptrace
+        run: |
+          sudo apt-get install -y gdb
+          sudo sysctl kernel.yama.ptrace_scope=0
+
+      - name: Run CLI coverage tests
+        run: |
+          # Start a Python process in the background for CLI testing
+          ${{ steps.py313.outputs.python-path }} -c "import time; time.sleep(120)" &
+          PID=$!
+          sleep 1
+
+          # Dump commands with live process
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" || true
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --native || true
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --no-source || true
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --blocking || true
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --blocking --native || true
+
+          # Generate core file
+          CORE_FILE="/tmp/core.$PID"
+          sudo gcore -o /tmp/core "$PID" || true
+
+          # Commands with core file
+          if [ -f "$CORE_FILE" ]; then
+            # Dump with core file
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" || true
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --native || true
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --lib-method rendezvous || true
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --lib-method nt-file || true
+
+            # Flamegraph with core file
+            cargo llvm-cov run --no-report --bin chronon -- flamegraph --core "$CORE_FILE" -o /tmp/flame_core.svg || true
+            cargo llvm-cov run --no-report --bin chronon -- flamegraph --core "$CORE_FILE" --native -o /tmp/flame_core_native.svg || true
+          fi
+
+          # Flamegraph commands with different modes
+          for mode in wall cpu gil all; do
+            cargo llvm-cov run --no-report --bin chronon -- flamegraph "$PID" -d 1 -m "$mode" -o "/tmp/flame_$mode.svg" || true
+          done
+
+          # Flamegraph with flags
+          cargo llvm-cov run --no-report --bin chronon -- flamegraph "$PID" -d 1 --native -o /tmp/flame_native.svg || true
+          cargo llvm-cov run --no-report --bin chronon -- flamegraph "$PID" -d 1 --blocking -o /tmp/flame_blocking.svg || true
+          cargo llvm-cov run --no-report --bin chronon -- flamegraph "$PID" -d 1 --blocking --native -o /tmp/flame_blocking_native.svg || true
+          cargo llvm-cov run --no-report --bin chronon -- flamegraph "$PID" -d 1 --no-gc -o /tmp/flame_nogc.svg || true
+
+          # Benchmark commands
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 || true
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --native || true
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --blocking || true
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --blocking --native || true
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --no-cache || true
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --threads main || true
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --threads active || true
+
+          # Cleanup
+          kill $PID 2>/dev/null || true
+          sudo rm -f "$CORE_FILE"
+
+      - name: Generate coverage report
+        run: cargo llvm-cov report --lcov --output-path lcov.info
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov.info
+          fail_ci_if_error: false
