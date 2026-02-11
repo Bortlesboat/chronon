@@ -17,7 +17,7 @@ version = "0.1.0"
 edition = "2021"
 description = "A Rust port of CPython's chronon sampling profiler for remote Python process debugging"
 license = "MIT"
-repository = "https://github.com/pablogsal/chronon"
+repository = "https://github.com/hudson-trading/chronon"
 keywords = ["profiler", "python", "sampling", "performance"]
 categories = ["development-tools::profiling"]
 
