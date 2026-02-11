@@ -1108,7 +1108,7 @@ fffff0103000-fffff0124000 rw-p 00000000 00:00 0                          [stack]
 
             // Base should be page-aligned
             assert!(
-                base.is_multiple_of(0x1000),
+                base % 0x1000 == 0,
                 "Base address 0x{base:x} for {path} should be page-aligned",
             );
         }

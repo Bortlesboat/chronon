@@ -129,8 +129,9 @@ impl RemoteAddress {
     /// Check if the address is aligned to the given alignment.
     #[inline]
     #[must_use]
+    #[allow(clippy::manual_is_multiple_of)]
     pub const fn is_aligned(self, alignment: usize) -> bool {
-        self.0.is_multiple_of(alignment)
+        self.0 % alignment == 0
     }
 }
 

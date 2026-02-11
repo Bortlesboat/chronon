@@ -157,7 +157,8 @@ fn run_benchmark(unwinder: &mut InitializedAnyUnwinder, duration_seconds: u64) -
         let work_elapsed = work_start.elapsed().as_secs_f64();
         total_work_time += work_elapsed;
 
-        if total_attempts.is_multiple_of(BENCHMARK_PROGRESS_INTERVAL) {
+        #[allow(clippy::manual_is_multiple_of)]
+        if total_attempts % BENCHMARK_PROGRESS_INTERVAL == 0 {
             let avg_work_time_us = (total_work_time / total_attempts as f64) * 1e6;
             let work_rate = if total_work_time > 0.0 {
                 total_attempts as f64 / total_work_time

@@ -1168,7 +1168,8 @@ fn test_multi_thread_stress() {
             let r2 = pseudo_random(seed + r, j);
             // 64-bit platform: u64 fits in usize
             let tid = thread_ids[(r2 as usize) % thread_ids.len()];
-            let status = if r2.is_multiple_of(3) {
+            #[allow(clippy::manual_is_multiple_of)]
+            let status = if r2 % 3 == 0 {
                 StatusFlags::HAS_GIL
             } else if r2 % 3 == 1 {
                 StatusFlags::ON_CPU

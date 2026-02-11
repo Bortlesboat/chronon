@@ -230,7 +230,7 @@ mod tests {
                         let base = calculate_base_svma(&elf);
                         // Base SVMA should be page-aligned (typically 4K or larger)
                         assert!(
-                            base.is_multiple_of(0x1000) || base == 0,
+                            base % 0x1000 == 0 || base == 0,
                             "base_svma {base} should be page-aligned for {path}",
                         );
                         return;
