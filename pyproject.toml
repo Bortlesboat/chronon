@@ -6,16 +6,13 @@ build-backend = "maturin"
 name = "chronon"
 version = "0.1.0"
 description = "High-performance Python profiler with Jupyter integration"
-requires-python = ">=3.9"
+requires-python = ">=3.12"
 license = {text = "MIT"}
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Rust",
@@ -34,3 +31,14 @@ features = ["pyo3/extension-module"]
 python-source = "python"
 module-name = "chronon._native"
 manifest-path = "chronon-py/Cargo.toml"
+
+[tool.cibuildwheel]
+build = "cp312-* cp313-* cp314-*"
+skip = "*-win* *-macosx_* *-musllinux_* *_i686"
+test-skip = "cp312-*"
+test-command = "pytest --import-mode=importlib {project}/python/tests -v"
+
+[tool.cibuildwheel.linux]
+before-all = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"
+environment = { PATH = "$HOME/.cargo/bin:$PATH" }
+test-requires = ["pytest"]

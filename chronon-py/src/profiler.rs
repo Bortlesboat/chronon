@@ -171,7 +171,7 @@ impl Profiler {
     ///     - `has_exception`: Whether thread has an active exception
     ///     - `in_gc`: Whether the interpreter is in garbage collection
     ///     - frames: List of frame dictionaries
-    fn sample(&mut self, py: Python<'_>) -> PyResult<PyObject> {
+    fn sample(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let trace = self.sampler.sample().map_err(sampler_err_to_py)?;
 
         let result = PyList::empty(py);

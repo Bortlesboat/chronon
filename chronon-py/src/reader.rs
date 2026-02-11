@@ -46,7 +46,7 @@ fn aggregate_frames<K, F>(
     self_only: bool,
     value_per_sample: u64,
     key_fn: F,
-) -> PyResult<PyObject>
+) -> PyResult<Py<PyAny>>
 where
     K: Eq + Hash + ToPyKey,
     F: Fn(&Frame) -> Option<K>,
@@ -213,7 +213,7 @@ impl Profile {
     /// anywhere in the call stack when a sample is taken, it gets counted.
     ///
     /// Returns a dict mapping (file, line) tuples to total time in microseconds.
-    fn line_times(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn line_times(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         aggregate_frames(
             &self.samples_data,
             py,
@@ -229,7 +229,7 @@ impl Profile {
     /// time spent directly executing code in that location, not waiting for callees.
     ///
     /// Returns a dict mapping (file, line) tuples to self time in microseconds.
-    fn line_self_times(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn line_self_times(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         aggregate_frames(
             &self.samples_data,
             py,
@@ -242,7 +242,7 @@ impl Profile {
     /// Get aggregated time per function as a dictionary.
     ///
     /// Returns a dict mapping (file, function, line) tuples to total time in microseconds.
-    fn function_times(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn function_times(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         aggregate_frames(
             &self.samples_data,
             py,
@@ -261,7 +261,7 @@ impl Profile {
     ///
     /// Returns a dict mapping (file, line, opcode) tuples to count.
     /// Only includes frames where opcode was captured.
-    fn opcode_counts(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn opcode_counts(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         aggregate_frames(&self.samples_data, py, false, 1, |frame| {
             frame
                 .opcode
@@ -272,7 +272,7 @@ impl Profile {
     /// Get aggregated self opcode counts (leaf frames only).
     ///
     /// Returns a dict mapping (file, line, opcode) tuples to count.
-    fn opcode_self_counts(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn opcode_self_counts(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         aggregate_frames(&self.samples_data, py, true, 1, |frame| {
             frame
                 .opcode
@@ -297,7 +297,7 @@ impl Profile {
     ///     - `cpu_unknown`: Number of samples where CPU state is unknown
     ///     - `has_exception`: Number of samples with active exception
     ///     - `gc_samples`: Number of samples in GC
-    fn runtime_stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn runtime_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let mut total = 0u64;
         let mut gil_held = 0u64;
         let mut gil_requested = 0u64;
@@ -343,7 +343,7 @@ impl Profile {
     ///
     /// Returns a dict mapping stack strings to sample counts.
     /// Format: "func1 (file1:line1);func2 (file2:line2)" -> count
-    fn collapsed_stacks(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn collapsed_stacks(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let mut stacks: HashMap<String, u64> = HashMap::new();
 
         for sample in &self.samples_data {
@@ -384,7 +384,7 @@ impl Profile {
         py: Python<'_>,
         source_file: &str,
         match_basename: bool,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let line_opcodes = self.collect_opcode_stats(source_file, match_basename);
         Self::opcode_stats_to_py(py, line_opcodes)
     }
@@ -444,7 +444,7 @@ impl Profile {
     }
 
     /// Convert opcode statistics to a nested Python dictionary.
-    fn opcode_stats_to_py(py: Python<'_>, stats: OpcodeStats) -> PyResult<PyObject> {
+    fn opcode_stats_to_py(py: Python<'_>, stats: OpcodeStats) -> PyResult<Py<PyAny>> {
         let result = PyDict::new(py);
         for (line, opcode_map) in stats {
             let opcode_dict = PyDict::new(py);
