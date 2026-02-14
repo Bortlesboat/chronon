@@ -1,7 +1,8 @@
 //! Speedscope collector - produces speedscope.app compatible JSON.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
@@ -9,7 +10,15 @@ use rustc_hash::FxHashMap;
 use chronon_unwind::native::NativeFrame;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
+use super::utils::escape_json_string;
 use super::Collector;
+
+// 64-bit FNV-1a prime for stack fingerprinting.
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+// 64-bit FNV-1a offset basis to avoid trivial leading-zero collisions.
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+// Binary spool header marker/version for streamed run records.
+const SPOOL_MAGIC: &[u8] = b"CHSSPOOL1";
 
 /// A frame in the speedscope format.
 #[derive(Clone)]
@@ -20,65 +29,101 @@ struct SpeedscopeFrame {
     col: Option<i32>,
 }
 
-/// Per-thread/profile data using flat storage for efficiency.
+/// Pending per-thread run state (single in-flight run per thread).
 struct ProfileData {
     name: String,
-    sample_frames: Vec<u32>,
-    sample_offsets: Vec<u32>,
-    weights: Vec<f64>,
+    last_stack: Option<Box<[u32]>>,
+    last_hash: u64,
+    weight_us: u64,
 }
 
 impl ProfileData {
     fn new(name: String) -> Self {
-        let mut offsets = Vec::with_capacity(4097);
-        offsets.push(0); // First sample starts at 0
         Self {
             name,
-            sample_frames: Vec::with_capacity(4096 * 16),
-            sample_offsets: offsets,
-            weights: Vec::with_capacity(4096),
+            last_stack: None,
+            last_hash: 0,
+            weight_us: 0,
         }
     }
 
     #[inline]
-    fn push_sample(&mut self, frames: &[u32], weight: f64) {
-        self.sample_frames.extend_from_slice(frames);
-        // Frame count fits in u32
-        self.sample_offsets.push(self.sample_frames.len() as u32);
-        self.weights.push(weight);
+    fn push_sample(
+        &mut self,
+        frames: &[u32],
+        stack_hash: u64,
+        weight_us: u64,
+    ) -> Option<(Box<[u32]>, u64)> {
+        // Fast-path fingerprint: most of the time a different hash means a different stack,
+        // so we can skip the full slice equality walk and let the CPU keep its dignity.
+        // If hashes match, we still check full stack equality for correctness,
+        // because collisions are possible.
+        if let Some(ref prev) = self.last_stack {
+            if self.last_hash == stack_hash && **prev == *frames {
+                self.weight_us = self.weight_us.saturating_add(weight_us);
+                return None;
+            }
+        }
+
+        let flushed = self.last_stack.take().map(|stack| (stack, self.weight_us));
+
+        self.last_stack = Some(Box::from(frames));
+        self.last_hash = stack_hash;
+        self.weight_us = weight_us;
+        flushed
     }
 
-    fn sample_count(&self) -> usize {
-        self.weights.len()
+    #[inline]
+    fn take_pending(&mut self) -> Option<(Box<[u32]>, u64)> {
+        self.last_stack.take().map(|stack| (stack, self.weight_us))
     }
+}
 
-    fn get_sample(&self, idx: usize) -> &[u32] {
-        let start = self.sample_offsets[idx] as usize;
-        let end = self.sample_offsets[idx + 1] as usize;
-        &self.sample_frames[start..end]
-    }
+#[derive(Default)]
+struct ThreadSummary {
+    end_value_us: u64,
 }
 
 /// Speedscope collector - produces speedscope.app compatible JSON.
 pub struct SpeedscopeCollector {
+    // We stream run records straight to disk while collecting, then assemble final JSON in
+    // `finish()`. This keeps RAM bounded to frame interning + one pending run per thread.
+    // Yes, finalization does extra I/O passes, but that's deliberate: disks are cheaper than
+    // surprise memory cliffs.
+    output_path: PathBuf,
+    spool_writer: BufWriter<File>,
+
     frames: Vec<SpeedscopeFrame>,
     frame_cache: FxHashMap<(usize, usize, i32), u32>,
-
     profiles: FxHashMap<u64, ProfileData>,
+
     sample_interval_us: u64,
     sample_count: u64,
     sample_buf: Vec<u32>,
+    write_error: Option<io::Error>,
 }
 
 impl SpeedscopeCollector {
     /// Create a new Speedscope collector.
-    #[must_use]
-    pub fn new(_start_timestamp_us: u64, sample_interval_us: u64) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns an I/O error if the spool output file cannot be created.
+    pub fn new(
+        output: &str,
+        _start_timestamp_us: u64,
+        sample_interval_us: u64,
+    ) -> io::Result<Self> {
+        let output_path = PathBuf::from(output);
+        let file = File::create(&output_path)?;
+        let mut spool_writer = BufWriter::with_capacity(256 * 1024, file);
+        spool_writer.write_all(SPOOL_MAGIC)?;
+
+        Ok(Self {
+            output_path,
+            spool_writer,
             frames: Vec::with_capacity(256),
             frame_cache: FxHashMap::default(),
             profiles: FxHashMap::default(),
-            // Default to 1ms if not specified (for weight calculation)
             sample_interval_us: if sample_interval_us == 0 {
                 1000
             } else {
@@ -86,6 +131,49 @@ impl SpeedscopeCollector {
             },
             sample_count: 0,
             sample_buf: Vec::with_capacity(64),
+            write_error: None,
+        })
+    }
+
+    #[inline]
+    fn set_error_once(&mut self, err: io::Error) {
+        if self.write_error.is_none() {
+            self.write_error = Some(err);
+        }
+    }
+
+    #[inline]
+    fn write_run_record(
+        &mut self,
+        thread_id: u64,
+        weight_us: u64,
+        stack: &[u32],
+    ) -> io::Result<()> {
+        let writer = &mut self.spool_writer;
+        writer.write_all(&thread_id.to_le_bytes())?;
+        writer.write_all(&weight_us.to_le_bytes())?;
+        let depth = stack.len() as u32;
+        writer.write_all(&depth.to_le_bytes())?;
+        for &frame_idx in stack {
+            writer.write_all(&frame_idx.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn flush_pending_runs(&mut self) {
+        let mut pending = Vec::new();
+        for (&thread_id, profile) in &mut self.profiles {
+            if let Some((stack, weight_us)) = profile.take_pending() {
+                pending.push((thread_id, stack, weight_us));
+            }
+        }
+
+        for (thread_id, stack, weight_us) in pending {
+            if let Err(err) = self.write_run_record(thread_id, weight_us, &stack) {
+                self.set_error_once(err);
+                break;
+            }
         }
     }
 
@@ -183,8 +271,9 @@ impl SpeedscopeCollector {
 
     /// Process a frame list into the sample buffer.
     #[inline]
-    fn process_frame_list(&mut self, frame_list: &FrameList) {
+    fn process_frame_list(&mut self, frame_list: &FrameList) -> u64 {
         self.sample_buf.clear();
+        let mut hash = FNV_OFFSET_BASIS;
 
         for frame_ref in frame_list.iter_all_flamegraph_order() {
             let idx = match frame_ref {
@@ -192,85 +281,86 @@ impl SpeedscopeCollector {
                 FrameRef::Native(nf) => self.get_or_create_native_frame(nf),
             };
             self.sample_buf.push(idx);
+            hash ^= idx as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
         }
+
+        hash
     }
 
-    /// Write the JSON output in the exact format speedscope expects.
-    fn write_json(&self, writer: &mut impl Write) -> std::io::Result<()> {
-        // Opening brace and metadata (order matters for compatibility)
-        write!(writer, r#"{{"exporter":"chronon","#)?;
-        write!(
-            writer,
-            r#""$schema":"https://www.speedscope.app/file-format-schema.json","#
-        )?;
-        write!(writer, r#""name":"Python Profile","#)?;
-        write!(writer, r#""activeProfileIndex":0,"#)?;
+    fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+        let mut base = path.as_os_str().to_os_string();
+        base.push(format!(".{suffix}"));
+        PathBuf::from(base)
+    }
 
-        // Profiles array (must come before shared)
-        write!(writer, r#""profiles":["#)?;
-        let mut first_profile = true;
-
-        for profile in self.profiles.values() {
-            if profile.sample_count() == 0 {
-                continue;
-            }
-
-            if !first_profile {
-                write!(writer, ",")?;
-            }
-            first_profile = false;
-
-            let total_weight_us: u64 = profile
-                .weights
-                .iter()
-                .map(|w| {
-                    // f64 -> u64: precision loss acceptable
-                    (w * 1_000_000.0) as u64
-                })
-                .sum();
-
-            write!(writer, r#"{{"type":"sampled","#)?;
-            write!(writer, r#""name":"{}","#, escape_json_string(&profile.name))?;
-            write!(writer, r#""unit":"microseconds","#)?;
-            write!(writer, r#""startValue":0,"#)?;
-            write!(writer, r#""endValue":{total_weight_us},"#)?;
-
-            // Samples array
-            write!(writer, r#""samples":["#)?;
-            for i in 0..profile.sample_count() {
-                if i > 0 {
-                    write!(writer, ",")?;
+    fn read_u64_opt(reader: &mut impl Read) -> io::Result<Option<u64>> {
+        let mut bytes = [0u8; 8];
+        let mut read = 0usize;
+        while read < bytes.len() {
+            let n = reader.read(&mut bytes[read..])?;
+            if n == 0 {
+                if read == 0 {
+                    return Ok(None);
                 }
-                let sample = profile.get_sample(i);
-                write!(writer, "[")?;
-                for (j, &idx) in sample.iter().enumerate() {
-                    if j > 0 {
-                        write!(writer, ",")?;
-                    }
-                    write!(writer, "{idx}")?;
-                }
-                write!(writer, "]")?;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated spool record (u64)",
+                ));
             }
-            write!(writer, "],")?;
-
-            // Weights array (in microseconds as integers)
-            write!(writer, r#""weights":["#)?;
-            for (i, &weight) in profile.weights.iter().enumerate() {
-                if i > 0 {
-                    write!(writer, ",")?;
-                }
-                // Weight in microseconds as integer
-                // f64 -> u64: precision loss acceptable
-                let weight_us = (weight * 1_000_000.0) as u64;
-                write!(writer, "{weight_us}")?;
-            }
-            write!(writer, "]}}")?;
+            read += n;
         }
-        write!(writer, "],")?;
+        Ok(Some(u64::from_le_bytes(bytes)))
+    }
 
-        // Shared frames (must come after profiles)
+    fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
+        let mut bytes = [0u8; 8];
+        reader.read_exact(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
+        let mut bytes = [0u8; 4];
+        reader.read_exact(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn for_each_spool_run<F>(spool_path: &Path, mut f: F) -> io::Result<()>
+    where
+        F: FnMut(u64, u64, &[u32]) -> io::Result<()>,
+    {
+        let file = File::open(spool_path)?;
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+
+        let mut magic = vec![0u8; SPOOL_MAGIC.len()];
+        reader.read_exact(&mut magic)?;
+        if magic != SPOOL_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid speedscope spool header",
+            ));
+        }
+
+        let mut frames = Vec::with_capacity(128);
+        while let Some(thread_id) = Self::read_u64_opt(&mut reader)? {
+            let weight_us = Self::read_u64(&mut reader)?;
+            let depth = Self::read_u32(&mut reader)? as usize;
+
+            frames.clear();
+            frames.reserve(depth.saturating_sub(frames.capacity()));
+            for _ in 0..depth {
+                frames.push(Self::read_u32(&mut reader)?);
+            }
+
+            f(thread_id, weight_us, &frames)?;
+        }
+
+        Ok(())
+    }
+
+    fn write_frames_json(frames: &[SpeedscopeFrame], writer: &mut impl Write) -> io::Result<()> {
         write!(writer, r#""shared":{{"frames":["#)?;
-        for (i, frame) in self.frames.iter().enumerate() {
+        for (i, frame) in frames.iter().enumerate() {
             if i > 0 {
                 write!(writer, ",")?;
             }
@@ -286,7 +376,105 @@ impl SpeedscopeCollector {
             }
             write!(writer, "}}")?;
         }
-        write!(writer, "]}}}}")?;
+        write!(writer, "]}}")?;
+        Ok(())
+    }
+
+    fn write_profiles_json(
+        profiles: &FxHashMap<u64, ProfileData>,
+        writer: &mut impl Write,
+        spool_path: &Path,
+        summaries: &FxHashMap<u64, ThreadSummary>,
+    ) -> io::Result<()> {
+        write!(writer, r#""profiles":["#)?;
+        let mut thread_ids: Vec<u64> = summaries.keys().copied().collect();
+        thread_ids.sort_unstable();
+
+        let mut first_profile = true;
+        for thread_id in thread_ids {
+            let summary = summaries.get(&thread_id).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing thread summary")
+            })?;
+
+            if !first_profile {
+                write!(writer, ",")?;
+            }
+            first_profile = false;
+
+            let profile_name = profiles
+                .get(&thread_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or("Thread");
+
+            write!(writer, r#"{{"type":"sampled","#)?;
+            write!(writer, r#""name":"{}","#, escape_json_string(profile_name))?;
+            write!(writer, r#""unit":"microseconds","#)?;
+            write!(writer, r#""startValue":0,"#)?;
+            write!(writer, r#""endValue":{},"#, summary.end_value_us)?;
+
+            write!(writer, r#""samples":["#)?;
+            let mut first_sample = true;
+            Self::for_each_spool_run(spool_path, |run_tid, _weight, stack| {
+                if run_tid != thread_id {
+                    return Ok(());
+                }
+                if !first_sample {
+                    write!(writer, ",")?;
+                }
+                first_sample = false;
+                write!(writer, "[")?;
+                for (i, frame_idx) in stack.iter().enumerate() {
+                    if i > 0 {
+                        write!(writer, ",")?;
+                    }
+                    write!(writer, "{frame_idx}")?;
+                }
+                write!(writer, "]")
+            })?;
+            write!(writer, "],")?;
+
+            write!(writer, r#""weights":["#)?;
+            let mut first_weight = true;
+            Self::for_each_spool_run(spool_path, |run_tid, weight_us, _stack| {
+                if run_tid != thread_id {
+                    return Ok(());
+                }
+                if !first_weight {
+                    write!(writer, ",")?;
+                }
+                first_weight = false;
+                write!(writer, "{weight_us}")
+            })?;
+            write!(writer, "]}}")?;
+        }
+        write!(writer, "]")?;
+        Ok(())
+    }
+
+    fn write_final_json(
+        frames: &[SpeedscopeFrame],
+        profiles: &FxHashMap<u64, ProfileData>,
+        writer: &mut impl Write,
+        spool_path: &Path,
+    ) -> io::Result<()> {
+        let mut summaries: FxHashMap<u64, ThreadSummary> = FxHashMap::default();
+        Self::for_each_spool_run(spool_path, |thread_id, weight_us, _stack| {
+            let summary = summaries.entry(thread_id).or_default();
+            summary.end_value_us = summary.end_value_us.saturating_add(weight_us);
+            Ok(())
+        })?;
+
+        write!(writer, r#"{{"exporter":"chronon","#)?;
+        write!(
+            writer,
+            r#""$schema":"https://www.speedscope.app/file-format-schema.json","#
+        )?;
+        write!(writer, r#""name":"Python Profile","#)?;
+        write!(writer, r#""activeProfileIndex":0,"#)?;
+        Self::write_profiles_json(profiles, writer, spool_path, &summaries)?;
+        write!(writer, ",")?;
+        Self::write_frames_json(frames, writer)?;
+        write!(writer, "}}")?;
 
         Ok(())
     }
@@ -300,33 +488,78 @@ impl Collector for SpeedscopeCollector {
         frame_list: &FrameList,
         _status: chronon_unwind::python::stack::ThreadStatus,
     ) {
-        if frame_list.is_empty() {
+        if self.write_error.is_some() || frame_list.is_empty() {
             return;
         }
 
-        self.process_frame_list(frame_list);
-        // Microsecond interval converted to seconds f64 for Speedscope format
-        let weight_s = self.sample_interval_us as f64 / 1_000_000.0;
+        let stack_hash = self.process_frame_list(frame_list);
+        if self.sample_buf.is_empty() {
+            return;
+        }
+
         let profile = self
             .profiles
             .entry(thread_id)
             .or_insert_with(|| ProfileData::new(format!("Thread-{thread_id}")));
-        profile.push_sample(&self.sample_buf, weight_s);
+
+        if let Some((stack, weight_us)) =
+            profile.push_sample(&self.sample_buf, stack_hash, self.sample_interval_us)
+        {
+            if let Err(err) = self.write_run_record(thread_id, weight_us, &stack) {
+                self.set_error_once(err);
+                return;
+            }
+        }
 
         self.sample_count += 1;
     }
 
-    fn finish(self: Box<Self>, output: &str) -> std::io::Result<()> {
-        let has_samples = self.profiles.values().any(|p| p.sample_count() > 0);
-        if !has_samples {
+    fn finish(self: Box<Self>, output: &str) -> io::Result<()> {
+        let mut this = *self;
+
+        this.flush_pending_runs();
+        if let Err(err) = this.spool_writer.flush() {
+            this.set_error_once(err);
+        }
+
+        let Self {
+            spool_writer,
+            write_error,
+            output_path,
+            sample_count,
+            frames,
+            profiles,
+            ..
+        } = this;
+
+        if let Some(err) = write_error {
+            return Err(err);
+        }
+
+        if sample_count == 0 {
             eprintln!("Warning: No samples collected, not writing profile");
+            let _ = std::fs::remove_file(&output_path);
             return Ok(());
         }
 
-        let file = File::create(output)?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        self.write_json(&mut writer)?;
-        writer.flush()?;
+        drop(spool_writer);
+
+        let spool_path = Self::sidecar_path(&output_path, "spool");
+        let final_path = Self::sidecar_path(&output_path, "final.tmp");
+
+        let _ = std::fs::remove_file(&spool_path);
+        let _ = std::fs::remove_file(&final_path);
+
+        std::fs::rename(&output_path, &spool_path)?;
+
+        let final_file = File::create(&final_path)?;
+        let mut final_writer = BufWriter::with_capacity(256 * 1024, final_file);
+        Self::write_final_json(&frames, &profiles, &mut final_writer, &spool_path)?;
+        final_writer.flush()?;
+        drop(final_writer);
+
+        std::fs::rename(&final_path, &output_path)?;
+        let _ = std::fs::remove_file(&spool_path);
 
         eprintln!("Speedscope profile written to {output}");
         eprintln!("Open at: https://www.speedscope.app/");
@@ -338,5 +571,3 @@ impl Collector for SpeedscopeCollector {
         self.sample_count
     }
 }
-
-use super::utils::escape_json_string;

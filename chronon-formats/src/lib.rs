@@ -74,8 +74,12 @@
 //! // Flamegraph: just needs the PID for the title.
 //! let fg = FlamegraphCollector::new(12345);
 //!
-//! // Speedscope: needs a start timestamp and sample interval (microseconds).
-//! let ss = SpeedscopeCollector::new(1_700_000_000_000_000, 1_000);
+//! // Speedscope: needs output path, start timestamp and sample interval (microseconds).
+//! let ss = SpeedscopeCollector::new(
+//!     "profile.speedscope.json",
+//!     1_700_000_000_000_000,
+//!     1_000,
+//! )?;
 //!
 //! // Gecko: needs PID, start timestamp, and sample interval.
 //! let gecko = GeckoCollector::new(12345, 1_700_000_000_000_000, 1_000);

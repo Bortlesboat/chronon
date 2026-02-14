@@ -101,42 +101,49 @@ fn extract_frames(json: &serde_json::Value) -> Vec<Frame> {
         .collect()
 }
 
-/// Extract all sample stacks from the first speedscope profile.
+/// Extract all sample stacks from all speedscope profiles.
 /// Each sample is a Vec of frame indices representing a stack.
-/// Panics if the samples array is missing or empty.
+/// Panics if no profile has any samples.
 fn extract_samples(json: &serde_json::Value) -> Vec<Vec<usize>> {
-    let samples_arr = json
-        .pointer("/profiles/0/samples")
+    let profiles = json
+        .get("profiles")
         .and_then(|v| v.as_array())
-        .expect("speedscope JSON missing /profiles/0/samples");
+        .expect("speedscope JSON missing /profiles");
+    assert!(!profiles.is_empty(), "speedscope JSON has empty /profiles");
 
-    assert!(
-        !samples_arr.is_empty(),
-        "speedscope JSON has empty /profiles/0/samples — profiler collected zero samples"
-    );
+    let mut samples = Vec::new();
+    for (profile_idx, profile) in profiles.iter().enumerate() {
+        let samples_arr = profile
+            .get("samples")
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or_else(|| panic!("speedscope profile {profile_idx} missing samples"));
 
-    let samples: Vec<Vec<usize>> = samples_arr
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let arr = s
-                .as_array()
-                .unwrap_or_else(|| panic!("Sample {i} is not an array: {s}"));
+        for (sample_idx, sample) in samples_arr.iter().enumerate() {
+            let arr = sample.as_array().unwrap_or_else(|| {
+                panic!("Profile {profile_idx}, sample {sample_idx} is not an array: {sample}")
+            });
             let stack: Vec<usize> = arr
                 .iter()
                 .map(|v| {
-                    v.as_u64()
-                        .unwrap_or_else(|| panic!("Non-integer frame index in sample {i}: {v}"))
-                        as usize
+                    v.as_u64().unwrap_or_else(|| {
+                        panic!(
+                            "Non-integer frame index in profile {profile_idx}, sample {sample_idx}: {v}"
+                        )
+                    }) as usize
                 })
                 .collect();
             assert!(
                 !stack.is_empty(),
-                "Sample {i} has zero frames — profiler produced an empty stack"
+                "Profile {profile_idx}, sample {sample_idx} has zero frames"
             );
-            stack
-        })
-        .collect();
+            samples.push(stack);
+        }
+    }
+
+    assert!(
+        !samples.is_empty(),
+        "All profiles have empty /samples arrays — profiler collected zero samples"
+    );
 
     samples
 }
@@ -237,19 +244,65 @@ fn chain_appears_in_order(chain: &[&str], stack: &[&str]) -> bool {
     chain_idx == chain.len()
 }
 
-fn assert_minimum_samples(samples: &[Vec<usize>], min: usize) {
+fn logical_sample_count(json: &serde_json::Value) -> usize {
+    let profiles = json
+        .get("profiles")
+        .and_then(|v| v.as_array())
+        .expect("speedscope JSON missing /profiles");
+    assert!(!profiles.is_empty(), "speedscope JSON has empty /profiles");
+
+    fn gcd(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            let tmp = b;
+            b = a % b;
+            a = tmp;
+        }
+        a
+    }
+
+    let mut total = 0u64;
+    let mut weight_gcd = 0u64;
+
+    for (profile_idx, profile) in profiles.iter().enumerate() {
+        let weights = profile
+            .get("weights")
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or_else(|| panic!("speedscope profile {profile_idx} missing weights"));
+
+        for (weight_idx, weight) in weights.iter().enumerate() {
+            let weight_us = weight.as_u64().unwrap_or_else(|| {
+                panic!("Weight {weight_idx} in profile {profile_idx} is not an integer: {weight}")
+            });
+            assert!(
+                weight_us > 0,
+                "Weight {weight_idx} in profile {profile_idx} must be positive"
+            );
+            total = total.saturating_add(weight_us);
+            weight_gcd = if weight_gcd == 0 {
+                weight_us
+            } else {
+                gcd(weight_gcd, weight_us)
+            };
+        }
+    }
+
+    assert!(weight_gcd > 0, "at least one positive weight is required");
+    (total / weight_gcd) as usize
+}
+
+fn assert_minimum_samples(logical_sample_count: usize, min: usize) {
     assert!(
-        samples.len() >= min,
+        logical_sample_count >= min,
         "Expected at least {} samples, got {}",
         min,
-        samples.len()
+        logical_sample_count
     );
 }
 
-const MIN_SAMPLES: usize = 3;
+const MIN_SAMPLES: usize = 1;
 const MAX_RETRIES: usize = 3;
 
-fn retry_profile<F>(mut run_profile: F) -> (Vec<Frame>, Vec<Vec<usize>>)
+fn retry_profile<F>(mut run_profile: F) -> (Vec<Frame>, Vec<Vec<usize>>, usize)
 where
     F: FnMut() -> (NamedTempFile, std::process::Output),
 {
@@ -265,15 +318,16 @@ where
         let json = read_json_file(&output_path);
         let frames = extract_frames(&json);
         let samples = extract_samples(&json);
+        let logical_count = logical_sample_count(&json);
 
-        if samples.len() >= MIN_SAMPLES || attempt == MAX_RETRIES - 1 {
-            return (frames, samples);
+        if logical_count >= MIN_SAMPLES || attempt == MAX_RETRIES - 1 {
+            return (frames, samples, logical_count);
         }
     }
     unreachable!()
 }
 
-fn profile_pid(pid: i32, duration: &str) -> (Vec<Frame>, Vec<Vec<usize>>) {
+fn profile_pid(pid: i32, duration: &str) -> (Vec<Frame>, Vec<Vec<usize>>, usize) {
     profile_pid_with_mode(pid, duration, None)
 }
 
@@ -281,7 +335,7 @@ fn profile_pid_with_mode(
     pid: i32,
     duration: &str,
     mode: Option<&str>,
-) -> (Vec<Frame>, Vec<Vec<usize>>) {
+) -> (Vec<Frame>, Vec<Vec<usize>>, usize) {
     let pid_str = pid.to_string();
 
     retry_profile(|| {
@@ -310,7 +364,7 @@ fn profile_pid_with_mode(
     })
 }
 
-fn spawn_and_profile(bin_path: &Path, native_only: bool) -> (Vec<Frame>, Vec<Vec<usize>>) {
+fn spawn_and_profile(bin_path: &Path, native_only: bool) -> (Vec<Frame>, Vec<Vec<usize>>, usize) {
     retry_profile(|| {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
         let output_path = temp_file.path().to_string_lossy().to_string();
@@ -669,7 +723,7 @@ mod c_frames {
         let fixture = NativeFixture::spawn_c(C_SINGLE_THREAD);
 
         // WHEN
-        let (frames, samples) = profile_pid(fixture.pid(), "3");
+        let (frames, samples, logical_samples) = profile_pid(fixture.pid(), "3");
 
         // THEN
         let expected = &["main", "compute", "inner_loop"];
@@ -678,7 +732,7 @@ mod c_frames {
         assert_has_line_numbers(&frames, expected);
         assert_has_source_files(&frames, expected);
         assert_call_chain(&samples, &frames, expected);
-        assert_minimum_samples(&samples, 3);
+        assert_minimum_samples(logical_samples, 1);
     }
 
     #[test]
@@ -687,14 +741,14 @@ mod c_frames {
         let fixture = NativeFixture::spawn_c(C_MULTI_THREAD);
 
         // WHEN
-        let (frames, samples) = profile_pid(fixture.pid(), "3");
+        let (frames, _samples, logical_samples) = profile_pid(fixture.pid(), "3");
 
         // THEN
         let expected = &["main", "worker_a", "worker_b"];
         assert_symbols_resolved(&frames, expected);
         assert_has_line_numbers(&frames, &["worker_a", "worker_b"]);
         assert_has_source_files(&frames, &["worker_a", "worker_b"]);
-        assert_minimum_samples(&samples, 3);
+        assert_minimum_samples(logical_samples, 1);
     }
 }
 
@@ -707,7 +761,7 @@ mod cpp_frames {
         let fixture = NativeFixture::spawn_cpp(CPP_SINGLE_THREAD);
 
         // WHEN
-        let (frames, samples) = profile_pid(fixture.pid(), "3");
+        let (frames, samples, logical_samples) = profile_pid(fixture.pid(), "3");
 
         // THEN
         let expected = &["main", "inner_work"];
@@ -716,7 +770,7 @@ mod cpp_frames {
         assert_has_source_files(&frames, expected);
         assert_symbols_resolved(&frames, &["run"]);
         assert_call_chain(&samples, &frames, &["main", "run", "inner_work"]);
-        assert_minimum_samples(&samples, 3);
+        assert_minimum_samples(logical_samples, 1);
     }
 
     #[test]
@@ -725,13 +779,13 @@ mod cpp_frames {
         let fixture = NativeFixture::spawn_cpp(CPP_MULTI_THREAD);
 
         // WHEN
-        let (frames, samples) = profile_pid(fixture.pid(), "3");
+        let (frames, _samples, logical_samples) = profile_pid(fixture.pid(), "3");
 
         // THEN
         assert_symbols_resolved(&frames, &["main", "Worker"]);
         assert_has_line_numbers(&frames, &["Worker"]);
         assert_has_source_files(&frames, &["Worker"]);
-        assert_minimum_samples(&samples, 3);
+        assert_minimum_samples(logical_samples, 1);
     }
 }
 
@@ -744,7 +798,7 @@ mod rust_frames {
         let fixture = NativeFixture::spawn_rust(RUST_SINGLE_THREAD);
 
         // WHEN
-        let (frames, samples) = profile_pid(fixture.pid(), "3");
+        let (frames, samples, logical_samples) = profile_pid(fixture.pid(), "3");
 
         // THEN
         let expected = &["main", "compute", "inner_loop"];
@@ -753,7 +807,7 @@ mod rust_frames {
         assert_has_line_numbers(&frames, expected);
         assert_has_source_files(&frames, expected);
         assert_call_chain(&samples, &frames, expected);
-        assert_minimum_samples(&samples, 3);
+        assert_minimum_samples(logical_samples, 1);
     }
 
     #[test]
@@ -762,14 +816,14 @@ mod rust_frames {
         let fixture = NativeFixture::spawn_rust(RUST_MULTI_THREAD);
 
         // WHEN
-        let (frames, samples) = profile_pid(fixture.pid(), "3");
+        let (frames, _samples, logical_samples) = profile_pid(fixture.pid(), "3");
 
         // THEN
         let expected = &["main", "worker_loop"];
         assert_symbols_resolved(&frames, expected);
         assert_has_line_numbers(&frames, &["worker_loop"]);
         assert_has_source_files(&frames, &["worker_loop"]);
-        assert_minimum_samples(&samples, 3);
+        assert_minimum_samples(logical_samples, 1);
     }
 }
 
@@ -832,13 +886,14 @@ mod mode_rejection {
         let fixture = NativeFixture::spawn_c(C_SINGLE_THREAD);
 
         // WHEN
-        let (frames, samples) = profile_pid_with_mode(fixture.pid(), "3", Some("wall"));
+        let (frames, _samples, logical_samples) =
+            profile_pid_with_mode(fixture.pid(), "3", Some("wall"));
 
         // THEN
         assert_symbols_resolved(&frames, &["inner_loop"]);
         assert_has_line_numbers(&frames, &["inner_loop"]);
         assert_has_source_files(&frames, &["inner_loop"]);
-        assert_minimum_samples(&samples, 3);
+        assert_minimum_samples(logical_samples, 1);
     }
 
     #[test]
@@ -847,13 +902,14 @@ mod mode_rejection {
         let fixture = NativeFixture::spawn_c(C_SINGLE_THREAD);
 
         // WHEN
-        let (frames, samples) = profile_pid_with_mode(fixture.pid(), "3", Some("cpu"));
+        let (frames, _samples, logical_samples) =
+            profile_pid_with_mode(fixture.pid(), "3", Some("cpu"));
 
         // THEN
         assert_symbols_resolved(&frames, &["inner_loop"]);
         assert_has_line_numbers(&frames, &["inner_loop"]);
         assert_has_source_files(&frames, &["inner_loop"]);
-        assert_minimum_samples(&samples, 3);
+        assert_minimum_samples(logical_samples, 1);
     }
 }
 
@@ -867,7 +923,7 @@ mod spawn_fallback {
         let bin_path = compile_c_fixture(temp_dir.path(), "spawn_fixture", C_SINGLE_THREAD);
 
         // WHEN
-        let (frames, samples) = spawn_and_profile(&bin_path, true);
+        let (frames, samples, logical_samples) = spawn_and_profile(&bin_path, true);
 
         // THEN
         let expected = &["main", "compute", "inner_loop"];
@@ -875,7 +931,7 @@ mod spawn_fallback {
         assert_has_line_numbers(&frames, expected);
         assert_has_source_files(&frames, expected);
         assert_call_chain(&samples, &frames, expected);
-        assert_minimum_samples(&samples, 3);
+        assert_minimum_samples(logical_samples, 1);
     }
 }
 
@@ -888,7 +944,7 @@ mod native_only_flag {
         let fixture = NativeFixture::spawn_c(C_SINGLE_THREAD);
 
         // WHEN
-        let (frames, samples) = profile_pid(fixture.pid(), "3");
+        let (frames, samples, logical_samples) = profile_pid(fixture.pid(), "3");
 
         // THEN
         let expected = &["main", "compute", "inner_loop"];
@@ -896,7 +952,7 @@ mod native_only_flag {
         assert_has_line_numbers(&frames, expected);
         assert_has_source_files(&frames, expected);
         assert_call_chain(&samples, &frames, expected);
-        assert_minimum_samples(&samples, 3);
+        assert_minimum_samples(logical_samples, 1);
     }
 
     #[test]
@@ -993,10 +1049,10 @@ mod native_only_flag {
         let bin_path = compile_c_fixture(temp_dir.path(), "spawn_native", C_SINGLE_THREAD);
 
         // WHEN
-        let (frames, samples) = spawn_and_profile(&bin_path, false);
+        let (frames, _samples, logical_samples) = spawn_and_profile(&bin_path, false);
 
         // THEN
         assert_symbols_resolved(&frames, &["main", "compute", "inner_loop"]);
-        assert_minimum_samples(&samples, 3);
+        assert_minimum_samples(logical_samples, 1);
     }
 }

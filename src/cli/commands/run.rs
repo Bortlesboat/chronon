@@ -97,10 +97,10 @@ fn create_collector(
                 gecko_opts,
             ))
         }
-        OutputFormat::Speedscope => Box::new(SpeedscopeCollector::new(
-            start_timestamp_us,
-            sample_interval_us,
-        )),
+        OutputFormat::Speedscope => Box::new(
+            SpeedscopeCollector::new(output, start_timestamp_us, sample_interval_us)
+                .unwrap_or_else(|e| fatal_error("Failed to create speedscope collector", e)),
+        ),
     }
 }
 
