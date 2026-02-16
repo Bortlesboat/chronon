@@ -6,6 +6,11 @@ pub const PY_DEBUG_COOKIE: &[u8; 8] = b"xdebugpy";
 
 pub const FRAME_SUSPENDED_YIELD_FROM: i8 = -1;
 pub const FRAME_CLEARED: i8 = 4;
+// CPython _PyInterpreterFrame.owner values (enum _frameowner in pycore_interpframe_structs.h).
+// Only THREAD and GENERATOR frames contain active user code suitable for unwinding.
+// FRAME_OBJECT frames are stale (kept alive by sys._getframe() or similar).
+// INTERPRETER frames are internal scaffolding: the entry shim pushed by
+// _PyEval_EvalFrameDefault and the base sentinel in each PyThreadState.
 pub const FRAME_OWNED_BY_THREAD: u8 = 0;
 pub const FRAME_OWNED_BY_GENERATOR: u8 = 1;
 pub const FRAME_OWNED_BY_FRAME_OBJECT: u8 = 2;

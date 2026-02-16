@@ -18,7 +18,8 @@ use chronon_python_engine::constants::FRAME_CACHE_MAX_FRAMES;
 use chronon_python_engine::objects::reading::read_ptr;
 use chronon_python_engine::objects::remote::RemoteInterpreterFrame;
 use chronon_python_engine::offsets::{
-    FRAME_OWNED_BY_GENERATOR, FRAME_OWNED_BY_INTERPRETER, FRAME_OWNED_BY_THREAD,
+    FRAME_OWNED_BY_FRAME_OBJECT, FRAME_OWNED_BY_GENERATOR, FRAME_OWNED_BY_INTERPRETER,
+    FRAME_OWNED_BY_THREAD,
     PY_DATA_STACK_CHUNK_SIZE, STACK_CHUNK_DATA_OFFSET, STACK_CHUNK_PREVIOUS_OFFSET,
     STACK_CHUNK_SIZE_OFFSET,
 };
@@ -647,9 +648,24 @@ fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
     };
 
     if parsed.frame_info.is_none() && output.info.is_empty() {
-        return Err(Error::RuntimeError(
-            "Failed to parse initial frame in chain".to_string(),
-        ));
+        // Interpreter-owned initial frames are not errors — the thread simply has no
+        // user Python code on the stack. Skip and continue; there may be user frames
+        // deeper in the chain.
+        if parsed.skip_reason != Some(FrameSkipReason::InterpreterOwned) {
+            let error_kind = match parsed.skip_reason {
+                Some(FrameSkipReason::NullCodeObject) => SampleErrorKind::FrameInitialNullCode,
+                Some(FrameSkipReason::FrameObjectOwned) => {
+                    SampleErrorKind::FrameInitialFrameObjectOwned
+                }
+                Some(FrameSkipReason::GarbageOwner) => SampleErrorKind::FrameInitialGarbageOwner,
+                Some(FrameSkipReason::InterpreterOwned) => unreachable!(),
+                None => SampleErrorKind::FrameParseFailure,
+            };
+            unwinder.stats.error_stats.record(error_kind);
+            return Err(Error::RuntimeError(
+                "Failed to parse initial frame in chain".to_string(),
+            ));
+        }
     }
 
     let was_native = parsed.frame_info.is_none();

@@ -11,9 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Each variant represents a distinct failure reason that can occur
 /// during stack sampling. These are designed to be distinguishable
 /// for debugging and optimization purposes.
-///
-/// Note: NULL code objects and `FRAME_OWNED_BY_INTERPRETER` are NOT tracked
-/// here because they represent expected shim frames, not errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SampleErrorKind {
