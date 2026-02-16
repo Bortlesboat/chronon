@@ -3,7 +3,6 @@
 //! This module contains the implementation of `RemoteUnwinder` for the `Process` type,
 //! providing methods like `init()` and `get_stack_trace()`.
 
-use crate::native::hybrid::MergeError;
 use crate::native::NativeFramehopErrorKind;
 use crate::python::stack::threads;
 use crate::stats::SampleErrorKind;
@@ -53,31 +52,6 @@ fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
         }
         NativeFramehopErrorKind::IntegerOverflow => SampleErrorKind::NativeFramehopIntegerOverflow,
     }
-}
-
-#[inline]
-fn classify_merge_error(
-    framehop_error_kind: Option<NativeFramehopErrorKind>,
-    merge_error: &MergeError,
-) -> SampleErrorKind {
-    if matches!(
-        framehop_error_kind,
-        Some(NativeFramehopErrorKind::CouldNotReadStack)
-    ) && matches!(merge_error, MergeError::TooManyPythonFrames { .. })
-    {
-        SampleErrorKind::NativeStackTruncated
-    } else if let Some(kind) = framehop_error_kind {
-        sample_error_for_framehop(kind)
-    } else {
-        SampleErrorKind::MergeAlignmentFailure
-    }
-}
-
-#[inline]
-fn classify_empty_native_stack_error(
-    framehop_error_kind: Option<NativeFramehopErrorKind>,
-) -> Option<SampleErrorKind> {
-    framehop_error_kind.map(sample_error_for_framehop)
 }
 
 /// Parsed interpreter state from memory buffer.
@@ -624,6 +598,12 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             }
             Some(Ok(native_stack)) => {
                 let framehop_error_kind = native_stack.framehop_error_kind();
+                // Always record framehop errors when they occur
+                if let Some(kind) = framehop_error_kind {
+                    self.stats
+                        .error_stats
+                        .record(sample_error_for_framehop(kind));
+                }
                 let mut hybrid_buf = std::mem::take(&mut self.hybrid_buf);
                 match crate::native::hybrid::merge_stacks_into(
                     python_frames,
@@ -636,8 +616,18 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                     Err((err, python_frames)) => {
                         tracing::debug!(name: "Stack merge failed", "{}", err);
                         self.hybrid_buf = hybrid_buf;
-                        let error_kind = classify_merge_error(framehop_error_kind, &err);
-                        self.stats.error_stats.record(error_kind);
+                        // Record merge error only when no framehop error explains the failure
+                        if framehop_error_kind.is_none() {
+                            let merge_kind = match &err {
+                                crate::native::hybrid::MergeError::TooManyPythonFrames {
+                                    ..
+                                } => SampleErrorKind::MergeTooManyPythonFrames,
+                                crate::native::hybrid::MergeError::TooFewPythonFrames {
+                                    ..
+                                } => SampleErrorKind::MergeTooFewPythonFrames,
+                            };
+                            self.stats.error_stats.record(merge_kind);
+                        }
                         drop(python_frames);
                         NativeMergeResult::MergeFailed
                     }
@@ -877,14 +867,17 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             .native_unwinder_opt_mut()
             .map(|nu| nu.unwind(&mut captured))
         {
-            Some(Ok(stack)) if !stack.is_empty() => stack,
             Some(Ok(stack)) => {
-                if let Some(error_kind) =
-                    classify_empty_native_stack_error(stack.framehop_error_kind())
-                {
-                    self.stats.error_stats.record(error_kind);
+                // Record framehop errors whenever they occur
+                if let Some(kind) = stack.framehop_error_kind() {
+                    self.stats
+                        .error_stats
+                        .record(sample_error_for_framehop(kind));
                 }
-                return None;
+                if stack.is_empty() {
+                    return None;
+                }
+                stack
             }
             Some(Err(_)) => {
                 self.stats
@@ -1018,50 +1011,5 @@ mod tests {
             sample_error_for_framehop(NativeFramehopErrorKind::IntegerOverflow),
             SampleErrorKind::NativeFramehopIntegerOverflow
         );
-    }
-
-    #[test]
-    fn test_classify_merge_error_prefers_truncated_for_too_many_python_frames() {
-        let err = MergeError::TooManyPythonFrames {
-            python_groups: 3,
-            eval_frames: 1,
-        };
-        assert_eq!(
-            classify_merge_error(Some(NativeFramehopErrorKind::CouldNotReadStack), &err),
-            SampleErrorKind::NativeStackTruncated
-        );
-    }
-
-    #[test]
-    fn test_classify_merge_error_uses_framehop_kind_when_present() {
-        let err = MergeError::TooFewPythonFrames {
-            python_groups: 1,
-            eval_frames: 3,
-        };
-        assert_eq!(
-            classify_merge_error(Some(NativeFramehopErrorKind::DidNotAdvance), &err),
-            SampleErrorKind::NativeFramehopDidNotAdvance
-        );
-    }
-
-    #[test]
-    fn test_classify_merge_error_falls_back_to_alignment_mismatch() {
-        let err = MergeError::TooFewPythonFrames {
-            python_groups: 1,
-            eval_frames: 2,
-        };
-        assert_eq!(
-            classify_merge_error(None, &err),
-            SampleErrorKind::MergeAlignmentFailure
-        );
-    }
-
-    #[test]
-    fn test_classify_empty_native_stack_error_maps_framehop_kind() {
-        assert_eq!(
-            classify_empty_native_stack_error(Some(NativeFramehopErrorKind::IntegerOverflow)),
-            Some(SampleErrorKind::NativeFramehopIntegerOverflow)
-        );
-        assert_eq!(classify_empty_native_stack_error(None), None);
     }
 }

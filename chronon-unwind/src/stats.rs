@@ -14,72 +14,92 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SampleErrorKind {
-    // Stack Chunks (0-1)
+    // Stack Chunks (0-9)
     /// Stack chunk size is 0 or exceeds 64MB limit
     StackChunkInvalidSize = 0,
     /// Failed to read stack chunk from remote memory
     StackChunkReadFailure = 1,
+    /// Stack chunk list cycle detected (corrupted remote memory)
+    StackChunkCycle = 2,
+    /// Too many stack chunks (possible corrupted chunk list)
+    StackChunkTooMany = 3,
 
-    // Frame Parsing (2)
+    // Frame Parsing (10-19)
     /// Unknown frame owner type
-    FrameUnknownOwner = 2,
+    FrameUnknownOwner = 10,
+    /// Failed to parse the initial frame in a chain (generic fallback)
+    FrameParseFailure = 11,
+    /// Initial frame had null code object address
+    FrameInitialNullCode = 12,
+    /// Initial frame was owned by a frame object (e.g. sys._getframe() keeping it alive)
+    FrameInitialFrameObjectOwned = 13,
+    /// Initial frame had an invalid owner value (likely memory corruption)
+    FrameInitialGarbageOwner = 14,
 
-    // Frame Chain (3-5)
+    // Frame Chain (20-29)
     /// Too many frames in chain (>1024, possible infinite loop)
-    FrameChainTooMany = 3,
+    FrameChainTooMany = 20,
     /// Broken frame chain (expected vs actual address mismatch)
-    FrameChainBroken = 4,
+    FrameChainBroken = 21,
     /// Incomplete walk (didn't reach base frame)
-    FrameChainIncomplete = 5,
+    FrameChainIncomplete = 22,
 
-    // Code Objects (6-8)
+    // Code Objects (30-39)
     /// Failed to read code object from remote memory
-    CodeObjectReadFailure = 6,
+    CodeObjectReadFailure = 30,
     /// NULL TLBC pointer (free-threaded Python)
-    CodeObjectTlbcNull = 7,
+    CodeObjectTlbcNull = 31,
     /// Invalid TLBC array size
-    CodeObjectTlbcInvalidSize = 8,
+    CodeObjectTlbcInvalidSize = 32,
 
-    // Thread State (9)
+    // Thread State (40-49)
     /// Failed to read thread state from remote memory
-    ThreadStateReadFailure = 9,
+    ThreadStateReadFailure = 40,
 
-    // Native Unwinding (10-16)
+    // Native Unwinding (50-59)
     /// Failed to capture thread registers
-    NativeRegisterCapture = 10,
+    NativeRegisterCapture = 50,
     /// Failed to read native stack memory
-    NativeStackRead = 11,
+    NativeStackRead = 51,
     /// Native stack copy was too small and unwind was truncated
-    NativeStackTruncated = 12,
+    NativeStackTruncated = 52,
     /// Framehop error: unwinding did not advance frame/stack pointer
-    NativeFramehopDidNotAdvance = 13,
+    NativeFramehopDidNotAdvance = 53,
     /// Framehop error: return address became NULL
-    NativeFramehopReturnAddressNull = 14,
+    NativeFramehopReturnAddressNull = 54,
     /// Framehop error: frame pointer unwinding moved backwards
-    NativeFramehopMovedBackwards = 15,
+    NativeFramehopMovedBackwards = 55,
     /// Framehop error: integer overflow during unwind calculations
-    NativeFramehopIntegerOverflow = 16,
+    NativeFramehopIntegerOverflow = 56,
 
-    // Stack Merging (17)
-    /// Python/native frame count mismatch during merge
-    MergeAlignmentFailure = 17,
+    // Stack Merging (60-69)
+    /// More Python frame groups than native eval frames during merge
+    MergeTooManyPythonFrames = 60,
+    /// Fewer Python frame groups than native eval frames during merge
+    MergeTooFewPythonFrames = 61,
 
-    // Thread List (18-19)
+    // Thread List (70-79)
     /// Thread list cycle detected (corrupted remote memory)
-    ThreadListCycle = 18,
+    ThreadListCycle = 70,
     /// Too many threads (>4096, possible corrupted thread list)
-    ThreadListTooMany = 19,
+    ThreadListTooMany = 71,
 }
 
 /// Number of error kinds (must match the last discriminant + 1)
-const ERROR_KIND_COUNT: usize = 20;
+const ERROR_KIND_COUNT: usize = 72;
 
 impl SampleErrorKind {
-    /// All variants for iteration.
+    /// All variants for iteration, ordered by category for grouped display.
     pub const ALL: &'static [SampleErrorKind] = &[
         SampleErrorKind::StackChunkInvalidSize,
         SampleErrorKind::StackChunkReadFailure,
+        SampleErrorKind::StackChunkCycle,
+        SampleErrorKind::StackChunkTooMany,
         SampleErrorKind::FrameUnknownOwner,
+        SampleErrorKind::FrameParseFailure,
+        SampleErrorKind::FrameInitialNullCode,
+        SampleErrorKind::FrameInitialFrameObjectOwned,
+        SampleErrorKind::FrameInitialGarbageOwner,
         SampleErrorKind::FrameChainTooMany,
         SampleErrorKind::FrameChainBroken,
         SampleErrorKind::FrameChainIncomplete,
@@ -94,7 +114,8 @@ impl SampleErrorKind {
         SampleErrorKind::NativeFramehopReturnAddressNull,
         SampleErrorKind::NativeFramehopMovedBackwards,
         SampleErrorKind::NativeFramehopIntegerOverflow,
-        SampleErrorKind::MergeAlignmentFailure,
+        SampleErrorKind::MergeTooManyPythonFrames,
+        SampleErrorKind::MergeTooFewPythonFrames,
         SampleErrorKind::ThreadListCycle,
         SampleErrorKind::ThreadListTooMany,
     ];
@@ -103,8 +124,15 @@ impl SampleErrorKind {
     #[must_use]
     pub fn category(&self) -> &'static str {
         match self {
-            Self::StackChunkInvalidSize | Self::StackChunkReadFailure => "Stack Chunks",
-            Self::FrameUnknownOwner => "Frame Parsing",
+            Self::StackChunkInvalidSize
+            | Self::StackChunkReadFailure
+            | Self::StackChunkCycle
+            | Self::StackChunkTooMany => "Stack Chunks",
+            Self::FrameUnknownOwner
+            | Self::FrameParseFailure
+            | Self::FrameInitialNullCode
+            | Self::FrameInitialFrameObjectOwned
+            | Self::FrameInitialGarbageOwner => "Frame Parsing",
             Self::FrameChainTooMany | Self::FrameChainBroken | Self::FrameChainIncomplete => {
                 "Frame Chain"
             }
@@ -119,7 +147,7 @@ impl SampleErrorKind {
             | Self::NativeFramehopReturnAddressNull
             | Self::NativeFramehopMovedBackwards
             | Self::NativeFramehopIntegerOverflow => "Native Unwinding",
-            Self::MergeAlignmentFailure => "Stack Merging",
+            Self::MergeTooManyPythonFrames | Self::MergeTooFewPythonFrames => "Stack Merging",
             Self::ThreadListCycle | Self::ThreadListTooMany => "Thread List",
         }
     }
@@ -144,9 +172,18 @@ impl SampleErrorKind {
             Self::NativeFramehopReturnAddressNull => "Framehop: return address is NULL",
             Self::NativeFramehopMovedBackwards => "Framehop: frame pointer moved backwards",
             Self::NativeFramehopIntegerOverflow => "Framehop: integer overflow",
-            Self::MergeAlignmentFailure => "Alignment mismatch",
+            Self::MergeTooManyPythonFrames => "Too many Python frames for native eval slots",
+            Self::MergeTooFewPythonFrames => "Too few Python frames for native eval slots",
             Self::ThreadListCycle => "Cycle detected",
             Self::ThreadListTooMany => "Too many threads",
+            Self::StackChunkCycle => "Chunk list cycle",
+            Self::StackChunkTooMany => "Too many chunks",
+            Self::FrameParseFailure => "Initial frame parse failed",
+            Self::FrameInitialNullCode => "Initial frame: null code object",
+            Self::FrameInitialFrameObjectOwned => {
+                "Initial frame: held by frame object (sys._getframe)"
+            }
+            Self::FrameInitialGarbageOwner => "Initial frame: invalid owner (memory corruption)",
         }
     }
 }
@@ -266,7 +303,6 @@ impl<'a> ErrorStatsFormatter<'a> {
     /// Returns a `fmt::Error` if writing to the output fails.
     pub fn write_to(&self, w: &mut impl fmt::Write) -> fmt::Result {
         let total_errors = self.stats.total();
-        let failed_samples = self.total_samples.saturating_sub(self.successful_samples);
         let entries: Vec<_> = self.stats.iter_nonzero().collect();
         let desc_width = entries
             .iter()
@@ -288,22 +324,18 @@ impl<'a> ErrorStatsFormatter<'a> {
             format_number(self.successful_samples),
             if self.total_samples > 0 {
                 // Stats counters converted to f64 for percentage display
-                {
-                    (self.successful_samples as f64 / self.total_samples as f64) * 100.0
-                }
+                self.successful_samples as f64 / self.total_samples as f64 * 100.0
             } else {
                 0.0
             }
         )?;
         writeln!(
             w,
-            "  Failed:              {} ({:.2}%)",
-            format_number(failed_samples),
+            "  Sample errors:       {} ({:.2}%)",
+            format_number(total_errors),
             if self.total_samples > 0 {
                 // Stats counters converted to f64 for percentage display
-                {
-                    (failed_samples as f64 / self.total_samples as f64) * 100.0
-                }
+                total_errors as f64 / self.total_samples as f64 * 100.0
             } else {
                 0.0
             }
@@ -316,7 +348,7 @@ impl<'a> ErrorStatsFormatter<'a> {
 
         // Group by category
         let mut current_category = "";
-        for (kind, count) in entries {
+        for (kind, count) in &entries {
             let category = kind.category();
             if category != current_category {
                 writeln!(w, "\n{category}:")?;
@@ -324,9 +356,9 @@ impl<'a> ErrorStatsFormatter<'a> {
             }
 
             // Stats counters converted to f64 for percentage display
-            let pct_of_errors = (count as f64 / total_errors as f64) * 100.0;
+            let pct_of_errors = (*count as f64 / total_errors as f64) * 100.0;
             let pct_of_samples = if self.total_samples > 0 {
-                (count as f64 / self.total_samples as f64) * 100.0
+                (*count as f64 / self.total_samples as f64) * 100.0
             } else {
                 0.0
             };
@@ -337,7 +369,7 @@ impl<'a> ErrorStatsFormatter<'a> {
                 "  {:3} {:<desc_width$} {:>8} ({:>5.1}% of errors, {:>5.2}% of samples)  {}",
                 "●",
                 format!("{}:", kind.description()),
-                format_number(count),
+                format_number(*count),
                 pct_of_errors,
                 pct_of_samples,
                 bar
@@ -373,8 +405,20 @@ mod tests {
             SampleErrorKind::StackChunkReadFailure.category()
         );
         assert_eq!(
+            SampleErrorKind::StackChunkCycle.category(),
+            SampleErrorKind::StackChunkInvalidSize.category()
+        );
+        assert_eq!(
+            SampleErrorKind::StackChunkTooMany.category(),
+            SampleErrorKind::StackChunkInvalidSize.category()
+        );
+        assert_eq!(
             SampleErrorKind::FrameChainTooMany.category(),
             SampleErrorKind::FrameChainIncomplete.category()
+        );
+        assert_eq!(
+            SampleErrorKind::FrameUnknownOwner.category(),
+            SampleErrorKind::FrameParseFailure.category()
         );
         assert_eq!(
             SampleErrorKind::NativeRegisterCapture.category(),
@@ -423,27 +467,27 @@ mod tests {
         let stats = SampleErrorStats::new();
         stats.record(SampleErrorKind::FrameChainBroken);
         stats.record(SampleErrorKind::FrameChainBroken);
-        stats.record(SampleErrorKind::MergeAlignmentFailure);
+        stats.record(SampleErrorKind::MergeTooManyPythonFrames);
 
         let nonzero: Vec<_> = stats.iter_nonzero().collect();
         assert_eq!(nonzero.len(), 2);
 
         assert!(nonzero.contains(&(SampleErrorKind::FrameChainBroken, 2)));
-        assert!(nonzero.contains(&(SampleErrorKind::MergeAlignmentFailure, 1)));
+        assert!(nonzero.contains(&(SampleErrorKind::MergeTooManyPythonFrames, 1)));
     }
 
     #[test]
     fn test_iter_nonzero_preserves_order() {
         let stats = SampleErrorStats::new();
         // Record in reverse order
-        stats.record(SampleErrorKind::MergeAlignmentFailure);
+        stats.record(SampleErrorKind::MergeTooManyPythonFrames);
         stats.record(SampleErrorKind::StackChunkInvalidSize);
 
         let nonzero: Vec<_> = stats.iter_nonzero().collect();
 
         // Should be in ALL order, not recording order
         assert_eq!(nonzero[0].0, SampleErrorKind::StackChunkInvalidSize);
-        assert_eq!(nonzero[1].0, SampleErrorKind::MergeAlignmentFailure);
+        assert_eq!(nonzero[1].0, SampleErrorKind::MergeTooManyPythonFrames);
     }
 
     // SampleErrorStats reset
@@ -538,10 +582,32 @@ mod tests {
         assert!(output.contains("100"));
         assert!(output.contains("Successful:"));
         assert!(output.contains("97"));
-        assert!(output.contains("Failed:"));
+        assert!(output.contains("Sample errors:"));
         assert!(output.contains("Frame Chain:"));
         assert!(output.contains("Incomplete walk:"));
         assert!(output.contains("Stack Chunks:"));
+    }
+
+    #[test]
+    fn test_formatter_errors_add_up() {
+        let stats = SampleErrorStats::new();
+        for _ in 0..50 {
+            stats.record(SampleErrorKind::CodeObjectReadFailure);
+        }
+        for _ in 0..30 {
+            stats.record(SampleErrorKind::MergeTooManyPythonFrames);
+        }
+        for _ in 0..20 {
+            stats.record(SampleErrorKind::FrameChainIncomplete);
+        }
+
+        let formatter = ErrorStatsFormatter::new(&stats, 1000, 900);
+
+        let mut output = String::new();
+        formatter.write_to(&mut output).unwrap();
+
+        assert!(output.contains("Sample errors:"));
+        assert!(output.contains("100"));
     }
 
     #[test]
@@ -551,7 +617,7 @@ mod tests {
         stats.record(SampleErrorKind::StackChunkInvalidSize);
         stats.record(SampleErrorKind::StackChunkReadFailure);
         stats.record(SampleErrorKind::FrameChainBroken);
-        stats.record(SampleErrorKind::MergeAlignmentFailure);
+        stats.record(SampleErrorKind::MergeTooManyPythonFrames);
 
         let formatter = ErrorStatsFormatter::new(&stats, 100, 96);
 
@@ -594,7 +660,7 @@ mod tests {
         let stats = SampleErrorStats::new();
         stats.record(SampleErrorKind::NativeFramehopMovedBackwards);
         stats.record(SampleErrorKind::NativeFramehopDidNotAdvance);
-        stats.record(SampleErrorKind::MergeAlignmentFailure);
+        stats.record(SampleErrorKind::MergeTooManyPythonFrames);
 
         let formatter = ErrorStatsFormatter::new(&stats, 1000, 997);
         let mut output = String::new();
@@ -602,7 +668,7 @@ mod tests {
 
         let lines: Vec<&str> = output
             .lines()
-            .filter(|line| line.contains("Framehop:") || line.contains("Alignment mismatch:"))
+            .filter(|line| line.contains("Framehop:") || line.contains("Too many Python"))
             .collect();
         assert_eq!(lines.len(), 3);
 

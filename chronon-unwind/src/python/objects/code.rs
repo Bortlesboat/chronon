@@ -81,7 +81,12 @@ fn get_tlbc_bytecode_addr<
                         .error_stats
                         .record(SampleErrorKind::CodeObjectTlbcInvalidSize);
                 }
-                TlbcError::CodeObjectRead | TlbcError::MemoryRead | TlbcError::ParseError => {}
+                TlbcError::CodeObjectRead | TlbcError::MemoryRead | TlbcError::ParseError => {
+                    unwinder
+                        .stats
+                        .error_stats
+                        .record(SampleErrorKind::CodeObjectReadFailure);
+                }
             }
             return None;
         }
@@ -335,7 +340,14 @@ pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
     // In free-threaded builds, code object addresses have low bit set as immortal flag
     let real_address = unwinder.runtime.normalize_code_addr(address);
 
-    let meta = get_or_read_code_metadata(unwinder, address.as_usize(), real_address)?;
+    let meta = get_or_read_code_metadata(unwinder, address.as_usize(), real_address).inspect_err(
+        |_| {
+            unwinder
+                .stats
+                .error_stats
+                .record(SampleErrorKind::CodeObjectReadFailure);
+        },
+    )?;
 
     // Calculate bytecode offset for line table lookup (division by 2 converts byte offset
     // to instruction offset since Python 3.11+ uses 16-bit instruction words)

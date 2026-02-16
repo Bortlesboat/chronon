@@ -1078,7 +1078,10 @@ fn maybe_print_progress(
         if let Ok(stats) = unwinder.get_stats() {
             let merge_errors = stats
                 .error_stats
-                .get(SampleErrorKind::MergeAlignmentFailure);
+                .get(SampleErrorKind::MergeTooManyPythonFrames)
+                + stats
+                    .error_stats
+                    .get(SampleErrorKind::MergeTooFewPythonFrames);
             if merge_errors > 0 {
                 format!(
                     " | {} {}",
@@ -1165,13 +1168,9 @@ fn print_error_stats(unwinder: &InitializedAnyUnwinder, sample_count: u64) {
     let mut output = String::new();
     if formatter.write_to(&mut output).is_ok() {
         for line in output.lines() {
-            let line = line
-                .replace("Failed:", "Failed samples:")
-                .replace("No sample errors", "No failed samples");
-            // Color the output
             if line.contains("Total samples:") || line.contains("Successful:") {
                 println!("{}", line.green());
-            } else if line.contains("Failed samples:") {
+            } else if line.contains("Sample errors:") {
                 println!("{}", line.yellow());
             } else if line.contains("●") {
                 // Error entries

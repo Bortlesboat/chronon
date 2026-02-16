@@ -19,9 +19,8 @@ use chronon_python_engine::objects::reading::read_ptr;
 use chronon_python_engine::objects::remote::RemoteInterpreterFrame;
 use chronon_python_engine::offsets::{
     FRAME_OWNED_BY_FRAME_OBJECT, FRAME_OWNED_BY_GENERATOR, FRAME_OWNED_BY_INTERPRETER,
-    FRAME_OWNED_BY_THREAD,
-    PY_DATA_STACK_CHUNK_SIZE, STACK_CHUNK_DATA_OFFSET, STACK_CHUNK_PREVIOUS_OFFSET,
-    STACK_CHUNK_SIZE_OFFSET,
+    FRAME_OWNED_BY_THREAD, PY_DATA_STACK_CHUNK_SIZE, STACK_CHUNK_DATA_OFFSET,
+    STACK_CHUNK_PREVIOUS_OFFSET, STACK_CHUNK_SIZE_OFFSET,
 };
 use chronon_python_engine::{
     CodeObjectAddr, FrameAddr, FrameInfo, FrameWalkContext, InterpreterStateAddr, StackChunkInfo,
@@ -147,22 +146,22 @@ fn process_single_stack_chunk<
 ) -> Result<StackChunkInfo> {
     let mut current_size = PY_DATA_STACK_CHUNK_SIZE;
 
-    let mut this_chunk = match unwinder.handle.read_memory(chunk_addr, current_size) {
-        Ok(data) => data,
-        Err(e) => {
+    let mut this_chunk = unwinder
+        .handle
+        .read_memory(chunk_addr, current_size)
+        .inspect_err(|_| {
             unwinder
                 .stats
                 .error_stats
                 .record(SampleErrorKind::StackChunkReadFailure);
-            return Err(e).with_context(|| {
-                format!(
-                    "failed to read {} bytes of stack chunk at address 0x{:x}",
-                    current_size,
-                    chunk_addr.as_usize()
-                )
-            });
-        }
-    };
+        })
+        .with_context(|| {
+            format!(
+                "failed to read {} bytes of stack chunk at address 0x{:x}",
+                current_size,
+                chunk_addr.as_usize()
+            )
+        })?;
 
     let actual_size = get_member_usize(&this_chunk, STACK_CHUNK_SIZE_OFFSET);
 
@@ -191,22 +190,22 @@ fn process_single_stack_chunk<
 
     // Chunks can vary in size; re-read with correct size if our initial guess was wrong
     if actual_size != current_size {
-        this_chunk = match unwinder.handle.read_memory(chunk_addr, actual_size) {
-            Ok(data) => data,
-            Err(e) => {
+        this_chunk = unwinder
+            .handle
+            .read_memory(chunk_addr, actual_size)
+            .inspect_err(|_| {
                 unwinder
                     .stats
                     .error_stats
                     .record(SampleErrorKind::StackChunkReadFailure);
-                return Err(e).with_context(|| {
-                    format!(
-                        "failed to reread {} bytes of stack chunk at address 0x{:x}",
-                        actual_size,
-                        chunk_addr.as_usize()
-                    )
-                });
-            }
-        };
+            })
+            .with_context(|| {
+                format!(
+                    "failed to reread {} bytes of stack chunk at address 0x{:x}",
+                    actual_size,
+                    chunk_addr.as_usize()
+                )
+            })?;
         current_size = actual_size;
     }
 
@@ -278,12 +277,20 @@ pub fn copy_stack_chunks<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
         chunks.push(chunk_info);
 
         if chunk_addr == prev_addr {
+            unwinder
+                .stats
+                .error_stats
+                .record(SampleErrorKind::StackChunkCycle);
             return Err(Error::RuntimeError(
                 "Stack chunk cycle detected (corrupted remote memory)".to_string(),
             ));
         }
 
         if chunks.len() > MAX_STACK_CHUNKS {
+            unwinder
+                .stats
+                .error_stats
+                .record(SampleErrorKind::StackChunkTooMany);
             return Err(Error::RuntimeError(format!(
                 "Too many stack chunks ({}) - possible corrupted chunk list",
                 chunks.len()
@@ -334,30 +341,68 @@ pub fn find_frame_in_chunks(chunks: &StackChunkList, remote_ptr: FrameAddr) -> O
     None
 }
 
+/// Reason why a frame was skipped (no FrameInfo produced).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameSkipReason {
+    /// Code object address was null
+    NullCodeObject,
+    /// Frame is owned by the interpreter (internal, not user code)
+    InterpreterOwned,
+    /// Frame is owned by a frame object (e.g. `sys._getframe()` reference keeping it alive)
+    FrameObjectOwned,
+    /// Frame owner field contains an invalid value (likely memory corruption)
+    GarbageOwner,
+}
+
+impl From<FrameSkipReason> for SampleErrorKind {
+    fn from(reason: FrameSkipReason) -> Self {
+        match reason {
+            FrameSkipReason::NullCodeObject => SampleErrorKind::FrameInitialNullCode,
+            FrameSkipReason::FrameObjectOwned => SampleErrorKind::FrameInitialFrameObjectOwned,
+            FrameSkipReason::GarbageOwner => SampleErrorKind::FrameInitialGarbageOwner,
+            // InterpreterOwned initial frames are not errors (filtered before reaching
+            // this conversion), but From must be total so we fall back to generic failure.
+            FrameSkipReason::InterpreterOwned => SampleErrorKind::FrameParseFailure,
+        }
+    }
+}
+
 /// Result of parsing a single frame from memory.
 /// Provides named fields instead of an error-prone 3-tuple.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParsedFrame {
-    /// The parsed frame info, or None if frame was owned by interpreter
-    pub frame_info: Option<FrameInfo>,
+    /// The parsed frame info, or the reason it was skipped
+    pub frame_result: std::result::Result<FrameInfo, FrameSkipReason>,
     /// Address of the next (caller) frame in the chain
     pub next_frame_addr: FrameAddr,
 }
 
+/// Result of frame validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameValidation {
+    /// Frame is valid for unwinding.
+    Valid,
+    /// Code object address is null — frame not yet initialized.
+    NullCodeObject,
+    /// Frame is owned by the interpreter (internal, not user code).
+    InterpreterOwned,
+    /// Frame is owned by a frame object (`sys._getframe()` or similar).
+    FrameObjectOwned,
+    /// Owner field has an invalid value (likely memory corruption).
+    GarbageOwner(u8),
+}
+
 /// Validate whether a frame object is valid for unwinding.
-///
-/// # Errors
-/// Returns an error if the frame has an unhandled owner type.
 #[tracing::instrument(name = "Validate frame object", level = "trace", skip(frame), fields(code_addr = %format!("0x{:x}", code_object_addr.as_usize())))]
-pub fn is_frame_valid(
+pub fn validate_frame(
     frame: &RemoteInterpreterFrame,
     code_object_addr: CodeObjectAddr,
-) -> Result<bool> {
+) -> FrameValidation {
     let owner = frame.owner();
 
     debug_log!(
         "Frame validation check",
-        "is_frame_valid: code_object_addr=0x{:x}, owner={}",
+        "validate_frame: code_object_addr=0x{:x}, owner={}",
         code_object_addr.as_usize(),
         owner
     );
@@ -365,32 +410,38 @@ pub fn is_frame_valid(
     if code_object_addr.is_null() {
         debug_log!(
             "Frame invalid null code",
-            "is_frame_valid: invalid - code_object_addr is null"
+            "validate_frame: invalid - code_object_addr is null"
         );
-        return Ok(false);
+        return FrameValidation::NullCodeObject;
     }
 
     if owner == FRAME_OWNED_BY_INTERPRETER {
         debug_log!(
             "Frame owned by interpreter",
-            "is_frame_valid: invalid - FRAME_OWNED_BY_INTERPRETER"
+            "validate_frame: skipping - FRAME_OWNED_BY_INTERPRETER"
         );
-        return Ok(false);
+        return FrameValidation::InterpreterOwned;
+    }
+
+    if owner == FRAME_OWNED_BY_FRAME_OBJECT {
+        debug_log!(
+            "Frame owned by frame object",
+            "validate_frame: skipping - FRAME_OWNED_BY_FRAME_OBJECT"
+        );
+        return FrameValidation::FrameObjectOwned;
     }
 
     if owner != FRAME_OWNED_BY_GENERATOR && owner != FRAME_OWNED_BY_THREAD {
         debug_log!(
-            "Frame unknown owner",
-            "is_frame_valid: error - unhandled owner type {}",
+            "Frame garbage owner",
+            "validate_frame: error - invalid owner value {}",
             owner
         );
-        return Err(Error::RuntimeError(format!(
-            "Unhandled frame owner {owner}"
-        )));
+        return FrameValidation::GarbageOwner(owner);
     }
 
-    debug_log!("Frame valid", "is_frame_valid: valid");
-    Ok(true)
+    debug_log!("Frame valid", "validate_frame: valid");
+    FrameValidation::Valid
 }
 
 /// Parse a frame by reading from remote process memory.
@@ -478,21 +529,35 @@ fn process_interpreter_frame<
     let previous_frame = frame.previous();
     let code_object = frame.executable();
 
-    let frame_valid = match is_frame_valid(frame, code_object) {
-        Ok(valid) => valid,
-        Err(e) => {
+    match validate_frame(frame, code_object) {
+        FrameValidation::Valid => {}
+        FrameValidation::NullCodeObject => {
+            return Ok(ParsedFrame {
+                frame_result: Err(FrameSkipReason::NullCodeObject),
+                next_frame_addr: previous_frame,
+            });
+        }
+        FrameValidation::InterpreterOwned => {
+            return Ok(ParsedFrame {
+                frame_result: Err(FrameSkipReason::InterpreterOwned),
+                next_frame_addr: previous_frame,
+            });
+        }
+        FrameValidation::FrameObjectOwned => {
+            return Ok(ParsedFrame {
+                frame_result: Err(FrameSkipReason::FrameObjectOwned),
+                next_frame_addr: previous_frame,
+            });
+        }
+        FrameValidation::GarbageOwner(owner) => {
             unwinder
                 .stats
                 .error_stats
                 .record(SampleErrorKind::FrameUnknownOwner);
-            return Err(e);
+            return Err(Error::RuntimeError(format!(
+                "Invalid frame owner value {owner}"
+            )));
         }
-    };
-    if !frame_valid {
-        return Ok(ParsedFrame {
-            frame_info: None,
-            next_frame_addr: previous_frame,
-        });
     }
 
     let instruction_pointer = frame.instr_ptr();
@@ -516,7 +581,7 @@ fn process_interpreter_frame<
         is_entry,
     )?;
     Ok(ParsedFrame {
-        frame_info: Some(frame_info),
+        frame_result: Ok(frame_info),
         next_frame_addr: previous_frame,
     })
 }
@@ -647,28 +712,22 @@ fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
             .with_context(|| format!("failed to parse frame at 0x{:x}", frame_addr.as_usize()))?,
     };
 
-    if parsed.frame_info.is_none() && output.info.is_empty() {
-        // Interpreter-owned initial frames are not errors — the thread simply has no
-        // user Python code on the stack. Skip and continue; there may be user frames
-        // deeper in the chain.
-        if parsed.skip_reason != Some(FrameSkipReason::InterpreterOwned) {
-            let error_kind = match parsed.skip_reason {
-                Some(FrameSkipReason::NullCodeObject) => SampleErrorKind::FrameInitialNullCode,
-                Some(FrameSkipReason::FrameObjectOwned) => {
-                    SampleErrorKind::FrameInitialFrameObjectOwned
-                }
-                Some(FrameSkipReason::GarbageOwner) => SampleErrorKind::FrameInitialGarbageOwner,
-                Some(FrameSkipReason::InterpreterOwned) => unreachable!(),
-                None => SampleErrorKind::FrameParseFailure,
-            };
-            unwinder.stats.error_stats.record(error_kind);
-            return Err(Error::RuntimeError(
-                "Failed to parse initial frame in chain".to_string(),
-            ));
+    if let Err(ref skip_reason) = parsed.frame_result {
+        if output.info.is_empty() {
+            // Interpreter-owned initial frames are not errors — the thread simply has no
+            // user Python code on the stack. Skip and continue; there may be user frames
+            // deeper in the chain.
+            if *skip_reason != FrameSkipReason::InterpreterOwned {
+                let error_kind = SampleErrorKind::from(*skip_reason);
+                unwinder.stats.error_stats.record(error_kind);
+                return Err(Error::RuntimeError(
+                    "Failed to parse initial frame in chain".to_string(),
+                ));
+            }
         }
     }
 
-    let was_native = parsed.frame_info.is_none();
+    let was_native = parsed.frame_result.is_err();
 
     if unwinder.python_config.gc && frame_addr == ctx.gc_frame {
         debug_log!(
@@ -681,7 +740,7 @@ fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
         }
     }
 
-    if let Some(f) = parsed.frame_info {
+    if let Ok(f) = parsed.frame_result {
         let mut recorder = FrameRecorder {
             frame_info: output.info,
             frame_addrs: output.addrs,
@@ -966,7 +1025,7 @@ fn try_full_cache_hit<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N:
 
             unwinder.stats.frames_read_from_memory += 1;
 
-            let result = if let Some(current_frame) = parsed.frame_info {
+            let result = if let Ok(current_frame) = parsed.frame_result {
                 if cached_rc.len() > 1 {
                     FrameList::chain(vec![current_frame], cached_rc, 1)
                 } else {
