@@ -1499,15 +1499,15 @@ mod binary_collector {
 mod gecko_collector {
     use super::*;
 
-    fn new_gecko_collector() -> GeckoCollector {
-        GeckoCollector::new(1234, 1_000_000, 1000)
+    fn new_gecko_collector(output_path: &str) -> GeckoCollector {
+        GeckoCollector::new(output_path, 1234, 1_000_000, 1000).expect("create gecko collector")
     }
 
     #[test]
     fn test_gecko_valid_json_structure() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_gecko_collector();
+        let mut collector = new_gecko_collector(&output_path);
         let frames = vec![make_frame("test_func", "test.py", 42)];
 
         // WHEN
@@ -1536,7 +1536,7 @@ mod gecko_collector {
     fn test_gecko_nine_categories() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_gecko_collector();
+        let mut collector = new_gecko_collector(&output_path);
         let frames = vec![make_frame("func", "test.py", 1)];
 
         // WHEN
@@ -1580,7 +1580,7 @@ mod gecko_collector {
     fn test_gecko_thread_data_structure() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_gecko_collector();
+        let mut collector = new_gecko_collector(&output_path);
         let frames = vec![make_frame("func", "test.py", 1)];
 
         // WHEN
@@ -1610,7 +1610,7 @@ mod gecko_collector {
     fn test_gecko_string_deduplication() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_gecko_collector();
+        let mut collector = new_gecko_collector(&output_path);
         let frames = vec![make_frame("duplicate_name", "test.py", 1)];
         let frame_list = make_frame_list(&frames);
 
@@ -1636,7 +1636,7 @@ mod gecko_collector {
     fn test_gecko_gil_markers() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_gecko_collector();
+        let mut collector = new_gecko_collector(&output_path);
         let frames = vec![make_frame("func", "test.py", 1)];
         let frame_list = make_frame_list(&frames);
 
@@ -1660,7 +1660,7 @@ mod gecko_collector {
     fn test_gecko_cpu_markers() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_gecko_collector();
+        let mut collector = new_gecko_collector(&output_path);
         let frames = vec![make_frame("func", "test.py", 1)];
         let frame_list = make_frame_list(&frames);
 
@@ -1683,7 +1683,7 @@ mod gecko_collector {
     fn test_gecko_exception_markers() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_gecko_collector();
+        let mut collector = new_gecko_collector(&output_path);
         let frames = vec![make_frame("func", "test.py", 1)];
         let frame_list = make_frame_list(&frames);
 
@@ -1706,8 +1706,14 @@ mod gecko_collector {
     fn test_gecko_skip_idle() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector =
-            GeckoCollector::with_options(1234, 1_000_000, 1000, GeckoOptions { skip_idle: true });
+        let mut collector = GeckoCollector::with_options(
+            &output_path,
+            1234,
+            1_000_000,
+            1000,
+            GeckoOptions { skip_idle: true },
+        )
+        .expect("create gecko collector");
         let frames = vec![make_frame("idle_func", "test.py", 1)];
         let frame_list = make_frame_list(&frames);
 
@@ -1727,7 +1733,7 @@ mod gecko_collector {
     fn test_gecko_empty_no_output() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let collector = new_gecko_collector();
+        let collector = new_gecko_collector(&output_path);
 
         // WHEN
         let result = Box::new(collector).finish(&output_path);

@@ -1,6 +1,8 @@
 //! Common utilities for collectors.
 
 use std::fmt::Write;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 #[inline]
 #[must_use]
@@ -26,6 +28,88 @@ pub fn escape_json_string(s: &str) -> String {
         }
     }
     result
+}
+
+#[inline]
+#[must_use]
+pub fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut base = path.as_os_str().to_os_string();
+    base.push(".");
+    base.push(suffix);
+    PathBuf::from(base)
+}
+
+#[inline]
+pub fn remove_file_quiet(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+#[inline]
+pub fn read_u64_opt(
+    reader: &mut impl Read,
+    truncated_msg: &'static str,
+) -> io::Result<Option<u64>> {
+    let mut bytes = [0u8; 8];
+    let mut read = 0usize;
+    while read < bytes.len() {
+        let n = reader.read(&mut bytes[read..])?;
+        if n == 0 {
+            if read == 0 {
+                return Ok(None);
+            }
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, truncated_msg));
+        }
+        read += n;
+    }
+    Ok(Some(u64::from_le_bytes(bytes)))
+}
+
+#[inline]
+pub fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    reader.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+#[inline]
+pub fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
+    let mut bytes = [0u8; 4];
+    reader.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+#[inline]
+pub fn read_i32(reader: &mut impl Read) -> io::Result<i32> {
+    let mut bytes = [0u8; 4];
+    reader.read_exact(&mut bytes)?;
+    Ok(i32::from_le_bytes(bytes))
+}
+
+#[inline]
+pub fn read_f64(reader: &mut impl Read) -> io::Result<f64> {
+    let mut bytes = [0u8; 8];
+    reader.read_exact(&mut bytes)?;
+    Ok(f64::from_le_bytes(bytes))
+}
+
+#[inline]
+pub fn read_and_validate_magic(
+    reader: &mut impl Read,
+    expected: &[u8],
+    invalid_msg: &'static str,
+) -> io::Result<()> {
+    let mut buf = [0u8; 16];
+    assert!(
+        expected.len() <= buf.len(),
+        "spool magic exceeds stack buffer"
+    );
+    let magic = &mut buf[..expected.len()];
+    reader.read_exact(magic)?;
+    if magic == expected {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidData, invalid_msg))
+    }
 }
 
 #[cfg(test)]

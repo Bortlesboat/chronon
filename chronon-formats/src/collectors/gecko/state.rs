@@ -156,8 +156,14 @@ impl StateTracker {
         }
     }
 
-    pub fn process(&mut self, tid: u64, status: ThreadStatus, time: f64) -> Vec<PendingMarker> {
-        let mut markers = Vec::new();
+    pub fn process(
+        &mut self,
+        tid: u64,
+        status: ThreadStatus,
+        time: f64,
+        markers: &mut Vec<PendingMarker>,
+    ) {
+        markers.clear();
         let is_init = self.initialized_threads.contains(&tid);
 
         let has_gil = status.contains(ThreadStatus::HAS_GIL);
@@ -182,7 +188,7 @@ impl StateTracker {
                 inactive_type: "NoGIL",
                 category: CATEGORY_GIL,
             },
-            &mut markers,
+            markers,
         );
 
         Self::track_binary_state(
@@ -201,10 +207,10 @@ impl StateTracker {
                 inactive_type: "OffCPU",
                 category: CATEGORY_CPU,
             },
-            &mut markers,
+            markers,
         );
 
-        self.process_code_type(is_init, has_gil, on_cpu, tid, time, &mut markers);
+        self.process_code_type(is_init, has_gil, on_cpu, tid, time, markers);
 
         if gil_requested {
             self.gil_wait_start.entry(tid).or_insert(time);
@@ -235,7 +241,7 @@ impl StateTracker {
                 inactive_type: "NoException",
                 category: CATEGORY_EXCEPTION,
             },
-            &mut markers,
+            markers,
         );
 
         if in_gc {
@@ -252,7 +258,6 @@ impl StateTracker {
         }
 
         self.initialized_threads.insert(tid);
-        markers
     }
 
     #[must_use]

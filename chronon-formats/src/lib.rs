@@ -81,8 +81,13 @@
 //!     1_000,
 //! )?;
 //!
-//! // Gecko: needs PID, start timestamp, and sample interval.
-//! let gecko = GeckoCollector::new(12345, 1_700_000_000_000_000, 1_000);
+//! // Gecko: needs output path, PID, start timestamp, and sample interval.
+//! let gecko = GeckoCollector::new(
+//!     "profile.gecko.json",
+//!     12345,
+//!     1_700_000_000_000_000,
+//!     1_000,
+//! )?;
 //! ```
 //!
 //! # Chronon binary format

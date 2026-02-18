@@ -17,9 +17,7 @@ pub struct ThreadData {
     pub name: String,
     pub tid: u64,
     pub is_main: bool,
-
-    pub sample_stacks: Vec<Option<u32>>,
-    pub sample_times: Vec<f64>,
+    pub sample_len: usize,
 
     pub stack_frames: Vec<u32>,
     pub stack_prefixes: Vec<Option<u32>>,
@@ -59,8 +57,7 @@ impl ThreadData {
             name: format!("Thread-{tid}"),
             tid,
             is_main,
-            sample_stacks: Vec::with_capacity(4096),
-            sample_times: Vec::with_capacity(4096),
+            sample_len: 0,
             stack_frames: Vec::with_capacity(256),
             stack_prefixes: Vec::with_capacity(256),
             stack_categories: Vec::with_capacity(256),

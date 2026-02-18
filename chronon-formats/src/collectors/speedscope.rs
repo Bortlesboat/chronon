@@ -1,7 +1,7 @@
 //! Speedscope collector - produces speedscope.app compatible JSON.
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -10,7 +10,10 @@ use rustc_hash::FxHashMap;
 use chronon_unwind::native::NativeFrame;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
-use super::utils::escape_json_string;
+use super::utils::{
+    escape_json_string, read_and_validate_magic, read_u32, read_u64, read_u64_opt,
+    remove_file_quiet, sidecar_path,
+};
 use super::Collector;
 
 // 64-bit FNV-1a prime for stack fingerprinting.
@@ -146,9 +149,7 @@ impl SpeedscopeCollector {
 
     #[inline]
     fn set_error_once(&mut self, err: io::Error) {
-        if self.write_error.is_none() {
-            self.write_error = Some(err);
-        }
+        self.write_error.get_or_insert(err);
     }
 
     #[inline]
@@ -304,43 +305,6 @@ impl SpeedscopeCollector {
         hash
     }
 
-    fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
-        let mut base = path.as_os_str().to_os_string();
-        base.push(format!(".{suffix}"));
-        PathBuf::from(base)
-    }
-
-    fn read_u64_opt(reader: &mut impl Read) -> io::Result<Option<u64>> {
-        let mut bytes = [0u8; 8];
-        let mut read = 0usize;
-        while read < bytes.len() {
-            let n = reader.read(&mut bytes[read..])?;
-            if n == 0 {
-                if read == 0 {
-                    return Ok(None);
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated spool record (u64)",
-                ));
-            }
-            read += n;
-        }
-        Ok(Some(u64::from_le_bytes(bytes)))
-    }
-
-    fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
-        let mut bytes = [0u8; 8];
-        reader.read_exact(&mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
-    }
-
-    fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
-        let mut bytes = [0u8; 4];
-        reader.read_exact(&mut bytes)?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
     fn for_each_spool_run<F>(spool_path: &Path, mut f: F) -> io::Result<()>
     where
         F: FnMut(u64, u64, &[u32]) -> io::Result<()>,
@@ -348,24 +312,17 @@ impl SpeedscopeCollector {
         let file = File::open(spool_path)?;
         let mut reader = BufReader::with_capacity(256 * 1024, file);
 
-        let mut magic = vec![0u8; SPOOL_MAGIC.len()];
-        reader.read_exact(&mut magic)?;
-        if magic != SPOOL_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid speedscope spool header",
-            ));
-        }
+        read_and_validate_magic(&mut reader, SPOOL_MAGIC, "invalid speedscope spool header")?;
 
         let mut frames = Vec::with_capacity(128);
-        while let Some(thread_id) = Self::read_u64_opt(&mut reader)? {
-            let weight_us = Self::read_u64(&mut reader)?;
-            let depth = Self::read_u32(&mut reader)? as usize;
+        while let Some(thread_id) = read_u64_opt(&mut reader, "truncated spool record (u64)")? {
+            let weight_us = read_u64(&mut reader)?;
+            let depth = read_u32(&mut reader)? as usize;
 
             frames.clear();
             frames.reserve(depth.saturating_sub(frames.capacity()));
             for _ in 0..depth {
-                frames.push(Self::read_u32(&mut reader)?);
+                frames.push(read_u32(&mut reader)?);
             }
 
             f(thread_id, weight_us, &frames)?;
@@ -554,17 +511,17 @@ impl Collector for SpeedscopeCollector {
 
         if sample_count == 0 {
             eprintln!("Warning: No samples collected, not writing profile");
-            let _ = std::fs::remove_file(&output_path);
+            remove_file_quiet(&output_path);
             return Ok(());
         }
 
         drop(spool_writer);
 
-        let spool_path = Self::sidecar_path(&output_path, "spool");
-        let final_path = Self::sidecar_path(&output_path, "final.tmp");
+        let spool_path = sidecar_path(&output_path, "spool");
+        let final_path = sidecar_path(&output_path, "final.tmp");
 
-        let _ = std::fs::remove_file(&spool_path);
-        let _ = std::fs::remove_file(&final_path);
+        remove_file_quiet(&spool_path);
+        remove_file_quiet(&final_path);
 
         std::fs::rename(&output_path, &spool_path)?;
 
@@ -575,7 +532,7 @@ impl Collector for SpeedscopeCollector {
         drop(final_writer);
 
         std::fs::rename(&final_path, &output_path)?;
-        let _ = std::fs::remove_file(&spool_path);
+        remove_file_quiet(&spool_path);
 
         eprintln!("Speedscope profile written to {output}");
         eprintln!("Open at: https://www.speedscope.app/");

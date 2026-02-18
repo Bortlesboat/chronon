@@ -142,11 +142,13 @@ fn create_collector(
             };
             Box::new(
                 GeckoCollector::with_options(
+                    output,
                     pid,
                     start_timestamp_us,
                     sample_interval_us,
                     gecko_opts,
                 )
+                .unwrap_or_else(|e| fatal_error("Failed to create gecko collector", e))
                 .with_filter_python_runtime(filter_runtime),
             )
         }
