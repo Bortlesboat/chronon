@@ -347,6 +347,8 @@ mod run_error_cases {
             &fixture.pid().to_string(),
             "--native",
             "--blocking",
+            "-r",
+            "0",
             "-o",
             output_path,
             "-d",

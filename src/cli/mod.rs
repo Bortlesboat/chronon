@@ -66,7 +66,7 @@ pub enum Commands {
         duration: u64,
 
         /// Target sample rate (e.g., 100, 1000, 10k, 100k). 0 = max speed
-        #[arg(short = 'r', long, default_value = "0")]
+        #[arg(short = 'r', long, default_value = "1000")]
         rate: String,
 
         /// Profiling mode
