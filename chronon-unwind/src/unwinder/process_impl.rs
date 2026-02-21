@@ -15,7 +15,9 @@ use chronon_python_engine::buffer::{
 };
 use chronon_python_engine::constants::INTERP_STATE_BUFFER_SIZE;
 use chronon_python_engine::offsets::PyDebugOffsets;
-use chronon_python_engine::{FrameAddr, InterpreterStateAddr, ThreadSelection, ThreadStateAddr};
+use chronon_python_engine::{
+    FrameAddr, InterpreterStateAddr, ProfilingMode, ThreadSelection, ThreadStateAddr,
+};
 
 use super::remote::{ControllerState, Initialized, NativeState, RemoteUnwinder};
 
@@ -52,6 +54,15 @@ fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
         }
         NativeFramehopErrorKind::IntegerOverflow => SampleErrorKind::NativeFramehopIntegerOverflow,
     }
+}
+
+#[inline]
+fn should_include_thread_by_mode(
+    status: threads::ThreadStatus,
+    mode: ProfilingMode,
+    skip_non_matching_threads: bool,
+) -> bool {
+    !skip_non_matching_threads || !status.should_skip(mode)
 }
 
 /// Parsed interpreter state from memory buffer.
@@ -402,15 +413,16 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         ctx: threads::ThreadSampleContext,
     ) -> Result<threads::ThreadUnwindResult> {
         if !self.needs_thread_suspension() {
-            return threads::unwind_stack_for_thread(self, ctx);
+            return threads::unwind_stack_for_thread(self, ctx, None);
         }
 
+        let cpu_state = self.precompute_cpu_state(ctx.tstate_addr);
         let state = self.prepare_thread_for_unwind(ctx.tstate_addr)?;
         let _span = state
             .stopped
             .then(|| tracing::debug_span!("Thread stopped", tid = %state.tid).entered());
 
-        let unwind_result = threads::unwind_stack_for_thread(self, ctx);
+        let unwind_result = threads::unwind_stack_for_thread(self, ctx, cpu_state);
         self.finish_thread_unwind(&state);
         let mut unwind_result = unwind_result?;
 
@@ -772,8 +784,24 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 let (frame_list, next_tstate, thread_id, status) =
                     self.unwind_thread_frames_only(parsed.make_thread_context(current_tstate))?;
 
+                // Track every Python thread we traversed, even if filtered out or frame-less,
+                // so native-only sampling doesn't re-emit it as a pure native thread.
+                self.seen_thread_ids.push(thread_id);
+
+                // Defensive invariant: never emit a thread that doesn't match mode.
+                if self.profiling_config.skip_non_matching_threads
+                    && status.should_skip(self.profiling_config.mode)
+                {
+                    current_tstate = next_tstate;
+                    thread_count += 1;
+
+                    if self.check_thread_list_health(current_tstate, prev_tstate, thread_count)? {
+                        break;
+                    }
+                    continue;
+                }
+
                 if !frame_list.is_empty() {
-                    self.seen_thread_ids.push(thread_id);
                     callback(thread_id, &frame_list, status)?;
                 }
 
@@ -813,17 +841,26 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         ctx: threads::ThreadSampleContext,
     ) -> Result<(FrameList, ThreadStateAddr, u64, threads::ThreadStatus)> {
         if !self.needs_thread_suspension() {
-            return threads::unwind_frames_only(self, ctx);
+            return threads::unwind_frames_only(self, ctx, None);
         }
 
+        let cpu_state = self.precompute_cpu_state(ctx.tstate_addr);
         let state = self.prepare_thread_for_unwind(ctx.tstate_addr)?;
         let _span = state
             .stopped
             .then(|| tracing::debug_span!("Thread stopped", tid = %state.tid).entered());
 
-        let unwind_result = threads::unwind_frames_only(self, ctx);
+        let unwind_result = threads::unwind_frames_only(self, ctx, cpu_state);
         self.finish_thread_unwind(&state);
         let (frame_list, next_tstate, thread_id, status) = unwind_result?;
+
+        // Respect mode filtering before native merge: a filtered-out Python thread
+        // must not reappear as native-only through merge_with_native().
+        if self.profiling_config.skip_non_matching_threads
+            && status.should_skip(self.profiling_config.mode)
+        {
+            return Ok((FrameList::new(), next_tstate, thread_id, status));
+        }
 
         let frame_list = match state.captured {
             Some(captured) => self.merge_native_to_frame_list(frame_list, captured)?,
@@ -831,6 +868,44 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         };
 
         Ok((frame_list, next_tstate, thread_id, status))
+    }
+
+    /// Read CPU state before suspension so cpu-mode filtering reflects the live scheduler state.
+    fn precompute_cpu_state(&mut self, tstate_addr: ThreadStateAddr) -> Option<threads::CpuState> {
+        if !matches!(
+            self.profiling_config.mode,
+            ProfilingMode::Cpu | ProfilingMode::All
+        ) {
+            return None;
+        }
+
+        let ts = chronon_python_engine::RemoteThreadState::read(
+            &self.handle,
+            tstate_addr,
+            &self.debug_offsets,
+        )
+        .ok()?;
+        let tid = ts.native_thread_id();
+        let pthread_id = ts.thread_id();
+
+        if tid <= 0 {
+            return Some(threads::CpuState::Unknown);
+        }
+
+        let first = threads::get_thread_status(self, tid as u64, pthread_id as u64);
+        if !matches!(first, threads::CpuState::Running) {
+            return Some(first);
+        }
+
+        // In native/blocking flow a single 'R' read can be a short runnable blip.
+        // Require two consecutive pre-stop running reads to classify as on-CPU.
+        std::thread::sleep(std::time::Duration::from_micros(500));
+        let second = threads::get_thread_status(self, tid as u64, pthread_id as u64);
+        Some(match second {
+            threads::CpuState::Running => threads::CpuState::Running,
+            threads::CpuState::Idle => threads::CpuState::Idle,
+            threads::CpuState::Unknown => threads::CpuState::Unknown,
+        })
     }
 
     /// Merge native frames with Python frames, returning as `FrameList`.
@@ -933,10 +1008,34 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         );
 
         for tid in native_only_tids {
+            let mut status = threads::ThreadStatus::empty();
+            if matches!(
+                self.profiling_config.mode,
+                ProfilingMode::Cpu | ProfilingMode::All
+            ) {
+                match threads::get_thread_status(self, tid, tid) {
+                    threads::CpuState::Running => status |= threads::ThreadStatus::ON_CPU,
+                    threads::CpuState::Unknown
+                        if self.profiling_config.mode == ProfilingMode::Cpu =>
+                    {
+                        status |= threads::ThreadStatus::UNKNOWN;
+                    }
+                    threads::CpuState::Idle | threads::CpuState::Unknown => {}
+                }
+            }
+
+            if !should_include_thread_by_mode(
+                status,
+                self.profiling_config.mode,
+                self.profiling_config.skip_non_matching_threads,
+            ) {
+                continue;
+            }
+
             if let Some(frame_list) = self.unwind_native_only_thread(NativeThreadId::new(tid)) {
                 if !frame_list.is_empty() {
                     self.seen_thread_ids.push(tid);
-                    callback(tid, &frame_list, threads::ThreadStatus::empty())?;
+                    callback(tid, &frame_list, status)?;
                 }
             }
         }
@@ -1010,6 +1109,23 @@ mod tests {
         assert_eq!(
             sample_error_for_framehop(NativeFramehopErrorKind::IntegerOverflow),
             SampleErrorKind::NativeFramehopIntegerOverflow
+        );
+    }
+
+    #[test]
+    fn test_should_include_thread_by_mode_cpu() {
+        let mode = ProfilingMode::Cpu;
+        assert!(
+            should_include_thread_by_mode(threads::ThreadStatus::ON_CPU, mode, true),
+            "ON_CPU thread should be included in cpu mode"
+        );
+        assert!(
+            !should_include_thread_by_mode(threads::ThreadStatus::empty(), mode, true),
+            "idle thread should be excluded in cpu mode"
+        );
+        assert!(
+            !should_include_thread_by_mode(threads::ThreadStatus::UNKNOWN, mode, true),
+            "unknown CPU state should be excluded in cpu mode"
         );
     }
 }

@@ -5,8 +5,8 @@
 use chronon::python::stack::ThreadStatus;
 use chronon::types::FrameList;
 use chronon::{
-    CapturedState, HybridFrame, HybridStack, NativeConfig, NativeThreadId, NativeUnwinder, Result,
-    UnwinderStats,
+    CapturedState, HybridFrame, HybridStack, NativeConfig, NativeThreadId, NativeUnwinder,
+    ProfilingMode, Result, UnwinderStats,
 };
 
 #[cfg(target_os = "linux")]
@@ -23,6 +23,15 @@ use chronon_suspend::ProcessController;
 
 use chronon::native::ThreadCapture;
 
+#[inline]
+fn should_capture_thread(
+    mode: ProfilingMode,
+    skip_non_matching_threads: bool,
+    status: ThreadStatus,
+) -> bool {
+    !skip_non_matching_threads || !status.should_skip(mode)
+}
+
 /// Native-only unwinder for profiling non-Python processes.
 #[cfg(target_os = "linux")]
 pub struct NativeOnlyUnwinder {
@@ -32,6 +41,8 @@ pub struct NativeOnlyUnwinder {
     /// Unwinder statistics.
     pub stats: UnwinderStats,
     sample_count: u64,
+    mode: ProfilingMode,
+    skip_non_matching_threads: bool,
     capture: LinuxLiveCapture,
     controller: ProcessController,
 
@@ -49,13 +60,15 @@ pub struct NativeOnlyUnwinder {
     /// Unwinder statistics.
     pub stats: UnwinderStats,
     sample_count: u64,
+    mode: ProfilingMode,
+    skip_non_matching_threads: bool,
     capture: MacOSLiveCapture,
     controller: ProcessController,
 }
 
 #[cfg(target_os = "linux")]
 impl NativeOnlyUnwinder {
-    pub fn new(pid: i32) -> Result<Self> {
+    pub fn new(pid: i32, mode: ProfilingMode) -> Result<Self> {
         let config = NativeConfig::default();
         let native_unwinder = NativeUnwinder::new(pid, config)?;
         let capture = LinuxLiveCapture::new(pid, chronon::DEFAULT_NATIVE_STACK_SIZE);
@@ -66,6 +79,8 @@ impl NativeOnlyUnwinder {
             native_unwinder,
             stats: UnwinderStats::default(),
             sample_count: 0,
+            mode,
+            skip_non_matching_threads: !matches!(mode, ProfilingMode::All),
             capture,
             controller,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -180,6 +195,9 @@ impl NativeOnlyUnwinder {
 
         for tid in thread_ids {
             let cpu_status = self.get_thread_cpu_status(tid);
+            if !should_capture_thread(self.mode, self.skip_non_matching_threads, cpu_status) {
+                continue;
+            }
 
             // Stop thread using ProcessController (PTRACE_INTERRUPT)
             if self.controller.stop_thread(tid).is_err() {
@@ -229,7 +247,7 @@ impl NativeOnlyUnwinder {
 
 #[cfg(target_os = "macos")]
 impl NativeOnlyUnwinder {
-    pub fn new(pid: i32) -> Result<Self> {
+    pub fn new(pid: i32, mode: ProfilingMode) -> Result<Self> {
         let process = chronon::attach(pid)?;
         let task = process.task();
         let config = NativeConfig::default();
@@ -242,6 +260,8 @@ impl NativeOnlyUnwinder {
             native_unwinder,
             stats: UnwinderStats::default(),
             sample_count: 0,
+            mode,
+            skip_non_matching_threads: !matches!(mode, ProfilingMode::All),
             capture,
             controller,
         })
@@ -356,6 +376,9 @@ impl NativeOnlyUnwinder {
 
         for (thread_act, tid) in threads {
             let cpu_status = self.get_thread_cpu_status(tid);
+            if !should_capture_thread(self.mode, self.skip_non_matching_threads, cpu_status) {
+                continue;
+            }
             let native_tid = NativeThreadId::new(tid);
 
             // Stop thread using ProcessController
@@ -400,5 +423,43 @@ impl NativeOnlyUnwinder {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_capture_thread_cpu_mode() {
+        assert!(should_capture_thread(
+            ProfilingMode::Cpu,
+            true,
+            ThreadStatus::ON_CPU
+        ));
+        assert!(!should_capture_thread(
+            ProfilingMode::Cpu,
+            true,
+            ThreadStatus::empty()
+        ));
+        assert!(!should_capture_thread(
+            ProfilingMode::Cpu,
+            true,
+            ThreadStatus::UNKNOWN
+        ));
+    }
+
+    #[test]
+    fn test_should_capture_thread_wall_and_all_modes() {
+        assert!(should_capture_thread(
+            ProfilingMode::Wall,
+            true,
+            ThreadStatus::empty()
+        ));
+        assert!(should_capture_thread(
+            ProfilingMode::All,
+            false,
+            ThreadStatus::empty()
+        ));
     }
 }

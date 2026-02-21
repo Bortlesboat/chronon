@@ -47,6 +47,7 @@ fn create_unwinder_config(mode: chronon::ProfilingMode, opts: &RunOptions) -> Un
         profiling: ProfilingConfig {
             mode,
             blocking: opts.profiling.blocking,
+            skip_non_matching_threads: !matches!(mode, chronon::ProfilingMode::All),
             ..Default::default()
         },
         native: NativeUnwindConfig {
@@ -409,6 +410,8 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
     }
 }
 fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
+    let mode = get_profiling_mode(&config.format, &config.opts);
+
     // --native-only: skip Python detection entirely, go straight to native-only
     if config.opts.profiling.native_only {
         if config.opts.mode.requires_python() {
@@ -427,7 +430,7 @@ fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &Run
                 pid.to_string().yellow().bold()
             );
 
-            let unwinder = AnyUnwinder::create_native_only(pid)
+            let unwinder = AnyUnwinder::create_native_only(pid, mode)
                 .unwrap_or_else(|e| fatal_error("Failed to create native unwinder", e));
             let mut unwinder = unwinder
                 .init(ThreadSelection::AllThreads)
@@ -483,7 +486,7 @@ fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &Run
                 pid.to_string().yellow().bold()
             );
 
-            let unwinder = AnyUnwinder::create_native_only(pid)
+            let unwinder = AnyUnwinder::create_native_only(pid, mode)
                 .unwrap_or_else(|e| fatal_error("Failed to create native unwinder", e));
             let mut unwinder = unwinder
                 .init(ThreadSelection::AllThreads)
@@ -511,7 +514,6 @@ fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &Run
         pid.to_string().yellow().bold()
     );
 
-    let mode = get_profiling_mode(&config.format, &config.opts);
     let unwinder_config = create_unwinder_config(mode, &config.opts);
 
     let unwinder = AnyUnwinder::create(pid, config.opts.profiling.native, unwinder_config)
@@ -656,7 +658,7 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
                 Ok(None) => {}
             }
 
-            match AnyUnwinder::create_native_only(pid) {
+            match AnyUnwinder::create_native_only(pid, mode) {
                 Ok(u) => u,
                 Err(e) => {
                     let _ = child.kill();
@@ -790,7 +792,7 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
                     );
                 }
 
-                match AnyUnwinder::create_native_only(pid) {
+                match AnyUnwinder::create_native_only(pid, mode) {
                     Ok(u) => u,
                     Err(e) => {
                         let _ = child.kill();

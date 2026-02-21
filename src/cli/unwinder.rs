@@ -8,7 +8,8 @@ use chronon::{
 };
 use chronon::{
     FrameCache, HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder,
-    InterpreterResult, PythonUnwinder, Result, ThreadSelection, UnwinderConfig, UnwinderStats,
+    InterpreterResult, ProfilingMode, PythonUnwinder, Result, ThreadSelection, UnwinderConfig,
+    UnwinderStats,
 };
 
 use chronon::types::FrameList;
@@ -76,8 +77,8 @@ impl AnyUnwinder {
     /// # Errors
     /// Returns an error if attaching or creating the native unwinder fails.
     #[cfg(feature = "native")]
-    pub fn create_native_only(pid: i32) -> Result<Self> {
-        Ok(AnyUnwinder::NativeOnly(NativeOnlyUnwinder::new(pid)?))
+    pub fn create_native_only(pid: i32, mode: ProfilingMode) -> Result<Self> {
+        Ok(AnyUnwinder::NativeOnly(NativeOnlyUnwinder::new(pid, mode)?))
     }
 }
 

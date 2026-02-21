@@ -181,7 +181,6 @@ pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
     tid: u64,
     pthread_id: u64,
 ) -> CpuState {
-    let _ = pthread_id; // Used only on macOS; kept for API consistency across platforms
     use std::io::Write as _;
 
     // Core files don't have live process state - return unknown
@@ -190,76 +189,82 @@ pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
         return CpuState::Unknown;
     }
 
-    // Read /proc/PID/task/TID/stat to get thread state from kernel
-    // Use stack-allocated buffer to avoid heap allocation per thread
-    let mut path_buf = [0u8; 64];
-    let path_len = {
-        let mut cursor = std::io::Cursor::new(&mut path_buf[..]);
-        let _ = write!(cursor, "/proc/{}/task/{}/stat", unwinder.handle.pid(), tid);
-        // Path buffer is 64 bytes; cursor position always fits in usize
-        cursor.position() as usize
-    };
-    // SAFETY: The path is constructed from "/proc/{}/task/{}/stat" format with integer
-    // PID/TID values. All characters in the format string and integer outputs are ASCII,
-    // which is valid UTF-8. No external or untrusted input is included.
-    let stat_path = unsafe { std::str::from_utf8_unchecked(&path_buf[..path_len]) };
-
-    let mut file = match File::open(stat_path) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::trace!(name: "Stat file open failed", tid, path = %stat_path, error = %e, "Failed to open stat file");
-            return CpuState::Unknown;
-        }
-    };
-
-    // 2048 bytes sufficient for /proc/PID/task/TID/stat (typically ~300 bytes)
-    let mut buffer = [0u8; 2048];
-    let bytes_read = match file.read(&mut buffer[..2047]) {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::trace!(name: "Stat file read failed", tid, error = %e, "Failed to read stat file");
-            return CpuState::Unknown;
-        }
-    };
-
-    if bytes_read == 0 {
-        tracing::trace!(name: "Stat file empty", tid, "Empty stat file");
+    // Chronon supports Python 3.12+, where native_thread_id is the OS TID.
+    // /proc/<pid>/task/<tid>/stat must use that kernel thread id.
+    let candidate_tid = tid;
+    if candidate_tid == 0 {
         return CpuState::Unknown;
     }
 
-    // Parse: "pid (comm) state ..." - state is 3rd field after closing paren
-    // Example: "1234 (python) R ..." where R is the state we need
-    // Work directly with bytes - /proc files are ASCII only, no UTF-8 validation needed
-    let bytes = &buffer[..bytes_read];
-    let Some(p) = memchr::memchr(b')', bytes) else {
-        tracing::trace!(name: "Stat file parse error", tid, "No ')' found in stat file");
-        return CpuState::Unknown;
-    };
+    let pid = unwinder.handle.pid();
+    let read_state = |candidate_tid: u64| -> Option<CpuState> {
+        // Read /proc/PID/task/TID/stat to get thread state from kernel
+        // Use stack-allocated buffer to avoid heap allocation per thread
+        let mut path_buf = [0u8; 64];
+        let path_len = {
+            let mut cursor = std::io::Cursor::new(&mut path_buf[..]);
+            let _ = write!(cursor, "/proc/{pid}/task/{candidate_tid}/stat");
+            // Path buffer is 64 bytes; cursor position always fits in usize
+            cursor.position() as usize
+        };
+        // SAFETY: The path is constructed from fixed ASCII and integer digits only.
+        let stat_path = unsafe { std::str::from_utf8_unchecked(&path_buf[..path_len]) };
 
-    let mut idx = p + 2;
-    if idx < bytes.len() && bytes[idx] == b' ' {
-        idx += 1;
-    }
+        let mut file = match File::open(stat_path) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::trace!(name: "Stat file open failed", tid = candidate_tid, path = %stat_path, error = %e, "Failed to open stat file");
+                return None;
+            }
+        };
 
-    if idx >= bytes.len() {
-        tracing::trace!(name: "Stat index out of bounds", tid, "State char index out of bounds");
-        return CpuState::Unknown;
-    }
-
-    // Linux process states (man proc):
-    // R = running, S = sleeping, D = disk wait, T = stopped (signal),
-    // t = tracing stop (ptrace), Z = zombie, I = idle, X = dead
-    let state_char = bytes[idx] as char;
-    let state = match bytes[idx] {
-        b'R' => CpuState::Running,
-        b'S' | b'D' | b'T' | b't' | b'Z' | b'I' | b'X' => CpuState::Idle,
-        _ => {
-            tracing::trace!(name: "Unknown thread state", tid, state = %state_char, "Unknown state char");
-            CpuState::Unknown
+        // 2048 bytes sufficient for /proc/PID/task/TID/stat (typically ~300 bytes)
+        let mut buffer = [0u8; 2048];
+        let bytes_read = match file.read(&mut buffer[..2047]) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::trace!(name: "Stat file read failed", tid = candidate_tid, error = %e, "Failed to read stat file");
+                return None;
+            }
+        };
+        if bytes_read == 0 {
+            tracing::trace!(name: "Stat file empty", tid = candidate_tid, "Empty stat file");
+            return None;
         }
+
+        // Parse: "pid (comm) state ..." - state is 3rd field after closing paren.
+        let bytes = &buffer[..bytes_read];
+        let Some(p) = memchr::memchr(b')', bytes) else {
+            tracing::trace!(name: "Stat file parse error", tid = candidate_tid, "No ')' found in stat file");
+            return None;
+        };
+
+        let mut idx = p + 2;
+        if idx < bytes.len() && bytes[idx] == b' ' {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            tracing::trace!(name: "Stat index out of bounds", tid = candidate_tid, "State char index out of bounds");
+            return None;
+        }
+
+        // Linux process states (man proc):
+        // R = running, S = sleeping, D = disk wait, T = stopped (signal),
+        // t = tracing stop (ptrace), Z = zombie, I = idle, X = dead
+        let state_char = bytes[idx] as char;
+        let state = match bytes[idx] {
+            b'R' => CpuState::Running,
+            b'S' | b'D' | b'T' | b't' | b'Z' | b'I' | b'X' => CpuState::Idle,
+            _ => {
+                tracing::trace!(name: "Unknown thread state", tid = candidate_tid, state = %state_char, "Unknown state char");
+                CpuState::Unknown
+            }
+        };
+        tracing::trace!(name: "Thread CPU state", tid = candidate_tid, state = %state_char, ?state, "Thread CPU state");
+        Some(state)
     };
-    tracing::trace!(name: "Thread CPU state", tid, state = %state_char, ?state, "Thread CPU state");
-    state
+
+    read_state(candidate_tid).unwrap_or(CpuState::Unknown)
 }
 
 #[cfg(target_os = "macos")]
@@ -404,6 +409,7 @@ fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
     ts: &RemoteThreadState,
     ctx: &ThreadSampleContext,
     tid: isize,
+    cpu_state_override: Option<CpuState>,
 ) -> ThreadStatus {
     let mut status = ThreadStatus::empty();
 
@@ -457,13 +463,15 @@ fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
     // Reading /proc/PID/task/TID/stat is expensive - don't do it for Wall/Gil/Exception modes.
     let pthread_id = ts.thread_id();
     // thread IDs from kernel APIs use signed types for unsigned values
-    let cpu_state = if unwinder.profiling_config.mode == ProfilingMode::Cpu
-        || unwinder.profiling_config.mode == ProfilingMode::All
-    {
-        get_thread_status(unwinder, tid as u64, pthread_id as u64)
-    } else {
-        CpuState::Unknown
-    };
+    let cpu_state = cpu_state_override.unwrap_or_else(|| {
+        if unwinder.profiling_config.mode == ProfilingMode::Cpu
+            || unwinder.profiling_config.mode == ProfilingMode::All
+        {
+            get_thread_status(unwinder, tid as u64, pthread_id as u64)
+        } else {
+            CpuState::Unknown
+        }
+    });
 
     match cpu_state {
         CpuState::Unknown => {
@@ -584,6 +592,7 @@ pub fn unwind_stack_for_thread<
 >(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     ctx: ThreadSampleContext,
+    cpu_state_override: Option<CpuState>,
 ) -> Result<ThreadUnwindResult> {
     let current_tstate = ctx.tstate_addr;
 
@@ -616,7 +625,7 @@ pub fn unwind_stack_for_thread<
 
     debug_log!("Thread ID", "unwind_stack_for_thread: tid = {}", tid);
 
-    let status = detect_thread_status(unwinder, &ts, &ctx, tid);
+    let status = detect_thread_status(unwinder, &ts, &ctx, tid, cpu_state_override);
 
     debug_log!(
         "Thread status",
@@ -717,6 +726,7 @@ pub fn unwind_frames_only<
 >(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     ctx: ThreadSampleContext,
+    cpu_state_override: Option<CpuState>,
 ) -> Result<(crate::types::FrameList, ThreadStateAddr, u64, ThreadStatus)> {
     let current_tstate = ctx.tstate_addr;
 
@@ -737,7 +747,7 @@ pub fn unwind_frames_only<
         ctx.gc_frame
     };
 
-    let status = detect_thread_status(unwinder, &ts, &ctx, tid);
+    let status = detect_thread_status(unwinder, &ts, &ctx, tid, cpu_state_override);
     if unwinder.profiling_config.skip_non_matching_threads
         && status.should_skip(unwinder.profiling_config.mode)
     {
