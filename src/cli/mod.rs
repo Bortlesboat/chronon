@@ -12,6 +12,11 @@ pub mod unwinder;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+#[cfg(feature = "compression")]
+const DEFAULT_BINARY_COMPRESSION: bool = true;
+#[cfg(not(feature = "compression"))]
+const DEFAULT_BINARY_COMPRESSION: bool = false;
+
 #[derive(Parser)]
 #[command(name = "chronon")]
 #[command(about = "A remote Python profiler", long_about = None)]
@@ -45,6 +50,16 @@ pub enum Commands {
         /// Output format
         #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Flamegraph)]
         format: OutputFormat,
+
+        /// Compress binary output with zstd (`--format binary` only).
+        ///
+        /// Set to `false` to write uncompressed sample payloads.
+        #[arg(
+            long,
+            default_value_t = DEFAULT_BINARY_COMPRESSION,
+            action = clap::ArgAction::Set
+        )]
+        binary_compression: bool,
 
         /// Profiling duration in seconds (0 = until process exits or Ctrl-C)
         #[arg(short = 'd', long, default_value_t = 0)]

@@ -83,6 +83,7 @@ fn create_collector(
                 python_version.as_tuple(),
                 start_timestamp_us,
                 sample_interval_us,
+                opts.binary_compression,
             )
             .unwrap_or_else(|e| fatal_error("Failed to create binary collector", e)),
         ),
@@ -108,6 +109,7 @@ fn create_collector(
 /// Options for run command.
 pub struct RunOptions {
     pub mode: ProfileMode,
+    pub binary_compression: bool,
     pub profiling: crate::cli::ProfilingFlags,
     /// Skip idle threads in Gecko output.
     pub gecko_skip_idle: bool,

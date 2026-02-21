@@ -570,8 +570,57 @@ mod binary_collector {
     use super::*;
 
     fn new_binary_collector(output_path: &str) -> BinaryCollector {
-        BinaryCollector::new(output_path, (3, 12, 0), 1_000_000, 1000)
+        BinaryCollector::new(output_path, (3, 12, 0), 1_000_000, 1000, true)
             .expect("Failed to create collector")
+    }
+
+    #[test]
+    fn test_binary_compression_default_readable() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames = vec![make_frame("compressed", "test.py", 42)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        assert_eq!(reader.compression_type(), "zstd");
+        assert_eq!(reader.iter_samples().flatten().count(), 1);
+    }
+
+    #[test]
+    fn test_binary_uncompressed_readable() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = BinaryCollector::new(&output_path, (3, 12, 0), 1_000_000, 1000, false)
+            .expect("Failed to create collector");
+        let frames = vec![make_frame("plain", "test.py", 42)];
+
+        // WHEN
+        collector.collect(
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        assert_eq!(reader.compression_type(), "none");
+        assert_eq!(reader.iter_samples().flatten().count(), 1);
     }
 
     #[test]

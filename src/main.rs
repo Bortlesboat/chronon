@@ -86,6 +86,7 @@ fn dispatch_command(command: Commands) {
             command,
             output,
             format,
+            binary_compression,
             duration,
             rate,
             mode,
@@ -110,6 +111,7 @@ fn dispatch_command(command: Commands) {
                     show_stats,
                     opts: commands::run::RunOptions {
                         mode,
+                        binary_compression,
                         profiling: cli::ProfilingFlags {
                             native,
                             native_only,

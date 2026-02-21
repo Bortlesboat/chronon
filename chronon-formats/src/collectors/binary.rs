@@ -24,8 +24,26 @@ impl BinaryCollector {
         python_version: (u8, u8, u8),
         start_timestamp_us: u64,
         sample_interval_us: u64,
+        compression: bool,
     ) -> std::io::Result<Self> {
-        let mut writer = ProfileWriter::create(output, WriteOptions::no_compression())
+        #[cfg(feature = "compression")]
+        let write_options = if compression {
+            WriteOptions::zstd()
+        } else {
+            WriteOptions::no_compression()
+        };
+
+        #[cfg(not(feature = "compression"))]
+        let write_options = {
+            if compression {
+                return Err(std::io::Error::other(
+                    "binary compression requested, but compression feature is not enabled",
+                ));
+            }
+            WriteOptions::no_compression()
+        };
+
+        let mut writer = ProfileWriter::create(output, write_options)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         writer.set_python_version(python_version.0, python_version.1, python_version.2);
