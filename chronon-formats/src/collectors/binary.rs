@@ -12,6 +12,7 @@ use super::Collector;
 pub struct BinaryCollector {
     writer: ProfileWriter<BufWriter<File>>,
     sample_count: u64,
+    filter_python_runtime: bool,
 }
 
 impl BinaryCollector {
@@ -53,7 +54,15 @@ impl BinaryCollector {
         Ok(Self {
             writer,
             sample_count: 0,
+            filter_python_runtime: false,
         })
+    }
+
+    /// Set whether to filter Python runtime frames.
+    #[must_use]
+    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
+        self.filter_python_runtime = filter;
+        self
     }
 }
 
@@ -71,6 +80,7 @@ impl Collector for BinaryCollector {
             timestamp_us,
             frame_list,
             status.into(),
+            self.filter_python_runtime,
         );
         self.sample_count += 1;
     }
@@ -92,6 +102,7 @@ fn write_frame_list<W: std::io::Write + std::io::Seek>(
     timestamp_us: u64,
     frame_list: &FrameList,
     status: StatusFlags,
+    filter_python_runtime: bool,
 ) {
     // We need owned strings for some cases (unsymbolized native frames),
     // so collect them all at once
@@ -102,6 +113,14 @@ fn write_frame_list<W: std::io::Write + std::io::Seek>(
 
     let frame_refs: Vec<FrameData> = frame_list
         .iter_all_flamegraph_order()
+        .filter(|frame_ref| {
+            if filter_python_runtime {
+                if let FrameRef::Native(nf) = frame_ref {
+                    return !matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore);
+                }
+            }
+            true
+        })
         .map(|frame_ref| match frame_ref {
             FrameRef::Python(pf) => FrameData::Borrowed(
                 pf.file_name.as_ref(),

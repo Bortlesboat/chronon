@@ -18,6 +18,8 @@ pub struct LoadSegment {
     pub p_memsz: u64,
     /// Virtual address of this segment (SVMA)
     pub p_vaddr: u64,
+    /// Segment flags (PF_X = 0x1, PF_W = 0x2, PF_R = 0x4)
+    pub p_flags: u32,
 }
 
 /// Collect PT_LOAD segments from an ELF, sorted by file offset.
@@ -31,6 +33,7 @@ pub fn collect_load_segments(elf: &Elf) -> Vec<LoadSegment> {
             p_filesz: ph.p_filesz,
             p_memsz: ph.p_memsz,
             p_vaddr: ph.p_vaddr,
+            p_flags: ph.p_flags,
         })
         .collect();
     segments.sort_by_key(|s| s.p_offset);
@@ -95,6 +98,7 @@ mod tests {
             p_filesz,
             p_memsz,
             p_vaddr,
+            p_flags: 0x5, // PF_R | PF_X
         }
     }
 

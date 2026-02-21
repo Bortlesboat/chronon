@@ -182,6 +182,7 @@ pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
     pthread_id: u64,
 ) -> CpuState {
     use std::io::Write as _;
+    let _ = pthread_id;
 
     // Core files don't have live process state - return unknown
     if unwinder.handle.pid() < 0 {

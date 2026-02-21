@@ -41,6 +41,9 @@ pub struct ModuleInfo {
     /// Whether this is the Python runtime module
     pub is_python: bool,
 
+    /// Whether this mapping has executable permissions (from /proc/pid/maps)
+    pub is_executable: bool,
+
     /// ELF section information for framehop (loaded lazily)
     pub section_info: Option<ElfSectionInfo>,
 }
@@ -304,6 +307,7 @@ impl ModuleManager {
         let name = path_to_name(&path_buf);
         let is_python = is_python_module(&name);
         let base_avma = start.saturating_sub(file_offset);
+        let is_executable = perms.contains('x');
 
         Some(ModuleInfo {
             name,
@@ -313,6 +317,7 @@ impl ModuleManager {
             base_svma: 0, // computed later after ELF is loaded
             file_off_start: file_offset,
             is_python,
+            is_executable,
             section_info: None,
         })
     }
@@ -400,6 +405,7 @@ impl ModuleManager {
                     base_svma: module.base_svma,
                     file_off_start: module.file_off_start,
                     is_python: module.is_python,
+                    is_executable: module.is_executable,
                     section_info: Some((*section_info).clone()),
                 };
 
@@ -439,6 +445,7 @@ mod tests {
             base_svma: 0,
             file_off_start: 0x1000,
             is_python: false,
+            is_executable: true,
             section_info: None,
         };
         assert_eq!(module, expected);
@@ -455,6 +462,7 @@ mod tests {
             base_svma: 0,
             file_off_start: 0,
             is_python: true,
+            is_executable: true,
             section_info: None,
         };
         assert_eq!(module, expected);
@@ -579,6 +587,7 @@ mod tests {
                 p_filesz: 0x5000,
                 p_memsz: 0x5000,
                 p_vaddr: 0,
+                p_flags: 0x5, // PF_R | PF_X
             }],
         }
     }
@@ -596,6 +605,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0,
                 is_python: false,
+                is_executable: true,
                 section_info: Some(fake_section_info()),
             },
             ModuleInfo {
@@ -606,6 +616,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0x1000,
                 is_python: false,
+                is_executable: true,
                 section_info: None,
             },
             ModuleInfo {
@@ -616,6 +627,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0x2000,
                 is_python: false,
+                is_executable: true,
                 section_info: None,
             },
         ];
@@ -654,6 +666,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0,
                 is_python: false,
+                is_executable: true,
                 section_info: Some(fake_section_info()),
             },
             ModuleInfo {
@@ -664,6 +677,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0,
                 is_python: false,
+                is_executable: true,
                 section_info: Some(fake_section_info()),
             },
             ModuleInfo {
@@ -674,6 +688,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0x3000,
                 is_python: false,
+                is_executable: true,
                 section_info: None,
             },
         ];
@@ -722,6 +737,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0,
                 is_python: false,
+                is_executable: true,
                 section_info: None,
             },
             ModuleInfo {
@@ -732,6 +748,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0x1000,
                 is_python: false,
+                is_executable: true,
                 section_info: None,
             },
         ];
@@ -754,6 +771,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0,
                 is_python: false,
+                is_executable: true,
                 section_info: Some(fake_section_info()),
             },
             ModuleInfo {
@@ -764,6 +782,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0x1000,
                 is_python: false,
+                is_executable: true,
                 section_info: None,
             },
             ModuleInfo {
@@ -774,6 +793,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0,
                 is_python: false,
+                is_executable: true,
                 section_info: Some(fake_section_info()),
             },
             ModuleInfo {
@@ -784,6 +804,7 @@ mod tests {
                 base_svma: 0,
                 file_off_start: 0x1000,
                 is_python: false,
+                is_executable: true,
                 section_info: None,
             },
         ];

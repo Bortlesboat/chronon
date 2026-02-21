@@ -75,8 +75,13 @@ fn create_collector(
     sample_interval_us: u64,
     opts: &RunOptions,
 ) -> Box<dyn Collector> {
+    let filter_runtime = !opts.profiling.show_python_runtime
+        && (opts.profiling.native || opts.profiling.native_only);
+
     match format {
-        OutputFormat::Flamegraph => Box::new(FlamegraphCollector::new(pid)),
+        OutputFormat::Flamegraph => {
+            Box::new(FlamegraphCollector::new(pid).with_filter_python_runtime(filter_runtime))
+        }
         OutputFormat::Binary => Box::new(
             BinaryCollector::new(
                 output,
@@ -85,23 +90,28 @@ fn create_collector(
                 sample_interval_us,
                 opts.binary_compression,
             )
-            .unwrap_or_else(|e| fatal_error("Failed to create binary collector", e)),
+            .unwrap_or_else(|e| fatal_error("Failed to create binary collector", e))
+            .with_filter_python_runtime(filter_runtime),
         ),
         OutputFormat::Gecko => {
             use chronon_formats::collectors::GeckoOptions;
             let gecko_opts = GeckoOptions {
                 skip_idle: opts.gecko_skip_idle,
             };
-            Box::new(GeckoCollector::with_options(
-                pid,
-                start_timestamp_us,
-                sample_interval_us,
-                gecko_opts,
-            ))
+            Box::new(
+                GeckoCollector::with_options(
+                    pid,
+                    start_timestamp_us,
+                    sample_interval_us,
+                    gecko_opts,
+                )
+                .with_filter_python_runtime(filter_runtime),
+            )
         }
         OutputFormat::Speedscope => Box::new(
             SpeedscopeCollector::new(output, start_timestamp_us, sample_interval_us)
-                .unwrap_or_else(|e| fatal_error("Failed to create speedscope collector", e)),
+                .unwrap_or_else(|e| fatal_error("Failed to create speedscope collector", e))
+                .with_filter_python_runtime(filter_runtime),
         ),
     }
 }

@@ -177,11 +177,14 @@ fn print_results(result: &[chronon::InterpreterResult], source_desc: &str, opts:
         source_desc.yellow().bold()
     );
 
+    let filter_runtime = !opts.profiling.show_python_runtime && opts.profiling.native;
     let mut source_provider = SourceProvider::new();
     let mut formatter = if opts.display.no_source {
-        FrameFormatter::new()
+        FrameFormatter::new().with_filter_python_runtime(filter_runtime)
     } else {
-        FrameFormatter::new().with_source(&mut source_provider)
+        FrameFormatter::new()
+            .with_source(&mut source_provider)
+            .with_filter_python_runtime(filter_runtime)
     };
 
     for interp in result {
@@ -193,10 +196,23 @@ fn print_results(result: &[chronon::InterpreterResult], source_desc: &str, opts:
             if thread.stack.is_empty() {
                 print_no_frames();
             } else {
-                let frame_count = thread.stack.len();
-                for (i, frame) in thread.stack.iter().enumerate() {
-                    let is_last = i == frame_count - 1;
-                    println!("{}", formatter.format_stack_frame(i, &frame, is_last));
+                let mut visible_frames = thread
+                    .stack
+                    .iter()
+                    .filter(|frame| {
+                        !FrameFormatter::should_skip_frame_with_filter(frame, filter_runtime)
+                    })
+                    .peekable();
+
+                if visible_frames.peek().is_none() {
+                    print_no_frames();
+                } else {
+                    let mut index = 0usize;
+                    while let Some(frame) = visible_frames.next() {
+                        let is_last = visible_frames.peek().is_none();
+                        println!("{}", formatter.format_stack_frame(index, &frame, is_last));
+                        index += 1;
+                    }
                 }
             }
 

@@ -47,6 +47,9 @@ pub struct NativeFrameInfo {
 
     /// Program counter address (for unsymbolized frames)
     pub pc: u64,
+
+    /// Whether this frame belongs to the Python runtime (libpython/python binary).
+    pub should_ignore: bool,
 }
 
 impl NativeFrameInfo {
@@ -58,6 +61,7 @@ impl NativeFrameInfo {
             line: None,
             module: module.into(),
             pc,
+            should_ignore: false,
         }
     }
 
@@ -566,6 +570,7 @@ impl From<crate::native::HybridStack> for Stack {
                             .as_ref()
                             .map_or_else(|| "<unknown>".into(), |s| s.module.clone()),
                         pc: nf.pc,
+                        should_ignore: matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore),
                     };
                     StackFrame::Native(info)
                 }

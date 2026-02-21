@@ -21,7 +21,7 @@ use debuginfod::{BuildId, CachingClient, Client};
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// Module information for symbolization.
@@ -36,6 +36,11 @@ pub struct SymModule {
     pub avma_range: Range<u64>,
     pub base_avma: u64,
     pub base_svma: u64,
+    /// Whether this mapping has executable permissions.
+    /// Non-executable mappings (data sections) should not be symbolized.
+    pub is_executable: bool,
+    /// Whether this module is the Python runtime binary/shared library.
+    pub is_python_runtime: bool,
 }
 
 /// Cached symbols - wrapped in Rc for cheap cloning
@@ -50,6 +55,72 @@ fn is_eval_frame(func_name: &str) -> bool {
         return true;
     }
     func_name.starts_with("_TAIL_CALL_") && func_name.contains(".llvm.")
+}
+
+#[inline]
+fn strip_ascii_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = value.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        value.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_dotted_numeric(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[inline]
+fn is_python_executable_name(basename: &str) -> bool {
+    match strip_ascii_prefix(basename, "python") {
+        Some(rest) => rest.is_empty() || is_dotted_numeric(rest),
+        None => false,
+    }
+}
+
+#[inline]
+fn is_libpython_runtime_name(basename: &str) -> bool {
+    let Some(rest) = strip_ascii_prefix(basename, "libpython") else {
+        return false;
+    };
+    let lower = rest.to_ascii_lowercase();
+
+    // libpython<version>.so or libpython<version>.so.<abi>
+    if let Some(pos) = lower.find(".so") {
+        let version = &rest[..pos];
+        let tail = &rest[pos + 3..];
+        if is_dotted_numeric(version) && (tail.is_empty() || tail.starts_with('.')) {
+            return true;
+        }
+    }
+
+    // libpython<version>.dylib
+    if let Some(pos) = lower.find(".dylib") {
+        let version = &rest[..pos];
+        let tail = &rest[pos + ".dylib".len()..];
+        if is_dotted_numeric(version) && tail.is_empty() {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Check if a module path is the Python runtime itself (the `python` binary or
+/// `libpythonX.Y.so`), as opposed to extension modules and third-party libs.
+#[inline]
+fn is_python_runtime_module(module_path: &str) -> bool {
+    let basename = Path::new(module_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(module_path);
+
+    is_python_executable_name(basename) || is_libpython_runtime_name(basename)
 }
 
 /// Resolver that uses a separate debug file (from debuginfod) for symbol lookup.
@@ -402,6 +473,7 @@ fn build_native_symbol(
     code_info: Option<&CodeInfo<'_>>,
     module: &Rc<str>,
     offset: u64,
+    is_python_runtime: bool,
 ) -> NativeSymbol {
     let (file, line) = code_info.map_or((None, None), |ci| {
         (
@@ -418,7 +490,7 @@ fn build_native_symbol(
         line,
         module: Rc::clone(module),
         offset,
-        should_ignore: false,
+        should_ignore: is_python_runtime,
     }
 }
 
@@ -471,7 +543,11 @@ impl SymbolizerWrapper {
     }
 
     /// Set modules for symbolization
-    pub fn set_modules(&mut self, modules: Vec<SymModule>) {
+    pub fn set_modules(&mut self, mut modules: Vec<SymModule>) {
+        for module in &mut modules {
+            module.is_python_runtime =
+                is_python_runtime_module(module.path.to_string_lossy().as_ref());
+        }
         self.modules = modules;
         self.cache.clear();
         #[cfg(target_os = "macos")]
@@ -506,10 +582,13 @@ impl SymbolizerWrapper {
                 .modules
                 .iter()
                 .enumerate()
-                .find(|(_, m)| m.avma_range.contains(&addr))
+                .find(|(_, m)| m.avma_range.contains(&addr) && m.is_executable)
             {
                 // Always compute SVMA = addr - base_avma + base_svma.
                 // With per-mapping bases, this is correct for all binaries.
+                // Only symbolize addresses in executable mappings — addresses in
+                // data sections (e.g. _PyRuntime) are stale stack pointers
+                // misinterpreted as return addresses by framepointer unwinding.
                 let svma = addr - module.base_avma + module.base_svma;
                 to_symbolize.push((idx, addr, mod_idx, svma));
             } else {
@@ -552,6 +631,7 @@ impl SymbolizerWrapper {
         empty: &SymbolsRc,
     ) {
         let path = self.modules[mod_idx].path.clone();
+        let is_python_runtime = self.modules[mod_idx].is_python_runtime;
         let module_rc: Rc<str> = path.to_string_lossy().into_owned().into();
 
         #[cfg(feature = "debuginfod")]
@@ -559,7 +639,12 @@ impl SymbolizerWrapper {
             let dual_resolver = self.get_or_create_dual_resolver(&path);
             if let Some(ref resolver) = dual_resolver {
                 for &(idx, addr, svma) in entries {
-                    let symbols = self.symbolize_single_with_resolver(resolver, svma, &module_rc);
+                    let symbols = self.symbolize_single_with_resolver(
+                        resolver,
+                        svma,
+                        &module_rc,
+                        is_python_runtime,
+                    );
                     let symbols_rc = Rc::new(symbols);
                     self.cache.insert(addr, Rc::clone(&symbols_rc));
                     results[idx] = symbols_rc;
@@ -572,7 +657,7 @@ impl SymbolizerWrapper {
         let mut elf = Elf::new(&path);
         elf.debug_syms = true;
         let src = Source::Elf(elf);
-        self.symbolize_module(&src, entries, &module_rc, results, empty);
+        self.symbolize_module(&src, entries, &module_rc, is_python_runtime, results, empty);
     }
 
     /// Get or create a cached `DualResolver` for a module.
@@ -605,6 +690,7 @@ impl SymbolizerWrapper {
         resolver: &DualResolver,
         virt_offset: u64,
         module_rc: &Rc<str>,
+        is_python_runtime: bool,
     ) -> Vec<NativeSymbol> {
         let opts = FindSymOpts::CodeInfoAndInlined;
 
@@ -621,6 +707,7 @@ impl SymbolizerWrapper {
                     inlined.code_info.as_ref(),
                     module_rc,
                     0,
+                    is_python_runtime,
                 ));
             }
         }
@@ -630,6 +717,7 @@ impl SymbolizerWrapper {
             resolved_sym.code_info.as_deref(),
             module_rc,
             0,
+            is_python_runtime,
         ));
 
         symbols
@@ -644,6 +732,7 @@ impl SymbolizerWrapper {
         src: &Source<'_>,
         entries: &[(usize, u64, u64)],
         module_rc: &Rc<str>,
+        is_python_runtime: bool,
         results: &mut [SymbolsRc],
         empty: &SymbolsRc,
     ) {
@@ -663,6 +752,7 @@ impl SymbolizerWrapper {
                                     inlined.code_info.as_ref(),
                                     module_rc,
                                     0,
+                                    is_python_runtime,
                                 ));
                             }
                         }
@@ -672,6 +762,7 @@ impl SymbolizerWrapper {
                             sym.code_info.as_deref(),
                             module_rc,
                             sym.offset as u64,
+                            is_python_runtime,
                         ));
                     }
 
@@ -718,6 +809,7 @@ impl SymbolizerWrapper {
 
             let relative_addr = addr - module.base_avma;
             let path = module.path.clone();
+            let is_python_runtime = module.is_python_runtime;
             let module_rc: Rc<str> = path.to_string_lossy().into_owned().into();
 
             if !self.symbol_tables.contains_key(&path) {
@@ -736,7 +828,7 @@ impl SymbolizerWrapper {
                         module: Rc::clone(&module_rc),
                         offset: relative_addr,
                         is_eval_frame: is_eval,
-                        should_ignore: false,
+                        should_ignore: is_python_runtime,
                     });
                 }
             }
@@ -960,5 +1052,84 @@ mod tests {
                 "/usr/lib/debug/.build-id/00/db9c4d7f584f8f622578265ba9abd86723710f.debug"
             )
         );
+    }
+
+    // ── is_python_runtime_module tests ──────────────────────────────────
+
+    #[test]
+    fn test_python_runtime_libpython_shared_lib() {
+        assert!(is_python_runtime_module("/usr/lib/libpython3.13.so.1.0"));
+        assert!(is_python_runtime_module("/usr/lib/libpython3.so"));
+        assert!(is_python_runtime_module("/usr/lib/libpython3.13.so"));
+        assert!(is_python_runtime_module("libpython3.13.so.1.0"));
+        assert!(is_python_runtime_module(
+            "/opt/python/3.15/lib/libpython3.15.so.1.0"
+        ));
+    }
+
+    #[test]
+    fn test_python_runtime_python_binary() {
+        assert!(is_python_runtime_module("/usr/bin/python3"));
+        assert!(is_python_runtime_module("/usr/bin/python3.13"));
+        assert!(is_python_runtime_module("/usr/bin/python"));
+        assert!(is_python_runtime_module("python3"));
+        assert!(is_python_runtime_module("python3.15"));
+        assert!(is_python_runtime_module("python"));
+    }
+
+    #[test]
+    fn test_cpython_extensions_not_hidden() {
+        // C extensions use the .cpython-XXX convention — these must NOT be hidden
+        assert!(!is_python_runtime_module(
+            "/usr/lib/python3.13/lib-dynload/_ctypes.cpython-313-aarch64-linux-gnu.so"
+        ));
+        assert!(!is_python_runtime_module(
+            "_multiarray_umath.cpython-315-x86_64-linux-gnu.so"
+        ));
+        assert!(!is_python_runtime_module(
+            "/home/user/.venv/lib/python3.13/site-packages/numpy/core/_multiarray_umath.cpython-313-x86_64-linux-gnu.so"
+        ));
+        assert!(!is_python_runtime_module(
+            "_ssl.cpython-313-x86_64-linux-gnu.so"
+        ));
+        assert!(!is_python_runtime_module(
+            "/usr/lib/python3.13/lib-dynload/_hashlib.cpython-313-aarch64-linux-gnu.so"
+        ));
+        assert!(!is_python_runtime_module(
+            "_blake2.cpython-313-aarch64-linux-gnu.so"
+        ));
+    }
+
+    #[test]
+    fn test_non_python_libraries_not_hidden() {
+        assert!(!is_python_runtime_module("/usr/lib/libc.so.6"));
+        assert!(!is_python_runtime_module("/usr/lib/libstdc++.so.6"));
+        assert!(!is_python_runtime_module("/usr/lib/libm.so.6"));
+        assert!(!is_python_runtime_module("/usr/lib/libz.so.1"));
+        assert!(!is_python_runtime_module("libc.so.6"));
+        assert!(!is_python_runtime_module("/usr/lib/libssl.so.3"));
+        assert!(!is_python_runtime_module("/usr/lib/libffi.so.8.2.0"));
+        assert!(!is_python_runtime_module("/usr/lib/libpython_embedder.so"));
+        assert!(!is_python_runtime_module("/usr/lib/libpython_plugin.so.1"));
+    }
+
+    #[test]
+    fn test_edge_cases() {
+        // Bare module name (no path)
+        assert!(is_python_runtime_module("libpython3.13.so"));
+        assert!(is_python_runtime_module("python3"));
+
+        // Should not match things that just happen to end with "python"
+        assert!(!is_python_runtime_module("/usr/bin/bpython"));
+        assert!(!is_python_runtime_module("/usr/bin/ipython"));
+        assert!(!is_python_runtime_module("/usr/bin/python3-config"));
+        assert!(!is_python_runtime_module("/usr/bin/pythonw"));
+        assert!(!is_python_runtime_module("/usr/bin/python311d"));
+        assert!(!is_python_runtime_module("python3.13m"));
+        assert!(!is_python_runtime_module("python.3"));
+
+        // Empty / weird
+        assert!(!is_python_runtime_module(""));
+        assert!(!is_python_runtime_module("/"));
     }
 }

@@ -101,6 +101,7 @@ pub struct SpeedscopeCollector {
     sample_count: u64,
     sample_buf: Vec<u32>,
     write_error: Option<io::Error>,
+    filter_python_runtime: bool,
 }
 
 impl SpeedscopeCollector {
@@ -132,7 +133,15 @@ impl SpeedscopeCollector {
             sample_count: 0,
             sample_buf: Vec::with_capacity(64),
             write_error: None,
+            filter_python_runtime: false,
         })
+    }
+
+    /// Set whether to filter Python runtime frames.
+    #[must_use]
+    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
+        self.filter_python_runtime = filter;
+        self
     }
 
     #[inline]
@@ -278,7 +287,14 @@ impl SpeedscopeCollector {
         for frame_ref in frame_list.iter_all_flamegraph_order() {
             let idx = match frame_ref {
                 FrameRef::Python(pf) => self.get_or_create_python_frame(pf),
-                FrameRef::Native(nf) => self.get_or_create_native_frame(nf),
+                FrameRef::Native(nf) => {
+                    if self.filter_python_runtime
+                        && matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore)
+                    {
+                        continue;
+                    }
+                    self.get_or_create_native_frame(nf)
+                }
             };
             self.sample_buf.push(idx);
             hash ^= idx as u64;

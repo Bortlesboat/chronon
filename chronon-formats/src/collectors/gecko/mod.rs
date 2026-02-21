@@ -100,6 +100,7 @@ pub struct GeckoCollector {
     sample_count: u64,
     pid: i32,
     options: GeckoOptions,
+    filter_python_runtime: bool,
 }
 
 impl GeckoCollector {
@@ -131,7 +132,15 @@ impl GeckoCollector {
             sample_count: 0,
             pid,
             options,
+            filter_python_runtime: false,
         }
+    }
+
+    /// Set whether to filter Python runtime frames.
+    #[must_use]
+    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
+        self.filter_python_runtime = filter;
+        self
     }
 
     fn track_thread_status(&mut self, tid: u64, status: ThreadStatus, current_time: f64) {
@@ -222,11 +231,17 @@ impl GeckoCollector {
         // Iterate in stack order (top to bottom), which is what we need for
         // building the prefix chain in process_and_add_sample
         for frame_ref in frame_list.iter_all() {
-            let fd = match frame_ref {
-                FrameRef::Python(pf) => self.python_frame_data(pf),
-                FrameRef::Native(nf) => self.native_frame_data(nf),
-            };
-            result.push(fd);
+            match frame_ref {
+                FrameRef::Python(pf) => result.push(self.python_frame_data(pf)),
+                FrameRef::Native(nf) => {
+                    if self.filter_python_runtime
+                        && matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore)
+                    {
+                        continue;
+                    }
+                    result.push(self.native_frame_data(nf));
+                }
+            }
         }
 
         result

@@ -152,19 +152,34 @@ impl PointerHashedCounts {
     }
 
     #[inline]
-    fn record_frame_list(&mut self, frame_list: &FrameList) {
+    fn record_frame_list(&mut self, frame_list: &FrameList, filter_python_runtime: bool) {
         if frame_list.is_empty() {
             return;
         }
 
         self.hash_buf = 0;
+        let mut seen_visible_frame = false;
 
         // First pass: compute hash
         for frame_ref in frame_list.iter_all_flamegraph_order() {
             match frame_ref {
-                FrameRef::Python(pf) => self.hash_python_frame(pf),
-                FrameRef::Native(nf) => self.hash_native_frame(nf),
+                FrameRef::Python(pf) => {
+                    self.hash_python_frame(pf);
+                    seen_visible_frame = true;
+                }
+                FrameRef::Native(nf) => {
+                    if filter_python_runtime
+                        && matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore)
+                    {
+                        continue;
+                    }
+                    self.hash_native_frame(nf);
+                    seen_visible_frame = true;
+                }
             }
+        }
+        if !seen_visible_frame {
+            return;
         }
 
         // Check if we've seen this stack before
@@ -177,8 +192,18 @@ impl PointerHashedCounts {
         for frame_ref in frame_list.iter_all_flamegraph_order() {
             match frame_ref {
                 FrameRef::Python(pf) => self.push_python_frame(pf),
-                FrameRef::Native(nf) => self.push_native_frame(nf),
+                FrameRef::Native(nf) => {
+                    if filter_python_runtime
+                        && matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore)
+                    {
+                        continue;
+                    }
+                    self.push_native_frame(nf);
+                }
             }
+        }
+        if self.frame_buf.is_empty() {
+            return;
         }
         self.insert_and_reset_buffer();
     }
@@ -211,6 +236,7 @@ pub struct FlamegraphCollector {
     stack_counts: PointerHashedCounts,
     sample_count: u64,
     pid: i32,
+    filter_python_runtime: bool,
 }
 
 impl FlamegraphCollector {
@@ -221,7 +247,15 @@ impl FlamegraphCollector {
             stack_counts: PointerHashedCounts::new(),
             sample_count: 0,
             pid,
+            filter_python_runtime: false,
         }
+    }
+
+    /// Set whether to filter Python runtime frames.
+    #[must_use]
+    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
+        self.filter_python_runtime = filter;
+        self
     }
 }
 
@@ -233,7 +267,8 @@ impl Collector for FlamegraphCollector {
         frame_list: &FrameList,
         _status: chronon_unwind::python::stack::ThreadStatus,
     ) {
-        self.stack_counts.record_frame_list(frame_list);
+        self.stack_counts
+            .record_frame_list(frame_list, self.filter_python_runtime);
         self.sample_count += 1;
     }
 

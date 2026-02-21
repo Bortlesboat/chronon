@@ -58,6 +58,7 @@ fn frame_connector(is_last: bool) -> &'static str {
 pub struct FrameFormatter<'a> {
     source_provider: Option<&'a mut SourceProvider>,
     show_source: bool,
+    filter_python_runtime: bool,
 }
 
 impl<'a> FrameFormatter<'a> {
@@ -65,6 +66,7 @@ impl<'a> FrameFormatter<'a> {
         Self {
             source_provider: None,
             show_source: false,
+            filter_python_runtime: false,
         }
     }
 
@@ -72,6 +74,21 @@ impl<'a> FrameFormatter<'a> {
         self.source_provider = Some(provider);
         self.show_source = true;
         self
+    }
+
+    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
+        self.filter_python_runtime = filter;
+        self
+    }
+
+    pub fn should_skip_frame_with_filter(frame: &StackFrameRef<'_>, filter: bool) -> bool {
+        if !filter {
+            return false;
+        }
+        match frame {
+            StackFrameRef::Hybrid(StackFrame::Native(nf)) => nf.should_ignore,
+            _ => false,
+        }
     }
 
     pub fn format_frame_info(&mut self, index: usize, frame: &FrameInfo, is_last: bool) -> String {

@@ -111,6 +111,8 @@ impl NativeUnwinder {
                 avma_range: m.avma_range.clone(),
                 base_avma: m.base_avma,
                 base_svma: m.base_svma,
+                is_executable: m.is_executable,
+                is_python_runtime: false,
             })
             .collect();
         core.set_symbol_modules(sym_modules);
@@ -156,11 +158,19 @@ impl NativeUnwinder {
                     let base_svma = m.base_svma;
                     #[cfg(target_os = "macos")]
                     let base_svma = m.section_info.as_ref().map_or(0, |s| s.base_svma);
+                    // On Linux, is_executable comes from /proc/pid/maps perms.
+                    // On macOS, symbol kind filtering handles this, so default to true.
+                    #[cfg(target_os = "linux")]
+                    let is_executable = m.is_executable;
+                    #[cfg(target_os = "macos")]
+                    let is_executable = true;
                     SymModule {
                         path: m.path.clone(),
                         avma_range: m.avma_range.clone(),
                         base_avma: m.base_avma,
                         base_svma,
+                        is_executable,
+                        is_python_runtime: false,
                     }
                 })
                 .collect();

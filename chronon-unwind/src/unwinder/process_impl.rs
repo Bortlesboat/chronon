@@ -57,6 +57,11 @@ fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
 }
 
 #[inline]
+fn is_fatal_native_truncation(kind: Option<NativeFramehopErrorKind>) -> bool {
+    matches!(kind, Some(NativeFramehopErrorKind::CouldNotReadStack))
+}
+
+#[inline]
 fn should_include_thread_by_mode(
     status: threads::ThreadStatus,
     mode: ProfilingMode,
@@ -616,6 +621,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                         .error_stats
                         .record(sample_error_for_framehop(kind));
                 }
+                if is_fatal_native_truncation(framehop_error_kind) {
+                    return NativeMergeResult::MergeFailed;
+                }
                 let mut hybrid_buf = std::mem::take(&mut self.hybrid_buf);
                 match crate::native::hybrid::merge_stacks_into(
                     python_frames,
@@ -944,10 +952,14 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         {
             Some(Ok(stack)) => {
                 // Record framehop errors whenever they occur
-                if let Some(kind) = stack.framehop_error_kind() {
+                let framehop_error_kind = stack.framehop_error_kind();
+                if let Some(kind) = framehop_error_kind {
                     self.stats
                         .error_stats
                         .record(sample_error_for_framehop(kind));
+                }
+                if is_fatal_native_truncation(framehop_error_kind) {
+                    return None;
                 }
                 if stack.is_empty() {
                     return None;
@@ -1110,6 +1122,17 @@ mod tests {
             sample_error_for_framehop(NativeFramehopErrorKind::IntegerOverflow),
             SampleErrorKind::NativeFramehopIntegerOverflow
         );
+    }
+
+    #[test]
+    fn test_is_fatal_native_truncation() {
+        assert!(is_fatal_native_truncation(Some(
+            NativeFramehopErrorKind::CouldNotReadStack
+        )));
+        assert!(!is_fatal_native_truncation(Some(
+            NativeFramehopErrorKind::DidNotAdvance
+        )));
+        assert!(!is_fatal_native_truncation(None));
     }
 
     #[test]

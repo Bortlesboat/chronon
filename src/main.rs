@@ -92,6 +92,7 @@ fn dispatch_command(command: Commands) {
             mode,
             native,
             native_only,
+            show_python_runtime,
             no_gc,
             blocking,
             gecko_skip_idle,
@@ -115,6 +116,7 @@ fn dispatch_command(command: Commands) {
                         profiling: cli::ProfilingFlags {
                             native,
                             native_only,
+                            show_python_runtime,
                             no_gc,
                             blocking,
                         },
@@ -130,6 +132,7 @@ fn dispatch_command(command: Commands) {
             lib_method,
             no_source,
             native,
+            show_python_runtime,
             no_gc,
             blocking,
         } => commands::dump::run(
@@ -141,6 +144,7 @@ fn dispatch_command(command: Commands) {
                 profiling: cli::ProfilingFlags {
                     native,
                     native_only: false,
+                    show_python_runtime,
                     no_gc,
                     blocking,
                 },
@@ -165,6 +169,7 @@ fn dispatch_command(command: Commands) {
                 profiling: cli::ProfilingFlags {
                     native,
                     native_only: false,
+                    show_python_runtime: false,
                     no_gc: false,
                     blocking,
                 },

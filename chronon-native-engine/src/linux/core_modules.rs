@@ -113,6 +113,7 @@ impl CoreModuleLoader {
             base_svma,
             file_off_start: lib.file_off_start,
             is_python,
+            is_executable: true, // NT_FILE doesn't provide perms; assume executable
             section_info: Some(section_info),
         });
 
@@ -144,6 +145,7 @@ impl CoreModuleLoader {
                 base_svma,
                 file_off_start,
                 is_python,
+                is_executable: (seg.p_flags & 0x1) != 0, // PF_X
                 section_info: Some(section_info.clone()),
             });
         }

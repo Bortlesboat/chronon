@@ -81,6 +81,11 @@ pub enum Commands {
         #[arg(long, conflicts_with = "native")]
         native_only: bool,
 
+        /// Show Python runtime frames (libpython/python binary internals) in native mode.
+        /// By default these are hidden to reduce noise.
+        #[arg(long)]
+        show_python_runtime: bool,
+
         /// Exclude GC frames
         #[arg(long)]
         no_gc: bool,
@@ -124,6 +129,11 @@ pub enum Commands {
         /// Enable native stack unwinding (hybrid Python + C stacks)
         #[arg(long)]
         native: bool,
+
+        /// Show Python runtime frames (libpython/python binary internals) in native mode.
+        /// By default these are hidden to reduce noise.
+        #[arg(long)]
+        show_python_runtime: bool,
 
         /// Exclude GC frames
         #[arg(long)]
@@ -261,6 +271,8 @@ pub struct ProfilingFlags {
     pub native: bool,
     /// Profile as native-only (skip Python detection entirely).
     pub native_only: bool,
+    /// Show Python runtime frames (libpython internals) in native/native-only mode.
+    pub show_python_runtime: bool,
     /// Exclude GC frames from output.
     pub no_gc: bool,
     /// Enable blocking mode (suspend target during sampling).
