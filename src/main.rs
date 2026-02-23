@@ -1,6 +1,7 @@
 //! Chronon CLI.
 
 mod cli;
+mod subprocess_tracker;
 
 use clap::Parser;
 use cli::{commands, Cli, Commands};
@@ -23,7 +24,7 @@ fn extract_self_trace_path(cli: &Cli) -> Option<&str> {
 /// a Chrome-format trace layer is added. Returns a flush guard that must be
 /// held alive for the duration of the program.
 #[cfg(feature = "self-trace")]
-fn init_tracing(cli: &Cli) -> Option<tracing_chrome::FlushGuard> {
+fn init_tracing(cli: &Cli) -> Result<Option<tracing_chrome::FlushGuard>, String> {
     let fmt_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
 
     let fmt_layer = fmt::layer()
@@ -34,7 +35,8 @@ fn init_tracing(cli: &Cli) -> Option<tracing_chrome::FlushGuard> {
         .with_filter(fmt_filter);
 
     if let Some(path) = extract_self_trace_path(cli) {
-        let file = std::fs::File::create(path).expect("Failed to create self-trace output file");
+        let file = std::fs::File::create(path)
+            .map_err(|e| format!("Failed to create self-trace output file '{path}': {e}"))?;
         let chrome_filter = EnvFilter::new(
             "chronon_unwind=trace,chronon=trace,chronon_suspend=trace,chronon_process=trace,warn",
         );
@@ -48,21 +50,21 @@ fn init_tracing(cli: &Cli) -> Option<tracing_chrome::FlushGuard> {
             .with(ErrorLayer::default())
             .with(chrome_layer.with_filter(chrome_filter));
         tracing::subscriber::set_global_default(subscriber)
-            .expect("Failed to set global tracing subscriber");
-        Some(guard)
+            .map_err(|e| format!("Failed to set global tracing subscriber: {e}"))?;
+        Ok(Some(guard))
     } else {
         let subscriber = Registry::default()
             .with(fmt_layer)
             .with(ErrorLayer::default());
         tracing::subscriber::set_global_default(subscriber)
-            .expect("Failed to set global tracing subscriber");
-        None
+            .map_err(|e| format!("Failed to set global tracing subscriber: {e}"))?;
+        Ok(None)
     }
 }
 
 /// Initialize the tracing/logging subscriber (no self-trace support).
 #[cfg(not(feature = "self-trace"))]
-fn init_tracing() {
+fn init_tracing() -> Result<(), String> {
     let fmt_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
 
     let fmt_layer = fmt::layer()
@@ -76,7 +78,8 @@ fn init_tracing() {
         .with(fmt_layer)
         .with(ErrorLayer::default());
     tracing::subscriber::set_global_default(subscriber)
-        .expect("Failed to set global tracing subscriber");
+        .map_err(|e| format!("Failed to set global tracing subscriber: {e}"))?;
+    Ok(())
 }
 
 fn dispatch_command(command: Commands) {
@@ -97,6 +100,8 @@ fn dispatch_command(command: Commands) {
             blocking,
             gecko_skip_idle,
             show_stats,
+            subprocesses,
+            poll_interval,
             #[cfg(feature = "self-trace")]
                 self_trace: _,
         } => {
@@ -110,6 +115,8 @@ fn dispatch_command(command: Commands) {
                     duration,
                     rate_str: rate,
                     show_stats,
+                    subprocesses,
+                    poll_interval_ms: poll_interval,
                     opts: commands::run::RunOptions {
                         mode,
                         binary_compression,
@@ -184,10 +191,19 @@ fn main() {
     let cli = Cli::parse();
 
     #[cfg(feature = "self-trace")]
-    let _chrome_guard = init_tracing(&cli);
+    let _chrome_guard = match init_tracing(&cli) {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::exit(2);
+        }
+    };
 
     #[cfg(not(feature = "self-trace"))]
-    init_tracing();
+    if let Err(err) = init_tracing() {
+        eprintln!("Error: {err}");
+        std::process::exit(2);
+    }
 
     dispatch_command(cli.command);
 }

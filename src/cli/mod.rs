@@ -34,6 +34,7 @@ pub enum Commands {
     ///   chronon run -- python3 script.py          # Run a Python script
     ///   chronon run -- python3 -m mymodule        # Run a Python module
     ///   chronon run -- /usr/bin/myapp arg1 arg2   # Run any native binary
+    #[command(verbatim_doc_comment)]
     Run {
         /// PID of running process to attach to
         #[arg(short = 'p', long)]
@@ -101,6 +102,22 @@ pub enum Commands {
         /// Show detailed failed-sample statistics after profiling (including failed merges)
         #[arg(long)]
         show_stats: bool,
+
+        /// Track subprocesses recursively, producing one output file per subprocess.
+        ///
+        /// Each discovered child process spawns a new chronon profiler.
+        /// By default only Python subprocesses are tracked; pass --native-only
+        /// to track all subprocesses regardless of runtime.
+        #[arg(long)]
+        subprocesses: bool,
+
+        /// Subprocess discovery polling interval in milliseconds.
+        ///
+        /// Controls how frequently new child processes are discovered when
+        /// --subprocesses is enabled. Lower values detect subprocesses faster
+        /// but add slightly more overhead.
+        #[arg(long, default_value_t = chronon::children::DEFAULT_POLL_INTERVAL_MS)]
+        poll_interval: u64,
 
         /// Emit a Perfetto-compatible self-trace of chronon's sampling phases to PATH
         #[arg(long, value_name = "PATH")]
@@ -233,6 +250,16 @@ impl OutputFormat {
             OutputFormat::Binary => "profile.bin",
             OutputFormat::Gecko => "profile.gecko.json",
             OutputFormat::Speedscope => "profile.speedscope.json",
+        }
+    }
+
+    /// Returns the CLI value name used with `--format`.
+    pub fn cli_name(&self) -> &'static str {
+        match self {
+            OutputFormat::Flamegraph => "flamegraph",
+            OutputFormat::Binary => "binary",
+            OutputFormat::Gecko => "gecko",
+            OutputFormat::Speedscope => "speedscope",
         }
     }
 }

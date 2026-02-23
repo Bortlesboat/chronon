@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +25,47 @@ use crate::cli::{OutputFormat, ProfileMode, PythonVersion};
 use chronon_formats::collectors::{
     BinaryCollector, Collector, FlamegraphCollector, GeckoCollector, SpeedscopeCollector,
 };
+
+use crate::subprocess_tracker;
+
+struct TrackerGuard {
+    handle: Option<std::thread::JoinHandle<Vec<(i32, std::process::Child)>>>,
+    shutdown_tx: Option<Sender<()>>,
+}
+
+impl TrackerGuard {
+    fn new(
+        handle: std::thread::JoinHandle<Vec<(i32, std::process::Child)>>,
+        shutdown_tx: Sender<()>,
+    ) -> Self {
+        Self {
+            handle: Some(handle),
+            shutdown_tx: Some(shutdown_tx),
+        }
+    }
+}
+
+impl Drop for TrackerGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+
+        match handle.join() {
+            Ok(children) => subprocess_tracker::wait_for_children(children),
+            Err(_) => {
+                eprintln!(
+                    "{} Subprocess tracker thread panicked",
+                    "Warning:".yellow().bold()
+                );
+            }
+        }
+    }
+}
 
 /// Nanoseconds per second for rate calculations.
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -133,6 +175,10 @@ pub struct RunConfig {
     pub rate_str: String,
     /// Show detailed error statistics after profiling.
     pub show_stats: bool,
+    /// Track subprocesses recursively.
+    pub subprocesses: bool,
+    /// Subprocess discovery polling interval in milliseconds.
+    pub poll_interval_ms: u64,
     pub opts: RunOptions,
 }
 
@@ -552,6 +598,49 @@ fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &Run
     run_profiling_session(pid, target_rate, running, config, &mut unwinder);
 }
 
+/// Build a [`subprocess_tracker::SubprocessConfig`] from the current run configuration
+/// and spawn a background tracker thread.
+fn start_subprocess_tracker(
+    pid: i32,
+    running: Arc<AtomicBool>,
+    config: &RunConfig,
+) -> Option<TrackerGuard> {
+    let sub_config = subprocess_tracker::SubprocessConfig {
+        output: config.output.clone(),
+        format_name: config.format.cli_name().to_string(),
+        rate: config.rate_str.clone(),
+        mode_name: config.opts.mode.name().to_string(),
+        native: config.opts.profiling.native,
+        native_only: config.opts.profiling.native_only,
+        show_python_runtime: config.opts.profiling.show_python_runtime,
+        binary_compression: config.opts.binary_compression,
+        no_gc: config.opts.profiling.no_gc,
+        blocking: config.opts.profiling.blocking,
+        gecko_skip_idle: config.opts.gecko_skip_idle,
+        show_stats: config.show_stats,
+        poll_interval_ms: config.poll_interval_ms,
+    };
+
+    println!(
+        "{} Subprocess tracking {}",
+        symbols::BULLET.magenta(),
+        "enabled".magenta().bold()
+    );
+
+    let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+    match subprocess_tracker::spawn_tracker(pid, running, shutdown_rx, sub_config) {
+        Ok(handle) => Some(TrackerGuard::new(handle, shutdown_tx)),
+        Err(e) => {
+            eprintln!(
+                "{} Failed to start subprocess tracker thread: {}",
+                "Warning:".yellow().bold(),
+                e
+            );
+            None
+        }
+    }
+}
+
 /// Print profiling messages and run the sampling loop.
 fn run_profiling_session(
     pid: i32,
@@ -581,6 +670,12 @@ fn run_profiling_session(
         );
     }
 
+    let tracker_handle = if config.subprocesses {
+        start_subprocess_tracker(pid, running.clone(), config)
+    } else {
+        None
+    };
+
     let session = ProfilingSession {
         pid,
         target_rate,
@@ -588,7 +683,11 @@ fn run_profiling_session(
         config,
     };
 
-    if let Err(e) = run_profiling_loop(unwinder, None, &session) {
+    let result = run_profiling_loop(unwinder, None, &session);
+
+    drop(tracker_handle);
+
+    if let Err(e) = result {
         fatal(format!("Profiling failed: {e}"));
     }
 }
@@ -858,6 +957,12 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
         "Profiling (Ctrl-C to stop)...".green().bold()
     );
 
+    let tracker_handle = if config.subprocesses {
+        start_subprocess_tracker(pid, running.clone(), config)
+    } else {
+        None
+    };
+
     let session = ProfilingSession {
         pid,
         target_rate,
@@ -878,6 +983,8 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
 
     let _ = child.kill();
     let _ = child.wait();
+
+    drop(tracker_handle);
 
     if let Err(e) = result {
         fatal(format!("Profiling failed: {e}"));

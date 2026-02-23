@@ -266,6 +266,7 @@
 //! }
 //! ```
 pub mod api;
+pub use chronon_process::children;
 
 pub use api::{
     Error as SamplerError, Frame, Result as SamplerResult, Sampler, SamplerBuilder,
