@@ -38,6 +38,7 @@ macro_rules! assert_no_funcs {
 mod support;
 
 mod caching;
+mod children;
 mod exception;
 mod frame_info;
 mod sampling;

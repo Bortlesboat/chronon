@@ -49,6 +49,17 @@ sock.sendall(b'ready:main\n')
 t1.join()
 t2.join()
 ";
+
+    /// Script template for a single process that reports readiness and then sleeps.
+    /// Use with `.replace("{port}", &port.to_string())`.
+    pub const READY_AND_SLEEP: &str = r#"
+import socket, time
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+sock.sendall(b"ready")
+time.sleep(10_000)
+"#;
 }
 
 /// Retry a fallible operation with exponential backoff.
@@ -228,6 +239,22 @@ pub fn wait_for_signals(stream: &mut TcpStream, expected: &[&[u8]]) -> Result<Ve
             Err(e) => return Err(format!("Read error: {e}")),
         }
     }
+}
+
+/// Spawn a Python fixture from a script template and wait for a readiness signal.
+///
+/// The template must contain `{port}`, which is replaced with an ephemeral bound port.
+/// Returns the fixture and the connected stream.
+pub fn spawn_ready_python_fixture(
+    script_template: &str,
+    ready_signal: &[u8],
+) -> Result<(PythonFixture, TcpStream), String> {
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = script_template.replace("{port}", &port.to_string());
+    let fixture = PythonFixture::spawn_script(&script);
+    let mut stream = accept_with_timeout(&listener)?;
+    wait_for_signal(&mut stream, ready_signal)?;
+    Ok((fixture, stream))
 }
 
 /// Manages a Python subprocess for testing

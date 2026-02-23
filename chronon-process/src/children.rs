@@ -293,9 +293,10 @@ mod tests {
     #[test]
     fn monitor_poll_stops_when_at_capacity() {
         // GIVEN
-        let mut monitor = ChildProcessMonitor::new(1, Duration::from_millis(100));
-        for i in 0..MAX_CHILD_PROFILERS {
-            monitor.seen_pids.push(i as i32 + 10000);
+        let mut monitor = ChildProcessMonitor::new(999_999_999, Duration::from_millis(100));
+        let self_pid = std::process::id() as i32;
+        for _ in 0..MAX_CHILD_PROFILERS {
+            monitor.seen_pids.push(self_pid);
         }
 
         // WHEN/THEN
