@@ -436,6 +436,17 @@ fn calculate_sample_interval(target_rate: u64) -> Option<Duration> {
 }
 
 pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
+    if matches!(config.format, OutputFormat::Gecko)
+        && !matches!(config.opts.mode, ProfileMode::Wall)
+    {
+        fatal(
+            "--format gecko is incompatible with --mode. \
+             Gecko output currently captures with --mode all; \
+             remove --mode or use a different format."
+                .to_string(),
+        );
+    }
+
     let target_rate = match parse_rate(&config.rate_str) {
         Ok(rate) => rate,
         Err(err) => fatal(err),

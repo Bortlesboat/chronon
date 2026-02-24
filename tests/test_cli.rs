@@ -393,6 +393,31 @@ mod run_error_cases {
             "Clap should report a conflict error, got: {stderr}"
         );
     }
+
+    #[test]
+    fn test_gecko_and_non_wall_mode_incompatible() {
+        let output = run_chronon(&[
+            "run",
+            "--format",
+            "gecko",
+            "--mode",
+            "cpu",
+            "--",
+            "python3",
+            "-c",
+            "print('x')",
+        ]);
+
+        assert!(
+            !output.status.success(),
+            "Should fail when --format gecko is used with non-wall --mode"
+        );
+        assert_output_contains_any(
+            &output,
+            &["incompatible", "--format gecko", "--mode"],
+            "Gecko mode incompatibility error",
+        );
+    }
 }
 
 mod dump_command {
