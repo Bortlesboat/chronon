@@ -545,7 +545,7 @@ mod tests {
 
     #[test]
     fn test_roundtrip() {
-        use crate::collectors::binary_format::reader::ProfileReader;
+        use crate::collectors::binary_format::reader::{LendingIterator, ProfileReader};
 
         // Create profile in memory
         let mut buf = Cursor::new(Vec::new());
@@ -587,10 +587,13 @@ mod tests {
         assert_eq!(reader.sample_interval(), 1000);
         assert_eq!(reader.sample_count(), 2);
 
-        let profile = reader.read_profile().unwrap();
-        assert_eq!(profile.samples.len(), 2);
-        assert_eq!(profile.samples[0].thread_id, 123);
-        assert_eq!(profile.samples[0].frames.len(), 2);
+        let mut cursor = reader.samples();
+        let first = cursor.next().unwrap().unwrap();
+        assert_eq!(first.thread_id, 123);
+        assert_eq!(first.frames.len(), 2);
+        let second = cursor.next().unwrap().unwrap();
+        assert!(second.thread_id > 0);
+        assert!(cursor.next().is_none());
 
         // Clean up
         std::fs::remove_file(&temp_path).ok();
@@ -822,7 +825,7 @@ mod tests {
 
     #[test]
     fn test_empty_profile_roundtrip() {
-        use crate::collectors::binary_format::reader::ProfileReader;
+        use crate::collectors::binary_format::reader::{LendingIterator, ProfileReader};
 
         // Create profile with no samples
         let mut buf = Cursor::new(Vec::new());
@@ -848,10 +851,10 @@ mod tests {
         assert_eq!(reader.sample_count(), 0);
         assert_eq!(reader.thread_count(), 0);
 
-        let profile = reader.read_profile().unwrap();
-        assert!(profile.samples.is_empty());
-        assert!(profile.strings.is_empty());
-        assert!(profile.frames.is_empty());
+        let mut cursor = reader.samples();
+        assert!(cursor.next().is_none());
+        assert!(reader.strings().is_empty());
+        assert!(reader.frames().is_empty());
 
         std::fs::remove_file(&temp_path).ok();
     }

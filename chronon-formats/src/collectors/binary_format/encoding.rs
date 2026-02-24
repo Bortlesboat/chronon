@@ -7,14 +7,17 @@ use super::error::{Error, Result};
 use super::types::{StackEncoding, StatusFlags};
 use super::varint;
 
-/// Decoded sample from the binary stream.
-#[derive(Debug, PartialEq, Eq)]
+/// Decoded sample metadata from the binary stream.
+///
+/// Frame indices are not stored here — they live in
+/// [`ThreadDecoderState::current_stack`] and are borrowed via the
+/// lending cursor API to avoid per-sample heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedSample {
     pub thread_id: u64,
     pub interpreter_id: u32,
     pub timestamp_us: u64,
     pub status: StatusFlags,
-    pub frames: Vec<u32>,
 }
 
 /// Per-thread state for delta decoding.
@@ -22,64 +25,74 @@ pub struct DecodedSample {
 pub struct ThreadDecoderState {
     pub prev_timestamp: u64,
     pub current_stack: Vec<u32>,
+    /// Scratch buffer reused across decode calls to avoid per-sample allocation.
+    /// Decoders build the new stack here, then swap with `current_stack` on success.
+    scratch: Vec<u32>,
 }
 
 /// Decode a sample record from bytes.
 ///
-/// Updates `pos` to point past the decoded record.
-/// Returns decoded samples (may be multiple for REPEAT encoding).
+/// Updates `pos` to point past the decoded record.  On error, `pos` is
+/// restored to its value at entry and `out` is cleared, making the call
+/// safe to retry after appending more data to the buffer.
 ///
 /// # Errors
 /// Returns an error if the data is truncated or contains invalid encoding.
-pub fn decode_sample<S: BuildHasher>(
+pub fn decode_sample_into<S: BuildHasher>(
     data: &[u8],
     pos: &mut usize,
     start_timestamp: u64,
     thread_states: &mut HashMap<(u64, u32), ThreadDecoderState, S>,
     needs_swap: bool,
-) -> Result<Vec<DecodedSample>> {
-    // Read fixed-size fields: thread_id (8 bytes) + interpreter_id (4 bytes) + encoding (1 byte)
+    out: &mut Vec<DecodedSample>,
+) -> Result<()> {
+    let saved_pos = *pos;
+    out.clear();
+
+    match decode_record(data, pos, start_timestamp, thread_states, needs_swap, out) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            *pos = saved_pos;
+            out.clear();
+            Err(e)
+        }
+    }
+}
+
+/// Inner decode logic.  All sub-decoders build into scratch buffers and
+/// only commit to `ThreadDecoderState` after every byte has been parsed
+/// successfully, so the caller can safely restore `pos` on error without
+/// leaving thread state corrupted.
+fn decode_record<S: BuildHasher>(
+    data: &[u8],
+    pos: &mut usize,
+    start_timestamp: u64,
+    thread_states: &mut HashMap<(u64, u32), ThreadDecoderState, S>,
+    needs_swap: bool,
+    out: &mut Vec<DecodedSample>,
+) -> Result<()> {
+    // Fixed header: thread_id (8) + interpreter_id (4) + encoding (1) = 13 bytes.
     if *pos + 13 > data.len() {
         return Err(Error::UnexpectedEof);
     }
 
-    // Thread ID (8 bytes, little-endian)
-    let thread_id = if needs_swap {
-        u64::from_le_bytes([
-            data[*pos],
-            data[*pos + 1],
-            data[*pos + 2],
-            data[*pos + 3],
-            data[*pos + 4],
-            data[*pos + 5],
-            data[*pos + 6],
-            data[*pos + 7],
-        ])
-        .swap_bytes()
+    let read_u64 = if needs_swap {
+        u64::from_be_bytes
     } else {
-        u64::from_le_bytes([
-            data[*pos],
-            data[*pos + 1],
-            data[*pos + 2],
-            data[*pos + 3],
-            data[*pos + 4],
-            data[*pos + 5],
-            data[*pos + 6],
-            data[*pos + 7],
-        ])
+        u64::from_le_bytes
     };
+    let read_u32 = if needs_swap {
+        u32::from_be_bytes
+    } else {
+        u32::from_le_bytes
+    };
+
+    let thread_id = read_u64(data[*pos..*pos + 8].try_into().unwrap());
     *pos += 8;
 
-    // Interpreter ID (4 bytes, little-endian)
-    let interpreter_id = if needs_swap {
-        u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]])
-            .swap_bytes()
-    } else {
-        u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]])
-    };
+    let interpreter_id = read_u32(data[*pos..*pos + 4].try_into().unwrap());
     *pos += 4;
 
-    // Encoding type (1 byte)
     let encoding_byte = data[*pos];
     *pos += 1;
 
@@ -93,29 +106,90 @@ pub fn decode_sample<S: BuildHasher>(
         .or_insert_with(|| ThreadDecoderState {
             prev_timestamp: start_timestamp,
             current_stack: Vec::with_capacity(64),
+            scratch: Vec::with_capacity(64),
         });
 
     match encoding {
-        StackEncoding::Repeat => decode_repeat(data, pos, thread_id, interpreter_id, state),
-        StackEncoding::Full => decode_full(data, pos, thread_id, interpreter_id, state),
-        StackEncoding::Suffix => decode_suffix(data, pos, thread_id, interpreter_id, state),
-        StackEncoding::PopPush => decode_pop_push(data, pos, thread_id, interpreter_id, state),
+        StackEncoding::Repeat => decode_repeat(data, pos, thread_id, interpreter_id, state, out),
+        StackEncoding::Full => decode_full(data, pos, thread_id, interpreter_id, state, out),
+        StackEncoding::Suffix => decode_suffix(data, pos, thread_id, interpreter_id, state, out),
+        StackEncoding::PopPush => decode_pop_push(data, pos, thread_id, interpreter_id, state, out),
     }
+}
+
+/// Decode a sample record from bytes and return owned decoded samples.
+///
+/// This is a convenience wrapper over [`decode_sample_into`] used in tests.
+#[cfg(test)]
+fn decode_sample<S: BuildHasher>(
+    data: &[u8],
+    pos: &mut usize,
+    start_timestamp: u64,
+    thread_states: &mut HashMap<(u64, u32), ThreadDecoderState, S>,
+    needs_swap: bool,
+) -> Result<Vec<DecodedSample>> {
+    let mut out = Vec::new();
+    decode_sample_into(
+        data,
+        pos,
+        start_timestamp,
+        thread_states,
+        needs_swap,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Commit a successfully decoded stack sample.
+///
+/// Swaps `scratch` into `current_stack` (preserving both allocations),
+/// advances the timestamp, and emits the `DecodedSample` metadata.
+/// Frame indices are left in `current_stack` for callers to borrow.
+/// This is shared across FULL, SUFFIX, and POP_PUSH decoders.
+#[inline]
+fn commit_stack_sample(
+    state: &mut ThreadDecoderState,
+    delta: u64,
+    thread_id: u64,
+    interpreter_id: u32,
+    status: StatusFlags,
+    out: &mut Vec<DecodedSample>,
+) {
+    std::mem::swap(&mut state.current_stack, &mut state.scratch);
+    state.prev_timestamp += delta;
+    out.push(DecodedSample {
+        thread_id,
+        interpreter_id,
+        timestamp_us: state.prev_timestamp,
+        status,
+    });
 }
 
 /// Decode REPEAT (RLE) encoding.
 ///
 /// Format: [count: varint][delta: varint, status: u8]... (repeated count times)
+///
+/// State is only committed (`prev_timestamp` updated) after all records are
+/// successfully parsed, making this safe to retry on buffer-boundary errors.
 fn decode_repeat(
     data: &[u8],
     pos: &mut usize,
     thread_id: u64,
     interpreter_id: u32,
     state: &mut ThreadDecoderState,
-) -> Result<Vec<DecodedSample>> {
+    out: &mut Vec<DecodedSample>,
+) -> Result<()> {
     let count = varint::decode_u32(data, pos)? as usize;
+    if count == 0 {
+        return Ok(());
+    }
 
-    let mut samples = Vec::with_capacity(count);
+    // Parse all (delta, status) pairs and accumulate the timestamp locally.
+    // Only commit to state.prev_timestamp after the entire loop succeeds.
+    // Frame indices stay in current_stack (unchanged for REPEAT) — callers
+    // borrow them via the lending cursor, so no Arc allocation needed.
+    let mut ts = state.prev_timestamp;
+    out.reserve(count);
     for _ in 0..count {
         let delta = varint::decode_u64(data, pos)?;
         if *pos >= data.len() {
@@ -124,18 +198,19 @@ fn decode_repeat(
         let status = StatusFlags::from_bits_truncate(data[*pos]);
         *pos += 1;
 
-        state.prev_timestamp += delta;
+        ts += delta;
 
-        samples.push(DecodedSample {
+        out.push(DecodedSample {
             thread_id,
             interpreter_id,
-            timestamp_us: state.prev_timestamp,
+            timestamp_us: ts,
             status,
-            frames: state.current_stack.clone(),
         });
     }
 
-    Ok(samples)
+    // Commit: all parsing succeeded.
+    state.prev_timestamp = ts;
+    Ok(())
 }
 
 /// Decode common sample header (delta timestamp and status flags).
@@ -152,57 +227,65 @@ fn decode_sample_header(data: &[u8], pos: &mut usize) -> Result<(u64, StatusFlag
     Ok((delta, status))
 }
 
+/// Read `count` varint-encoded frame indices into `out`.
+#[inline]
+fn read_varint_frames_into(
+    data: &[u8],
+    pos: &mut usize,
+    out: &mut Vec<u32>,
+    count: usize,
+) -> Result<()> {
+    for _ in 0..count {
+        out.push(varint::decode_u32(data, pos)?);
+    }
+    Ok(())
+}
+
 /// Decode FULL encoding.
 ///
 /// Format: [delta: varint][status: u8][depth: varint][frame_idx: varint]...
+///
+/// Builds the new stack in `scratch`, then swaps into `current_stack` on
+/// success so that a mid-parse failure leaves state untouched.
 fn decode_full(
     data: &[u8],
     pos: &mut usize,
     thread_id: u64,
     interpreter_id: u32,
     state: &mut ThreadDecoderState,
-) -> Result<Vec<DecodedSample>> {
+    out: &mut Vec<DecodedSample>,
+) -> Result<()> {
     let (delta, status) = decode_sample_header(data, pos)?;
 
     let depth = varint::decode_u32(data, pos)? as usize;
 
-    state.current_stack.clear();
-    state.current_stack.reserve(depth);
-    for _ in 0..depth {
-        let frame_idx = varint::decode_u32(data, pos)?;
-        state.current_stack.push(frame_idx);
-    }
+    state.scratch.clear();
+    state.scratch.reserve(depth);
+    read_varint_frames_into(data, pos, &mut state.scratch, depth)?;
 
-    state.prev_timestamp += delta;
-
-    Ok(vec![DecodedSample {
-        thread_id,
-        interpreter_id,
-        timestamp_us: state.prev_timestamp,
-        status,
-        frames: state.current_stack.clone(),
-    }])
+    commit_stack_sample(state, delta, thread_id, interpreter_id, status, out);
+    Ok(())
 }
 
 /// Decode SUFFIX encoding.
 ///
 /// Format: [delta: varint][status: u8][`shared_count`: varint][new_count: varint][`new_frames`: varint]...
+///
+/// Builds the new stack in `scratch`, then swaps into `current_stack` on
+/// success.  The scratch allocation is reused across calls, eliminating
+/// the per-sample `Vec` that the old `rebuilt` approach required.
 fn decode_suffix(
     data: &[u8],
     pos: &mut usize,
     thread_id: u64,
     interpreter_id: u32,
     state: &mut ThreadDecoderState,
-) -> Result<Vec<DecodedSample>> {
+    out: &mut Vec<DecodedSample>,
+) -> Result<()> {
     let (delta, status) = decode_sample_header(data, pos)?;
 
     let shared_count = varint::decode_u32(data, pos)? as usize;
     let new_count = varint::decode_u32(data, pos)? as usize;
-
-    let mut new_frames = Vec::with_capacity(new_count);
-    for _ in 0..new_count {
-        new_frames.push(varint::decode_u32(data, pos)?);
-    }
 
     // Reconstruct stack: new frames at top, shared frames from bottom of previous
     // Stacks are innermost-first, so:
@@ -216,42 +299,35 @@ fn decode_suffix(
     }
 
     let shared_start = prev_len - shared_count;
-    state.current_stack.drain(..shared_start);
+    state.scratch.clear();
+    state.scratch.reserve(new_count + shared_count);
+    read_varint_frames_into(data, pos, &mut state.scratch, new_count)?;
+    state
+        .scratch
+        .extend_from_slice(&state.current_stack[shared_start..]);
 
-    let mut new_stack = new_frames;
-    new_stack.append(&mut state.current_stack);
-    state.current_stack = new_stack;
-
-    state.prev_timestamp += delta;
-
-    Ok(vec![DecodedSample {
-        thread_id,
-        interpreter_id,
-        timestamp_us: state.prev_timestamp,
-        status,
-        frames: state.current_stack.clone(),
-    }])
+    commit_stack_sample(state, delta, thread_id, interpreter_id, status, out);
+    Ok(())
 }
 
 /// Decode `POP_PUSH` encoding.
 ///
 /// Format: [delta: varint][status: u8][`pop_count`: varint][push_count: varint][`new_frames`: varint]...
+///
+/// Builds the new stack in `scratch`, then swaps into `current_stack` on
+/// success.  The scratch allocation is reused across calls.
 fn decode_pop_push(
     data: &[u8],
     pos: &mut usize,
     thread_id: u64,
     interpreter_id: u32,
     state: &mut ThreadDecoderState,
-) -> Result<Vec<DecodedSample>> {
+    out: &mut Vec<DecodedSample>,
+) -> Result<()> {
     let (delta, status) = decode_sample_header(data, pos)?;
 
     let pop_count = varint::decode_u32(data, pos)? as usize;
     let push_count = varint::decode_u32(data, pos)? as usize;
-
-    let mut new_frames = Vec::with_capacity(push_count);
-    for _ in 0..push_count {
-        new_frames.push(varint::decode_u32(data, pos)?);
-    }
 
     if pop_count > state.current_stack.len() {
         return Err(Error::StackError(format!(
@@ -260,21 +336,16 @@ fn decode_pop_push(
             state.current_stack.len()
         )));
     }
-    state.current_stack.drain(..pop_count);
+    let keep_count = state.current_stack.len() - pop_count;
+    state.scratch.clear();
+    state.scratch.reserve(push_count + keep_count);
+    read_varint_frames_into(data, pos, &mut state.scratch, push_count)?;
+    state
+        .scratch
+        .extend_from_slice(&state.current_stack[pop_count..]);
 
-    let mut new_stack = new_frames;
-    new_stack.append(&mut state.current_stack);
-    state.current_stack = new_stack;
-
-    state.prev_timestamp += delta;
-
-    Ok(vec![DecodedSample {
-        thread_id,
-        interpreter_id,
-        timestamp_us: state.prev_timestamp,
-        status,
-        frames: state.current_stack.clone(),
-    }])
+    commit_stack_sample(state, delta, thread_id, interpreter_id, status, out);
+    Ok(())
 }
 
 /// Encoder state for writing samples.
@@ -358,19 +429,18 @@ pub fn encode_sample(
 ) {
     let (encoding, pop_count, shared_count) = choose_encoding(&state.prev_stack, frames);
 
+    if encoding == StackEncoding::Repeat {
+        // Buffer for RLE — will be flushed when the stack changes.
+        state.pending_rle.push((timestamp_delta, status));
+        state.prev_timestamp += timestamp_delta;
+        return;
+    }
+
+    // Non-repeat: flush any pending RLE first (no-op if empty).
+    flush_rle(buf, thread_id, interpreter_id, state);
+
     match encoding {
-        StackEncoding::Repeat => {
-            // Buffer for RLE - will be flushed later
-            state.pending_rle.push((timestamp_delta, status));
-            // Must update timestamp even for REPEAT to keep delta calculation correct
-            state.prev_timestamp += timestamp_delta;
-            return; // Don't update prev_stack yet
-        }
         StackEncoding::Full => {
-            // Flush any pending RLE first
-            if !state.pending_rle.is_empty() {
-                flush_rle(buf, thread_id, interpreter_id, state);
-            }
             encode_full(
                 buf,
                 thread_id,
@@ -381,9 +451,6 @@ pub fn encode_sample(
             );
         }
         StackEncoding::Suffix => {
-            if !state.pending_rle.is_empty() {
-                flush_rle(buf, thread_id, interpreter_id, state);
-            }
             let new_count = frames.len() - shared_count;
             encode_suffix(
                 buf,
@@ -396,9 +463,6 @@ pub fn encode_sample(
             );
         }
         StackEncoding::PopPush => {
-            if !state.pending_rle.is_empty() {
-                flush_rle(buf, thread_id, interpreter_id, state);
-            }
             let push_count = frames.len() - shared_count;
             encode_pop_push(
                 buf,
@@ -410,6 +474,7 @@ pub fn encode_sample(
                 &frames[..push_count],
             );
         }
+        StackEncoding::Repeat => unreachable!("handled above; if you're here, physics broke"),
     }
 
     state.prev_stack.clear();
@@ -432,12 +497,10 @@ pub fn flush_rle(
     buf.extend_from_slice(&interpreter_id.to_le_bytes());
     buf.push(StackEncoding::Repeat.as_byte());
 
-    // RLE count fits in u32
-    let rle_count = state.pending_rle.len() as u32;
-    varint::write_u32(buf, rle_count);
+    varint::write_u32(buf, state.pending_rle.len() as u32);
 
-    for (delta, status) in &state.pending_rle {
-        varint::write_u64(buf, *delta);
+    for &(delta, status) in &state.pending_rle {
+        varint::write_u64(buf, delta);
         buf.push(status.bits());
     }
 
@@ -464,6 +527,14 @@ fn write_record_header(
     buf.push(status.bits());
 }
 
+/// Write a sequence of frame indices as varints.
+#[inline]
+fn write_varint_frames(buf: &mut Vec<u8>, frames: &[u32]) {
+    for &frame in frames {
+        varint::write_u32(buf, frame);
+    }
+}
+
 /// Encode FULL record.
 fn encode_full(
     buf: &mut Vec<u8>,
@@ -481,12 +552,8 @@ fn encode_full(
         timestamp_delta,
         status,
     );
-    // Frame count fits in u32
-    let frame_count = frames.len() as u32;
-    varint::write_u32(buf, frame_count);
-    for &frame in frames {
-        varint::write_u32(buf, frame);
-    }
+    varint::write_u32(buf, frames.len() as u32);
+    write_varint_frames(buf, frames);
 }
 
 /// Encode SUFFIX record.
@@ -507,15 +574,9 @@ fn encode_suffix(
         timestamp_delta,
         status,
     );
-    // Frame/string count fits in target type
-    let shared = shared_count as u32;
-    // Frame/string count fits in target type
-    let new_count = new_frames.len() as u32;
-    varint::write_u32(buf, shared);
-    varint::write_u32(buf, new_count);
-    for &frame in new_frames {
-        varint::write_u32(buf, frame);
-    }
+    varint::write_u32(buf, shared_count as u32);
+    varint::write_u32(buf, new_frames.len() as u32);
+    write_varint_frames(buf, new_frames);
 }
 
 /// Encode `POP_PUSH` record.
@@ -536,15 +597,9 @@ fn encode_pop_push(
         timestamp_delta,
         status,
     );
-    // Frame/string count fits in target type
-    let pop = pop_count as u32;
-    // Frame/string count fits in target type
-    let new_count = new_frames.len() as u32;
-    varint::write_u32(buf, pop);
-    varint::write_u32(buf, new_count);
-    for &frame in new_frames {
-        varint::write_u32(buf, frame);
-    }
+    varint::write_u32(buf, pop_count as u32);
+    varint::write_u32(buf, new_frames.len() as u32);
+    write_varint_frames(buf, new_frames);
 }
 
 #[cfg(test)]
@@ -599,14 +654,17 @@ mod tests {
         let mut states = FxHashMap::default();
         let samples = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
 
-        let expected = vec![DecodedSample {
-            thread_id: 123,
-            interpreter_id: 0,
-            timestamp_us: 1000,
-            status: StatusFlags::HAS_GIL,
-            frames,
-        }];
-        assert_eq!(samples, expected);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(
+            samples[0],
+            DecodedSample {
+                thread_id: 123,
+                interpreter_id: 0,
+                timestamp_us: 1000,
+                status: StatusFlags::HAS_GIL,
+            }
+        );
+        assert_eq!(states[&(123, 0)].current_stack, &[1, 2, 3]);
     }
 
     #[test]
@@ -638,41 +696,50 @@ mod tests {
 
         // First sample
         let samples1 = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
-        let expected1 = vec![DecodedSample {
-            thread_id: 123,
-            interpreter_id: 0,
-            timestamp_us: 1000,
-            status: StatusFlags::HAS_GIL,
-            frames: vec![1, 2, 3],
-        }];
-        assert_eq!(samples1, expected1);
+        assert_eq!(samples1.len(), 1);
+        assert_eq!(
+            samples1[0],
+            DecodedSample {
+                thread_id: 123,
+                interpreter_id: 0,
+                timestamp_us: 1000,
+                status: StatusFlags::HAS_GIL,
+            }
+        );
+        assert_eq!(states[&(123, 0)].current_stack, &[1, 2, 3]);
 
         // RLE samples - timestamps accumulate: 1000 + 100, 1100 + 100, 1200 + 100
         let samples2 = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
-        let expected2 = vec![
+        assert_eq!(samples2.len(), 3);
+        assert_eq!(
+            samples2[0],
             DecodedSample {
                 thread_id: 123,
                 interpreter_id: 0,
                 timestamp_us: 1100,
                 status: StatusFlags::ON_CPU,
-                frames: vec![1, 2, 3],
-            },
+            }
+        );
+        assert_eq!(
+            samples2[1],
             DecodedSample {
                 thread_id: 123,
                 interpreter_id: 0,
                 timestamp_us: 1200,
                 status: StatusFlags::ON_CPU,
-                frames: vec![1, 2, 3],
-            },
+            }
+        );
+        assert_eq!(
+            samples2[2],
             DecodedSample {
                 thread_id: 123,
                 interpreter_id: 0,
                 timestamp_us: 1300,
                 status: StatusFlags::HAS_GIL,
-                frames: vec![1, 2, 3],
-            },
-        ];
-        assert_eq!(samples2, expected2);
+            }
+        );
+        // All REPEAT samples share the same stack (unchanged in current_stack).
+        assert_eq!(states[&(123, 0)].current_stack, &[1, 2, 3]);
     }
 
     #[test]
@@ -691,24 +758,30 @@ mod tests {
         let mut states = FxHashMap::default();
 
         let s1 = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
-        let expected1 = vec![DecodedSample {
-            thread_id: 100,
-            interpreter_id: 0,
-            timestamp_us: 1000,
-            status: StatusFlags::empty(),
-            frames: vec![1, 2, 3],
-        }];
-        assert_eq!(s1, expected1);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(
+            s1[0],
+            DecodedSample {
+                thread_id: 100,
+                interpreter_id: 0,
+                timestamp_us: 1000,
+                status: StatusFlags::empty(),
+            }
+        );
+        assert_eq!(states[&(100, 0)].current_stack, &[1, 2, 3]);
 
         let s2 = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
-        let expected2 = vec![DecodedSample {
-            thread_id: 100,
-            interpreter_id: 0,
-            timestamp_us: 1500, // 1000 + 500
-            status: StatusFlags::HAS_GIL,
-            frames: vec![4, 5, 2, 3],
-        }];
-        assert_eq!(s2, expected2);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(
+            s2[0],
+            DecodedSample {
+                thread_id: 100,
+                interpreter_id: 0,
+                timestamp_us: 1500,
+                status: StatusFlags::HAS_GIL,
+            }
+        );
+        assert_eq!(states[&(100, 0)].current_stack, &[4, 5, 2, 3]);
     }
 
     #[test]
@@ -727,24 +800,30 @@ mod tests {
         let mut states = FxHashMap::default();
 
         let s1 = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
-        let expected1 = vec![DecodedSample {
-            thread_id: 200,
-            interpreter_id: 0,
-            timestamp_us: 2000,
-            status: StatusFlags::empty(),
-            frames: vec![1, 2, 3, 4],
-        }];
-        assert_eq!(s1, expected1);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(
+            s1[0],
+            DecodedSample {
+                thread_id: 200,
+                interpreter_id: 0,
+                timestamp_us: 2000,
+                status: StatusFlags::empty(),
+            }
+        );
+        assert_eq!(states[&(200, 0)].current_stack, &[1, 2, 3, 4]);
 
         let s2 = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
-        let expected2 = vec![DecodedSample {
-            thread_id: 200,
-            interpreter_id: 0,
-            timestamp_us: 2300, // 2000 + 300
-            status: StatusFlags::ON_CPU,
-            frames: vec![5, 6, 3, 4],
-        }];
-        assert_eq!(s2, expected2);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(
+            s2[0],
+            DecodedSample {
+                thread_id: 200,
+                interpreter_id: 0,
+                timestamp_us: 2300,
+                status: StatusFlags::ON_CPU,
+            }
+        );
+        assert_eq!(states[&(200, 0)].current_stack, &[5, 6, 3, 4]);
     }
 
     #[test]
@@ -812,14 +891,17 @@ mod tests {
         let mut states = FxHashMap::default();
         let samples = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
 
-        let expected = vec![DecodedSample {
-            thread_id: 1,
-            interpreter_id: 0,
-            timestamp_us: 100,
-            status: StatusFlags::empty(),
-            frames: vec![],
-        }];
-        assert_eq!(samples, expected);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(
+            samples[0],
+            DecodedSample {
+                thread_id: 1,
+                interpreter_id: 0,
+                timestamp_us: 100,
+                status: StatusFlags::empty(),
+            }
+        );
+        assert!(states[&(1, 0)].current_stack.is_empty());
     }
 
     #[test]
@@ -833,14 +915,17 @@ mod tests {
         let mut states = FxHashMap::default();
         let samples = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
 
-        let expected = vec![DecodedSample {
-            thread_id: 1,
-            interpreter_id: 0,
-            timestamp_us: 100,
-            status: StatusFlags::empty(),
-            frames,
-        }];
-        assert_eq!(samples, expected);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(
+            samples[0],
+            DecodedSample {
+                thread_id: 1,
+                interpreter_id: 0,
+                timestamp_us: 100,
+                status: StatusFlags::empty(),
+            }
+        );
+        assert_eq!(states[&(1, 0)].current_stack, &[1000, 50000, 1_000_000]);
     }
 
     #[test]
@@ -855,34 +940,43 @@ mod tests {
         let mut states = FxHashMap::default();
 
         let s1 = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
-        let expected1 = vec![DecodedSample {
-            thread_id: 1,
-            interpreter_id: 0,
-            timestamp_us: 100,
-            status: StatusFlags::empty(),
-            frames: vec![1, 2],
-        }];
-        assert_eq!(s1, expected1);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(
+            s1[0],
+            DecodedSample {
+                thread_id: 1,
+                interpreter_id: 0,
+                timestamp_us: 100,
+                status: StatusFlags::empty(),
+            }
+        );
+        assert_eq!(states[&(1, 0)].current_stack, &[1, 2]);
 
         let s2 = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
-        let expected2 = vec![DecodedSample {
-            thread_id: 2,
-            interpreter_id: 0,
-            timestamp_us: 200,
-            status: StatusFlags::HAS_GIL,
-            frames: vec![3, 4, 5],
-        }];
-        assert_eq!(s2, expected2);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(
+            s2[0],
+            DecodedSample {
+                thread_id: 2,
+                interpreter_id: 0,
+                timestamp_us: 200,
+                status: StatusFlags::HAS_GIL,
+            }
+        );
+        assert_eq!(states[&(2, 0)].current_stack, &[3, 4, 5]);
 
         let s3 = decode_sample(&buf, &mut pos, 0, &mut states, false).unwrap();
-        let expected3 = vec![DecodedSample {
-            thread_id: 1,
-            interpreter_id: 0,
-            timestamp_us: 250, // 100 + 150 (delta accumulated per-thread)
-            status: StatusFlags::ON_CPU,
-            frames: vec![6, 7],
-        }];
-        assert_eq!(s3, expected3);
+        assert_eq!(s3.len(), 1);
+        assert_eq!(
+            s3[0],
+            DecodedSample {
+                thread_id: 1,
+                interpreter_id: 0,
+                timestamp_us: 250,
+                status: StatusFlags::ON_CPU,
+            }
+        );
+        assert_eq!(states[&(1, 0)].current_stack, &[6, 7]);
     }
 
     #[test]
@@ -940,5 +1034,78 @@ mod tests {
         // Second sample should fail
         let result = decode_sample(&buf, &mut pos, 0, &mut states, false);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_decode_sample_into_restores_pos_on_truncation() {
+        // GIVEN
+        let mut buf = Vec::new();
+        encode_full(&mut buf, 1, 0, 100, StatusFlags::empty(), &[10, 20, 30]);
+        // Truncate mid-record: past the 13-byte fixed header but inside
+        // the variable-length varint section.
+        let truncated = &buf[..16];
+
+        let mut pos = 0;
+        let mut states = FxHashMap::default();
+        let mut out = Vec::new();
+
+        // WHEN
+        let result = decode_sample_into(truncated, &mut pos, 0, &mut states, false, &mut out);
+
+        // THEN
+        assert!(result.is_err());
+        assert_eq!(pos, 0);
+        assert!(out.is_empty());
+
+        // WHEN
+        let result = decode_sample_into(&buf, &mut pos, 0, &mut states, false, &mut out);
+
+        // THEN
+        assert!(result.is_ok());
+        assert_eq!(out.len(), 1);
+        assert_eq!(states[&(1, 0)].current_stack, &[10, 20, 30]);
+    }
+
+    #[test]
+    fn test_decode_repeat_does_not_corrupt_state_on_truncation() {
+        // GIVEN
+        let mut buf = Vec::new();
+        encode_full(&mut buf, 1, 0, 1000, StatusFlags::empty(), &[1, 2, 3]);
+        let mut enc_state = ThreadEncoderState {
+            prev_stack: vec![1, 2, 3],
+            ..Default::default()
+        };
+        enc_state.pending_rle.push((100, StatusFlags::ON_CPU));
+        enc_state.pending_rle.push((200, StatusFlags::HAS_GIL));
+        enc_state.pending_rle.push((300, StatusFlags::empty()));
+        flush_rle(&mut buf, 1, 0, &mut enc_state);
+        let full_len = buf.len();
+
+        let mut pos = 0;
+        let mut states = FxHashMap::default();
+        let mut out = Vec::new();
+        decode_sample_into(&buf, &mut pos, 0, &mut states, false, &mut out).unwrap();
+        let pos_after_full = pos;
+        let ts_after_full = states[&(1, 0)].prev_timestamp;
+
+        // WHEN
+        let truncated = &buf[..pos_after_full + 17];
+        let result = decode_sample_into(truncated, &mut pos, 0, &mut states, false, &mut out);
+
+        // THEN
+        assert!(result.is_err());
+        assert_eq!(pos, pos_after_full);
+        assert_eq!(states[&(1, 0)].prev_timestamp, ts_after_full);
+
+        // WHEN
+        let result =
+            decode_sample_into(&buf[..full_len], &mut pos, 0, &mut states, false, &mut out);
+
+        // THEN
+        assert!(result.is_ok());
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].timestamp_us, 1100);
+        assert_eq!(out[1].timestamp_us, 1300);
+        assert_eq!(out[2].timestamp_us, 1600);
     }
 }

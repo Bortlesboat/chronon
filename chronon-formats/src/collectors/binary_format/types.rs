@@ -3,6 +3,8 @@
 //! These types represent the in-memory representation of profile data.
 //! Both Python and native frames are stored uniformly as `ProfileFrame`.
 
+use std::sync::Arc;
+
 use bitflags::bitflags;
 
 /// Stack encoding types for delta compression.
@@ -176,7 +178,7 @@ pub struct ProfileSample {
     /// Thread status flags.
     pub status: StatusFlags,
     /// Frame indices (innermost first, i.e., leaf function at index 0).
-    pub frames: Vec<u32>,
+    pub frames: Arc<[u32]>,
 }
 
 impl ProfileSample {
@@ -194,183 +196,43 @@ impl ProfileSample {
             interpreter_id,
             timestamp_us,
             status,
-            frames,
+            frames: frames.into(),
         }
     }
 }
 
-/// A resolved frame with actual strings (for output).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedFrame {
-    /// File name.
-    pub file_name: String,
-    /// Function name.
-    pub func_name: String,
-    /// Line number.
-    pub lineno: i32,
-    /// End line number (-1 if not available).
-    pub end_lineno: i32,
-    /// Column offset in UTF-8 bytes (-1 if not available).
-    pub column: i32,
-    /// End column offset in UTF-8 bytes (-1 if not available).
-    pub end_column: i32,
-    /// Bytecode opcode (0-254), or None if not captured.
-    pub opcode: Option<u8>,
-}
-
-impl ResolvedFrame {
-    /// Create a new resolved frame.
-    #[must_use]
-    pub fn new(file_name: String, func_name: String, lineno: i32) -> Self {
-        Self {
-            file_name,
-            func_name,
-            lineno,
-            end_lineno: -1,
-            column: -1,
-            end_column: -1,
-            opcode: None,
-        }
-    }
-
-    /// Create a new resolved frame with opcode.
-    #[must_use]
-    pub fn with_opcode(
-        file_name: String,
-        func_name: String,
-        lineno: i32,
-        opcode: Option<u8>,
-    ) -> Self {
-        Self {
-            file_name,
-            func_name,
-            lineno,
-            end_lineno: -1,
-            column: -1,
-            end_column: -1,
-            opcode,
-        }
-    }
-
-    /// Create a new resolved frame with full position info.
-    #[must_use]
-    pub fn with_position(
-        file_name: String,
-        func_name: String,
-        lineno: i32,
-        end_lineno: i32,
-        column: i32,
-        end_column: i32,
-        opcode: Option<u8>,
-    ) -> Self {
-        Self {
-            file_name,
-            func_name,
-            lineno,
-            end_lineno,
-            column,
-            end_column,
-            opcode,
-        }
-    }
-}
-
-/// A resolved sample with actual strings (for output).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedSample {
+/// Borrowed view of a decoded sample, used by the lending cursor.
+///
+/// Frame indices reference internal decoder state and are valid until
+/// the next call to [`LendingIterator::next`](super::reader::LendingIterator).
+/// Call [`to_owned()`](Self::to_owned) to create an independent
+/// [`ProfileSample`] when the data must outlive the iterator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleRef<'a> {
     /// Thread identifier.
     pub thread_id: u64,
     /// Interpreter ID.
     pub interpreter_id: u32,
-    /// Timestamp in microseconds.
+    /// Timestamp in microseconds (absolute).
     pub timestamp_us: u64,
     /// Thread status flags.
     pub status: StatusFlags,
-    /// Resolved frames (innermost first).
-    pub frames: Vec<ResolvedFrame>,
+    /// Frame indices (innermost first), borrowed from decoder state.
+    pub frames: &'a [u32],
 }
 
-/// Complete decoded profile with all data.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Profile {
-    /// Python version (major, minor, micro).
-    pub python_version: (u8, u8, u8),
-    /// Start timestamp in microseconds.
-    pub start_timestamp_us: u64,
-    /// Sample interval in microseconds.
-    pub sample_interval_us: u64,
-    /// String table (file names and function names).
-    pub strings: Vec<String>,
-    /// Frame table.
-    pub frames: Vec<ProfileFrame>,
-    /// All samples.
-    pub samples: Vec<ProfileSample>,
-}
-
-impl Profile {
-    /// Create an empty profile.
+impl SampleRef<'_> {
+    /// Convert to an owned [`ProfileSample`], cloning frame data into an `Arc`.
+    #[inline]
     #[must_use]
-    pub fn new() -> Self {
-        Self {
-            python_version: (0, 0, 0),
-            start_timestamp_us: 0,
-            sample_interval_us: 0,
-            strings: Vec::new(),
-            frames: Vec::new(),
-            samples: Vec::new(),
+    pub fn to_owned(&self) -> ProfileSample {
+        ProfileSample {
+            thread_id: self.thread_id,
+            interpreter_id: self.interpreter_id,
+            timestamp_us: self.timestamp_us,
+            status: self.status,
+            frames: Arc::from(self.frames),
         }
-    }
-
-    /// Resolve a frame index to actual strings.
-    #[must_use]
-    pub fn resolve_frame(&self, frame_idx: u32) -> Option<ResolvedFrame> {
-        let frame = self.frames.get(frame_idx as usize)?;
-        let file_name = self.strings.get(frame.file_name_idx as usize)?.clone();
-        let func_name = self.strings.get(frame.func_name_idx as usize)?.clone();
-        Some(ResolvedFrame::with_position(
-            file_name,
-            func_name,
-            frame.lineno,
-            frame.end_lineno,
-            frame.column,
-            frame.end_column,
-            frame.opcode,
-        ))
-    }
-
-    /// Resolve all frames in a sample.
-    #[must_use]
-    pub fn resolve_sample(&self, sample: &ProfileSample) -> Option<ResolvedSample> {
-        let frames: Option<Vec<_>> = sample
-            .frames
-            .iter()
-            .map(|&idx| self.resolve_frame(idx))
-            .collect();
-
-        Some(ResolvedSample {
-            thread_id: sample.thread_id,
-            interpreter_id: sample.interpreter_id,
-            timestamp_us: sample.timestamp_us,
-            status: sample.status,
-            frames: frames?,
-        })
-    }
-
-    /// Get thread count (unique thread IDs).
-    #[must_use]
-    pub fn thread_count(&self) -> usize {
-        use std::collections::HashSet;
-        self.samples
-            .iter()
-            .map(|s| s.thread_id)
-            .collect::<HashSet<_>>()
-            .len()
-    }
-}
-
-impl Default for Profile {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -396,35 +258,5 @@ mod tests {
     fn test_stack_encoding_invalid() {
         assert!(StackEncoding::from_byte(0x04).is_none());
         assert!(StackEncoding::from_byte(0xFF).is_none());
-    }
-
-    #[test]
-    fn test_profile_resolve() {
-        let mut profile = Profile::new();
-        profile.strings = vec![
-            "test.py".to_string(),
-            "main".to_string(),
-            "helper".to_string(),
-        ];
-        profile.frames = vec![
-            ProfileFrame::new(0, 1, 10), // test.py:main:10
-            ProfileFrame::new(0, 2, 20), // test.py:helper:20
-        ];
-        profile.samples = vec![ProfileSample::new(
-            123,
-            0,
-            1000,
-            StatusFlags::HAS_GIL,
-            vec![1, 0], // helper -> main (innermost first)
-        )];
-
-        let resolved = profile.resolve_sample(&profile.samples[0]).unwrap();
-        assert_eq!(
-            resolved.frames,
-            vec![
-                ResolvedFrame::new("test.py".to_string(), "helper".to_string(), 20),
-                ResolvedFrame::new("test.py".to_string(), "main".to_string(), 10),
-            ]
-        );
     }
 }

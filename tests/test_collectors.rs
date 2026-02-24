@@ -10,7 +10,7 @@ use tempfile::NamedTempFile;
 
 use chronon::python::stack::ThreadStatus;
 use chronon::types::{FrameInfo, FrameList, LocationInfo};
-use chronon_formats::collectors::binary_format::ProfileReader;
+use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
 use chronon_formats::collectors::{
     BinaryCollector, Collector, FlamegraphCollector, GeckoCollector, GeckoOptions,
     SpeedscopeCollector,
@@ -629,7 +629,12 @@ mod binary_collector {
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         assert_eq!(reader.compression_type(), "zstd");
-        assert_eq!(reader.iter_samples().flatten().count(), 1);
+        let mut cursor = reader.samples();
+        let mut count = 0;
+        while let Some(Ok(_)) = cursor.next() {
+            count += 1;
+        }
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -656,7 +661,12 @@ mod binary_collector {
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         assert_eq!(reader.compression_type(), "none");
-        assert_eq!(reader.iter_samples().flatten().count(), 1);
+        let mut cursor = reader.samples();
+        let mut count = 0;
+        while let Some(Ok(_)) = cursor.next() {
+            count += 1;
+        }
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -682,11 +692,8 @@ mod binary_collector {
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         assert_eq!(reader.sample_count(), 1);
-        let sample = reader
-            .iter_samples()
-            .next()
-            .unwrap()
-            .expect("Failed to read");
+        let mut cursor = reader.samples();
+        let sample = cursor.next().unwrap().unwrap();
         assert_eq!(sample.thread_id, 12345);
         assert_eq!(sample.frames.len(), 1);
         let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
@@ -731,8 +738,9 @@ mod binary_collector {
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         assert_eq!(reader.sample_count(), 20);
         let (mut t100, mut t200) = (0, 0);
-        for result in reader.iter_samples() {
-            match result.expect("Failed to read").thread_id {
+        let mut cursor = reader.samples();
+        while let Some(Ok(sample)) = cursor.next() {
+            match sample.thread_id {
                 100 => t100 += 1,
                 200 => t200 += 1,
                 id => panic!("Unexpected thread_id: {id}"),
@@ -767,11 +775,8 @@ mod binary_collector {
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
-        let sample = reader
-            .iter_samples()
-            .next()
-            .unwrap()
-            .expect("Failed to read");
+        let mut cursor = reader.samples();
+        let sample = cursor.next().unwrap().unwrap();
         let funcnames: Vec<String> = sample
             .frames
             .iter()
@@ -814,11 +819,8 @@ mod binary_collector {
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
-        let sample = reader
-            .iter_samples()
-            .next()
-            .unwrap()
-            .expect("Failed to read");
+        let mut cursor = reader.samples();
+        let sample = cursor.next().unwrap().unwrap();
         let funcnames: Vec<String> = sample
             .frames
             .iter()
@@ -853,7 +855,11 @@ mod binary_collector {
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         assert_eq!(reader.sample_count(), 1000);
-        let count = reader.iter_samples().flatten().count();
+        let mut cursor = reader.samples();
+        let mut count = 0;
+        while let Some(Ok(_)) = cursor.next() {
+            count += 1;
+        }
         assert_eq!(count, 1000);
     }
 
@@ -879,11 +885,8 @@ mod binary_collector {
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
-        let sample = reader
-            .iter_samples()
-            .next()
-            .unwrap()
-            .expect("Failed to read");
+        let mut cursor = reader.samples();
+        let sample = cursor.next().unwrap().unwrap();
         let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
         let funcname = reader
             .get_string(frame.func_name_idx)
@@ -913,11 +916,8 @@ mod binary_collector {
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
-        let sample = reader
-            .iter_samples()
-            .next()
-            .unwrap()
-            .expect("Failed to read");
+        let mut cursor = reader.samples();
+        let sample = cursor.next().unwrap().unwrap();
         let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
         assert_eq!(frame.lineno, 0);
     }
@@ -944,11 +944,8 @@ mod binary_collector {
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
-        let sample = reader
-            .iter_samples()
-            .next()
-            .unwrap()
-            .expect("Failed to read");
+        let mut cursor = reader.samples();
+        let sample = cursor.next().unwrap().unwrap();
         let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
         assert_eq!(frame.lineno, -1);
     }
@@ -976,11 +973,8 @@ mod binary_collector {
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
-        let sample = reader
-            .iter_samples()
-            .next()
-            .unwrap()
-            .expect("Failed to read");
+        let mut cursor = reader.samples();
+        let sample = cursor.next().unwrap().unwrap();
 
         let funcnames: Vec<String> = sample
             .frames
@@ -1051,10 +1045,11 @@ mod binary_collector {
             })
             .collect();
 
-        let read_flags: Vec<StatusFlags> = reader
-            .iter_samples()
-            .map(|r| r.expect("Failed to read sample").status)
-            .collect();
+        let mut read_flags: Vec<StatusFlags> = Vec::new();
+        let mut cursor = reader.samples();
+        while let Some(Ok(sample)) = cursor.next() {
+            read_flags.push(sample.status);
+        }
 
         assert_eq!(
             expected_flags, read_flags,
@@ -1094,10 +1089,11 @@ mod binary_collector {
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
 
-        let read_flags: Vec<StatusFlags> = reader
-            .iter_samples()
-            .map(|r| r.expect("Failed to read sample").status)
-            .collect();
+        let mut read_flags: Vec<StatusFlags> = Vec::new();
+        let mut cursor = reader.samples();
+        while let Some(Ok(sample)) = cursor.next() {
+            read_flags.push(sample.status);
+        }
 
         let expected: Vec<StatusFlags> = expected_flags
             .iter()
@@ -1138,11 +1134,8 @@ mod binary_collector {
                 .expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
-            let sample = reader
-                .iter_samples()
-                .next()
-                .unwrap()
-                .expect("Failed to read");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
 
             // THEN
             let funcnames: Vec<String> = sample
@@ -1188,11 +1181,8 @@ mod binary_collector {
                 .expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
-            let sample = reader
-                .iter_samples()
-                .next()
-                .unwrap()
-                .expect("Failed to read");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
 
             // THEN
             let funcnames: Vec<String> = sample
@@ -1233,11 +1223,8 @@ mod binary_collector {
                 .expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
-            let sample = reader
-                .iter_samples()
-                .next()
-                .unwrap()
-                .expect("Failed to read");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
 
             // THEN
             let funcnames: Vec<String> = sample
@@ -1279,11 +1266,8 @@ mod binary_collector {
                 .expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
-            let sample = reader
-                .iter_samples()
-                .next()
-                .unwrap()
-                .expect("Failed to read");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
 
             // THEN
             let funcnames: Vec<String> = sample
@@ -1322,11 +1306,8 @@ mod binary_collector {
                 .expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
-            let sample = reader
-                .iter_samples()
-                .next()
-                .unwrap()
-                .expect("Failed to read");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
 
             // THEN
             assert_eq!(sample.frames.len(), 0);
@@ -1355,11 +1336,8 @@ mod binary_collector {
                 .expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
-            let sample = reader
-                .iter_samples()
-                .next()
-                .unwrap()
-                .expect("Failed to read");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
             let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
 
             // THEN
@@ -1388,11 +1366,8 @@ mod binary_collector {
                 .expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
-            let sample = reader
-                .iter_samples()
-                .next()
-                .unwrap()
-                .expect("Failed to read");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
 
             // THEN
             let funcnames: Vec<String> = sample
@@ -1433,11 +1408,8 @@ mod binary_collector {
                 .expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
-            let sample = reader
-                .iter_samples()
-                .next()
-                .unwrap()
-                .expect("Failed to read");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
             let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
             let filename = reader
                 .get_string(frame.file_name_idx)
@@ -1467,11 +1439,8 @@ mod binary_collector {
                 .expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
-            let sample = reader
-                .iter_samples()
-                .next()
-                .unwrap()
-                .expect("Failed to read");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
             let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
             let funcname = reader
                 .get_string(frame.func_name_idx)
@@ -1509,11 +1478,8 @@ mod binary_collector {
                 .expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
-            let sample = reader
-                .iter_samples()
-                .next()
-                .unwrap()
-                .expect("Failed to read");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
             let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
             let funcname = reader
                 .get_string(frame.func_name_idx)
@@ -1564,11 +1530,8 @@ mod binary_collector {
                 .expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
-            let sample = reader
-                .iter_samples()
-                .next()
-                .unwrap()
-                .expect("Failed to read");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
 
             // THEN
             assert_eq!(sample.frames.len(), 100);

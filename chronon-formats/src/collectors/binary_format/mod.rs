@@ -13,8 +13,6 @@ pub use error::{Error, Result};
 pub use header::{
     CompressionType, Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, MAGIC, VERSION,
 };
-pub use reader::{read_profile, ProfileReader, ReaderStats, SampleIterator};
-pub use types::{
-    Profile, ProfileFrame, ProfileSample, ResolvedFrame, ResolvedSample, StackEncoding, StatusFlags,
-};
+pub use reader::{LendingIterator, ProfileReader, ReaderStats, SampleCursor};
+pub use types::{ProfileFrame, ProfileSample, SampleRef, StackEncoding, StatusFlags};
 pub use writer::{Compression, FramePosition, ProfileWriter, WriteOptions};

@@ -10,7 +10,7 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 
 use chronon_formats::collectors::binary_format::{
-    ProfileReader, ProfileWriter, StatusFlags, WriteOptions,
+    LendingIterator, ProfileReader, ProfileWriter, StatusFlags, WriteOptions,
 };
 
 /// Standard test filenames for parameterized tests.
@@ -114,8 +114,8 @@ fn roundtrip(
     let reader = ProfileReader::open(&path).expect("Failed to open reader");
     let mut read_samples = Vec::new();
 
-    for result in reader.iter_samples() {
-        let sample = result.expect("Failed to read sample");
+    let mut cursor = reader.samples();
+    while let Some(Ok(sample)) = cursor.next() {
         let frames: Vec<(String, String, i32)> = sample
             .frames
             .iter()
@@ -1216,8 +1216,8 @@ fn test_read_real_profile_file() {
 
     // Verify we can iterate all samples
     let mut count = 0;
-    for result in reader.iter_samples() {
-        let _sample = result.expect("Failed to read sample");
+    let mut cursor = reader.samples();
+    while let Some(Ok(_sample)) = cursor.next() {
         count += 1;
     }
 
@@ -1304,8 +1304,8 @@ fn test_timestamp_preservation() {
 
     let reader = ProfileReader::open(&path).expect("Failed to open");
     let mut read_timestamps = Vec::new();
-    for result in reader.iter_samples() {
-        let sample = result.expect("Failed to read");
+    let mut cursor = reader.samples();
+    while let Some(Ok(sample)) = cursor.next() {
         read_timestamps.push(sample.timestamp_us);
     }
 
@@ -1344,8 +1344,8 @@ fn test_timestamp_preservation_with_rle() {
 
     let reader = ProfileReader::open(&path).expect("Failed to open");
     let mut read_timestamps = Vec::new();
-    for result in reader.iter_samples() {
-        let sample = result.expect("Failed to read");
+    let mut cursor = reader.samples();
+    while let Some(Ok(sample)) = cursor.next() {
         read_timestamps.push(sample.timestamp_us);
     }
 
@@ -1647,8 +1647,8 @@ fn test_boundary_empty_profile() {
     // THEN: It should be valid but empty
     assert_eq!(reader.sample_count(), 0);
     assert_eq!(reader.thread_count(), 0);
-    let samples: Vec<_> = reader.iter_samples().collect();
-    assert!(samples.is_empty());
+    let mut cursor = reader.samples();
+    assert!(cursor.next().is_none());
 }
 
 #[test]

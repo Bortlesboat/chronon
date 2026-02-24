@@ -31,6 +31,10 @@ pub enum Error {
     CompressionNotAvailable,
     /// File size mismatch.
     FileSizeMismatch { expected: u64, actual: u64 },
+    /// Invalid file layout (offsets/sizes are inconsistent).
+    InvalidLayout(&'static str),
+    /// Unsupported compression type in file header.
+    UnsupportedCompression { code: u32 },
     /// Stack reconstruction error.
     StackError(String),
 }
@@ -77,6 +81,10 @@ impl std::fmt::Display for Error {
                     f,
                     "File size mismatch: expected {expected}, actual {actual}"
                 )
+            }
+            Error::InvalidLayout(msg) => write!(f, "Invalid file layout: {msg}"),
+            Error::UnsupportedCompression { code } => {
+                write!(f, "Unsupported compression type: {code}")
             }
             Error::StackError(msg) => write!(f, "Stack reconstruction error: {msg}"),
         }

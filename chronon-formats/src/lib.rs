@@ -117,13 +117,15 @@
 //! writer.finish()?;
 //!
 //! let reader = ProfileReader::open("run.chronon")?;
-//! let profile = reader.read_profile()?;
 //!
-//! println!("python {}.{}.{}", profile.python_version.0,
-//!     profile.python_version.1, profile.python_version.2);
-//! println!("{} samples", profile.samples.len());
+//! println!("python {}.{}.{}",
+//!     reader.python_version().0,
+//!     reader.python_version().1,
+//!     reader.python_version().2);
+//! println!("{} samples", reader.sample_count());
 //!
-//! for sample in &profile.samples {
+//! let mut cursor = reader.samples();
+//! while let Some(Ok(sample)) = cursor.next() {
 //!     let status = sample.status;
 //!     println!("  tid={} ts={} gil={} cpu={}",
 //!         sample.thread_id,
@@ -131,9 +133,11 @@
 //!         status.contains(StatusFlags::HAS_GIL),
 //!         status.contains(StatusFlags::ON_CPU),
 //!     );
-//!     for &frame_idx in &sample.frames {
-//!         if let Some(f) = profile.resolve_frame(frame_idx) {
-//!             println!("    {}:{} {}", f.file_name, f.lineno, f.func_name);
+//!     for &frame_idx in sample.frames {
+//!         if let Some(frame) = reader.get_frame(frame_idx) {
+//!             let file_name = reader.get_string(frame.file_name_idx).unwrap_or("<?>");
+//!             let func_name = reader.get_string(frame.func_name_idx).unwrap_or("<?>");
+//!             println!("    {}:{} {}", file_name, frame.lineno, func_name);
 //!         }
 //!     }
 //! }

@@ -3,9 +3,17 @@
 //! String table: sequential length-prefixed UTF-8 strings.
 //! Frame table: sequential (`file_idx`, `func_idx`, lineno) tuples as varints.
 
+use std::io::{self, Read};
+
 use super::error::{Error, Result};
 use super::types::ProfileFrame;
 use super::varint;
+
+// Varint encoding constants
+const VARINT_DATA_MASK: u8 = 0x7F; // Mask for extracting 7 data bits
+const VARINT_CONTINUATION_BIT: u8 = 0x80; // Continuation bit
+const VARINT_SHIFT_BITS: u32 = 7; // Bits to shift per byte
+const MAX_VARINT_SHIFT: u32 = 64; // Maximum shift before overflow
 
 /// Read the string table from a byte slice.
 ///
@@ -29,6 +37,72 @@ pub fn read_string_table(data: &[u8], count: u32) -> Result<Vec<String>> {
         strings.push(s.to_owned());
 
         pos += len;
+    }
+
+    Ok(strings)
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
+    reader.read_exact(buf).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            Error::UnexpectedEof
+        } else {
+            Error::Io(e)
+        }
+    })
+}
+
+fn decode_u32_from_reader<R: Read>(reader: &mut R) -> Result<u32> {
+    let mut result: u64 = 0;
+    let mut shift = 0;
+    let mut one = [0u8; 1];
+
+    loop {
+        if let Err(e) = reader.read_exact(&mut one) {
+            return if e.kind() == io::ErrorKind::UnexpectedEof {
+                Err(Error::InvalidVarint)
+            } else {
+                Err(Error::Io(e))
+            };
+        }
+
+        let byte = one[0];
+        result |= u64::from(byte & VARINT_DATA_MASK) << shift;
+
+        if (byte & VARINT_CONTINUATION_BIT) == 0 {
+            if result > u64::from(u32::MAX) {
+                return Err(Error::InvalidVarint);
+            }
+            // Validated above: result <= u32::MAX
+            return Ok(result as u32);
+        }
+
+        shift += VARINT_SHIFT_BITS;
+        if shift >= MAX_VARINT_SHIFT {
+            return Err(Error::InvalidVarint);
+        }
+    }
+}
+
+fn decode_i32_from_reader<R: Read>(reader: &mut R) -> Result<i32> {
+    let zigzag = decode_u32_from_reader(reader)?;
+    Ok(((zigzag >> 1) as i32) ^ -((zigzag & 1) as i32))
+}
+
+/// Read the string table from a streaming reader.
+///
+/// Each string is stored as: [length: varint][utf8_bytes: length]
+pub fn read_string_table_from_reader<R: Read>(reader: &mut R, count: u32) -> Result<Vec<String>> {
+    let mut strings = Vec::with_capacity(count as usize);
+    let mut bytes = Vec::new();
+
+    for _ in 0..count {
+        // String length fits in usize on supported targets
+        let len = decode_u32_from_reader(reader)? as usize;
+        bytes.resize(len, 0);
+        read_exact_or_eof(reader, &mut bytes[..])?;
+        let s = std::str::from_utf8(&bytes).map_err(|_| Error::InvalidUtf8)?;
+        strings.push(s.to_owned());
     }
 
     Ok(strings)
@@ -93,6 +167,55 @@ pub fn read_frame_table(data: &[u8], count: u32) -> Result<Vec<ProfileFrame>> {
         }
         let opcode_byte = data[pos];
         pos += 1;
+        let opcode = if opcode_byte == OPCODE_NONE {
+            None
+        } else {
+            Some(opcode_byte)
+        };
+
+        frames.push(ProfileFrame::with_position(
+            file_name_idx,
+            func_name_idx,
+            lineno,
+            end_lineno,
+            column,
+            end_column,
+            opcode,
+        ));
+    }
+
+    Ok(frames)
+}
+
+/// Read the frame table from a streaming reader.
+pub fn read_frame_table_from_reader<R: Read>(
+    reader: &mut R,
+    count: u32,
+) -> Result<Vec<ProfileFrame>> {
+    let mut frames = Vec::with_capacity(count as usize);
+
+    for _ in 0..count {
+        let file_name_idx = decode_u32_from_reader(reader)?;
+        let func_name_idx = decode_u32_from_reader(reader)?;
+        let lineno = decode_i32_from_reader(reader)?;
+        let end_lineno_delta = decode_i32_from_reader(reader)?;
+        let column = decode_i32_from_reader(reader)?;
+        let end_column_delta = decode_i32_from_reader(reader)?;
+
+        let end_lineno = if lineno < 0 {
+            -1
+        } else {
+            lineno + end_lineno_delta
+        };
+        let end_column = if column < 0 {
+            -1
+        } else {
+            column + end_column_delta
+        };
+
+        let mut opcode_buf = [0u8; 1];
+        read_exact_or_eof(reader, &mut opcode_buf)?;
+        let opcode_byte = opcode_buf[0];
         let opcode = if opcode_byte == OPCODE_NONE {
             None
         } else {

@@ -5,35 +5,35 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 
 use super::encoding::{self, DecodedSample, ThreadDecoderState};
 use super::error::{Error, Result};
-use super::header::{Footer, Header, COMPRESSION_ZSTD, FOOTER_SIZE, HEADER_SIZE};
+use super::header::{Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, FOOTER_SIZE, HEADER_SIZE};
 use super::tables;
-use super::types::{Profile, ProfileFrame, ProfileSample};
+use super::types::{ProfileFrame, SampleRef};
 
 /// Buffer size for reading (512KB, same as C implementation).
 const READ_BUFFER_SIZE: usize = 512 * 1024;
 
 /// Binary profile reader.
 pub struct ProfileReader {
+    /// Profile file path, used to lazily stream sample data.
+    path: PathBuf,
     /// File header.
     header: Header,
-    /// File footer.
-    footer: Footer,
     /// Whether byte swapping is needed (cross-endian file).
     needs_swap: bool,
-    /// String table (loaded on demand).
+    /// String table.
     strings: Vec<String>,
-    /// Frame table (loaded on demand).
+    /// Frame table.
     frames: Vec<ProfileFrame>,
-    /// Decompressed or raw sample data.
-    sample_data: Vec<u8>,
-    /// Start timestamp from header.
-    start_timestamp: u64,
+    /// Sample section size in file bytes.
+    sample_data_size: u64,
+    /// Total file size (from footer, used in stats).
+    file_size: u64,
 }
 
 impl ProfileReader {
@@ -43,7 +43,8 @@ impl ProfileReader {
     /// Returns an error if the file cannot be opened, the header/footer is invalid,
     /// or the file size doesn't match.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let file = File::open(path.as_ref())?;
+        let path = path.as_ref();
+        let file = File::open(path)?;
         let file_size = file.metadata()?.len();
         let mut reader = BufReader::with_capacity(READ_BUFFER_SIZE, file);
 
@@ -57,51 +58,48 @@ impl ProfileReader {
             });
         }
 
-        // 64-bit platform: u64 fits in usize
-        let header_size_u64 = HEADER_SIZE as u64;
-        reader.seek(SeekFrom::Start(header_size_u64))?;
-        // 64-bit platform: u64 fits in usize
-        let sample_data_size = header.string_table_offset as usize - HEADER_SIZE;
-        let mut sample_data_raw = vec![0u8; sample_data_size];
-        reader.read_exact(&mut sample_data_raw)?;
+        let header_size = HEADER_SIZE as u64;
+        let footer_size = FOOTER_SIZE as u64;
+        let min_file_size = header_size + footer_size;
+        if file_size < min_file_size {
+            return Err(Error::InvalidLayout("file too small for header and footer"));
+        }
+        if header.string_table_offset < header_size {
+            return Err(Error::InvalidLayout(
+                "string table offset before sample section",
+            ));
+        }
+        if header.string_table_offset > header.frame_table_offset {
+            return Err(Error::InvalidLayout(
+                "string table offset after frame table offset",
+            ));
+        }
+        let footer_start = file_size - footer_size;
+        if header.frame_table_offset > footer_start {
+            return Err(Error::InvalidLayout("frame table overlaps footer"));
+        }
 
-        let sample_data = if header.compression == COMPRESSION_ZSTD {
-            #[cfg(feature = "compression")]
-            {
-                decompress_zstd(&sample_data_raw)?
-            }
-            #[cfg(not(feature = "compression"))]
-            {
-                return Err(Error::CompressionNotAvailable);
-            }
-        } else {
-            sample_data_raw
-        };
+        let sample_data_size = header.string_table_offset - header_size;
+        let string_table_size = header.frame_table_offset - header.string_table_offset;
+        let frame_table_size = footer_start - header.frame_table_offset;
 
         reader.seek(SeekFrom::Start(header.string_table_offset))?;
-        // 64-bit platform: u64 fits in usize
-        let string_table_size =
-            header.frame_table_offset as usize - header.string_table_offset as usize;
-        let mut string_data = vec![0u8; string_table_size];
-        reader.read_exact(&mut string_data)?;
-        let strings = tables::read_string_table(&string_data, footer.string_count)?;
+        let mut string_reader = reader.by_ref().take(string_table_size);
+        let strings =
+            tables::read_string_table_from_reader(&mut string_reader, footer.string_count)?;
 
         reader.seek(SeekFrom::Start(header.frame_table_offset))?;
-        // 64-bit platform: u64 fits in usize
-        let frame_table_size =
-            (file_size as usize) - FOOTER_SIZE - header.frame_table_offset as usize;
-        let mut frame_data = vec![0u8; frame_table_size];
-        reader.read_exact(&mut frame_data)?;
-        let frames = tables::read_frame_table(&frame_data, footer.frame_count)?;
+        let mut frame_reader = reader.by_ref().take(frame_table_size);
+        let frames = tables::read_frame_table_from_reader(&mut frame_reader, footer.frame_count)?;
 
         Ok(Self {
+            path: path.to_path_buf(),
             header,
-            footer,
             needs_swap,
             strings,
             frames,
-            sample_data,
-            start_timestamp: header.start_timestamp_us,
+            sample_data_size,
+            file_size,
         })
     }
 
@@ -163,10 +161,9 @@ impl ProfileReader {
 
     /// Resolve a string index to its value.
     #[inline]
+    #[must_use]
     pub fn get_string(&self, idx: u32) -> Option<&str> {
-        self.strings
-            .get(idx as usize)
-            .map(std::string::String::as_str)
+        self.strings.get(idx as usize).map(String::as_str)
     }
 
     /// Resolve a frame index to its components.
@@ -176,33 +173,34 @@ impl ProfileReader {
         self.frames.get(idx as usize)
     }
 
-    /// Iterate over all samples (streaming).
+    /// Iterate over all samples (streaming, zero-copy).
+    ///
+    /// Returns a [`SampleCursor`] that yields [`SampleRef`] values whose
+    /// frame slices borrow from internal decoder state — zero per-sample
+    /// heap allocation. Call [`SampleRef::to_owned`] when the data must
+    /// outlive the next [`LendingIterator::next`] call.
+    ///
+    /// # Usage
+    ///
+    /// ```ignore
+    /// let mut cursor = reader.samples();
+    /// while let Some(Ok(sample)) = cursor.next() {
+    ///     // sample.frames is &[u32] — zero allocation
+    /// }
+    /// ```
     #[must_use]
-    pub fn iter_samples(&self) -> SampleIterator<'_> {
-        SampleIterator {
-            reader: self,
-            pos: 0,
-            thread_states: FxHashMap::default(),
-            pending_samples: Vec::new(),
+    pub fn samples(&self) -> SampleCursor {
+        SampleCursor {
+            core: self.new_core(),
         }
     }
 
-    /// Read all samples into a Profile struct.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if reading or decoding samples fails.
-    pub fn read_profile(&self) -> Result<Profile> {
-        let samples: Result<Vec<_>> = self.iter_samples().collect();
-
-        Ok(Profile {
-            python_version: self.python_version(),
-            start_timestamp_us: self.start_timestamp(),
-            sample_interval_us: self.sample_interval(),
-            strings: self.strings.clone(),
-            frames: self.frames.clone(),
-            samples: samples?,
-        })
+    fn new_core(&self) -> IteratorCore {
+        IteratorCore::new(
+            self.open_sample_stream(),
+            self.header.start_timestamp_us,
+            self.needs_swap,
+        )
     }
 
     /// Get compression type name.
@@ -215,13 +213,45 @@ impl ProfileReader {
     #[must_use]
     pub fn stats(&self) -> ReaderStats {
         ReaderStats {
-            file_size: self.footer.total_file_size,
+            file_size: self.file_size,
             sample_count: self.header.sample_count,
             thread_count: self.header.thread_count,
-            string_count: self.footer.string_count,
-            frame_count: self.footer.frame_count,
-            sample_data_size: self.sample_data.len(),
+            string_count: self.strings.len() as u32,
+            frame_count: self.frames.len() as u32,
+            sample_data_size: self.sample_data_size as usize,
             compression: self.compression_type(),
+        }
+    }
+
+    fn open_sample_stream(&self) -> Result<Box<dyn Read>> {
+        Self::open_sample_stream_from(&self.path, self.sample_data_size, self.header.compression)
+    }
+
+    fn open_sample_stream_from(
+        path: &Path,
+        sample_data_size: u64,
+        compression: u32,
+    ) -> Result<Box<dyn Read>> {
+        let file = File::open(path)?;
+        let mut reader = BufReader::with_capacity(READ_BUFFER_SIZE, file);
+        reader.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
+        let sample_stream = reader.take(sample_data_size);
+
+        match compression {
+            COMPRESSION_NONE => Ok(Box::new(sample_stream)),
+            COMPRESSION_ZSTD => {
+                #[cfg(feature = "compression")]
+                {
+                    let decoder = zstd::Decoder::new(sample_stream)
+                        .map_err(|e| Error::Decompression(e.to_string()))?;
+                    Ok(Box::new(decoder))
+                }
+                #[cfg(not(feature = "compression"))]
+                {
+                    Err(Error::CompressionNotAvailable)
+                }
+            }
+            code => Err(Error::UnsupportedCompression { code }),
         }
     }
 }
@@ -238,86 +268,211 @@ pub struct ReaderStats {
     pub compression: &'static str,
 }
 
-/// Iterator over samples in a profile.
-pub struct SampleIterator<'a> {
-    reader: &'a ProfileReader,
-    pos: usize,
-    thread_states: FxHashMap<(u64, u32), ThreadDecoderState>,
-    /// Buffer for decoded samples (REPEAT encoding produces multiple).
-    pending_samples: Vec<DecodedSample>,
+/// An iterator that can yield items borrowing from its own state —
+/// something `std::iter::Iterator` still can't do after 10 years.
+///
+/// The standard `Iterator` trait requires `Item` to be independent of
+/// `&mut self`, so returning references into the iterator's own buffers
+/// is impossible without this.  GATs (stable since 1.65) finally let us
+/// tie the item lifetime to the borrow of `self`.
+pub trait LendingIterator {
+    /// The item type, parameterised over the borrow lifetime.
+    type Item<'a>
+    where
+        Self: 'a;
+
+    /// Advance and return the next item, borrowing from `self`.
+    fn next(&mut self) -> Option<Self::Item<'_>>;
 }
 
-impl Iterator for SampleIterator<'_> {
-    type Item = Result<ProfileSample>;
+/// Lending cursor over samples.
+///
+/// Avoids per-sample heap allocation: frame indices are borrowed from
+/// internal decoder state via [`SampleRef`].
+pub struct SampleCursor {
+    core: IteratorCore,
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        // Return pending samples first (from RLE decoding)
-        if let Some(decoded) = self.pending_samples.pop() {
-            return Some(Ok(convert_decoded_sample(decoded)));
+impl LendingIterator for SampleCursor {
+    type Item<'a> = Result<SampleRef<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item<'_>> {
+        let decoded = match self.core.next_decoded()? {
+            Ok(d) => d,
+            Err(e) => return Some(Err(e)),
+        };
+        let key = (decoded.thread_id, decoded.interpreter_id);
+        Some(Ok(SampleRef {
+            thread_id: decoded.thread_id,
+            interpreter_id: decoded.interpreter_id,
+            timestamp_us: decoded.timestamp_us,
+            status: decoded.status,
+            frames: &self.core.thread_states[&key].current_stack,
+        }))
+    }
+}
+
+/// Chunked stream buffer that reads from a `Box<dyn Read>` in fixed-size
+/// chunks, compacts consumed data, and tracks EOF.  This isolates all
+/// buffer management from decode logic.
+struct StreamBuffer {
+    stream: Option<Box<dyn Read>>,
+    /// Accumulated undecoded bytes.
+    buf: Vec<u8>,
+    /// Scratch space for `stream.read()`.
+    read_buf: Vec<u8>,
+    /// Current read position in `buf`.
+    pos: usize,
+    /// Whether the underlying stream has been exhausted.
+    eof: bool,
+}
+
+struct IteratorCore {
+    start_timestamp: u64,
+    needs_swap: bool,
+    stream_buf: StreamBuffer,
+    init_error: Option<Error>,
+    thread_states: FxHashMap<(u64, u32), ThreadDecoderState>,
+    /// Reusable decode output buffer.  After a decode call produces
+    /// multiple samples (REPEAT), the vec is reversed in-place so that
+    /// `pop()` yields them in forward order — O(1) per yield, zero
+    /// extra allocation, and the Vec's backing memory is preserved.
+    decode_out: Vec<DecodedSample>,
+}
+
+impl StreamBuffer {
+    fn new(stream: Option<Box<dyn Read>>, buf_capacity: usize, read_size: usize) -> Self {
+        Self {
+            stream,
+            buf: Vec::with_capacity(buf_capacity),
+            read_buf: vec![0u8; read_size],
+            pos: 0,
+            eof: false,
+        }
+    }
+
+    /// Return the data slice and a mutable position in one call,
+    /// avoiding a split-borrow conflict through methods.
+    #[inline]
+    fn data_and_pos(&mut self) -> (&[u8], &mut usize) {
+        (&self.buf, &mut self.pos)
+    }
+
+    /// Whether the underlying stream has been exhausted.
+    #[inline]
+    fn is_eof(&self) -> bool {
+        self.eof
+    }
+
+    /// Whether there are undecoded bytes remaining.
+    #[inline]
+    fn has_data(&self) -> bool {
+        self.pos < self.buf.len()
+    }
+
+    /// Compact consumed bytes and read the next chunk from the stream.
+    fn fill(&mut self) -> Result<()> {
+        let compact_threshold = self.read_buf.len() * 2;
+        if self.pos > 0 && (self.pos > compact_threshold || self.pos == self.buf.len()) {
+            let unread = self.buf.len().saturating_sub(self.pos);
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(unread);
+            self.pos = 0;
         }
 
-        if self.pos >= self.reader.sample_data.len() {
-            return None;
+        let Some(stream) = &mut self.stream else {
+            self.eof = true;
+            return Ok(());
+        };
+        let read = stream.read(&mut self.read_buf)?;
+        if read == 0 {
+            self.eof = true;
+            return Ok(());
+        }
+        self.buf.extend_from_slice(&self.read_buf[..read]);
+        Ok(())
+    }
+}
+
+impl IteratorCore {
+    fn new(stream_result: Result<Box<dyn Read>>, start_timestamp: u64, needs_swap: bool) -> Self {
+        let (stream, init_error) = match stream_result {
+            Ok(s) => (Some(s), None),
+            Err(e) => (None, Some(e)),
+        };
+        Self {
+            start_timestamp,
+            needs_swap,
+            stream_buf: StreamBuffer::new(stream, READ_BUFFER_SIZE * 2, READ_BUFFER_SIZE),
+            init_error,
+            thread_states: FxHashMap::default(),
+            decode_out: Vec::with_capacity(1),
+        }
+    }
+
+    /// Low-level: advance to the next decoded sample metadata.
+    ///
+    /// Frame indices are *not* included — they live in
+    /// `thread_states[(thread_id, interpreter_id)].current_stack` and
+    /// can be borrowed from there without allocation.
+    fn next_decoded(&mut self) -> Option<Result<DecodedSample>> {
+        // Yield pending samples from a previous REPEAT decode.
+        // decode_out is stored reversed so pop() yields in forward order.
+        if let Some(decoded) = self.decode_out.pop() {
+            return Some(Ok(decoded));
         }
 
-        match encoding::decode_sample(
-            &self.reader.sample_data,
-            &mut self.pos,
-            self.reader.start_timestamp,
-            &mut self.thread_states,
-            self.reader.needs_swap,
-        ) {
-            Ok(mut samples) => {
-                if samples.is_empty() {
-                    self.next()
-                } else {
-                    // Return first, buffer the rest (in reverse for pop())
-                    let first = samples.remove(0);
-                    samples.reverse();
-                    self.pending_samples = samples;
-                    Some(Ok(convert_decoded_sample(first)))
+        if let Some(err) = self.init_error.take() {
+            return Some(Err(err));
+        }
+
+        let sb = &mut self.stream_buf;
+        loop {
+            if sb.has_data() {
+                // decode_sample_into saves/restores pos on error, so the
+                // buffer position is never corrupted by a partial decode.
+                let (data, pos) = sb.data_and_pos();
+                match encoding::decode_sample_into(
+                    data,
+                    pos,
+                    self.start_timestamp,
+                    &mut self.thread_states,
+                    self.needs_swap,
+                    &mut self.decode_out,
+                ) {
+                    Ok(()) => {
+                        if self.decode_out.is_empty() {
+                            continue;
+                        }
+                        // Reverse so pop() yields in original (forward) order.
+                        self.decode_out.reverse();
+                        let first = self.decode_out.pop()?;
+                        return Some(Ok(first));
+                    }
+                    Err(err) if !sb.is_eof() => {
+                        // pos was restored by decode_sample_into.
+                        // Try to bring in more data; if we get some, retry.
+                        if let Err(fill_err) = sb.fill() {
+                            return Some(Err(fill_err));
+                        }
+                        if !sb.is_eof() {
+                            continue;
+                        }
+                        // No more data — the record is genuinely truncated/corrupt.
+                        return Some(Err(err));
+                    }
+                    Err(err) => return Some(Err(err)),
                 }
             }
-            Err(e) => Some(Err(e)),
+
+            if sb.is_eof() {
+                return None;
+            }
+            if let Err(err) = sb.fill() {
+                return Some(Err(err));
+            }
         }
     }
-}
-
-/// Convert internal `DecodedSample` to public `ProfileSample`.
-#[inline]
-fn convert_decoded_sample(decoded: DecodedSample) -> ProfileSample {
-    ProfileSample {
-        thread_id: decoded.thread_id,
-        interpreter_id: decoded.interpreter_id,
-        timestamp_us: decoded.timestamp_us,
-        status: decoded.status,
-        frames: decoded.frames,
-    }
-}
-
-/// Decompress zstd-compressed data.
-#[cfg(feature = "compression")]
-fn decompress_zstd(compressed: &[u8]) -> Result<Vec<u8>> {
-    use std::io::Read;
-
-    let mut decoder =
-        zstd::Decoder::new(compressed).map_err(|e| Error::Decompression(e.to_string()))?;
-
-    let mut decompressed = Vec::new();
-    decoder
-        .read_to_end(&mut decompressed)
-        .map_err(|e| Error::Decompression(e.to_string()))?;
-
-    Ok(decompressed)
-}
-
-/// Convenience function to read a profile file.
-///
-/// # Errors
-///
-/// Returns an error if the file cannot be opened or the profile is invalid.
-pub fn read_profile<P: AsRef<Path>>(path: P) -> Result<Profile> {
-    ProfileReader::open(path)?.read_profile()
 }
 
 #[cfg(test)]
@@ -466,33 +621,18 @@ mod tests {
     fn test_iter_samples() {
         let (reader, path) = create_test_profile("iter_samples");
 
-        let samples: Vec<_> = reader.iter_samples().collect();
-        assert_eq!(samples.len(), 2);
-
-        let first_sample = samples[0].as_ref().unwrap();
+        let mut cursor = reader.samples();
+        let first_sample = cursor.next().unwrap().unwrap();
         assert_eq!(first_sample.thread_id, 123);
         assert_eq!(first_sample.interpreter_id, 0);
         assert_eq!(first_sample.frames.len(), 2);
 
-        let second_sample = samples[1].as_ref().unwrap();
+        let second_sample = cursor.next().unwrap().unwrap();
         assert_eq!(second_sample.thread_id, 456);
         assert_eq!(second_sample.interpreter_id, 1);
         assert_eq!(second_sample.frames.len(), 1);
 
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn test_read_profile() {
-        let (reader, path) = create_test_profile("read_profile");
-
-        let profile = reader.read_profile().unwrap();
-        assert_eq!(profile.python_version, (3, 12, 5));
-        assert_eq!(profile.start_timestamp_us, 1_000_000);
-        assert_eq!(profile.sample_interval_us, 1000);
-        assert_eq!(profile.samples.len(), 2);
-        assert_eq!(profile.strings.len(), 6);
-        assert_eq!(profile.frames.len(), 3);
+        assert!(cursor.next().is_none());
 
         std::fs::remove_file(&path).ok();
     }
@@ -529,6 +669,50 @@ mod tests {
     }
 
     #[test]
+    fn test_open_invalid_layout_offsets() {
+        // GIVEN
+        let (_, path) = create_test_profile("invalid_layout_offsets");
+        let mut data = std::fs::read(&path).unwrap();
+        data[36..44].copy_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&path, &data).unwrap();
+
+        // WHEN
+        let result = ProfileReader::open(&path);
+
+        // THEN
+        assert!(matches!(
+            result,
+            Err(Error::InvalidLayout(
+                "string table offset before sample section"
+            ))
+        ));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_iter_samples_unsupported_compression() {
+        // GIVEN
+        let (_, path) = create_test_profile("unsupported_compression");
+        let mut data = std::fs::read(&path).unwrap();
+        data[52..56].copy_from_slice(&99u32.to_le_bytes());
+        std::fs::write(&path, &data).unwrap();
+
+        // WHEN
+        let reader = ProfileReader::open(&path).unwrap();
+        let mut cursor = reader.samples();
+        let first = cursor.next();
+
+        // THEN
+        assert!(matches!(
+            first,
+            Some(Err(Error::UnsupportedCompression { code: 99 }))
+        ));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn test_empty_profile() {
         let mut buf = Cursor::new(Vec::new());
         {
@@ -551,26 +735,120 @@ mod tests {
         assert!(reader.strings().is_empty());
         assert!(reader.frames().is_empty());
 
-        let samples: Vec<_> = reader.iter_samples().collect();
-        assert!(samples.is_empty());
+        let mut cursor = reader.samples();
+        assert!(cursor.next().is_none());
 
         std::fs::remove_file(&temp_path).ok();
     }
 
-    #[test]
-    fn test_read_profile_convenience_function() {
-        let (_, path) = create_test_profile("convenience_function");
+    /// A `Read` that yields data in tiny chunks to force sample records to
+    /// straddle decode-buffer boundaries.
+    struct TrickleReader {
+        data: Vec<u8>,
+        cursor: usize,
+        chunk_size: usize,
+    }
 
-        let profile = read_profile(&path).unwrap();
-        assert_eq!(profile.samples.len(), 2);
-        assert_eq!(profile.python_version, (3, 12, 5));
+    impl TrickleReader {
+        fn new(data: Vec<u8>, chunk_size: usize) -> Self {
+            Self {
+                data,
+                cursor: 0,
+                chunk_size,
+            }
+        }
+    }
 
-        std::fs::remove_file(&path).ok();
+    impl std::io::Read for TrickleReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let remaining = self.data.len() - self.cursor;
+            if remaining == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.chunk_size).min(remaining);
+            buf[..n].copy_from_slice(&self.data[self.cursor..self.cursor + n]);
+            self.cursor += n;
+            Ok(n)
+        }
     }
 
     #[test]
-    fn test_read_profile_convenience_function_error() {
-        let result = read_profile("/nonexistent/file.bin");
-        assert!(result.is_err());
+    fn test_buffer_boundary_retry() {
+        use crate::collectors::binary_format::writer::{ProfileWriter, WriteOptions};
+
+        // GIVEN
+        let mut file_buf = Cursor::new(Vec::new());
+        {
+            let mut w = ProfileWriter::new(&mut file_buf, WriteOptions::no_compression()).unwrap();
+            w.set_python_version(3, 12, 0);
+            w.set_start_timestamp(0);
+            w.set_sample_interval(1000);
+
+            for i in 0..20u64 {
+                let frames: Vec<(&str, &str, i32)> = (0..5)
+                    .map(|j| ("file.py", "func", (i * 5 + j) as i32))
+                    .collect();
+                w.write_sample(1, 0, i * 1000, StatusFlags::HAS_GIL, &frames);
+            }
+            for i in 20..30u64 {
+                w.write_sample(
+                    1,
+                    0,
+                    i * 1000,
+                    StatusFlags::ON_CPU,
+                    &[("file.py", "func", 999)],
+                );
+            }
+            w.finish().unwrap();
+        }
+
+        let file_data = file_buf.into_inner();
+
+        let temp_dir = std::env::temp_dir();
+        let ref_path = temp_dir.join(format!("test_boundary_ref_{}.bin", std::process::id()));
+        std::fs::write(&ref_path, &file_data).unwrap();
+        let ref_reader = ProfileReader::open(&ref_path).unwrap();
+        let mut ref_cursor = ref_reader.samples();
+        let mut ref_samples = Vec::new();
+        while let Some(Ok(sample)) = ref_cursor.next() {
+            ref_samples.push(sample.to_owned());
+        }
+
+        let header = ref_reader.header();
+        let sample_data_size = ref_reader.stats().sample_data_size;
+        let header_size = super::HEADER_SIZE;
+        let raw_samples = &file_data[header_size..header_size + sample_data_size];
+
+        // WHEN
+        let trickle = TrickleReader::new(raw_samples.to_vec(), 7);
+        let mut trickle_cursor = SampleCursor {
+            core: IteratorCore {
+                start_timestamp: header.start_timestamp_us,
+                needs_swap: false,
+                stream_buf: StreamBuffer::new(Some(Box::new(trickle)), 64, 7),
+                init_error: None,
+                thread_states: FxHashMap::default(),
+                decode_out: Vec::new(),
+            },
+        };
+
+        let mut trickle_samples = Vec::new();
+        while let Some(Ok(sample)) = trickle_cursor.next() {
+            trickle_samples.push(sample.to_owned());
+        }
+
+        // THEN
+        assert_eq!(
+            trickle_samples.len(),
+            ref_samples.len(),
+            "sample count mismatch: trickle={} ref={}",
+            trickle_samples.len(),
+            ref_samples.len()
+        );
+        for (i, (t, r)) in trickle_samples.iter().zip(ref_samples.iter()).enumerate() {
+            assert_eq!(t, r, "sample {i} differs");
+        }
+
+        std::fs::remove_file(&ref_path).ok();
     }
 }
