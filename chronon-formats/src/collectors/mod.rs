@@ -17,13 +17,16 @@ use chronon_unwind::types::FrameList;
 /// Trait for collecting profiling samples and producing output.
 pub trait Collector {
     /// Collect a single sample with thread status.
+    ///
+    /// # Errors
+    /// Returns an I/O error if writing sample data fails.
     fn collect(
         &mut self,
         thread_id: u64,
         timestamp_us: u64,
         frame_list: &FrameList,
         status: ThreadStatus,
-    );
+    ) -> std::io::Result<()>;
 
     /// Finalize and write output.
     ///

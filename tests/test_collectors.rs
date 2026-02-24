@@ -117,7 +117,9 @@ fn collect_n_samples<C: Collector>(
     status: ThreadStatus,
 ) {
     for i in 0..n {
-        collector.collect(thread_id, 1_000_000 + i * 1000, frame_list, status);
+        collector
+            .collect(thread_id, 1_000_000 + i * 1000, frame_list, status)
+            .unwrap();
     }
 }
 
@@ -136,12 +138,14 @@ mod flamegraph_collector {
         ];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -185,18 +189,22 @@ mod flamegraph_collector {
 
         // WHEN
         for i in 0..10 {
-            collector.collect(
-                1,
-                1_000_000 + i * 2000,
-                &make_frame_list(&frames1),
-                ThreadStatus::empty(),
-            );
-            collector.collect(
-                2,
-                1_000_000 + i * 2000 + 1000,
-                &make_frame_list(&frames2),
-                ThreadStatus::empty(),
-            );
+            collector
+                .collect(
+                    1,
+                    1_000_000 + i * 2000,
+                    &make_frame_list(&frames1),
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
+            collector
+                .collect(
+                    2,
+                    1_000_000 + i * 2000 + 1000,
+                    &make_frame_list(&frames2),
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
         }
         Box::new(collector)
             .finish(&output_path)
@@ -227,7 +235,9 @@ mod flamegraph_collector {
         let frame_list = make_chain_frame_list(fresh, cached, 0);
 
         // WHEN
-        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -254,7 +264,9 @@ mod flamegraph_collector {
         let frame_list = make_chain_frame_list(fresh, cached, 1);
 
         // WHEN
-        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -304,12 +316,14 @@ mod flamegraph_collector {
             .collect();
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -330,12 +344,14 @@ mod flamegraph_collector {
         let frames = vec![make_frame("only_func", "only.py", 1)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -354,12 +370,14 @@ mod flamegraph_collector {
         let frames = vec![frame];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -385,7 +403,9 @@ mod flamegraph_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -414,7 +434,9 @@ mod flamegraph_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -439,7 +461,9 @@ mod flamegraph_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -466,7 +490,9 @@ mod flamegraph_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -498,7 +524,9 @@ mod flamegraph_collector {
 
             // WHEN
             for i in 0..50 {
-                collector.collect(1, 1_000_000 + i * 1000, &frame_list, ThreadStatus::empty());
+                collector
+                    .collect(1, 1_000_000 + i * 1000, &frame_list, ThreadStatus::empty())
+                    .unwrap();
             }
             assert_eq!(collector.sample_count(), 50);
             Box::new(collector)
@@ -524,7 +552,9 @@ mod flamegraph_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
 
             // THEN
             assert_eq!(
@@ -551,7 +581,9 @@ mod flamegraph_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -582,12 +614,14 @@ mod binary_collector {
         let frames = vec![make_frame("compressed", "test.py", 42)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -607,12 +641,14 @@ mod binary_collector {
         let frames = vec![make_frame("plain", "test.py", 42)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -631,12 +667,14 @@ mod binary_collector {
         let frames = vec![make_frame("my_func", "test.py", 42)];
 
         // WHEN
-        collector.collect(
-            12345,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                12345,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -668,18 +706,22 @@ mod binary_collector {
 
         // WHEN
         for i in 0..10u64 {
-            collector.collect(
-                100,
-                1_000_000 + i * 2000,
-                &make_frame_list(&frames1),
-                ThreadStatus::empty(),
-            );
-            collector.collect(
-                200,
-                1_000_000 + i * 2000 + 1000,
-                &make_frame_list(&frames2),
-                ThreadStatus::empty(),
-            );
+            collector
+                .collect(
+                    100,
+                    1_000_000 + i * 2000,
+                    &make_frame_list(&frames1),
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
+            collector
+                .collect(
+                    200,
+                    1_000_000 + i * 2000 + 1000,
+                    &make_frame_list(&frames2),
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
         }
         Box::new(collector)
             .finish(&output_path)
@@ -711,12 +753,14 @@ mod binary_collector {
         ];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -756,12 +800,14 @@ mod binary_collector {
         ];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_chain_frame_list(fresh, cached, 0),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_chain_frame_list(fresh, cached, 0),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -819,12 +865,14 @@ mod binary_collector {
         let frames = vec![make_frame("函数名", "/путь/к/файл.py", 42)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -851,12 +899,14 @@ mod binary_collector {
         let frames = vec![make_frame("func", "test.py", 0)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -880,12 +930,14 @@ mod binary_collector {
         let frames = vec![make_frame("func", "test.py", -1)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -915,7 +967,9 @@ mod binary_collector {
         let frame_list = make_chain_frame_list(fresh, cached, 1);
 
         // WHEN
-        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -975,7 +1029,9 @@ mod binary_collector {
 
         // WHEN
         for (i, &status) in statuses.iter().enumerate() {
-            collector.collect(1, 1_000_000 + i as u64 * 1000, &frame_list, status);
+            collector
+                .collect(1, 1_000_000 + i as u64 * 1000, &frame_list, status)
+                .unwrap();
         }
         Box::new(collector)
             .finish(&output_path)
@@ -1027,7 +1083,9 @@ mod binary_collector {
                 ThreadStatus::HAS_GIL
             };
             expected_flags.push(status);
-            collector.collect(1, 1_000_000 + i * 1000, &frame_list, status);
+            collector
+                .collect(1, 1_000_000 + i * 1000, &frame_list, status)
+                .unwrap();
         }
         Box::new(collector)
             .finish(&output_path)
@@ -1072,7 +1130,9 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -1120,7 +1180,9 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -1163,7 +1225,9 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -1207,7 +1271,9 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -1248,7 +1314,9 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -1279,7 +1347,9 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -1310,7 +1380,9 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -1353,7 +1425,9 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -1385,7 +1459,9 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -1425,7 +1501,9 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -1478,7 +1556,9 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
-            collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
@@ -1511,12 +1591,14 @@ mod gecko_collector {
         let frames = vec![make_frame("test_func", "test.py", 42)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -1540,12 +1622,14 @@ mod gecko_collector {
         let frames = vec![make_frame("func", "test.py", 1)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -1584,12 +1668,14 @@ mod gecko_collector {
         let frames = vec![make_frame("func", "test.py", 1)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -1641,9 +1727,15 @@ mod gecko_collector {
         let frame_list = make_frame_list(&frames);
 
         // WHEN
-        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::HAS_GIL);
-        collector.collect(1, 2_000_000, &frame_list, ThreadStatus::empty());
-        collector.collect(1, 3_000_000, &frame_list, ThreadStatus::HAS_GIL);
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        collector
+            .collect(1, 2_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(1, 3_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -1665,8 +1757,12 @@ mod gecko_collector {
         let frame_list = make_frame_list(&frames);
 
         // WHEN
-        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::ON_CPU);
-        collector.collect(1, 2_000_000, &frame_list, ThreadStatus::empty());
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::ON_CPU)
+            .unwrap();
+        collector
+            .collect(1, 2_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -1688,8 +1784,12 @@ mod gecko_collector {
         let frame_list = make_frame_list(&frames);
 
         // WHEN
-        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty());
-        collector.collect(1, 2_000_000, &frame_list, ThreadStatus::HAS_EXCEPTION);
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(1, 2_000_000, &frame_list, ThreadStatus::HAS_EXCEPTION)
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -1718,8 +1818,12 @@ mod gecko_collector {
         let frame_list = make_frame_list(&frames);
 
         // WHEN
-        collector.collect(1, 1_000_000, &frame_list, ThreadStatus::empty()); // Idle
-        collector.collect(1, 2_000_000, &frame_list, ThreadStatus::HAS_GIL); // Active
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap(); // Idle
+        collector
+            .collect(1, 2_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap(); // Active
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -1761,12 +1865,14 @@ mod speedscope_collector {
         let frames = vec![make_frame("test_func", "test.py", 42)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -1792,12 +1898,14 @@ mod speedscope_collector {
         let frames = vec![make_frame("func", "test.py", 1)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -1885,12 +1993,14 @@ mod speedscope_collector {
         let frames = vec![make_frame("func", "test.py", 1)];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_frame_list(&frames),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -1923,22 +2033,28 @@ mod speedscope_collector {
 
         // WHEN
         for i in 0..2u64 {
-            collector.collect(
-                1,
-                1_000_000 + i * sample_interval_us,
-                &list_a,
-                ThreadStatus::empty(),
-            );
+            collector
+                .collect(
+                    1,
+                    1_000_000 + i * sample_interval_us,
+                    &list_a,
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
         }
         for i in 0..3u64 {
-            collector.collect(
-                1,
-                1_002_000 + i * sample_interval_us,
-                &list_b,
-                ThreadStatus::empty(),
-            );
+            collector
+                .collect(
+                    1,
+                    1_002_000 + i * sample_interval_us,
+                    &list_b,
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
         }
-        collector.collect(1, 1_005_000, &list_a, ThreadStatus::empty());
+        collector
+            .collect(1, 1_005_000, &list_a, ThreadStatus::empty())
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -1966,18 +2082,22 @@ mod speedscope_collector {
 
         // WHEN
         for i in 0..5u64 {
-            collector.collect(
-                100,
-                1_000_000 + i * 1000,
-                &make_frame_list(&frames1),
-                ThreadStatus::empty(),
-            );
-            collector.collect(
-                200,
-                1_000_000 + i * 1000,
-                &make_frame_list(&frames2),
-                ThreadStatus::empty(),
-            );
+            collector
+                .collect(
+                    100,
+                    1_000_000 + i * 1000,
+                    &make_frame_list(&frames1),
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
+            collector
+                .collect(
+                    200,
+                    1_000_000 + i * 1000,
+                    &make_frame_list(&frames2),
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
         }
         Box::new(collector)
             .finish(&output_path)
@@ -2001,12 +2121,14 @@ mod speedscope_collector {
         ];
 
         // WHEN
-        collector.collect(
-            1,
-            1_000_000,
-            &make_chain_frame_list(fresh, cached, 0),
-            ThreadStatus::empty(),
-        );
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_chain_frame_list(fresh, cached, 0),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");

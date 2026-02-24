@@ -266,10 +266,11 @@ impl Collector for FlamegraphCollector {
         _timestamp_us: u64,
         frame_list: &FrameList,
         _status: chronon_unwind::python::stack::ThreadStatus,
-    ) {
+    ) -> std::io::Result<()> {
         self.stack_counts
             .record_frame_list(frame_list, self.filter_python_runtime);
         self.sample_count += 1;
+        Ok(())
     }
 
     fn finish(self: Box<Self>, output: &str) -> std::io::Result<()> {

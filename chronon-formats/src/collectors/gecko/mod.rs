@@ -119,7 +119,6 @@ pub struct GeckoCollector {
     pid: i32,
     options: GeckoOptions,
     filter_python_runtime: bool,
-    write_error: Option<io::Error>,
 }
 
 impl GeckoCollector {
@@ -168,13 +167,7 @@ impl GeckoCollector {
             pid,
             options,
             filter_python_runtime: false,
-            write_error: None,
         })
-    }
-
-    #[inline]
-    fn set_error_once(&mut self, err: io::Error) {
-        self.write_error.get_or_insert(err);
     }
 
     #[inline]
@@ -253,11 +246,11 @@ impl GeckoCollector {
         time_ms: f64,
         frame_list: &FrameList,
         status: ThreadStatus,
-    ) {
+    ) -> io::Result<()> {
         self.track_thread_status(tid, status, time_ms);
 
         if self.should_skip_sample(status) {
-            return;
+            return Ok(());
         }
 
         let mut frame_data = std::mem::take(&mut self.frame_data_buf);
@@ -272,14 +265,12 @@ impl GeckoCollector {
 
         let write_result = self.write_sample_record(tid, time_ms, stack_idx);
         self.frame_data_buf = frame_data;
+        write_result?;
 
-        if let Err(err) = write_result {
-            self.set_error_once(err);
-            return;
-        }
         // The thread was just inserted via entry() above, so this cannot fail.
         self.threads.get_mut(&tid).unwrap().sample_len += 1;
         self.sample_count += 1;
+        Ok(())
     }
 
     #[inline]
@@ -726,15 +717,11 @@ impl Collector for GeckoCollector {
         timestamp_us: u64,
         frame_list: &FrameList,
         status: ThreadStatus,
-    ) {
-        if self.write_error.is_some() {
-            return;
-        }
-
+    ) -> io::Result<()> {
         // Microsecond timestamp converted to millisecond f64 for Gecko format
         let time_ms = timestamp_us as f64 / 1000.0 - self.start_time_ms;
         self.last_sample_time_ms = time_ms;
-        self.process_and_add_sample(thread_id, time_ms, frame_list, status);
+        self.process_and_add_sample(thread_id, time_ms, frame_list, status)
     }
 
     fn finish(self: Box<Self>, output: &str) -> std::io::Result<()> {
@@ -745,14 +732,7 @@ impl Collector for GeckoCollector {
         }
 
         this.finalize_markers();
-        if let Err(err) = this.spool_writer.flush() {
-            this.set_error_once(err);
-        }
-
-        if let Some(err) = this.write_error.take() {
-            remove_file_quiet(&this.output_path);
-            return Err(err);
-        }
+        this.spool_writer.flush()?;
 
         if this.sample_count == 0 {
             eprintln!("Warning: No samples collected, not writing profile");

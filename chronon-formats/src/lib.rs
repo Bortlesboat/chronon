@@ -40,7 +40,7 @@
 //!                 timestamp_us,
 //!                 &thread.stack,
 //!                 thread.status,
-//!             );
+//!             )?;
 //!         }
 //!     }
 //!     std::thread::sleep(std::time::Duration::from_millis(10));

@@ -1136,7 +1136,7 @@ fn sample_loop(
 
         let result = unwinder.for_each_thread_stack(|thread_id, frame_list, status| {
             if !frame_list.is_empty() {
-                collector.collect(thread_id, current_timestamp_us, frame_list, status);
+                collector.collect(thread_id, current_timestamp_us, frame_list, status)?;
             }
             Ok(())
         });

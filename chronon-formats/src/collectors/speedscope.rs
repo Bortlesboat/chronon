@@ -103,7 +103,6 @@ pub struct SpeedscopeCollector {
     sample_interval_us: u64,
     sample_count: u64,
     sample_buf: Vec<u32>,
-    write_error: Option<io::Error>,
     filter_python_runtime: bool,
 }
 
@@ -135,7 +134,6 @@ impl SpeedscopeCollector {
             },
             sample_count: 0,
             sample_buf: Vec::with_capacity(64),
-            write_error: None,
             filter_python_runtime: false,
         })
     }
@@ -145,11 +143,6 @@ impl SpeedscopeCollector {
     pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
         self.filter_python_runtime = filter;
         self
-    }
-
-    #[inline]
-    fn set_error_once(&mut self, err: io::Error) {
-        self.write_error.get_or_insert(err);
     }
 
     #[inline]
@@ -171,7 +164,7 @@ impl SpeedscopeCollector {
     }
 
     #[inline]
-    fn flush_pending_runs(&mut self) {
+    fn flush_pending_runs(&mut self) -> io::Result<()> {
         let mut pending = Vec::new();
         for (&thread_id, profile) in &mut self.profiles {
             if let Some((stack, weight_us)) = profile.take_pending() {
@@ -180,11 +173,9 @@ impl SpeedscopeCollector {
         }
 
         for (thread_id, stack, weight_us) in pending {
-            if let Err(err) = self.write_run_record(thread_id, weight_us, &stack) {
-                self.set_error_once(err);
-                break;
-            }
+            self.write_run_record(thread_id, weight_us, &stack)?;
         }
+        Ok(())
     }
 
     /// Get or create a frame index for a Python frame.
@@ -460,14 +451,14 @@ impl Collector for SpeedscopeCollector {
         _timestamp_us: u64,
         frame_list: &FrameList,
         _status: chronon_unwind::python::stack::ThreadStatus,
-    ) {
-        if self.write_error.is_some() || frame_list.is_empty() {
-            return;
+    ) -> io::Result<()> {
+        if frame_list.is_empty() {
+            return Ok(());
         }
 
         let stack_hash = self.process_frame_list(frame_list);
         if self.sample_buf.is_empty() {
-            return;
+            return Ok(());
         }
 
         let profile = self
@@ -478,36 +469,27 @@ impl Collector for SpeedscopeCollector {
         if let Some((stack, weight_us)) =
             profile.push_sample(&self.sample_buf, stack_hash, self.sample_interval_us)
         {
-            if let Err(err) = self.write_run_record(thread_id, weight_us, &stack) {
-                self.set_error_once(err);
-                return;
-            }
+            self.write_run_record(thread_id, weight_us, &stack)?;
         }
 
         self.sample_count += 1;
+        Ok(())
     }
 
     fn finish(self: Box<Self>, output: &str) -> io::Result<()> {
         let mut this = *self;
 
-        this.flush_pending_runs();
-        if let Err(err) = this.spool_writer.flush() {
-            this.set_error_once(err);
-        }
+        this.flush_pending_runs()?;
+        this.spool_writer.flush()?;
 
         let Self {
             spool_writer,
-            write_error,
             output_path,
             sample_count,
             frames,
             profiles,
             ..
         } = this;
-
-        if let Some(err) = write_error {
-            return Err(err);
-        }
 
         if sample_count == 0 {
             eprintln!("Warning: No samples collected, not writing profile");

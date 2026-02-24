@@ -73,7 +73,7 @@ impl Collector for BinaryCollector {
         timestamp_us: u64,
         frame_list: &FrameList,
         status: chronon_unwind::python::stack::ThreadStatus,
-    ) {
+    ) -> std::io::Result<()> {
         write_frame_list(
             &mut self.writer,
             thread_id,
@@ -83,6 +83,7 @@ impl Collector for BinaryCollector {
             self.filter_python_runtime,
         );
         self.sample_count += 1;
+        Ok(())
     }
 
     fn finish(self: Box<Self>, _output: &str) -> std::io::Result<()> {
