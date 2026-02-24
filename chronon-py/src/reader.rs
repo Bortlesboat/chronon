@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::path::PathBuf;
 
+use chronon_formats::collectors::binary_format::LendingIterator;
+
 use crate::error::binary_err_to_py;
 
 const SAMPLE_HAS_GIL: u8 = 1 << 0;
@@ -527,47 +529,47 @@ fn status_bits(flags: chronon_formats::collectors::binary_format::StatusFlags) -
 pub fn read_profile(path: PathBuf) -> PyResult<Profile> {
     let reader = chronon_formats::collectors::binary_format::ProfileReader::open(path)
         .map_err(|e| binary_err_to_py(&e))?;
-    let rust_profile = reader.read_profile().map_err(|e| binary_err_to_py(&e))?;
 
-    let samples_data: Vec<Sample> = rust_profile
-        .samples
-        .iter()
-        .map(|s| -> PyResult<Sample> {
-            let frames_data: Vec<Frame> = s
-                .frames
-                .iter()
-                .map(|&idx| {
-                    let rf = rust_profile.resolve_frame(idx).ok_or_else(|| {
-                        PyIOError::new_err(format!(
-                            "Invalid frame index {idx} in sample for thread {}",
-                            s.thread_id
-                        ))
-                    })?;
-                    Ok(Frame {
-                        file: rf.file_name,
-                        function: rf.func_name,
-                        line: rf.lineno,
-                        end_line: opt_pos(rf.end_lineno),
-                        column: opt_pos(rf.column),
-                        end_column: opt_pos(rf.end_column),
-                        opcode: rf.opcode,
-                    })
-                })
-                .collect::<PyResult<Vec<_>>>()?;
-
-            Ok(Sample {
-                thread_id: s.thread_id,
-                timestamp_us: s.timestamp_us,
-                status_bits: status_bits(s.status),
-                frames_data,
-            })
-        })
-        .collect::<PyResult<Vec<_>>>()?;
+    let mut samples_data = Vec::new();
+    let mut cursor = reader.samples();
+    while let Some(result) = cursor.next() {
+        let s = result.map_err(|e| binary_err_to_py(&e))?;
+        let mut frames_data = Vec::with_capacity(s.frames.len());
+        for &idx in s.frames {
+            let frame = reader.get_frame(idx).ok_or_else(|| {
+                PyIOError::new_err(format!(
+                    "Invalid frame index {idx} in sample for thread {}",
+                    s.thread_id
+                ))
+            })?;
+            frames_data.push(Frame {
+                file: reader
+                    .get_string(frame.file_name_idx)
+                    .unwrap_or("<?>")
+                    .to_owned(),
+                function: reader
+                    .get_string(frame.func_name_idx)
+                    .unwrap_or("<?>")
+                    .to_owned(),
+                line: frame.lineno,
+                end_line: opt_pos(frame.end_lineno),
+                column: opt_pos(frame.column),
+                end_column: opt_pos(frame.end_column),
+                opcode: frame.opcode,
+            });
+        }
+        samples_data.push(Sample {
+            thread_id: s.thread_id,
+            timestamp_us: s.timestamp_us,
+            status_bits: status_bits(s.status),
+            frames_data,
+        });
+    }
 
     Ok(Profile {
-        python_version: rust_profile.python_version,
-        start_timestamp_us: rust_profile.start_timestamp_us,
-        sample_interval_us: rust_profile.sample_interval_us,
+        python_version: reader.python_version(),
+        start_timestamp_us: reader.start_timestamp(),
+        sample_interval_us: reader.sample_interval(),
         sample_count: samples_data.len(),
         samples_data,
     })
