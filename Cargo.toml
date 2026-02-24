@@ -53,7 +53,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-error = "0.2"
 colored = "2.1"
 once_cell = "1.19"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "wrap_help", "suggestions", "error-context"] }
 ctrlc = "3.4"
 bytemuck = { version = "1.14", features = ["derive"] }
 rustc-hash = "2.1"
