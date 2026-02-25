@@ -4,6 +4,7 @@ mod binary;
 mod flamegraph;
 pub mod gecko;
 mod speedscope;
+pub(crate) mod stacks;
 pub mod utils;
 
 pub use binary::BinaryCollector;
