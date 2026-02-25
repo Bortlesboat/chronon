@@ -2,6 +2,7 @@
 //!
 //! Provides a unified interface for all CLI commands with shared utilities.
 
+pub mod collector_factory;
 pub mod commands;
 pub mod formatter;
 #[cfg(feature = "native")]
@@ -295,7 +296,7 @@ pub enum CoreLibMethod {
     NtFile,
 }
 
-#[derive(Clone, ValueEnum, Default)]
+#[derive(Clone, Copy, ValueEnum, Default)]
 pub enum OutputFormat {
     /// Flamegraph SVG output
     #[default]
@@ -326,6 +327,16 @@ impl OutputFormat {
             OutputFormat::Binary => "binary",
             OutputFormat::Gecko => "gecko",
             OutputFormat::Speedscope => "speedscope",
+        }
+    }
+
+    /// Returns a human-readable description of the format.
+    pub fn label(&self) -> &'static str {
+        match self {
+            OutputFormat::Flamegraph => "flamegraph SVG",
+            OutputFormat::Binary => "binary profile",
+            OutputFormat::Gecko => "Firefox Profiler JSON",
+            OutputFormat::Speedscope => "speedscope JSON",
         }
     }
 }

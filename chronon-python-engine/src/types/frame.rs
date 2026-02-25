@@ -46,13 +46,13 @@ impl FrameInfo {
 
     #[must_use]
     pub fn new(
-        file_name: String,
+        file_name: &str,
         location: LocationInfo,
-        func_name: String,
+        func_name: &str,
         opcode: Option<u8>,
         is_entry: bool,
     ) -> Self {
-        let basename_start = Self::compute_basename_start(&file_name);
+        let basename_start = Self::compute_basename_start(file_name);
         Self {
             file_name: file_name.into(),
             location,
@@ -144,9 +144,9 @@ mod tests {
     fn test_basename_with_directory() {
         // GIVEN
         let frame = FrameInfo::new(
-            "/path/to/file.py".to_string(),
+            "/path/to/file.py",
             LocationInfo::default(),
-            "func".to_string(),
+            "func",
             None,
             false,
         );
@@ -158,13 +158,7 @@ mod tests {
     #[test]
     fn test_basename_without_directory() {
         // GIVEN
-        let frame = FrameInfo::new(
-            "file.py".to_string(),
-            LocationInfo::default(),
-            "func".to_string(),
-            None,
-            false,
-        );
+        let frame = FrameInfo::new("file.py", LocationInfo::default(), "func", None, false);
 
         // WHEN / THEN
         assert_eq!(frame.basename(), "file.py");
@@ -174,9 +168,9 @@ mod tests {
     fn test_is_func_match() {
         // GIVEN
         let frame = FrameInfo::new(
-            "test.py".to_string(),
+            "test.py",
             LocationInfo::default(),
-            "my_function".to_string(),
+            "my_function",
             None,
             false,
         );
@@ -195,13 +189,7 @@ mod tests {
         assert!(frame.is_synthetic());
 
         // GIVEN
-        let regular = FrameInfo::new(
-            "test.py".to_string(),
-            LocationInfo::default(),
-            "func".to_string(),
-            None,
-            false,
-        );
+        let regular = FrameInfo::new("test.py", LocationInfo::default(), "func", None, false);
 
         // WHEN / THEN
         assert!(!regular.is_synthetic());

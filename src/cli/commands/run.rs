@@ -21,10 +21,8 @@ use chronon_formats::output::format_sample_rate;
 
 use crate::cli::output::{fatal, fatal_error, symbols};
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder, UninitUnwinder};
-use crate::cli::{OutputFormat, ProfileMode, PythonVersion};
-use chronon_formats::collectors::{
-    BinaryCollector, Collector, FlamegraphCollector, GeckoCollector, SpeedscopeCollector,
-};
+use crate::cli::{collector_factory, OutputFormat, ProfileMode};
+use chronon_formats::collectors::Collector;
 
 use crate::subprocess_tracker;
 
@@ -105,58 +103,6 @@ fn create_unwinder_config(mode: chronon::ProfilingMode, opts: &RunOptions) -> Un
             collect_stats: true,
             ..Default::default()
         },
-    }
-}
-
-fn create_collector(
-    format: &OutputFormat,
-    output: &str,
-    pid: i32,
-    python_version: PythonVersion,
-    start_timestamp_us: u64,
-    sample_interval_us: u64,
-    opts: &RunOptions,
-) -> Box<dyn Collector> {
-    let filter_runtime = !opts.profiling.show_python_runtime
-        && (opts.profiling.native || opts.profiling.native_only);
-
-    match format {
-        OutputFormat::Flamegraph => {
-            Box::new(FlamegraphCollector::new(pid).with_filter_python_runtime(filter_runtime))
-        }
-        OutputFormat::Binary => Box::new(
-            BinaryCollector::new(
-                output,
-                python_version.as_tuple(),
-                start_timestamp_us,
-                sample_interval_us,
-                opts.binary_compression,
-            )
-            .unwrap_or_else(|e| fatal_error("Failed to create binary collector", e))
-            .with_filter_python_runtime(filter_runtime),
-        ),
-        OutputFormat::Gecko => {
-            use chronon_formats::collectors::GeckoOptions;
-            let gecko_opts = GeckoOptions {
-                skip_idle: opts.gecko_skip_idle,
-            };
-            Box::new(
-                GeckoCollector::with_options(
-                    output,
-                    pid,
-                    start_timestamp_us,
-                    sample_interval_us,
-                    gecko_opts,
-                )
-                .unwrap_or_else(|e| fatal_error("Failed to create gecko collector", e))
-                .with_filter_python_runtime(filter_runtime),
-            )
-        }
-        OutputFormat::Speedscope => Box::new(
-            SpeedscopeCollector::new(output, start_timestamp_us, sample_interval_us)
-                .unwrap_or_else(|e| fatal_error("Failed to create speedscope collector", e))
-                .with_filter_python_runtime(filter_runtime),
-        ),
     }
 }
 
@@ -1342,15 +1288,16 @@ fn run_profiling_loop(
         0
     };
 
-    let mut collector = create_collector(
-        &session.config.format,
-        &session.config.output,
+    let mut collector = collector_factory::build_run_collector(
+        session.config.format,
         session.pid,
+        &session.config.output,
         unwinder.python_version().into(),
         start_timestamp_us,
         sample_interval_us,
         &session.config.opts,
-    );
+    )
+    .unwrap_or_else(|err| fatal(err));
 
     let end_duration = if session.config.duration > 0 {
         Some(Duration::from_secs(session.config.duration))

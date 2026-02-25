@@ -539,9 +539,9 @@ mod tests {
 
     fn make_frame(name: &str) -> FrameInfo {
         FrameInfo::new(
-            "test.py".to_string(),
+            "test.py",
             LocationInfo::default(),
-            name.to_string(),
+            name,
             None,
             false, // is_entry
         )

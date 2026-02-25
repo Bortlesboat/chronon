@@ -574,14 +574,14 @@ mod tests {
     /// Helper to create a test `FrameInfo`.
     fn make_frame(func: &str, file: &str, line: i32) -> FrameInfo {
         FrameInfo::new(
-            file.to_string(),
+            file,
             LocationInfo {
                 lineno: line,
                 end_lineno: line,
                 column: 0,
                 end_column: 0,
             },
-            func.to_string(),
+            func,
             None,
             false,
         )

@@ -32,14 +32,14 @@ fn read_json_file(path: &str) -> serde_json::Value {
 /// Create a test `FrameInfo` with the given parameters.
 fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
     FrameInfo::new(
-        file.to_string(),
+        file,
         LocationInfo {
             lineno,
             end_lineno: lineno,
             column: 0,
             end_column: 0,
         },
-        func.to_string(),
+        func,
         None,
         false,
     )
