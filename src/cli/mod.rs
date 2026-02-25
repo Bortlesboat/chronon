@@ -329,6 +329,8 @@ pub enum OutputFormat {
     Gecko,
     /// Speedscope JSON format (<https://www.speedscope.app>/)
     Speedscope,
+    /// Collapsed/folded stack format (for FlameGraph tools)
+    Stackcollapse,
 }
 
 impl OutputFormat {
@@ -339,6 +341,7 @@ impl OutputFormat {
             OutputFormat::Binary => "profile.bin",
             OutputFormat::Gecko => "profile.gecko.json",
             OutputFormat::Speedscope => "profile.speedscope.json",
+            OutputFormat::Stackcollapse => "profile.folded",
         }
     }
 
@@ -349,6 +352,7 @@ impl OutputFormat {
             OutputFormat::Binary => "binary",
             OutputFormat::Gecko => "gecko",
             OutputFormat::Speedscope => "speedscope",
+            OutputFormat::Stackcollapse => "stackcollapse",
         }
     }
 
@@ -359,6 +363,7 @@ impl OutputFormat {
             OutputFormat::Binary => "binary profile",
             OutputFormat::Gecko => "Firefox Profiler JSON",
             OutputFormat::Speedscope => "speedscope JSON",
+            OutputFormat::Stackcollapse => "collapsed stacks",
         }
     }
 }
@@ -372,6 +377,8 @@ pub enum ReplayOutputFormat {
     Gecko,
     /// Speedscope JSON format (<https://www.speedscope.app>/)
     Speedscope,
+    /// Collapsed/folded stack format (for FlameGraph tools)
+    Stackcollapse,
 }
 
 impl ReplayOutputFormat {
@@ -381,6 +388,7 @@ impl ReplayOutputFormat {
             Self::Flamegraph => OutputFormat::Flamegraph,
             Self::Gecko => OutputFormat::Gecko,
             Self::Speedscope => OutputFormat::Speedscope,
+            Self::Stackcollapse => OutputFormat::Stackcollapse,
         }
     }
 }

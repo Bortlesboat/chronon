@@ -1,0 +1,99 @@
+//! Stack-collapse collector - produces the classic folded/collapsed stack format.
+//!
+//! Output is one line per unique stack, with semicolon-separated frames
+//! followed by a space and the sample count:
+//!
+//! ```text
+//! func_a (a.py:1);func_b (b.py:2) 42
+//! func_c (c.py:3) 7
+//! ```
+//!
+//! This is the standard input format for Brendan Gregg's FlameGraph tools
+//! and many other profiling visualization tools.
+
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+
+use chronon_unwind::types::FrameList;
+
+use super::stacks::PointerHashedCounts;
+use super::Collector;
+
+/// Collector that writes collapsed/folded stack traces as plain text.
+pub struct StackCollapseCollector {
+    stack_counts: PointerHashedCounts,
+    sample_count: u64,
+    filter_python_runtime: bool,
+}
+
+impl Default for StackCollapseCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StackCollapseCollector {
+    /// Create a new stack-collapse collector.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            stack_counts: PointerHashedCounts::new(),
+            sample_count: 0,
+            filter_python_runtime: false,
+        }
+    }
+
+    /// Set whether to filter Python runtime frames.
+    #[must_use]
+    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
+        self.filter_python_runtime = filter;
+        self
+    }
+}
+
+impl Collector for StackCollapseCollector {
+    fn collect(
+        &mut self,
+        _thread_id: u64,
+        _timestamp_us: u64,
+        frame_list: &FrameList,
+        _status: chronon_unwind::python::stack::ThreadStatus,
+    ) -> io::Result<()> {
+        self.stack_counts
+            .record_frame_list(frame_list, self.filter_python_runtime);
+        self.sample_count += 1;
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>, output: &str) -> io::Result<()> {
+        if self.stack_counts.is_empty() {
+            return Ok(());
+        }
+
+        let final_counts = self.stack_counts.into_collapsed_counts();
+
+        let mut lines: Vec<(&str, u64)> = final_counts
+            .iter()
+            .map(|(stack, &count)| (stack.as_str(), count))
+            .collect();
+        lines.sort_unstable_by_key(|(stack, _)| *stack);
+
+        let file = File::create(output)?;
+        let mut writer = BufWriter::new(file);
+        let mut itoa_buf = itoa::Buffer::new();
+
+        for (stack, count) in lines {
+            writer.write_all(stack.as_bytes())?;
+            writer.write_all(b" ")?;
+            writer.write_all(itoa_buf.format(count).as_bytes())?;
+            writer.write_all(b"\n")?;
+        }
+
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn sample_count(&self) -> u64 {
+        self.sample_count
+    }
+}

@@ -4,6 +4,7 @@ mod binary;
 mod flamegraph;
 pub mod gecko;
 mod speedscope;
+mod stackcollapse;
 pub(crate) mod stacks;
 pub mod utils;
 
@@ -11,6 +12,7 @@ pub use binary::BinaryCollector;
 pub use flamegraph::FlamegraphCollector;
 pub use gecko::{GeckoCollector, GeckoOptions};
 pub use speedscope::SpeedscopeCollector;
+pub use stackcollapse::StackCollapseCollector;
 
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::FrameList;

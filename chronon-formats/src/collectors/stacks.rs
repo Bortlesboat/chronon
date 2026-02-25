@@ -72,6 +72,17 @@ impl FrameData {
     }
 }
 
+/// Two-phase stack aggregation optimised for the hot sampling path.
+///
+/// During collection, stacks are keyed by a hash of their `Rc` pointer
+/// addresses (not string content), making the common case — re-seeing an
+/// identical stack — an O(1) lookup with no string formatting at all.
+/// Yes, we hash pointers. No, we are not sorry.
+///
+/// Because distinct `Rc` allocations can carry identical string content,
+/// the pointer-hash is *not* a correctness invariant: [`into_collapsed_counts`]
+/// performs a final string-keyed merge that sums any entries whose rendered
+/// output is identical, so no samples are lost.
 pub(crate) struct PointerHashedCounts {
     stacks: FxHashMap<u64, (Vec<FrameData>, u64)>,
     hash_buf: u64,
@@ -92,6 +103,12 @@ impl PointerHashedCounts {
         self.hash_buf = self.hash_buf.wrapping_mul(FNV_PRIME);
         self.hash_buf ^= value;
     }
+
+    // Hash by Rc pointer identity, not string content. You will not catch
+    // me formatting strings in a sampling loop. Two distinct Rc's with the
+    // same text will land in different buckets here, but that's fine:
+    // into_collapsed_counts() merges by rendered string so nothing is lost.
+    // See test_into_collapsed_counts_sums_on_string_collision.
 
     #[inline]
     fn hash_python_frame(&mut self, f: &FrameInfo) {
@@ -151,7 +168,11 @@ impl PointerHashedCounts {
     }
 
     #[inline]
-    pub(crate) fn record_frame_list(&mut self, frame_list: &FrameList, filter_python_runtime: bool) {
+    pub(crate) fn record_frame_list(
+        &mut self,
+        frame_list: &FrameList,
+        filter_python_runtime: bool,
+    ) {
         if frame_list.is_empty() {
             return;
         }
@@ -222,10 +243,164 @@ impl PointerHashedCounts {
                 }
                 frame.write_collapsed(&mut buf);
             }
-            result.insert(buf.clone(), count);
+            *result.entry(buf.clone()).or_insert(0) += count;
             buf.clear();
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chronon_unwind::types::{FrameInfo, LocationInfo};
+
+    fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
+        FrameInfo::new(
+            file,
+            LocationInfo {
+                lineno,
+                end_lineno: lineno,
+                column: 0,
+                end_column: 0,
+            },
+            func,
+            None,
+            false,
+        )
+    }
+
+    fn make_frame_list(frames: &[FrameInfo]) -> chronon_unwind::types::FrameList {
+        chronon_unwind::types::FrameList::owned(frames.to_vec())
+    }
+
+    #[test]
+    fn test_new_is_empty() {
+        // GIVEN
+        let counts = PointerHashedCounts::new();
+
+        // WHEN / THEN
+        assert!(counts.is_empty());
+    }
+
+    #[test]
+    fn test_record_single_frame_list() {
+        // GIVEN
+        let mut counts = PointerHashedCounts::new();
+        let frames = vec![make_frame("func_a", "a.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        counts.record_frame_list(&frame_list, false);
+
+        // THEN
+        assert!(!counts.is_empty());
+        let collapsed = counts.into_collapsed_counts();
+        assert_eq!(collapsed.len(), 1);
+        let (stack, &count) = collapsed.iter().next().unwrap();
+        assert_eq!(count, 1);
+        assert!(stack.contains("func_a"));
+    }
+
+    #[test]
+    fn test_identical_stacks_aggregate() {
+        // GIVEN
+        let mut counts = PointerHashedCounts::new();
+        let frames = vec![make_frame("func_a", "a.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        for _ in 0..50 {
+            counts.record_frame_list(&frame_list, false);
+        }
+
+        // THEN
+        let collapsed = counts.into_collapsed_counts();
+        assert_eq!(collapsed.len(), 1);
+        let &count = collapsed.values().next().unwrap();
+        assert_eq!(count, 50);
+    }
+
+    #[test]
+    fn test_distinct_stacks_separate() {
+        // GIVEN
+        let mut counts = PointerHashedCounts::new();
+        let frames_a = vec![make_frame("func_a", "a.py", 1)];
+        let frames_b = vec![make_frame("func_b", "b.py", 2)];
+
+        // WHEN
+        counts.record_frame_list(&make_frame_list(&frames_a), false);
+        counts.record_frame_list(&make_frame_list(&frames_b), false);
+
+        // THEN
+        let collapsed = counts.into_collapsed_counts();
+        assert_eq!(collapsed.len(), 2);
+        for &count in collapsed.values() {
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn test_collapsed_format_semicolons() {
+        // GIVEN
+        let mut counts = PointerHashedCounts::new();
+        let frames = vec![
+            make_frame("outer", "outer.py", 1),
+            make_frame("middle", "middle.py", 2),
+            make_frame("inner", "inner.py", 3),
+        ];
+
+        // WHEN
+        counts.record_frame_list(&make_frame_list(&frames), false);
+
+        // THEN
+        let collapsed = counts.into_collapsed_counts();
+        let stack = collapsed.keys().next().unwrap();
+        let semicolons = stack.chars().filter(|&c| c == ';').count();
+        assert_eq!(semicolons, 2, "3 frames should produce 2 semicolons");
+    }
+
+    #[test]
+    fn test_empty_frame_list_ignored() {
+        // GIVEN
+        let mut counts = PointerHashedCounts::new();
+        let frame_list = make_frame_list(&[]);
+
+        // WHEN
+        counts.record_frame_list(&frame_list, false);
+
+        // THEN
+        assert!(counts.is_empty());
+    }
+
+    #[test]
+    fn test_into_collapsed_counts_sums_on_string_collision() {
+        // GIVEN -- two separate FrameList allocations with identical string
+        // content but fresh Rc<str> pointers, so they hash to different
+        // pointer-hash keys but collapse to the same output string.
+        let mut counts = PointerHashedCounts::new();
+        let frames_a = vec![make_frame("func", "f.py", 1)];
+        let frame_list_a = make_frame_list(&frames_a);
+        let frames_b = vec![make_frame("func", "f.py", 1)];
+        let frame_list_b = make_frame_list(&frames_b);
+        assert!(
+            !std::rc::Rc::ptr_eq(&frames_a[0].func_name, &frames_b[0].func_name),
+            "Test requires separate Rc allocations to exercise string collision"
+        );
+
+        // WHEN
+        counts.record_frame_list(&frame_list_a, false);
+        counts.record_frame_list(&frame_list_b, false);
+
+        // THEN
+        let collapsed = counts.into_collapsed_counts();
+        assert_eq!(
+            collapsed.len(),
+            1,
+            "Same string content should collapse to one entry"
+        );
+        let &count = collapsed.values().next().unwrap();
+        assert_eq!(count, 2, "Counts from both pointer-hash entries should sum");
     }
 }

@@ -1,6 +1,6 @@
 use chronon_formats::collectors::{
     BinaryCollector, Collector, FlamegraphCollector, GeckoCollector, GeckoOptions,
-    SpeedscopeCollector,
+    SpeedscopeCollector, StackCollapseCollector,
 };
 
 use crate::cli::commands::run::RunOptions;
@@ -51,6 +51,9 @@ pub fn build_run_collector(
                 .map_err(|e| format!("Failed to create speedscope collector: {e}"))?
                 .with_filter_python_runtime(filter_runtime),
         )),
+        OutputFormat::Stackcollapse => Ok(Box::new(
+            StackCollapseCollector::new().with_filter_python_runtime(filter_runtime),
+        )),
     }
 }
 
@@ -72,6 +75,7 @@ pub fn build_replay_collector(
             SpeedscopeCollector::new(output, start_timestamp_us, sample_interval_us)
                 .map_err(|e| format!("Failed to create speedscope collector: {e}"))?,
         )),
+        OutputFormat::Stackcollapse => Ok(Box::new(StackCollapseCollector::new())),
         OutputFormat::Binary => Err("replay does not support --format binary".to_string()),
     }
 }

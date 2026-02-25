@@ -248,6 +248,34 @@ mod run_output_formats {
     }
 
     #[test]
+    fn test_run_stackcollapse_output() {
+        // GIVEN
+        let (fixture, _stream) = setup_python_with_socket(10);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        // WHEN
+        let output = run_chronon_profile(fixture.pid(), "stackcollapse", &output_path, 1);
+
+        // THEN
+        assert_chronon_success(&output, "Stackcollapse profiling");
+        let content =
+            std::fs::read_to_string(&output_path).expect("Failed to read stackcollapse output");
+        assert!(!content.is_empty(), "Output should not be empty");
+        // Verify collapsed stack format: each line is "frame1;frame2 count"
+        for line in content.lines() {
+            let last_space = line.rfind(' ').unwrap_or_else(|| {
+                panic!("Each line should have 'stack count' format, got: {line}")
+            });
+            let count_str = &line[last_space + 1..];
+            assert!(
+                count_str.parse::<u64>().is_ok(),
+                "Count should be numeric, got: {count_str}"
+            );
+        }
+    }
+
+    #[test]
     fn test_run_speedscope_output() {
         let (fixture, _stream) = setup_python_with_socket(10);
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
