@@ -14,7 +14,7 @@ fn extract_self_trace_path(cli: &Cli) -> Option<&str> {
         Commands::Run { self_trace, .. } | Commands::Benchmark { self_trace, .. } => {
             self_trace.as_deref()
         }
-        Commands::Dump { .. } => None,
+        Commands::Dump { .. } | Commands::Replay { .. } => None,
     }
 }
 
@@ -157,6 +157,12 @@ fn dispatch_command(command: Commands) {
                 },
             },
         ),
+
+        Commands::Replay {
+            input,
+            format,
+            output,
+        } => commands::replay::run(input, format, output),
 
         Commands::Benchmark {
             pid,

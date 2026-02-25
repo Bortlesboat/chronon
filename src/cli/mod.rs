@@ -216,6 +216,28 @@ Examples:
         blocking: bool,
     },
 
+    /// Replay a binary profile into different output formats
+    ///
+    /// Read a .bin profile and convert it to flamegraph SVG, speedscope JSON,
+    /// or Firefox Profiler JSON as if the session were still live.
+    ///
+    /// Examples:
+    ///   chronon replay profile.bin                              # flamegraph SVG
+    ///   chronon replay profile.bin -f speedscope -o out.json    # speedscope JSON
+    #[command(verbatim_doc_comment)]
+    Replay {
+        /// Path to the binary profile file (.bin)
+        input: String,
+
+        /// Output format (default: flamegraph)
+        #[arg(short = 'f', long, value_enum)]
+        format: Option<ReplayOutputFormat>,
+
+        /// Output file path (default depends on format)
+        #[arg(short = 'o', long)]
+        output: Option<String>,
+    },
+
     /// Measure raw sampling throughput
     #[command(
         visible_alias = "b",
@@ -337,6 +359,28 @@ impl OutputFormat {
             OutputFormat::Binary => "binary profile",
             OutputFormat::Gecko => "Firefox Profiler JSON",
             OutputFormat::Speedscope => "speedscope JSON",
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum, Default)]
+pub enum ReplayOutputFormat {
+    /// Flamegraph SVG output
+    #[default]
+    Flamegraph,
+    /// Firefox Profiler JSON format (<https://profiler.firefox.com>/)
+    Gecko,
+    /// Speedscope JSON format (<https://www.speedscope.app>/)
+    Speedscope,
+}
+
+impl ReplayOutputFormat {
+    #[must_use]
+    pub fn as_output_format(self) -> OutputFormat {
+        match self {
+            Self::Flamegraph => OutputFormat::Flamegraph,
+            Self::Gecko => OutputFormat::Gecko,
+            Self::Speedscope => OutputFormat::Speedscope,
         }
     }
 }
