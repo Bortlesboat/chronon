@@ -8,6 +8,7 @@ use std::io::{self, Read};
 use super::error::{Error, Result};
 use super::types::ProfileFrame;
 use super::varint;
+use super::varint::ReadCursor;
 
 // Varint encoding constants
 const VARINT_DATA_MASK: u8 = 0x7F; // Mask for extracting 7 data bits
@@ -23,20 +24,13 @@ const MAX_VARINT_SHIFT: u32 = 64; // Maximum shift before overflow
 /// Returns an error if a varint is invalid, data is truncated, or a string is not valid UTF-8.
 pub fn read_string_table(data: &[u8], count: u32) -> Result<Vec<String>> {
     let mut strings = Vec::with_capacity(count as usize);
-    let mut pos = 0;
+    let mut cursor = ReadCursor::new(data);
 
     for _ in 0..count {
-        let len = varint::decode_u32(data, &mut pos)? as usize;
-
-        if pos + len > data.len() {
-            return Err(Error::UnexpectedEof);
-        }
-
-        let bytes = &data[pos..pos + len];
+        let len = varint::decode_u32(&mut cursor)? as usize;
+        let bytes = cursor.read_bytes(len)?;
         let s = std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?;
         strings.push(s.to_owned());
-
-        pos += len;
     }
 
     Ok(strings)
@@ -139,15 +133,15 @@ use super::types::OPCODE_NONE;
 /// Returns an error if a varint is invalid or data is truncated.
 pub fn read_frame_table(data: &[u8], count: u32) -> Result<Vec<ProfileFrame>> {
     let mut frames = Vec::with_capacity(count as usize);
-    let mut pos = 0;
+    let mut cursor = ReadCursor::new(data);
 
     for _ in 0..count {
-        let file_name_idx = varint::decode_u32(data, &mut pos)?;
-        let func_name_idx = varint::decode_u32(data, &mut pos)?;
-        let lineno = varint::decode_i32(data, &mut pos)?;
-        let end_lineno_delta = varint::decode_i32(data, &mut pos)?;
-        let column = varint::decode_i32(data, &mut pos)?;
-        let end_column_delta = varint::decode_i32(data, &mut pos)?;
+        let file_name_idx = varint::decode_u32(&mut cursor)?;
+        let func_name_idx = varint::decode_u32(&mut cursor)?;
+        let lineno = varint::decode_i32(&mut cursor)?;
+        let end_lineno_delta = varint::decode_i32(&mut cursor)?;
+        let column = varint::decode_i32(&mut cursor)?;
+        let end_column_delta = varint::decode_i32(&mut cursor)?;
 
         // Reconstruct absolute values from deltas
         // For sentinel values (-1), the delta is stored as a special marker
@@ -162,11 +156,7 @@ pub fn read_frame_table(data: &[u8], count: u32) -> Result<Vec<ProfileFrame>> {
             column + end_column_delta
         };
 
-        if pos >= data.len() {
-            return Err(Error::UnexpectedEof);
-        }
-        let opcode_byte = data[pos];
-        pos += 1;
+        let opcode_byte = cursor.read_u8()?;
         let opcode = if opcode_byte == OPCODE_NONE {
             None
         } else {

@@ -14,6 +14,7 @@ use super::error::{Error, Result};
 use super::header::{Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, FOOTER_SIZE, HEADER_SIZE};
 use super::tables;
 use super::types::{ProfileFrame, SampleRef};
+use super::varint::ReadCursor;
 
 /// Buffer size for reading (512KB, same as C implementation).
 const READ_BUFFER_SIZE: usize = 512 * 1024;
@@ -351,13 +352,6 @@ impl StreamBuffer {
         }
     }
 
-    /// Return the data slice and a mutable position in one call,
-    /// avoiding a split-borrow conflict through methods.
-    #[inline]
-    fn data_and_pos(&mut self) -> (&[u8], &mut usize) {
-        (&self.buf, &mut self.pos)
-    }
-
     /// Whether the underlying stream has been exhausted.
     #[inline]
     fn is_eof(&self) -> bool {
@@ -429,17 +423,21 @@ impl IteratorCore {
         let sb = &mut self.stream_buf;
         loop {
             if sb.has_data() {
-                // decode_sample_into saves/restores pos on error, so the
+                // decode_sample_into saves/restores cursor on error, so the
                 // buffer position is never corrupted by a partial decode.
-                let (data, pos) = sb.data_and_pos();
-                match encoding::decode_sample_into(
-                    data,
-                    pos,
-                    self.start_timestamp,
-                    &mut self.thread_states,
-                    self.needs_swap,
-                    &mut self.decode_out,
-                ) {
+                let result = {
+                    let mut cursor = ReadCursor::from_offset(&sb.buf, sb.pos);
+                    let r = encoding::decode_sample_into(
+                        &mut cursor,
+                        self.start_timestamp,
+                        &mut self.thread_states,
+                        self.needs_swap,
+                        &mut self.decode_out,
+                    );
+                    sb.pos = cursor.pos();
+                    r
+                };
+                match result {
                     Ok(()) => {
                         if self.decode_out.is_empty() {
                             continue;
