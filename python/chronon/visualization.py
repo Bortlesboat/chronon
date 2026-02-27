@@ -9,14 +9,30 @@ and optional bytecode opcode display with collapsible panels.
 import html
 import json
 import opcode as opcode_module
+import uuid
 from pathlib import Path
-from typing import Any, Dict, Tuple, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, Iterable, TypeAlias, TypedDict, cast
 
 if TYPE_CHECKING:
-    from chronon._native import Profile
+    from chronon._native import CollapsedStack, Profile
+
+OpcodeNames: TypeAlias = dict[int, str]
+OpcodeDeopt: TypeAlias = dict[int, int]
+OpcodeMapping: TypeAlias = dict[str, OpcodeNames | OpcodeDeopt]
+
+
+class OpcodeRow(TypedDict):
+    count: int
+    positions: dict[str, int]
+
+
+LineTimeByLine: TypeAlias = dict[int, int]
+LineOpcodeRows: TypeAlias = dict[int, dict[int, OpcodeRow]]
+FlamegraphNode: TypeAlias = dict[str, Any]
+FlamegraphChildren: TypeAlias = dict[str, FlamegraphNode]
 
 # Cache for static assets
-_STATIC_CACHE: Dict[str, str] = {}
+_STATIC_CACHE: dict[str, str] = {}
 
 
 def _get_static_dir() -> Path:
@@ -32,7 +48,7 @@ def _load_static_file(filename: str) -> str:
     return _STATIC_CACHE[filename]
 
 
-def _get_opcode_mapping() -> Dict[str, Any]:
+def _get_opcode_mapping() -> OpcodeMapping:
     """Get opcode name and deopt mappings for JavaScript consumption.
 
     Uses Python's opcode module to get accurate names including
@@ -53,7 +69,9 @@ def _get_opcode_mapping() -> Dict[str, Any]:
 
     # Build deopt mapping for specialized opcodes
     deopt = {}
-    if hasattr(opcode_module, "_specializations") and hasattr(opcode_module, "_specialized_opmap"):
+    if hasattr(opcode_module, "_specializations") and hasattr(
+        opcode_module, "_specialized_opmap"
+    ):
         for base_name, variant_names in opcode_module._specializations.items():
             base_opcode = opcode_module.opmap.get(base_name)
             if base_opcode is not None:
@@ -94,16 +112,7 @@ def _get_heat_color(percentage: float) -> str:
         return "#ef5350"  # Red
 
 
-def _matches_source_file(file_path: str, target_file: str) -> bool:
-    """Check if file_path matches target_file (by full path or basename)."""
-    if file_path == target_file:
-        return True
-    file_basename = Path(file_path).name
-    target_basename = Path(target_file).name
-    return file_basename == target_basename
-
-
-def _format_percentage(pct: float) -> Tuple[str, str]:
+def _format_percentage(pct: float) -> tuple[str, str]:
     """Format percentage with appropriate CSS class.
 
     Returns:
@@ -132,38 +141,38 @@ def _format_time(microseconds: int) -> str:
         return f"{microseconds / 1_000_000:.2f}s"
 
 
-def _generate_flamegraph_data(stacks: Dict[str, int]) -> list:
+def _generate_flamegraph_data(stacks: Iterable["CollapsedStack"]) -> FlamegraphNode:
     """
     Convert collapsed stacks to hierarchical data for d3-flame-graph.
 
     Args:
-        stacks: Dict mapping stack strings to counts.
+        stacks: List of collapsed stack rows (`stack`, `count`).
 
     Returns:
         Hierarchical data structure for d3-flame-graph.
     """
     # Build a tree structure
-    root: Dict[str, Any] = {"name": "all", "value": 0, "children": {}}
+    root: FlamegraphNode = {"name": "all", "value": 0, "children": {}}
 
-    for stack_str, count in stacks.items():
-        parts = stack_str.split(";")
+    for row in stacks:
+        parts = row.stack.split(";")
+        count = row.count
         current = root
 
         for part in parts:
-            if part not in current["children"]:
-                current["children"][part] = {"name": part, "value": 0, "children": {}}
-            current = current["children"][part]
+            children = cast(FlamegraphChildren, current["children"])
+            if part not in children:
+                children[part] = {"name": part, "value": 0, "children": {}}
+            current = children[part]
             current["value"] += count
 
         root["value"] += count
 
-    # Convert children dicts to lists
-    def convert_children(node: Dict[str, Any]) -> Dict[str, Any]:
-        children_list = []
-        for child in node["children"].values():
-            children_list.append(convert_children(child))
+    def convert_children(node: FlamegraphNode) -> FlamegraphNode:
+        children_map = cast(FlamegraphChildren, node["children"])
+        children_list = [convert_children(child) for child in children_map.values()]
 
-        result = {"name": node["name"], "value": node["value"]}
+        result: FlamegraphNode = {"name": node["name"], "value": node["value"]}
         if children_list:
             result["children"] = children_list
         return result
@@ -177,7 +186,9 @@ def _generate_styles() -> str:
     return f"<style>\n{css}\n</style>"
 
 
-def _generate_scripts(opcode_names_json: str, opcode_deopt_json: str, widget_id: str) -> str:
+def _generate_scripts(
+    opcode_names_json: str, opcode_deopt_json: str, widget_id: str
+) -> str:
     """Generate JavaScript for the heatmap widget."""
     js = _load_static_file("heatmap.js")
     init_call = f"chrononInit('{widget_id}', {opcode_names_json}, {opcode_deopt_json});"
@@ -188,6 +199,9 @@ def render_heatmap_html(
     source_code: str,
     profile: "Profile",
     source_file: str,
+    *,
+    anchor_source_file: str | None = None,
+    thread_id: int | None = None,
 ) -> str:
     """
     Render source code as HTML with heatmap coloring.
@@ -200,70 +214,65 @@ def render_heatmap_html(
     Returns:
         HTML string for display in Jupyter.
     """
-    # Get line timing data for both cumulative and self time
-    cumulative_times: Dict[Tuple[str, int], int] = profile.line_times()
-    self_times: Dict[Tuple[str, int], int] = profile.line_self_times()
-
-    # Get opcode data if available
+    heatmap_data = profile._heatmap_data(
+        source_file,
+        anchor_source_file=anchor_source_file,
+        thread_id=thread_id,
+    )
+    cumulative_file_times = heatmap_data.cumulative_line_times
+    self_file_times = heatmap_data.self_line_times
+    opcode_stats = heatmap_data.opcode_stats
+    runtime_stats = heatmap_data.runtime_stats
+    stacks = heatmap_data.collapsed_stacks
+    line_opcodes: LineOpcodeRows = {}
+    for stat in opcode_stats:
+        opcode_rows = line_opcodes.setdefault(stat.line, {})
+        opcode_rows[stat.opcode] = {
+            "count": stat.count,
+            "positions": {
+                f"{position.column},{position.end_column}": position.count
+                for position in stat.positions
+            },
+        }
     has_opcodes = profile.has_opcodes()
 
-    # Filter to just this file and convert to line -> time dict
-    cumulative_file_times: Dict[int, int] = {}
-    self_file_times: Dict[int, int] = {}
-    # line -> {opcode: {"count": int, "positions": [(col, end_col, count), ...]}}
-    line_opcodes: Dict[int, Dict[int, Dict[str, Any]]] = {}
-
-    for (file, line), time_us in cumulative_times.items():
-        if _matches_source_file(file, source_file):
-            cumulative_file_times[line] = cumulative_file_times.get(line, 0) + time_us
-
-    for (file, line), time_us in self_times.items():
-        if _matches_source_file(file, source_file):
-            self_file_times[line] = self_file_times.get(line, 0) + time_us
-
-    # Get opcode positions from Rust (single pass, no cloning)
-    if has_opcodes:
-        line_opcodes = profile.opcode_positions(source_file)
-
-    # Calculate totals
-    cumulative_total = sum(cumulative_file_times.values()) if cumulative_file_times else 1
-    self_total = sum(self_file_times.values()) if self_file_times else 1
+    # Calculate totals (guard against zero to avoid division errors)
+    cumulative_total = sum(cumulative_file_times.values()) if cumulative_file_times else 0
+    self_total = sum(self_file_times.values()) if self_file_times else 0
 
     # Get opcode mapping for specialization detection (needed for inline highlights)
     opcode_mapping = _get_opcode_mapping()
 
     # Split source into lines
-    lines = source_code.split('\n')
+    lines = source_code.split("\n")
 
     # Generate unique ID for this profile widget
-    import random
-    widget_id = f"chronon-{random.randint(10000, 99999)}"
+    widget_id = f"chronon-{uuid.uuid4().hex[:8]}"
 
-    # Generate flamegraph data (uses Rust single-pass aggregation)
-    stacks = profile.collapsed_stacks()
     flamegraph_data = _generate_flamegraph_data(stacks)
     flamegraph_json = json.dumps(flamegraph_data)
-
-    # Collect runtime statistics (uses Rust single-pass aggregation)
-    runtime_stats = profile.runtime_stats()
-    total = runtime_stats["total_samples"] or 1
+    total = runtime_stats.total_samples or 1
+    gil_held = runtime_stats.gil_held
+    gil_requested = runtime_stats.gil_requested
+    has_exception = runtime_stats.has_exception
+    gc_samples = runtime_stats.gc_samples
 
     # GIL stats - always available
-    gil_held_pct = runtime_stats["gil_held"] / total * 100
+    gil_held_pct = gil_held / total * 100
     gil_released_pct = 100 - gil_held_pct
 
     # GIL requested (waiting for GIL) - available in 3.15+
-    gil_requested = runtime_stats.get("gil_requested", 0)
     gil_requested_pct = gil_requested / total * 100
     # Show GIL Wait bar for Python 3.15+ (when gil_requested offset is available)
-    is_python_315_plus = profile.python_version[1] >= 15 or profile.python_version[0] > 3
+    is_python_315_plus = (
+        profile.python_version[1] >= 15 or profile.python_version[0] > 3
+    )
 
     # Exception stats - available in 3.15+
-    has_exception = runtime_stats.get("has_exception", 0)
     exc_pct = has_exception / total * 100
 
     # GC stats - always available
-    gc_pct = runtime_stats["gc_samples"] / total * 100
+    gc_pct = gc_samples / total * 100
 
     # Build HTML
     html_parts = [_generate_styles()]
@@ -271,25 +280,25 @@ def render_heatmap_html(
     html_parts.append(f'<div class="chronon-profile" id="{widget_id}">')
 
     # Tab navigation
-    html_parts.append(f'''
+    html_parts.append(f"""
     <div class="tab-nav">
         <button class="tab-btn active" data-tab="heatmap" onclick="chrononSwitchTab('{widget_id}', 'heatmap')">Heatmap</button>
         <button class="tab-btn" data-tab="flamegraph" onclick="chrononSwitchTab('{widget_id}', 'flamegraph')">Flamegraph</button>
     </div>
-    ''')
+    """)
 
     # Start heatmap tab content
     html_parts.append('<div class="tab-content active" data-tab="heatmap">')
 
     # Toolbar with toggle
-    bytecode_btn = ''
-    spec_btn = ''
+    bytecode_btn = ""
+    spec_btn = ""
     if has_opcodes:
-        bytecode_btn = '''
+        bytecode_btn = """
             <button class="bytecode-expand-all" id="toggle-all-bytecode" onclick="chrononToggleAllBytecode('{}')">
                 <span class="expand-icon">▶</span> Bytecode
             </button>
-        '''.format(widget_id)
+        """.format(widget_id)
         spec_btn = f'<button class="toggle-btn" data-mode="spec" onclick="chrononToggle(\'{widget_id}\', \'spec\')">Specialization</button>'
 
     # Build runtime stats HTML with progress bars
@@ -303,19 +312,30 @@ def render_heatmap_html(
 
     runtime_stats_html = '<div class="runtime-stats">'
     # GIL Held - always show
-    runtime_stats_html += stat_bar("GIL Held", gil_held_pct, "stat-bar--gil", "% of samples with GIL held")
+    runtime_stats_html += stat_bar(
+        "GIL Held", gil_held_pct, "stat-bar--gil", "% of samples with GIL held"
+    )
     # GIL Released - always show (inverse of GIL Held)
-    runtime_stats_html += stat_bar("GIL Free", gil_released_pct, "stat-bar--gil-free", "% of samples without GIL")
+    runtime_stats_html += stat_bar(
+        "GIL Free", gil_released_pct, "stat-bar--gil-free", "% of samples without GIL"
+    )
     # GIL Requested (Waiting) - show for Python 3.15+
     if is_python_315_plus:
-        runtime_stats_html += stat_bar("GIL Wait", gil_requested_pct, "stat-bar--gil-wait", "% of samples waiting for GIL")
+        runtime_stats_html += stat_bar(
+            "GIL Wait",
+            gil_requested_pct,
+            "stat-bar--gil-wait",
+            "% of samples waiting for GIL",
+        )
     # GC - always show
     runtime_stats_html += stat_bar("GC", gc_pct, "stat-bar--gc", "% of samples in GC")
     # Exception - always show (available in 3.15+)
-    runtime_stats_html += stat_bar("EXC", exc_pct, "stat-bar--exc", "% of samples with exception")
-    runtime_stats_html += '</div>'
+    runtime_stats_html += stat_bar(
+        "EXC", exc_pct, "stat-bar--exc", "% of samples with exception"
+    )
+    runtime_stats_html += "</div>"
 
-    html_parts.append(f'''
+    html_parts.append(f"""
     <div class="toolbar">
         <div class="toolbar-row">
             <span class="toolbar-title">Profile</span>
@@ -336,7 +356,7 @@ def render_heatmap_html(
         </div>
         {runtime_stats_html}
     </div>
-    ''')
+    """)
 
     html_parts.append('<div class="code-container">')
 
@@ -405,9 +425,15 @@ def render_heatmap_html(
                             break
                     if found_highlight:
                         col, end_col, is_spec, _ = found_highlight
-                        span_class = "code-highlight specialized" if is_spec else "code-highlight"
+                        span_class = (
+                            "code-highlight specialized"
+                            if is_spec
+                            else "code-highlight"
+                        )
                         span_text = html.escape("".join(chars[col:end_col]))
-                        result_parts.append(f'<span class="{span_class}">{span_text}</span>')
+                        result_parts.append(
+                            f'<span class="{span_class}">{span_text}</span>'
+                        )
                         i = end_col
                     else:
                         result_parts.append(html.escape(chars[i]))
@@ -420,14 +446,20 @@ def render_heatmap_html(
             for opcode, data in line_opcodes[lineno].items():
                 serializable_opcodes[str(opcode)] = {
                     "count": data["count"],
-                    "positions": data["positions"]  # Already in string format from Rust
+                    "positions": data[
+                        "positions"
+                    ],  # Already in string format from Rust
                 }
             # quote=True escapes " as &quot; so JSON can be safely embedded in HTML attributes
             opcodes_json = html.escape(json.dumps(serializable_opcodes), quote=True)
             bytecode_toggle_html = f'<button class="bytecode-toggle" onclick="chrononToggleBytecode(this)" data-lineno="{lineno}"><span class="toggle-icon">▶</span></button>'
 
         # Escape the spec_highlighted_code for use in data attribute
-        spec_code_escaped = html.escape(spec_highlighted_code, quote=True) if spec_highlighted_code else ""
+        spec_code_escaped = (
+            html.escape(spec_highlighted_code, quote=True)
+            if spec_highlighted_code
+            else ""
+        )
 
         # Store both datasets as data attributes for JavaScript toggle
         html_parts.append(
@@ -444,20 +476,20 @@ def render_heatmap_html(
             f'data-plain-code="{html.escape(escaped_code, quote=True)}" '
             f'data-spec-code="{spec_code_escaped}">'
             f'  <span class="lineno">{lineno}</span>'
-            f'  {bytecode_toggle_html}'
+            f"  {bytecode_toggle_html}"
             f'  <span class="bar"><div class="bar-fill" style="width: {cum_bar_width}px; background: {cum_bar_color};"></div></span>'
             f'  <span class="pct {cum_pct_class}">{cum_pct_display}</span>'
             f'  <span class="time">{cum_time_display}</span>'
             f'  <span class="code">{escaped_code}</span>'
-            f'</div>'
+            f"</div>"
             f'<div class="bytecode-panel" data-lineno="{lineno}"></div>'
-            f'</div>'
+            f"</div>"
         )
 
-    html_parts.append('</div>')  # code-container
+    html_parts.append("</div>")  # code-container
 
     # Legend
-    html_parts.append('''
+    html_parts.append("""
     <div class="legend">
         <span class="legend-item"><span class="legend-color" style="background: #f8f8f8;"></span> &lt;1%</span>
         <span class="legend-item"><span class="legend-color" style="background: #ffe066;"></span> 5-15%</span>
@@ -465,9 +497,9 @@ def render_heatmap_html(
         <span class="legend-item"><span class="legend-color" style="background: #ff7043;"></span> 30-50%</span>
         <span class="legend-item"><span class="legend-color" style="background: #ef5350;"></span> &gt;50%</span>
     </div>
-    ''')
+    """)
 
-    html_parts.append('</div>')  # heatmap tab-content
+    html_parts.append("</div>")  # heatmap tab-content
 
     # Flamegraph tab content
     flamegraph_container_id = f"{widget_id}-flamegraph"
@@ -486,17 +518,23 @@ def render_heatmap_html(
     </div>
     ''')
 
-    html_parts.append('</div>')  # chronon-profile
+    html_parts.append("</div>")  # chronon-profile
 
     # Generate opcode mapping for JavaScript
-    opcode_names_json = json.dumps({str(k): v for k, v in opcode_mapping["names"].items()})
-    opcode_deopt_json = json.dumps({str(k): v for k, v in opcode_mapping["deopt"].items()})
+    opcode_names_json = json.dumps(
+        {str(k): v for k, v in opcode_mapping["names"].items()}
+    )
+    opcode_deopt_json = json.dumps(
+        {str(k): v for k, v in opcode_mapping["deopt"].items()}
+    )
 
     # Add JavaScript from external file
-    html_parts.append(_generate_scripts(opcode_names_json, opcode_deopt_json, widget_id))
+    html_parts.append(
+        _generate_scripts(opcode_names_json, opcode_deopt_json, widget_id)
+    )
 
     # Add d3-flame-graph library and initialization
-    html_parts.append(f'''
+    html_parts.append(f"""
     <script src="https://d3js.org/d3.v7.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/d3-flame-graph@4.1.3/dist/d3-flamegraph.min.js"></script>
     <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/d3-flame-graph@4.1.3/dist/d3-flamegraph.css">
@@ -506,14 +544,14 @@ def render_heatmap_html(
         window.chrononFlamegraphs = chrononFlamegraphs;
 
         // Custom color palette - warm tones for hot code paths
-        var colorPalette_{widget_id.replace('-', '')} = [
+        var colorPalette_{widget_id.replace("-", "")} = [
             '#4a90d9', '#5b9bd5', '#6ba6d1', '#7bb1cd', '#8bbcc9',  // blues
             '#9cc7c5', '#acd2c1', '#bcddbd', '#cce8b9', '#dcf3b5',  // teals to greens
             '#ffe066', '#ffcc66', '#ffb366', '#ff9966', '#ff8066',  // yellows to oranges
             '#ff6666', '#ff5c5c', '#ff5252', '#ef5350', '#e53935'   // reds
         ];
 
-        function colorMapper_{widget_id.replace('-', '')}(d, originalColor) {{
+        function colorMapper_{widget_id.replace("-", "")}(d, originalColor) {{
             // Use depth-based coloring with some randomness for visual distinction
             var depth = d.depth || 0;
             var hash = 0;
@@ -522,8 +560,8 @@ def render_heatmap_html(
                 hash = ((hash << 5) - hash) + name.charCodeAt(i);
                 hash = hash & hash;
             }}
-            var index = Math.abs(hash + depth * 3) % colorPalette_{widget_id.replace('-', '')}.length;
-            return colorPalette_{widget_id.replace('-', '')}[index];
+            var index = Math.abs(hash + depth * 3) % colorPalette_{widget_id.replace("-", "")}.length;
+            return colorPalette_{widget_id.replace("-", "")}[index];
         }}
 
         chrononFlamegraphs['{widget_id}'] = {{
@@ -534,7 +572,7 @@ def render_heatmap_html(
             invertedData: null
         }};
 
-        function initFlamegraph_{widget_id.replace('-', '')}() {{
+        function initFlamegraph_{widget_id.replace("-", "")}() {{
             var state = chrononFlamegraphs['{widget_id}'];
             if (!state || state.initialized) return;
 
@@ -551,7 +589,7 @@ def render_heatmap_html(
                     .minFrameSize(3)
                     .sort(true)
                     .selfValue(false)
-                    .setColorMapper(colorMapper_{widget_id.replace('-', '')})
+                    .setColorMapper(colorMapper_{widget_id.replace("-", "")})
                     .title("");
 
                 d3.select(container)
@@ -569,7 +607,7 @@ def render_heatmap_html(
         window.chrononInitFlamegraph = function(widgetId) {{
             if (widgetId === '{widget_id}') {{
                 requestAnimationFrame(function() {{
-                    initFlamegraph_{widget_id.replace('-', '')}();
+                    initFlamegraph_{widget_id.replace("-", "")}();
                 }});
             }}
         }};
@@ -729,7 +767,7 @@ def render_heatmap_html(
                 .sort(true)
                 .selfValue(false)
                 .inverted(state.isInverted)
-                .setColorMapper(colorMapper_{widget_id.replace('-', '')})
+                .setColorMapper(colorMapper_{widget_id.replace("-", "")})
                 .title("");
 
             d3.select(container)
@@ -738,9 +776,9 @@ def render_heatmap_html(
         }};
     }})();
     </script>
-    ''')
+    """)
 
-    return '\n'.join(html_parts)
+    return "\n".join(html_parts)
 
 
 def render_text_heatmap(
@@ -763,23 +801,16 @@ def render_text_heatmap(
     Returns:
         ANSI-colored text string.
     """
-    # Get line timing data
+    heatmap_data = profile._heatmap_data(source_file)
     if use_self:
-        line_times: Dict[Tuple[str, int], int] = profile.line_self_times()
+        file_times = heatmap_data.self_line_times
         mode_label = "Self"
     else:
-        line_times: Dict[Tuple[str, int], int] = profile.line_times()
+        file_times = heatmap_data.cumulative_line_times
         mode_label = "Cumulative"
 
-    # Filter to just this file
-    file_times: Dict[int, int] = {}
-
-    for (file, line), time_us in line_times.items():
-        if _matches_source_file(file, source_file):
-            file_times[line] = file_times.get(line, 0) + time_us
-
-    total_time = sum(file_times.values()) if file_times else 1
-    lines = source_code.split('\n')
+    total_time = sum(file_times.values()) if file_times else 0
+    lines = source_code.split("\n")
 
     # ANSI color codes
     RESET = "\033[0m"
@@ -789,7 +820,9 @@ def render_text_heatmap(
     YELLOW_BG = "\033[43m"
 
     result = []
-    result.append(f"{DIM}Mode: {mode_label} | Samples: {profile.sample_count} | Total: {_format_time(total_time)}{RESET}")
+    result.append(
+        f"{DIM}Mode: {mode_label} | Samples: {profile.sample_count} | Total: {_format_time(total_time)}{RESET}"
+    )
     result.append("")
 
     for lineno, line_content in enumerate(lines, start=1):
@@ -823,6 +856,8 @@ def render_text_heatmap(
 
         suffix = RESET if prefix else ""
 
-        result.append(f"{DIM}{line_num_str}{RESET} {pct_str} {time_str}  {prefix}{line_content}{suffix}")
+        result.append(
+            f"{DIM}{line_num_str}{RESET} {pct_str} {time_str}  {prefix}{line_content}{suffix}"
+        )
 
-    return '\n'.join(result)
+    return "\n".join(result)
