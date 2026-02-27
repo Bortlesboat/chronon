@@ -1,129 +1,73 @@
-//! Python bindings for profiling API.
-
-use nix::sys::signal::kill;
-use nix::unistd::Pid;
-use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
-use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use chronon_formats::collectors::binary_format::{
-    FramePosition, ProfileWriter, StatusFlags, WriteOptions,
-};
-
 use crate::error::sampler_err_to_py;
+use crate::profiler_common::{Profiler, STREAM_CHANNEL_CAPACITY};
+use crate::profiler_internal::{
+    build_sampler_builder, sample_until_file, sample_until_stream, snapshot_threads_from,
+    wait_for_job_terminal, StreamInterners,
+};
+use crate::profiler_types::{
+    reap_join_handle, CaptureConfig, JobData, JobState, ProcessRecordStream, ProfileProcessJob,
+    ProfileRunResult, SampleRecord, SamplingMode, ThreadSnapshot,
+};
+use crate::thread_flags::py_bool;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-/// Sampling mode enumeration.
-#[pyclass(eq, eq_int)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SamplingMode {
-    /// Sample all threads (wall-clock profiling).
-    All = 0,
-    /// Only sample threads currently on CPU.
-    CpuOnly = 1,
-    /// Only sample the thread holding the GIL.
-    GilOnly = 2,
-    /// Only sample threads with active exceptions.
-    Exception = 3,
-}
-
-impl From<SamplingMode> for chronon::SamplingMode {
-    fn from(mode: SamplingMode) -> Self {
-        match mode {
-            SamplingMode::All => chronon::SamplingMode::All,
-            SamplingMode::CpuOnly => chronon::SamplingMode::CpuOnly,
-            SamplingMode::GilOnly => chronon::SamplingMode::GilOnly,
-            SamplingMode::Exception => chronon::SamplingMode::Exception,
-        }
+#[inline]
+fn parse_duration(value: f64, allow_zero: bool, error_message: &'static str) -> PyResult<Duration> {
+    let is_invalid = !value.is_finite()
+        || (if allow_zero {
+            value < 0.0
+        } else {
+            value <= 0.0
+        });
+    if is_invalid {
+        return Err(PyValueError::new_err(error_message));
     }
-}
-
-/// Optional settings for [`profile_pid`].
-#[pyclass]
-#[derive(Clone)]
-pub struct ProfilePidOptions {
-    #[pyo3(get, set)]
-    pub duration_secs: f64,
-    #[pyo3(get, set)]
-    pub sample_interval_us: u64,
-    #[pyo3(get, set)]
-    pub mode: SamplingMode,
-    #[pyo3(get, set)]
-    pub native: bool,
-    #[pyo3(get, set)]
-    pub blocking: bool,
-    #[pyo3(get, set)]
-    pub opcodes: bool,
-}
-
-impl Default for ProfilePidOptions {
-    fn default() -> Self {
-        Self {
-            duration_secs: 5.0,
-            sample_interval_us: 1_000,
-            mode: SamplingMode::All,
-            native: false,
-            blocking: false,
-            opcodes: false,
-        }
-    }
-}
-
-#[pymethods]
-impl ProfilePidOptions {
-    #[new]
-    #[pyo3(signature = (duration_secs=5.0, sample_interval_us=1000, mode=SamplingMode::All, native=false, blocking=false, opcodes=false))]
-    fn new(
-        duration_secs: f64,
-        sample_interval_us: u64,
-        mode: SamplingMode,
-        native: bool,
-        blocking: bool,
-        opcodes: bool,
-    ) -> Self {
-        Self {
-            duration_secs,
-            sample_interval_us,
-            mode,
-            native,
-            blocking,
-            opcodes,
-        }
-    }
+    Duration::try_from_secs_f64(value).map_err(|_| PyValueError::new_err(error_message))
 }
 
 #[inline]
-fn status_flags(status: chronon::ApiThreadStatus) -> StatusFlags {
-    let mut flags = StatusFlags::empty();
-    if status.has_gil() {
-        flags |= StatusFlags::HAS_GIL;
-    }
-    if status.is_on_cpu() {
-        flags |= StatusFlags::ON_CPU;
-    }
-    if status.is_unknown() {
-        flags |= StatusFlags::UNKNOWN;
-    }
-    if status.gil_requested() {
-        flags |= StatusFlags::GIL_REQUESTED;
-    }
-    if status.has_exception() {
-        flags |= StatusFlags::HAS_EXCEPTION;
-    }
-    if status.in_gc() {
-        flags |= StatusFlags::IN_GC;
-    }
-    flags
+fn parse_timeout_duration(value: f64) -> PyResult<Duration> {
+    parse_duration(value, true, "timeout must be a finite non-negative number")
 }
 
-/// Live profiler that wraps `chronon::Sampler`.
-///
-/// Attach to a running Python process and sample its stack traces.
-///
-/// Note: This class is not thread-safe and cannot be shared between threads.
-#[pyclass(unsendable)]
-pub struct Profiler {
-    sampler: chronon::Sampler,
+#[inline]
+fn parse_capture_duration(value: f64) -> PyResult<Duration> {
+    parse_duration(
+        value,
+        false,
+        "duration_secs must be a finite positive number",
+    )
+}
+
+#[inline]
+fn parse_optional_duration(
+    value: Option<f64>,
+    parse_one: fn(f64) -> PyResult<Duration>,
+) -> PyResult<Option<Duration>> {
+    value.map(parse_one).transpose()
+}
+
+#[inline]
+fn validate_sample_interval(sample_interval_us: u64) -> PyResult<()> {
+    if sample_interval_us == 0 {
+        return Err(PyValueError::new_err(
+            "sample_interval_us must be greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_pid(pid: i32) -> PyResult<()> {
+    if pid <= 0 {
+        return Err(PyValueError::new_err("pid must be a positive integer"));
+    }
+    Ok(())
 }
 
 #[pymethods]
@@ -133,7 +77,7 @@ impl Profiler {
     /// Args:
     ///     pid: Process ID to attach to.
     ///     native: Enable native (C/C++/Rust) stack unwinding.
-    ///     mode: Sampling mode (All, `CpuOnly`, or `GilOnly`).
+    ///     mode: Sampling mode (`All`, `CpuOnly`, or `GilOnly`).
     ///     blocking: Enable blocking mode for atomic sampling.
     ///
     /// Returns:
@@ -146,59 +90,28 @@ impl Profiler {
     #[new]
     #[pyo3(signature = (pid, native=false, mode=SamplingMode::All, blocking=false))]
     fn new(pid: i32, native: bool, mode: SamplingMode, blocking: bool) -> PyResult<Self> {
-        let mut builder = chronon::Sampler::builder().mode(mode.into());
-
-        if native {
-            builder = builder.native();
-        }
-        if blocking {
-            builder = builder.blocking();
-        }
-
-        let sampler = builder.attach(pid).map_err(sampler_err_to_py)?;
-        Ok(Self { sampler })
+        validate_pid(pid)?;
+        let sampler = build_sampler_builder(mode, native, blocking, false)
+            .attach(pid)
+            .map_err(sampler_err_to_py)?;
+        Ok(Self {
+            sampler,
+            sample_interners: StreamInterners::with_capacity(256),
+            pid,
+            mode,
+            native,
+            blocking,
+        })
     }
 
-    /// Take a single sample, returning stack trace as list of dicts.
+    /// Take a single sample, returning stack trace as typed thread objects.
     ///
-    /// Returns:
-    ///     List of thread dictionaries, each containing:
-    ///     - id: Thread ID
-    ///     - `has_gil`: Whether thread holds the GIL
-    ///     - `on_cpu`: Whether thread is on CPU
-    ///     - `cpu_unknown`: Whether CPU state could not be determined
-    ///     - `gil_requested`: Whether thread is waiting to acquire the GIL
-    ///     - `has_exception`: Whether thread has an active exception
-    ///     - `in_gc`: Whether the interpreter is in garbage collection
-    ///     - frames: List of frame dictionaries
-    fn sample(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    fn sample(&mut self) -> PyResult<Vec<ThreadSnapshot>> {
         let trace = self.sampler.sample().map_err(sampler_err_to_py)?;
-
-        let result = PyList::empty(py);
-        for thread in trace.threads() {
-            let thread_dict = PyDict::new(py);
-            thread_dict.set_item("id", thread.id())?;
-            thread_dict.set_item("has_gil", thread.status().has_gil())?;
-            thread_dict.set_item("on_cpu", thread.status().is_on_cpu())?;
-            thread_dict.set_item("cpu_unknown", thread.status().is_unknown())?;
-            thread_dict.set_item("gil_requested", thread.status().gil_requested())?;
-            thread_dict.set_item("has_exception", thread.status().has_exception())?;
-            thread_dict.set_item("in_gc", thread.status().in_gc())?;
-
-            let frames = PyList::empty(py);
-            for frame in thread.frames() {
-                let frame_dict = PyDict::new(py);
-                frame_dict.set_item("function", frame.func_name())?;
-                frame_dict.set_item("file", frame.file_name())?;
-                frame_dict.set_item("line", frame.line())?;
-                frame_dict.set_item("is_native", frame.is_native())?;
-                frames.append(frame_dict)?;
-            }
-            thread_dict.set_item("frames", frames)?;
-            result.append(thread_dict)?;
-        }
-
-        Ok(result.into())
+        Ok(snapshot_threads_from(
+            trace.threads(),
+            &mut self.sample_interners,
+        ))
     }
 
     /// Get the Python version of the attached process.
@@ -208,140 +121,331 @@ impl Profiler {
     fn python_version(&self) -> (u8, u8, u8) {
         self.sampler.python_version()
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Profiler(pid={}, mode={:?}, native={}, blocking={})",
+            self.pid,
+            self.mode,
+            py_bool(self.native),
+            py_bool(self.blocking)
+        )
+    }
 }
 
-/// Profile a PID for a duration and write to binary file.
-///
-/// This function attaches to a running Python process, samples its stack
-/// traces at the specified interval, and writes the results to a binary
-/// profile file.
-///
-/// Args:
-///     pid: Process ID to profile.
-///     `output_path`: Path to write the binary profile file.
-///     `duration_secs`: How long to profile in seconds (default: 5.0).
-///     `sample_interval_us`: Sample interval in microseconds (default: 1000).
-///     mode: Sampling mode (default: SamplingMode.All).
-///     native: Enable native stack unwinding (default: False).
-///     blocking: Enable blocking mode (default: False).
-///
-/// Returns:
-///     Number of samples collected.
-///
-/// Raises:
-///     `PermissionError`: If permission is denied.
-///     `ValueError`: If target is not a Python process.
-///     `RuntimeError`: If profiling fails.
-///     `IOError`: If writing the profile fails.
+impl ProfileProcessJob {
+    #[inline]
+    fn state(&self) -> PyResult<JobState> {
+        let (lock, _) = &*self.shared;
+        let data = lock
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("job lock poisoned"))?;
+        Ok(data.state)
+    }
+}
+
+#[pymethods]
+impl ProfileProcessJob {
+    #[getter]
+    fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    #[getter]
+    fn output(&self) -> PathBuf {
+        self.output_path.clone()
+    }
+
+    #[getter]
+    fn done(&self) -> PyResult<bool> {
+        Ok(matches!(
+            self.state()?,
+            JobState::Done | JobState::Failed | JobState::Cancelled
+        ))
+    }
+
+    fn poll(&self) -> PyResult<JobState> {
+        self.state()
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn wait(&mut self, py: Python<'_>, timeout: Option<f64>) -> PyResult<ProfileRunResult> {
+        let timeout = parse_optional_duration(timeout, parse_timeout_duration)?;
+        let shared = Arc::clone(&self.shared);
+        let data = py.detach(move || wait_for_job_terminal(&shared, timeout))?;
+
+        if let Some(handle) = self.handle.take() {
+            py.detach(move || {
+                let _ = handle.join();
+            });
+        }
+
+        match data.state {
+            JobState::Done => data
+                .result
+                .clone()
+                .ok_or_else(|| PyRuntimeError::new_err("profile job completed without result")),
+            JobState::Cancelled => data
+                .result
+                .clone()
+                .ok_or_else(|| PyRuntimeError::new_err("profile job cancelled")),
+            JobState::Failed => Err(PyRuntimeError::new_err(
+                data.error
+                    .clone()
+                    .unwrap_or_else(|| "profile job failed".to_string()),
+            )),
+            _ => Err(PyRuntimeError::new_err("unexpected profile job state")),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ProfileProcessJob(pid={}, output='{}')",
+            self.pid,
+            self.output_path.display()
+        )
+    }
+}
+
+#[pymethods]
+impl ProcessRecordStream {
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc: Option<&Bound<'_, PyAny>>,
+        _tb: Option<&Bound<'_, PyAny>>,
+    ) {
+        self.close(py);
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<SampleRecord>> {
+        let Some(receiver) = self.receiver.take() else {
+            // Preserve iterator contract: exhausted iterators keep returning
+            // StopIteration instead of switching to RuntimeError.
+            return Ok(None);
+        };
+
+        // Release the GIL while blocking on recv() so other Python threads can run.
+        let (receiver, result) = py.detach(move || {
+            let result = receiver.recv();
+            (receiver, result)
+        });
+        self.receiver = Some(receiver);
+
+        match result {
+            Ok(Ok(record)) => Ok(Some(record)),
+            Ok(Err(err)) => Err(PyRuntimeError::new_err(err)),
+            Err(_) => {
+                self.receiver.take();
+                Ok(None)
+            }
+        }
+    }
+
+    fn close(&mut self, py: Python<'_>) {
+        if let Some(handle) = self.close_without_join() {
+            py.detach(move || {
+                let _ = handle.join();
+            });
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        let state = if self.handle.is_some() {
+            "open"
+        } else {
+            "closed"
+        };
+        format!("ProcessRecordStream(state='{state}')")
+    }
+}
+
+impl ProcessRecordStream {
+    fn close_without_join(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.cancel.store(true, Ordering::Relaxed);
+        // Drop the receiver first to unblock the sender.
+        self.receiver.take();
+        self.handle.take()
+    }
+}
+
+impl Drop for ProcessRecordStream {
+    fn drop(&mut self) {
+        if let Some(handle) = self.close_without_join() {
+            reap_join_handle(handle);
+        }
+    }
+}
+
 #[pyfunction]
-#[pyo3(signature = (pid, output_path, options=None))]
-pub fn profile_pid(
+#[pyo3(signature = (pid, output_path, duration_secs=5.0, sample_interval_us=1000, mode=SamplingMode::All, native=false, blocking=false, opcodes=false))]
+#[allow(clippy::too_many_arguments)]
+pub fn profile_process(
     pid: i32,
     output_path: PathBuf,
-    options: Option<ProfilePidOptions>,
-) -> PyResult<u32> {
-    let options = options.unwrap_or_default();
-    let mut builder = chronon::Sampler::builder().mode(options.mode.into());
-    if options.native {
-        builder = builder.native();
-    }
-    if options.blocking {
-        builder = builder.blocking();
-    }
-    if options.opcodes {
-        builder = builder.opcodes();
-    }
+    duration_secs: f64,
+    sample_interval_us: u64,
+    mode: SamplingMode,
+    native: bool,
+    blocking: bool,
+    opcodes: bool,
+) -> PyResult<ProfileProcessJob> {
+    validate_pid(pid)?;
+    let duration = parse_capture_duration(duration_secs)?;
+    validate_sample_interval(sample_interval_us)?;
 
-    if !options.duration_secs.is_finite() || options.duration_secs <= 0.0 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "duration_secs must be a finite positive number",
-        ));
-    }
+    let config = CaptureConfig {
+        sample_interval_us,
+        mode,
+        native,
+        blocking,
+        opcodes,
+    };
 
-    let mut sampler = builder.attach(pid).map_err(sampler_err_to_py)?;
+    let shared = Arc::new((Mutex::new(JobData::default()), Condvar::new()));
+    let shared_thread = Arc::clone(&shared);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = Arc::clone(&cancel);
+    let output_path_thread = output_path.clone();
 
-    let mut writer = ProfileWriter::create(output_path, WriteOptions::no_compression())
-        .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-
-    let micros = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?
-        .as_micros();
-    let start_time = u64::try_from(micros).unwrap_or(u64::MAX);
-    writer.set_start_timestamp(start_time);
-    writer.set_sample_interval(options.sample_interval_us);
-
-    let (major, minor, micro) = sampler.python_version();
-    writer.set_python_version(major, minor, micro);
-
-    let duration = Duration::from_secs_f64(options.duration_secs);
-    let interval = Duration::from_micros(options.sample_interval_us);
-
-    let start = Instant::now();
-    let mut sample_count = 0u32;
-    let mut timestamp = start_time;
-    let mut consecutive_failures = 0u32;
-
-    // Note: We don't release the GIL here because Sampler uses Rc<str> internally.
-    // For long-running profiles, consider using a subprocess-based approach.
-    while start.elapsed() < duration {
-        if kill(Pid::from_raw(pid), None).is_err() {
-            break;
-        }
-
-        if let Ok(trace) = sampler.sample() {
-            consecutive_failures = 0;
-            for thread in trace.threads() {
-                let status = status_flags(thread.status());
-
-                if options.opcodes {
-                    let frames: Vec<(&str, &str, FramePosition)> = thread
-                        .frames()
-                        .iter()
-                        .map(|f| {
-                            (
-                                f.file_name(),
-                                f.func_name(),
-                                FramePosition {
-                                    lineno: f.line().unwrap_or(-1),
-                                    end_lineno: f.end_line().unwrap_or(-1),
-                                    column: f.column().unwrap_or(-1),
-                                    end_column: f.end_column().unwrap_or(-1),
-                                    opcode: f.opcode(),
-                                },
-                            )
-                        })
-                        .collect();
-
-                    writer.write_sample_with_positions(thread.id(), 0, timestamp, status, &frames);
-                } else {
-                    let frames: Vec<(&str, &str, i32)> = thread
-                        .frames()
-                        .iter()
-                        .map(|f| (f.file_name(), f.func_name(), f.line().unwrap_or(-1)))
-                        .collect();
-
-                    writer.write_sample(thread.id(), 0, timestamp, status, &frames);
+    let handle = std::thread::Builder::new()
+        .name(format!("chronon-profile-process-{pid}"))
+        .spawn(move || {
+            struct NotifyOnDrop {
+                shared: Arc<(Mutex<JobData>, Condvar)>,
+                cancel: Arc<AtomicBool>,
+            }
+            impl Drop for NotifyOnDrop {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.shared;
+                    if let Ok(mut data) = lock.lock() {
+                        if matches!(data.state, JobState::Pending | JobState::Running) {
+                            data.state = if self.cancel.load(Ordering::Relaxed) {
+                                JobState::Cancelled
+                            } else {
+                                JobState::Failed
+                            };
+                            if data.error.is_none() {
+                                data.error = Some("profile thread panicked".to_string());
+                            }
+                            cvar.notify_all();
+                        }
+                    }
                 }
-                sample_count += 1;
             }
-        } else {
-            consecutive_failures += 1;
-            // If we fail 10 times in a row, process likely exited
-            if consecutive_failures >= 10 {
-                break;
+
+            let _guard = NotifyOnDrop {
+                shared: Arc::clone(&shared_thread),
+                cancel: Arc::clone(&cancel_thread),
+            };
+
+            {
+                let (lock, cvar) = &*shared_thread;
+                if let Ok(mut data) = lock.lock() {
+                    data.state = JobState::Running;
+                    cvar.notify_all();
+                }
             }
-        }
+            let start = Instant::now();
+            let result = sample_until_file(
+                pid,
+                &output_path_thread,
+                config,
+                &cancel_thread,
+                Some(duration),
+            );
+            let elapsed = start.elapsed().as_secs_f64();
 
-        timestamp += options.sample_interval_us;
-        std::thread::sleep(interval);
-    }
+            let (lock, cvar) = &*shared_thread;
+            if let Ok(mut data) = lock.lock() {
+                match result {
+                    Ok(sample_count) => {
+                        let run_result = ProfileRunResult {
+                            pid,
+                            output_path: output_path_thread,
+                            sample_count,
+                            duration_secs: elapsed,
+                        };
+                        if cancel_thread.load(Ordering::Relaxed) {
+                            data.state = JobState::Cancelled;
+                        } else {
+                            data.state = JobState::Done;
+                        }
+                        data.result = Some(run_result);
+                    }
+                    Err(err) => {
+                        data.state = if cancel_thread.load(Ordering::Relaxed) {
+                            JobState::Cancelled
+                        } else {
+                            JobState::Failed
+                        };
+                        data.error = Some(err);
+                    }
+                }
+                cvar.notify_all();
+            }
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
-    writer
-        .finish()
-        .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+    Ok(ProfileProcessJob {
+        pid,
+        output_path,
+        shared,
+        cancel,
+        handle: Some(handle),
+    })
+}
 
-    Ok(sample_count)
+#[pyfunction]
+#[pyo3(signature = (pid, sample_interval_us=1000, mode=SamplingMode::All, native=false, blocking=false, opcodes=false, duration_secs=None))]
+pub fn stream_process(
+    pid: i32,
+    sample_interval_us: u64,
+    mode: SamplingMode,
+    native: bool,
+    blocking: bool,
+    opcodes: bool,
+    duration_secs: Option<f64>,
+) -> PyResult<ProcessRecordStream> {
+    validate_pid(pid)?;
+    validate_sample_interval(sample_interval_us)?;
+    let duration = parse_optional_duration(duration_secs, parse_capture_duration)?;
+
+    let config = CaptureConfig {
+        sample_interval_us,
+        mode,
+        native,
+        blocking,
+        opcodes,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = Arc::clone(&cancel);
+    let (tx, rx) = std::sync::mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
+
+    let handle = std::thread::Builder::new()
+        .name(format!("chronon-stream-process-{pid}"))
+        .spawn(move || {
+            sample_until_stream(pid, config, cancel_thread.as_ref(), &tx, duration);
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+    Ok(ProcessRecordStream {
+        cancel,
+        receiver: Some(rx),
+        handle: Some(handle),
+    })
 }
 
 /// Check if a process is a Python process.
@@ -351,7 +455,39 @@ pub fn profile_pid(
 ///
 /// Returns:
 ///     True if the process is a Python process, False otherwise.
+///
+/// Raises:
+///     `PermissionError`: If the process memory map cannot be read due to
+///         insufficient privileges (e.g. ptrace_scope restrictions).
+///     `ValueError`: If the pid is not a positive integer.
 #[pyfunction]
-pub fn is_python_process(pid: i32) -> bool {
-    chronon::is_python_process(pid)
+pub fn is_python_process(pid: i32) -> PyResult<bool> {
+    validate_pid(pid)?;
+    check_maps_permission(pid)?;
+    Ok(chronon::is_python_process(pid))
+}
+
+/// Check if `/proc/{pid}/maps` is readable, raising `PermissionError` on
+/// EPERM / EACCES so that callers get a clear diagnostic instead of a
+/// silent `False` from `is_python_process`.
+#[cfg(target_os = "linux")]
+fn check_maps_permission(pid: i32) -> PyResult<()> {
+    use pyo3::exceptions::PyPermissionError;
+    use std::io::ErrorKind;
+
+    match std::fs::File::open(format!("/proc/{pid}/maps")) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Err(PyPermissionError::new_err(
+            "Permission denied - cannot read process memory map. \
+             Try running with elevated privileges or check /proc/sys/kernel/yama/ptrace_scope",
+        )),
+        // Any other error (process not found, etc.) — let the downstream
+        // `is_python_process` handle it and return False.
+        Err(_) => Ok(()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_maps_permission(_pid: i32) -> PyResult<()> {
+    Ok(())
 }

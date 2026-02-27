@@ -23,6 +23,6 @@ pub fn sampler_err_to_py(err: chronon::api::Error) -> PyErr {
 }
 
 /// Convert binary format errors to Python exception.
-pub fn binary_err_to_py(err: &chronon_formats::collectors::binary_format::Error) -> PyErr {
+pub fn binary_err_to_py(err: chronon_formats::collectors::binary_format::Error) -> PyErr {
     PyIOError::new_err(format!("Profile I/O error: {err}"))
 }

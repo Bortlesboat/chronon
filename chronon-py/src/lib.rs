@@ -95,15 +95,26 @@ use pyo3::prelude::*;
 
 mod error;
 mod profiler;
+mod profiler_common;
+mod profiler_internal;
+mod profiler_types;
 mod reader;
+mod thread_flags;
 
 /// Python module for chronon profiler.
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<profiler::Profiler>()?;
-    m.add_class::<profiler::SamplingMode>()?;
-    m.add_class::<profiler::ProfilePidOptions>()?;
-    m.add_function(wrap_pyfunction!(profiler::profile_pid, m)?)?;
+    m.add_class::<profiler_common::Profiler>()?;
+    m.add_class::<profiler_types::SamplingMode>()?;
+    m.add_class::<profiler_types::JobState>()?;
+    m.add_class::<profiler_types::ProfileRunResult>()?;
+    m.add_class::<profiler_types::ProfileProcessJob>()?;
+    m.add_class::<profiler_types::SampleRecord>()?;
+    m.add_class::<profiler_types::ProcessRecordStream>()?;
+    m.add_class::<profiler_types::FrameSnapshot>()?;
+    m.add_class::<profiler_types::ThreadSnapshot>()?;
+    m.add_function(wrap_pyfunction!(profiler::profile_process, m)?)?;
+    m.add_function(wrap_pyfunction!(profiler::stream_process, m)?)?;
     m.add_function(wrap_pyfunction!(profiler::is_python_process, m)?)?;
 
     m.add_class::<reader::Profile>()?;
