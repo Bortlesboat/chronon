@@ -8,90 +8,156 @@ import sys
 import textwrap
 import time
 from pathlib import Path
-from typing import Generator, Iterator, NamedTuple
+from typing import (
+    Any,
+    Callable,
+    Generator,
+    Iterator,
+    NamedTuple,
+    NewType,
+    Protocol,
+    TypeAlias,
+)
 
 import pytest
 
+from chronon import (
+    FrameSnapshot,
+    SamplingMode,
+    ThreadSnapshot,
+    profile_process,
+)
 
 SHORT_TIMEOUT = 10.0
 FIFO_TIMEOUT = SHORT_TIMEOUT
+ThreadId = NewType("ThreadId", int)
+ThreadSample: TypeAlias = list[ThreadSnapshot]
+FramePredicate: TypeAlias = Callable[[FrameSnapshot], bool]
+SamplePredicate: TypeAlias = Callable[[ThreadSample], bool]
+ScriptFactory: TypeAlias = Callable[[str], Path]
+ServerSocketFixture: TypeAlias = tuple[socket.socket, int]
+AnyPopen: TypeAlias = subprocess.Popen[Any]
+TextPopen: TypeAlias = subprocess.Popen[str]
+BinaryPopen: TypeAlias = subprocess.Popen[bytes]
+PopenArgs: TypeAlias = list[str]
+
+
+class SupportsSample(Protocol):
+    def sample(self) -> ThreadSample: ...
+
+
+def profile_process_blocking(
+    pid: int,
+    output_path: str,
+    *,
+    duration_secs: float = 5.0,
+    sample_interval_us: int = 1000,
+    mode: SamplingMode = SamplingMode.All,
+    native: bool = False,
+    blocking: bool = False,
+    opcodes: bool = False,
+) -> int:
+    """Run profile_process synchronously and return sample_count."""
+    job = profile_process(
+        pid,
+        output_path,
+        duration_secs=duration_secs,
+        sample_interval_us=sample_interval_us,
+        mode=mode,
+        native=native,
+        blocking=blocking,
+        opcodes=opcodes,
+    )
+    result = job.wait(timeout=duration_secs + 10.0)
+    return int(result.sample_count)
 
 
 class SubprocessInfo(NamedTuple):
     """Information about a test subprocess."""
-    process: subprocess.Popen
+
+    process: AnyPopen
     sock: socket.socket | None = None
     fifo: Path | None = None
 
 
-def find_thread_with_function(sample: list, func_name: str) -> dict | None:
+def find_thread_with_function(
+    sample: ThreadSample, func_name: str
+) -> ThreadSnapshot | None:
     """Find a thread containing a frame with the given function name."""
     for thread in sample:
-        for frame in thread["frames"]:
-            if frame["function"] == func_name:
+        for frame in thread.frames:
+            if frame.function == func_name:
                 return thread
     return None
 
 
-def find_thread_with_frame(sample: list, predicate) -> dict | None:
+def find_thread_with_frame(
+    sample: ThreadSample, predicate: FramePredicate
+) -> ThreadSnapshot | None:
     """Find a thread containing a frame matching predicate."""
     for thread in sample:
-        for frame in thread["frames"]:
+        for frame in thread.frames:
             if predicate(frame):
                 return thread
     return None
 
 
-def find_frame(thread: dict, predicate) -> dict | None:
+def find_frame(
+    thread: ThreadSnapshot, predicate: FramePredicate
+) -> FrameSnapshot | None:
     """Find a frame matching predicate in a thread."""
-    for frame in thread["frames"]:
+    for frame in thread.frames:
         if predicate(frame):
             return frame
     return None
 
 
-def get_function_names(thread: dict) -> list[str]:
+def get_function_names(thread: ThreadSnapshot) -> list[str]:
     """Extract function names from a thread's frames."""
-    return [frame["function"] for frame in thread["frames"]]
+    return [frame.function for frame in thread.frames]
 
 
-def get_thread_by_id(sample: list, thread_id: int) -> dict | None:
+def get_thread_by_id(
+    sample: ThreadSample, thread_id: ThreadId | int
+) -> ThreadSnapshot | None:
     """Find a thread by its native thread ID."""
     for thread in sample:
-        if thread["id"] == thread_id:
+        if thread.id == thread_id:
             return thread
     return None
 
 
-def get_thread_statuses(sample: list) -> dict:
+def get_thread_statuses(sample: ThreadSample) -> dict[ThreadId, ThreadSnapshot]:
     """Extract thread_id -> thread mapping from sample."""
-    return {t["id"]: t for t in sample}
+    return {ThreadId(t.id): t for t in sample}
 
 
 def assert_frame_matches(
-    frame: dict,
+    frame: FrameSnapshot,
     *,
     funcname: str | None = None,
     lineno: int | None = None,
     lineno_range: tuple[int, int] | None = None,
     filename_endswith: str | None = None,
     is_native: bool | None = None,
-):
+) -> None:
     """Assert that a frame matches expected values."""
     if funcname is not None:
-        assert frame["function"] == funcname
+        assert frame.function == funcname
     if lineno is not None:
-        assert frame["line"] == lineno
+        assert frame.line == lineno
     if lineno_range is not None:
         min_line, max_line = lineno_range
-        assert min_line <= frame["line"] <= max_line
+        assert min_line <= frame.line <= max_line
     if filename_endswith is not None:
-        assert frame["file"].endswith(filename_endswith)
+        assert frame.file.endswith(filename_endswith)
     if is_native is not None:
-        assert frame["is_native"] == is_native
+        assert frame.is_native == is_native
 
 
-def assert_function_order(thread: dict, expected_functions: list[str]):
+def assert_function_order(
+    thread: ThreadSnapshot, expected_functions: list[str]
+) -> None:
     """Assert that functions appear in the expected order (top to bottom)."""
     func_names = get_function_names(thread)
     n = len(expected_functions)
@@ -113,7 +179,7 @@ def _find_unused_port() -> int:
         return s.getsockname()[1]
 
 
-def _cleanup_process(proc: subprocess.Popen, timeout: float = SHORT_TIMEOUT):
+def _cleanup_process(proc: AnyPopen, timeout: float = SHORT_TIMEOUT) -> None:
     """Terminate a process gracefully, escalating to kill if needed.
 
     First checks if the process is already dead. If not, sends SIGTERM
@@ -158,7 +224,7 @@ def _cleanup_process(proc: subprocess.Popen, timeout: float = SHORT_TIMEOUT):
         pass
 
 
-def _cleanup_sockets(*sockets):
+def _cleanup_sockets(*sockets: socket.socket | None) -> None:
     """Safely close multiple sockets, ignoring errors.
 
     Args:
@@ -207,7 +273,9 @@ def _create_server_socket(port: int, backlog: int = 1) -> socket.socket:
         raise
 
 
-def _wait_for_signal(sock: socket.socket, expected: bytes, timeout: float = SHORT_TIMEOUT) -> bytes:
+def _wait_for_signal(
+    sock: socket.socket, expected: bytes, timeout: float = SHORT_TIMEOUT
+) -> bytes:
     """Wait for a specific signal from the socket.
 
     Args:
@@ -287,7 +355,7 @@ def _wait_for_signals(
     return buffer
 
 
-def _parse_thread_id(buffer: bytes, prefix: bytes) -> int:
+def _parse_thread_id(buffer: bytes, prefix: bytes) -> ThreadId:
     """Parse thread ID from buffer with format 'prefix:tid\\n'.
 
     Args:
@@ -306,9 +374,9 @@ def _parse_thread_id(buffer: bytes, prefix: bytes) -> int:
     """
     for line in buffer.split(b"\n"):
         if line.startswith(prefix):
-            tid_str = line[len(prefix):].strip()
+            tid_str = line[len(prefix) :].strip()
             try:
-                return int(tid_str)
+                return ThreadId(int(tid_str))
             except ValueError as e:
                 raise ValueError(
                     f"Cannot parse thread ID from {tid_str!r} "
@@ -322,7 +390,7 @@ def spawn_child_process(
     python: str,
     test_file: str | Path,
     tmpdir: Path,
-) -> Generator[subprocess.Popen, None, None]:
+) -> Generator[TextPopen, None, None]:
     """Spawn a child process and wait for it to signal readiness via FIFO.
 
     The child writes "ready" to the FIFO when it's in the desired state.
@@ -347,7 +415,7 @@ def spawn_child_process(
 
     fifo = tmpdir / "the_fifo"
     fifo_created = False
-    process = None
+    process: TextPopen | None = None
 
     try:
         os.mkfifo(fifo)
@@ -361,10 +429,10 @@ def spawn_child_process(
         )
 
         # Read from FIFO with timeout protection using a thread
-        response_holder = [None]
-        error_holder = [None]
+        response_holder: list[str | None] = [None]
+        error_holder: list[Exception | None] = [None]
 
-        def read_fifo():
+        def read_fifo() -> None:
             try:
                 with open(fifo, "r") as fifo_file:
                     response_holder[0] = fifo_file.read()
@@ -439,9 +507,9 @@ _test_sock.sendall(b"ready")
 """
     full_script = socket_code + script
 
-    server_socket = None
-    proc = None
-    client_socket = None
+    server_socket: socket.socket | None = None
+    proc: BinaryPopen | None = None
+    client_socket: socket.socket | None = None
 
     try:
         server_socket = _create_server_socket(port)
@@ -472,7 +540,7 @@ _test_sock.sendall(b"ready")
 
 
 @contextlib.contextmanager
-def managed_subprocess(args: list, **kwargs) -> Iterator[subprocess.Popen]:
+def managed_subprocess(args: PopenArgs, **kwargs: Any) -> Iterator[AnyPopen]:
     """Context manager for subprocess lifecycle management.
 
     Args:
@@ -493,7 +561,7 @@ def managed_subprocess(args: list, **kwargs) -> Iterator[subprocess.Popen]:
         _cleanup_process(proc)
 
 
-def busy_retry(timeout: float = SHORT_TIMEOUT):
+def busy_retry(timeout: float = SHORT_TIMEOUT) -> Iterator[None]:
     """Yield repeatedly until timeout (no sleeps).
 
     Usage:
@@ -509,7 +577,7 @@ def busy_retry(timeout: float = SHORT_TIMEOUT):
 
 
 @pytest.fixture
-def server_socket():
+def server_socket() -> Generator[ServerSocketFixture, None, None]:
     """Create a server socket bound to an ephemeral port.
 
     Yields:
@@ -521,7 +589,7 @@ def server_socket():
         Port may be reused by the OS immediately after socket is closed.
     """
     port = _find_unused_port()
-    sock = None
+    sock: socket.socket | None = None
     try:
         sock = _create_server_socket(port)
         yield sock, port
@@ -530,7 +598,7 @@ def server_socket():
 
 
 @pytest.fixture
-def temp_script(tmp_path):
+def temp_script(tmp_path: Path) -> ScriptFactory:
     """Factory fixture to create temporary Python scripts.
 
     Returns:
@@ -545,15 +613,17 @@ def temp_script(tmp_path):
             ''')
             # script is a Path object pointing to the created file
     """
+
     def _make_script(content: str) -> Path:
         script_path = tmp_path / "test_script.py"
         script_path.write_text(textwrap.dedent(content))
         return script_path
+
     return _make_script
 
 
 @pytest.fixture
-def fifo_script(tmp_path):
+def fifo_script(tmp_path: Path) -> ScriptFactory:
     """Factory fixture to create test scripts that use FIFO synchronization.
 
     The script should accept the FIFO path as sys.argv[1] and write "ready"
@@ -577,15 +647,21 @@ def fifo_script(tmp_path):
         Scripts must write exactly "ready" to the FIFO to signal readiness.
         Use with spawn_child_process() context manager.
     """
+
     def _make_script(content: str) -> Path:
         script_path = tmp_path / "test_fifo_script.py"
         # Don't add any prefix - let the user write the full script
         script_path.write_text(textwrap.dedent(content))
         return script_path
+
     return _make_script
 
 
-def retry_sample(profiler, predicate, timeout: float = SHORT_TIMEOUT):
+def retry_sample(
+    profiler: SupportsSample,
+    predicate: SamplePredicate,
+    timeout: float = SHORT_TIMEOUT,
+) -> ThreadSample:
     """Retry sampling until predicate is satisfied using busy loop.
 
     Args:
@@ -599,8 +675,8 @@ def retry_sample(profiler, predicate, timeout: float = SHORT_TIMEOUT):
     Raises:
         RuntimeError: If predicate not satisfied within timeout
     """
-    last_sample = None
-    last_error = None
+    last_sample: ThreadSample | None = None
+    last_error: Exception | None = None
     for _ in busy_retry(timeout):
         try:
             sample = profiler.sample()

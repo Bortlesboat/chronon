@@ -157,6 +157,11 @@ impl ProfileProcessJob {
     }
 
     #[getter]
+    fn output_path(&self) -> PathBuf {
+        self.output_path.clone()
+    }
+
+    #[getter]
     fn done(&self) -> PyResult<bool> {
         Ok(matches!(
             self.state()?,
@@ -313,6 +318,12 @@ pub fn profile_process(
         blocking,
         opcodes,
     };
+
+    // Fail fast on attachment/config errors so `profile_process` has the same
+    // validation timing as `Profiler(...)` instead of deferring to `wait()`.
+    let _ = build_sampler_builder(mode, native, blocking, opcodes)
+        .attach(pid)
+        .map_err(sampler_err_to_py)?;
 
     let shared = Arc::new((Mutex::new(JobData::default()), Condvar::new()));
     let shared_thread = Arc::clone(&shared);

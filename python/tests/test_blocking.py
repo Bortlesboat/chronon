@@ -6,12 +6,13 @@ in the correct caller/callee relationship.
 """
 
 import textwrap
+from pathlib import Path
 
 import pytest
 
-from chronon import profile_pid, read_profile
+from chronon import read_profile
 
-from .helpers import spawn_test_subprocess, assert_frame_matches
+from .helpers import assert_frame_matches, profile_process_blocking, spawn_test_subprocess
 
 
 PROFILING_DURATION_SEC = 1.0
@@ -20,7 +21,7 @@ PROFILING_DURATION_SEC = 1.0
 class TestBlockingModeStackAccuracy:
     """Test that blocking mode produces accurate stack traces."""
 
-    GENERATOR_SCRIPT = textwrap.dedent('''
+    GENERATOR_SCRIPT = textwrap.dedent("""
         def fibonacci_generator(n):       # line 2
             a, b = 0, 1                    # line 3
             for _ in range(n):             # line 4
@@ -41,13 +42,13 @@ class TestBlockingModeStackAccuracy:
 
         _test_sock.sendall(b"working")
         main()
-    ''').lstrip('\n')
+    """).lstrip("\n")
 
     # Line numbers where fibonacci_generator should NOT be in the stack
     # Socket injection adds 5 lines offset
     ARITHMETIC_LINES = {15, 16, 17, 18}
 
-    def test_generator_not_under_consumer_arithmetic(self, tmp_path):
+    def test_generator_not_under_consumer_arithmetic(self, tmp_path: Path) -> None:
         """Test that fibonacci_generator doesn't appear when consume_generator does arithmetic."""
         # GIVEN
 
@@ -55,8 +56,10 @@ class TestBlockingModeStackAccuracy:
 
         # WHEN
 
-        with spawn_test_subprocess(self.GENERATOR_SCRIPT, wait_for_working=True) as subproc:
-            profile_pid(
+        with spawn_test_subprocess(
+            self.GENERATOR_SCRIPT, wait_for_working=True
+        ) as subproc:
+            profile_process_blocking(
                 subproc.process.pid,
                 str(output_path),
                 duration_secs=PROFILING_DURATION_SEC,
@@ -65,13 +68,15 @@ class TestBlockingModeStackAccuracy:
             )
 
         profile = read_profile(str(output_path))
-        stacks = profile.collapsed_stacks()
+        stacks = profile._heatmap_data("<string>").collapsed_stacks
 
         total_samples = 0
         invalid_stacks = 0
         arithmetic_samples = 0
 
-        for stack_str, count in stacks.items():
+        for row in stacks:
+            stack_str = row.stack
+            count = row.count
             total_samples += count
 
             if not stack_str:
@@ -108,11 +113,11 @@ class TestBlockingModeStackAccuracy:
         assert arithmetic_samples > 0
         assert invalid_stacks == 0
 
-    def test_blocking_captures_consistent_call_chain(self, tmp_path):
+    def test_blocking_captures_consistent_call_chain(self, tmp_path: Path) -> None:
         """Test that blocking mode captures consistent call chains."""
         # GIVEN
 
-        script = textwrap.dedent('''
+        script = textwrap.dedent("""
             def level_4():                 # line 2
                 x = 0                      # line 3
                 while True:                # line 4
@@ -129,14 +134,14 @@ class TestBlockingModeStackAccuracy:
 
             _test_sock.sendall(b"working")
             level_1()
-        ''').lstrip('\n')
+        """).lstrip("\n")
 
         output_path = tmp_path / "profile.bin"
 
         # WHEN
 
         with spawn_test_subprocess(script, wait_for_working=True) as subproc:
-            profile_pid(
+            profile_process_blocking(
                 subproc.process.pid,
                 str(output_path),
                 duration_secs=0.5,
@@ -145,11 +150,12 @@ class TestBlockingModeStackAccuracy:
             )
 
         profile = read_profile(str(output_path))
-        stacks = profile.collapsed_stacks()
+        stacks = profile._heatmap_data("<string>").collapsed_stacks
 
         stacks_with_levels = 0
 
-        for stack_str, count in stacks.items():
+        for row in stacks:
+            stack_str = row.stack
             frames = []
             for frame_str in stack_str.split(";"):
                 if "(" in frame_str:
@@ -172,11 +178,11 @@ class TestBlockingModeStackAccuracy:
 
         assert stacks_with_levels > 0
 
-    def test_blocking_vs_nonblocking_accuracy(self, tmp_path):
+    def test_blocking_vs_nonblocking_accuracy(self, tmp_path: Path) -> None:
         """Compare blocking vs non-blocking mode for stack consistency."""
         # GIVEN
 
-        script = textwrap.dedent('''
+        script = textwrap.dedent("""
             import time
 
             def inner():                   # line 4
@@ -189,7 +195,7 @@ class TestBlockingModeStackAccuracy:
 
             _test_sock.sendall(b"working")
             outer()
-        ''').lstrip('\n')
+        """).lstrip("\n")
 
         blocking_path = tmp_path / "blocking.bin"
         nonblocking_path = tmp_path / "nonblocking.bin"
@@ -197,7 +203,7 @@ class TestBlockingModeStackAccuracy:
         # WHEN
 
         with spawn_test_subprocess(script, wait_for_working=True) as subproc:
-            profile_pid(
+            profile_process_blocking(
                 subproc.process.pid,
                 str(blocking_path),
                 duration_secs=0.5,
@@ -206,7 +212,7 @@ class TestBlockingModeStackAccuracy:
             )
 
         with spawn_test_subprocess(script, wait_for_working=True) as subproc:
-            profile_pid(
+            profile_process_blocking(
                 subproc.process.pid,
                 str(nonblocking_path),
                 duration_secs=0.5,
@@ -223,7 +229,8 @@ class TestBlockingModeStackAccuracy:
         assert nonblocking_profile.sample_count > 0
 
         blocking_stacks_checked = 0
-        for stack_str, count in blocking_profile.collapsed_stacks().items():
+        for row in blocking_profile._heatmap_data("<string>").collapsed_stacks:
+            stack_str = row.stack
             frames = []
             for frame_str in stack_str.split(";"):
                 if "(" in frame_str:
@@ -242,11 +249,11 @@ class TestBlockingModeStackAccuracy:
 class TestBlockingModeLineAccuracy:
     """Test that blocking mode captures accurate line numbers."""
 
-    def test_line_numbers_in_loop(self, tmp_path):
+    def test_line_numbers_in_loop(self, tmp_path: Path) -> None:
         """Test that line numbers are accurately captured in tight loops."""
         # GIVEN
 
-        script = textwrap.dedent('''
+        script = textwrap.dedent("""
             def work():                    # line 2
                 total = 0                  # line 3
                 while True:                # line 4
@@ -257,14 +264,14 @@ class TestBlockingModeLineAccuracy:
 
             _test_sock.sendall(b"working")
             work()
-        ''').lstrip('\n')
+        """).lstrip("\n")
 
         output_path = tmp_path / "profile.bin"
 
         # WHEN
 
         with spawn_test_subprocess(script, wait_for_working=True) as subproc:
-            profile_pid(
+            profile_process_blocking(
                 subproc.process.pid,
                 str(output_path),
                 duration_secs=0.5,
@@ -273,10 +280,10 @@ class TestBlockingModeLineAccuracy:
             )
 
         profile = read_profile(str(output_path))
-        line_times = profile.line_times()
+        line_times = profile._heatmap_data("<string>").cumulative_line_times
 
         work_lines = {}
-        for (file, line), time_us in line_times.items():
+        for line, time_us in line_times.items():
             if 8 <= line <= 12:
                 work_lines[line] = time_us
 

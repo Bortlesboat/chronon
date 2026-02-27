@@ -6,63 +6,44 @@ This program spawns 2 worker threads:
 
 Uses FIFO synchronization to signal readiness when both threads are active.
 This tests that stack traces work correctly when exceptions are present.
-
-Line numbers for verification:
-- exception_worker: line 16
-- raise ValueError: line 19
-- except block: line 20
-- sleep in exception_worker: line 24
-- normal_worker: line 27
-- busy loop in normal_worker: line 31
-- main: line 35
-- fifo write: line 46
 """
+
 import sys
 import threading
 import time
 
-threads_ready = 0
-threads_lock = threading.Lock()
+threads_ready = threading.Barrier(3)
 
 
-def exception_worker():  # line 16
-    global threads_ready
+def exception_worker():
     try:
-        raise ValueError("test exception")  # line 19
-    except ValueError:  # line 20
-        with threads_lock:
-            threads_ready += 1
+        raise ValueError("test exception")
+    except ValueError:
+        threads_ready.wait()
         while True:
-            time.sleep(0.1)  # line 24
+            time.sleep(0.1)
 
 
-def normal_worker():  # line 27
-    global threads_ready
-    with threads_lock:
-        threads_ready += 1
-    while True:  # line 31
+def normal_worker():
+    threads_ready.wait()
+    while True:
         result = sum(range(1000))
 
 
-def main():  # line 35
+def main():
     t1 = threading.Thread(target=exception_worker)
     t2 = threading.Thread(target=normal_worker)
     t1.start()
     t2.start()
 
-    # Wait for both threads to signal they're ready
-    while True:
-        with threads_lock:
-            if threads_ready == 2:
-                break
-        time.sleep(0.01)
+    threads_ready.wait()
 
     fifo = sys.argv[1]
-    with open(fifo, "w") as f:  # line 49
+    with open(fifo, "w") as f:
         f.write("ready")
 
     t1.join()
     t2.join()
 
 
-main()  # line 56
+main()

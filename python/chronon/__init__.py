@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version
 import os
 import warnings
 from os import PathLike
@@ -162,7 +163,10 @@ __all__ = [
     "open",
 ]
 
-__version__ = "0.1.0"
+try:
+    __version__ = version("chronon")
+except PackageNotFoundError:
+    __version__ = "0.0.0+local"
 
 
 def load_ipython_extension(ipython: Any) -> None:
