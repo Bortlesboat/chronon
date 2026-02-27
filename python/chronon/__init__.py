@@ -1,122 +1,177 @@
-"""
-Chronon - High-performance Python profiler.
+"""Chronon public Python API."""
 
-This module provides a sampling profiler for Python processes with
-support for remote process profiling and Jupyter notebook integration.
+from __future__ import annotations
 
-Example:
-    >>> import chronon
-    >>>
-    >>> # Profile a running process
-    >>> count = chronon.profile_pid(12345, "/tmp/profile.bin", duration_secs=5.0)
-    >>>
-    >>> # Read and analyze the profile
-    >>> profile = chronon.read_profile("/tmp/profile.bin")
-    >>> print(f"Collected {profile.sample_count} samples")
-    >>>
-    >>> # Get timing data per line
-    >>> for (file, line), time_us in profile.line_times().items():
-    ...     print(f"{file}:{line} - {time_us}us")
-
-For Jupyter integration:
-    >>> %load_ext chronon
-    >>> %%profile
-    >>> def fib(n):
-    ...     if n < 2: return n
-    ...     return fib(n-1) + fib(n-2)
-    >>> fib(30)
-"""
+import os
+import warnings
+from os import PathLike
+from typing import Any
 
 from chronon._native import (
-    # Profiling API
-    Profiler,
-    ProfilePidOptions,
-    SamplingMode,
-    profile_pid as _native_profile_pid,
-    is_python_process,
-    # Reader API
-    Profile,
-    Sample,
+    CollapsedStack,
     Frame,
+    FrameIter,
+    FrameSnapshot,
+    HeatmapData,
+    JobState,
+    LineOpcodeStat,
+    OpcodePosition,
+    ProcessRecordStream,
+    Profile,
+    ProfileRunResult,
+    ProfileProcessJob,
+    Profiler,
+    Sample,
+    SampleIter,
+    SampleRecord,
+    SamplingMode,
+    ThreadSnapshot,
+    RuntimeStats,
+    is_python_process,
+    profile_process,
     read_profile,
+    stream_process,
 )
-from os import PathLike
+
+# Backward-compatible aliases: StreamFrameSnapshot and StreamThreadSnapshot
+# were merged into FrameSnapshot and ThreadSnapshot.
+StreamFrameSnapshot = FrameSnapshot
+StreamThreadSnapshot = ThreadSnapshot
 
 
-def profile_pid(
-    pid: int,
-    output_path: str | PathLike[str],
-    duration_secs: float = 5.0,
-    sample_interval_us: int = 1000,
+def open(path: str | PathLike[str]) -> Profile:
+    return read_profile(path)
+
+
+class _ProfileSelfContext:
+    def __init__(
+        self,
+        output: str | PathLike[str],
+        *,
+        interval_us: int = 1000,
+        mode: SamplingMode = SamplingMode.All,
+        native: bool = False,
+        blocking: bool = False,
+        opcodes: bool = False,
+    ) -> None:
+        self._output = output
+        self._interval_us = interval_us
+        self._mode = mode
+        self._native = native
+        self._blocking = blocking
+        self._opcodes = opcodes
+        self._job: ProfileProcessJob | None = None
+
+    def __enter__(self) -> ProfileProcessJob:
+        # Use a very long duration and stop explicitly on __exit__.
+        self._job = profile_process(
+            os.getpid(),
+            self._output,
+            duration_secs=24.0 * 60.0 * 60.0,
+            sample_interval_us=self._interval_us,
+            mode=self._mode,
+            native=self._native,
+            blocking=self._blocking,
+            opcodes=self._opcodes,
+        )
+        return self._job
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._job is None:
+            return
+        self._job.cancel()
+        try:
+            self._job.wait(timeout=10.0)
+        except Exception as wait_exc:
+            if exc_type is None:
+                raise
+            warnings.warn(
+                f"chronon: profile_self cleanup failed: {wait_exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+
+def profile_self(
+    output: str | PathLike[str],
+    *,
+    interval_us: int = 1000,
     mode: SamplingMode = SamplingMode.All,
     native: bool = False,
     blocking: bool = False,
     opcodes: bool = False,
-) -> int:
-    """Profile a running Python process and save results to a binary file.
-
-    Attaches to the specified process, collects stack samples at regular
-    intervals for the specified duration, then writes results to disk.
-
-    Args:
-        pid: Process ID of the target Python process.
-        output_path: Path where the binary profile file will be written.
-        duration_secs: How long to profile in seconds (default: 5.0).
-        sample_interval_us: Interval between samples in microseconds (default: 1000).
-        mode: Filtering mode for which samples to collect (default: All).
-        native: Enable native (C extension) stack unwinding (default: False).
-        blocking: Use blocking mode for atomic sampling (default: False).
-        opcodes: Capture bytecode opcode for each frame (default: False).
-
-    Returns:
-        Number of samples successfully collected.
-    """
-    options = ProfilePidOptions(
-        duration_secs=duration_secs,
-        sample_interval_us=sample_interval_us,
+) -> _ProfileSelfContext:
+    return _ProfileSelfContext(
+        output,
+        interval_us=interval_us,
         mode=mode,
         native=native,
         blocking=blocking,
         opcodes=opcodes,
     )
-    return _native_profile_pid(pid, output_path, options)
-from chronon._types import (
-    LiveFrameDict,
-    LiveThreadDict,
-    RuntimeStatsDict,
-    OpcodePositionsDict,
-)
+
+
+def stream_self(
+    *,
+    interval_us: int = 1000,
+    mode: SamplingMode = SamplingMode.All,
+    native: bool = False,
+    blocking: bool = False,
+    opcodes: bool = False,
+    duration_secs: float | None = None,
+) -> ProcessRecordStream:
+    return stream_process(
+        os.getpid(),
+        sample_interval_us=interval_us,
+        mode=mode,
+        native=native,
+        blocking=blocking,
+        opcodes=opcodes,
+        duration_secs=duration_secs,
+    )
+
 
 __all__ = [
-    # Profiling API
     "Profiler",
-    "ProfilePidOptions",
     "SamplingMode",
-    "profile_pid",
+    "JobState",
+    "ProfileProcessJob",
+    "ProfileRunResult",
+    "ProcessRecordStream",
+    "SampleRecord",
+    "StreamFrameSnapshot",
+    "StreamThreadSnapshot",
+    "profile_process",
+    "profile_self",
+    "stream_process",
+    "stream_self",
     "is_python_process",
-    # Reader API
     "Profile",
+    "HeatmapData",
+    "RuntimeStats",
+    "CollapsedStack",
+    "LineOpcodeStat",
+    "OpcodePosition",
     "Sample",
+    "SampleIter",
     "Frame",
+    "FrameIter",
+    "FrameSnapshot",
+    "ThreadSnapshot",
     "read_profile",
-    # Type definitions
-    "LiveFrameDict",
-    "LiveThreadDict",
-    "RuntimeStatsDict",
-    "OpcodePositionsDict",
-    # Jupyter integration
-    "load_ipython_extension",
+    "open",
 ]
 
 __version__ = "0.1.0"
 
 
-def load_ipython_extension(ipython):
-    """Load the %%profile magic command for Jupyter notebooks."""
-    from chronon.jupyter import ProfileMagic
-    ipython.register_magics(ProfileMagic)
+def load_ipython_extension(ipython: Any) -> None:
+    from chronon.jupyter import load_ipython_extension as _load
+
+    _load(ipython)
 
 
-def unload_ipython_extension(ipython):
-    """Unload the extension."""
-    pass
+def unload_ipython_extension(ipython: Any) -> None:
+    from chronon.jupyter import unload_ipython_extension as _unload
+
+    _unload(ipython)
