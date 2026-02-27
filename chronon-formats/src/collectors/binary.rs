@@ -1,5 +1,6 @@
 //! Binary collector - streams samples to binary profile format.
 
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::BufWriter;
 
@@ -11,6 +12,8 @@ use super::Collector;
 /// Binary collector - writes samples directly to binary format file.
 pub struct BinaryCollector {
     writer: ProfileWriter<BufWriter<File>>,
+    frame_indices: Vec<u32>,
+    unknown_pc_scratch: String,
     sample_count: u64,
     filter_python_runtime: bool,
 }
@@ -53,6 +56,8 @@ impl BinaryCollector {
 
         Ok(Self {
             writer,
+            frame_indices: Vec::with_capacity(128),
+            unknown_pc_scratch: String::with_capacity(32),
             sample_count: 0,
             filter_python_runtime: false,
         })
@@ -64,6 +69,53 @@ impl BinaryCollector {
         self.filter_python_runtime = filter;
         self
     }
+
+    fn write_frame_list(
+        &mut self,
+        thread_id: u64,
+        timestamp_us: u64,
+        frame_list: &FrameList,
+        status: StatusFlags,
+    ) {
+        self.frame_indices.clear();
+
+        for frame_ref in frame_list.iter_all_flamegraph_order() {
+            if self.filter_python_runtime {
+                if let FrameRef::Native(nf) = frame_ref {
+                    if matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore) {
+                        continue;
+                    }
+                }
+            }
+
+            let frame_idx = match frame_ref {
+                FrameRef::Python(pf) => self.writer.intern_frame(
+                    pf.file_name.as_ref(),
+                    pf.func_name.as_ref(),
+                    pf.location.lineno,
+                ),
+                FrameRef::Native(nf) => {
+                    if let Some(ref sym) = nf.symbol {
+                        self.writer.intern_frame(
+                            sym.module.as_ref(),
+                            sym.name.as_ref(),
+                            // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX.
+                            sym.line.map_or(-1, |l| l as i32),
+                        )
+                    } else {
+                        self.unknown_pc_scratch.clear();
+                        let _ = write!(self.unknown_pc_scratch, "<0x{:x}>", nf.pc);
+                        self.writer
+                            .intern_frame("<unknown>", &self.unknown_pc_scratch, -1)
+                    }
+                }
+            };
+            self.frame_indices.push(frame_idx);
+        }
+
+        self.writer
+            .write_sample_raw(thread_id, 0, timestamp_us, status, &self.frame_indices);
+    }
 }
 
 impl Collector for BinaryCollector {
@@ -74,14 +126,7 @@ impl Collector for BinaryCollector {
         frame_list: &FrameList,
         status: chronon_unwind::python::stack::ThreadStatus,
     ) -> std::io::Result<()> {
-        write_frame_list(
-            &mut self.writer,
-            thread_id,
-            timestamp_us,
-            frame_list,
-            status.into(),
-            self.filter_python_runtime,
-        );
+        self.write_frame_list(thread_id, timestamp_us, frame_list, status.into());
         self.sample_count += 1;
         Ok(())
     }
@@ -95,61 +140,4 @@ impl Collector for BinaryCollector {
     fn sample_count(&self) -> u64 {
         self.sample_count
     }
-}
-
-fn write_frame_list<W: std::io::Write + std::io::Seek>(
-    writer: &mut ProfileWriter<W>,
-    thread_id: u64,
-    timestamp_us: u64,
-    frame_list: &FrameList,
-    status: StatusFlags,
-    filter_python_runtime: bool,
-) {
-    // We need owned strings for some cases (unsymbolized native frames),
-    // so collect them all at once
-    enum FrameData<'a> {
-        Borrowed(&'a str, &'a str, i32),
-        Owned(String, String, i32),
-    }
-
-    let frame_refs: Vec<FrameData> = frame_list
-        .iter_all_flamegraph_order()
-        .filter(|frame_ref| {
-            if filter_python_runtime {
-                if let FrameRef::Native(nf) = frame_ref {
-                    return !matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore);
-                }
-            }
-            true
-        })
-        .map(|frame_ref| match frame_ref {
-            FrameRef::Python(pf) => FrameData::Borrowed(
-                pf.file_name.as_ref(),
-                pf.func_name.as_ref(),
-                pf.location.lineno,
-            ),
-            FrameRef::Native(nf) => {
-                if let Some(ref sym) = nf.symbol {
-                    FrameData::Borrowed(
-                        sym.module.as_ref(),
-                        sym.name.as_ref(),
-                        // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX
-                        sym.line.map_or(-1, |l| l as i32),
-                    )
-                } else {
-                    FrameData::Owned("<unknown>".to_string(), format!("<0x{:x}>", nf.pc), -1)
-                }
-            }
-        })
-        .collect();
-
-    let tuples: Vec<(&str, &str, i32)> = frame_refs
-        .iter()
-        .map(|fr| match fr {
-            FrameData::Borrowed(file, func, line) => (*file, *func, *line),
-            FrameData::Owned(ref file, ref func, line) => (file.as_str(), func.as_str(), *line),
-        })
-        .collect();
-
-    writer.write_sample(thread_id, 0, timestamp_us, status, &tuples);
 }

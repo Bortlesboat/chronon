@@ -4,6 +4,7 @@ pub mod encoding;
 pub mod error;
 pub mod header;
 pub mod reader;
+mod sample_sink;
 pub mod tables;
 pub mod types;
 pub mod varint;

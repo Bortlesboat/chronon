@@ -12,6 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::encoding::{self, ThreadEncoderState};
 use super::error::Result;
 use super::header::{Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, HEADER_SIZE};
+use super::sample_sink::SampleSink;
 use super::tables;
 use super::types::{ProfileFrame, StatusFlags};
 
@@ -135,8 +136,14 @@ pub struct ProfileWriter<W: Write + Seek> {
     frame_intern: FxHashMap<(u32, u32, FramePosition), u32>,
     /// Frames in order of interning.
     frames: Vec<ProfileFrame>,
-    /// Sample data buffer (before compression).
-    sample_buffer: Vec<u8>,
+    /// Encoded bytes for one write tick before spooling to disk.
+    sample_encode_buffer: Vec<u8>,
+    /// Disk-backed sink for encoded sample bytes.
+    sample_sink: SampleSink,
+    /// Shared scratch buffer for serializing tables during finalize.
+    table_scratch: Vec<u8>,
+    /// Shared reusable frame-index buffer for convenience write methods.
+    frame_indices_scratch: Vec<u32>,
     /// Per-thread encoder state.
     thread_states: FxHashMap<(u64, u32), ThreadEncoderState>,
     /// Unique thread IDs seen.
@@ -179,12 +186,23 @@ impl<W: Write + Seek> ProfileWriter<W> {
             strings: Vec::with_capacity(4096),
             frame_intern: FxHashMap::default(),
             frames: Vec::with_capacity(4096),
-            sample_buffer: Vec::with_capacity(WRITE_BUFFER_SIZE),
+            sample_encode_buffer: Vec::with_capacity(WRITE_BUFFER_SIZE),
+            sample_sink: SampleSink::new()?,
+            table_scratch: Vec::with_capacity(WRITE_BUFFER_SIZE),
+            frame_indices_scratch: Vec::with_capacity(128),
             thread_states: FxHashMap::default(),
             thread_ids: FxHashSet::default(),
             sample_count: 0,
             last_thread_key: None,
         })
+    }
+
+    fn flush_encode_buffer_to_sink(&mut self) {
+        if self.sample_encode_buffer.is_empty() {
+            return;
+        }
+        self.sample_sink.write_chunk(&self.sample_encode_buffer);
+        self.sample_encode_buffer.clear();
     }
 
     /// Set Python version.
@@ -291,6 +309,9 @@ impl<W: Write + Seek> ProfileWriter<W> {
         status: StatusFlags,
         frame_indices: &[u32],
     ) {
+        if self.sample_sink.has_write_error() {
+            return;
+        }
         self.thread_ids.insert(thread_id);
         let key = (thread_id, interpreter_id);
 
@@ -299,11 +320,12 @@ impl<W: Write + Seek> ProfileWriter<W> {
             if prev_key != key {
                 if let Some(prev_state) = self.thread_states.get_mut(&prev_key) {
                     encoding::flush_rle(
-                        &mut self.sample_buffer,
+                        &mut self.sample_encode_buffer,
                         prev_key.0,
                         prev_key.1,
                         prev_state,
                     );
+                    self.flush_encode_buffer_to_sink();
                 }
             }
         }
@@ -320,7 +342,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
 
         let delta = timestamp_us.saturating_sub(state.prev_timestamp);
         encoding::encode_sample(
-            &mut self.sample_buffer,
+            &mut self.sample_encode_buffer,
             thread_id,
             interpreter_id,
             delta,
@@ -328,6 +350,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
             frame_indices,
             state,
         );
+        self.flush_encode_buffer_to_sink();
 
         self.sample_count += 1;
     }
@@ -344,11 +367,13 @@ impl<W: Write + Seek> ProfileWriter<W> {
         status: StatusFlags,
         frames: &[(&str, &str, i32)],
     ) {
-        let frame_indices: Vec<u32> = frames
-            .iter()
-            .map(|(file, func, line)| self.intern_frame(file, func, *line))
-            .collect();
-
+        let mut frame_indices = std::mem::take(&mut self.frame_indices_scratch);
+        frame_indices.clear();
+        frame_indices.extend(
+            frames
+                .iter()
+                .map(|(file, func, line)| self.intern_frame(file, func, *line)),
+        );
         self.write_sample_raw(
             thread_id,
             interpreter_id,
@@ -356,6 +381,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
             status,
             &frame_indices,
         );
+        self.frame_indices_scratch = frame_indices;
     }
 
     /// Write a sample with string frame data including opcodes.
@@ -370,18 +396,11 @@ impl<W: Write + Seek> ProfileWriter<W> {
         status: StatusFlags,
         frames: &[(&str, &str, i32, Option<u8>)],
     ) {
-        // Intern frames with opcodes (use -1 for position fields)
-        let frame_indices: Vec<u32> = frames
-            .iter()
-            .map(|(file, func, line, opcode)| {
-                self.intern_frame_with_position(
-                    file,
-                    func,
-                    FramePosition::with_opcode(*line, *opcode),
-                )
-            })
-            .collect();
-
+        let mut frame_indices = std::mem::take(&mut self.frame_indices_scratch);
+        frame_indices.clear();
+        frame_indices.extend(frames.iter().map(|(file, func, line, opcode)| {
+            self.intern_frame_with_position(file, func, FramePosition::with_opcode(*line, *opcode))
+        }));
         self.write_sample_raw(
             thread_id,
             interpreter_id,
@@ -389,6 +408,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
             status,
             &frame_indices,
         );
+        self.frame_indices_scratch = frame_indices;
     }
 
     /// Write a sample with string frame data including full position info.
@@ -403,12 +423,13 @@ impl<W: Write + Seek> ProfileWriter<W> {
         status: StatusFlags,
         frames: &[(&str, &str, FramePosition)],
     ) {
-        // Intern frames with full position info
-        let frame_indices: Vec<u32> = frames
-            .iter()
-            .map(|(file, func, pos)| self.intern_frame_with_position(file, func, *pos))
-            .collect();
-
+        let mut frame_indices = std::mem::take(&mut self.frame_indices_scratch);
+        frame_indices.clear();
+        frame_indices.extend(
+            frames
+                .iter()
+                .map(|(file, func, pos)| self.intern_frame_with_position(file, func, *pos)),
+        );
         self.write_sample_raw(
             thread_id,
             interpreter_id,
@@ -416,6 +437,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
             status,
             &frame_indices,
         );
+        self.frame_indices_scratch = frame_indices;
     }
 
     /// Finish writing and finalize the file.
@@ -426,32 +448,44 @@ impl<W: Write + Seek> ProfileWriter<W> {
     ///
     /// Returns an error if flushing, writing tables, or updating the header fails.
     pub fn finish(mut self) -> Result<()> {
-        // Flush pending RLE for all threads
-        for ((thread_id, interpreter_id), state) in &mut self.thread_states {
-            encoding::flush_rle(&mut self.sample_buffer, *thread_id, *interpreter_id, state);
+        if let Some(err) = self.sample_sink.take_write_error() {
+            return Err(err);
         }
 
-        let sample_data = match self.options.compression {
-            Compression::None => self.sample_buffer,
+        // Flush pending RLE for all threads
+        for ((thread_id, interpreter_id), state) in &mut self.thread_states {
+            encoding::flush_rle(
+                &mut self.sample_encode_buffer,
+                *thread_id,
+                *interpreter_id,
+                state,
+            );
+        }
+        self.flush_encode_buffer_to_sink();
+        if let Some(err) = self.sample_sink.take_write_error() {
+            return Err(err);
+        }
+
+        let sample_data_size = match self.options.compression {
+            Compression::None => self.sample_sink.copy_plain_into(&mut self.writer)?,
             #[cfg(feature = "compression")]
-            Compression::Zstd => compress_zstd(&self.sample_buffer, self.options.zstd_level)?,
+            Compression::Zstd => self
+                .sample_sink
+                .copy_zstd_into(&mut self.writer, self.options.zstd_level)?,
         };
+        let string_table_offset = HEADER_SIZE as u64 + sample_data_size;
 
-        self.writer.write_all(&sample_data)?;
+        self.table_scratch.clear();
+        tables::write_string_table(&self.strings, &mut self.table_scratch);
+        self.writer.write_all(&self.table_scratch)?;
 
-        let string_table_offset = HEADER_SIZE as u64 + sample_data.len() as u64;
+        let frame_table_offset = string_table_offset + self.table_scratch.len() as u64;
 
-        let mut string_buf = Vec::new();
-        tables::write_string_table(&self.strings, &mut string_buf);
-        self.writer.write_all(&string_buf)?;
+        self.table_scratch.clear();
+        tables::write_frame_table(&self.frames, &mut self.table_scratch);
+        self.writer.write_all(&self.table_scratch)?;
 
-        let frame_table_offset = string_table_offset + string_buf.len() as u64;
-
-        let mut frame_buf = Vec::new();
-        tables::write_frame_table(&self.frames, &mut frame_buf);
-        self.writer.write_all(&frame_buf)?;
-
-        let footer_offset = frame_table_offset + frame_buf.len() as u64;
+        let footer_offset = frame_table_offset + self.table_scratch.len() as u64;
         let total_file_size = footer_offset + super::header::FOOTER_SIZE as u64;
         // String/frame count fits in u32
         let string_count = self.strings.len() as u32;
@@ -498,13 +532,6 @@ impl<W: Write + Seek> ProfileWriter<W> {
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
-}
-
-/// Compress data with zstd.
-#[cfg(feature = "compression")]
-fn compress_zstd(data: &[u8], level: i32) -> Result<Vec<u8>> {
-    zstd::encode_all(std::io::Cursor::new(data), level)
-        .map_err(|e| super::error::Error::Io(std::io::Error::other(e)))
 }
 
 #[cfg(test)]
