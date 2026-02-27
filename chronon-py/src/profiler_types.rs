@@ -1,0 +1,284 @@
+use crate::thread_flags::{py_bool, ThreadFlags};
+use pyo3::prelude::*;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+/// Sampling mode enumeration.
+#[pyclass(eq, eq_int)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SamplingMode {
+    /// Sample all threads (wall-clock profiling).
+    All = 0,
+    /// Only sample threads currently on CPU.
+    CpuOnly = 1,
+    /// Only sample the thread holding the GIL.
+    GilOnly = 2,
+    /// Only sample threads with active exceptions.
+    Exception = 3,
+}
+
+impl From<SamplingMode> for chronon::SamplingMode {
+    fn from(mode: SamplingMode) -> Self {
+        match mode {
+            SamplingMode::All => chronon::SamplingMode::All,
+            SamplingMode::CpuOnly => chronon::SamplingMode::CpuOnly,
+            SamplingMode::GilOnly => chronon::SamplingMode::GilOnly,
+            SamplingMode::Exception => chronon::SamplingMode::Exception,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CaptureConfig {
+    pub(super) sample_interval_us: u64,
+    pub(super) mode: SamplingMode,
+    pub(super) native: bool,
+    pub(super) blocking: bool,
+    pub(super) opcodes: bool,
+}
+
+#[pyclass(frozen, eq, hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct FrameSnapshot {
+    pub(super) function: Arc<str>,
+    pub(super) file: Arc<str>,
+    #[pyo3(get)]
+    pub line: i32,
+    #[pyo3(get)]
+    pub is_native: bool,
+}
+
+#[pyclass(frozen, eq, hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct ThreadSnapshot {
+    #[pyo3(get)]
+    pub id: u64,
+    pub(super) flags: ThreadFlags,
+    #[pyo3(get)]
+    pub frames: Vec<FrameSnapshot>,
+}
+
+#[pymethods]
+impl FrameSnapshot {
+    #[getter]
+    fn function(&self) -> &str {
+        self.function.as_ref()
+    }
+
+    #[getter]
+    fn file(&self) -> &str {
+        self.file.as_ref()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FrameSnapshot(function='{}', file='{}', line={}, is_native={})",
+            self.function,
+            self.file,
+            self.line,
+            py_bool(self.is_native)
+        )
+    }
+
+    fn __str__(&self) -> String {
+        format!("{} ({}:{})", self.function, self.file, self.line)
+    }
+}
+
+/// Generates `#[pymethods]` flag-getter properties for any `#[pyclass]` that
+/// stores a `flags: ThreadFlags` field.  Keeps the accessors in one place so
+/// `ThreadSnapshot` (profiler) and `Sample` (reader) stay in sync.
+///
+/// Requires the `multiple-pymethods` pyo3 feature.
+macro_rules! impl_thread_flag_getters {
+    ($ty:ty) => {
+        #[pymethods]
+        impl $ty {
+            #[getter]
+            fn has_gil(&self) -> bool {
+                self.flags.has_gil
+            }
+
+            #[getter]
+            fn on_cpu(&self) -> bool {
+                self.flags.on_cpu
+            }
+
+            #[getter]
+            fn cpu_unknown(&self) -> bool {
+                self.flags.cpu_unknown
+            }
+
+            #[getter]
+            fn gil_requested(&self) -> bool {
+                self.flags.gil_requested
+            }
+
+            #[getter]
+            fn has_exception(&self) -> bool {
+                self.flags.has_exception
+            }
+
+            #[getter]
+            fn in_gc(&self) -> bool {
+                self.flags.in_gc
+            }
+        }
+    };
+}
+
+pub(crate) use impl_thread_flag_getters;
+
+impl_thread_flag_getters!(ThreadSnapshot);
+
+#[pymethods]
+impl ThreadSnapshot {
+    fn __repr__(&self) -> String {
+        format!(
+            "ThreadSnapshot(id={}, frames={}, {})",
+            self.id,
+            self.frames.len(),
+            self.flags.repr_fields()
+        )
+    }
+}
+
+#[pyclass(eq, eq_int)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobState {
+    Pending = 0,
+    Running = 1,
+    Done = 2,
+    Failed = 3,
+    Cancelled = 4,
+}
+
+#[pyclass(frozen, eq)]
+#[derive(Clone, PartialEq)]
+pub struct ProfileRunResult {
+    #[pyo3(get)]
+    pub pid: i32,
+    #[pyo3(get)]
+    pub output_path: PathBuf,
+    #[pyo3(get)]
+    pub sample_count: u64,
+    #[pyo3(get)]
+    pub duration_secs: f64,
+}
+
+#[pymethods]
+impl ProfileRunResult {
+    fn __repr__(&self) -> String {
+        format!(
+            "ProfileRunResult(pid={}, output_path='{}', sample_count={}, duration_secs={:.6})",
+            self.pid,
+            self.output_path.display(),
+            self.sample_count,
+            self.duration_secs
+        )
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct JobData {
+    pub(super) state: JobState,
+    pub(super) result: Option<ProfileRunResult>,
+    pub(super) error: Option<String>,
+}
+
+impl Default for JobData {
+    fn default() -> Self {
+        Self {
+            state: JobState::Pending,
+            result: None,
+            error: None,
+        }
+    }
+}
+
+#[pyclass(unsendable)]
+pub struct ProfileProcessJob {
+    pub(super) pid: i32,
+    pub(super) output_path: PathBuf,
+    pub(super) shared: Arc<(Mutex<JobData>, Condvar)>,
+    pub(super) cancel: Arc<AtomicBool>,
+    pub(super) handle: Option<JoinHandle<()>>,
+}
+
+static JOIN_REAPER: OnceLock<Option<Sender<JoinHandle<()>>>> = OnceLock::new();
+
+fn join_reaper_sender() -> Option<Sender<JoinHandle<()>>> {
+    JOIN_REAPER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<JoinHandle<()>>();
+            let spawn = std::thread::Builder::new()
+                .name("chronon-join-reaper".to_string())
+                .spawn(move || {
+                    while let Ok(handle) = rx.recv() {
+                        let _ = handle.join();
+                    }
+                });
+            match spawn {
+                Ok(_) => Some(tx),
+                Err(_) => None,
+            }
+        })
+        .clone()
+}
+
+pub(crate) fn reap_join_handle(handle: JoinHandle<()>) {
+    if let Some(tx) = join_reaper_sender() {
+        match tx.send(handle) {
+            Ok(()) => return,
+            Err(err) => {
+                // Fallback to detached behavior if the reaper channel closed.
+                drop(err.0);
+                return;
+            }
+        }
+    }
+    // Fallback to detached behavior if the reaper is unavailable.
+    drop(handle);
+}
+
+impl Drop for ProfileProcessJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        // Never block Python object destruction on a background profiler thread.
+        // `wait()` performs a synchronous joined shutdown when callers need completion.
+        if let Some(handle) = self.handle.take() {
+            reap_join_handle(handle);
+        }
+    }
+}
+
+#[pyclass(frozen, eq, hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SampleRecord {
+    #[pyo3(get)]
+    pub timestamp_us: u64,
+    #[pyo3(get)]
+    pub threads: Vec<ThreadSnapshot>,
+}
+
+#[pymethods]
+impl SampleRecord {
+    fn __repr__(&self) -> String {
+        format!(
+            "SampleRecord(timestamp_us={}, threads={})",
+            self.timestamp_us,
+            self.threads.len()
+        )
+    }
+}
+
+#[pyclass(unsendable)]
+pub struct ProcessRecordStream {
+    pub(super) cancel: Arc<AtomicBool>,
+    pub(super) receiver: Option<Receiver<Result<SampleRecord, String>>>,
+    pub(super) handle: Option<JoinHandle<()>>,
+}
