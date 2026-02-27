@@ -1,0 +1,528 @@
+//! Integration tests for `ChrometraceCollector`.
+
+use std::rc::Rc;
+
+use chronon::python::stack::ThreadStatus;
+use chronon::types::FrameList;
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+use chronon::{HybridFrame, HybridStack, NativeFrame, NativeSymbol};
+use chronon_formats::collectors::{ChrometraceCollector, Collector};
+
+mod collector_common;
+use collector_common::*;
+mod chrometrace_collector {
+    use super::*;
+
+    fn new_chrometrace_collector(output_path: &str) -> ChrometraceCollector {
+        ChrometraceCollector::new(output_path, 1234, 1_000_000, 1000)
+            .expect("create chrometrace collector")
+    }
+
+    #[test]
+    fn test_chrometrace_valid_json_structure() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let frames = vec![make_frame("test_func", "test.py", 42)];
+
+        // WHEN
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU,
+            )
+            .unwrap();
+        collector
+            .collect(
+                1,
+                1_001_000,
+                &make_frame_list(&frames),
+                ThreadStatus::ON_CPU,
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+        assert!(!events.is_empty(), "Should have trace events");
+        assert!(
+            events.iter().any(|e| e["ph"].as_str() == Some("M")),
+            "Should contain metadata events"
+        );
+        assert!(
+            events.iter().any(|e| e["ph"].as_str() == Some("B")),
+            "Should contain begin events"
+        );
+        assert!(
+            events.iter().any(|e| e["ph"].as_str() == Some("E")),
+            "Should contain end events"
+        );
+    }
+
+    #[test]
+    fn test_chrometrace_balanced_begin_end_per_thread() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let frames = vec![
+            make_frame("root", "test.py", 1),
+            make_frame("leaf", "test.py", 2),
+        ];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector
+            .collect(10, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(10, 1_002_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+        let mut b_count = 0usize;
+        let mut e_count = 0usize;
+        for event in events {
+            if event["tid"].as_u64() != Some(10) {
+                continue;
+            }
+            match event["ph"].as_str() {
+                Some("B") => b_count += 1,
+                Some("E") => e_count += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(b_count, e_count, "B/E events must be balanced");
+        assert!(b_count > 0, "Should contain slice events");
+    }
+
+    #[test]
+    fn test_chrometrace_identical_samples_do_not_reopen_stack() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let frames = vec![
+            make_frame("root", "test.py", 1),
+            make_frame("leaf", "test.py", 2),
+        ];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector
+            .collect(10, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(10, 1_001_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(10, 1_002_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+        let b_count = events
+            .iter()
+            .filter(|e| e["tid"].as_u64() == Some(10) && e["ph"].as_str() == Some("B"))
+            .count();
+        let e_count = events
+            .iter()
+            .filter(|e| e["tid"].as_u64() == Some(10) && e["ph"].as_str() == Some("E"))
+            .count();
+
+        // Identical stack should open once and close once at finalize.
+        // With empty status we synthesize 1 state frame (<OFF CPU>)
+        // plus the 2 Python frames.
+        assert_eq!(b_count, 3);
+        assert_eq!(e_count, 3);
+    }
+
+    #[test]
+    fn test_chrometrace_empty_no_output() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let collector = new_chrometrace_collector(&output_path);
+
+        // WHEN
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish empty collector");
+
+        // THEN
+        assert!(
+            !std::path::Path::new(&output_path).exists(),
+            "Empty collector should remove output file"
+        );
+    }
+
+    #[test]
+    fn test_chrometrace_multiple_threads_have_metadata() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let list = make_frame_list(&frames);
+
+        // WHEN
+        collector
+            .collect(100, 1_000_000, &list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        collector
+            .collect(200, 1_000_000, &list, ThreadStatus::ON_CPU)
+            .unwrap();
+        collector
+            .collect(100, 1_001_000, &list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        collector
+            .collect(200, 1_001_000, &list, ThreadStatus::ON_CPU)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+
+        let has_thread_100 = events.iter().any(|e| {
+            e["ph"].as_str() == Some("M")
+                && e["name"].as_str() == Some("thread_name")
+                && e["tid"].as_u64() == Some(100)
+        });
+        let has_thread_200 = events.iter().any(|e| {
+            e["ph"].as_str() == Some("M")
+                && e["name"].as_str() == Some("thread_name")
+                && e["tid"].as_u64() == Some(200)
+        });
+        assert!(has_thread_100, "Should contain metadata for thread 100");
+        assert!(has_thread_200, "Should contain metadata for thread 200");
+    }
+
+    #[test]
+    fn test_chrometrace_partial_stack_transition() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+
+        // iter_all_flamegraph_order reverses the vec, so store frames leaf-to-root
+        // so that the sample_buf ends up root-to-leaf: [A, B, C] / [A, B, D].
+        let frame_a = make_frame("A", "test.py", 1);
+        let frame_b = make_frame("B", "test.py", 2);
+        let frame_c = make_frame("C", "test.py", 3);
+        let frame_d = make_frame("D", "test.py", 4);
+
+        let frames_abc = vec![frame_c, frame_b.clone(), frame_a.clone()];
+        let frames_abd = vec![frame_d, frame_b, frame_a];
+
+        let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
+
+        // WHEN
+        collector
+            .collect(1, 1_000_000, &make_frame_list(&frames_abc), status)
+            .unwrap();
+        collector
+            .collect(1, 1_001_000, &make_frame_list(&frames_abd), status)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+
+        // Collect B/E events for tid=1 in order.
+        let slices: Vec<(&str, &str)> = events
+            .iter()
+            .filter(|e| e["tid"].as_u64() == Some(1))
+            .filter_map(|e| {
+                let ph = e["ph"].as_str()?;
+                if ph == "B" || ph == "E" {
+                    Some((ph, e["name"].as_str().unwrap_or("")))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Sample 1 sample_buf is [A, B, C, <HAS GIL>].
+        // At sample 2 [A, B, D, <HAS GIL>], common prefix is [A, B].
+        // We close C + <HAS GIL>, then open D + <HAS GIL>.
+        // Total opens: sample1(4) + sample2 delta(2) = 6.
+        let b_count = slices.iter().filter(|&&(ph, _)| ph == "B").count();
+        let e_count = slices.iter().filter(|&&(ph, _)| ph == "E").count();
+        assert_eq!(b_count, e_count, "B/E must be balanced: {slices:?}");
+        assert_eq!(
+            b_count, 6,
+            "Should have 6 opens (A, B, C, D + state): {slices:?}"
+        );
+
+        // A and B should each appear exactly once as B events (not reopened).
+        let a_opens = slices
+            .iter()
+            .filter(|&&(ph, n)| ph == "B" && n == "A")
+            .count();
+        let b_opens = slices
+            .iter()
+            .filter(|&&(ph, n)| ph == "B" && n == "B")
+            .count();
+        assert_eq!(a_opens, 1, "A should open exactly once: {slices:?}");
+        assert_eq!(b_opens, 1, "B should open exactly once: {slices:?}");
+
+        // The first E after B-C must come before B-D (C closes before D opens).
+        let c_begin_pos = slices
+            .iter()
+            .position(|&(ph, n)| ph == "B" && n == "C")
+            .expect("B-C exists");
+        let d_begin_pos = slices
+            .iter()
+            .position(|&(ph, n)| ph == "B" && n == "D")
+            .expect("B-D exists");
+        let first_e_after_c = slices
+            .iter()
+            .skip(c_begin_pos + 1)
+            .position(|&(ph, _)| ph == "E")
+            .map(|p| p + c_begin_pos + 1)
+            .expect("E after C");
+        assert!(
+            first_e_after_c < d_begin_pos,
+            "C should close before D opens: {slices:?}"
+        );
+    }
+
+    #[test]
+    fn test_chrometrace_empty_frame_list_is_skipped() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+        let empty_list = FrameList::default();
+        let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
+
+        // WHEN — real sample, then empty, then real again.
+        collector
+            .collect(1, 1_000_000, &frame_list, status)
+            .unwrap();
+        collector
+            .collect(1, 1_001_000, &empty_list, status)
+            .unwrap();
+        collector
+            .collect(1, 1_002_000, &frame_list, status)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+
+        // The empty sample should be silently dropped.  The two real samples
+        // have identical stacks, so the stack is opened once and closed once
+        // at finalize — just like consecutive identical samples.
+        let b_count = events
+            .iter()
+            .filter(|e| e["tid"].as_u64() == Some(1) && e["ph"].as_str() == Some("B"))
+            .count();
+        let e_count = events
+            .iter()
+            .filter(|e| e["tid"].as_u64() == Some(1) && e["ph"].as_str() == Some("E"))
+            .count();
+        assert_eq!(b_count, e_count, "B/E must be balanced");
+        assert_eq!(
+            b_count, 2,
+            "Stack should open once for state+frame (empty sample skipped)"
+        );
+    }
+
+    #[test]
+    fn test_chrometrace_flow_events_connect_consecutive_samples() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let list = make_frame_list(&frames);
+        let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
+
+        // WHEN
+        collector.collect(1, 1_000_000, &list, status).unwrap();
+        collector.collect(1, 1_001_000, &list, status).unwrap();
+        collector.collect(1, 1_002_000, &list, status).unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+
+        let flow_starts: Vec<_> = events
+            .iter()
+            .filter(|e| e["tid"].as_u64() == Some(1) && e["ph"].as_str() == Some("s"))
+            .collect();
+        let flow_ends: Vec<_> = events
+            .iter()
+            .filter(|e| e["tid"].as_u64() == Some(1) && e["ph"].as_str() == Some("f"))
+            .collect();
+
+        // 3 samples produce 2 flow pairs (1→2, 2→3).
+        assert_eq!(flow_starts.len(), 2, "Should have 2 flow start events");
+        assert_eq!(flow_ends.len(), 2, "Should have 2 flow end events");
+
+        // Each pair shares a unique flow id.
+        for (s, f) in flow_starts.iter().zip(flow_ends.iter()) {
+            assert_eq!(
+                s["id"], f["id"],
+                "Flow start and end should share the same id"
+            );
+        }
+
+        // Flow ids are distinct across pairs.
+        assert_ne!(
+            flow_starts[0]["id"], flow_starts[1]["id"],
+            "Flow ids should be unique across pairs"
+        );
+
+        // First flow connects ts 1_000_000 → 1_001_000.
+        assert_eq!(flow_starts[0]["ts"].as_u64(), Some(1_000_000));
+        assert_eq!(flow_ends[0]["ts"].as_u64(), Some(1_001_000));
+
+        // Second flow connects ts 1_001_000 → 1_002_000.
+        assert_eq!(flow_starts[1]["ts"].as_u64(), Some(1_001_000));
+        assert_eq!(flow_ends[1]["ts"].as_u64(), Some(1_002_000));
+    }
+
+    #[test]
+    fn test_chrometrace_single_sample_thread() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let frames = vec![make_frame("short_lived", "worker.py", 1)];
+        let list = make_frame_list(&frames);
+        let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
+
+        // WHEN — thread appears exactly once (simulates a short-lived thread).
+        collector.collect(99, 1_000_000, &list, status).unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+
+        let thread_events: Vec<_> = events
+            .iter()
+            .filter(|e| e["tid"].as_u64() == Some(99))
+            .collect();
+        assert!(
+            !thread_events.is_empty(),
+            "Should have events for the thread"
+        );
+
+        // B/E must be balanced even with a single sample.
+        let b_count = thread_events
+            .iter()
+            .filter(|e| e["ph"].as_str() == Some("B"))
+            .count();
+        let e_count = thread_events
+            .iter()
+            .filter(|e| e["ph"].as_str() == Some("E"))
+            .count();
+        assert_eq!(
+            b_count, e_count,
+            "B/E must be balanced for single-sample thread"
+        );
+        assert_eq!(b_count, 2, "Single sample should open state+frame once");
+
+        // The B event opens at the sample timestamp.
+        let begin = thread_events
+            .iter()
+            .find(|e| e["ph"].as_str() == Some("B"))
+            .expect("Should have a B event");
+        assert_eq!(begin["ts"].as_u64(), Some(1_000_000));
+
+        // The E event closes at sample_ts + interval (1000 us).
+        let end = thread_events
+            .iter()
+            .find(|e| e["ph"].as_str() == Some("E"))
+            .expect("Should have an E event");
+        assert_eq!(end["ts"].as_u64(), Some(1_001_000));
+
+        // No flow events — only one sample, nothing to connect.
+        let flow_count = thread_events
+            .iter()
+            .filter(|e| matches!(e["ph"].as_str(), Some("s" | "f")))
+            .count();
+        assert_eq!(flow_count, 0, "Single sample should have no flow events");
+    }
+
+    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn test_chrometrace_filter_python_runtime() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector =
+            new_chrometrace_collector(&output_path).with_filter_python_runtime(true);
+
+        let hybrid = HybridStack::with_frames(vec![
+            make_hybrid_python_frame("my_func", "app.py", 10),
+            HybridFrame::Native(NativeFrame {
+                pc: 0x1000,
+                sp: 0,
+                symbol: Some(NativeSymbol {
+                    name: Rc::from("_PyEval_EvalFrameDefault"),
+                    module: Rc::from("libpython.so"),
+                    file: None,
+                    line: Some(100),
+                    offset: 0,
+                    is_eval_frame: false,
+                    should_ignore: true,
+                }),
+                is_python_runtime: false,
+            }),
+        ]);
+        let frame_list = FrameList::from_hybrid(hybrid);
+
+        // WHEN
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &frame_list,
+                ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU,
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+
+        let has_python = events
+            .iter()
+            .any(|e| e["ph"].as_str() == Some("B") && e["name"].as_str() == Some("my_func"));
+        let has_runtime = events.iter().any(|e| {
+            e["ph"].as_str() == Some("B")
+                && e["name"].as_str().is_some_and(|n| n.contains("_PyEval"))
+        });
+
+        assert!(has_python, "Should include the Python frame");
+        assert!(!has_runtime, "Should filter out the runtime native frame");
+    }
+}

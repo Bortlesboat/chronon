@@ -1,0 +1,319 @@
+//! Integration tests for `SpeedscopeCollector`.
+
+use chronon::python::stack::ThreadStatus;
+use chronon_formats::collectors::{Collector, SpeedscopeCollector};
+
+mod collector_common;
+use collector_common::*;
+mod speedscope_collector {
+    use super::*;
+
+    fn new_speedscope_collector(output_path: &str) -> SpeedscopeCollector {
+        SpeedscopeCollector::new(output_path, 1_000_000, 1000).expect("create speedscope collector")
+    }
+
+    #[test]
+    fn test_speedscope_valid_json() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+        let frames = vec![make_frame("test_func", "test.py", 42)];
+
+        // WHEN
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        assert!(json.get("$schema").is_some(), "Should have $schema");
+        assert!(json.get("profiles").is_some(), "Should have profiles");
+        assert!(json.get("shared").is_some(), "Should have shared");
+
+        let schema = json["$schema"].as_str().unwrap();
+        assert!(
+            schema.contains("speedscope"),
+            "Schema should reference speedscope"
+        );
+    }
+
+    #[test]
+    fn test_speedscope_profile_structure() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+
+        // WHEN
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let profiles = json["profiles"].as_array().expect("profiles array");
+        assert!(!profiles.is_empty(), "Should have at least one profile");
+
+        let profile = &profiles[0];
+        assert_eq!(profile["type"].as_str(), Some("sampled"));
+        assert_eq!(profile["unit"].as_str(), Some("microseconds"));
+        assert!(profile.get("samples").is_some(), "Should have samples");
+        assert!(profile.get("weights").is_some(), "Should have weights");
+    }
+
+    #[test]
+    fn test_speedscope_samples_weights_match() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collect_n_samples(&mut collector, 10, 1, &frame_list, ThreadStatus::empty());
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let profile = &json["profiles"][0];
+
+        let samples = profile["samples"].as_array().expect("samples array");
+        let weights = profile["weights"].as_array().expect("weights array");
+        assert_eq!(
+            samples.len(),
+            weights.len(),
+            "samples and weights must have same length"
+        );
+        assert_eq!(
+            samples.len(),
+            1,
+            "Identical consecutive stacks should be run-length compressed"
+        );
+        assert_eq!(
+            weights[0].as_u64().expect("weight"),
+            10_000,
+            "Weight should accumulate sample interval across equal samples"
+        );
+    }
+
+    #[test]
+    fn test_speedscope_frame_deduplication() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+        let frames = vec![make_frame("dup_func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collect_n_samples(&mut collector, 10, 1, &frame_list, ThreadStatus::empty());
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let shared_frames = json["shared"]["frames"].as_array().expect("frames array");
+        let dup_count = shared_frames
+            .iter()
+            .filter(|f| f["name"].as_str() == Some("dup_func"))
+            .count();
+        assert_eq!(dup_count, 1, "Frame should appear only once (deduplicated)");
+    }
+
+    #[test]
+    fn test_speedscope_weight_calculation() {
+        // GIVEN
+        let sample_interval_us = 1000u64;
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = SpeedscopeCollector::new(&output_path, 1_000_000, sample_interval_us)
+            .expect("create speedscope collector");
+        let frames = vec![make_frame("func", "test.py", 1)];
+
+        // WHEN
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let weights = json["profiles"][0]["weights"].as_array().expect("weights");
+        assert!(!weights.is_empty());
+        assert_eq!(weights[0].as_u64().expect("weight"), sample_interval_us);
+    }
+
+    #[test]
+    fn test_speedscope_stack_transitions_create_new_runs() {
+        // GIVEN
+        let sample_interval_us = 1000u64;
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = SpeedscopeCollector::new(&output_path, 1_000_000, sample_interval_us)
+            .expect("create speedscope collector");
+
+        let frames_a = vec![
+            make_frame("root", "test.py", 1),
+            make_frame("a", "test.py", 2),
+        ];
+        let frames_b = vec![
+            make_frame("root", "test.py", 1),
+            make_frame("b", "test.py", 3),
+        ];
+        let list_a = make_frame_list(&frames_a);
+        let list_b = make_frame_list(&frames_b);
+
+        // WHEN
+        for i in 0..2u64 {
+            collector
+                .collect(
+                    1,
+                    1_000_000 + i * sample_interval_us,
+                    &list_a,
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
+        }
+        for i in 0..3u64 {
+            collector
+                .collect(
+                    1,
+                    1_002_000 + i * sample_interval_us,
+                    &list_b,
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
+        }
+        collector
+            .collect(1, 1_005_000, &list_a, ThreadStatus::empty())
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let profile = &json["profiles"][0];
+        let samples = profile["samples"].as_array().expect("samples");
+        let weights = profile["weights"].as_array().expect("weights");
+
+        assert_eq!(samples.len(), 3);
+        assert_eq!(weights.len(), 3);
+        assert_eq!(weights[0].as_u64(), Some(2_000));
+        assert_eq!(weights[1].as_u64(), Some(3_000));
+        assert_eq!(weights[2].as_u64(), Some(1_000));
+    }
+
+    #[test]
+    fn test_speedscope_multiple_threads() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+        let frames1 = vec![make_frame("thread1_func", "t1.py", 1)];
+        let frames2 = vec![make_frame("thread2_func", "t2.py", 2)];
+
+        // WHEN
+        for i in 0..5u64 {
+            collector
+                .collect(
+                    100,
+                    1_000_000 + i * 1000,
+                    &make_frame_list(&frames1),
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
+            collector
+                .collect(
+                    200,
+                    1_000_000 + i * 1000,
+                    &make_frame_list(&frames2),
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
+        }
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let profiles = json["profiles"].as_array().expect("profiles array");
+        assert_eq!(profiles.len(), 2, "Should have one profile per thread");
+    }
+
+    #[test]
+    fn test_speedscope_chain_frame_list() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+        let fresh = vec![make_frame("fresh_func", "fresh.py", 1)];
+        let cached = vec![
+            make_frame("cached_func1", "cached.py", 10),
+            make_frame("cached_func2", "cached.py", 20),
+        ];
+
+        // WHEN
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_chain_frame_list(fresh, cached, 0),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let shared_frames = json["shared"]["frames"].as_array().expect("frames");
+        let names: Vec<&str> = shared_frames
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .collect();
+
+        assert!(names.contains(&"fresh_func"));
+        assert!(names.contains(&"cached_func1"));
+        assert!(names.contains(&"cached_func2"));
+    }
+
+    #[test]
+    fn test_speedscope_empty_no_output() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let collector = new_speedscope_collector(&output_path);
+
+        // WHEN
+        let result = Box::new(collector).finish(&output_path);
+
+        // THEN
+        assert!(
+            result.is_ok(),
+            "Empty collector should complete without error"
+        );
+    }
+}

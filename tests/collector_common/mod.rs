@@ -1,0 +1,109 @@
+#![allow(dead_code)]
+
+use std::rc::Rc;
+
+use tempfile::NamedTempFile;
+
+use chronon::python::stack::ThreadStatus;
+use chronon::types::{FrameInfo, FrameList, LocationInfo};
+use chronon_formats::collectors::Collector;
+
+pub fn read_json_file(path: &str) -> serde_json::Value {
+    let content = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("Failed to read file '{path}': {e}"));
+    serde_json::from_str(&content).unwrap_or_else(|e| {
+        panic!(
+            "Failed to parse JSON: {}\nContent preview: {}",
+            e,
+            &content[..content.len().min(500)]
+        )
+    })
+}
+
+pub fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
+    FrameInfo::new(
+        file,
+        LocationInfo {
+            lineno,
+            end_lineno: lineno,
+            column: 0,
+            end_column: 0,
+        },
+        func,
+        None,
+        false,
+    )
+}
+
+pub fn make_frame_list(frames: &[FrameInfo]) -> FrameList {
+    FrameList::owned(frames.to_vec())
+}
+
+pub fn make_chain_frame_list(
+    fresh: Vec<FrameInfo>,
+    cached: Vec<FrameInfo>,
+    cached_start_idx: usize,
+) -> FrameList {
+    FrameList::chain(fresh, Rc::new(cached), cached_start_idx)
+}
+
+pub fn temp_output_path() -> (NamedTempFile, String) {
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+    (temp_file, path)
+}
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+use chronon::{HybridFrame, NativeFrame, NativeSymbol};
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub fn make_hybrid_python_frame(func: &str, file: &str, lineno: i32) -> HybridFrame {
+    HybridFrame::Python(make_frame(func, file, lineno))
+}
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub fn make_hybrid_native_frame_with_symbol(
+    name: &str,
+    module: &str,
+    line: Option<u32>,
+    pc: u64,
+) -> HybridFrame {
+    HybridFrame::Native(NativeFrame {
+        pc,
+        sp: 0,
+        symbol: Some(NativeSymbol {
+            name: Rc::from(name),
+            module: Rc::from(module),
+            file: None,
+            line,
+            offset: 0,
+            is_eval_frame: false,
+            should_ignore: false,
+        }),
+        is_python_runtime: false,
+    })
+}
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub fn make_hybrid_native_frame_no_symbol(pc: u64) -> HybridFrame {
+    HybridFrame::Native(NativeFrame {
+        pc,
+        sp: 0,
+        symbol: None,
+        is_python_runtime: false,
+    })
+}
+
+pub fn collect_n_samples<C: Collector>(
+    collector: &mut C,
+    n: u64,
+    thread_id: u64,
+    frame_list: &FrameList,
+    status: ThreadStatus,
+) {
+    for i in 0..n {
+        collector
+            .collect(thread_id, 1_000_000 + i * 1000, frame_list, status)
+            .unwrap();
+    }
+}

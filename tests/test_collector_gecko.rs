@@ -1,0 +1,280 @@
+//! Integration tests for `GeckoCollector`.
+
+use chronon::python::stack::ThreadStatus;
+use chronon_formats::collectors::{Collector, GeckoCollector, GeckoOptions};
+
+mod collector_common;
+use collector_common::*;
+mod gecko_collector {
+    use super::*;
+
+    fn new_gecko_collector(output_path: &str) -> GeckoCollector {
+        GeckoCollector::new(output_path, 1234, 1_000_000, 1000).expect("create gecko collector")
+    }
+
+    #[test]
+    fn test_gecko_valid_json_structure() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("test_func", "test.py", 42)];
+
+        // WHEN
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        assert!(json.get("meta").is_some(), "Should have 'meta'");
+        assert!(json.get("threads").is_some(), "Should have 'threads'");
+        assert!(json.get("shared").is_some(), "Should have 'shared'");
+        assert!(
+            json["shared"].get("stringArray").is_some(),
+            "Should have stringArray"
+        );
+    }
+
+    #[test]
+    fn test_gecko_nine_categories() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+
+        // WHEN
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let categories = json["meta"]["categories"]
+            .as_array()
+            .expect("categories array");
+        assert_eq!(categories.len(), 9, "Should have exactly 9 categories");
+
+        let names: Vec<&str> = categories
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        for expected in &[
+            "Other",
+            "Python",
+            "Native",
+            "GC",
+            "GIL",
+            "CPU",
+            "Code Type",
+            "Opcodes",
+            "Exception",
+        ] {
+            assert!(names.contains(expected), "Missing category: {expected}");
+        }
+    }
+
+    #[test]
+    fn test_gecko_thread_data_structure() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+
+        // WHEN
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let threads = json["threads"].as_array().expect("threads array");
+        assert!(!threads.is_empty(), "Should have at least one thread");
+
+        let thread = &threads[0];
+        assert!(thread.get("samples").is_some(), "Should have samples");
+        assert!(thread.get("stackTable").is_some(), "Should have stackTable");
+        assert!(thread.get("frameTable").is_some(), "Should have frameTable");
+        assert!(thread.get("funcTable").is_some(), "Should have funcTable");
+    }
+
+    #[test]
+    fn test_gecko_string_deduplication() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("duplicate_name", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collect_n_samples(&mut collector, 10, 1, &frame_list, ThreadStatus::empty());
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let string_array = json["shared"]["stringArray"]
+            .as_array()
+            .expect("stringArray");
+        let count = string_array
+            .iter()
+            .filter(|s| s.as_str() == Some("duplicate_name"))
+            .count();
+        assert_eq!(count, 1, "String should appear only once (deduplicated)");
+    }
+
+    #[test]
+    fn test_gecko_gil_markers() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        collector
+            .collect(1, 2_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(1, 3_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(
+            content.contains("GIL") || content.contains("HasGIL") || content.contains("NoGIL"),
+            "Should contain GIL-related content"
+        );
+    }
+
+    #[test]
+    fn test_gecko_cpu_markers() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::ON_CPU)
+            .unwrap();
+        collector
+            .collect(1, 2_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(
+            content.contains("CPU") || content.contains("OnCPU") || content.contains("OffCPU"),
+            "Should contain CPU-related content"
+        );
+    }
+
+    #[test]
+    fn test_gecko_exception_markers() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(1, 2_000_000, &frame_list, ThreadStatus::HAS_EXCEPTION)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(
+            content.contains("Exception") || content.contains("HasException"),
+            "Should contain exception-related content"
+        );
+    }
+
+    #[test]
+    fn test_gecko_skip_idle() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = GeckoCollector::with_options(
+            &output_path,
+            1234,
+            1_000_000,
+            1000,
+            GeckoOptions { skip_idle: true },
+        )
+        .expect("create gecko collector");
+        let frames = vec![make_frame("idle_func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap(); // Idle
+        collector
+            .collect(1, 2_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap(); // Active
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        assert!(json.get("threads").is_some());
+    }
+
+    #[test]
+    fn test_gecko_empty_no_output() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let collector = new_gecko_collector(&output_path);
+
+        // WHEN
+        let result = Box::new(collector).finish(&output_path);
+
+        // THEN
+        assert!(
+            result.is_ok(),
+            "Empty collector should complete without error"
+        );
+    }
+}
