@@ -119,7 +119,14 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<reader::Profile>()?;
     m.add_class::<reader::Sample>()?;
+    m.add_class::<reader::SampleIter>()?;
     m.add_class::<reader::Frame>()?;
+    m.add_class::<reader::FrameIter>()?;
+    m.add_class::<reader::CollapsedStack>()?;
+    m.add_class::<reader::OpcodePosition>()?;
+    m.add_class::<reader::LineOpcodeStat>()?;
+    m.add_class::<reader::RuntimeStats>()?;
+    m.add_class::<reader::HeatmapData>()?;
     m.add_function(wrap_pyfunction!(reader::read_profile, m)?)?;
 
     Ok(())
