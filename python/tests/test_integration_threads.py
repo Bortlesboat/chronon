@@ -25,6 +25,7 @@ from .helpers import (
     find_thread_with_frame,
     find_frame,
     get_function_names,
+    count_threads_at,
     assert_frame_matches,
     profile_process_blocking,
 )
@@ -77,11 +78,14 @@ class TestMultipleThreads:
                 _wait_for_signal(client, b"ready")
 
                 profiler = Profiler(proc.pid)
-                sample = retry_sample(profiler, lambda s: len(s) >= 4)
+
+                # Retry until all 3 workers reach time.sleep (line 17).
+                sample = retry_sample(
+                    profiler,
+                    lambda s: count_threads_at(s, "thread_func_3", 17) == 3,
+                )
 
                 # THEN
-
-                assert len(sample) >= 4, f"Expected >= 4 threads, got {len(sample)}"
 
                 worker_threads = [
                     t

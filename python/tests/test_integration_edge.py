@@ -25,6 +25,7 @@ from .helpers import (
     find_thread_with_frame,
     find_frame,
     get_function_names,
+    count_threads_at,
     assert_frame_matches,
     profile_process_blocking,
 )
@@ -164,9 +165,10 @@ class TestDeepRecursion:
                 _wait_for_signal(client, b"ready")
 
                 profiler = Profiler(proc.pid)
+                # Retry until the deepest frame reaches time.sleep (line 10).
                 sample = retry_sample(
                     profiler,
-                    lambda s: find_thread_with_function(s, "recursive") is not None,
+                    lambda s: count_threads_at(s, "recursive", 10) >= 1,
                 )
 
                 thread = find_thread_with_function(sample, "recursive")

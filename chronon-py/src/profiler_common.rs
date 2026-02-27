@@ -4,7 +4,7 @@ use crate::profiler_internal::StreamInterners;
 use crate::profiler_types::SamplingMode;
 use pyo3::prelude::*;
 
-pub(crate) const MAX_CONSECUTIVE_SAMPLE_FAILURES: u32 = 10;
+pub(crate) const MAX_CONSECUTIVE_SAMPLE_FAILURES: u32 = 100;
 pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 128;
 
 /// Live profiler that wraps `chronon::Sampler`.
