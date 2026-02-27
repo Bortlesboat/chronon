@@ -1,7 +1,7 @@
 //! Common utilities for collectors.
 
-use std::fmt::Write;
-use std::io::{self, Read};
+use std::fmt::Write as FmtWrite;
+use std::io::{self, Read, Write as IoWrite};
 use std::path::{Path, PathBuf};
 
 #[inline]
@@ -28,6 +28,43 @@ pub fn escape_json_string(s: &str) -> String {
         }
     }
     result
+}
+
+#[inline]
+pub fn write_escaped_json(writer: &mut impl IoWrite, s: &str) -> io::Result<()> {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        let escape: &[u8] = match b {
+            b'"' => br#"\""#,
+            b'\\' => br"\\",
+            b'\n' => br"\n",
+            b'\r' => br"\r",
+            b'\t' => br"\t",
+            b if b < 0x20 => {
+                if start < i {
+                    writer.write_all(&bytes[start..i])?;
+                }
+                writer.write_fmt(format_args!("\\u{:04x}", b))?;
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+
+        if start < i {
+            writer.write_all(&bytes[start..i])?;
+        }
+        writer.write_all(escape)?;
+        start = i + 1;
+    }
+
+    if start < bytes.len() {
+        writer.write_all(&bytes[start..])?;
+    }
+
+    Ok(())
 }
 
 #[inline]

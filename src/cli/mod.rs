@@ -329,6 +329,8 @@ pub enum OutputFormat {
     Gecko,
     /// Speedscope JSON format (<https://www.speedscope.app>/)
     Speedscope,
+    /// Chrome Trace Event JSON format (<https://ui.perfetto.dev>/)
+    Chrometrace,
     /// Collapsed/folded stack format (for FlameGraph tools)
     Stackcollapse,
 }
@@ -341,6 +343,7 @@ impl OutputFormat {
             OutputFormat::Binary => "profile.bin",
             OutputFormat::Gecko => "profile.gecko.json",
             OutputFormat::Speedscope => "profile.speedscope.json",
+            OutputFormat::Chrometrace => "profile.chrometrace.json",
             OutputFormat::Stackcollapse => "profile.folded",
         }
     }
@@ -352,6 +355,7 @@ impl OutputFormat {
             OutputFormat::Binary => "binary",
             OutputFormat::Gecko => "gecko",
             OutputFormat::Speedscope => "speedscope",
+            OutputFormat::Chrometrace => "chrometrace",
             OutputFormat::Stackcollapse => "stackcollapse",
         }
     }
@@ -363,6 +367,7 @@ impl OutputFormat {
             OutputFormat::Binary => "binary profile",
             OutputFormat::Gecko => "Firefox Profiler JSON",
             OutputFormat::Speedscope => "speedscope JSON",
+            OutputFormat::Chrometrace => "Chrome Trace Event JSON (Perfetto)",
             OutputFormat::Stackcollapse => "collapsed stacks",
         }
     }
@@ -377,6 +382,8 @@ pub enum ReplayOutputFormat {
     Gecko,
     /// Speedscope JSON format (<https://www.speedscope.app>/)
     Speedscope,
+    /// Chrome Trace Event JSON format (<https://ui.perfetto.dev>/)
+    Chrometrace,
     /// Collapsed/folded stack format (for FlameGraph tools)
     Stackcollapse,
 }
@@ -388,6 +395,7 @@ impl ReplayOutputFormat {
             Self::Flamegraph => OutputFormat::Flamegraph,
             Self::Gecko => OutputFormat::Gecko,
             Self::Speedscope => OutputFormat::Speedscope,
+            Self::Chrometrace => OutputFormat::Chrometrace,
             Self::Stackcollapse => OutputFormat::Stackcollapse,
         }
     }

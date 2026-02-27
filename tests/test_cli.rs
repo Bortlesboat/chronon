@@ -276,6 +276,30 @@ mod run_output_formats {
     }
 
     #[test]
+    fn test_run_chrometrace_output() {
+        // GIVEN
+        let (fixture, _stream) = setup_python_with_socket(10);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        // WHEN
+        let output = run_chronon_profile(fixture.pid(), "chrometrace", &output_path, 1);
+
+        // THEN
+        assert_chronon_success(&output, "Chrometrace profiling");
+        let json = read_json_file(&output_path);
+        let events = json
+            .get("traceEvents")
+            .and_then(|v| v.as_array())
+            .expect("Chrometrace JSON should have traceEvents array");
+        assert!(!events.is_empty(), "Chrometrace should have events");
+        assert!(
+            events.iter().any(|e| e["ph"].as_str() == Some("B")),
+            "Chrometrace should include begin slice events"
+        );
+    }
+
+    #[test]
     fn test_run_speedscope_output() {
         let (fixture, _stream) = setup_python_with_socket(10);
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
@@ -299,6 +323,44 @@ mod run_output_formats {
             !frames.is_empty(),
             "Should have at least one frame definition"
         );
+    }
+}
+
+mod replay_command {
+    use super::*;
+
+    #[test]
+    fn test_replay_to_chrometrace_output() {
+        // GIVEN
+        let (fixture, _stream) = setup_python_with_socket(10);
+
+        let temp_binary = NamedTempFile::new().expect("Failed to create temp binary file");
+        let binary_path = temp_binary.path().to_string_lossy().to_string();
+        let profile_output = run_chronon_profile(fixture.pid(), "binary", &binary_path, 1);
+        assert_chronon_success(&profile_output, "Binary profiling for replay");
+
+        let temp_trace = NamedTempFile::new().expect("Failed to create temp trace file");
+        let trace_path = temp_trace.path().to_string_lossy().to_string();
+
+        // WHEN
+        let replay_output = run_chronon(&[
+            "replay",
+            &binary_path,
+            "-f",
+            "chrometrace",
+            "-o",
+            &trace_path,
+        ]);
+
+        // THEN
+        assert_chronon_success(&replay_output, "Replay to chrometrace");
+
+        let json = read_json_file(&trace_path);
+        let events = json
+            .get("traceEvents")
+            .and_then(|v| v.as_array())
+            .expect("Chrometrace replay JSON should have traceEvents array");
+        assert!(!events.is_empty(), "Chrometrace replay should have events");
     }
 }
 

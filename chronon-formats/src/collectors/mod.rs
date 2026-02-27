@@ -1,6 +1,7 @@
 //! Collectors and binary profile format.
 
 mod binary;
+mod chrometrace;
 mod flamegraph;
 pub mod gecko;
 mod speedscope;
@@ -9,6 +10,7 @@ pub(crate) mod stacks;
 pub mod utils;
 
 pub use binary::BinaryCollector;
+pub use chrometrace::ChrometraceCollector;
 pub use flamegraph::FlamegraphCollector;
 pub use gecko::{GeckoCollector, GeckoOptions};
 pub use speedscope::SpeedscopeCollector;

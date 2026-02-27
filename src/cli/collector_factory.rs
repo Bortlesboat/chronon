@@ -1,6 +1,6 @@
 use chronon_formats::collectors::{
-    BinaryCollector, Collector, FlamegraphCollector, GeckoCollector, GeckoOptions,
-    SpeedscopeCollector, StackCollapseCollector,
+    BinaryCollector, ChrometraceCollector, Collector, FlamegraphCollector, GeckoCollector,
+    GeckoOptions, SpeedscopeCollector, StackCollapseCollector,
 };
 
 use crate::cli::commands::run::RunOptions;
@@ -51,6 +51,11 @@ pub fn build_run_collector(
                 .map_err(|e| format!("Failed to create speedscope collector: {e}"))?
                 .with_filter_python_runtime(filter_runtime),
         )),
+        OutputFormat::Chrometrace => Ok(Box::new(
+            ChrometraceCollector::new(output, pid, start_timestamp_us, sample_interval_us)
+                .map_err(|e| format!("Failed to create chrometrace collector: {e}"))?
+                .with_filter_python_runtime(filter_runtime),
+        )),
         OutputFormat::Stackcollapse => Ok(Box::new(
             StackCollapseCollector::new().with_filter_python_runtime(filter_runtime),
         )),
@@ -74,6 +79,10 @@ pub fn build_replay_collector(
         OutputFormat::Speedscope => Ok(Box::new(
             SpeedscopeCollector::new(output, start_timestamp_us, sample_interval_us)
                 .map_err(|e| format!("Failed to create speedscope collector: {e}"))?,
+        )),
+        OutputFormat::Chrometrace => Ok(Box::new(
+            ChrometraceCollector::new(output, REPLAY_PID, start_timestamp_us, sample_interval_us)
+                .map_err(|e| format!("Failed to create chrometrace collector: {e}"))?,
         )),
         OutputFormat::Stackcollapse => Ok(Box::new(StackCollapseCollector::new())),
         OutputFormat::Binary => Err("replay does not support --format binary".to_string()),
