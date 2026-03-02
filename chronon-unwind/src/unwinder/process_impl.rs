@@ -213,14 +213,18 @@ impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Proces
             && self.process_controller_mut().is_none()
         {
             let pid = self.handle.pid();
-            self.init_process_controller(pid);
+            self.init_process_controller(pid).with_context(|| {
+                format!("failed to initialize process controller for pid {pid}")
+            })?;
         }
 
         #[cfg(target_os = "macos")]
         if needs_controller && self.process_controller_mut().is_none() {
             let pid = self.handle.pid();
             let task = self.handle.task();
-            self.init_process_controller(pid, task);
+            self.init_process_controller(pid, task).with_context(|| {
+                format!("failed to initialize process controller for pid {pid}")
+            })?;
         }
 
         // Convert to Initialized state using the helper in remote.rs
@@ -262,7 +266,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         #[cfg(target_os = "linux")]
         if let Some(controller) = self.process_controller_mut() {
-            let _ = controller.drain_events();
+            if let Err(e) = controller.drain_events() {
+                tracing::debug!("drain_events failed during sampling: {e}");
+            }
         }
 
         crate::debug_log!(
@@ -468,11 +474,19 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             let tid_i32 = tid.as_u64() as i32;
 
             if let Some(controller) = self.process_controller_mut() {
-                return controller.stop_thread(tid_i32).is_ok();
+                match controller.stop_thread(tid_i32) {
+                    Ok(_) => return true,
+                    Err(e) => {
+                        tracing::warn!(tid = tid_i32, "failed to stop thread for native unwinding: {e}");
+                        return false;
+                    }
+                }
             }
 
-            if self.profiling_config.blocking {
-                tracing::debug!("Blocking enabled but process controller not initialized");
+            if self.native_config.enabled || self.profiling_config.blocking {
+                tracing::warn!(
+                    "native/blocking profiling requires process controller but it was not initialized"
+                );
             }
 
             false
@@ -482,8 +496,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         {
             // Find thread_act for this thread_id
             let Some(controller) = self.process_controller_mut() else {
-                if self.profiling_config.blocking {
-                    tracing::debug!("Blocking enabled but process controller not initialized");
+                if self.native_config.enabled || self.profiling_config.blocking {
+                    tracing::warn!(
+                        "native/blocking profiling requires process controller but it was not initialized"
+                    );
                 }
                 return false;
             };
@@ -496,7 +512,13 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 return false;
             };
 
-            controller.stop_thread(thread_act).is_ok()
+            match controller.stop_thread(thread_act) {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!(tid = %tid, "failed to stop thread for native unwinding: {e}");
+                    false
+                }
+            }
         }
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -512,7 +534,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         let tid_i32 = tid.as_u64() as i32;
 
         if let Some(controller) = self.process_controller_mut() {
-            let _ = controller.continue_thread(tid_i32, None);
+            if let Err(e) = controller.continue_thread(tid_i32, None) {
+                tracing::warn!(tid = tid_i32, "failed to resume thread: {e}");
+            }
         }
     }
 
@@ -532,7 +556,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             return;
         };
 
-        let _ = controller.continue_thread(thread_act, None);
+        if let Err(e) = controller.continue_thread(thread_act, None) {
+            tracing::warn!(tid = %tid, "failed to resume thread: {e}");
+        }
     }
 
     /// Capture native state for a thread (assumes thread is already suspended).
@@ -758,7 +784,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         #[cfg(target_os = "linux")]
         if let Some(controller) = self.process_controller_mut() {
-            let _ = controller.drain_events();
+            if let Err(e) = controller.drain_events() {
+                tracing::debug!("drain_events failed during sampling: {e}");
+            }
         }
 
         self.maybe_refresh_native_modules();

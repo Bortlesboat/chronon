@@ -613,8 +613,8 @@ impl ModuleSource for DyldModuleManager {
 // 64-bit platform: Mach-O u64 offsets/sizes fit in usize
 #[tracing::instrument(name = "Load Mach-O unwind sections", level = "debug", skip(), fields(path = %path.display()))]
 pub fn load_macho_sections_from_path(path: &Path) -> Result<MachoSectionInfo> {
-    let file = File::open(path).map_err(Error::Io)?;
-    let mmap = unsafe { Mmap::map(&file) }.map_err(Error::Io)?;
+    let file = File::open(path)?;
+    let mmap = unsafe { Mmap::map(&file) }?;
 
     let mach = Mach::parse(&mmap).map_err(|e| {
         Error::RuntimeError(format!("Failed to parse Mach-O {}: {}", path.display(), e))

@@ -519,7 +519,7 @@ mod error_api {
     fn test_sampler_error_display() {
         // GIVEN
         let not_python_err = SamplerError::NotPython;
-        let permission_err = SamplerError::PermissionDenied;
+        let permission_err = SamplerError::PermissionDenied("test permission".to_string());
         let attach_err = SamplerError::Attach("test attach".to_string());
         let sample_err = SamplerError::Sample("test sample".to_string());
 

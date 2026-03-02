@@ -207,9 +207,28 @@ impl ProcessController {
                 return Ok(());
             }
             Err(nix::errno::Errno::EPERM) => {
-                // Auto-traced child threads (via TRACECLONE) may already be attached
-                debug!(target: "ptrace::thread", tid, "already traced (EPERM), skipping seize");
-                return Ok(());
+                if self.threads.contains_key(&tid) {
+                    // Thread was auto-traced via PTRACE_O_TRACECLONE and is
+                    // already in our map — this is the expected case.
+                    debug!(target: "ptrace::thread", tid, "already traced via TRACECLONE, skipping seize");
+                    return Ok(());
+                }
+                // Not in our thread map — real permission error.
+                let is_self = self.pid == std::process::id() as i32;
+                if is_self {
+                    return Err(Error::PermissionDenied(format!(
+                        "cannot ptrace own process (pid {}): a process cannot ptrace \
+                         its own threads. Use native=True only when profiling a \
+                         different process",
+                        self.pid,
+                    )));
+                }
+                return Err(Error::PermissionDenied(format!(
+                    "ptrace seize failed for tid {tid} in pid {} (EPERM). \
+                     Check /proc/sys/kernel/yama/ptrace_scope or run with \
+                     elevated privileges (sudo / CAP_SYS_PTRACE)",
+                    self.pid,
+                )));
             }
             Err(e) => {
                 return Err(Error::RuntimeError(format!("seize {tid}: {e}")));
@@ -323,19 +342,25 @@ impl ProcessController {
                             Ok(t) => t,
                             Err(e) => {
                                 debug!(target: "ptrace::drain", parent_tid, "getevent failed: {}", e);
-                                let _ = ptrace::cont(pid, None);
+                                if let Err(cont_err) = ptrace::cont(pid, None) {
+                                    debug!(target: "ptrace::drain", parent_tid, "cont after getevent failure also failed: {}", cont_err);
+                                }
                                 continue;
                             }
                         };
 
-                        let _ = ptrace::cont(pid, None);
+                        if let Err(e) = ptrace::cont(pid, None) {
+                            debug!(target: "ptrace::drain", parent_tid, "failed to resume parent after clone: {}", e);
+                        }
 
                         let new_nix_tid = Pid::from_raw(new_tid);
                         match waitpid_tid_stop_with_timeout(new_nix_tid, CLONE_CHILD_WAIT_TIMEOUT) {
                             Ok(Some(
                                 WaitStatus::Stopped(_, _) | WaitStatus::PtraceEvent(_, _, _),
                             )) => {
-                                let _ = ptrace::cont(new_nix_tid, None);
+                                if let Err(e) = ptrace::cont(new_nix_tid, None) {
+                                    debug!(target: "ptrace::drain", new_tid, "failed to resume clone child: {}", e);
+                                }
                                 self.threads.insert(new_tid, ThreadState::Running);
                                 new_threads += 1;
                                 trace!(target: "ptrace::drain", new_tid, parent_tid, "new thread added");
@@ -350,7 +375,9 @@ impl ProcessController {
                                 debug!(target: "ptrace::drain", new_tid, "child exited before we could resume");
                             }
                             Ok(Some(_)) => {
-                                let _ = ptrace::cont(new_nix_tid, None);
+                                if let Err(e) = ptrace::cont(new_nix_tid, None) {
+                                    debug!(target: "ptrace::drain", new_tid, "failed to resume clone child: {}", e);
+                                }
                                 self.threads.insert(new_tid, ThreadState::Running);
                                 new_threads += 1;
                                 self.record_event(
@@ -376,22 +403,30 @@ impl ProcessController {
                     WaitStatus::PtraceEvent(pid, _, event) if event == PTRACE_EVENT_STOP => {
                         let tid = pid.as_raw();
                         trace!(target: "ptrace::drain", tid, "PTRACE_EVENT_STOP, resuming");
-                        let _ = ptrace::cont(pid, None);
+                        if let Err(e) = ptrace::cont(pid, None) {
+                            debug!(target: "ptrace::drain", tid, "failed to resume after PTRACE_EVENT_STOP: {}", e);
+                        }
                     }
 
                     WaitStatus::Stopped(pid, sig) => {
                         let tid = pid.as_raw();
                         if is_group_stop(tid, sig) {
                             trace!(target: "ptrace::drain", tid, ?sig, "group-stop, using PTRACE_LISTEN");
-                            let _ = ptrace_listen(pid);
+                            if let Err(e) = ptrace_listen(pid) {
+                                tracing::warn!(target: "ptrace::drain", tid, ?sig, "PTRACE_LISTEN failed for group-stopped thread, thread may remain stopped: {}", e);
+                            }
                         } else {
                             trace!(target: "ptrace::drain", tid, ?sig, "signal-delivery stop, forwarding");
-                            let _ = ptrace::cont(pid, Some(sig));
+                            if let Err(e) = ptrace::cont(pid, Some(sig)) {
+                                debug!(target: "ptrace::drain", tid, ?sig, "failed to forward signal: {}", e);
+                            }
                         }
                     }
 
                     WaitStatus::PtraceEvent(pid, _, _) => {
-                        let _ = ptrace::cont(pid, None);
+                        if let Err(e) = ptrace::cont(pid, None) {
+                            debug!(target: "ptrace::drain", "failed to resume after ptrace event: {}", e);
+                        }
                     }
 
                     WaitStatus::Exited(pid, code) => {
@@ -417,7 +452,9 @@ impl ProcessController {
 
     pub fn detach_all(&mut self) {
         // Drain any pending auto-traced children before detaching
-        let _ = self.drain_events();
+        if let Err(e) = self.drain_events() {
+            debug!(target: "ptrace::detach", "drain_events failed during detach: {}", e);
+        }
 
         let tids: Vec<_> = self.threads.keys().copied().collect();
 
@@ -441,14 +478,21 @@ impl ProcessController {
                             // The child is usually already stopped (kernel guarantee), but keep
                             // this bounded to avoid hanging teardown if the wait is delayed.
                             let _ = waitpid_tid_stop_with_timeout(new_nix_tid, DETACH_WAIT_TIMEOUT);
-                            let _ = ptrace::detach(new_nix_tid, None);
+                            if let Err(e) = ptrace::detach(new_nix_tid, None) {
+                                debug!(target: "ptrace::detach", new_tid_raw, "failed to detach clone child: {}", e);
+                            }
                         }
                     }
-                    Ok(Some(_) | None) | Err(_) => {}
+                    Ok(Some(_) | None) => {}
+                    Err(e) => {
+                        debug!(target: "ptrace::detach", tid, "waitpid during detach failed: {}", e);
+                    }
                 }
             }
 
-            let _ = ptrace::detach(nix_tid, None);
+            if let Err(e) = ptrace::detach(nix_tid, None) {
+                debug!(target: "ptrace::detach", tid, "failed to detach thread: {}", e);
+            }
             self.record_event(Some(tid), EventKind::ThreadDetached);
         }
 
@@ -504,10 +548,14 @@ impl ProcessController {
                         // See ptrace(2): "Automatically attached children stop
                         // with PTRACE_EVENT_STOP"
                         match waitpid_tid_stop_with_timeout(new_nix_tid, CLONE_CHILD_WAIT_TIMEOUT) {
-                            Ok(Some(WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)))
-                            | Err(_) => {}
+                            Ok(Some(WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _))) => {}
+                            Err(e) => {
+                                debug!(target: "ptrace::thread", new_tid, "waitpid for clone child failed: {}", e);
+                            }
                             Ok(Some(_)) => {
-                                let _ = ptrace::cont(new_nix_tid, None);
+                                if let Err(e) = ptrace::cont(new_nix_tid, None) {
+                                    debug!(target: "ptrace::thread", new_tid, "failed to resume clone child: {}", e);
+                                }
                                 self.threads.insert(new_tid, ThreadState::Running);
                                 self.record_event(
                                     Some(new_tid),

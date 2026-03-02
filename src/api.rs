@@ -19,8 +19,8 @@ pub enum Error {
     NotPython,
     /// Sampling failed.
     Sample(String),
-    /// Permission denied.
-    PermissionDenied,
+    /// Permission denied (with details about what failed).
+    PermissionDenied(String),
     /// Internal error (wraps the detailed error).
     Internal(chronon_unwind::Error),
 }
@@ -40,7 +40,7 @@ impl fmt::Display for Error {
             Error::Attach(msg) => write!(f, "attach failed: {msg}"),
             Error::NotPython => write!(f, "not a Python process"),
             Error::Sample(msg) => write!(f, "sampling failed: {msg}"),
-            Error::PermissionDenied => write!(f, "permission denied"),
+            Error::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             Error::Internal(e) => write!(f, "{e}"),
         }
     }
@@ -52,7 +52,7 @@ impl From<chronon_unwind::Error> for Error {
             return Error::NotPython;
         }
         if e.is_permission_denied() {
-            return Error::PermissionDenied;
+            return Error::PermissionDenied(e.to_string());
         }
         Error::Internal(e)
     }
@@ -758,9 +758,7 @@ impl Sampler {
             _ => ThreadSelection::AllThreads,
         };
 
-        let unwinder = unwinder
-            .init(selection)
-            .map_err(|e| Error::Attach(e.to_string()))?;
+        let unwinder = unwinder.init(selection).map_err(Error::from)?;
 
         Ok(Self {
             unwinder,

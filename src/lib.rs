@@ -261,7 +261,7 @@
 //! match Sampler::attach(12345) {
 //!     Ok(mut s) => { let _ = s.sample(); }
 //!     Err(SamplerError::NotPython) => eprintln!("PID 12345 is not a Python process"),
-//!     Err(SamplerError::PermissionDenied) => eprintln!("Permission denied (try sudo or SYS_PTRACE)"),
+//!     Err(SamplerError::PermissionDenied(msg)) => eprintln!("Permission denied: {msg}"),
 //!     Err(e) => eprintln!("Unexpected error: {e}"),
 //! }
 //! ```

@@ -3,7 +3,7 @@
 //! This module parses `/proc/[pid]/maps` to discover loaded libraries and
 //! extracts DWARF unwind information (.`eh_frame`, .`eh_frame_hdr`) for framehop.
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::{is_python_module, path_to_name, ModuleInfoRecord, ModuleSource};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -224,7 +224,7 @@ impl ModuleManager {
     #[tracing::instrument(name = "Refresh /proc maps modules", level = "debug", skip(self))]
     pub fn refresh(&mut self) -> Result<bool> {
         let maps_path = format!("/proc/{}/maps", self.pid);
-        let content = std::fs::read_to_string(&maps_path).map_err(Error::Io)?;
+        let content = std::fs::read_to_string(&maps_path)?;
 
         let new_modules = Self::parse_maps(&content);
         let changed = new_modules.len() != self.modules.len()

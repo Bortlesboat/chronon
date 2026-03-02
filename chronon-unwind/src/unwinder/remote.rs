@@ -740,16 +740,16 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     }
 
     /// Initialize process controller (Linux only).
+    ///
+    /// # Errors
+    /// Returns an error if thread seizing fails (e.g. self-profiling with native mode).
     #[cfg(target_os = "linux")]
-    pub(super) fn init_process_controller(&mut self, pid: i32) {
+    pub(super) fn init_process_controller(&mut self, pid: i32) -> chronon_process::Result<()> {
         use chronon_suspend::ProcessController;
 
         let mut controller = ProcessController::new(pid);
 
-        // Seize all threads
-        if let Err(e) = controller.seize_all_threads() {
-            tracing::debug!("Failed to seize threads: {:?}", e);
-        }
+        controller.seize_all_threads()?;
 
         // Create r_debug reader for polling-based library change detection
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -763,19 +763,25 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         }
 
         self.process_controller = Some(controller);
+        Ok(())
     }
 
     /// Initialize process controller (macOS only).
+    ///
+    /// # Errors
+    /// Returns an error if thread seizing fails.
     #[cfg(target_os = "macos")]
-    pub(super) fn init_process_controller(&mut self, pid: i32, task: mach2::port::mach_port_t) {
+    pub(super) fn init_process_controller(
+        &mut self,
+        pid: i32,
+        task: mach2::port::mach_port_t,
+    ) -> chronon_process::Result<()> {
         let mut controller = chronon_suspend::ProcessController::new(pid, task);
 
-        // Seize all threads
-        if let Err(e) = controller.seize_all_threads() {
-            tracing::warn!("Failed to seize threads: {:?}", e);
-        }
+        controller.seize_all_threads()?;
 
         self.process_controller = Some(controller);
+        Ok(())
     }
 
     pub fn is_frame_cache_enabled(&self) -> bool {

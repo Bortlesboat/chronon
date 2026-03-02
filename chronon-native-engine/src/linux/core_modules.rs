@@ -159,8 +159,8 @@ impl CoreModuleLoader {
             return Ok(cached.clone());
         }
 
-        let file = File::open(path).map_err(Error::Io)?;
-        let mmap = unsafe { Mmap::map(&file) }.map_err(Error::Io)?;
+        let file = File::open(path)?;
+        let mmap = unsafe { Mmap::map(&file) }?;
         let elf = Elf::parse(&mmap).map_err(|e| {
             Error::RuntimeError(format!("Failed to parse ELF {}: {}", path.display(), e))
         })?;

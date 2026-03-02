@@ -70,7 +70,9 @@ impl PtraceCapture {
     #[tracing::instrument(name = "ptrace: read registers", level = "trace")]
     fn get_registers(tid: Pid) -> Result<CapturedRegs> {
         let regs = ptrace::getregs(tid).map_err(|e| {
-            Error::RuntimeError(format!("Failed to get registers for thread {tid}: {e}"))
+            // Preserve the OS errno so callers can distinguish ESRCH (thread gone)
+            // from EPERM (permission denied) and other failures.
+            Error::Io(std::io::Error::from(e))
         })?;
 
         Ok(CapturedRegs::from_ptrace_regs(&regs))
@@ -118,6 +120,7 @@ impl PtraceCapture {
         let page_size = 4096usize;
         let mut buffer = Vec::with_capacity(self.stack_size);
         let nix_pid = Pid::from_raw(tid);
+        let mut last_error: Option<nix::errno::Errno> = None;
 
         let mut offset = 0usize;
         while offset < self.stack_size {
@@ -135,18 +138,29 @@ impl PtraceCapture {
                     buffer.extend_from_slice(&chunk[..bytes_read]);
                     offset += bytes_read;
                 }
-                _ => {
-                    // Stop reading on any error
+                Ok(_) => break,
+                Err(e) => {
+                    last_error = Some(e);
                     break;
                 }
             }
         }
 
         if buffer.is_empty() {
-            Err(Error::RuntimeError(format!(
-                "Failed to read any stack memory at sp=0x{sp:x} size={}",
-                self.stack_size
-            )))
+            // Preserve the OS errno when available so callers can distinguish
+            // ESRCH (process gone) from EFAULT (bad address) etc.
+            let source = match last_error {
+                Some(e) => std::io::Error::from(e),
+                None => std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "process_vm_readv returned 0 bytes",
+                ),
+            };
+            Err(Error::MemoryRead {
+                address: sp as usize,
+                size: self.stack_size,
+                source,
+            })
         } else {
             Ok(buffer)
         }

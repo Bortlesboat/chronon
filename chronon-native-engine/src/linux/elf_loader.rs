@@ -54,8 +54,8 @@ pub(crate) fn extract_elf_sections(elf: &Elf, mmap: &Mmap) -> ElfSectionInfo {
 pub(crate) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo> {
     use std::fs::File;
 
-    let file = File::open(path).map_err(Error::Io)?;
-    let mmap = unsafe { Mmap::map(&file) }.map_err(Error::Io)?;
+    let file = File::open(path)?;
+    let mmap = unsafe { Mmap::map(&file) }?;
     let elf = Elf::parse(&mmap).map_err(|e| {
         Error::RuntimeError(format!("Failed to parse ELF {}: {}", path.display(), e))
     })?;

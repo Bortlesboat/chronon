@@ -85,7 +85,7 @@ impl LinuxProcess {
                     Error::MemoryRead {
                         address: current_addr,
                         size: remaining,
-                        source: std::io::Error::from_raw_os_error(e as i32),
+                        source: std::io::Error::from(e),
                     }
                 })?;
 
@@ -156,7 +156,7 @@ impl LinuxProcess {
                     Error::MemoryWrite {
                         address: current_addr,
                         size: remaining,
-                        source: std::io::Error::from_raw_os_error(e as i32),
+                        source: std::io::Error::from(e),
                     }
                 })?;
 
