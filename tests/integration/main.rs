@@ -41,6 +41,7 @@ mod caching;
 mod children;
 mod exception;
 mod frame_info;
+mod locals;
 mod sampling;
 mod stack_unwinding;
 mod thread_status;
