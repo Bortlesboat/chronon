@@ -138,6 +138,7 @@ fn dispatch_command(command: Commands) {
             core,
             lib_method,
             no_source,
+            locals,
             native,
             show_python_runtime,
             no_gc,
@@ -147,7 +148,7 @@ fn dispatch_command(command: Commands) {
             core,
             &lib_method,
             &commands::dump::DumpOptions {
-                display: commands::dump::DumpDisplayOptions { no_source },
+                display: commands::dump::DumpDisplayOptions { no_source, locals },
                 profiling: cli::ProfilingFlags {
                     native,
                     native_only: false,

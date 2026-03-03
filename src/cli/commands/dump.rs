@@ -8,6 +8,7 @@ use colored::Colorize;
 use chronon::{CoreFileUnwinder, RemoteUnwinder};
 use chronon::{ProfilingMode, ThreadSelection, UnwinderConfig};
 
+use crate::cli::commands::dump_locals::format_frame_locals;
 use crate::cli::formatter::FrameFormatter;
 use crate::cli::output::{
     fatal, fatal_error, print_incomplete_warning, print_interpreter_header, print_no_frames,
@@ -24,6 +25,8 @@ const DUMP_MAX_ITERATIONS: u32 = 1024;
 pub struct DumpDisplayOptions {
     /// Disable source code display.
     pub no_source: bool,
+    /// Show locals for Python frames.
+    pub locals: bool,
 }
 
 pub struct DumpOptions {
@@ -51,6 +54,7 @@ pub fn run(
         python: PythonUnwindConfig {
             gc: !opts.profiling.no_gc,
             opcodes: true,
+            locals: opts.display.locals,
             ..Default::default()
         },
         debug: DebugConfig::default(),
@@ -196,22 +200,55 @@ fn print_results(result: &[chronon::InterpreterResult], source_desc: &str, opts:
             if thread.stack.is_empty() {
                 print_no_frames();
             } else {
-                let mut visible_frames = thread
+                let visible_indices: Vec<usize> = thread
                     .stack
                     .iter()
-                    .filter(|frame| {
+                    .enumerate()
+                    .filter(|(_, frame)| {
                         !FrameFormatter::should_skip_frame_with_filter(frame, filter_runtime)
                     })
-                    .peekable();
+                    .map(|(idx, _)| idx)
+                    .collect();
 
-                if visible_frames.peek().is_none() {
+                if visible_indices.is_empty() {
                     print_no_frames();
                 } else {
-                    let mut index = 0usize;
-                    while let Some(frame) = visible_frames.next() {
-                        let is_last = visible_frames.peek().is_none();
-                        println!("{}", formatter.format_stack_frame(index, &frame, is_last));
-                        index += 1;
+                    let mut rendered_index = 0usize;
+                    let mut next_visible_idx = 0usize;
+                    let mut python_locals_index = 0usize;
+                    let all_python_locals = thread.python_frame_locals.as_ref();
+
+                    for (frame_idx, frame) in thread.stack.iter().enumerate() {
+                        let mut locals_for_frame = None;
+                        if let Some(py_frame) = frame.as_python() {
+                            if !py_frame.is_synthetic() {
+                                locals_for_frame = all_python_locals
+                                    .and_then(|locals| locals.get(python_locals_index));
+                                python_locals_index += 1;
+                            }
+                        }
+
+                        let is_visible =
+                            visible_indices.get(next_visible_idx).copied() == Some(frame_idx);
+                        if !is_visible {
+                            continue;
+                        }
+
+                        let is_last = next_visible_idx + 1 == visible_indices.len();
+                        println!(
+                            "{}",
+                            formatter.format_stack_frame(rendered_index, &frame, is_last)
+                        );
+                        if opts.display.locals {
+                            if let Some(frame_locals) = locals_for_frame {
+                                for line in format_frame_locals(frame_locals, is_last) {
+                                    println!("{line}");
+                                }
+                            }
+                        }
+
+                        rendered_index += 1;
+                        next_visible_idx += 1;
                     }
                 }
             }

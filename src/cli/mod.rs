@@ -178,6 +178,7 @@ Examples:
         after_help = "\
 Examples:
   chronon dump --pid 1234                 Dump all threads
+  chronon dump --pid 1234 --locals        Dump stack frames with local variables
   chronon dump --native --pid 1234        Include native frames
   chronon dump --core core.1234           Analyze a core dump
   chronon dump --core core --no-source    Frames only, no source"
@@ -198,6 +199,10 @@ Examples:
         /// Hide source code lines
         #[arg(long, help_heading = "Display")]
         no_source: bool,
+
+        /// Show local variables for each Python frame
+        #[arg(long, help_heading = "Display")]
+        locals: bool,
 
         /// Enable native stack unwinding (hybrid Python + C stacks)
         #[arg(long, help_heading = "Stack Unwinding")]
