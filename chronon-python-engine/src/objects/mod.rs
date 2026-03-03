@@ -5,6 +5,7 @@
 
 mod bounded;
 pub mod code;
+pub(crate) mod graph;
 pub mod reading;
 pub mod remote;
 mod unicode;
