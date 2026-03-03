@@ -6,3 +6,4 @@ mod list_type;
 mod none_type;
 mod string_type;
 mod support;
+mod tuple_type;

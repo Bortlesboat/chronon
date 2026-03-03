@@ -10,6 +10,7 @@ use chronon_process::{ProcessMemory, RemoteAddress};
 
 const PY_TPFLAGS_LONG_SUBCLASS: u64 = 1 << 24;
 const PY_TPFLAGS_LIST_SUBCLASS: u64 = 1 << 25;
+const PY_TPFLAGS_TUPLE_SUBCLASS: u64 = 1 << 26;
 const PY_TPFLAGS_BYTES_SUBCLASS: u64 = 1 << 27;
 const PY_TPFLAGS_UNICODE_SUBCLASS: u64 = 1 << 28;
 
@@ -134,6 +135,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
         let kind = classify_type(&info);
         let child_count_hint = match kind {
             NodeKind::List => read_list_len(handle, self.offsets, addr).ok(),
+            NodeKind::Tuple => read_tuple_len(handle, self.offsets, addr).ok(),
             _ => None,
         };
 
@@ -152,6 +154,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
     ) -> chronon_process::Result<Option<Box<dyn ChildCursor<P>>>> {
         let cursor: Option<Box<dyn ChildCursor<P>>> = match summary.kind {
             NodeKind::List => Some(Box::new(ListCursor::new(handle, self.offsets, addr)?)),
+            NodeKind::Tuple => Some(Box::new(TupleCursor::new(handle, self.offsets, addr)?)),
             _ => None,
         };
         Ok(cursor)
@@ -248,6 +251,9 @@ fn classify_type(info: &TypeInfo) -> NodeKind {
     if flags & PY_TPFLAGS_LIST_SUBCLASS != 0 {
         return NodeKind::List;
     }
+    if flags & PY_TPFLAGS_TUPLE_SUBCLASS != 0 {
+        return NodeKind::Tuple;
+    }
     if flags & PY_TPFLAGS_BYTES_SUBCLASS != 0 {
         return NodeKind::Bytes;
     }
@@ -258,6 +264,7 @@ fn classify_type(info: &TypeInfo) -> NodeKind {
     match type_name {
         "int" => NodeKind::Int,
         "list" => NodeKind::List,
+        "tuple" => NodeKind::Tuple,
         "str" => NodeKind::String,
         "bytes" => NodeKind::Bytes,
         _ => NodeKind::Generic,
@@ -325,6 +332,59 @@ impl<P: ProcessMemory> ChildCursor<P> for ListCursor {
             return Ok(None);
         }
         let addr = handle.read_ptr(self.items_ptr + self.idx * self.ptr_size)?;
+        self.idx += 1;
+        Ok(Some(CursorItem::Item(addr)))
+    }
+}
+
+fn read_tuple_len<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    addr: RemoteAddress,
+) -> chronon_process::Result<usize> {
+    // CPython tuple header:
+    // [PyObject_HEAD | ob_size | ob_item[0]]
+    // Tuple slots are inline in object memory starting at ob_item.
+    let obj_size = offsets.tuple_object.size as usize;
+    let buf = handle.read_memory(addr, obj_size)?;
+    Ok(get_member_usize(
+        &buf,
+        offsets.tuple_object.ob_size as usize,
+    ))
+}
+
+struct TupleCursor {
+    // Base address of inline tuple slot array (`ob_item[0]`).
+    items_base: RemoteAddress,
+    len: usize,
+    idx: usize,
+    ptr_size: usize,
+}
+
+impl TupleCursor {
+    fn new<P: ProcessMemory>(
+        handle: &P,
+        offsets: &PyDebugOffsets,
+        addr: RemoteAddress,
+    ) -> chronon_process::Result<Self> {
+        let obj_size = offsets.tuple_object.size as usize;
+        let buf = handle.read_memory(addr, obj_size)?;
+        let len = get_member_usize(&buf, offsets.tuple_object.ob_size as usize);
+        Ok(Self {
+            items_base: addr + offsets.tuple_object.ob_item as usize,
+            len,
+            idx: 0,
+            ptr_size: std::mem::size_of::<usize>(),
+        })
+    }
+}
+
+impl<P: ProcessMemory> ChildCursor<P> for TupleCursor {
+    fn next(&mut self, handle: &P) -> chronon_process::Result<Option<CursorItem>> {
+        if self.idx >= self.len {
+            return Ok(None);
+        }
+        let addr = handle.read_ptr(self.items_base + self.idx * self.ptr_size)?;
         self.idx += 1;
         Ok(Some(CursorItem::Item(addr)))
     }
