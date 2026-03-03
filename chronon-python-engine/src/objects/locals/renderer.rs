@@ -3,11 +3,13 @@ use crate::objects::graph::{
     ChildCursor, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind, NodeSummary,
     TraversalQuota, TraversalQuotaState,
 };
-use crate::objects::reading::read_py_long;
+use crate::objects::locals::utils::escape_and_quote_string;
+use crate::objects::reading::{read_py_long, read_py_str};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 
 const PY_TPFLAGS_LONG_SUBCLASS: u64 = 1 << 24;
+const PY_TPFLAGS_UNICODE_SUBCLASS: u64 = 1 << 28;
 
 fn read_py_float<P: ProcessMemory>(
     handle: &P,
@@ -151,7 +153,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
         handle: &P,
         addr: RemoteAddress,
         summary: &NodeSummary,
-        _max_chars: usize,
+        max_chars: usize,
     ) -> chronon_process::Result<String> {
         match summary.kind {
             // CPython None is a singleton object (`Py_None`) with no payload
@@ -168,6 +170,11 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             NodeKind::Int => read_py_long(handle, self.offsets, addr).map(|v| v.to_string()),
             // CPython float uses binary64 payload in ob_fval.
             NodeKind::Float => read_py_float(handle, self.offsets, addr).map(|v| v.to_string()),
+            // CPython unicode objects can be compact ASCII, compact non-ASCII,
+            // or non-compact (out-of-line data). `read_py_str` resolves those
+            // layout variants via debug offsets and unicode state bits.
+            NodeKind::String => read_py_str(handle, self.offsets, addr, max_chars as isize)
+                .map(|s| escape_and_quote_string(&s)),
             _ => {
                 let name = if summary.type_name.is_empty() {
                     "object"
@@ -224,9 +231,13 @@ fn classify_type(info: &TypeInfo) -> NodeKind {
     if flags & PY_TPFLAGS_LONG_SUBCLASS != 0 {
         return NodeKind::Int;
     }
+    if flags & PY_TPFLAGS_UNICODE_SUBCLASS != 0 {
+        return NodeKind::String;
+    }
 
     match type_name {
         "int" => NodeKind::Int,
+        "str" => NodeKind::String,
         _ => NodeKind::Generic,
     }
 }
