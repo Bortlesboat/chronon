@@ -1,8 +1,9 @@
-use crate::buffer::{get_member_u64, get_member_usize};
+use crate::buffer::{get_member_isize, get_member_u64, get_member_usize};
 use crate::objects::graph::{
     ChildCursor, CursorItem, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind,
     NodeSummary, TraversalQuota, TraversalQuotaState,
 };
+use crate::objects::locals::layout::{set_entry_layout, set_object_layout};
 use crate::objects::locals::utils::{escape_and_quote_string, format_bytes};
 use crate::objects::reading::{read_py_bytes, read_py_long, read_py_str};
 use crate::offsets::PyDebugOffsets;
@@ -136,6 +137,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
         let child_count_hint = match kind {
             NodeKind::List => read_list_len(handle, self.offsets, addr).ok(),
             NodeKind::Tuple => read_tuple_len(handle, self.offsets, addr).ok(),
+            NodeKind::Set => read_set_used_hint(handle, self.offsets, addr).ok(),
             _ => None,
         };
 
@@ -155,6 +157,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
         let cursor: Option<Box<dyn ChildCursor<P>>> = match summary.kind {
             NodeKind::List => Some(Box::new(ListCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Tuple => Some(Box::new(TupleCursor::new(handle, self.offsets, addr)?)),
+            NodeKind::Set => Some(Box::new(SetCursor::new(handle, self.offsets, addr)?)),
             _ => None,
         };
         Ok(cursor)
@@ -241,6 +244,7 @@ fn classify_type(info: &TypeInfo) -> NodeKind {
         "NoneType" => return NodeKind::None,
         "bool" => return NodeKind::Bool,
         "float" => return NodeKind::Float,
+        "set" | "frozenset" => return NodeKind::Set,
         _ => {}
     }
 
@@ -387,5 +391,87 @@ impl<P: ProcessMemory> ChildCursor<P> for TupleCursor {
         let addr = handle.read_ptr(self.items_base + self.idx * self.ptr_size)?;
         self.idx += 1;
         Ok(Some(CursorItem::Item(addr)))
+    }
+}
+
+fn read_set_used_hint<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    addr: RemoteAddress,
+) -> chronon_process::Result<usize> {
+    // CPython set header fields:
+    // [PyObject_HEAD | fill | used | mask | table]
+    // `used` counts live entries, `mask + 1` is table capacity.
+    let layout = set_object_layout(offsets);
+    let min_size = layout.table + std::mem::size_of::<usize>();
+    let read_size = (offsets.set_object.size as usize).max(min_size).max(64);
+    let buf = handle.read_memory(addr, read_size)?;
+    Ok(get_member_isize(&buf, layout.used).max(0) as usize)
+}
+
+struct SetCursor {
+    // Pointer to open-addressed SetEntry table.
+    table: RemoteAddress,
+    slots: usize,
+    idx: usize,
+    entry_size: usize,
+    key_off: usize,
+    hash_off: usize,
+}
+
+impl SetCursor {
+    fn new<P: ProcessMemory>(
+        handle: &P,
+        offsets: &PyDebugOffsets,
+        addr: RemoteAddress,
+    ) -> chronon_process::Result<Self> {
+        let layout = set_object_layout(offsets);
+        let min_size = layout.table + std::mem::size_of::<usize>();
+        let read_size = (offsets.set_object.size as usize).max(min_size).max(64);
+        let buf = handle.read_memory(addr, read_size)?;
+
+        let mask = get_member_isize(&buf, layout.mask);
+        let table = RemoteAddress::new(get_member_usize(&buf, layout.table));
+        // CPython set capacity is power-of-two and represented as mask+1.
+        let slots = if mask < 0 {
+            0
+        } else {
+            (mask as usize).saturating_add(1)
+        };
+        let entry = set_entry_layout();
+        Ok(Self {
+            table,
+            slots,
+            idx: 0,
+            entry_size: entry.size,
+            key_off: entry.key,
+            hash_off: entry.hash,
+        })
+    }
+}
+
+impl<P: ProcessMemory> ChildCursor<P> for SetCursor {
+    fn next(&mut self, handle: &P) -> chronon_process::Result<Option<CursorItem>> {
+        if self.table.is_null() {
+            return Ok(None);
+        }
+
+        while self.idx < self.slots {
+            let i = self.idx;
+            self.idx += 1;
+            let entry_addr = self.table + i * self.entry_size;
+            let entry_buf = match handle.read_memory(entry_addr, self.entry_size) {
+                Ok(buf) => buf,
+                Err(_) => return Ok(None),
+            };
+            let key_addr = RemoteAddress::new(get_member_usize(&entry_buf, self.key_off));
+            let hash = get_member_isize(&entry_buf, self.hash_off);
+            // Tombstones use hash == -1; null keys are empty slots.
+            if key_addr.is_null() || hash == -1 {
+                continue;
+            }
+            return Ok(Some(CursorItem::Item(key_addr)));
+        }
+        Ok(None)
     }
 }
