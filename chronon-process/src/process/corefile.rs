@@ -145,20 +145,24 @@ pub enum LibDiscoveryMethod {
 /// A shared library mapping discovered from NT_FILE or the `link_map` chain.
 ///
 /// When discovered from NT_FILE, each entry represents a single memory mapping
-/// with precise address ranges and file offsets. When discovered from the
-/// rendezvous (`link_map`) path, represents a per-library entry where
-/// `avma_end` is 0 (sentinel indicating that per-segment mappings should be
-/// reconstructed from the ELF PT_LOAD segments).
+/// with precise address ranges and file offsets. Rendezvous entries represent
+/// a whole library (avma_start is the load bias from link_map, avma_end is
+/// computed from PT_LOAD extent), while NT_FILE entries represent individual
+/// per-mapping segments with exact file offsets.
 #[derive(Debug, Clone)]
 pub struct SharedLibrary {
     pub path: PathBuf,
     /// Start of this mapping in process address space (AVMA).
     /// For rendezvous entries: the load bias (base_addr from link_map).
     pub avma_start: u64,
-    /// End of this mapping (exclusive). 0 for rendezvous entries.
+    /// End of this mapping (exclusive).
     pub avma_end: u64,
     /// File offset corresponding to avma_start. 0 for rendezvous entries.
     pub file_off_start: u64,
+    /// True when this entry comes from the rendezvous (link_map) chain.
+    /// Rendezvous entries use avma_start as a load bias and need base_addr
+    /// style ELF lookups, while NT_FILE entries use direct file offsets.
+    pub is_rendezvous: bool,
 }
 
 /// Thread state extracted from `NT_PRSTATUS` notes in core files
@@ -521,6 +525,7 @@ impl CoreFileProcess {
                     avma_start: start,
                     avma_end: end,
                     file_off_start: page_offset * page_size,
+                    is_rendezvous: false,
                 });
             }
 
@@ -645,11 +650,13 @@ impl CoreFileProcess {
             };
 
             if let Some(ref p) = path {
+                let avma_end = Self::compute_library_extent(p, link_map.addr);
                 self.shared_libs.push(SharedLibrary {
                     path: p.clone(),
                     avma_start: link_map.addr,
-                    avma_end: 0, // sentinel: per-library entry from rendezvous
+                    avma_end,
                     file_off_start: 0,
+                    is_rendezvous: true,
                 });
             }
 
@@ -667,6 +674,26 @@ impl CoreFileProcess {
         }
 
         Ok(())
+    }
+
+    /// Compute a library's end address from its PT_LOAD segments on disk.
+    /// Returns 0 if the ELF file cannot be opened or parsed.
+    fn compute_library_extent(path: &Path, base_addr: u64) -> u64 {
+        let elf = match Self::load_elf_file(path) {
+            Ok(e) => e,
+            Err(_) => return 0,
+        };
+        let max_vaddr_end = elf
+            .load_segments
+            .iter()
+            .map(|seg| seg.p_vaddr + seg.p_memsz)
+            .max()
+            .unwrap_or(0);
+        if max_vaddr_end > 0 {
+            base_addr + max_vaddr_end
+        } else {
+            0
+        }
     }
 
     fn read_string_from_core(&self, addr: u64) -> Result<String> {
@@ -756,22 +783,10 @@ impl CoreFileProcess {
 
     // 64-bit only target: ELF u64 addresses fit in usize
     fn read_from_elf_fallback(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
-        // Try per-mapping entries first (NT_FILE: avma_end > 0)
-        if let Some(lib) = self
-            .shared_libs
-            .iter()
-            .find(|l| l.avma_end > 0 && addr >= l.avma_start && addr < l.avma_end)
-        {
-            // Per-mapping entry: compute file offset directly
-            let file_off = (addr - lib.avma_start) + lib.file_off_start;
-            return self.read_from_elf_file_at_offset(&lib.path, file_off, buf);
-        }
-
-        // Fall back to rendezvous entries (avma_end == 0: base_addr style)
         let lib = self
             .shared_libs
             .iter()
-            .find(|l| l.avma_end == 0 && addr >= l.avma_start)
+            .find(|l| l.avma_end > 0 && addr >= l.avma_start && addr < l.avma_end)
             .ok_or_else(|| Error::MemoryRead {
                 address: addr as usize,
                 size: buf.len(),
@@ -781,7 +796,15 @@ impl CoreFileProcess {
                 ),
             })?;
 
-        self.read_from_elf_file(&lib.path, lib.avma_start, addr, buf)
+        // NT_FILE entries carry a file_off_start for direct offset computation.
+        // Rendezvous entries use base_addr-relative lookup through the library's
+        // PT_LOAD segments.
+        if !lib.is_rendezvous {
+            let file_off = (addr - lib.avma_start) + lib.file_off_start;
+            self.read_from_elf_file_at_offset(&lib.path, file_off, buf)
+        } else {
+            self.read_from_elf_file(&lib.path, lib.avma_start, addr, buf)
+        }
     }
 
     // 64-bit only target: ELF u64 addresses and offsets fit in usize

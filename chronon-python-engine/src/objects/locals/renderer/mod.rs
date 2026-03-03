@@ -33,6 +33,7 @@ const PY_TPFLAGS_DICT_SUBCLASS: u64 = 1 << 29;
 pub struct LocalBinding {
     pub name: String,
     pub value: String,
+    pub kind: NodeKind,
     pub is_argument: bool,
 }
 
@@ -55,11 +56,13 @@ impl Default for RenderLimits {
     }
 }
 
-#[derive(Debug, Clone)]
-struct TypeInfo {
-    name: String,
-    flags: u64,
-}
+/// Bitmask covering all subclass flag bits we check.
+const SUBCLASS_MASK: u64 = PY_TPFLAGS_LONG_SUBCLASS
+    | PY_TPFLAGS_LIST_SUBCLASS
+    | PY_TPFLAGS_TUPLE_SUBCLASS
+    | PY_TPFLAGS_BYTES_SUBCLASS
+    | PY_TPFLAGS_UNICODE_SUBCLASS
+    | PY_TPFLAGS_DICT_SUBCLASS;
 
 pub struct Renderer<'a, P: ProcessMemory> {
     pub handle: &'a P,
@@ -85,9 +88,9 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
         }
     }
 
-    pub fn render(&mut self, addr: RemoteAddress) -> String {
+    pub fn render(&mut self, addr: RemoteAddress) -> (NodeKind, String) {
         if addr.is_null() {
-            return "None".to_string();
+            return (NodeKind::None, "None".to_string());
         }
 
         let adapter = PythonGraphAdapter {
@@ -99,7 +102,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             Ok(g) => g,
             Err(_) => {
                 self.quota_state = planner.state();
-                return "<?>".to_string();
+                return (NodeKind::Generic, "<?>".to_string());
             }
         };
         self.quota_state = planner.state();
@@ -109,8 +112,15 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             .copied()
             .unwrap_or_else(|| NodeId::from(addr));
 
+        let kind = graph
+            .nodes
+            .get(&root)
+            .map(|n| n.summary.kind)
+            .unwrap_or(NodeKind::Generic);
+
         let mut formatter = GraphFormatter::new(self.quota.max_depth, self.quota.max_chars);
-        formatter.render(self.handle, &adapter, &graph, root)
+        let text = formatter.render(self.handle, &adapter, &graph, root);
+        (kind, text)
     }
 }
 
@@ -129,8 +139,8 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             });
         }
 
-        let info = read_type_info(handle, self.offsets, self.limits.max_type_name, addr)?;
-        let kind = classify_type(&info);
+        let (kind, type_name) =
+            classify_object(handle, self.offsets, self.limits.max_type_name, addr)?;
         let child_count_hint = match kind {
             NodeKind::List => read_list_len(handle, self.offsets, addr).ok(),
             NodeKind::Tuple => read_tuple_len(handle, self.offsets, addr).ok(),
@@ -141,7 +151,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
 
         Ok(NodeSummary {
             kind,
-            type_name: info.name,
+            type_name,
             child_count_hint,
         })
     }
@@ -192,68 +202,68 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
     }
 }
 
-fn read_type_info<P: ProcessMemory>(
+/// Classify a Python object by reading its type's tp_flags first, falling
+/// back to tp_name only when flags are insufficient.  This avoids the extra
+/// remote memory read for the type-name C string in the common case (int,
+/// list, tuple, bytes, str, dict are all identifiable by their subclass
+/// flag bits alone).
+fn classify_object<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     max_type_name: usize,
     obj_addr: RemoteAddress,
-) -> chronon_process::Result<TypeInfo> {
+) -> chronon_process::Result<(NodeKind, String)> {
     let pyobject_size = offsets.pyobject.size as usize;
     let obj = handle.read_memory(obj_addr, pyobject_size)?;
     let type_ptr = RemoteAddress::new(get_member_usize(&obj, offsets.pyobject.ob_type as usize));
 
     if type_ptr.is_null() {
-        return Ok(TypeInfo {
-            name: String::new(),
-            flags: 0,
-        });
+        return Ok((NodeKind::None, String::new()));
     }
 
     let type_size = offsets.type_object.size as usize;
     let typ = handle.read_memory(type_ptr, type_size)?;
-    let name_ptr = RemoteAddress::new(get_member_usize(&typ, offsets.type_object.tp_name as usize));
-    let name = read_c_string(handle, name_ptr, max_type_name)?;
+
     let flags = if offsets.type_object.tp_flags != 0 {
         get_member_u64(&typ, offsets.type_object.tp_flags as usize)
     } else {
         0
     };
 
-    Ok(TypeInfo { name, flags })
-}
+    let subclass_bits = flags & SUBCLASS_MASK;
 
-fn classify_type(info: &TypeInfo) -> NodeKind {
-    let type_name = info.name.as_str();
-
-    match type_name {
-        "NoneType" => return NodeKind::None,
-        "bool" => return NodeKind::Bool,
-        "float" => return NodeKind::Float,
-        "set" | "frozenset" => return NodeKind::Set,
+    // Fast path: types identifiable purely by their subclass flag bit.
+    // No tp_name read needed — saves one remote memory access per object.
+    match subclass_bits {
+        PY_TPFLAGS_LIST_SUBCLASS => return Ok((NodeKind::List, String::new())),
+        PY_TPFLAGS_TUPLE_SUBCLASS => return Ok((NodeKind::Tuple, String::new())),
+        PY_TPFLAGS_BYTES_SUBCLASS => return Ok((NodeKind::Bytes, String::new())),
+        PY_TPFLAGS_UNICODE_SUBCLASS => return Ok((NodeKind::String, String::new())),
+        PY_TPFLAGS_DICT_SUBCLASS => return Ok((NodeKind::Dict, String::new())),
         _ => {}
     }
 
-    let flags = info.flags;
-    if flags & PY_TPFLAGS_LONG_SUBCLASS != 0 {
-        return NodeKind::Int;
-    }
-    if flags & PY_TPFLAGS_LIST_SUBCLASS != 0 {
-        return NodeKind::List;
-    }
-    if flags & PY_TPFLAGS_TUPLE_SUBCLASS != 0 {
-        return NodeKind::Tuple;
-    }
-    if flags & PY_TPFLAGS_BYTES_SUBCLASS != 0 {
-        return NodeKind::Bytes;
-    }
-    if flags & PY_TPFLAGS_UNICODE_SUBCLASS != 0 {
-        return NodeKind::String;
-    }
-    if flags & PY_TPFLAGS_DICT_SUBCLASS != 0 {
-        return NodeKind::Dict;
+    // Slow path: read tp_name for types that need it.
+    // - LONG_SUBCLASS needs name to distinguish bool from int
+    // - float, NoneType, set, frozenset have no subclass flag
+    // - Generic/unknown types need the name for display
+    let name_ptr = RemoteAddress::new(get_member_usize(&typ, offsets.type_object.tp_name as usize));
+    let name = read_c_string(handle, name_ptr, max_type_name).unwrap_or_default();
+
+    if subclass_bits == PY_TPFLAGS_LONG_SUBCLASS {
+        let kind = if name == "bool" {
+            NodeKind::Bool
+        } else {
+            NodeKind::Int
+        };
+        return Ok((kind, name));
     }
 
-    match type_name {
+    let kind = match name.as_str() {
+        "NoneType" => NodeKind::None,
+        "bool" => NodeKind::Bool,
+        "float" => NodeKind::Float,
+        "set" | "frozenset" => NodeKind::Set,
         "int" => NodeKind::Int,
         "list" => NodeKind::List,
         "tuple" => NodeKind::Tuple,
@@ -261,7 +271,8 @@ fn classify_type(info: &TypeInfo) -> NodeKind {
         "bytes" => NodeKind::Bytes,
         "str" => NodeKind::String,
         _ => NodeKind::Generic,
-    }
+    };
+    Ok((kind, name))
 }
 
 fn read_c_string<P: ProcessMemory>(

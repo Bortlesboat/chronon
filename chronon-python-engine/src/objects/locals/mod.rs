@@ -44,10 +44,11 @@ pub fn read_frame_locals<P: ProcessMemory>(
         // Keep rendering budget independent per binding so one large value
         // does not degrade the rest of locals in the frame.
         let mut renderer = Renderer::new(handle, debug_offsets, limits);
-        let value = renderer.render(addr);
+        let (kind, value) = renderer.render(addr);
         out.push(LocalBinding {
             name,
             value,
+            kind,
             is_argument: idx < argcount,
         });
     }

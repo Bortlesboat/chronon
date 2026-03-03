@@ -132,7 +132,7 @@ pub use buffer::{
 };
 pub use objects::{
     make_frame_info, make_location_info, parse_linetable, read_frame_locals, read_ptr,
-    read_py_bytes, read_py_long, read_py_str, LocalBinding,
+    read_py_bytes, read_py_long, read_py_str, LocalBinding, NodeKind,
 };
 pub use objects::{
     RemoteBytesObject, RemoteCodeObject, RemoteGcRuntimeState, RemoteInterpreterFrame,

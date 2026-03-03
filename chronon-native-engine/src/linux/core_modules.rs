@@ -39,8 +39,8 @@ impl CoreModuleLoader {
     /// Create a module loader from core file's shared library list.
     ///
     /// Handles two kinds of `SharedLibrary` entries:
-    /// - **Per-mapping entries** (from NT_FILE): `avma_end > 0`, used directly
-    /// - **Per-library entries** (from rendezvous): `avma_end == 0`, expanded
+    /// - **Per-mapping entries** (from NT_FILE): `is_rendezvous == false`, used directly
+    /// - **Per-library entries** (from rendezvous): `is_rendezvous == true`, expanded
     ///   into per-segment mappings from ELF PT_LOAD segments
     ///
     /// # Errors
@@ -68,7 +68,7 @@ impl CoreModuleLoader {
     /// Load all modules from shared library entries.
     fn load_all_modules(&mut self, libs: &[SharedLibrary]) {
         for lib in libs {
-            let result = if lib.avma_end > 0 {
+            let result = if !lib.is_rendezvous {
                 // Per-mapping entry (from NT_FILE): use directly
                 self.load_mapping_module(lib)
             } else {

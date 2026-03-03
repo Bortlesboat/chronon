@@ -126,12 +126,12 @@ pub fn get_py_runtime_address_from_core(
         .ok_or_else(|| Error::NotPython("PyRuntime section not found in Python binary".into()))?;
 
     // Compute load_bias: the runtime relocation applied by the dynamic linker.
-    // For rendezvous entries (avma_end == 0): avma_start IS the load bias (l_addr).
+    // For rendezvous entries: avma_start IS the load bias (l_addr).
     // For NT_FILE entries: derive from the mapping and matched PT_LOAD segment
     // using the same page-aligned matching as the native engine.
     use chronon_process::elf::collect_load_segments;
     use chronon_process::elf::find_load_segment_for_file_offset;
-    let load_bias = if python_lib.avma_end == 0 {
+    let load_bias = if python_lib.is_rendezvous {
         python_lib.avma_start
     } else {
         let segments = collect_load_segments(&elf);

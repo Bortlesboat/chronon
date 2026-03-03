@@ -262,6 +262,7 @@ pub mod native;
 pub use cache::{CodeObjectCache, FrameCache, FrameCacheConfig};
 
 pub use chronon_python_engine::offsets::PyDebugOffsets;
+pub use chronon_python_engine::NodeKind;
 pub use chronon_python_engine::PythonRuntime;
 pub use chronon_python_engine::{
     get_member_address, get_member_i32, get_member_i64, get_member_i8, get_member_isize,
