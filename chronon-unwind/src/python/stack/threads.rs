@@ -383,6 +383,8 @@ pub struct ThreadInfo {
     pub stack: crate::stack::Stack,
     /// Set when frame walk was incomplete (e.g., missing memory in core file)
     pub incomplete_reason: Option<String>,
+    /// Python-frame locals in stack order (one entry per non-synthetic Python frame).
+    pub python_frame_locals: Option<Vec<crate::python::FrameLocals>>,
 }
 
 /// Result of unwinding a thread's stack.
@@ -683,6 +685,17 @@ pub fn unwind_stack_for_thread<
         tid,
     )?;
 
+    let expected_python_frames = frame_list.iter().filter(|f| !f.is_synthetic()).count();
+    let python_frame_locals = if unwinder.python_config.locals {
+        Some(crate::python::collect_thread_frame_locals(
+            unwinder,
+            frame_addr,
+            expected_python_frames,
+        ))
+    } else {
+        None
+    };
+
     let next_tstate = ts.next();
 
     debug_log!(
@@ -697,6 +710,7 @@ pub fn unwind_stack_for_thread<
         status,
         stack: crate::stack::Stack::from_frame_list(frame_list),
         incomplete_reason,
+        python_frame_locals,
     };
 
     Ok(ThreadUnwindResult {

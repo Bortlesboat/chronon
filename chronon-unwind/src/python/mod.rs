@@ -6,6 +6,7 @@
 pub mod buffer {
     pub use chronon_python_engine::buffer::*;
 }
+pub mod locals;
 pub mod objects {
     //! Python object parsing from remote memory.
     pub mod code;
@@ -65,6 +66,7 @@ pub use chronon_python_engine::offsets::{
     debug_offsets_size_for_version, parse_debug_offsets, parse_debug_offsets_312, PyDebugOffsets,
     PyDebugOffsetsHeader,
 };
+pub use locals::{collect_thread_frame_locals, FrameLocals};
 pub use objects::{parse_code_object, read_py_bytes, read_py_str};
 pub use runtime::{get_py_runtime_address, PythonRuntime};
 pub use stack::{

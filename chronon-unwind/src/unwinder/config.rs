@@ -62,6 +62,8 @@ pub struct PythonUnwindConfig {
     pub opcodes: bool,
     /// Enable frame caching for faster repeated samples.
     pub cache_frames: bool,
+    /// Collect Python local variables for dump-style output.
+    pub locals: bool,
 }
 
 /// Debug and statistics options.

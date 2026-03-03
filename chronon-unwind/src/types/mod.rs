@@ -73,6 +73,7 @@ mod tests {
                 gc: true,
                 opcodes: false,
                 cache_frames: false,
+                locals: false,
             },
             debug: DebugConfig {
                 debug: false,
