@@ -1,7 +1,7 @@
 use crate::buffer::{get_member_u64, get_member_usize};
 use crate::objects::graph::{
-    ChildCursor, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind, NodeSummary,
-    TraversalQuota, TraversalQuotaState,
+    ChildCursor, CursorItem, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind,
+    NodeSummary, TraversalQuota, TraversalQuotaState,
 };
 use crate::objects::locals::utils::{escape_and_quote_string, format_bytes};
 use crate::objects::reading::{read_py_bytes, read_py_long, read_py_str};
@@ -9,6 +9,7 @@ use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 
 const PY_TPFLAGS_LONG_SUBCLASS: u64 = 1 << 24;
+const PY_TPFLAGS_LIST_SUBCLASS: u64 = 1 << 25;
 const PY_TPFLAGS_BYTES_SUBCLASS: u64 = 1 << 27;
 const PY_TPFLAGS_UNICODE_SUBCLASS: u64 = 1 << 28;
 
@@ -131,7 +132,10 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
 
         let info = read_type_info(handle, self.offsets, self.limits.max_type_name, addr)?;
         let kind = classify_type(&info);
-        let child_count_hint = None;
+        let child_count_hint = match kind {
+            NodeKind::List => read_list_len(handle, self.offsets, addr).ok(),
+            _ => None,
+        };
 
         Ok(NodeSummary {
             kind,
@@ -142,11 +146,15 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
 
     fn open_children(
         &self,
-        _handle: &P,
-        _addr: RemoteAddress,
-        _summary: &NodeSummary,
+        handle: &P,
+        addr: RemoteAddress,
+        summary: &NodeSummary,
     ) -> chronon_process::Result<Option<Box<dyn ChildCursor<P>>>> {
-        Ok(None)
+        let cursor: Option<Box<dyn ChildCursor<P>>> = match summary.kind {
+            NodeKind::List => Some(Box::new(ListCursor::new(handle, self.offsets, addr)?)),
+            _ => None,
+        };
+        Ok(cursor)
     }
 
     fn render_scalar(
@@ -237,6 +245,9 @@ fn classify_type(info: &TypeInfo) -> NodeKind {
     if flags & PY_TPFLAGS_LONG_SUBCLASS != 0 {
         return NodeKind::Int;
     }
+    if flags & PY_TPFLAGS_LIST_SUBCLASS != 0 {
+        return NodeKind::List;
+    }
     if flags & PY_TPFLAGS_BYTES_SUBCLASS != 0 {
         return NodeKind::Bytes;
     }
@@ -246,6 +257,7 @@ fn classify_type(info: &TypeInfo) -> NodeKind {
 
     match type_name {
         "int" => NodeKind::Int,
+        "list" => NodeKind::List,
         "str" => NodeKind::String,
         "bytes" => NodeKind::Bytes,
         _ => NodeKind::Generic,
@@ -263,4 +275,57 @@ fn read_c_string<P: ProcessMemory>(
     let buf = handle.read_memory(addr, max_len)?;
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     Ok(String::from_utf8_lossy(&buf[..end]).to_string())
+}
+
+fn read_list_len<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    addr: RemoteAddress,
+) -> chronon_process::Result<usize> {
+    // CPython list header fields used here:
+    // [PyObject_HEAD | ob_size | ob_item]
+    // `ob_size` is logical element count; `ob_item` points to PyObject* array.
+    let size_off = offsets.list_object.ob_size as usize;
+    let obj_size = offsets.list_object.size as usize;
+    let buf = handle.read_memory(addr, obj_size)?;
+    Ok(get_member_usize(&buf, size_off))
+}
+
+struct ListCursor {
+    // Base pointer to CPython's out-of-line PyObject* element array.
+    items_ptr: RemoteAddress,
+    len: usize,
+    idx: usize,
+    ptr_size: usize,
+}
+
+impl ListCursor {
+    fn new<P: ProcessMemory>(
+        handle: &P,
+        offsets: &PyDebugOffsets,
+        addr: RemoteAddress,
+    ) -> chronon_process::Result<Self> {
+        let obj_size = offsets.list_object.size as usize;
+        let buf = handle.read_memory(addr, obj_size)?;
+        let len = get_member_usize(&buf, offsets.list_object.ob_size as usize);
+        let items_ptr =
+            RemoteAddress::new(get_member_usize(&buf, offsets.list_object.ob_item as usize));
+        Ok(Self {
+            items_ptr,
+            len,
+            idx: 0,
+            ptr_size: std::mem::size_of::<usize>(),
+        })
+    }
+}
+
+impl<P: ProcessMemory> ChildCursor<P> for ListCursor {
+    fn next(&mut self, handle: &P) -> chronon_process::Result<Option<CursorItem>> {
+        if self.items_ptr.is_null() || self.idx >= self.len {
+            return Ok(None);
+        }
+        let addr = handle.read_ptr(self.items_ptr + self.idx * self.ptr_size)?;
+        self.idx += 1;
+        Ok(Some(CursorItem::Item(addr)))
+    }
 }
