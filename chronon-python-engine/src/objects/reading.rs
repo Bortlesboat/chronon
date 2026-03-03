@@ -2,7 +2,9 @@
 
 use crate::buffer::get_member_usize;
 use crate::constants::MAX_PYLONG_DIGITS;
-use crate::objects::remote::{RemoteBytesObject, RemoteUnicodeObject};
+use crate::objects::bounded::DecodeBudget;
+use crate::objects::remote::RemoteBytesObject;
+use crate::objects::unicode::read_py_unicode;
 use crate::offsets::{PyDebugOffsets, PYLONG_BITS_IN_DIGIT};
 use chronon_process::{Error, ErrorContext, ProcessMemory, RemoteAddress, Result};
 
@@ -31,35 +33,7 @@ pub fn read_py_str<P: ProcessMemory>(
     address: RemoteAddress,
     max_len: isize,
 ) -> Result<String> {
-    let unicode_obj = RemoteUnicodeObject::read(handle, address, offsets)?;
-
-    let len = unicode_obj.length();
-
-    if len < 0 || len > max_len {
-        return Err(Error::RuntimeError(format!(
-            "Invalid string length ({}) at 0x{:x}",
-            len,
-            address.as_usize()
-        )));
-    }
-    let len = len as usize;
-
-    let mut buf = vec![0u8; len + 1];
-    let offset = unicode_obj.asciiobject_size();
-
-    let str_data = handle.read_memory(address + offset, len).with_context(|| {
-        format!(
-            "failed to read {} bytes of string data at address 0x{:x}",
-            len,
-            (address + offset).as_usize()
-        )
-    })?;
-
-    buf[..len].copy_from_slice(&str_data);
-
-    let result = String::from_utf8_lossy(&buf[..len]).to_string();
-
-    Ok(result)
+    read_py_unicode(handle, offsets, address, max_len)
 }
 
 /// Read a Python bytes object from remote process memory.
@@ -77,30 +51,36 @@ pub fn read_py_bytes<P: ProcessMemory>(
 
     let len = bytes_obj.ob_size();
 
-    if len < 0 || len > max_len {
+    if len < 0 {
         return Err(Error::RuntimeError(format!(
             "Invalid bytes length ({}) at 0x{:x}",
             len,
             address.as_usize()
         )));
     }
-    let len = len as usize;
+    let budget = DecodeBudget::from_total_len(len as usize, max_len);
+    if budget.is_empty_output() {
+        return Ok(Vec::new());
+    }
+    if budget.needs_ellipsis_only() {
+        return Ok(budget.ellipsis_bytes());
+    }
 
-    let mut buf = vec![0u8; len + 1];
+    let mut buf = vec![0u8; budget.read_len];
     let offset = bytes_obj.ob_sval_offset();
 
-    let bytes_data = handle.read_memory(address + offset, len).with_context(|| {
-        format!(
-            "failed to read {} bytes of bytes data at address 0x{:x}",
-            len,
-            (address + offset).as_usize()
-        )
-    })?;
+    let bytes_data = handle
+        .read_memory(address + offset, budget.read_len)
+        .with_context(|| {
+            format!(
+                "failed to read {} bytes of bytes data at address 0x{:x}",
+                budget.read_len,
+                (address + offset).as_usize()
+            )
+        })?;
 
-    buf[..len].copy_from_slice(&bytes_data);
-    buf.truncate(len);
-
-    Ok(buf)
+    buf.copy_from_slice(&bytes_data);
+    Ok(budget.finish_bytes(buf))
 }
 
 /// Read a Python integer (`PyLongObject`) from remote memory.
@@ -196,18 +176,48 @@ pub fn read_py_long<P: ProcessMemory>(
 
     let mut value: i64 = 0;
 
-    // Reconstruct integer from base-2^30 digits: value = Σ(digit[i] * 2^(30*i))
-    // Example: [100, 200] represents 100 + 200*2^30 = 214748364900
-    // Note: May overflow for very large integers, but this is acceptable since we
-    // primarily use this for reading small values like task IDs.
+    // Reconstruct integer from base-2^30 digits: value = Σ(digit[i] * 2^(30*i)).
+    // Reject values that do not fit in i64 to avoid silent overflow.
     for (i, &digit) in digits.iter().enumerate() {
-        // Digit index won't exceed u32::MAX
-        let factor = i64::from(digit) << (shift * i as u32);
-        value = value.wrapping_add(factor);
+        let shift_amount = shift.checked_mul(i as u32).ok_or_else(|| {
+            Error::RuntimeError(format!(
+                "PyLong shift overflow for digit {} at 0x{:x}",
+                i,
+                address.as_usize()
+            ))
+        })?;
+        if shift_amount >= i64::BITS {
+            return Err(Error::RuntimeError(format!(
+                "PyLong too large for i64 ({} digits) at 0x{:x}",
+                size,
+                address.as_usize()
+            )));
+        }
+        let factor = i64::from(digit).checked_shl(shift_amount).ok_or_else(|| {
+            Error::RuntimeError(format!(
+                "PyLong digit shift overflow (digit {}, shift {}) at 0x{:x}",
+                i,
+                shift_amount,
+                address.as_usize()
+            ))
+        })?;
+        value = value.checked_add(factor).ok_or_else(|| {
+            Error::RuntimeError(format!(
+                "PyLong too large for i64 ({} digits) at 0x{:x}",
+                size,
+                address.as_usize()
+            ))
+        })?;
     }
 
     if negative {
-        value = -value;
+        value = value.checked_neg().ok_or_else(|| {
+            Error::RuntimeError(format!(
+                "PyLong too small for i64 ({} digits) at 0x{:x}",
+                size,
+                address.as_usize()
+            ))
+        })?;
     }
 
     Ok(value)
@@ -234,12 +244,28 @@ mod tests {
     }
 
     /// Helper to setup a `PyUnicodeObject` in mock memory.
-    fn setup_unicode_object(mock: &MockProcess, addr: usize, length: isize, string_data: &[u8]) {
-        // Need at least 80 bytes for SIZEOF_UNICODE_OBJ + string data
-        let buffer_size = 80.max(48 + string_data.len());
+    ///
+    /// Sets up a compact ASCII unicode object (kind=1, compact=1, ascii=1)
+    /// with data stored inline right after the header at `asciiobject_size`.
+    fn setup_unicode_object(
+        mock: &MockProcess,
+        offsets: &PyDebugOffsets,
+        addr: usize,
+        length: isize,
+        string_data: &[u8],
+    ) {
+        let obj_size = offsets.unicode_object.size as usize;
+        let state_off = offsets.unicode_object.state as usize;
+        let length_off = offsets.unicode_object.length as usize;
+        let data_off = offsets.unicode_object.asciiobject_size as usize;
+
+        let buffer_size = obj_size.max(data_off + string_data.len());
         let mut buffer = vec![0u8; buffer_size];
-        buffer[16..24].copy_from_slice(&length.to_ne_bytes());
-        buffer[48..48 + string_data.len()].copy_from_slice(string_data);
+        // Legacy unicode state: kind=1 (bit 2), compact=1 (bit 5), ascii=1 (bit 6)
+        let state: u32 = (1 << 2) | (1 << 5) | (1 << 6);
+        buffer[state_off..state_off + 4].copy_from_slice(&state.to_ne_bytes());
+        buffer[length_off..length_off + 8].copy_from_slice(&length.to_ne_bytes());
+        buffer[data_off..data_off + string_data.len()].copy_from_slice(string_data);
         mock.set_region(addr, &buffer);
     }
 
@@ -249,7 +275,7 @@ mod tests {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
 
-        setup_unicode_object(&mock, 0x10000, 5, b"hello");
+        setup_unicode_object(&mock, &offsets, 0x10000, 5, b"hello");
 
         // WHEN
         let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x10000), 100);
@@ -268,7 +294,7 @@ mod tests {
         let string_data = "Hello 世界".as_bytes();
         // Test string length won't exceed isize::MAX
         let string_len = string_data.len() as isize;
-        setup_unicode_object(&mock, 0x20000, string_len, string_data);
+        setup_unicode_object(&mock, &offsets, 0x20000, string_len, string_data);
 
         // WHEN
         let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x20000), 100);
@@ -284,7 +310,7 @@ mod tests {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
 
-        setup_unicode_object(&mock, 0x30000, -1, b"data");
+        setup_unicode_object(&mock, &offsets, 0x30000, -1, b"data");
 
         // WHEN
         let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x30000), 100);
@@ -294,19 +320,22 @@ mod tests {
     }
 
     #[test]
-    fn test_read_py_str_exceeds_max_len_fails() {
+    fn test_read_py_str_exceeds_max_len_truncates() {
         // GIVEN
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
 
         let string_data = vec![b'A'; 100];
-        setup_unicode_object(&mock, 0x40000, 100, &string_data);
+        setup_unicode_object(&mock, &offsets, 0x40000, 100, &string_data);
 
         // WHEN
         let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x40000), 50);
 
-        // THEN
-        assert!(result.is_err());
+        // THEN - truncated with ellipsis, not an error
+        assert!(result.is_ok());
+        let s = result.unwrap();
+        assert!(s.ends_with("..."));
+        assert!(s.len() <= 50);
     }
 
     #[test]
@@ -315,7 +344,7 @@ mod tests {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
 
-        setup_unicode_object(&mock, 0x50000, 0, b"");
+        setup_unicode_object(&mock, &offsets, 0x50000, 0, b"");
 
         // WHEN
         let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x50000), 100);
@@ -332,7 +361,7 @@ mod tests {
         let offsets = create_unicode_test_debug_offsets();
 
         let string_data = &[0xFF, 0xFE, 0xFD, 0x41, 0x42]; // Invalid UTF-8 + "AB"
-        setup_unicode_object(&mock, 0x60000, 5, string_data);
+        setup_unicode_object(&mock, &offsets, 0x60000, 5, string_data);
 
         // WHEN
         let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x60000), 100);
@@ -349,7 +378,7 @@ mod tests {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
 
-        setup_unicode_object(&mock, 0x70000, 5, b"exact");
+        setup_unicode_object(&mock, &offsets, 0x70000, 5, b"exact");
 
         // WHEN
         let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x70000), 5);
@@ -365,7 +394,7 @@ mod tests {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
 
-        setup_unicode_object(&mock, 0x80000, 11, b"hello\x00world");
+        setup_unicode_object(&mock, &offsets, 0x80000, 11, b"hello\x00world");
 
         // WHEN
         let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x80000), 100);
@@ -382,7 +411,7 @@ mod tests {
         let offsets = create_unicode_test_debug_offsets();
 
         let string_data = vec![b'A'; 4096];
-        setup_unicode_object(&mock, 0x90000, 4096, &string_data);
+        setup_unicode_object(&mock, &offsets, 0x90000, 4096, &string_data);
 
         // WHEN
         let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x90000), 10000);
@@ -412,9 +441,10 @@ mod tests {
     /// `PyLong` format (`CPython` 3.12+):
     /// - `lv_tag`: bits 0-1 = sign (0=positive, 2=negative), bits 3+ = digit count
     /// - `ob_digit`: array of 30-bit digits (stored as u32)
-    fn setup_long_object(mock: &MockProcess, addr: usize, value: i64) {
-        const SHIFT: u32 = 30; // PYLONG_BITS_IN_DIGIT
-        const BASE: u64 = 1 << SHIFT; // 2^30 = 1073741824
+    fn setup_long_object(mock: &MockProcess, offsets: &PyDebugOffsets, addr: usize, value: i64) {
+        let lv_tag_off = offsets.long_object.lv_tag as usize;
+        let ob_digit_off = offsets.long_object.ob_digit as usize;
+        let obj_size = offsets.long_object.size as usize;
 
         let negative = value < 0;
         let abs_value = value.unsigned_abs();
@@ -426,8 +456,8 @@ mod tests {
             // Zero has no digits
         } else {
             while remaining > 0 {
-                digits.push((remaining % BASE) as u32);
-                remaining /= BASE;
+                digits.push((remaining % (1u64 << PYLONG_BITS_IN_DIGIT)) as u32);
+                remaining >>= PYLONG_BITS_IN_DIGIT;
             }
         }
 
@@ -438,15 +468,13 @@ mod tests {
         let lv_tag: usize = sign_bits | (size << 3);
 
         // Create buffer for PyLongObject
-        let obj_size = 32.max(16 + 4 * digits.len());
-        let mut buffer = vec![0u8; obj_size];
+        let buf_size = obj_size.max(ob_digit_off + 4 * digits.len());
+        let mut buffer = vec![0u8; buf_size];
 
-        // Write lv_tag at offset 8
-        buffer[8..16].copy_from_slice(&lv_tag.to_ne_bytes());
+        buffer[lv_tag_off..lv_tag_off + 8].copy_from_slice(&lv_tag.to_ne_bytes());
 
-        // Write digits at offset 16
         for (i, &digit) in digits.iter().enumerate() {
-            let offset = 16 + i * 4;
+            let offset = ob_digit_off + i * 4;
             if offset + 4 <= buffer.len() {
                 buffer[offset..offset + 4].copy_from_slice(&digit.to_ne_bytes());
             }
@@ -461,7 +489,7 @@ mod tests {
         let mock = MockProcess::new(1234);
         let offsets = create_long_test_debug_offsets();
 
-        setup_long_object(&mock, 0x10000, 0);
+        setup_long_object(&mock, &offsets, 0x10000, 0);
 
         // WHEN
         let result = read_py_long(&mock, &offsets, RemoteAddress::new(0x10000));
@@ -480,7 +508,7 @@ mod tests {
         // WHEN / THEN
         // Test small negative integers
         for value in [-1i64, -42, -100, -255, -1000, -1_000_000] {
-            setup_long_object(&mock, 0x30000, value);
+            setup_long_object(&mock, &offsets, 0x30000, value);
             let result = read_py_long(&mock, &offsets, RemoteAddress::new(0x30000));
             assert!(result.is_ok(), "failed for value {value}");
             assert_eq!(result.unwrap(), value, "mismatch for value {value}");
@@ -496,7 +524,7 @@ mod tests {
         // Maximum value that fits in one 30-bit digit: 2^30 - 1
         let max_single_digit: i64 = (1 << 30) - 1; // 1073741823
 
-        setup_long_object(&mock, 0x40000, max_single_digit);
+        setup_long_object(&mock, &offsets, 0x40000, max_single_digit);
 
         // WHEN
         let result = read_py_long(&mock, &offsets, RemoteAddress::new(0x40000));
@@ -516,7 +544,7 @@ mod tests {
         // Represented as: [0, 1] meaning 0 * 2^0 + 1 * 2^30
         let two_digit_value: i64 = 1 << 30; // 1073741824
 
-        setup_long_object(&mock, 0x50000, two_digit_value);
+        setup_long_object(&mock, &offsets, 0x50000, two_digit_value);
 
         // WHEN
         let result = read_py_long(&mock, &offsets, RemoteAddress::new(0x50000));
@@ -535,7 +563,7 @@ mod tests {
         // Test large negative values
         let value: i64 = -5_000_000_000;
 
-        setup_long_object(&mock, 0x70000, value);
+        setup_long_object(&mock, &offsets, 0x70000, value);
 
         // WHEN
         let result = read_py_long(&mock, &offsets, RemoteAddress::new(0x70000));
