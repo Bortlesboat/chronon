@@ -1,9 +1,12 @@
-use crate::buffer::{get_member_isize, get_member_u64, get_member_usize};
+use crate::buffer::{get_member_i8, get_member_isize, get_member_u64, get_member_usize};
 use crate::objects::graph::{
     ChildCursor, CursorItem, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind,
     NodeSummary, TraversalQuota, TraversalQuotaState,
 };
-use crate::objects::locals::layout::{set_entry_layout, set_object_layout};
+use crate::objects::locals::layout::{
+    dict_entry_layout, dict_keys_layout, dict_values_values_offset, set_entry_layout,
+    set_object_layout,
+};
 use crate::objects::locals::utils::{escape_and_quote_string, format_bytes};
 use crate::objects::reading::{read_py_bytes, read_py_long, read_py_str};
 use crate::offsets::PyDebugOffsets;
@@ -14,6 +17,7 @@ const PY_TPFLAGS_LIST_SUBCLASS: u64 = 1 << 25;
 const PY_TPFLAGS_TUPLE_SUBCLASS: u64 = 1 << 26;
 const PY_TPFLAGS_BYTES_SUBCLASS: u64 = 1 << 27;
 const PY_TPFLAGS_UNICODE_SUBCLASS: u64 = 1 << 28;
+const PY_TPFLAGS_DICT_SUBCLASS: u64 = 1 << 29;
 
 fn read_py_float<P: ProcessMemory>(
     handle: &P,
@@ -137,6 +141,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
         let child_count_hint = match kind {
             NodeKind::List => read_list_len(handle, self.offsets, addr).ok(),
             NodeKind::Tuple => read_tuple_len(handle, self.offsets, addr).ok(),
+            NodeKind::Dict => read_dict_nentries_hint(handle, self.offsets, addr).ok(),
             NodeKind::Set => read_set_used_hint(handle, self.offsets, addr).ok(),
             _ => None,
         };
@@ -157,6 +162,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
         let cursor: Option<Box<dyn ChildCursor<P>>> = match summary.kind {
             NodeKind::List => Some(Box::new(ListCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Tuple => Some(Box::new(TupleCursor::new(handle, self.offsets, addr)?)),
+            NodeKind::Dict => Some(Box::new(DictCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Set => Some(Box::new(SetCursor::new(handle, self.offsets, addr)?)),
             _ => None,
         };
@@ -195,7 +201,11 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             NodeKind::Bytes => {
                 read_py_bytes(handle, self.offsets, addr, max_chars as isize).map(format_bytes)
             }
-            _ => {
+            NodeKind::Generic
+            | NodeKind::List
+            | NodeKind::Tuple
+            | NodeKind::Dict
+            | NodeKind::Set => {
                 let name = if summary.type_name.is_empty() {
                     "object"
                 } else {
@@ -264,13 +274,17 @@ fn classify_type(info: &TypeInfo) -> NodeKind {
     if flags & PY_TPFLAGS_UNICODE_SUBCLASS != 0 {
         return NodeKind::String;
     }
+    if flags & PY_TPFLAGS_DICT_SUBCLASS != 0 {
+        return NodeKind::Dict;
+    }
 
     match type_name {
         "int" => NodeKind::Int,
         "list" => NodeKind::List,
         "tuple" => NodeKind::Tuple,
-        "str" => NodeKind::String,
+        "dict" => NodeKind::Dict,
         "bytes" => NodeKind::Bytes,
+        "str" => NodeKind::String,
         _ => NodeKind::Generic,
     }
 }
@@ -471,6 +485,163 @@ impl<P: ProcessMemory> ChildCursor<P> for SetCursor {
                 continue;
             }
             return Ok(Some(CursorItem::Item(key_addr)));
+        }
+        Ok(None)
+    }
+}
+
+#[repr(C)]
+struct DictObjectFallback {
+    ob_refcnt: usize,
+    ob_type: usize,
+    ma_used: isize,
+    ma_version_tag: u64,
+    ma_keys: usize,
+    ma_values: usize,
+}
+
+// CPython dict layout context:
+// - `ma_keys` points to `PyDictKeysObject`, which contains `dk_indices` and
+//   entry metadata (`dk_kind`, `dk_nentries`, index-width encoding).
+// - `ma_values == NULL` means combined table: entries carry both key and value.
+// - `ma_values != NULL` means split table: entries carry keys, values live in
+//   a parallel values array.
+// - `dk_kind` selects concrete entry field layout.
+fn dict_keys_and_values_addrs<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    addr: RemoteAddress,
+) -> chronon_process::Result<(RemoteAddress, RemoteAddress)> {
+    let ptr_size = std::mem::size_of::<usize>();
+    let ma_keys_off = if offsets.dict_object.ma_keys != 0 {
+        offsets.dict_object.ma_keys as usize
+    } else {
+        std::mem::offset_of!(DictObjectFallback, ma_keys)
+    };
+    let ma_values_off = if offsets.dict_object.ma_values != 0 {
+        offsets.dict_object.ma_values as usize
+    } else {
+        std::mem::offset_of!(DictObjectFallback, ma_values)
+    };
+    let min_size = ma_values_off + ptr_size;
+    let dict_size = (offsets.dict_object.size as usize).max(min_size);
+    let dict_buf = handle.read_memory(addr, dict_size)?;
+    let keys_addr = RemoteAddress::new(get_member_usize(&dict_buf, ma_keys_off));
+    let values_addr = RemoteAddress::new(get_member_usize(&dict_buf, ma_values_off));
+    Ok((keys_addr, values_addr))
+}
+
+fn read_dict_nentries_hint<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    addr: RemoteAddress,
+) -> chronon_process::Result<usize> {
+    let (keys_addr, _) = dict_keys_and_values_addrs(handle, offsets, addr)?;
+    if keys_addr.is_null() {
+        return Ok(0);
+    }
+    let keys_layout = dict_keys_layout(offsets);
+    let keys_buf = handle.read_memory(keys_addr, (keys_layout.dk_nentries + 8).max(32))?;
+    Ok(get_member_isize(&keys_buf, keys_layout.dk_nentries).max(0) as usize)
+}
+
+struct DictCursor {
+    keys_addr: RemoteAddress,
+    values_addr: RemoteAddress,
+    entries_base: RemoteAddress,
+    values_offset: usize,
+    entry_size: usize,
+    entry_key_off: usize,
+    entry_value_off: usize,
+    nentries: usize,
+    idx: usize,
+    ptr_size: usize,
+}
+
+impl DictCursor {
+    fn new<P: ProcessMemory>(
+        handle: &P,
+        offsets: &PyDebugOffsets,
+        addr: RemoteAddress,
+    ) -> chronon_process::Result<Self> {
+        let (keys_addr, values_addr) = dict_keys_and_values_addrs(handle, offsets, addr)?;
+        let keys_layout = dict_keys_layout(offsets);
+        let header_len = keys_layout.dk_indices + 1;
+        let keys_buf = handle.read_memory(keys_addr, header_len.max(32))?;
+
+        let log2_index_bytes = get_member_i8(&keys_buf, keys_layout.dk_log2_index_bytes) as u8;
+        let dk_kind = get_member_i8(&keys_buf, keys_layout.dk_kind) as u8;
+        let nentries = get_member_isize(&keys_buf, keys_layout.dk_nentries).max(0) as usize;
+        // `dk_indices` byte length is encoded as log2(bytes).
+        let indices_bytes = if log2_index_bytes >= usize::BITS as u8 {
+            0usize
+        } else {
+            1usize << log2_index_bytes
+        };
+        let entries_base = keys_addr + keys_layout.dk_indices + indices_bytes;
+        let entry_layout = dict_entry_layout(dk_kind);
+        let values_offset = dict_values_values_offset(offsets);
+
+        Ok(Self {
+            keys_addr,
+            values_addr,
+            entries_base,
+            values_offset,
+            entry_size: entry_layout.size,
+            entry_key_off: entry_layout.key,
+            entry_value_off: entry_layout.value,
+            nentries,
+            idx: 0,
+            ptr_size: std::mem::size_of::<usize>(),
+        })
+    }
+}
+
+impl<P: ProcessMemory> ChildCursor<P> for DictCursor {
+    fn next(&mut self, handle: &P) -> chronon_process::Result<Option<CursorItem>> {
+        if self.keys_addr.is_null() {
+            return Ok(None);
+        }
+
+        while self.idx < self.nentries {
+            let i = self.idx;
+            self.idx += 1;
+            let entry_addr = self.entries_base + i * self.entry_size;
+            let entry_buf = match handle.read_memory(entry_addr, self.entry_size) {
+                Ok(buf) => buf,
+                Err(_) => return Ok(None),
+            };
+
+            let key_addr = RemoteAddress::new(get_member_usize(&entry_buf, self.entry_key_off));
+            if key_addr.is_null() {
+                continue;
+            }
+
+            let value_addr = if !self.values_addr.is_null() {
+                // Split-table mode: values are stored out-of-line in ma_values.
+                let slot = self.values_addr + self.values_offset + i * self.ptr_size;
+                let value_addr = handle.read_ptr(slot)?;
+                // Split dicts store values out-of-line; null value means a deleted entry.
+                if value_addr.is_null() {
+                    continue;
+                }
+                value_addr
+            } else {
+                // Combined-table mode: values are in entry payload.
+                // Combined dicts (general keys) may keep a non-null dummy key with null value
+                // for deleted entries. Skip those tombstones.
+                let value_addr =
+                    RemoteAddress::new(get_member_usize(&entry_buf, self.entry_value_off));
+                if value_addr.is_null() {
+                    continue;
+                }
+                value_addr
+            };
+
+            return Ok(Some(CursorItem::DictPair {
+                key: key_addr,
+                value: value_addr,
+            }));
         }
         Ok(None)
     }
