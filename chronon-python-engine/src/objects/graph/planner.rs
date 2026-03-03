@@ -4,6 +4,29 @@ use super::traits::{CursorItem, GraphAdapter};
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 use std::collections::HashSet;
 
+struct Frontier {
+    by_depth: Vec<Vec<NodeId>>,
+    members: HashSet<NodeId>,
+}
+
+impl Frontier {
+    fn new() -> Self {
+        Self {
+            by_depth: Vec::new(),
+            members: HashSet::new(),
+        }
+    }
+
+    fn enqueue(&mut self, id: NodeId, depth: usize) {
+        if self.members.insert(id) {
+            if self.by_depth.len() <= depth {
+                self.by_depth.resize_with(depth + 1, Vec::new);
+            }
+            self.by_depth[depth].push(id);
+        }
+    }
+}
+
 pub struct GraphPlanner {
     quota: TraversalQuota,
     state: TraversalQuotaState,
@@ -27,29 +50,19 @@ impl GraphPlanner {
         root: RemoteAddress,
     ) -> Result<PlannedGraph> {
         let mut graph = PlannedGraph::default();
-        let mut frontier_by_depth: Vec<Vec<NodeId>> = Vec::new();
-        let mut in_frontier = HashSet::new();
+        let mut frontier = Frontier::new();
         let mut current_depth = 0usize;
 
         let Some(root_id) = self.insert_or_truncate(handle, adapter, &mut graph, root)? else {
             return Ok(graph);
         };
         graph.roots.push(root_id);
-        self.enqueue_frontier(&mut frontier_by_depth, &mut in_frontier, root_id, 0);
+        frontier.enqueue(root_id, 0);
 
         while let Some((item_id, depth)) =
-            self.pop_frontier_item(&mut frontier_by_depth, &graph, &mut current_depth)
+            self.pop_frontier_item(&mut frontier, &graph, &mut current_depth)
         {
-            in_frontier.remove(&item_id);
-            self.expand_frontier_item(
-                handle,
-                adapter,
-                &mut graph,
-                &mut frontier_by_depth,
-                &mut in_frontier,
-                item_id,
-                depth,
-            )?;
+            self.expand_frontier_item(handle, adapter, &mut graph, &mut frontier, item_id, depth)?;
         }
 
         Ok(graph)
@@ -57,22 +70,23 @@ impl GraphPlanner {
 
     fn pop_frontier_item(
         &self,
-        frontier_by_depth: &mut [Vec<NodeId>],
+        frontier: &mut Frontier,
         graph: &PlannedGraph,
         current_depth: &mut usize,
     ) -> Option<(NodeId, usize)> {
-        while *current_depth < frontier_by_depth.len()
-            && frontier_by_depth[*current_depth].is_empty()
+        while *current_depth < frontier.by_depth.len()
+            && frontier.by_depth[*current_depth].is_empty()
         {
             *current_depth += 1;
         }
-        if *current_depth >= frontier_by_depth.len() {
+        if *current_depth >= frontier.by_depth.len() {
             return None;
         }
 
         let idx =
-            self.select_frontier_index(&frontier_by_depth[*current_depth], graph, *current_depth);
-        let item_id = frontier_by_depth[*current_depth].swap_remove(idx);
+            self.select_frontier_index(&frontier.by_depth[*current_depth], graph, *current_depth);
+        let item_id = frontier.by_depth[*current_depth].swap_remove(idx);
+        frontier.members.remove(&item_id);
         Some((item_id, *current_depth))
     }
 
@@ -81,8 +95,7 @@ impl GraphPlanner {
         handle: &P,
         adapter: &A,
         graph: &mut PlannedGraph,
-        frontier_by_depth: &mut Vec<Vec<NodeId>>,
-        in_frontier: &mut HashSet<NodeId>,
+        frontier: &mut Frontier,
         parent_id: NodeId,
         depth: usize,
     ) -> Result<()> {
@@ -119,86 +132,48 @@ impl GraphPlanner {
                 break;
             }
 
-            let added = self.process_cursor_item(
-                handle,
-                adapter,
-                graph,
-                frontier_by_depth,
-                in_frontier,
-                parent_id,
-                depth,
-                cursor_item,
-            )?;
-            if !added {
-                break;
+            match cursor_item {
+                CursorItem::Item(child_addr) => {
+                    let Some(child_id) =
+                        self.try_insert_child(handle, adapter, graph, parent_id, child_addr)?
+                    else {
+                        break;
+                    };
+
+                    if let Some(parent) = graph.nodes.get_mut(&parent_id) {
+                        parent.edges.push(PlannedEdge::Item(child_id));
+                    }
+                    self.enqueue_container_child(graph, frontier, child_id, depth + 1);
+                }
+                CursorItem::DictPair { key, value } => {
+                    let Some(key_id) =
+                        self.try_insert_child(handle, adapter, graph, parent_id, key)?
+                    else {
+                        break;
+                    };
+                    let Some(value_id) =
+                        self.try_insert_child(handle, adapter, graph, parent_id, value)?
+                    else {
+                        break;
+                    };
+
+                    if let Some(parent) = graph.nodes.get_mut(&parent_id) {
+                        parent.edges.push(PlannedEdge::DictPair {
+                            key: key_id,
+                            value: value_id,
+                        });
+                    }
+
+                    for child_id in [key_id, value_id] {
+                        self.enqueue_container_child(graph, frontier, child_id, depth + 1);
+                    }
+                }
             }
             emitted_from_parent += 1;
         }
 
         self.mark_expanded(graph, parent_id);
         Ok(())
-    }
-
-    fn process_cursor_item<P: ProcessMemory, A: GraphAdapter<P>>(
-        &mut self,
-        handle: &P,
-        adapter: &A,
-        graph: &mut PlannedGraph,
-        frontier_by_depth: &mut Vec<Vec<NodeId>>,
-        in_frontier: &mut HashSet<NodeId>,
-        parent_id: NodeId,
-        depth: usize,
-        cursor_item: CursorItem,
-    ) -> Result<bool> {
-        match cursor_item {
-            CursorItem::Item(child_addr) => {
-                let Some(child_id) =
-                    self.try_insert_child(handle, adapter, graph, parent_id, child_addr)?
-                else {
-                    return Ok(false);
-                };
-
-                if let Some(parent) = graph.nodes.get_mut(&parent_id) {
-                    parent.edges.push(PlannedEdge::Item(child_id));
-                }
-                self.enqueue_container_child(
-                    graph,
-                    frontier_by_depth,
-                    in_frontier,
-                    child_id,
-                    depth + 1,
-                );
-            }
-            CursorItem::DictPair { key, value } => {
-                let Some(key_id) = self.try_insert_child(handle, adapter, graph, parent_id, key)?
-                else {
-                    return Ok(false);
-                };
-                let Some(value_id) =
-                    self.try_insert_child(handle, adapter, graph, parent_id, value)?
-                else {
-                    return Ok(false);
-                };
-
-                if let Some(parent) = graph.nodes.get_mut(&parent_id) {
-                    parent.edges.push(PlannedEdge::DictPair {
-                        key: key_id,
-                        value: value_id,
-                    });
-                }
-
-                for child_id in [key_id, value_id] {
-                    self.enqueue_container_child(
-                        graph,
-                        frontier_by_depth,
-                        in_frontier,
-                        child_id,
-                        depth + 1,
-                    );
-                }
-            }
-        }
-        Ok(true)
     }
 
     fn try_insert_child<P: ProcessMemory, A: GraphAdapter<P>>(
@@ -221,8 +196,7 @@ impl GraphPlanner {
     fn enqueue_container_child(
         &self,
         graph: &PlannedGraph,
-        frontier_by_depth: &mut Vec<Vec<NodeId>>,
-        in_frontier: &mut HashSet<NodeId>,
+        frontier: &mut Frontier,
         child_id: NodeId,
         depth: usize,
     ) {
@@ -233,7 +207,7 @@ impl GraphPlanner {
             return;
         };
         if child_node.summary.kind.is_container() && !child_node.expanded {
-            self.enqueue_frontier(frontier_by_depth, in_frontier, child_id, depth);
+            frontier.enqueue(child_id, depth);
         }
     }
 
@@ -281,21 +255,6 @@ impl GraphPlanner {
             },
         );
         Ok(Some(id))
-    }
-
-    fn enqueue_frontier(
-        &self,
-        frontier_by_depth: &mut Vec<Vec<NodeId>>,
-        in_frontier: &mut HashSet<NodeId>,
-        id: NodeId,
-        depth: usize,
-    ) {
-        if in_frontier.insert(id) {
-            if frontier_by_depth.len() <= depth {
-                frontier_by_depth.resize_with(depth + 1, Vec::new);
-            }
-            frontier_by_depth[depth].push(id);
-        }
     }
 
     fn select_frontier_index(

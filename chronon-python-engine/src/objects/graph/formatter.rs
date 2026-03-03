@@ -7,6 +7,12 @@ const ELLIPSIS: &str = "...";
 const MIN_ANY_CHILD_BUDGET: usize = 6;
 const MIN_CONTAINER_CHILD_BUDGET: usize = 8;
 
+struct RenderCtx<'a, P, A> {
+    handle: &'a P,
+    adapter: &'a A,
+    graph: &'a PlannedGraph,
+}
+
 pub struct GraphFormatter {
     max_depth: usize,
     max_chars: usize,
@@ -30,14 +36,17 @@ impl GraphFormatter {
         graph: &PlannedGraph,
         root: NodeId,
     ) -> String {
-        self.render_node(handle, adapter, graph, root, 0, self.max_chars)
+        let ctx = RenderCtx {
+            handle,
+            adapter,
+            graph,
+        };
+        self.render_node(&ctx, root, 0, self.max_chars)
     }
 
     fn render_node<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
-        handle: &P,
-        adapter: &A,
-        graph: &PlannedGraph,
+        ctx: &RenderCtx<'_, P, A>,
         node_id: NodeId,
         depth: usize,
         max_chars: usize,
@@ -52,18 +61,15 @@ impl GraphFormatter {
             return cap_to_chars("<recursion>".to_string(), max_chars);
         }
 
-        let out = if let Some(node) = graph.nodes.get(&node_id) {
+        let out = if let Some(node) = ctx.graph.nodes.get(&node_id) {
             match node.summary.kind {
-                NodeKind::List => {
-                    self.render_sequence(handle, adapter, graph, node, "[", "]", depth, max_chars)
-                }
-                NodeKind::Tuple => {
-                    self.render_sequence(handle, adapter, graph, node, "(", ")", depth, max_chars)
-                }
-                NodeKind::Set => self.render_set(handle, adapter, graph, node, depth, max_chars),
-                NodeKind::Dict => self.render_dict(handle, adapter, graph, node, depth, max_chars),
-                _ => adapter
-                    .render_scalar(handle, node_id.as_remote(), &node.summary, max_chars)
+                NodeKind::List => self.render_sequence(ctx, node, "[", "]", depth, max_chars),
+                NodeKind::Tuple => self.render_sequence(ctx, node, "(", ")", depth, max_chars),
+                NodeKind::Set => self.render_set(ctx, node, depth, max_chars),
+                NodeKind::Dict => self.render_dict(ctx, node, depth, max_chars),
+                _ => ctx
+                    .adapter
+                    .render_scalar(ctx.handle, node_id.as_remote(), &node.summary, max_chars)
                     .unwrap_or_else(|_| "<?>".to_string()),
             }
         } else {
@@ -76,9 +82,7 @@ impl GraphFormatter {
 
     fn render_sequence<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
-        handle: &P,
-        adapter: &A,
-        graph: &PlannedGraph,
+        ctx: &RenderCtx<'_, P, A>,
         node: &super::model::PlannedNode,
         open: &str,
         close: &str,
@@ -116,11 +120,11 @@ impl GraphFormatter {
                 out.push_str(", ");
                 remaining -= 2;
             }
-            if is_container_node(graph, *child) && remaining < MIN_CONTAINER_CHILD_BUDGET {
+            if is_container_node(ctx.graph, *child) && remaining < MIN_CONTAINER_CHILD_BUDGET {
                 omitted_for_budget = true;
                 break;
             }
-            let child_s = self.render_node(handle, adapter, graph, *child, depth + 1, remaining);
+            let child_s = self.render_node(ctx, *child, depth + 1, remaining);
             if child_s.is_empty() {
                 omitted_for_budget = true;
                 break;
@@ -146,9 +150,7 @@ impl GraphFormatter {
 
     fn render_set<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
-        handle: &P,
-        adapter: &A,
-        graph: &PlannedGraph,
+        ctx: &RenderCtx<'_, P, A>,
         node: &super::model::PlannedNode,
         depth: usize,
         max_chars: usize,
@@ -163,19 +165,16 @@ impl GraphFormatter {
         }
 
         if is_frozenset {
-            let body =
-                self.render_sequence(handle, adapter, graph, node, "{", "}", depth, max_chars);
+            let body = self.render_sequence(ctx, node, "{", "}", depth, max_chars);
             return cap_to_chars(format!("frozenset({body})"), max_chars);
         }
 
-        self.render_sequence(handle, adapter, graph, node, "{", "}", depth, max_chars)
+        self.render_sequence(ctx, node, "{", "}", depth, max_chars)
     }
 
     fn render_dict<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
-        handle: &P,
-        adapter: &A,
-        graph: &PlannedGraph,
+        ctx: &RenderCtx<'_, P, A>,
         node: &super::model::PlannedNode,
         depth: usize,
         max_chars: usize,
@@ -217,7 +216,7 @@ impl GraphFormatter {
                 break;
             }
 
-            let key_s = self.render_node(handle, adapter, graph, *key, depth + 1, pair_budget);
+            let key_s = self.render_node(ctx, *key, depth + 1, pair_budget);
             let key_len = chars_count(&key_s);
             if key_s.is_empty() || key_len + 2 >= pair_budget {
                 omitted_for_budget = true;
@@ -225,7 +224,7 @@ impl GraphFormatter {
             }
 
             let value_budget = pair_budget - key_len - 2;
-            if is_container_node(graph, *value) && value_budget < MIN_CONTAINER_CHILD_BUDGET {
+            if is_container_node(ctx.graph, *value) && value_budget < MIN_CONTAINER_CHILD_BUDGET {
                 omitted_for_budget = true;
                 break;
             }
@@ -233,7 +232,7 @@ impl GraphFormatter {
                 omitted_for_budget = true;
                 break;
             }
-            let val_s = self.render_node(handle, adapter, graph, *value, depth + 1, value_budget);
+            let val_s = self.render_node(ctx, *value, depth + 1, value_budget);
             if val_s.is_empty() {
                 omitted_for_budget = true;
                 break;

@@ -1,5 +1,14 @@
 use crate::offsets::PyDebugOffsets;
 
+// CPython 3.13 introduced the dk_mutex byte in dict keys headers (used by both
+// GIL and free-threaded builds).
+const PY_MINOR_WITH_DICTKEYS_MUTEX_LAYOUT: u32 = 13;
+// CPython 3.13 changed the split-dict values header layout.
+const PY_MINOR_WITH_COMPACT_UNICODE_DICT_VALUES_LAYOUT: u32 = 13;
+const DICT_KEYS_GENERAL: u8 = 0;
+const DICT_KEYS_UNICODE: u8 = 1;
+const DICT_KEYS_SPLIT: u8 = 2;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DictKeysLayout {
     pub dk_log2_index_bytes: usize,
@@ -104,7 +113,7 @@ struct SetEntry {
 }
 
 pub(crate) fn dict_keys_layout(offsets: &PyDebugOffsets) -> DictKeysLayout {
-    if offsets.minor_version() >= 13 {
+    if offsets.minor_version() >= PY_MINOR_WITH_DICTKEYS_MUTEX_LAYOUT {
         // CPython 3.13+ uses compatible offsets for these fields in both GIL and
         // free-threaded builds; `dk_mutex` occupies the byte that was padding.
         DictKeysLayout {
@@ -124,7 +133,7 @@ pub(crate) fn dict_keys_layout(offsets: &PyDebugOffsets) -> DictKeysLayout {
 }
 
 pub(crate) fn dict_values_values_offset(offsets: &PyDebugOffsets) -> usize {
-    if offsets.minor_version() >= 13 {
+    if offsets.minor_version() >= PY_MINOR_WITH_COMPACT_UNICODE_DICT_VALUES_LAYOUT {
         std::mem::offset_of!(DictValuesV313, values)
     } else {
         std::mem::offset_of!(DictValuesV312, values)
@@ -134,7 +143,7 @@ pub(crate) fn dict_values_values_offset(offsets: &PyDebugOffsets) -> usize {
 pub(crate) fn dict_entry_layout(kind: u8) -> DictEntryLayout {
     match kind {
         // DICT_KEYS_GENERAL
-        0 => DictEntryLayout {
+        DICT_KEYS_GENERAL => DictEntryLayout {
             key: std::mem::offset_of!(DictEntryGeneral, me_key),
             value: std::mem::offset_of!(DictEntryGeneral, me_value),
             size: std::mem::size_of::<DictEntryGeneral>(),
@@ -142,7 +151,7 @@ pub(crate) fn dict_entry_layout(kind: u8) -> DictEntryLayout {
         // DICT_KEYS_UNICODE / DICT_KEYS_SPLIT
         // For split dicts value comes from ma_values; `value` offset here is
         // only used for combined dicts.
-        1 | 2 => DictEntryLayout {
+        DICT_KEYS_UNICODE | DICT_KEYS_SPLIT => DictEntryLayout {
             key: std::mem::offset_of!(DictEntryUnicode, me_key),
             value: std::mem::offset_of!(DictEntryUnicode, me_value),
             size: std::mem::size_of::<DictEntryUnicode>(),
@@ -165,6 +174,9 @@ pub(crate) fn set_object_layout(offsets: &PyDebugOffsets) -> SetObjectLayout {
             table: offsets.set_object.table as usize,
         }
     } else {
+        // Fallback for runtimes where set debug offsets are unavailable. This
+        // keeps set rendering functional on newer/variant builds while still
+        // preferring runtime-provided offsets when present.
         SetObjectLayout {
             used: std::mem::offset_of!(SetObjectFallback, used),
             mask: std::mem::offset_of!(SetObjectFallback, mask),

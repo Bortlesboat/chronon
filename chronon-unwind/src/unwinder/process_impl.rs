@@ -477,7 +477,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 match controller.stop_thread(tid_i32) {
                     Ok(_) => return true,
                     Err(e) => {
-                        tracing::warn!(tid = tid_i32, "failed to stop thread for native unwinding: {e}");
+                        tracing::warn!(
+                            tid = tid_i32,
+                            "failed to stop thread for native unwinding: {e}"
+                        );
                         return false;
                     }
                 }

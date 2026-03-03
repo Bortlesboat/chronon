@@ -151,10 +151,7 @@ impl PtraceCapture {
             // ESRCH (process gone) from EFAULT (bad address) etc.
             let source = match last_error {
                 Some(e) => std::io::Error::from(e),
-                None => std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "process_vm_readv returned 0 bytes",
-                ),
+                None => std::io::Error::other("process_vm_readv returned 0 bytes"),
             };
             Err(Error::MemoryRead {
                 address: sp as usize,

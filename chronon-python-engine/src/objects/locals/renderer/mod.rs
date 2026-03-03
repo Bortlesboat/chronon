@@ -1,0 +1,278 @@
+mod bool;
+mod bytes;
+mod dict;
+mod float;
+mod int;
+mod list;
+mod none;
+mod set;
+mod string;
+mod tuple;
+
+use crate::buffer::{get_member_u64, get_member_usize};
+use crate::objects::graph::{
+    ChildCursor, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind, NodeSummary,
+    TraversalQuota, TraversalQuotaState,
+};
+use crate::offsets::PyDebugOffsets;
+use chronon_process::{ProcessMemory, RemoteAddress};
+
+use dict::{read_dict_nentries_hint, DictCursor};
+use list::{read_list_len, ListCursor};
+use set::{read_set_used_hint, SetCursor};
+use tuple::{read_tuple_len, TupleCursor};
+
+const PY_TPFLAGS_LONG_SUBCLASS: u64 = 1 << 24;
+const PY_TPFLAGS_LIST_SUBCLASS: u64 = 1 << 25;
+const PY_TPFLAGS_TUPLE_SUBCLASS: u64 = 1 << 26;
+const PY_TPFLAGS_BYTES_SUBCLASS: u64 = 1 << 27;
+const PY_TPFLAGS_UNICODE_SUBCLASS: u64 = 1 << 28;
+const PY_TPFLAGS_DICT_SUBCLASS: u64 = 1 << 29;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBinding {
+    pub name: String,
+    pub value: String,
+    pub is_argument: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RenderLimits {
+    pub max_value_chars: usize,
+    pub max_container_items: usize,
+    pub max_render_depth: usize,
+    pub max_type_name: usize,
+}
+
+impl Default for RenderLimits {
+    fn default() -> Self {
+        Self {
+            max_value_chars: 256,
+            max_container_items: 16,
+            max_render_depth: 3,
+            max_type_name: 96,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TypeInfo {
+    name: String,
+    flags: u64,
+}
+
+pub struct Renderer<'a, P: ProcessMemory> {
+    pub handle: &'a P,
+    pub offsets: &'a PyDebugOffsets,
+    pub limits: RenderLimits,
+    quota: TraversalQuota,
+    quota_state: TraversalQuotaState,
+}
+
+impl<'a, P: ProcessMemory> Renderer<'a, P> {
+    pub fn new(handle: &'a P, offsets: &'a PyDebugOffsets, limits: RenderLimits) -> Self {
+        let quota = TraversalQuota::from_render_limits(
+            limits.max_container_items,
+            limits.max_render_depth,
+            limits.max_value_chars,
+        );
+        Self {
+            handle,
+            offsets,
+            limits,
+            quota,
+            quota_state: TraversalQuotaState::new(),
+        }
+    }
+
+    pub fn render(&mut self, addr: RemoteAddress) -> String {
+        if addr.is_null() {
+            return "None".to_string();
+        }
+
+        let adapter = PythonGraphAdapter {
+            offsets: self.offsets,
+            limits: self.limits,
+        };
+        let mut planner = GraphPlanner::with_state(self.quota, self.quota_state);
+        let graph = match planner.plan(self.handle, &adapter, addr) {
+            Ok(g) => g,
+            Err(_) => {
+                self.quota_state = planner.state();
+                return "<?>".to_string();
+            }
+        };
+        self.quota_state = planner.state();
+        let root = graph
+            .roots
+            .first()
+            .copied()
+            .unwrap_or_else(|| NodeId::from(addr));
+
+        let mut formatter = GraphFormatter::new(self.quota.max_depth, self.quota.max_chars);
+        formatter.render(self.handle, &adapter, &graph, root)
+    }
+}
+
+struct PythonGraphAdapter<'a> {
+    offsets: &'a PyDebugOffsets,
+    limits: RenderLimits,
+}
+
+impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
+    fn summarize(&self, handle: &P, addr: RemoteAddress) -> chronon_process::Result<NodeSummary> {
+        if addr.is_null() {
+            return Ok(NodeSummary {
+                kind: NodeKind::None,
+                type_name: "NoneType".to_string(),
+                child_count_hint: Some(0),
+            });
+        }
+
+        let info = read_type_info(handle, self.offsets, self.limits.max_type_name, addr)?;
+        let kind = classify_type(&info);
+        let child_count_hint = match kind {
+            NodeKind::List => read_list_len(handle, self.offsets, addr).ok(),
+            NodeKind::Tuple => read_tuple_len(handle, self.offsets, addr).ok(),
+            NodeKind::Dict => read_dict_nentries_hint(handle, self.offsets, addr).ok(),
+            NodeKind::Set => read_set_used_hint(handle, self.offsets, addr).ok(),
+            _ => None,
+        };
+
+        Ok(NodeSummary {
+            kind,
+            type_name: info.name,
+            child_count_hint,
+        })
+    }
+
+    fn open_children(
+        &self,
+        handle: &P,
+        addr: RemoteAddress,
+        summary: &NodeSummary,
+    ) -> chronon_process::Result<Option<Box<dyn ChildCursor<P>>>> {
+        let cursor: Option<Box<dyn ChildCursor<P>>> = match summary.kind {
+            NodeKind::List => Some(Box::new(ListCursor::new(handle, self.offsets, addr)?)),
+            NodeKind::Tuple => Some(Box::new(TupleCursor::new(handle, self.offsets, addr)?)),
+            NodeKind::Dict => Some(Box::new(DictCursor::new(handle, self.offsets, addr)?)),
+            NodeKind::Set => Some(Box::new(SetCursor::new(handle, self.offsets, addr)?)),
+            _ => None,
+        };
+        Ok(cursor)
+    }
+
+    fn render_scalar(
+        &self,
+        handle: &P,
+        addr: RemoteAddress,
+        summary: &NodeSummary,
+        max_chars: usize,
+    ) -> chronon_process::Result<String> {
+        match summary.kind {
+            NodeKind::None => Ok(none::render_scalar()),
+            NodeKind::Bool => bool::render_scalar(handle, self.offsets, addr),
+            NodeKind::Int => int::render_scalar(handle, self.offsets, addr),
+            NodeKind::Float => float::render_scalar(handle, self.offsets, addr),
+            NodeKind::String => string::render_scalar(handle, self.offsets, addr, max_chars),
+            NodeKind::Bytes => bytes::render_scalar(handle, self.offsets, addr, max_chars),
+            NodeKind::Generic
+            | NodeKind::List
+            | NodeKind::Tuple
+            | NodeKind::Dict
+            | NodeKind::Set => {
+                let name = if summary.type_name.is_empty() {
+                    "object"
+                } else {
+                    summary.type_name.as_str()
+                };
+                Ok(format!("<{name} at 0x{:x}>", addr.as_usize()))
+            }
+        }
+    }
+}
+
+fn read_type_info<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    max_type_name: usize,
+    obj_addr: RemoteAddress,
+) -> chronon_process::Result<TypeInfo> {
+    let pyobject_size = offsets.pyobject.size as usize;
+    let obj = handle.read_memory(obj_addr, pyobject_size)?;
+    let type_ptr = RemoteAddress::new(get_member_usize(&obj, offsets.pyobject.ob_type as usize));
+
+    if type_ptr.is_null() {
+        return Ok(TypeInfo {
+            name: String::new(),
+            flags: 0,
+        });
+    }
+
+    let type_size = offsets.type_object.size as usize;
+    let typ = handle.read_memory(type_ptr, type_size)?;
+    let name_ptr = RemoteAddress::new(get_member_usize(&typ, offsets.type_object.tp_name as usize));
+    let name = read_c_string(handle, name_ptr, max_type_name)?;
+    let flags = if offsets.type_object.tp_flags != 0 {
+        get_member_u64(&typ, offsets.type_object.tp_flags as usize)
+    } else {
+        0
+    };
+
+    Ok(TypeInfo { name, flags })
+}
+
+fn classify_type(info: &TypeInfo) -> NodeKind {
+    let type_name = info.name.as_str();
+
+    match type_name {
+        "NoneType" => return NodeKind::None,
+        "bool" => return NodeKind::Bool,
+        "float" => return NodeKind::Float,
+        "set" | "frozenset" => return NodeKind::Set,
+        _ => {}
+    }
+
+    let flags = info.flags;
+    if flags & PY_TPFLAGS_LONG_SUBCLASS != 0 {
+        return NodeKind::Int;
+    }
+    if flags & PY_TPFLAGS_LIST_SUBCLASS != 0 {
+        return NodeKind::List;
+    }
+    if flags & PY_TPFLAGS_TUPLE_SUBCLASS != 0 {
+        return NodeKind::Tuple;
+    }
+    if flags & PY_TPFLAGS_BYTES_SUBCLASS != 0 {
+        return NodeKind::Bytes;
+    }
+    if flags & PY_TPFLAGS_UNICODE_SUBCLASS != 0 {
+        return NodeKind::String;
+    }
+    if flags & PY_TPFLAGS_DICT_SUBCLASS != 0 {
+        return NodeKind::Dict;
+    }
+
+    match type_name {
+        "int" => NodeKind::Int,
+        "list" => NodeKind::List,
+        "tuple" => NodeKind::Tuple,
+        "dict" => NodeKind::Dict,
+        "bytes" => NodeKind::Bytes,
+        "str" => NodeKind::String,
+        _ => NodeKind::Generic,
+    }
+}
+
+fn read_c_string<P: ProcessMemory>(
+    handle: &P,
+    addr: RemoteAddress,
+    max_len: usize,
+) -> chronon_process::Result<String> {
+    if addr.is_null() {
+        return Ok(String::new());
+    }
+    let buf = handle.read_memory(addr, max_len)?;
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(String::from_utf8_lossy(&buf[..end]).to_string())
+}
