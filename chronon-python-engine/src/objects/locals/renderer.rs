@@ -3,12 +3,13 @@ use crate::objects::graph::{
     ChildCursor, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind, NodeSummary,
     TraversalQuota, TraversalQuotaState,
 };
-use crate::objects::locals::utils::escape_and_quote_string;
-use crate::objects::reading::{read_py_long, read_py_str};
+use crate::objects::locals::utils::{escape_and_quote_string, format_bytes};
+use crate::objects::reading::{read_py_bytes, read_py_long, read_py_str};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 
 const PY_TPFLAGS_LONG_SUBCLASS: u64 = 1 << 24;
+const PY_TPFLAGS_BYTES_SUBCLASS: u64 = 1 << 27;
 const PY_TPFLAGS_UNICODE_SUBCLASS: u64 = 1 << 28;
 
 fn read_py_float<P: ProcessMemory>(
@@ -175,6 +176,11 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             // layout variants via debug offsets and unicode state bits.
             NodeKind::String => read_py_str(handle, self.offsets, addr, max_chars as isize)
                 .map(|s| escape_and_quote_string(&s)),
+            // CPython bytes payload is raw `ob_sval` data sized by `ob_size`.
+            // Display uses escaping because payload may contain arbitrary bytes.
+            NodeKind::Bytes => {
+                read_py_bytes(handle, self.offsets, addr, max_chars as isize).map(format_bytes)
+            }
             _ => {
                 let name = if summary.type_name.is_empty() {
                     "object"
@@ -231,6 +237,9 @@ fn classify_type(info: &TypeInfo) -> NodeKind {
     if flags & PY_TPFLAGS_LONG_SUBCLASS != 0 {
         return NodeKind::Int;
     }
+    if flags & PY_TPFLAGS_BYTES_SUBCLASS != 0 {
+        return NodeKind::Bytes;
+    }
     if flags & PY_TPFLAGS_UNICODE_SUBCLASS != 0 {
         return NodeKind::String;
     }
@@ -238,6 +247,7 @@ fn classify_type(info: &TypeInfo) -> NodeKind {
     match type_name {
         "int" => NodeKind::Int,
         "str" => NodeKind::String,
+        "bytes" => NodeKind::Bytes,
         _ => NodeKind::Generic,
     }
 }
