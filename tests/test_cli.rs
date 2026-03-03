@@ -598,6 +598,62 @@ outer_function()
     }
 
     #[test]
+    fn test_dump_locals_flag() {
+        // GIVEN
+        let (listener, port) = create_server_socket_ephemeral();
+        let script = format!(
+            r"
+import socket, time
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def worker(arg1, arg2):
+    local_value = arg1 + arg2
+    sock.sendall(b'ready\n')
+    time.sleep(30)
+    return local_value
+
+worker(21, 21)
+"
+        );
+        let fixture = PythonFixture::spawn_script(&script);
+        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+
+        // WHEN
+        let output = run_chronon(&["dump", "-p", &fixture.pid().to_string(), "--locals"]);
+
+        // THEN
+        assert_chronon_success(&output, "Dump with --locals");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            combined.contains("Arguments:"),
+            "Dump --locals output should contain Arguments section.\nGot: {}",
+            &combined[..combined.len().min(1200)]
+        );
+        assert!(
+            combined.contains("Locals:"),
+            "Dump --locals output should contain Locals section.\nGot: {}",
+            &combined[..combined.len().min(1200)]
+        );
+        assert!(
+            combined.contains("arg1"),
+            "Dump --locals output should include argument names.\nGot: {}",
+            &combined[..combined.len().min(1200)]
+        );
+        assert!(
+            combined.contains("local_value"),
+            "Dump --locals output should include local variable names.\nGot: {}",
+            &combined[..combined.len().min(1200)]
+        );
+    }
+
+    #[test]
     fn test_dump_thread_info() {
         // GIVEN
         let (listener, port) = create_server_socket_ephemeral();

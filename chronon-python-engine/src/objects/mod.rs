@@ -5,7 +5,7 @@
 
 mod bounded;
 pub mod code;
-pub(crate) mod graph;
+mod graph;
 pub mod locals;
 pub mod reading;
 pub mod remote;
