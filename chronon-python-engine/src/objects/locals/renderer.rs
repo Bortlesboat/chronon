@@ -9,6 +9,23 @@ use chronon_process::{ProcessMemory, RemoteAddress};
 
 const PY_TPFLAGS_LONG_SUBCLASS: u64 = 1 << 24;
 
+fn read_py_float<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    addr: RemoteAddress,
+) -> chronon_process::Result<f64> {
+    // CPython float memory shape:
+    // [PyObject_HEAD | ob_fval: f64]
+    // We read the exact ob_fval field through debug offsets rather than
+    // assuming a fixed struct layout across builds.
+    let size = offsets.float_object.size as usize;
+    let off = offsets.float_object.ob_fval as usize;
+    let read_len = size.max(off + std::mem::size_of::<f64>());
+    let buf = handle.read_memory(addr, read_len)?;
+    let bits = get_member_u64(&buf, off);
+    Ok(f64::from_ne_bytes(bits.to_ne_bytes()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalBinding {
     pub name: String,
@@ -149,6 +166,8 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             // [PyObject_HEAD | lv_tag | ob_digit[0..n)].
             // Digits are little-endian limbs in base 2^30.
             NodeKind::Int => read_py_long(handle, self.offsets, addr).map(|v| v.to_string()),
+            // CPython float uses binary64 payload in ob_fval.
+            NodeKind::Float => read_py_float(handle, self.offsets, addr).map(|v| v.to_string()),
             _ => {
                 let name = if summary.type_name.is_empty() {
                     "object"
@@ -197,6 +216,7 @@ fn classify_type(info: &TypeInfo) -> NodeKind {
     match type_name {
         "NoneType" => return NodeKind::None,
         "bool" => return NodeKind::Bool,
+        "float" => return NodeKind::Float,
         _ => {}
     }
 
