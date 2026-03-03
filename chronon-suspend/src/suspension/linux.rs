@@ -117,6 +117,11 @@ enum ThreadState {
     Stopped(StopReason),
 }
 
+enum DrainAction {
+    Done(usize),
+    Retry,
+}
+
 pub struct ProcessController {
     pid: i32,
     threads: BTreeMap<i32, ThreadState>,
@@ -331,123 +336,142 @@ impl ProcessController {
                     }
                 };
 
-                match status {
-                    WaitStatus::PtraceEvent(pid, _, event) if event == PTRACE_EVENT_CLONE => {
-                        let parent_tid = pid.as_raw();
-                        trace!(target: "ptrace::drain", parent_tid, "PTRACE_EVENT_CLONE");
-
-                        let new_tid = match ptrace::getevent(pid)
-                            .and_then(|t| i32::try_from(t).map_err(|_| nix::errno::Errno::ERANGE))
-                        {
-                            Ok(t) => t,
-                            Err(e) => {
-                                debug!(target: "ptrace::drain", parent_tid, "getevent failed: {}", e);
-                                if let Err(cont_err) = ptrace::cont(pid, None) {
-                                    debug!(target: "ptrace::drain", parent_tid, "cont after getevent failure also failed: {}", cont_err);
-                                }
-                                continue;
-                            }
-                        };
-
-                        if let Err(e) = ptrace::cont(pid, None) {
-                            debug!(target: "ptrace::drain", parent_tid, "failed to resume parent after clone: {}", e);
-                        }
-
-                        let new_nix_tid = Pid::from_raw(new_tid);
-                        match waitpid_tid_stop_with_timeout(new_nix_tid, CLONE_CHILD_WAIT_TIMEOUT) {
-                            Ok(Some(
-                                WaitStatus::Stopped(_, _) | WaitStatus::PtraceEvent(_, _, _),
-                            )) => {
-                                if let Err(e) = ptrace::cont(new_nix_tid, None) {
-                                    debug!(target: "ptrace::drain", new_tid, "failed to resume clone child: {}", e);
-                                }
-                                self.threads.insert(new_tid, ThreadState::Running);
-                                new_threads += 1;
-                                trace!(target: "ptrace::drain", new_tid, parent_tid, "new thread added");
-                                self.record_event(
-                                    Some(new_tid),
-                                    EventKind::ThreadCreated {
-                                        parent_tid: Some(parent_tid),
-                                    },
-                                );
-                            }
-                            Ok(Some(WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _))) => {
-                                debug!(target: "ptrace::drain", new_tid, "child exited before we could resume");
-                            }
-                            Ok(Some(_)) => {
-                                if let Err(e) = ptrace::cont(new_nix_tid, None) {
-                                    debug!(target: "ptrace::drain", new_tid, "failed to resume clone child: {}", e);
-                                }
-                                self.threads.insert(new_tid, ThreadState::Running);
-                                new_threads += 1;
-                                self.record_event(
-                                    Some(new_tid),
-                                    EventKind::ThreadCreated {
-                                        parent_tid: Some(parent_tid),
-                                    },
-                                );
-                            }
-                            Ok(None) => {
-                                debug!(
-                                    target: "ptrace::drain",
-                                    new_tid,
-                                    "timed out waiting for clone child initial stop"
-                                );
-                            }
-                            Err(e) => {
-                                debug!(target: "ptrace::drain", new_tid, "waitpid for child failed: {}", e);
-                            }
-                        }
+                match self.dispatch_drain_status(status) {
+                    DrainAction::Done(n) => {
+                        new_threads += n;
+                        break;
                     }
-
-                    WaitStatus::PtraceEvent(pid, _, event) if event == PTRACE_EVENT_STOP => {
-                        let tid = pid.as_raw();
-                        trace!(target: "ptrace::drain", tid, "PTRACE_EVENT_STOP, resuming");
-                        if let Err(e) = ptrace::cont(pid, None) {
-                            debug!(target: "ptrace::drain", tid, "failed to resume after PTRACE_EVENT_STOP: {}", e);
-                        }
-                    }
-
-                    WaitStatus::Stopped(pid, sig) => {
-                        let tid = pid.as_raw();
-                        if is_group_stop(tid, sig) {
-                            trace!(target: "ptrace::drain", tid, ?sig, "group-stop, using PTRACE_LISTEN");
-                            if let Err(e) = ptrace_listen(pid) {
-                                tracing::warn!(target: "ptrace::drain", tid, ?sig, "PTRACE_LISTEN failed for group-stopped thread, thread may remain stopped: {}", e);
-                            }
-                        } else {
-                            trace!(target: "ptrace::drain", tid, ?sig, "signal-delivery stop, forwarding");
-                            if let Err(e) = ptrace::cont(pid, Some(sig)) {
-                                debug!(target: "ptrace::drain", tid, ?sig, "failed to forward signal: {}", e);
-                            }
-                        }
-                    }
-
-                    WaitStatus::PtraceEvent(pid, _, _) => {
-                        if let Err(e) = ptrace::cont(pid, None) {
-                            debug!(target: "ptrace::drain", "failed to resume after ptrace event: {}", e);
-                        }
-                    }
-
-                    WaitStatus::Exited(pid, code) => {
-                        let tid = pid.as_raw();
-                        trace!(target: "ptrace::drain", tid, code, "thread exited");
-                        self.threads.remove(&tid);
-                    }
-
-                    WaitStatus::Signaled(pid, sig, _) => {
-                        let tid = pid.as_raw();
-                        trace!(target: "ptrace::drain", tid, ?sig, "thread killed by signal");
-                        self.threads.remove(&tid);
-                    }
-
-                    _ => {}
+                    DrainAction::Retry => continue,
                 }
-                break;
             }
         }
 
         Ok(PollResult { new_threads })
+    }
+
+    fn dispatch_drain_status(&mut self, status: WaitStatus) -> DrainAction {
+        match status {
+            WaitStatus::PtraceEvent(pid, _, event) if event == PTRACE_EVENT_CLONE => {
+                self.handle_clone_in_drain(pid)
+            }
+
+            WaitStatus::PtraceEvent(pid, _, event) if event == PTRACE_EVENT_STOP => {
+                let tid = pid.as_raw();
+                trace!(target: "ptrace::drain", tid, "PTRACE_EVENT_STOP, resuming");
+                if let Err(e) = ptrace::cont(pid, None) {
+                    debug!(target: "ptrace::drain", tid, "failed to resume after PTRACE_EVENT_STOP: {}", e);
+                }
+                DrainAction::Done(0)
+            }
+
+            WaitStatus::Stopped(pid, sig) => {
+                let tid = pid.as_raw();
+                if is_group_stop(tid, sig) {
+                    trace!(target: "ptrace::drain", tid, ?sig, "group-stop, using PTRACE_LISTEN");
+                    if let Err(e) = ptrace_listen(pid) {
+                        tracing::warn!(target: "ptrace::drain", tid, ?sig, "PTRACE_LISTEN failed for group-stopped thread, thread may remain stopped: {}", e);
+                    }
+                } else {
+                    trace!(target: "ptrace::drain", tid, ?sig, "signal-delivery stop, forwarding");
+                    if let Err(e) = ptrace::cont(pid, Some(sig)) {
+                        debug!(target: "ptrace::drain", tid, ?sig, "failed to forward signal: {}", e);
+                    }
+                }
+                DrainAction::Done(0)
+            }
+
+            WaitStatus::PtraceEvent(pid, _, _) => {
+                if let Err(e) = ptrace::cont(pid, None) {
+                    debug!(target: "ptrace::drain", "failed to resume after ptrace event: {}", e);
+                }
+                DrainAction::Done(0)
+            }
+
+            WaitStatus::Exited(pid, code) => {
+                let tid = pid.as_raw();
+                trace!(target: "ptrace::drain", tid, code, "thread exited");
+                self.threads.remove(&tid);
+                DrainAction::Done(0)
+            }
+
+            WaitStatus::Signaled(pid, sig, _) => {
+                let tid = pid.as_raw();
+                trace!(target: "ptrace::drain", tid, ?sig, "thread killed by signal");
+                self.threads.remove(&tid);
+                DrainAction::Done(0)
+            }
+
+            _ => DrainAction::Done(0),
+        }
+    }
+
+    fn handle_clone_in_drain(&mut self, pid: Pid) -> DrainAction {
+        let parent_tid = pid.as_raw();
+        trace!(target: "ptrace::drain", parent_tid, "PTRACE_EVENT_CLONE");
+
+        let new_tid = match ptrace::getevent(pid)
+            .and_then(|t| i32::try_from(t).map_err(|_| nix::errno::Errno::ERANGE))
+        {
+            Ok(t) => t,
+            Err(e) => {
+                debug!(target: "ptrace::drain", parent_tid, "getevent failed: {}", e);
+                if let Err(cont_err) = ptrace::cont(pid, None) {
+                    debug!(target: "ptrace::drain", parent_tid, "cont after getevent failure also failed: {}", cont_err);
+                }
+                return DrainAction::Retry;
+            }
+        };
+
+        if let Err(e) = ptrace::cont(pid, None) {
+            debug!(target: "ptrace::drain", parent_tid, "failed to resume parent after clone: {}", e);
+        }
+
+        let new_nix_tid = Pid::from_raw(new_tid);
+        match waitpid_tid_stop_with_timeout(new_nix_tid, CLONE_CHILD_WAIT_TIMEOUT) {
+            Ok(Some(WaitStatus::Stopped(_, _) | WaitStatus::PtraceEvent(_, _, _))) => {
+                if let Err(e) = ptrace::cont(new_nix_tid, None) {
+                    debug!(target: "ptrace::drain", new_tid, "failed to resume clone child: {}", e);
+                }
+                self.threads.insert(new_tid, ThreadState::Running);
+                trace!(target: "ptrace::drain", new_tid, parent_tid, "new thread added");
+                self.record_event(
+                    Some(new_tid),
+                    EventKind::ThreadCreated {
+                        parent_tid: Some(parent_tid),
+                    },
+                );
+                DrainAction::Done(1)
+            }
+            Ok(Some(WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _))) => {
+                debug!(target: "ptrace::drain", new_tid, "child exited before we could resume");
+                DrainAction::Done(0)
+            }
+            Ok(Some(_)) => {
+                if let Err(e) = ptrace::cont(new_nix_tid, None) {
+                    debug!(target: "ptrace::drain", new_tid, "failed to resume clone child: {}", e);
+                }
+                self.threads.insert(new_tid, ThreadState::Running);
+                self.record_event(
+                    Some(new_tid),
+                    EventKind::ThreadCreated {
+                        parent_tid: Some(parent_tid),
+                    },
+                );
+                DrainAction::Done(1)
+            }
+            Ok(None) => {
+                debug!(
+                    target: "ptrace::drain",
+                    new_tid,
+                    "timed out waiting for clone child initial stop"
+                );
+                DrainAction::Done(0)
+            }
+            Err(e) => {
+                debug!(target: "ptrace::drain", new_tid, "waitpid for child failed: {}", e);
+                DrainAction::Done(0)
+            }
+        }
     }
 
     pub fn detach_all(&mut self) {
