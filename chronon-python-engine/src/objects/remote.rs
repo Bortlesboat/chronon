@@ -510,6 +510,23 @@ impl RemoteCodeObject {
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
     #[must_use]
+    pub fn argcount(&self) -> i32 {
+        get_member_i32(&self.buffer, self.offsets.argcount as usize)
+    }
+
+    // CPython offset values fit in usize on 64-bit platforms
+    #[inline]
+    #[must_use]
+    pub fn localsplusnames(&self) -> RemoteAddress {
+        RemoteAddress::new(get_member_usize(
+            &self.buffer,
+            self.offsets.localsplusnames as usize,
+        ))
+    }
+
+    // CPython offset values fit in usize on 64-bit platforms
+    #[inline]
+    #[must_use]
     pub fn addr_code_adaptive(&self) -> RemoteAddress {
         self.address.as_remote() + self.offsets.co_code_adaptive as usize
     }

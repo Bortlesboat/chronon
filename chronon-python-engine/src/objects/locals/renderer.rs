@@ -1,0 +1,225 @@
+use crate::buffer::{get_member_u64, get_member_usize};
+use crate::objects::graph::{
+    ChildCursor, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind, NodeSummary,
+    TraversalQuota, TraversalQuotaState,
+};
+use crate::objects::reading::read_py_long;
+use crate::offsets::PyDebugOffsets;
+use chronon_process::{ProcessMemory, RemoteAddress};
+
+const PY_TPFLAGS_LONG_SUBCLASS: u64 = 1 << 24;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBinding {
+    pub name: String,
+    pub value: String,
+    pub is_argument: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RenderLimits {
+    pub max_value_chars: usize,
+    pub max_container_items: usize,
+    pub max_render_depth: usize,
+    pub max_type_name: usize,
+}
+
+impl Default for RenderLimits {
+    fn default() -> Self {
+        Self {
+            max_value_chars: 256,
+            max_container_items: 16,
+            max_render_depth: 3,
+            max_type_name: 96,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TypeInfo {
+    name: String,
+    flags: u64,
+}
+
+pub struct Renderer<'a, P: ProcessMemory> {
+    pub handle: &'a P,
+    pub offsets: &'a PyDebugOffsets,
+    pub limits: RenderLimits,
+    quota: TraversalQuota,
+    quota_state: TraversalQuotaState,
+}
+
+impl<'a, P: ProcessMemory> Renderer<'a, P> {
+    pub fn new(handle: &'a P, offsets: &'a PyDebugOffsets, limits: RenderLimits) -> Self {
+        let quota = TraversalQuota::from_render_limits(
+            limits.max_container_items,
+            limits.max_render_depth,
+            limits.max_value_chars,
+        );
+        Self {
+            handle,
+            offsets,
+            limits,
+            quota,
+            quota_state: TraversalQuotaState::new(),
+        }
+    }
+
+    pub fn render(&mut self, addr: RemoteAddress) -> String {
+        if addr.is_null() {
+            return "None".to_string();
+        }
+
+        let adapter = PythonGraphAdapter {
+            offsets: self.offsets,
+            limits: self.limits,
+        };
+        let mut planner = GraphPlanner::with_state(self.quota, self.quota_state);
+        let graph = match planner.plan(self.handle, &adapter, addr) {
+            Ok(g) => g,
+            Err(_) => {
+                self.quota_state = planner.state();
+                return "<?>".to_string();
+            }
+        };
+        self.quota_state = planner.state();
+        let root = graph
+            .roots
+            .first()
+            .copied()
+            .unwrap_or_else(|| NodeId::from(addr));
+
+        let mut formatter = GraphFormatter::new(self.quota.max_depth, self.quota.max_chars);
+        formatter.render(self.handle, &adapter, &graph, root)
+    }
+}
+
+struct PythonGraphAdapter<'a> {
+    offsets: &'a PyDebugOffsets,
+    limits: RenderLimits,
+}
+
+impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
+    fn summarize(&self, handle: &P, addr: RemoteAddress) -> chronon_process::Result<NodeSummary> {
+        if addr.is_null() {
+            return Ok(NodeSummary {
+                kind: NodeKind::None,
+                type_name: "NoneType".to_string(),
+                child_count_hint: Some(0),
+            });
+        }
+
+        let info = read_type_info(handle, self.offsets, self.limits.max_type_name, addr)?;
+        let kind = classify_type(&info);
+        let child_count_hint = None;
+
+        Ok(NodeSummary {
+            kind,
+            type_name: info.name,
+            child_count_hint,
+        })
+    }
+
+    fn open_children(
+        &self,
+        _handle: &P,
+        _addr: RemoteAddress,
+        _summary: &NodeSummary,
+    ) -> chronon_process::Result<Option<Box<dyn ChildCursor<P>>>> {
+        Ok(None)
+    }
+
+    fn render_scalar(
+        &self,
+        handle: &P,
+        addr: RemoteAddress,
+        summary: &NodeSummary,
+        _max_chars: usize,
+    ) -> chronon_process::Result<String> {
+        match summary.kind {
+            // CPython None is a singleton object (`Py_None`) with no payload
+            // fields relevant for value rendering. Display is identity-based.
+            NodeKind::None => Ok("None".to_string()),
+            // CPython bool is an int subtype and follows PyLong storage.
+            // lv_tag carries sign/size metadata and ob_digit holds base-2^30
+            // limbs; bool values resolve to zero or one at the payload level.
+            NodeKind::Bool => read_py_long(handle, self.offsets, addr)
+                .map(|v| if v != 0 { "True" } else { "False" }.to_string()),
+            // CPython int (PyLongObject) representation:
+            // [PyObject_HEAD | lv_tag | ob_digit[0..n)].
+            // Digits are little-endian limbs in base 2^30.
+            NodeKind::Int => read_py_long(handle, self.offsets, addr).map(|v| v.to_string()),
+            _ => {
+                let name = if summary.type_name.is_empty() {
+                    "object"
+                } else {
+                    summary.type_name.as_str()
+                };
+                Ok(format!("<{name} at 0x{:x}>", addr.as_usize()))
+            }
+        }
+    }
+}
+
+fn read_type_info<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    max_type_name: usize,
+    obj_addr: RemoteAddress,
+) -> chronon_process::Result<TypeInfo> {
+    let pyobject_size = offsets.pyobject.size as usize;
+    let obj = handle.read_memory(obj_addr, pyobject_size)?;
+    let type_ptr = RemoteAddress::new(get_member_usize(&obj, offsets.pyobject.ob_type as usize));
+
+    if type_ptr.is_null() {
+        return Ok(TypeInfo {
+            name: String::new(),
+            flags: 0,
+        });
+    }
+
+    let type_size = offsets.type_object.size as usize;
+    let typ = handle.read_memory(type_ptr, type_size)?;
+    let name_ptr = RemoteAddress::new(get_member_usize(&typ, offsets.type_object.tp_name as usize));
+    let name = read_c_string(handle, name_ptr, max_type_name)?;
+    let flags = if offsets.type_object.tp_flags != 0 {
+        get_member_u64(&typ, offsets.type_object.tp_flags as usize)
+    } else {
+        0
+    };
+
+    Ok(TypeInfo { name, flags })
+}
+
+fn classify_type(info: &TypeInfo) -> NodeKind {
+    let type_name = info.name.as_str();
+
+    match type_name {
+        "NoneType" => return NodeKind::None,
+        "bool" => return NodeKind::Bool,
+        _ => {}
+    }
+
+    let flags = info.flags;
+    if flags & PY_TPFLAGS_LONG_SUBCLASS != 0 {
+        return NodeKind::Int;
+    }
+
+    match type_name {
+        "int" => NodeKind::Int,
+        _ => NodeKind::Generic,
+    }
+}
+
+fn read_c_string<P: ProcessMemory>(
+    handle: &P,
+    addr: RemoteAddress,
+    max_len: usize,
+) -> chronon_process::Result<String> {
+    if addr.is_null() {
+        return Ok(String::new());
+    }
+    let buf = handle.read_memory(addr, max_len)?;
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(String::from_utf8_lossy(&buf[..end]).to_string())
+}
