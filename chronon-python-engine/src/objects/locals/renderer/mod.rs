@@ -136,23 +136,37 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 kind: NodeKind::None,
                 type_name: "NoneType".to_string(),
                 child_count_hint: Some(0),
+                container_style: None,
             });
         }
 
         let (kind, type_name) =
             classify_object(handle, self.offsets, self.limits.max_type_name, addr)?;
-        let child_count_hint = match kind {
-            NodeKind::List => read_list_len(handle, self.offsets, addr).ok(),
-            NodeKind::Tuple => read_tuple_len(handle, self.offsets, addr).ok(),
-            NodeKind::Dict => read_dict_nentries_hint(handle, self.offsets, addr).ok(),
-            NodeKind::Set => read_set_used_hint(handle, self.offsets, addr).ok(),
-            _ => None,
+        let (child_count_hint, container_style) = match kind {
+            NodeKind::List => (
+                read_list_len(handle, self.offsets, addr).ok(),
+                Some(list::container_style()),
+            ),
+            NodeKind::Tuple => (
+                read_tuple_len(handle, self.offsets, addr).ok(),
+                Some(tuple::container_style()),
+            ),
+            NodeKind::Dict => (
+                read_dict_nentries_hint(handle, self.offsets, addr).ok(),
+                Some(dict::container_style()),
+            ),
+            NodeKind::Set => (
+                read_set_used_hint(handle, self.offsets, addr).ok(),
+                Some(set::container_style(&type_name)),
+            ),
+            _ => (None, None),
         };
 
         Ok(NodeSummary {
             kind,
             type_name,
             child_count_hint,
+            container_style,
         })
     }
 

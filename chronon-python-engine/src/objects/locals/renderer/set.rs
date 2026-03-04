@@ -15,10 +15,32 @@
 //! traversal scans the full table region and filters entry state per slot.
 
 use crate::buffer::{get_member_isize, get_member_usize};
-use crate::objects::graph::{ChildCursor, CursorItem};
+use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
 use crate::objects::locals::layout::{set_entry_layout, set_object_layout};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
+
+pub(super) fn container_style(type_name: &str) -> ContainerStyle {
+    if type_name == "frozenset" {
+        ContainerStyle {
+            open: "{",
+            close: "}",
+            empty: "frozenset()",
+            prefix: "frozenset(",
+            suffix: ")",
+            kv_separator: "",
+        }
+    } else {
+        ContainerStyle {
+            open: "{",
+            close: "}",
+            empty: "set()",
+            prefix: "",
+            suffix: "",
+            kv_separator: "",
+        }
+    }
+}
 
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 // Safety floor for set-object header reads when offset-derived minima are tiny.
@@ -101,7 +123,7 @@ impl<P: ProcessMemory> ChildCursor<P> for SetCursor {
             if key_addr.is_null() || hash == SET_DUMMY_HASH {
                 continue;
             }
-            return Ok(Some(CursorItem::Item(key_addr)));
+            return Ok(Some(CursorItem::single(key_addr)));
         }
         Ok(None)
     }

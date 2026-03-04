@@ -27,12 +27,23 @@
 //! layout declared in this module so the same traversal still works.
 
 use crate::buffer::{get_member_i8, get_member_isize, get_member_usize};
-use crate::objects::graph::{ChildCursor, CursorItem};
+use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
 use crate::objects::locals::layout::{
     dict_entry_layout, dict_keys_layout, dict_values_values_offset,
 };
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
+
+pub(super) fn container_style() -> ContainerStyle {
+    ContainerStyle {
+        open: "{",
+        close: "}",
+        empty: "{}",
+        prefix: "",
+        suffix: "",
+        kv_separator: ": ",
+    }
+}
 
 // Safety floor for dict-keys header probes. Offset-derived minimums can be very
 // small on some builds; a stable floor avoids under-reading adjacent header
@@ -185,10 +196,7 @@ impl<P: ProcessMemory> ChildCursor<P> for DictCursor {
                 value_addr
             };
 
-            return Ok(Some(CursorItem::DictPair {
-                key: key_addr,
-                value: value_addr,
-            }));
+            return Ok(Some(CursorItem::pair(key_addr, value_addr)));
         }
         Ok(None)
     }

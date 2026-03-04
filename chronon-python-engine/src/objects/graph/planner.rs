@@ -1,6 +1,6 @@
 use super::model::{NodeId, NodeKind, PlannedEdge, PlannedGraph, PlannedNode};
 use super::quota::{TraversalQuota, TraversalQuotaState};
-use super::traits::{CursorItem, GraphAdapter};
+use super::traits::GraphAdapter;
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 use std::collections::HashSet;
 
@@ -132,42 +132,34 @@ impl GraphPlanner {
                 break;
             }
 
-            match cursor_item {
-                CursorItem::Item(child_addr) => {
-                    let Some(child_id) =
-                        self.try_insert_child(handle, adapter, graph, parent_id, child_addr)?
+            let Some(first_id) =
+                self.try_insert_child(handle, adapter, graph, parent_id, cursor_item.first)?
+            else {
+                break;
+            };
+
+            let second_id = match cursor_item.second {
+                Some(addr) => {
+                    let Some(id) =
+                        self.try_insert_child(handle, adapter, graph, parent_id, addr)?
                     else {
                         break;
                     };
-
-                    if let Some(parent) = graph.nodes.get_mut(&parent_id) {
-                        parent.edges.push(PlannedEdge::Item(child_id));
-                    }
-                    self.enqueue_container_child(graph, frontier, child_id, depth + 1);
+                    Some(id)
                 }
-                CursorItem::DictPair { key, value } => {
-                    let Some(key_id) =
-                        self.try_insert_child(handle, adapter, graph, parent_id, key)?
-                    else {
-                        break;
-                    };
-                    let Some(value_id) =
-                        self.try_insert_child(handle, adapter, graph, parent_id, value)?
-                    else {
-                        break;
-                    };
+                None => None,
+            };
 
-                    if let Some(parent) = graph.nodes.get_mut(&parent_id) {
-                        parent.edges.push(PlannedEdge::DictPair {
-                            key: key_id,
-                            value: value_id,
-                        });
-                    }
+            if let Some(parent) = graph.nodes.get_mut(&parent_id) {
+                parent.edges.push(PlannedEdge {
+                    first: first_id,
+                    second: second_id,
+                });
+            }
 
-                    for child_id in [key_id, value_id] {
-                        self.enqueue_container_child(graph, frontier, child_id, depth + 1);
-                    }
-                }
+            self.enqueue_container_child(graph, frontier, first_id, depth + 1);
+            if let Some(id) = second_id {
+                self.enqueue_container_child(graph, frontier, id, depth + 1);
             }
             emitted_from_parent += 1;
         }

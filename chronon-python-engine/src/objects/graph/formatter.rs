@@ -1,4 +1,4 @@
-use super::model::{NodeId, NodeKind, PlannedEdge, PlannedGraph};
+use super::model::{ContainerStyle, NodeId, PlannedGraph, PlannedNode};
 use super::traits::GraphAdapter;
 use chronon_process::ProcessMemory;
 use std::collections::HashSet;
@@ -62,15 +62,12 @@ impl GraphFormatter {
         }
 
         let out = if let Some(node) = ctx.graph.nodes.get(&node_id) {
-            match node.summary.kind {
-                NodeKind::List => self.render_sequence(ctx, node, "[", "]", depth, max_chars),
-                NodeKind::Tuple => self.render_sequence(ctx, node, "(", ")", depth, max_chars),
-                NodeKind::Set => self.render_set(ctx, node, depth, max_chars),
-                NodeKind::Dict => self.render_dict(ctx, node, depth, max_chars),
-                _ => ctx
-                    .adapter
+            if let Some(style) = &node.summary.container_style {
+                self.render_container(ctx, node, style, depth, max_chars)
+            } else {
+                ctx.adapter
                     .render_scalar(ctx.handle, node_id.as_remote(), &node.summary, max_chars)
-                    .unwrap_or_else(|_| "<?>".to_string()),
+                    .unwrap_or_else(|_| "<?>".to_string())
             }
         } else {
             ELLIPSIS.to_string()
@@ -80,190 +77,105 @@ impl GraphFormatter {
         cap_to_chars(out, max_chars)
     }
 
-    fn render_sequence<P: ProcessMemory, A: GraphAdapter<P>>(
+    fn render_container<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         ctx: &RenderCtx<'_, P, A>,
-        node: &super::model::PlannedNode,
-        open: &str,
-        close: &str,
+        node: &PlannedNode,
+        style: &ContainerStyle,
         depth: usize,
         max_chars: usize,
     ) -> String {
-        let mut out = String::from(open);
-        let mut remaining = max_chars.saturating_sub(chars_count(open) + chars_count(close));
-        let mut first = true;
-        let total_items = node
-            .edges
-            .iter()
-            .filter(|e| matches!(e, PlannedEdge::Item(_)))
-            .count();
-        let mut rendered_items = 0usize;
-        let mut omitted_for_budget = false;
-
-        for edge in &node.edges {
-            let PlannedEdge::Item(child) = edge else {
-                continue;
-            };
-            if remaining <= ELLIPSIS.len() {
-                omitted_for_budget = true;
-                break;
-            }
-            if remaining < MIN_ANY_CHILD_BUDGET {
-                omitted_for_budget = true;
-                break;
-            }
-            if !first {
-                if remaining < 2 {
-                    omitted_for_budget = true;
-                    break;
-                }
-                out.push_str(", ");
-                remaining -= 2;
-            }
-            if is_container_node(ctx.graph, *child) && remaining < MIN_CONTAINER_CHILD_BUDGET {
-                omitted_for_budget = true;
-                break;
-            }
-            let child_s = self.render_node(ctx, *child, depth + 1, remaining);
-            if child_s.is_empty() {
-                omitted_for_budget = true;
-                break;
-            }
-            let child_len = chars_count(&child_s);
-            out.push_str(&child_s);
-            remaining = remaining.saturating_sub(child_len);
-            first = false;
-            rendered_items += 1;
-        }
-
-        let omitted = node.truncated || omitted_for_budget || rendered_items < total_items;
-        if omitted && remaining > ELLIPSIS.len() {
-            if !first && remaining >= 5 {
-                out.push_str(", ");
-            }
-            out.push_str(ELLIPSIS);
-        }
-
-        out.push_str(close);
-        cap_to_chars(out, max_chars)
-    }
-
-    fn render_set<P: ProcessMemory, A: GraphAdapter<P>>(
-        &mut self,
-        ctx: &RenderCtx<'_, P, A>,
-        node: &super::model::PlannedNode,
-        depth: usize,
-        max_chars: usize,
-    ) -> String {
-        let is_frozenset = node.summary.type_name == "frozenset";
         if node.edges.is_empty() && !node.truncated {
-            return if is_frozenset {
-                cap_to_chars("frozenset()".to_string(), max_chars)
-            } else {
-                cap_to_chars("set()".to_string(), max_chars)
-            };
+            return cap_to_chars(style.empty.to_string(), max_chars);
         }
 
-        if is_frozenset {
-            let body = self.render_sequence(ctx, node, "{", "}", depth, max_chars);
-            return cap_to_chars(format!("frozenset({body})"), max_chars);
-        }
+        let prefix_len = chars_count(style.prefix);
+        let suffix_len = chars_count(style.suffix);
+        let open_len = chars_count(style.open);
+        let close_len = chars_count(style.close);
+        let kv_sep_len = chars_count(style.kv_separator);
 
-        self.render_sequence(ctx, node, "{", "}", depth, max_chars)
-    }
-
-    fn render_dict<P: ProcessMemory, A: GraphAdapter<P>>(
-        &mut self,
-        ctx: &RenderCtx<'_, P, A>,
-        node: &super::model::PlannedNode,
-        depth: usize,
-        max_chars: usize,
-    ) -> String {
-        let mut out = String::from("{");
-        let mut remaining = max_chars.saturating_sub(2);
-        let mut first = true;
-        let total_items = node
-            .edges
-            .iter()
-            .filter(|e| matches!(e, PlannedEdge::DictPair { .. }))
-            .count();
+        let mut out = String::from(style.open);
+        let mut remaining =
+            max_chars.saturating_sub(prefix_len + suffix_len + open_len + close_len);
+        let mut first_edge = true;
+        let total_items = node.edges.len();
         let mut rendered_items = 0usize;
         let mut omitted_for_budget = false;
 
-        for edge in &node.edges {
-            let PlannedEdge::DictPair { key, value } = edge else {
-                continue;
-            };
-            if remaining <= ELLIPSIS.len() {
-                omitted_for_budget = true;
-                break;
-            }
-            if remaining < MIN_ANY_CHILD_BUDGET {
-                omitted_for_budget = true;
-                break;
-            }
-            let sep = if first { "" } else { ", " };
-            let sep_len = chars_count(sep);
-            if remaining <= sep_len {
-                omitted_for_budget = true;
-                break;
-            }
-            // Reserve separator budget up-front so key/value rendering sees
-            // exactly the remaining pair budget.
-            let pair_budget = remaining - sep_len;
-            if pair_budget < (MIN_ANY_CHILD_BUDGET + 2) {
+        'edges: for edge in &node.edges {
+            if remaining <= ELLIPSIS.len() || remaining < MIN_ANY_CHILD_BUDGET {
                 omitted_for_budget = true;
                 break;
             }
 
-            let key_s = self.render_node(ctx, *key, depth + 1, pair_budget);
-            let key_len = chars_count(&key_s);
-            if key_s.is_empty() || key_len + 2 >= pair_budget {
+            let comma = if first_edge { "" } else { ", " };
+            let comma_len = chars_count(comma);
+            if remaining <= comma_len {
+                omitted_for_budget = true;
+                break;
+            }
+            let edge_budget = remaining - comma_len;
+
+            // Render all children in this edge, joined by kv_separator.
+            let mut rendered = String::new();
+            let mut child_budget = edge_budget;
+            for (i, child) in edge.children().enumerate() {
+                if i > 0 {
+                    if child_budget < kv_sep_len + MIN_ANY_CHILD_BUDGET {
+                        omitted_for_budget = true;
+                        break 'edges;
+                    }
+                    child_budget -= kv_sep_len;
+                    rendered.push_str(style.kv_separator);
+                }
+                if child_budget < MIN_ANY_CHILD_BUDGET {
+                    omitted_for_budget = true;
+                    break 'edges;
+                }
+                if is_container_node(ctx.graph, child) && child_budget < MIN_CONTAINER_CHILD_BUDGET
+                {
+                    omitted_for_budget = true;
+                    break 'edges;
+                }
+                let child_s = self.render_node(ctx, child, depth + 1, child_budget);
+                if child_s.is_empty() {
+                    omitted_for_budget = true;
+                    break 'edges;
+                }
+                child_budget = child_budget.saturating_sub(chars_count(&child_s));
+                rendered.push_str(&child_s);
+            }
+
+            let rendered_len = chars_count(&rendered);
+            if rendered_len > edge_budget {
                 omitted_for_budget = true;
                 break;
             }
 
-            let value_budget = pair_budget - key_len - 2;
-            if is_container_node(ctx.graph, *value) && value_budget < MIN_CONTAINER_CHILD_BUDGET {
-                omitted_for_budget = true;
-                break;
-            }
-            if value_budget < MIN_ANY_CHILD_BUDGET {
-                omitted_for_budget = true;
-                break;
-            }
-            let val_s = self.render_node(ctx, *value, depth + 1, value_budget);
-            if val_s.is_empty() {
-                omitted_for_budget = true;
-                break;
-            }
-            let pair = format!("{key_s}: {val_s}");
-            let pair_len = chars_count(&pair);
-            if pair_len > pair_budget {
-                omitted_for_budget = true;
-                break;
-            }
-
-            if !first {
+            if !first_edge {
                 out.push_str(", ");
             }
-            out.push_str(&pair);
-            // Deduct both separator and rendered pair. `pair_len` is validated
-            // above to fit within `pair_budget`.
-            remaining = remaining.saturating_sub(sep_len + pair_len);
-            first = false;
+            out.push_str(&rendered);
+            remaining = remaining.saturating_sub(comma_len + rendered_len);
+            first_edge = false;
             rendered_items += 1;
         }
 
         let omitted = node.truncated || omitted_for_budget || rendered_items < total_items;
         if omitted && remaining > ELLIPSIS.len() {
-            if !first && remaining >= 5 {
+            if !first_edge && remaining >= 5 {
                 out.push_str(", ");
             }
             out.push_str(ELLIPSIS);
         }
 
-        out.push('}');
+        out.push_str(style.close);
+
+        if !style.prefix.is_empty() || !style.suffix.is_empty() {
+            out = format!("{}{out}{}", style.prefix, style.suffix);
+        }
+
         cap_to_chars(out, max_chars)
     }
 }
@@ -295,6 +207,6 @@ fn is_container_node(graph: &PlannedGraph, node: NodeId) -> bool {
     graph
         .nodes
         .get(&node)
-        .map(|n| n.summary.kind.is_container())
+        .map(|n| n.summary.container_style.is_some())
         .unwrap_or(false)
 }

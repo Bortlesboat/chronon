@@ -1,6 +1,16 @@
 use chronon_process::RemoteAddress;
 use std::collections::HashMap;
 
+#[derive(Debug, Clone)]
+pub struct ContainerStyle {
+    pub open: &'static str,
+    pub close: &'static str,
+    pub empty: &'static str,
+    pub prefix: &'static str,
+    pub suffix: &'static str,
+    pub kv_separator: &'static str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub usize);
 
@@ -44,12 +54,19 @@ pub struct NodeSummary {
     pub kind: NodeKind,
     pub type_name: String,
     pub child_count_hint: Option<usize>,
+    pub container_style: Option<ContainerStyle>,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum PlannedEdge {
-    Item(NodeId),
-    DictPair { key: NodeId, value: NodeId },
+pub struct PlannedEdge {
+    pub first: NodeId,
+    pub second: Option<NodeId>,
+}
+
+impl PlannedEdge {
+    pub fn children(&self) -> impl Iterator<Item = NodeId> {
+        std::iter::once(self.first).chain(self.second)
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -13,9 +13,20 @@
 //! buffer, so iteration is a second memory walk after the initial object read.
 
 use crate::buffer::get_member_usize;
-use crate::objects::graph::{ChildCursor, CursorItem};
+use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
+
+pub(super) fn container_style() -> ContainerStyle {
+    ContainerStyle {
+        open: "[",
+        close: "]",
+        empty: "[]",
+        prefix: "",
+        suffix: "",
+        kv_separator: "",
+    }
+}
 
 pub(super) fn read_list_len<P: ProcessMemory>(
     handle: &P,
@@ -62,6 +73,6 @@ impl<P: ProcessMemory> ChildCursor<P> for ListCursor {
         }
         let addr = handle.read_ptr(self.items_ptr + self.idx * self.ptr_size)?;
         self.idx += 1;
-        Ok(Some(CursorItem::Item(addr)))
+        Ok(Some(CursorItem::single(addr)))
     }
 }

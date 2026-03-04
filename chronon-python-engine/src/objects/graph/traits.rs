@@ -2,12 +2,27 @@ use super::model::NodeSummary;
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 
 #[derive(Debug, Clone, Copy)]
-pub enum CursorItem {
-    Item(RemoteAddress),
-    DictPair {
-        key: RemoteAddress,
-        value: RemoteAddress,
-    },
+pub struct CursorItem {
+    pub first: RemoteAddress,
+    pub second: Option<RemoteAddress>,
+}
+
+impl CursorItem {
+    #[must_use]
+    pub fn single(addr: RemoteAddress) -> Self {
+        Self {
+            first: addr,
+            second: None,
+        }
+    }
+
+    #[must_use]
+    pub fn pair(first: RemoteAddress, second: RemoteAddress) -> Self {
+        Self {
+            first,
+            second: Some(second),
+        }
+    }
 }
 
 pub trait ChildCursor<P: ProcessMemory> {
