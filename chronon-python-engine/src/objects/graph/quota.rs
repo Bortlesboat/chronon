@@ -1,3 +1,8 @@
+/// Hard limits that cap the breadth-first graph walk to prevent runaway
+/// memory reads from deeply nested or corrupted objects.  Every counter is
+/// checked before the planner issues a new remote read, so exceeding any
+/// single limit causes the walk to stop and mark the remaining subtree as
+/// truncated.
 #[derive(Debug, Clone, Copy)]
 pub struct TraversalQuota {
     pub max_nodes: usize,
@@ -30,6 +35,10 @@ impl TraversalQuota {
     }
 }
 
+/// Running counters consumed during a graph walk, checked against
+/// [`TraversalQuota`] on each step.  Carried across multiple `render()`
+/// calls within the same frame so that one huge local cannot starve later
+/// locals of their budget.
 #[derive(Debug, Clone, Copy)]
 pub struct TraversalQuotaState {
     pub nodes: usize,

@@ -42,6 +42,7 @@ pub(super) fn container_style() -> ContainerStyle {
         prefix: "",
         suffix: "",
         kv_separator: ": ",
+        trailing_comma_singleton: false,
     }
 }
 

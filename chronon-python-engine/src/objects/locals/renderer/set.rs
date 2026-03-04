@@ -29,6 +29,7 @@ pub(super) fn container_style(type_name: &str) -> ContainerStyle {
             prefix: "frozenset(",
             suffix: ")",
             kv_separator: "",
+            trailing_comma_singleton: false,
         }
     } else {
         ContainerStyle {
@@ -38,6 +39,7 @@ pub(super) fn container_style(type_name: &str) -> ContainerStyle {
             prefix: "",
             suffix: "",
             kv_separator: "",
+            trailing_comma_singleton: false,
         }
     }
 }

@@ -649,10 +649,10 @@ impl CoreFileProcess {
                 None
             };
 
-            if let Some(ref p) = path {
-                let avma_end = Self::compute_library_extent(p, link_map.addr);
+            if let Some(p) = path {
+                let avma_end = Self::compute_library_extent(&p, link_map.addr);
                 self.shared_libs.push(SharedLibrary {
-                    path: p.clone(),
+                    path: p,
                     avma_start: link_map.addr,
                     avma_end,
                     file_off_start: 0,

@@ -168,6 +168,8 @@ impl GraphFormatter {
                 out.push_str(", ");
             }
             out.push_str(ELLIPSIS);
+        } else if style.trailing_comma_singleton && rendered_items == 1 && !omitted {
+            out.push(',');
         }
 
         out.push_str(style.close);
@@ -209,4 +211,223 @@ fn is_container_node(graph: &PlannedGraph, node: NodeId) -> bool {
         .get(&node)
         .map(|n| n.summary.container_style.is_some())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::graph::model::{NodeKind, NodeSummary, PlannedEdge, PlannedNode};
+    use crate::objects::graph::traits::{ChildCursor, GraphAdapter};
+    use chronon_process::{ProcessMemory, RemoteAddress};
+    use std::collections::HashMap;
+
+    /// Minimal adapter that renders each scalar as its node address in decimal.
+    struct StubAdapter;
+
+    impl<P: ProcessMemory> GraphAdapter<P> for StubAdapter {
+        fn summarize(
+            &self,
+            _handle: &P,
+            _addr: RemoteAddress,
+        ) -> chronon_process::Result<NodeSummary> {
+            Ok(NodeSummary {
+                kind: NodeKind::Int,
+                type_name: String::new(),
+                child_count_hint: None,
+                container_style: None,
+            })
+        }
+
+        fn open_children(
+            &self,
+            _handle: &P,
+            _addr: RemoteAddress,
+            _summary: &NodeSummary,
+        ) -> chronon_process::Result<Option<Box<dyn ChildCursor<P>>>> {
+            Ok(None)
+        }
+
+        fn render_scalar(
+            &self,
+            _handle: &P,
+            addr: RemoteAddress,
+            _summary: &NodeSummary,
+            _max_chars: usize,
+        ) -> chronon_process::Result<String> {
+            Ok(addr.as_usize().to_string())
+        }
+    }
+
+    fn scalar_node(id: usize) -> (NodeId, PlannedNode) {
+        (
+            NodeId(id),
+            PlannedNode {
+                summary: NodeSummary {
+                    kind: NodeKind::Int,
+                    type_name: String::new(),
+                    child_count_hint: None,
+                    container_style: None,
+                },
+                edges: vec![],
+                truncated: false,
+                expanded: false,
+            },
+        )
+    }
+
+    fn container_node(
+        id: usize,
+        style: ContainerStyle,
+        child_ids: &[usize],
+        truncated: bool,
+    ) -> (NodeId, PlannedNode) {
+        let edges = child_ids
+            .iter()
+            .map(|&c| PlannedEdge {
+                first: NodeId(c),
+                second: None,
+            })
+            .collect();
+        (
+            NodeId(id),
+            PlannedNode {
+                summary: NodeSummary {
+                    kind: NodeKind::Tuple,
+                    type_name: String::new(),
+                    child_count_hint: Some(child_ids.len()),
+                    container_style: Some(style),
+                },
+                edges,
+                truncated,
+                expanded: true,
+            },
+        )
+    }
+
+    fn tuple_style() -> ContainerStyle {
+        ContainerStyle {
+            open: "(",
+            close: ")",
+            empty: "()",
+            prefix: "",
+            suffix: "",
+            kv_separator: "",
+            trailing_comma_singleton: true,
+        }
+    }
+
+    fn list_style() -> ContainerStyle {
+        ContainerStyle {
+            open: "[",
+            close: "]",
+            empty: "[]",
+            prefix: "",
+            suffix: "",
+            kv_separator: "",
+            trailing_comma_singleton: false,
+        }
+    }
+
+    fn mock() -> chronon_process::MockProcess {
+        chronon_process::MockProcess::new(0)
+    }
+
+    #[test]
+    fn single_element_tuple_has_trailing_comma() {
+        let handle = mock();
+        let (root_id, root_node) = container_node(100, tuple_style(), &[1], false);
+        let (child_id, child_node) = scalar_node(1);
+        let mut nodes = HashMap::new();
+        nodes.insert(root_id, root_node);
+        nodes.insert(child_id, child_node);
+        let graph = PlannedGraph {
+            roots: vec![root_id],
+            nodes,
+        };
+
+        let mut fmt = GraphFormatter::new(4, 256);
+        let result = fmt.render(&handle, &StubAdapter, &graph, root_id);
+        assert_eq!(result, "(1,)");
+    }
+
+    #[test]
+    fn multi_element_tuple_no_trailing_comma() {
+        let handle = mock();
+        let (root_id, root_node) = container_node(100, tuple_style(), &[1, 2, 3], false);
+        let mut nodes = HashMap::new();
+        nodes.insert(root_id, root_node);
+        for id in [1, 2, 3] {
+            let (nid, node) = scalar_node(id);
+            nodes.insert(nid, node);
+        }
+        let graph = PlannedGraph {
+            roots: vec![root_id],
+            nodes,
+        };
+
+        let mut fmt = GraphFormatter::new(4, 256);
+        let result = fmt.render(&handle, &StubAdapter, &graph, root_id);
+        assert_eq!(result, "(1, 2, 3)");
+    }
+
+    #[test]
+    fn empty_tuple_renders_parens() {
+        let handle = mock();
+        let (root_id, root_node) = container_node(100, tuple_style(), &[], false);
+        let mut nodes = HashMap::new();
+        nodes.insert(root_id, root_node);
+        let graph = PlannedGraph {
+            roots: vec![root_id],
+            nodes,
+        };
+
+        let mut fmt = GraphFormatter::new(4, 256);
+        let result = fmt.render(&handle, &StubAdapter, &graph, root_id);
+        assert_eq!(result, "()");
+    }
+
+    #[test]
+    fn single_element_list_no_trailing_comma() {
+        let handle = mock();
+        let (root_id, root_node) = container_node(100, list_style(), &[1], false);
+        let (child_id, child_node) = scalar_node(1);
+        let mut nodes = HashMap::new();
+        nodes.insert(root_id, root_node);
+        nodes.insert(child_id, child_node);
+        let graph = PlannedGraph {
+            roots: vec![root_id],
+            nodes,
+        };
+
+        let mut fmt = GraphFormatter::new(4, 256);
+        let result = fmt.render(&handle, &StubAdapter, &graph, root_id);
+        assert_eq!(result, "[1]");
+    }
+
+    #[test]
+    fn truncated_single_element_tuple_no_trailing_comma() {
+        // When the container is truncated (more items than shown), we get
+        // "..." instead of a trailing comma, even for tuples.
+        let handle = mock();
+        let (root_id, root_node) = container_node(100, tuple_style(), &[1], true);
+        let (child_id, child_node) = scalar_node(1);
+        let mut nodes = HashMap::new();
+        nodes.insert(root_id, root_node);
+        nodes.insert(child_id, child_node);
+        let graph = PlannedGraph {
+            roots: vec![root_id],
+            nodes,
+        };
+
+        let mut fmt = GraphFormatter::new(4, 256);
+        let result = fmt.render(&handle, &StubAdapter, &graph, root_id);
+        assert!(
+            result.contains("..."),
+            "truncated tuple should show ellipsis, got: {result}"
+        );
+        assert!(
+            !result.ends_with(",)"),
+            "truncated tuple should not have trailing comma, got: {result}"
+        );
+    }
 }
