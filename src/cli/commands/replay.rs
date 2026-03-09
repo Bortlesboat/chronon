@@ -3,6 +3,7 @@
 //! Reads a chronon binary profile file and replays samples through the same
 //! collectors used by live profiling.
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use colored::Colorize;
@@ -46,8 +47,10 @@ pub fn run(input: String, format: Option<ReplayOutputFormat>, output: Option<Str
         Err(err) => fatal(err),
     };
 
+    let frame_table = build_frame_table(&reader);
+
     let start = Instant::now();
-    replay_with_collector(&reader, collector.as_mut())
+    replay_with_collector(&reader, &frame_table, collector.as_mut())
         .unwrap_or_else(|e| fatal(format!("Replay failed: {e}")));
 
     collector
@@ -63,14 +66,65 @@ pub fn run(input: String, format: Option<ReplayOutputFormat>, output: Option<Str
     );
 }
 
+/// Pre-build a table of [`FrameInfo`] with interned `Rc<str>` strings.
+///
+/// During live profiling the frame cache naturally shares `Rc<str>` pointers
+/// across samples, so the pointer-hash deduplication in collectors like
+/// [`FlamegraphCollector`] works out of the box.  During replay, however,
+/// each call to `FrameInfo::new` would allocate a fresh `Rc<str>`, giving
+/// every sample a unique pointer — defeating the dedup and causing O(samples)
+/// memory growth instead of O(unique stacks).
+///
+/// By building the frame table once up front and cloning from it (cheap
+/// `Rc` refcount bump), all samples that reference the same frame share the
+/// same `Rc<str>` pointers, and the pointer-hash dedup works correctly.
+fn build_frame_table(reader: &ProfileReader) -> Vec<FrameInfo> {
+    let stats = reader.stats();
+
+    let strings: Vec<Rc<str>> = (0..stats.string_count)
+        .map(|i| Rc::from(reader.get_string(i).unwrap_or("<?>")))
+        .collect();
+
+    let unknown: Rc<str> = Rc::from("<?>");
+
+    (0..stats.frame_count)
+        .map(|i| {
+            let frame = reader.get_frame(i).unwrap();
+            let file_name = strings
+                .get(frame.file_name_idx as usize)
+                .cloned()
+                .unwrap_or_else(|| unknown.clone());
+            let func_name = strings
+                .get(frame.func_name_idx as usize)
+                .cloned()
+                .unwrap_or_else(|| unknown.clone());
+            let basename_start = file_name.rfind('/').map_or(0, |i| (i + 1) as u16);
+            FrameInfo {
+                file_name,
+                location: LocationInfo {
+                    lineno: frame.lineno,
+                    end_lineno: frame.end_lineno,
+                    column: frame.column,
+                    end_column: frame.end_column,
+                },
+                func_name,
+                opcode: frame.opcode,
+                is_entry: false,
+                basename_start,
+            }
+        })
+        .collect()
+}
+
 fn replay_with_collector(
     reader: &ProfileReader,
+    frame_table: &[FrameInfo],
     collector: &mut dyn Collector,
 ) -> Result<(), String> {
     let mut cursor = reader.samples();
     while let Some(result) = cursor.next() {
         let sample = result.map_err(|e| format!("Failed to read sample: {e}"))?;
-        let frame_list = sample_to_frame_list(reader, sample.frames);
+        let frame_list = sample_to_frame_list(frame_table, sample.frames);
         collector
             .collect(
                 sample.thread_id,
@@ -84,32 +138,16 @@ fn replay_with_collector(
     Ok(())
 }
 
-fn sample_to_frame_list(reader: &ProfileReader, frame_indices: &[u32]) -> FrameList {
-    let mut frames = Vec::with_capacity(frame_indices.len());
-
-    for &frame_idx in frame_indices {
-        let Some(frame) = reader.get_frame(frame_idx) else {
-            frames.push(FrameInfo::synthetic("<?>"));
-            continue;
-        };
-
-        let file = reader.get_string(frame.file_name_idx).unwrap_or("<?>");
-        let func = reader.get_string(frame.func_name_idx).unwrap_or("<?>");
-
-        frames.push(FrameInfo::new(
-            file,
-            LocationInfo {
-                lineno: frame.lineno,
-                end_lineno: frame.end_lineno,
-                column: frame.column,
-                end_column: frame.end_column,
-            },
-            func,
-            frame.opcode,
-            false,
-        ));
-    }
-
+fn sample_to_frame_list(frame_table: &[FrameInfo], frame_indices: &[u32]) -> FrameList {
+    let frames: Vec<FrameInfo> = frame_indices
+        .iter()
+        .map(|&idx| {
+            frame_table
+                .get(idx as usize)
+                .cloned()
+                .unwrap_or_else(|| FrameInfo::synthetic("<?>"))
+        })
+        .collect();
     FrameList::owned(frames)
 }
 
