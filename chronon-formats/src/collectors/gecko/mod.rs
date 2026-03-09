@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 
+/// Per-thread buffers: maps tid -> (stack JSON buf, time JSON buf).
+type ThreadSampleBufs = FxHashMap<u64, (Vec<u8>, Vec<u8>)>;
+
 use chronon_unwind::native::NativeFrame;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
@@ -481,8 +484,8 @@ impl GeckoCollector {
     fn build_thread_sample_bufs(
         &self,
         spool_path: &Path,
-    ) -> std::io::Result<FxHashMap<u64, (Vec<u8>, Vec<u8>)>> {
-        let mut bufs: FxHashMap<u64, (Vec<u8>, Vec<u8>)> = FxHashMap::default();
+    ) -> std::io::Result<ThreadSampleBufs> {
+        let mut bufs: ThreadSampleBufs = FxHashMap::default();
         Self::for_each_spool_sample(spool_path, |record| {
             let (stack_buf, time_buf) = bufs.entry(record.tid).or_default();
             if !stack_buf.is_empty() {

@@ -127,6 +127,9 @@ pub use suspension::{PollResult, StopReason, ThreadId};
 #[cfg(target_os = "linux")]
 pub use suspension::linux::ProcessController;
 
+#[cfg(target_os = "linux")]
+pub use suspension::linux::reap_process;
+
 #[cfg(target_os = "macos")]
 pub use suspension::macos::ProcessController;
 

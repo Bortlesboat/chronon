@@ -515,6 +515,14 @@ impl ProcessController {
             }
 
             if let Err(e) = ptrace::detach(nix_tid, None) {
+                if e == nix::errno::Errno::ESRCH {
+                    // Thread died during the detach window (between
+                    // drain_events and here). Consume the pending
+                    // ptrace-exit event so the zombie is properly reaped
+                    // and doesn't block a later waitpid from the caller.
+                    let _ =
+                        waitpid_tid_only(nix_tid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG));
+                }
                 debug!(target: "ptrace::detach", tid, "failed to detach thread: {}", e);
             }
             self.record_event(Some(tid), EventKind::ThreadDetached);
@@ -643,5 +651,33 @@ impl ProcessController {
 impl Drop for ProcessController {
     fn drop(&mut self) {
         self.detach_all();
+    }
+}
+
+/// Reap a previously-ptraced process using `__WALL` to handle residual
+/// ptrace-exit zombies that plain `waitpid(pid, 0)` cannot see.
+///
+/// Non-blocking with a bounded timeout. Returns `true` if the process was
+/// reaped, `false` on timeout or error.
+pub fn reap_process(pid: i32, timeout: Duration) -> bool {
+    let nix_pid = Pid::from_raw(pid);
+    let deadline = Instant::now() + timeout;
+    loop {
+        match waitpid_tid_only(nix_pid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => {
+                if Instant::now() >= deadline {
+                    debug!(target: "ptrace::reap", pid, "timed out reaping process");
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(_) => return true,
+            Err(nix::errno::Errno::ECHILD) => return true,
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(e) => {
+                debug!(target: "ptrace::reap", pid, "waitpid failed: {}", e);
+                return false;
+            }
+        }
     }
 }

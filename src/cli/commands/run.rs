@@ -931,17 +931,13 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
 
     let result = run_profiling_loop(&mut unwinder, Some(&mut child), &session);
 
-    // Detach ptrace before reaping the child process. The ProcessController
-    // (inside the unwinder) holds ptrace attachments to all Python threads.
-    // If we call child.wait() while ptrace is still attached, waitpid(pid, 0)
-    // can deadlock: ptrace-traced thread exits require waitpid with __WALL to
-    // be reaped, but Child::wait() uses plain waitpid. Dropping the unwinder
-    // first triggers ProcessController::drop → detach_all(), which drains
-    // pending events and detaches all threads, allowing normal waitpid to work.
+    // Detach ptrace before reaping. Dropping the unwinder triggers
+    // ProcessController::drop → detach_all(), which cleans up ptrace state
+    // including exit events from threads that die during detach.
     drop(unwinder);
 
     let _ = child.kill();
-    let _ = child.wait();
+    reap_child(&mut child);
 
     drop(tracker_handle);
 
@@ -1336,6 +1332,26 @@ fn run_profiling_loop(
     }
 
     Ok(())
+}
+
+/// Reap a spawned child process after profiling.
+///
+/// Uses `chronon_suspend::reap_process` on Linux to handle residual ptrace-exit
+/// zombies via `__WALL`. Falls back to `Child::wait()` on other platforms.
+fn reap_child(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        chronon_suspend::reap_process(child.id() as i32, Duration::from_secs(5));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = child.wait();
+    }
 }
 
 #[cfg(test)]
