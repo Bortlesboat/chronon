@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use colored::Colorize;
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader, StatusFlags};
 use chronon_formats::collectors::Collector;
@@ -53,9 +54,20 @@ pub fn run(input: String, format: Option<ReplayOutputFormat>, output: Option<Str
     replay_with_collector(&reader, &frame_table, collector.as_mut())
         .unwrap_or_else(|e| fatal(format!("Replay failed: {e}")));
 
+    let spinner = ProgressBar::with_draw_target(None, ProgressDrawTarget::stdout());
+    spinner.set_style(
+        ProgressStyle::with_template("  {spinner:.cyan} Writing {msg}...")
+            .unwrap()
+            .tick_chars("\u{28fe}\u{28fd}\u{28fb}\u{28f7}\u{28ef}\u{28df}\u{28bf}\u{287f} "),
+    );
+    spinner.set_message(output.to_string());
+    spinner.enable_steady_tick(std::time::Duration::from_millis(80));
+
     collector
         .finish(output)
         .unwrap_or_else(|e| fatal_error("Failed to write replay output", e));
+
+    spinner.finish_and_clear();
 
     let elapsed = start.elapsed();
     println!(
@@ -89,7 +101,9 @@ fn build_frame_table(reader: &ProfileReader) -> Vec<FrameInfo> {
 
     (0..stats.frame_count)
         .map(|i| {
-            let frame = reader.get_frame(i).unwrap();
+            let frame = reader
+                .get_frame(i)
+                .expect("frame index within stats.frame_count");
             let file_name = strings
                 .get(frame.file_name_idx as usize)
                 .cloned()
@@ -121,6 +135,17 @@ fn replay_with_collector(
     frame_table: &[FrameInfo],
     collector: &mut dyn Collector,
 ) -> Result<(), String> {
+    let total = reader.stats().sample_count as u64;
+    let pb = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stdout());
+    pb.set_style(
+        ProgressStyle::with_template(
+            "  {bar:40.cyan/bright.black} {percent:>3}% \u{2502} {human_pos}/{human_len} samples \u{2502} {per_sec:.dim} \u{2502} eta {eta}",
+        )
+        .unwrap()
+        .progress_chars("\u{2588}\u{2592}\u{2591}"),
+    );
+    pb.enable_steady_tick(std::time::Duration::from_millis(100));
+
     let mut cursor = reader.samples();
     while let Some(result) = cursor.next() {
         let sample = result.map_err(|e| format!("Failed to read sample: {e}"))?;
@@ -133,14 +158,20 @@ fn replay_with_collector(
                 statusflags_to_threadstatus(sample.status),
             )
             .map_err(|e| format!("Failed to collect replay sample: {e}"))?;
+        pb.inc(1);
     }
 
+    pb.finish_and_clear();
     Ok(())
 }
 
 fn sample_to_frame_list(frame_table: &[FrameInfo], frame_indices: &[u32]) -> FrameList {
+    // The binary format stores frames in root→leaf (flamegraph) order,
+    // but FrameList::owned expects leaf→root (stack) order because
+    // iter_all_flamegraph_order() reverses with .iter().rev().
     let frames: Vec<FrameInfo> = frame_indices
         .iter()
+        .rev()
         .map(|&idx| {
             frame_table
                 .get(idx as usize)

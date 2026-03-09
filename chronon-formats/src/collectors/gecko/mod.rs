@@ -458,19 +458,45 @@ impl GeckoCollector {
     }
 
     fn write_threads(&self, writer: &mut impl Write, spool_path: &Path) -> std::io::Result<()> {
+        // Build per-thread sample buffers in a single pass over the spool.
+        // Previously each thread scanned the entire spool — O(threads × samples).
+        let thread_samples = self.build_thread_sample_bufs(spool_path)?;
+
         write!(writer, r#""threads":["#)?;
         let mut first_thread = true;
-        let mut stack_buf: Vec<u8> = Vec::new();
-        let mut time_buf: Vec<u8> = Vec::new();
+        let empty = (Vec::new(), Vec::new());
         for thread in self.threads.values() {
             if !first_thread {
                 write!(writer, ",")?;
             }
             first_thread = false;
-            self.write_thread(writer, thread, spool_path, &mut stack_buf, &mut time_buf)?;
+            let (stack_buf, time_buf) = thread_samples.get(&thread.tid).unwrap_or(&empty);
+            self.write_thread(writer, thread, stack_buf, time_buf)?;
         }
         write!(writer, r"],")?;
         Ok(())
+    }
+
+    /// Single-pass spool scan that groups sample data by thread ID.
+    fn build_thread_sample_bufs(
+        &self,
+        spool_path: &Path,
+    ) -> std::io::Result<FxHashMap<u64, (Vec<u8>, Vec<u8>)>> {
+        let mut bufs: FxHashMap<u64, (Vec<u8>, Vec<u8>)> = FxHashMap::default();
+        Self::for_each_spool_sample(spool_path, |record| {
+            let (stack_buf, time_buf) = bufs.entry(record.tid).or_default();
+            if !stack_buf.is_empty() {
+                stack_buf.push(b',');
+                time_buf.push(b',');
+            }
+            match record.stack_idx {
+                Some(v) => write!(stack_buf, "{v}")?,
+                None => stack_buf.extend_from_slice(b"null"),
+            }
+            write!(time_buf, "{}", record.time_ms)?;
+            Ok(())
+        })?;
+        Ok(bufs)
     }
 
     fn write_shared(&self, writer: &mut impl Write) -> std::io::Result<()> {
@@ -499,9 +525,8 @@ impl GeckoCollector {
         &self,
         writer: &mut impl Write,
         thread: &ThreadData,
-        spool_path: &Path,
-        stack_buf: &mut Vec<u8>,
-        time_buf: &mut Vec<u8>,
+        stack_buf: &[u8],
+        time_buf: &[u8],
     ) -> std::io::Result<()> {
         write!(
             writer,
@@ -519,7 +544,7 @@ impl GeckoCollector {
         write!(writer, r#""processType":"default","#)?;
         write!(writer, r#""processName":"Python Process","#)?;
 
-        Self::write_samples_table(writer, thread, spool_path, stack_buf, time_buf)?;
+        Self::write_samples_table(writer, thread, stack_buf, time_buf)?;
         Self::write_stack_table(writer, thread)?;
         Self::write_frame_table(writer, thread)?;
         Self::write_func_table(writer, thread)?;
@@ -538,35 +563,9 @@ impl GeckoCollector {
     fn write_samples_table(
         writer: &mut impl Write,
         thread: &ThreadData,
-        spool_path: &Path,
-        stack_buf: &mut Vec<u8>,
-        time_buf: &mut Vec<u8>,
+        stack_buf: &[u8],
+        time_buf: &[u8],
     ) -> std::io::Result<()> {
-        // These buffers re-materialize one thread's samples at a time as JSON
-        // text. During the collection hot path (1 kHz for all threads), samples
-        // are written as compact 20-byte binary records to a buffered spool
-        // instead of growing per-thread Vecs. Finalization is a cold path that
-        // runs once at shutdown, so the trade-off is: sustained O(all-threads)
-        // memory during collection -> brief O(largest-single-thread) memory here.
-        stack_buf.clear();
-        time_buf.clear();
-        let mut first = true;
-        Self::for_each_spool_sample(spool_path, |record| {
-            if record.tid != thread.tid {
-                return Ok(());
-            }
-            if !first {
-                stack_buf.push(b',');
-                time_buf.push(b',');
-            }
-            first = false;
-            match record.stack_idx {
-                Some(v) => write!(stack_buf, "{v}")?,
-                None => stack_buf.extend_from_slice(b"null"),
-            }
-            write!(time_buf, "{}", record.time_ms)?;
-            Ok(())
-        })?;
         write!(writer, r#""samples":{{"stack":["#)?;
         writer.write_all(stack_buf)?;
         write!(writer, r#"],"time":["#)?;
