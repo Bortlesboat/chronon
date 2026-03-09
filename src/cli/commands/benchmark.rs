@@ -376,7 +376,10 @@ fn print_error_stats(stats: &chronon::UnwinderStats, sample_count: u64) {
     println!("{}", "Failed Sample Statistics".cyan().bold());
     println!("{}", separator.cyan().bold());
 
-    let formatter = ErrorStatsFormatter::new(&stats.error_stats, stats.total_samples, sample_count);
+    // Use sample_count (per-thread) as the denominator, not stats.total_samples
+    // (per-iteration). The error_stats entries are recorded per-thread, so the
+    // denominator must also be per-thread for consistent percentages.
+    let formatter = ErrorStatsFormatter::new(&stats.error_stats, sample_count, sample_count);
     let mut output = String::new();
     if formatter.write_to(&mut output).is_ok() {
         for line in output.lines() {

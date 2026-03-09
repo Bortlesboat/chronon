@@ -1024,9 +1024,23 @@ fn is_process_gone(pid: i32, _child: &mut Option<&mut Child>, proc_seen: &mut bo
     }
 }
 
+/// Counts from the sampling loop.
+struct SampleLoopResult {
+    error_count: u64,
+    total_attempts: u64,
+}
+
+impl SampleLoopResult {
+    fn error_percentage(&self) -> f64 {
+        if self.total_attempts > 0 {
+            self.error_count as f64 / self.total_attempts as f64 * 100.0
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Run the sampling loop, collecting samples until the session ends.
-///
-/// Returns the number of failed samples encountered during sampling.
 fn sample_loop(
     unwinder: &mut InitializedAnyUnwinder,
     #[cfg_attr(target_os = "linux", allow(unused))] child: &mut Option<&mut Child>,
@@ -1034,13 +1048,14 @@ fn sample_loop(
     timing: &SampleTiming,
     running: &AtomicBool,
     show_stats: bool,
-) -> u64 {
+) -> SampleLoopResult {
     let mut error_count: u64 = 0;
     let mut total_attempts: u64 = 0;
     let mut last_sample = Instant::now();
     let mut last_progress_update = Instant::now();
     let mut progress_tick: usize = 0;
     let mut proc_seen = false;
+    let mut last_thread_count: u32 = 0;
     let interactive = std::io::stdout().is_terminal();
 
     loop {
@@ -1076,13 +1091,18 @@ fn sample_loop(
 
         let _span = tracing::debug_span!("sample", n = collector.sample_count()).entered();
 
+        let mut thread_count: u32 = 0;
         let result = unwinder.for_each_thread_stack(|thread_id, frame_list, status| {
+            thread_count += 1;
             if !frame_list.is_empty() {
                 collector.collect(thread_id, current_timestamp_us, frame_list, status)?;
             }
             Ok(())
         });
         total_attempts += 1;
+        if thread_count > 0 {
+            last_thread_count = thread_count;
+        }
 
         if let Err(e) = &result {
             // ESRCH (No such process) means the process exited
@@ -1106,6 +1126,7 @@ fn sample_loop(
                 collector.sample_count(),
                 error_count,
                 total_attempts,
+                last_thread_count,
                 show_stats,
                 progress_tick,
             );
@@ -1113,7 +1134,10 @@ fn sample_loop(
         }
     }
 
-    error_count
+    SampleLoopResult {
+        error_count,
+        total_attempts,
+    }
 }
 
 fn maybe_print_progress(
@@ -1122,20 +1146,13 @@ fn maybe_print_progress(
     sample_count: u64,
     error_count: u64,
     total_attempts: u64,
+    thread_count: u32,
     show_stats: bool,
     progress_tick: usize,
 ) {
     let elapsed = timing.start_time.elapsed().as_secs_f64();
     let elapsed_safe = elapsed.max(0.001);
-    let sample_count_u32 = u32::try_from(sample_count).unwrap_or(u32::MAX);
-    let collected_rate = f64::from(sample_count_u32) / elapsed_safe;
-    let error_pct = if total_attempts > 0 {
-        let error_count_u32 = u32::try_from(error_count).unwrap_or(u32::MAX);
-        let total_attempts_u32 = u32::try_from(total_attempts).unwrap_or(u32::MAX);
-        (f64::from(error_count_u32) / f64::from(total_attempts_u32)) * 100.0
-    } else {
-        0.0
-    };
+    let collected_rate = total_attempts as f64 / elapsed_safe;
 
     let timing_segment = if let Some(max_dur) = timing.end_duration {
         let total_secs = max_dur.as_secs_f64();
@@ -1150,8 +1167,10 @@ fn maybe_print_progress(
         format!("time {}", format_duration_secs(elapsed).cyan())
     };
 
-    let merge_error_suffix = if show_stats {
-        if let Ok(stats) = unwinder.get_stats() {
+    if show_stats {
+        let error_pct = SampleLoopResult { error_count, total_attempts }.error_percentage();
+
+        let merge_error_suffix = if let Ok(stats) = unwinder.get_stats() {
             let merge_errors = stats
                 .error_stats
                 .get(SampleErrorKind::MergeTooManyPythonFrames)
@@ -1169,42 +1188,74 @@ fn maybe_print_progress(
             }
         } else {
             String::new()
-        }
-    } else {
-        String::new()
-    };
+        };
 
-    print!(
-        "\r\x1b[2K{} {} | {} {} @ {} | {} {} ({:.1}%){}",
-        animated_status_dot(progress_tick),
-        timing_segment,
-        "samples".bright_black(),
-        sample_count.to_string().cyan(),
-        format_sample_rate(collected_rate),
-        "failed samples".bright_black(),
-        error_count.to_string().yellow(),
-        error_pct,
-        merge_error_suffix
-    );
+        let thread_segment = if thread_count > 0 {
+            format!(
+                " | {} {}",
+                "threads".bright_black(),
+                thread_count.to_string().cyan()
+            )
+        } else {
+            String::new()
+        };
+
+        print!(
+            "\r\x1b[2K{} {} | {} {} | {} {} @ {}{} | {} {} ({:.1}%){}",
+            animated_status_dot(progress_tick),
+            timing_segment,
+            "samples".bright_black(),
+            sample_count.to_string().cyan(),
+            "iterations".bright_black(),
+            total_attempts.to_string().cyan(),
+            format_sample_rate(collected_rate),
+            thread_segment,
+            "errors".bright_black(),
+            error_count.to_string().yellow(),
+            error_pct,
+            merge_error_suffix
+        );
+    } else {
+        print!(
+            "\r\x1b[2K{} {} | {} {} @ {}",
+            animated_status_dot(progress_tick),
+            timing_segment,
+            "samples".bright_black(),
+            sample_count.to_string().cyan(),
+            format_sample_rate(collected_rate),
+        );
+    }
     let _ = std::io::stdout().flush();
 }
 
 /// Print summary and write the collected profile to disk.
 fn finalize_output(
     collector: Box<dyn Collector>,
-    error_count: u64,
+    loop_result: &SampleLoopResult,
     elapsed_secs: f64,
     output: &str,
+    show_stats: bool,
 ) -> Result<(), String> {
     let sample_count = collector.sample_count();
     println!();
-    println!(
-        "{} Collected {} samples ({} failed samples) in {:.1}s",
-        symbols::BULLET.green(),
-        sample_count.to_string().cyan().bold(),
-        error_count.to_string().yellow(),
-        elapsed_secs
-    );
+    if show_stats {
+        println!(
+            "{} Collected {} samples over {} iterations ({} errors, {:.1}%) in {:.1}s",
+            symbols::BULLET.green(),
+            sample_count.to_string().cyan().bold(),
+            loop_result.total_attempts.to_string().cyan(),
+            loop_result.error_count.to_string().yellow(),
+            loop_result.error_percentage(),
+            elapsed_secs
+        );
+    } else {
+        println!(
+            "{} Collected {} samples in {:.1}s",
+            symbols::BULLET.green(),
+            sample_count.to_string().cyan().bold(),
+            elapsed_secs
+        );
+    }
 
     if sample_count == 0 {
         eprintln!("{} No stack samples collected!", "Warning:".yellow().bold());
@@ -1240,7 +1291,10 @@ fn print_error_stats(unwinder: &InitializedAnyUnwinder, sample_count: u64) {
     println!("{}", "Failed Sample Statistics".cyan().bold());
     println!("{}", "=".repeat(50).cyan());
 
-    let formatter = ErrorStatsFormatter::new(&stats.error_stats, stats.total_samples, sample_count);
+    // Use sample_count (per-thread) as the denominator, not stats.total_samples
+    // (per-iteration). The error_stats entries are recorded per-thread, so the
+    // denominator must also be per-thread for consistent percentages.
+    let formatter = ErrorStatsFormatter::new(&stats.error_stats, sample_count, sample_count);
     let mut output = String::new();
     if formatter.write_to(&mut output).is_ok() {
         for line in output.lines() {
@@ -1309,7 +1363,7 @@ fn run_profiling_loop(
         end_duration,
         sample_interval,
     };
-    let error_count = sample_loop(
+    let result = sample_loop(
         unwinder,
         &mut child,
         collector.as_mut(),
@@ -1321,9 +1375,10 @@ fn run_profiling_loop(
     let sample_count = collector.sample_count();
     finalize_output(
         collector,
-        error_count,
+        &result,
         start_time.elapsed().as_secs_f64(),
         &session.config.output,
+        session.config.show_stats,
     )?;
 
     // Show detailed error statistics if requested
