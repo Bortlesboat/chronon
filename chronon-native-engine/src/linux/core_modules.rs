@@ -11,9 +11,9 @@
 use super::elf_loader;
 use super::modules::{ElfSectionInfo, ModuleInfo};
 use crate::error::{Error, Result};
+use crate::FramehopSectionData;
 use crate::{is_python_module, path_to_name, ModuleSource};
 use chronon_process::process::corefile::SharedLibrary;
-use std::sync::Arc;
 
 use goblin::elf::Elf;
 use memmap2::Mmap;
@@ -177,7 +177,7 @@ impl CoreModuleLoader {
         level = "debug",
         skip(self)
     )]
-    pub fn build_framehop_modules(&self) -> Vec<framehop::Module<Arc<[u8]>>> {
+    pub fn build_framehop_modules(&self) -> Vec<framehop::Module<FramehopSectionData>> {
         self.modules
             .iter()
             .filter_map(elf_loader::module_to_framehop)

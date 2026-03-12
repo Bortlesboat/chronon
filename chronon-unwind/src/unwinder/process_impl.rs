@@ -24,11 +24,13 @@ use super::remote::{ControllerState, Initialized, NativeState, RemoteUnwinder};
 /// Maximum threads to prevent infinite loops from corrupted thread list.
 const MAX_THREADS: usize = 4096;
 
+type NativeUnwindResult = std::result::Result<crate::native::NativeStack, Error>;
+
 /// State captured while a thread is stopped for unwinding.
 struct StoppedThreadState {
     tid: NativeThreadId,
     stopped: bool,
-    captured: Option<chronon_process::capture::CapturedState>,
+    native_state: Option<chronon_process::capture::CapturedState>,
 }
 
 /// Result of attempting to merge native and Python stacks.
@@ -39,6 +41,12 @@ enum NativeMergeResult {
     PythonOnly(Vec<crate::types::frame::FrameInfo>),
     /// Native/Python stack merge alignment failed.
     MergeFailed,
+}
+
+enum ProcessedNativeUnwind {
+    Stack(crate::native::NativeStack),
+    FatalTruncation,
+    ReadError,
 }
 
 #[inline]
@@ -394,7 +402,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 self.unwind_thread_complete(parsed.make_thread_context(current_tstate))?;
 
             if let Some(thread_info) = unwind_result.thread_info {
-                self.seen_thread_ids.push(thread_info.thread_id.as_u64());
+                self.seen_thread_ids.insert(thread_info.thread_id.as_u64());
                 threads.push(thread_info);
             }
 
@@ -412,7 +420,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     /// Unwind a single thread, capturing both Python and native frames together.
     ///
     /// - `--blocking`: suspend -> unwind Python -> resume
-    /// - `--native`: suspend -> capture native + unwind Python -> resume -> merge
+    /// - `--native`: suspend -> capture native -> unwind Python -> resume -> unwind+merge native
     #[tracing::instrument(
         name = "Unwind thread (full)",
         level = "debug",
@@ -437,10 +445,13 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         self.finish_thread_unwind(&state);
         let mut unwind_result = unwind_result?;
 
-        if let (Some(captured), Some(ref mut thread_info)) =
-            (state.captured, &mut unwind_result.thread_info)
+        if let (Some(native_state), Some(ref mut thread_info)) =
+            (state.native_state, &mut unwind_result.thread_info)
         {
-            self.merge_native_stack(thread_info, captured)?;
+            let Some(native_stack) = self.unwind_native_stack(native_state) else {
+                return Ok(unwind_result);
+            };
+            self.merge_native_stack(thread_info, native_stack)?;
         }
 
         Ok(unwind_result)
@@ -515,9 +526,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
             // Find thread_act matching the thread_id
             let thread_acts = controller.enumerate_threads();
-            let Some(thread_act) = thread_acts.into_iter().find(|&t| {
-                crate::native::mach::get_thread_id(t).is_ok_and(|id| id == tid.as_u64())
-            }) else {
+            let Some(thread_act) = crate::native::mach::find_thread_act(&thread_acts, tid.as_u64())
+            else {
                 return false;
             };
 
@@ -558,9 +568,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         // Find thread_act matching the thread_id
         let thread_acts = controller.enumerate_threads();
-        let Some(thread_act) = thread_acts
-            .into_iter()
-            .find(|&t| crate::native::mach::get_thread_id(t).is_ok_and(|id| id == tid.as_u64()))
+        let Some(thread_act) = crate::native::mach::find_thread_act(&thread_acts, tid.as_u64())
         else {
             return;
         };
@@ -595,7 +603,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ) -> Result<StoppedThreadState> {
         let tid = self.get_thread_id_for_tstate(tstate_addr)?;
         let stopped = self.stop_thread(tid);
-        let captured = if self.native_config.enabled && stopped {
+        let native_state = if self.native_config.enabled && stopped {
             self.capture_native_state(tid)
         } else {
             None
@@ -603,7 +611,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         Ok(StoppedThreadState {
             tid,
             stopped,
-            captured,
+            native_state,
         })
     }
 
@@ -624,41 +632,58 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         self.native_config.enabled || self.profiling_config.blocking
     }
 
+    fn unwind_native_stack(
+        &mut self,
+        mut captured: chronon_process::capture::CapturedState,
+    ) -> Option<NativeUnwindResult> {
+        self.native_unwinder_opt_mut()
+            .map(|nu| nu.unwind(&mut captured))
+    }
+
+    fn process_native_unwind_result(
+        &mut self,
+        unwind_result: NativeUnwindResult,
+    ) -> ProcessedNativeUnwind {
+        match unwind_result {
+            Err(_) => {
+                self.stats
+                    .error_stats
+                    .record(SampleErrorKind::NativeStackRead);
+                ProcessedNativeUnwind::ReadError
+            }
+            Ok(native_stack) => {
+                if let Some(kind) = native_stack.framehop_error_kind() {
+                    self.stats
+                        .error_stats
+                        .record(sample_error_for_framehop(kind));
+                }
+                if is_fatal_native_truncation(native_stack.framehop_error_kind()) {
+                    ProcessedNativeUnwind::FatalTruncation
+                } else {
+                    ProcessedNativeUnwind::Stack(native_stack)
+                }
+            }
+        }
+    }
+
     /// Common implementation for merging native stack with Python frames.
     ///
     /// Handles native unwinding, error recording, and debug output.
     #[tracing::instrument(
         name = "Merge native into Python stack",
         level = "debug",
-        skip(self, python_frames, captured)
+        skip(self, python_frames, unwind_result)
     )]
     fn merge_with_native(
         &mut self,
         python_frames: Vec<crate::types::frame::FrameInfo>,
-        mut captured: chronon_process::capture::CapturedState,
+        unwind_result: NativeUnwindResult,
     ) -> NativeMergeResult {
-        let unwind_result = self
-            .native_unwinder_opt_mut()
-            .map(|nu| nu.unwind(&mut captured));
-
-        match unwind_result {
-            Some(Err(_)) => {
-                self.stats
-                    .error_stats
-                    .record(SampleErrorKind::NativeStackRead);
-                NativeMergeResult::PythonOnly(python_frames)
-            }
-            Some(Ok(native_stack)) => {
+        match self.process_native_unwind_result(unwind_result) {
+            ProcessedNativeUnwind::ReadError => NativeMergeResult::PythonOnly(python_frames),
+            ProcessedNativeUnwind::FatalTruncation => NativeMergeResult::MergeFailed,
+            ProcessedNativeUnwind::Stack(native_stack) => {
                 let framehop_error_kind = native_stack.framehop_error_kind();
-                // Always record framehop errors when they occur
-                if let Some(kind) = framehop_error_kind {
-                    self.stats
-                        .error_stats
-                        .record(sample_error_for_framehop(kind));
-                }
-                if is_fatal_native_truncation(framehop_error_kind) {
-                    return NativeMergeResult::MergeFailed;
-                }
                 let mut hybrid_buf = std::mem::take(&mut self.hybrid_buf);
                 match crate::native::hybrid::merge_stacks_into(
                     python_frames,
@@ -688,7 +713,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                     }
                 }
             }
-            None => NativeMergeResult::PythonOnly(python_frames),
         }
     }
 
@@ -696,7 +720,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     fn merge_native_stack(
         &mut self,
         thread_info: &mut ThreadInfo,
-        captured: chronon_process::capture::CapturedState,
+        native_stack: NativeUnwindResult,
     ) -> Result<()> {
         let python_frames: Vec<crate::types::frame::FrameInfo> = thread_info
             .stack
@@ -704,7 +728,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             .filter_map(|f| f.as_python().cloned())
             .collect();
 
-        match self.merge_with_native(python_frames, captured) {
+        match self.merge_with_native(python_frames, native_stack) {
             NativeMergeResult::Hybrid(hybrid_stack) => {
                 thread_info.stack = crate::stack::Stack::from(hybrid_stack);
                 Ok(())
@@ -831,7 +855,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
                 // Track every Python thread we traversed, even if filtered out or frame-less,
                 // so native-only sampling doesn't re-emit it as a pure native thread.
-                self.seen_thread_ids.push(thread_id);
+                self.seen_thread_ids.insert(thread_id);
 
                 // Defensive invariant: never emit a thread that doesn't match mode.
                 if self.profiling_config.skip_non_matching_threads
@@ -907,8 +931,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             return Ok((FrameList::new(), next_tstate, thread_id, status));
         }
 
-        let frame_list = match state.captured {
-            Some(captured) => self.merge_native_to_frame_list(frame_list, captured)?,
+        let frame_list = match state
+            .native_state
+            .and_then(|state| self.unwind_native_stack(state))
+        {
+            Some(native_stack) => self.merge_native_to_frame_list(frame_list, native_stack)?,
             None => frame_list,
         };
 
@@ -957,10 +984,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     fn merge_native_to_frame_list(
         &mut self,
         frame_list: FrameList,
-        captured: chronon_process::capture::CapturedState,
+        native_stack: NativeUnwindResult,
     ) -> Result<FrameList> {
         let python_frames = frame_list.into_vec();
-        match self.merge_with_native(python_frames, captured) {
+        match self.merge_with_native(python_frames, native_stack) {
             NativeMergeResult::Hybrid(hybrid) => Ok(FrameList::from_hybrid(hybrid)),
             NativeMergeResult::PythonOnly(frames) => Ok(FrameList::owned(frames)),
             NativeMergeResult::MergeFailed => Err(Error::RuntimeError(
@@ -976,40 +1003,20 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             return None;
         }
 
-        let captured = self.capture_native_state(tid);
+        let native_state = self.capture_native_state(tid);
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.resume_thread(tid);
 
-        let mut captured = captured?;
-
-        let native_stack = match self
-            .native_unwinder_opt_mut()
-            .map(|nu| nu.unwind(&mut captured))
+        let native_stack = match native_state
+            .and_then(|state| self.unwind_native_stack(state))
+            .map(|r| self.process_native_unwind_result(r))
         {
-            Some(Ok(stack)) => {
-                // Record framehop errors whenever they occur
-                let framehop_error_kind = stack.framehop_error_kind();
-                if let Some(kind) = framehop_error_kind {
-                    self.stats
-                        .error_stats
-                        .record(sample_error_for_framehop(kind));
-                }
-                if is_fatal_native_truncation(framehop_error_kind) {
-                    return None;
-                }
-                if stack.is_empty() {
-                    return None;
-                }
-                stack
-            }
-            Some(Err(_)) => {
-                self.stats
-                    .error_stats
-                    .record(SampleErrorKind::NativeStackRead);
-                return None;
-            }
-            _ => return None,
+            Some(ProcessedNativeUnwind::Stack(stack)) if !stack.is_empty() => stack,
+            Some(ProcessedNativeUnwind::Stack(_))
+            | Some(ProcessedNativeUnwind::FatalTruncation)
+            | Some(ProcessedNativeUnwind::ReadError)
+            | None => return None,
         };
 
         let hybrid_frames: Vec<crate::native::HybridFrame> = native_stack
@@ -1039,24 +1046,27 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             return Ok(());
         }
 
-        // Filter out threads we already sampled (Python threads)
-        let native_only_tids: Vec<u64> = all_tids
-            .into_iter()
+        let total_threads = all_tids.len();
+        let python_thread_count = self.seen_thread_ids.len();
+        let native_only_count = all_tids
+            .iter()
             .filter(|tid| !self.seen_thread_ids.contains(tid))
-            .collect();
-
-        if native_only_tids.is_empty() {
+            .count();
+        if native_only_count == 0 {
             return Ok(());
         }
 
         tracing::debug!(
             "Sampling {} native-only threads (out of {} total, {} Python)",
-            native_only_tids.len(),
-            native_only_tids.len() + self.seen_thread_ids.len(),
-            self.seen_thread_ids.len()
+            native_only_count,
+            total_threads,
+            python_thread_count
         );
 
-        for tid in native_only_tids {
+        for tid in all_tids {
+            if self.seen_thread_ids.contains(&tid) {
+                continue;
+            }
             let mut status = threads::ThreadStatus::empty();
             if matches!(
                 self.profiling_config.mode,
@@ -1083,7 +1093,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
             if let Some(frame_list) = self.unwind_native_only_thread(NativeThreadId::new(tid)) {
                 if !frame_list.is_empty() {
-                    self.seen_thread_ids.push(tid);
+                    self.seen_thread_ids.insert(tid);
                     callback(tid, &frame_list, status)?;
                 }
             }

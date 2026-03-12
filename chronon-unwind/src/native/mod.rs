@@ -1,7 +1,7 @@
 //! Native stack unwinding support for hybrid Python + C/C++/Rust profiling.
 //!
 //! DWARF-based stack unwinding using the `framehop` crate, with symbolization
-//! via `blazesym`. Integrates with Python frame walking to produce unified
+//! via `wholesym`. Integrates with Python frame walking to produce unified
 //! hybrid stack traces. On Linux, uses ptrace for thread state capture and
 //! /proc/maps for module discovery. On macOS, uses Mach APIs for thread state
 //! capture and dyld for module discovery.

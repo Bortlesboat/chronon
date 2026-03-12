@@ -6,6 +6,7 @@
 
 use super::modules::{ElfSectionInfo, ModuleInfo};
 use crate::error::{Error, Result};
+use crate::FramehopSectionData;
 use chronon_process::elf::collect_load_segments;
 use goblin::elf::program_header::PT_LOAD;
 use goblin::elf::Elf;
@@ -135,7 +136,9 @@ fn calculate_memory_range(elf: &Elf) -> (u64, u64) {
 /// This is the shared conversion logic used by both `ModuleManager`
 /// and `CoreModuleLoader`.
 #[tracing::instrument(name = "Convert ELF module to framehop", level = "trace", skip(module), fields(name = %module.name))]
-pub(crate) fn module_to_framehop(module: &ModuleInfo) -> Option<framehop::Module<Arc<[u8]>>> {
+pub(crate) fn module_to_framehop(
+    module: &ModuleInfo,
+) -> Option<framehop::Module<FramehopSectionData>> {
     let section_info = module.section_info.as_ref()?;
 
     let explicit_info = framehop::ExplicitModuleSectionInfo {

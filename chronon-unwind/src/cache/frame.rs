@@ -204,6 +204,7 @@ use std::rc::Rc;
 
 use crate::types::{FrameInfo, FrameList};
 use chronon_python_engine::FrameAddr;
+use rustc_hash::FxHashSet;
 
 pub const DEFAULT_MAX_THREADS: usize = 32;
 pub const DEFAULT_MAX_FRAMES: usize = 1024;
@@ -491,7 +492,7 @@ impl FrameCache {
         level = "trace",
         skip(self, seen_thread_ids)
     )]
-    pub fn invalidate_stale(&mut self, seen_thread_ids: &[u64]) {
+    pub fn invalidate_stale(&mut self, seen_thread_ids: &FxHashSet<u64>) {
         let to_remove: Vec<u64> = self
             .entries
             .iter()
@@ -536,6 +537,7 @@ impl Default for FrameCache {
 mod tests {
     use super::*;
     use crate::types::LocationInfo;
+    use rustc_hash::FxHashSet;
 
     fn make_frame(name: &str) -> FrameInfo {
         FrameInfo::new(
@@ -549,6 +551,10 @@ mod tests {
 
     fn addr(val: usize) -> FrameAddr {
         FrameAddr::new(val)
+    }
+
+    fn seen_thread_ids(ids: &[u64]) -> FxHashSet<u64> {
+        ids.iter().copied().collect()
     }
 
     #[test]
@@ -607,7 +613,7 @@ mod tests {
 
         assert_eq!(cache.len(), 3);
 
-        cache.invalidate_stale(&[1, 3]);
+        cache.invalidate_stale(&seen_thread_ids(&[1, 3]));
 
         assert_eq!(cache.len(), 2);
         assert!(cache.find(1).is_some());
@@ -924,7 +930,7 @@ mod tests {
         assert_eq!(cache.len(), 2);
 
         // Invalidate thread 1
-        cache.invalidate_stale(&[2]);
+        cache.invalidate_stale(&seen_thread_ids(&[2]));
         assert_eq!(cache.len(), 1);
 
         // Thread 3 should take the freed slot
@@ -975,7 +981,7 @@ mod tests {
 
         // Manually clear slot but leave slot_index pointing to it
         // This simulates an edge case in the eviction logic
-        cache.invalidate_stale(&[]); // Remove all threads
+        cache.invalidate_stale(&seen_thread_ids(&[])); // Remove all threads
 
         // Now slot 0 is free, store thread 2 there
         cache.store(2, vec![make_frame("b")], vec![addr(0x2000)]);

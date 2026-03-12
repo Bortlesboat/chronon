@@ -4,6 +4,7 @@
 //! extracts DWARF unwind information (.`eh_frame`, .`eh_frame_hdr`) for framehop.
 
 use crate::error::Result;
+use crate::FramehopSectionData;
 use crate::{is_python_module, path_to_name, ModuleInfoRecord, ModuleSource};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -226,7 +227,8 @@ impl ModuleManager {
         let maps_path = format!("/proc/{}/maps", self.pid);
         let content = std::fs::read_to_string(&maps_path)?;
 
-        let new_modules = Self::parse_maps(&content);
+        let mut new_modules = Self::parse_maps(&content);
+        preserve_existing_section_info(&self.modules, &mut new_modules);
         let changed = new_modules.len() != self.modules.len()
             || new_modules
                 .iter()
@@ -236,25 +238,6 @@ impl ModuleManager {
         if changed {
             self.modules = new_modules;
             self.generation += 1;
-
-            // Load ELF sections for new modules
-            // Collect paths that need loading first to avoid borrow conflict
-            let paths_to_load: Vec<(usize, PathBuf)> = self
-                .modules
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.section_info.is_none())
-                .map(|(i, m)| (i, m.path.clone()))
-                .collect();
-
-            for (idx, path) in paths_to_load {
-                if let Ok(section_info) = self.load_elf_sections(&path) {
-                    self.modules[idx].section_info = Some(section_info);
-                }
-            }
-
-            // Compute per-mapping base_svma from PT_LOAD segments
-            self.compute_mapping_bases();
         }
 
         Ok(changed)
@@ -366,6 +349,31 @@ impl ModuleManager {
         Ok(section_info)
     }
 
+    fn ensure_section_info_loaded(&mut self) {
+        let pending_paths: Vec<PathBuf> = self
+            .modules
+            .iter()
+            .filter(|module| module.section_info.is_none())
+            .map(|module| module.path.clone())
+            .collect();
+
+        let mut loaded = HashMap::new();
+        for path in pending_paths {
+            let section_info = self.load_elf_sections(&path).ok();
+            loaded.entry(path).or_insert(section_info);
+        }
+
+        for module in &mut self.modules {
+            if module.section_info.is_none() {
+                if let Some(Some(section_info)) = loaded.get(&module.path) {
+                    module.section_info = Some(section_info.clone());
+                }
+            }
+        }
+
+        self.compute_mapping_bases();
+    }
+
     /// Build framehop modules from loaded module information.
     ///
     /// Creates one framehop Module per `/proc/[pid]/maps` mapping, where each Module
@@ -380,7 +388,9 @@ impl ModuleManager {
     /// Section data (.eh_frame, etc.) is shared across all mappings of the same
     /// library via Arc-wrapped buffers.
     #[tracing::instrument(name = "Build framehop module list", level = "debug", skip(self))]
-    pub fn build_framehop_modules(&self) -> Vec<framehop::Module<Arc<[u8]>>> {
+    pub fn build_framehop_modules(&mut self) -> Vec<framehop::Module<FramehopSectionData>> {
+        self.ensure_section_info_loaded();
+
         // Build lookup: path -> ElfSectionInfo (from whichever mapping has it)
         let mut section_info_by_path: HashMap<&PathBuf, &ElfSectionInfo> = HashMap::new();
         for module in &self.modules {
@@ -424,6 +434,38 @@ impl ModuleSource for ModuleManager {
 
     fn modules(&self) -> &[ModuleInfo] {
         &self.modules
+    }
+}
+
+fn preserve_existing_section_info(previous: &[ModuleInfo], new_modules: &mut [ModuleInfo]) {
+    let mut preserved: HashMap<(&Path, u64, u64, u64), _> = HashMap::new();
+    for module in previous {
+        if let Some(section_info) = module.section_info.clone() {
+            preserved.insert(
+                (
+                    &module.path,
+                    module.avma_range.start,
+                    module.avma_range.end,
+                    module.base_avma,
+                ),
+                (module.base_svma, section_info),
+            );
+        }
+    }
+
+    for module in new_modules {
+        if module.section_info.is_none() {
+            let key: (&Path, u64, u64, u64) = (
+                &module.path,
+                module.avma_range.start,
+                module.avma_range.end,
+                module.base_avma,
+            );
+            if let Some((base_svma, section_info)) = preserved.remove(&key) {
+                module.base_svma = base_svma;
+                module.section_info = Some(section_info);
+            }
+        }
     }
 }
 
@@ -632,7 +674,7 @@ mod tests {
             },
         ];
 
-        let mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules);
         let fh_modules = mgr.build_framehop_modules();
 
         assert_eq!(
@@ -693,7 +735,7 @@ mod tests {
             },
         ];
 
-        let mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules);
         let fh_modules = mgr.build_framehop_modules();
 
         assert_eq!(
@@ -753,7 +795,7 @@ mod tests {
             },
         ];
 
-        let mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules);
         let fh_modules = mgr.build_framehop_modules();
 
         assert_eq!(fh_modules.len(), 0, "No section_info anywhere = no modules");
@@ -809,7 +851,7 @@ mod tests {
             },
         ];
 
-        let mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules);
         let fh_modules = mgr.build_framehop_modules();
 
         assert_eq!(fh_modules.len(), 4);

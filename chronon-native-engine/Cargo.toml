@@ -21,17 +21,18 @@ goblin = "0.9"
 memmap2 = "0.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-blazesym = "0.2"
-debuginfod = { version = "0.2.1", features = ["fs-cache"], optional = true }
 nix = { version = "0.29", features = ["ptrace", "uio"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
+flate2 = "1"
 object = { version = "0.37", default-features = false, features = ["std", "read_core", "elf", "macho", "unaligned"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-framehop = "0.13"
+framehop = "0.15"
+tokio = { version = "1.38", features = ["rt", "io-util", "sync", "time", "net"] }
+wholesym = "0.8.1"
 
 [features]
-debuginfod = ["dep:debuginfod"]
+debuginfod = []

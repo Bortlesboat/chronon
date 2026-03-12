@@ -155,6 +155,11 @@ pub mod types;
 pub mod unwinder_core;
 pub mod utils;
 
+#[cfg(target_os = "macos")]
+pub(crate) type FramehopSectionData = crate::macos::SectionBytes;
+#[cfg(not(target_os = "macos"))]
+pub(crate) type FramehopSectionData = std::sync::Arc<[u8]>;
+
 pub use capture::CapturedThreadState;
 #[cfg(target_os = "macos")]
 pub use capture::MacOSLiveCapture;

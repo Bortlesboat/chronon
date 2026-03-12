@@ -38,7 +38,7 @@ core-foundation = "0.10"
 
 # Native stack unwinding dependencies (Linux and macOS)
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-framehop = { version = "0.13", optional = true }
+framehop = { version = "0.15", optional = true }
 
 [features]
 default = ["native"]

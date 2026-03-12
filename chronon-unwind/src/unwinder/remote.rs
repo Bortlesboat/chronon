@@ -9,6 +9,7 @@ use chronon_python_engine::offsets::PyDebugOffsets;
 use chronon_python_engine::ProfilingMode;
 use chronon_python_engine::PythonRuntime;
 use chronon_python_engine::{InterpreterStateAddr, ThreadStateAddr};
+use rustc_hash::FxHashSet;
 use std::marker::PhantomData;
 
 use super::config::{UnwinderConfig, UnwinderStats};
@@ -86,7 +87,7 @@ pub struct RemoteUnwinder<
     frame_cache: Option<FrameCache>,
     code_object_cache: CodeObjectCache,
 
-    pub(crate) seen_thread_ids: Vec<u64>,
+    pub(crate) seen_thread_ids: FxHashSet<u64>,
 
     pub(crate) runtime: PythonRuntime,
 
@@ -151,7 +152,7 @@ impl UnwinderBuilder {
             tstate_addr: ThreadStateAddr::NULL,
             frame_cache: None,
             code_object_cache: CodeObjectCache::new(),
-            seen_thread_ids: Vec::new(),
+            seen_thread_ids: FxHashSet::default(),
             runtime: self.runtime,
             tlbc_generation: 0,
             tlbc_cache: if self.runtime.is_free_threaded() {
@@ -204,7 +205,7 @@ impl UnwinderBuilder {
             tstate_addr: ThreadStateAddr::NULL,
             frame_cache: None,
             code_object_cache: CodeObjectCache::new(),
-            seen_thread_ids: Vec::new(),
+            seen_thread_ids: FxHashSet::default(),
             runtime: self.runtime,
             tlbc_generation: 0,
             tlbc_cache: if self.runtime.is_free_threaded() {
@@ -489,7 +490,7 @@ impl CoreFileUnwinder {
             tstate_addr: ThreadStateAddr::NULL,
             frame_cache: None,
             code_object_cache: CodeObjectCache::new(),
-            seen_thread_ids: Vec::new(),
+            seen_thread_ids: FxHashSet::default(),
             runtime,
             tlbc_generation: 0,
             tlbc_cache: if runtime.is_free_threaded() {
@@ -953,7 +954,7 @@ impl<P: ProcessMemory, C: ThreadCapture> RemoteUnwinder<P, C, Uninitialized, Nat
             tstate_addr: ThreadStateAddr::NULL,
             frame_cache: None,
             code_object_cache: CodeObjectCache::new(),
-            seen_thread_ids: Vec::new(),
+            seen_thread_ids: FxHashSet::default(),
             runtime,
             tlbc_generation: 0,
             tlbc_cache: None,

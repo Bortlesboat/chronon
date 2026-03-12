@@ -69,24 +69,15 @@ tracing-chrome = { version = "0.7", optional = true }
 mach2 = "0.4"
 core-foundation = "0.10"
 
-# Native stack unwinding dependencies (Linux and macOS)
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-framehop = { version = "0.13", optional = true }
-blazesym = { version = "0.2", optional = true }
-
-# Debuginfod support (Linux only)
-[target.'cfg(target_os = "linux")'.dependencies]
-debuginfod = { version = "0.2.1", features = ["fs-cache"], optional = true }
-
 [features]
 default = ["native", "compression", "debuginfod"]
 # Note: debug_log feature removed - use RUST_LOG=trace for debug logging via the tracing crate
 # Native stack unwinding support (Linux and macOS)
-native = ["framehop", "blazesym", "chronon-unwind/native"]
+native = ["chronon-unwind/native"]
 # Binary format compression support (zstd)
 compression = ["zstd"]
 # Debuginfod support for fetching debug symbols (Linux only)
-debuginfod = ["dep:debuginfod", "chronon-unwind/debuginfod"]
+debuginfod = ["chronon-unwind/debuginfod"]
 # Self-tracing support (emits Chrome Trace Event JSON for Perfetto UI)
 self-trace = ["tracing-chrome", "tracing/max_level_trace"]
 

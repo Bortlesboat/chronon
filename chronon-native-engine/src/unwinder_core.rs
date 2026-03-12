@@ -1,5 +1,6 @@
 //! Core native unwinding engine independent from module-discovery backends.
 
+use crate::FramehopSectionData;
 use crate::{
     CapturedThreadState, NativeConfig, NativeFrame, NativeStack, NativeUnwindStopReason,
     NativeUnwinderStats, SymModule, SymbolizerWrapper,
@@ -7,13 +8,14 @@ use crate::{
 use chronon_process::capture::CapturedState;
 use chronon_process::CapturedRegs;
 use framehop::Unwinder;
-use std::sync::Arc;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use std::sync::OnceLock;
 
 #[cfg(target_arch = "x86_64")]
 use framehop::x86_64::{CacheX86_64, UnwinderX86_64};
 
 #[cfg(target_arch = "aarch64")]
-use framehop::aarch64::{CacheAarch64, UnwinderAarch64};
+use framehop::aarch64::{CacheAarch64, PtrAuthMask, UnwinderAarch64};
 
 /// Core native unwinder that operates on captured state and pluggable module metadata.
 pub struct NativeUnwinderCore {
@@ -21,12 +23,12 @@ pub struct NativeUnwinderCore {
     symbolizer: Option<SymbolizerWrapper>,
 
     #[cfg(target_arch = "x86_64")]
-    unwinder: UnwinderX86_64<Arc<[u8]>>,
+    unwinder: UnwinderX86_64<FramehopSectionData>,
     #[cfg(target_arch = "x86_64")]
     cache: CacheX86_64,
 
     #[cfg(target_arch = "aarch64")]
-    unwinder: UnwinderAarch64<Arc<[u8]>>,
+    unwinder: UnwinderAarch64<FramehopSectionData>,
     #[cfg(target_arch = "aarch64")]
     cache: CacheAarch64,
 
@@ -86,7 +88,10 @@ impl NativeUnwinderCore {
         }
     }
 
-    pub fn replace_framehop_modules(&mut self, modules: Vec<framehop::Module<Arc<[u8]>>>) {
+    pub fn replace_framehop_modules(
+        &mut self,
+        modules: Vec<framehop::Module<FramehopSectionData>>,
+    ) {
         for start in &self.tracked_module_starts {
             self.unwinder.remove_module(*start);
         }
@@ -187,7 +192,7 @@ impl NativeUnwinderCore {
                         stop_reason = NativeUnwindStopReason::MaxFrames;
                         break;
                     }
-                    let addr = frame_addr.address();
+                    let addr = frame_addr.address_for_lookup();
                     frames.push(NativeFrame {
                         pc: addr,
                         sp: 0,
@@ -235,7 +240,7 @@ impl NativeUnwinderCore {
                         stop_reason = NativeUnwindStopReason::MaxFrames;
                         break;
                     }
-                    let addr = frame_addr.address();
+                    let addr = frame_addr.address_for_lookup();
                     frames.push(NativeFrame {
                         pc: addr,
                         sp: 0,
@@ -279,8 +284,11 @@ impl NativeUnwinderCore {
     ) -> std::result::Result<(u64, framehop::aarch64::UnwindRegsAarch64), String> {
         match regs {
             CapturedRegs::Aarch64(r) => {
-                let unwind_regs = framehop::aarch64::UnwindRegsAarch64::new(r.lr, r.sp, r.fp);
-                Ok((r.pc, unwind_regs))
+                let mask = ptr_auth_mask();
+                let unwind_regs = framehop::aarch64::UnwindRegsAarch64::new_with_ptr_auth_mask(
+                    mask, r.lr, r.sp, r.fp,
+                );
+                Ok((mask.strip_ptr_auth(r.pc), unwind_regs))
             }
             CapturedRegs::X86_64(_) => {
                 Err("Cannot use x86_64 registers on aarch64 platform".to_string())
@@ -294,14 +302,7 @@ impl NativeUnwinderCore {
         };
 
         self.addr_buf.clear();
-        self.addr_buf
-            .extend(frames.iter().enumerate().map(|(i, frame)| {
-                if i == 0 {
-                    frame.pc
-                } else {
-                    frame.pc.saturating_sub(1)
-                }
-            }));
+        self.addr_buf.extend(frames.iter().map(|frame| frame.pc));
 
         let symbols_batch = symbolizer.symbolize_batch(&self.addr_buf);
         let mut expanded = Vec::with_capacity(frames.len());
@@ -324,4 +325,40 @@ impl NativeUnwinderCore {
 
         expanded
     }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn ptr_auth_mask() -> PtrAuthMask {
+    static PTR_AUTH_MASK: OnceLock<PtrAuthMask> = OnceLock::new();
+
+    *PTR_AUTH_MASK.get_or_init(|| {
+        let mut value: i32 = 0;
+        let mut size = std::mem::size_of::<i32>();
+        let name = b"machdep.virtual_address_size\0";
+        // SAFETY: `name` is a valid NUL-terminated sysctl name, `value` and `size`
+        // are valid writable out-pointers for the duration of the call, and no
+        // aliasing mutable references are created from the raw pointers.
+        let bit_count = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr().cast(),
+                (&mut value as *mut i32).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+
+        let addr_bits = if bit_count == 0 && (1..=64).contains(&value) {
+            value as u32
+        } else {
+            47
+        };
+        let mask_bits = 64 - addr_bits;
+        PtrAuthMask(u64::MAX >> mask_bits)
+    })
+}
+
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+fn ptr_auth_mask() -> PtrAuthMask {
+    PtrAuthMask(u64::MAX)
 }

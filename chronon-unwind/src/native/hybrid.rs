@@ -7,12 +7,13 @@
 //! internal Python implementation frames.
 //!
 //! Recognized Python eval frame patterns:
-//! - Traditional: `_PyEval_EvalFrameDefault`, `PyEval_EvalFrameEx`
+//! - Traditional: `_PyEval_EvalFrameDefault`, `PyEval_EvalFrameDefault`, `PyEval_EvalFrameEx`
 //! - Python 3.14+: `_TAIL_CALL_*.llvm.*` (tail call interpreter)
 
 use crate::native::{NativeFrame, NativeStack};
 use crate::types::FrameInfo;
 use std::fmt;
+use std::fmt::Write as _;
 
 /// Error that can occur during stack merging.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +208,56 @@ fn count_eval_frames(native_stack: &NativeStack) -> usize {
         .count()
 }
 
+fn print_merge_diagnostic(
+    reason: &str,
+    python_groups: usize,
+    eval_frames: usize,
+    native_stack: &NativeStack,
+    python_frames: &[FrameInfo],
+) {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("CHRONON_DEBUG_NATIVE_MERGE").is_some()) {
+        return;
+    }
+
+    let mut native_summary = String::new();
+    for (idx, frame) in native_stack.frames.iter().take(24).enumerate() {
+        let symbol = frame
+            .symbol
+            .as_ref()
+            .map(|symbol| symbol.name.as_ref())
+            .unwrap_or("<unknown>");
+        let _ = write!(
+            &mut native_summary,
+            "#{idx} {symbol} eval={} runtime={} | ",
+            frame
+                .symbol
+                .as_ref()
+                .is_some_and(|symbol| symbol.is_eval_frame),
+            frame.is_python_runtime,
+        );
+    }
+
+    let mut python_summary = String::new();
+    for (idx, frame) in python_frames
+        .iter()
+        .filter(|frame| !is_synthetic(frame))
+        .take(24)
+        .enumerate()
+    {
+        let _ = write!(
+            &mut python_summary,
+            "#{idx} {} entry={} | ",
+            frame.func_name, frame.is_entry,
+        );
+    }
+
+    eprintln!(
+        "chronon merge mismatch: reason={reason} python_groups={python_groups} eval_frames={eval_frames} native_frames=[{native_summary}] python_frames=[{python_summary}]"
+    );
+}
+
 /// Merge Python and native frames into a hybrid stack.
 ///
 /// This implements hybrid stack merging using `is_entry` boundaries:
@@ -268,6 +319,13 @@ pub fn merge_stacks_into(
     }
 
     if python_groups > eval_frames {
+        print_merge_diagnostic(
+            "more Python groups than native eval frames",
+            python_groups,
+            eval_frames,
+            &native_stack,
+            &python_frames,
+        );
         let filtered = python_frames
             .into_iter()
             .filter(|frame| !is_synthetic(frame))
@@ -282,6 +340,13 @@ pub fn merge_stacks_into(
     }
 
     if python_groups < eval_frames {
+        print_merge_diagnostic(
+            "fewer Python groups than native eval frames",
+            python_groups,
+            eval_frames,
+            &native_stack,
+            &python_frames,
+        );
         let filtered = python_frames
             .into_iter()
             .filter(|frame| !is_synthetic(frame))
@@ -367,13 +432,18 @@ mod tests {
     use crate::types::LocationInfo;
     use std::rc::Rc;
 
-    const EVAL_FRAME_SYMBOLS: &[&str] = &["_PyEval_EvalFrameDefault", "PyEval_EvalFrameEx"];
+    const EVAL_FRAME_SYMBOLS: &[&str] = &[
+        "_PyEval_EvalFrameDefault",
+        "PyEval_EvalFrameDefault",
+        "PyEval_EvalFrameEx",
+    ];
 
     fn is_eval_frame(func_name: &str) -> bool {
         if EVAL_FRAME_SYMBOLS.iter().any(|sym| func_name.contains(sym)) {
             return true;
         }
-        func_name.starts_with("_TAIL_CALL_") && func_name.contains(".llvm.")
+        (func_name.starts_with("_TAIL_CALL_") || func_name.starts_with("TAIL_CALL_"))
+            && func_name.contains(".llvm.")
     }
 
     fn make_python_frame(name: &str, file: &str, line: i32) -> FrameInfo {
@@ -425,6 +495,7 @@ mod tests {
     fn test_is_eval_frame() {
         // Traditional eval frame symbols
         assert!(is_eval_frame("_PyEval_EvalFrameDefault"));
+        assert!(is_eval_frame("PyEval_EvalFrameDefault"));
         assert!(is_eval_frame("PyEval_EvalFrameEx"));
         assert!(is_eval_frame("something_PyEval_EvalFrameDefault_suffix"));
         assert!(!is_eval_frame("PyEval_GetFrame"));
@@ -436,9 +507,11 @@ mod tests {
         ));
         assert!(is_eval_frame("_TAIL_CALL_POP_TOP.llvm.123456789"));
         assert!(is_eval_frame("_TAIL_CALL_BINARY_OP.llvm.9876543210"));
+        assert!(is_eval_frame("TAIL_CALL_CALL.llvm.9000656869750701268"));
 
         // _TAIL_CALL_ pattern should NOT match without .llvm.
         assert!(!is_eval_frame("_TAIL_CALL_SOMETHING"));
+        assert!(!is_eval_frame("TAIL_CALL_CALL"));
         // Regular function that happens to have .llvm. but not _TAIL_CALL_ prefix
         assert!(!is_eval_frame("some_function.llvm.123"));
     }
@@ -447,6 +520,7 @@ mod tests {
     fn test_is_eval_frame_compiler_suffixes() {
         // GCC/Clang hot/cold splitting (Python 3.13 deadsnakes uses this heavily)
         assert!(is_eval_frame("_PyEval_EvalFrameDefault.cold"));
+        assert!(is_eval_frame("PyEval_EvalFrameDefault.cold"));
         assert!(is_eval_frame("PyEval_EvalFrameEx.cold"));
 
         // LTO (Link-Time Optimization) variants
