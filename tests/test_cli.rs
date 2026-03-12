@@ -886,6 +886,7 @@ mod run_spawn_process {
         let output_path = temp_output.path().to_string_lossy().to_string();
 
         // WHEN
+        let start = std::time::Instant::now();
         let child = Command::new(chronon_binary_path())
             .args([
                 "run",
@@ -908,9 +909,16 @@ mod run_spawn_process {
         let output = child
             .wait_with_output()
             .expect("Failed to wait for chronon");
+        let elapsed = start.elapsed();
 
         // THEN
         assert_chronon_success(&output, "Spawn Python script");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1500),
+            "spawned profiling should run close to the requested duration; elapsed={elapsed:?}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         let content = std::fs::read_to_string(&output_path).expect("Failed to read output file");
         assert!(
             content.contains("<svg"),

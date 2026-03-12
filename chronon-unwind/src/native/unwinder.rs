@@ -6,6 +6,7 @@
 use crate::native::{
     LiveNativeCapture, NativeConfig, NativeStack, NativeUnwinderStats, ReadyToUnwind,
 };
+use chronon_native_engine::error::Error as NativeError;
 use chronon_native_engine::{ModuleSource, NativeUnwinderCore, SymModule};
 use chronon_process::{Error, Result};
 
@@ -141,11 +142,20 @@ impl NativeUnwinder {
     /// # Errors
     /// Returns an error if module refresh fails.
     pub fn refresh_modules(&mut self) -> Result<()> {
-        if self
-            .module_manager
-            .refresh()
-            .map_err(|e| Error::RuntimeError(e.to_string()))?
-        {
+        if self.module_manager.refresh().map_err(|e| match e {
+            NativeError::Io(err) => Error::Io(err),
+            NativeError::RuntimeError(msg) => Error::RuntimeError(msg),
+            NativeError::InvalidData(msg) => Error::InvalidData(msg),
+            NativeError::MemoryRead {
+                address,
+                size,
+                source,
+            } => Error::MemoryRead {
+                address,
+                size,
+                source,
+            },
+        })? {
             self.core
                 .replace_framehop_modules(self.module_manager.build_framehop_modules());
 
@@ -275,9 +285,15 @@ impl NativeUnwinder {
                         true
                     }
                     Err(err) => {
-                        tracing::warn!(
-                            "Failed to refresh native modules after change detection: {err}"
-                        );
+                        if err.is_process_gone() || err.os_error_code() == Some(libc::ENOENT) {
+                            tracing::debug!(
+                                "Skipping native module refresh after target exit: {err}"
+                            );
+                        } else {
+                            tracing::warn!(
+                                "Failed to refresh native modules after change detection: {err}"
+                            );
+                        }
                         false
                     }
                 }

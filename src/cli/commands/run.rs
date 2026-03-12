@@ -543,7 +543,7 @@ fn run_profiling_session(
         config,
     };
 
-    let result = run_profiling_loop(unwinder, &mut None, &session);
+    let result = run_profiling_loop(unwinder, &session);
 
     drop(tracker_handle);
 
@@ -830,7 +830,7 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
         config,
     };
 
-    let result = run_profiling_loop(&mut unwinder, &mut Some(&mut child), &session);
+    let result = run_profiling_loop(&mut unwinder, &session);
 
     // Detach ptrace before reaping. Dropping the unwinder triggers
     // ProcessController::drop → detach_all(), which cleans up ptrace state
@@ -892,57 +892,42 @@ fn animated_status_dot(step: usize) -> colored::ColoredString {
     }
 }
 
-/// Check if the target process has exited.
+/// Confirm whether the target process has exited.
 ///
-/// Multiple checks are combined for reliability:
-/// 1. If we spawned the process, `try_wait` on the child handle is the most
-///    authoritative signal — it reaps zombies and returns the exit status.
-/// 2. On Linux, read `/proc/{pid}/exe`; on macOS, use `proc_pidpath` (via
-///    `process_exists`). Both correctly fail for zombie/exited processes,
-///    unlike `kill(pid, 0)` which returns success for zombies.
-///
-/// Only treat errors as "gone" if we were able to observe the process at least
-/// once (`proc_seen` guard), to avoid false positives during startup.
-fn is_process_gone(pid: i32, child: &mut Option<&mut Child>, proc_seen: &mut bool) -> bool {
-    // Fast path: if we own the child handle, try_wait is the definitive check
-    // and also reaps the zombie so OS-level probes stay accurate.
-    if let Some(ref mut c) = child {
-        match c.try_wait() {
-            Ok(Some(_status)) => {
-                // Child has exited — process is definitely gone.
-                return true;
-            }
-            Ok(None) => {
-                // Child is still running.
-                *proc_seen = true;
-                return false;
-            }
-            Err(_) => {
-                // Error querying child; fall through to OS-level checks.
-            }
-        }
-    }
+/// This is intentionally kept out of the steady-state hot path. The sampling
+/// loop only calls it after suspicious iterations (for example, a sampling
+/// error or repeated iterations with no collected stacks).
+fn is_process_gone(pid: i32) -> bool {
     #[cfg(target_os = "linux")]
     {
         match std::fs::read_link(format!("/proc/{pid}/exe")) {
-            Ok(_) => {
-                *proc_seen = true;
-                false
-            }
-            Err(_) => *proc_seen,
+            Ok(_) => false,
+            Err(err) => matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
         }
     }
 
     #[cfg(target_os = "macos")]
     {
-        let ok = chronon_process::process::macos::process_exists(pid);
-        if ok {
-            *proc_seen = true;
-            false
-        } else {
-            *proc_seen
+        !chronon_process::process::macos::process_exists(pid)
+    }
+}
+
+/// Rate-limit confirmation probes so suspicious steady-state runs do not turn
+/// into a process-existence syscall on every iteration.
+const PROCESS_GONE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+
+fn should_confirm_process_exit(last_probe: &mut Option<Instant>) -> bool {
+    match last_probe {
+        Some(last) if last.elapsed() < PROCESS_GONE_PROBE_INTERVAL => false,
+        _ => {
+            *last_probe = Some(Instant::now());
+            true
         }
     }
+}
+
+fn error_needs_exit_confirmation(error: &chronon_process::Error) -> bool {
+    error.is_process_gone() || error.os_error_code() == Some(libc::ENOENT)
 }
 
 /// Counts from the sampling loop.
@@ -964,7 +949,6 @@ impl SampleLoopResult {
 /// Run the sampling loop, collecting samples until the session ends.
 fn sample_loop(
     unwinder: &mut InitializedAnyUnwinder,
-    child: &mut Option<&mut Child>,
     collector: &mut dyn Collector,
     timing: &SampleTiming,
     running: &AtomicBool,
@@ -974,17 +958,12 @@ fn sample_loop(
     let mut total_attempts: u64 = 0;
     let mut last_sample = Instant::now();
     let mut last_progress_update = Instant::now();
+    let mut last_exit_probe = None;
     let mut progress_tick: usize = 0;
-    let mut proc_seen = false;
     let mut last_thread_count: u32 = 0;
     let interactive = std::io::stdout().is_terminal();
 
     loop {
-        if is_process_gone(unwinder.pid(), child, &mut proc_seen) {
-            tracing::debug!("sample_loop exit: process gone (pid={})", unwinder.pid());
-            break;
-        }
-
         if let Some(max_dur) = timing.end_duration {
             if timing.start_time.elapsed() >= max_dur {
                 tracing::debug!("sample_loop exit: duration limit reached");
@@ -1025,16 +1004,50 @@ fn sample_loop(
         }
 
         if let Err(e) = &result {
-            // ESRCH (No such process) means the process exited
-            if e.is_process_gone() {
+            let looks_like_exit = error_needs_exit_confirmation(e);
+            if looks_like_exit
+                && should_confirm_process_exit(&mut last_exit_probe)
+                && is_process_gone(unwinder.pid())
+            {
                 tracing::debug!(
-                    "sample_loop exit: sampling error indicates process gone: {}",
+                    "sample_loop exit: confirmed process gone after sampler error (pid={}): {}",
+                    unwinder.pid(),
                     e
                 );
                 break;
             }
-            tracing::trace!("sample_loop: sampling error (continuing): {}", e);
+
+            if looks_like_exit {
+                tracing::trace!(
+                    "sample_loop: unconfirmed process-exit error (continuing): {}",
+                    e
+                );
+            } else {
+                tracing::trace!("sample_loop: sampling error (continuing): {}", e);
+            }
             error_count += 1;
+        } else if thread_count == 0
+            && should_confirm_process_exit(&mut last_exit_probe)
+            && is_process_gone(unwinder.pid())
+        {
+            tracing::debug!(
+                "sample_loop exit: confirmed process gone after empty iteration (pid={})",
+                unwinder.pid()
+            );
+            break;
+        }
+
+        // Periodic unconditional liveness probe — catches cases where the
+        // unwinder error doesn't map to a recognised process-gone signal.
+        // On macOS, a zombie's task port yields KERN_INVALID_ARGUMENT which
+        // is mapped to EFAULT (a normal profiling error), so the error-path
+        // exit check above won't fire.
+        if should_confirm_process_exit(&mut last_exit_probe) && is_process_gone(unwinder.pid()) {
+            tracing::debug!(
+                "sample_loop exit: periodic probe confirmed process gone (pid={})",
+                unwinder.pid()
+            );
+            break;
         }
 
         // Update progress at a constant rate, independent of success/failure
@@ -1237,12 +1250,8 @@ fn print_error_stats(unwinder: &InitializedAnyUnwinder, sample_count: u64) {
 }
 
 /// Unified profiling loop for both attached and spawned processes.
-///
-/// When `child` is Some, we check if the process has exited each iteration.
-/// When `child` is None, we're attached to an existing process.
 fn run_profiling_loop(
     unwinder: &mut InitializedAnyUnwinder,
-    child: &mut Option<&mut Child>,
     session: &ProfilingSession<'_>,
 ) -> Result<(), String> {
     let start_time = Instant::now();
@@ -1286,7 +1295,6 @@ fn run_profiling_loop(
     };
     let result = sample_loop(
         unwinder,
-        child,
         collector.as_mut(),
         &timing,
         &session.running,
