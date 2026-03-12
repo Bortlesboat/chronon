@@ -46,15 +46,34 @@ impl PyDebugOffsetsHeader {
 #[must_use]
 pub fn parse_debug_offsets(data: &[u8]) -> Option<PyDebugOffsets> {
     if data.len() < std::mem::size_of::<PyDebugOffsetsHeader>() {
+        tracing::trace!(
+            data_len = data.len(),
+            required = std::mem::size_of::<PyDebugOffsetsHeader>(),
+            "Data too small for debug offsets header"
+        );
         return None;
     }
 
     let header: &PyDebugOffsetsHeader = bytemuck::from_bytes(&data[..16]);
+    tracing::trace!(
+        cookie = %format!("{:02x?}", header.cookie),
+        cookie_str = %String::from_utf8_lossy(&header.cookie),
+        version_raw = %format!("0x{:016x}", header.version),
+        minor = header.minor_version(),
+        cookie_valid = header.validate_cookie(),
+        "parse_debug_offsets: parsed header"
+    );
     if !header.validate_cookie() {
         return None;
     }
 
     let minor = header.minor_version();
+    tracing::trace!(
+        minor = minor,
+        data_len = data.len(),
+        "parse_debug_offsets: dispatching to version-specific parser for 3.{}",
+        minor
+    );
 
     match minor {
         13 => v313::parse(data),

@@ -359,9 +359,11 @@ fn pid_to_task(pid: i32) -> Result<u32> {
 fn search_process_maps_macos(pid: i32, task: u32, secname: &str, substr: &str) -> Result<usize> {
     use libc::{proc_regionfilename, MAXPATHLEN};
     use mach2::kern_return::KERN_SUCCESS;
+    use mach2::vm::mach_vm_read_overwrite;
     use mach2::vm::mach_vm_region;
-    use mach2::vm_prot::{VM_PROT_EXECUTE, VM_PROT_READ};
+    use mach2::vm_prot::VM_PROT_READ;
     use mach2::vm_region::vm_region_basic_info_data_64_t;
+    use mach2::vm_types::mach_vm_size_t;
 
     const VM_REGION_BASIC_INFO_64: i32 = 9;
 
@@ -373,6 +375,7 @@ fn search_process_maps_macos(pid: i32, task: u32, secname: &str, substr: &str) -
     // Zero-initialization is valid, and mach_vm_region will overwrite it.
     let mut region_info: vm_region_basic_info_data_64_t = unsafe { std::mem::zeroed() };
     let mut object_name: u32 = 0;
+    let mut map_filename = vec![0u8; MAXPATHLEN as usize + 1];
 
     loop {
         // SAFETY: mach_vm_region is a Mach system call that:
@@ -397,14 +400,12 @@ fn search_process_maps_macos(pid: i32, task: u32, secname: &str, substr: &str) -
             break;
         }
 
-        if (region_info.protection & VM_PROT_READ) == 0
-            || (region_info.protection & VM_PROT_EXECUTE) == 0
-        {
+        // Skip non-readable regions
+        if (region_info.protection & VM_PROT_READ) == 0 {
             address += size;
             continue;
         }
 
-        let mut map_filename = vec![0u8; MAXPATHLEN as usize + 1];
         // SAFETY: proc_regionfilename is a macOS system call that:
         // - pid is a valid process ID
         // - address is a valid memory address within the process
@@ -419,16 +420,45 @@ fn search_process_maps_macos(pid: i32, task: u32, secname: &str, substr: &str) -
             )
         };
 
-        if path_len == 0 {
+        if path_len <= 0 {
             address += size;
             continue;
         }
-        // proc_regionfilename returns non-negative byte count as i32
-        map_filename.truncate(path_len as usize);
-        let path_str = String::from_utf8_lossy(&map_filename);
+        let path_str = String::from_utf8_lossy(&map_filename[..path_len as usize]);
         let filename = path_str.rsplit('/').next().unwrap_or(&path_str);
 
         if filename.starts_with(substr) {
+            // Validate this region is the actual Mach-O __TEXT base by checking
+            // for the MH_MAGIC_64 header. On macOS arm64, dyld may create small
+            // branch island/stub pages associated with a library that are NOT the
+            // __TEXT segment. Using a stub address as the ASLR base corrupts the
+            // slide computation and produces wrong section addresses.
+            let mut magic_bytes = [0u8; 4];
+            let mut read_size: mach_vm_size_t = 0;
+            // SAFETY: mach_vm_read_overwrite reads from the target process into
+            // our buffer. task is a valid Mach task port, address is a valid
+            // readable address in the target, and magic_bytes is a valid 4-byte buffer.
+            let kr = unsafe {
+                mach_vm_read_overwrite(
+                    task,
+                    address,
+                    4,
+                    magic_bytes.as_mut_ptr() as u64,
+                    &raw mut read_size,
+                )
+            };
+
+            let magic = u32::from_le_bytes(magic_bytes);
+            let is_macho_header = kr == KERN_SUCCESS
+                && read_size == 4
+                && (magic == goblin::mach::header::MH_MAGIC_64
+                    || magic == goblin::mach::header::MH_MAGIC);
+
+            if !is_macho_header {
+                address += size;
+                continue;
+            }
+
             // 64-bit platform: u64 address fits in usize
             let result =
                 search_macho_file(secname, Path::new(path_str.as_ref()), address as usize)?;
@@ -538,8 +568,7 @@ fn find_section_in_macho(secname: &str, base: usize, macho: &goblin::mach::MachO
                 if let Ok(name) = section.name() {
                     if name == secname {
                         // Compute actual address accounting for ASLR slide
-                        let result = base + section.addr as usize - first_segment_vmaddr;
-                        return result;
+                        return base + section.addr as usize - first_segment_vmaddr;
                     }
                 }
             }

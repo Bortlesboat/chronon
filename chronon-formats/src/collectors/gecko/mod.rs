@@ -481,10 +481,7 @@ impl GeckoCollector {
     }
 
     /// Single-pass spool scan that groups sample data by thread ID.
-    fn build_thread_sample_bufs(
-        &self,
-        spool_path: &Path,
-    ) -> std::io::Result<ThreadSampleBufs> {
+    fn build_thread_sample_bufs(&self, spool_path: &Path) -> std::io::Result<ThreadSampleBufs> {
         let mut bufs: ThreadSampleBufs = FxHashMap::default();
         Self::for_each_spool_sample(spool_path, |record| {
             let (stack_buf, time_buf) = bufs.entry(record.tid).or_default();

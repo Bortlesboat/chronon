@@ -230,12 +230,12 @@ pub fn convert_to_canonical(src: &PyDebugOffsets312) -> PyDebugOffsets {
 /// Parse debug offsets for patched Python 3.12 fork (9-byte cookie at the runtime offset).
 #[must_use]
 pub fn parse(data: &[u8]) -> Option<PyDebugOffsets> {
-    if data.len() < std::mem::size_of::<PyDebugOffsets312>() {
+    let expected_size = std::mem::size_of::<PyDebugOffsets312>();
+    if data.len() < expected_size {
         return None;
     }
 
-    let offsets312: &PyDebugOffsets312 =
-        bytemuck::from_bytes(&data[..std::mem::size_of::<PyDebugOffsets312>()]);
+    let offsets312: &PyDebugOffsets312 = bytemuck::from_bytes(&data[..expected_size]);
 
     // Validate 9-byte cookie (first 8 bytes should be "xdebugpy")
     if &offsets312.cookie[..8] != PY_DEBUG_COOKIE {

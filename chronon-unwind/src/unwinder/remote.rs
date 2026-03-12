@@ -244,6 +244,11 @@ impl UnwinderBuilder {
         use crate::python::runtime::search::get_py_runtime_address;
 
         let runtime_start_address_raw = get_py_runtime_address(pid)?;
+        tracing::trace!(
+            pid = pid,
+            runtime_addr = %format!("0x{:x}", runtime_start_address_raw),
+            "PyRuntime address found"
+        );
         if runtime_start_address_raw == 0 {
             return Err(Error::NotPython(format!(
                 "Failed to locate PyRuntime address for PID {pid}"
@@ -252,8 +257,14 @@ impl UnwinderBuilder {
         let runtime_start_address = RemoteAddress::new(runtime_start_address_raw);
 
         let process = crate::attach(pid)?;
+        tracing::trace!(pid = pid, "Process attached, discovering debug offsets");
 
         let debug_offsets = discover_debug_offsets(&process, runtime_start_address)?;
+        tracing::trace!(
+            major = debug_offsets.major_version(),
+            minor = debug_offsets.minor_version(),
+            "Debug offsets discovered successfully"
+        );
 
         // CPython offset values fit in usize on 64-bit platforms
         let interpreter_addr_raw = process.read_ptr(

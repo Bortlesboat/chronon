@@ -479,10 +479,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                     Err(Error::ProcessNotFound(_)) => {
                         // Thread exited between enumeration and stop —
                         // normal race condition, not actionable by the user.
-                        tracing::debug!(
-                            tid = tid_i32,
-                            "thread exited before native unwinding"
-                        );
+                        tracing::debug!(tid = tid_i32, "thread exited before native unwinding");
                         return false;
                     }
                     Err(e) => {

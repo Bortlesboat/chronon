@@ -118,10 +118,32 @@ pub fn convert_to_canonical(src: &PyDebugOffsets314) -> PyDebugOffsets {
 /// Parse Python 3.14 debug offsets
 #[must_use]
 pub fn parse(data: &[u8]) -> Option<PyDebugOffsets> {
-    if data.len() < std::mem::size_of::<PyDebugOffsets314>() {
+    let expected_size = std::mem::size_of::<PyDebugOffsets314>();
+    tracing::trace!(
+        data_len = data.len(),
+        expected_size = expected_size,
+        "v314::parse: attempting to parse Python 3.14 debug offsets"
+    );
+    if data.len() < expected_size {
+        tracing::trace!(
+            data_len = data.len(),
+            expected_size = expected_size,
+            "v314::parse: data too small"
+        );
         return None;
     }
-    let offsets: &PyDebugOffsets314 =
-        bytemuck::from_bytes(&data[..std::mem::size_of::<PyDebugOffsets314>()]);
+    let offsets: &PyDebugOffsets314 = bytemuck::from_bytes(&data[..expected_size]);
+    tracing::trace!(
+        cookie = %format!("{:02x?}", offsets.cookie),
+        cookie_str = %String::from_utf8_lossy(&offsets.cookie),
+        version = %format!("0x{:016x}", offsets.version),
+        free_threaded = offsets.free_threaded,
+        runtime_state_size = offsets.runtime_state.size,
+        runtime_state_interpreters_head = offsets.runtime_state.interpreters_head,
+        thread_state_size = offsets.thread_state.size,
+        interp_frame_size = offsets.interpreter_frame.size,
+        code_object_size = offsets.code_object.size,
+        "v314::parse: parsed raw offsets struct"
+    );
     Some(convert_to_canonical(offsets))
 }
