@@ -154,19 +154,23 @@ fn assert_output_contains_any(output: &Output, patterns: &[&str], context: &str)
     );
 }
 
-/// Compile a minimal C program that sleeps forever.
-/// Returns the child process and a guard that keeps the temp dir alive.
-/// Uses a compiled-from-source binary to avoid macOS SIP restrictions on
-/// system binaries like `/bin/sleep`.
-fn spawn_native_sleeper() -> (std::process::Child, TempDir) {
+/// Compile a minimal C program from source and return its path plus a guard
+/// that keeps the temp dir alive.
+fn build_native_program(source_name: &str, source: &str) -> (PathBuf, TempDir) {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let src = temp_dir.path().join("sleeper.c");
-    let bin = temp_dir.path().join("sleeper");
-    std::fs::write(&src, "int main(void) { for(;;) {} return 0; }\n")
-        .expect("Failed to write sleeper.c");
+    let src = temp_dir.path().join(source_name);
+    let bin = temp_dir.path().join("program");
+    std::fs::write(&src, source)
+        .unwrap_or_else(|e| panic!("Failed to write {}: {e}", src.display()));
 
     let output = Command::new("cc")
-        .args(["-o", bin.to_str().unwrap(), src.to_str().unwrap()])
+        .args([
+            "-g",
+            "-O0",
+            "-o",
+            bin.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ])
         .output()
         .expect("Failed to run cc");
     assert!(
@@ -175,6 +179,16 @@ fn spawn_native_sleeper() -> (std::process::Child, TempDir) {
         String::from_utf8_lossy(&output.stderr)
     );
 
+    (bin, temp_dir)
+}
+
+/// Compile a minimal C program that sleeps forever.
+/// Returns the child process and a guard that keeps the temp dir alive.
+/// Uses a compiled-from-source binary to avoid macOS SIP restrictions on
+/// system binaries like `/bin/sleep`.
+fn spawn_native_sleeper() -> (std::process::Child, TempDir) {
+    let (bin, temp_dir) =
+        build_native_program("sleeper.c", "int main(void) { for(;;) {} return 0; }\n");
     let child = Command::new(&bin)
         .spawn()
         .unwrap_or_else(|e| panic!("Failed to spawn {}: {e}", bin.display()));
@@ -374,7 +388,7 @@ mod run_error_cases {
     }
 
     #[test]
-    #[cfg(feature = "native")]
+    #[cfg(all(feature = "native", target_os = "linux"))]
     fn test_run_non_python_pid_falls_back_to_native() {
         let (child, _temp_dir) = spawn_native_sleeper();
         let pid = child.id();
@@ -706,6 +720,43 @@ t2.join()
         let output = run_chronon(&["dump", "-p", "999999999"]);
         assert!(!output.status.success(), "Dump should fail for invalid PID");
     }
+
+    #[test]
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    fn test_dump_non_python_pid_falls_back_to_native_only() {
+        let (child, _temp_dir) = spawn_native_sleeper();
+        let pid = child.id();
+        let _guard = scopeguard::guard(child, |mut c| {
+            let _ = c.kill();
+            let _ = c.wait();
+        });
+
+        let output = run_chronon(&["dump", "--native", "-p", &pid.to_string()]);
+
+        assert_chronon_success(&output, "Native-only dump fallback for non-Python process");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        assert!(
+            combined.contains("Falling back to native-only dump"),
+            "Dump should warn about native-only fallback.\nGot: {combined}"
+        );
+        assert!(
+            !combined.contains("No complete stack trace found after"),
+            "Native-only fallback should not exhaust the retry loop.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("Thread"),
+            "Native-only fallback should render at least one thread.\nGot: {combined}"
+        );
+        assert!(
+            combined.lines().any(|line| line.contains(" [")),
+            "Native-only fallback should render at least one native frame.\nGot: {combined}"
+        );
+    }
 }
 
 mod benchmark_command {
@@ -914,6 +965,46 @@ mod run_spawn_process {
             content.contains("<svg"),
             "Output should be SVG flamegraph, got: {}",
             &content[..content.len().min(200)]
+        );
+    }
+
+    #[test]
+    fn test_run_spawn_native_only_exits_when_target_exits() {
+        // GIVEN
+        let (bin, _temp_dir) = build_native_program(
+            "short_lived.c",
+            "#include <unistd.h>\nint main(void) { sleep(1); return 0; }\n",
+        );
+        let temp_output = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_output.path().to_string_lossy().to_string();
+        let bin_str = bin.to_string_lossy().into_owned();
+
+        // WHEN
+        let start = std::time::Instant::now();
+        let output = Command::new(chronon_binary_path())
+            .args([
+                "run",
+                "--native-only",
+                "-o",
+                &output_path,
+                "-d",
+                "3",
+                "--",
+                &bin_str,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("Failed to run chronon");
+        let elapsed = start.elapsed();
+
+        // THEN
+        assert_chronon_success(&output, "Spawn native-only short-lived process");
+        assert!(
+            elapsed < std::time::Duration::from_millis(2500),
+            "native-only spawned run should stop when the target exits; elapsed={elapsed:?}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

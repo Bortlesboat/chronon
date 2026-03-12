@@ -543,7 +543,7 @@ fn run_profiling_session(
         config,
     };
 
-    let result = run_profiling_loop(unwinder, None, &session);
+    let result = run_profiling_loop(unwinder, &mut None, &session);
 
     drop(tracker_handle);
 
@@ -830,7 +830,7 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
         config,
     };
 
-    let result = run_profiling_loop(&mut unwinder, Some(&mut child), &session);
+    let result = run_profiling_loop(&mut unwinder, &mut Some(&mut child), &session);
 
     // Detach ptrace before reaping. Dropping the unwinder triggers
     // ProcessController::drop → detach_all(), which cleans up ptrace state
@@ -894,10 +894,34 @@ fn animated_status_dot(step: usize) -> colored::ColoredString {
 
 /// Check if the target process has exited.
 ///
-/// Uses the same approach as py-spy: check if we can read the executable path.
-/// On Linux, read /proc/{pid}/exe. On macOS, use `proc_pidpath`.
-/// Only treat errors as "gone" if we were able to read it successfully once.
-fn is_process_gone(pid: i32, _child: &mut Option<&mut Child>, proc_seen: &mut bool) -> bool {
+/// Multiple checks are combined for reliability:
+/// 1. If we spawned the process, `try_wait` on the child handle is the most
+///    authoritative signal — it reaps zombies and returns the exit status.
+/// 2. On Linux, read `/proc/{pid}/exe`; on macOS, use `proc_pidpath` (via
+///    `process_exists`). Both correctly fail for zombie/exited processes,
+///    unlike `kill(pid, 0)` which returns success for zombies.
+///
+/// Only treat errors as "gone" if we were able to observe the process at least
+/// once (`proc_seen` guard), to avoid false positives during startup.
+fn is_process_gone(pid: i32, child: &mut Option<&mut Child>, proc_seen: &mut bool) -> bool {
+    // Fast path: if we own the child handle, try_wait is the definitive check
+    // and also reaps the zombie so OS-level probes stay accurate.
+    if let Some(ref mut c) = child {
+        match c.try_wait() {
+            Ok(Some(_status)) => {
+                // Child has exited — process is definitely gone.
+                return true;
+            }
+            Ok(None) => {
+                // Child is still running.
+                *proc_seen = true;
+                return false;
+            }
+            Err(_) => {
+                // Error querying child; fall through to OS-level checks.
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         match std::fs::read_link(format!("/proc/{pid}/exe")) {
@@ -940,7 +964,7 @@ impl SampleLoopResult {
 /// Run the sampling loop, collecting samples until the session ends.
 fn sample_loop(
     unwinder: &mut InitializedAnyUnwinder,
-    #[cfg_attr(target_os = "linux", allow(unused))] child: &mut Option<&mut Child>,
+    child: &mut Option<&mut Child>,
     collector: &mut dyn Collector,
     timing: &SampleTiming,
     running: &AtomicBool,
@@ -956,7 +980,6 @@ fn sample_loop(
     let interactive = std::io::stdout().is_terminal();
 
     loop {
-        // Check if process has exited
         if is_process_gone(unwinder.pid(), child, &mut proc_seen) {
             tracing::debug!("sample_loop exit: process gone (pid={})", unwinder.pid());
             break;
@@ -1219,7 +1242,7 @@ fn print_error_stats(unwinder: &InitializedAnyUnwinder, sample_count: u64) {
 /// When `child` is None, we're attached to an existing process.
 fn run_profiling_loop(
     unwinder: &mut InitializedAnyUnwinder,
-    mut child: Option<&mut Child>,
+    child: &mut Option<&mut Child>,
     session: &ProfilingSession<'_>,
 ) -> Result<(), String> {
     let start_time = Instant::now();
@@ -1263,7 +1286,7 @@ fn run_profiling_loop(
     };
     let result = sample_loop(
         unwinder,
-        &mut child,
+        child,
         collector.as_mut(),
         &timing,
         &session.running,

@@ -1,6 +1,8 @@
 //! Unified frame formatting.
 
-use chronon::{FrameInfo, StackFrame, StackFrameRef};
+use std::borrow::Cow;
+
+use chronon::{FrameInfo, FrameRef, NativeFrame, StackFrame, StackFrameRef};
 use colored::Colorize;
 
 use super::output::symbols;
@@ -164,21 +166,96 @@ impl<'a> FrameFormatter<'a> {
         }
     }
 
+    pub fn should_skip_frame_ref_with_filter(frame: &FrameRef<'_>, filter: bool) -> bool {
+        if !filter {
+            return false;
+        }
+        match frame {
+            FrameRef::Native(nf) => {
+                nf.is_python_runtime || nf.symbol.as_ref().is_some_and(|sym| sym.should_ignore)
+            }
+            FrameRef::Python(_) => false,
+        }
+    }
+
+    pub fn format_frame_ref(
+        &mut self,
+        index: usize,
+        frame: &FrameRef<'_>,
+        is_last: bool,
+    ) -> String {
+        match frame {
+            FrameRef::Python(f) => self.format_frame_info(index, f, is_last),
+            FrameRef::Native(f) => Self::format_native_frame_ref(index, f, is_last),
+        }
+    }
+
     fn format_native_frame(
         index: usize,
         frame: &chronon::NativeFrameInfo,
         is_last: bool,
     ) -> String {
+        Self::format_native_parts(
+            index,
+            frame.func_name.as_ref(),
+            frame.file.as_deref(),
+            frame.module.as_ref(),
+            frame.line,
+            None,
+            is_last,
+        )
+    }
+
+    fn format_native_frame_ref(index: usize, frame: &NativeFrame, is_last: bool) -> String {
+        let func_name = frame.symbol.as_ref().map_or_else(
+            || Cow::Owned(format!("<0x{:x}>", frame.pc)),
+            |sym| Cow::Borrowed(sym.name.as_ref()),
+        );
+        let module = frame
+            .symbol
+            .as_ref()
+            .map_or("<unknown>", |sym| sym.module.as_ref());
+        let file = frame.symbol.as_ref().and_then(|sym| sym.file.as_deref());
+        let line = frame.symbol.as_ref().and_then(|sym| sym.line);
+        let offset = frame.symbol.as_ref().map(|sym| sym.offset);
+
+        Self::format_native_parts(
+            index,
+            func_name.as_ref(),
+            file,
+            module,
+            line,
+            offset,
+            is_last,
+        )
+    }
+
+    fn format_native_parts(
+        index: usize,
+        func_name: &str,
+        file: Option<&str>,
+        module: &str,
+        line: Option<u32>,
+        offset: Option<u64>,
+        is_last: bool,
+    ) -> String {
         let connector = frame_connector(is_last);
         let index_display = format!("{index:>3}").bright_black();
-        let func_display = format_func_name(frame.func_name.as_ref(), true);
-        let module_display = format!(" [{}]", frame.module.as_ref())
-            .bright_black()
-            .to_string();
-        let loc_display = if let Some(line) = frame.line {
-            format!(":{line}").green().to_string()
+        let func_display = format_func_name(func_name, true);
+        let source_display = if let Some(file) = file {
+            let file_display = format_file_path(file, false);
+            match line {
+                Some(line) => format!(" ({file_display}:{})", line.to_string().green()),
+                None => format!(" ({file_display})"),
+            }
         } else {
             String::new()
+        };
+        let module_display = match offset {
+            Some(offset) => format!(" [{module} +0x{offset:x}]")
+                .bright_black()
+                .to_string(),
+            None => format!(" [{module}]").bright_black().to_string(),
         };
 
         format!(
@@ -186,8 +263,8 @@ impl<'a> FrameFormatter<'a> {
             connector.bright_black(),
             index_display,
             func_display,
-            module_display,
-            loc_display
+            source_display,
+            module_display
         )
     }
 }
@@ -195,5 +272,82 @@ impl<'a> FrameFormatter<'a> {
 impl Default for FrameFormatter<'_> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chronon::{LocationInfo, NativeSymbol};
+
+    fn make_native_frame(is_python_runtime: bool, should_ignore: Option<bool>) -> NativeFrame {
+        NativeFrame {
+            pc: 0x1234,
+            sp: 0,
+            symbol: should_ignore.map(|should_ignore| {
+                NativeSymbol::new(
+                    "test_symbol",
+                    Option::<&str>::None,
+                    Some(42),
+                    "libtest.dylib",
+                    0x10,
+                    false,
+                    should_ignore,
+                )
+            }),
+            is_python_runtime,
+        }
+    }
+
+    fn make_python_frame() -> FrameInfo {
+        FrameInfo::new("test.py", LocationInfo::default(), "worker", None, false)
+    }
+
+    #[test]
+    fn should_skip_native_frame_ref_for_python_runtime_without_symbol() {
+        let frame = make_native_frame(true, None);
+        assert!(FrameFormatter::should_skip_frame_ref_with_filter(
+            &FrameRef::Native(&frame),
+            true,
+        ));
+    }
+
+    #[test]
+    fn should_skip_native_frame_ref_for_ignorable_symbol() {
+        let frame = make_native_frame(false, Some(true));
+        assert!(FrameFormatter::should_skip_frame_ref_with_filter(
+            &FrameRef::Native(&frame),
+            true,
+        ));
+    }
+
+    #[test]
+    fn should_keep_visible_frame_refs_when_filtering() {
+        let native = make_native_frame(false, Some(false));
+        let python = make_python_frame();
+
+        assert!(!FrameFormatter::should_skip_frame_ref_with_filter(
+            &FrameRef::Native(&native),
+            true,
+        ));
+        assert!(!FrameFormatter::should_skip_frame_ref_with_filter(
+            &FrameRef::Python(&python),
+            true,
+        ));
+    }
+
+    #[test]
+    fn should_not_skip_any_frame_refs_when_filter_disabled() {
+        let runtime_native = make_native_frame(true, Some(true));
+        let python = make_python_frame();
+
+        assert!(!FrameFormatter::should_skip_frame_ref_with_filter(
+            &FrameRef::Native(&runtime_native),
+            false,
+        ));
+        assert!(!FrameFormatter::should_skip_frame_ref_with_filter(
+            &FrameRef::Python(&python),
+            false,
+        ));
     }
 }

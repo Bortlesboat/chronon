@@ -178,7 +178,7 @@ fn assert_has_line_numbers(frames: &[Frame], expected: &[&str]) {
 }
 
 /// Assert that every function in `expected` has a non-empty source file name.
-/// We only check non-empty because blazesym may report just a basename (e.g. "fixture")
+/// We only check non-empty because some symbol sources may report just a basename (e.g. "fixture")
 /// depending on how the binary was compiled and what DWARF info is available.
 fn assert_has_source_files(frames: &[Frame], expected: &[&str]) {
     for name in expected {
@@ -484,6 +484,29 @@ fn compile_rust_fixture(dir: &Path, name: &str, source: &str) -> PathBuf {
     bin_path
 }
 
+fn generate_core_file(pid: i32) -> Option<(TempDir, PathBuf)> {
+    let core_dir = TempDir::new().expect("Failed to create temp dir for core");
+    let core_prefix = core_dir.path().join("core");
+    let core_path = core_dir.path().join(format!("core.{pid}"));
+
+    let result = Command::new("gcore")
+        .args(["-o", core_prefix.to_str().unwrap()])
+        .arg(pid.to_string())
+        .output();
+
+    match result {
+        Ok(output) if output.status.success() => Some((core_dir, core_path)),
+        Ok(output) => {
+            eprintln!("gcore failed: {}", String::from_utf8_lossy(&output.stderr));
+            None
+        }
+        Err(e) => {
+            eprintln!("gcore not available: {e}");
+            None
+        }
+    }
+}
+
 struct NativeFixture {
     child: Child,
     pid: i32,
@@ -713,6 +736,53 @@ fn main() {
     t2.join().unwrap();
 }
 "#;
+
+mod core_dump {
+    use super::*;
+
+    #[test]
+    fn test_native_only_supports_non_python_core_files() {
+        let fixture = NativeFixture::spawn_c(C_SINGLE_THREAD);
+        let Some((_core_dir, core_path)) = generate_core_file(fixture.pid()) else {
+            eprintln!(
+                "Skipping test_native_only_supports_non_python_core_files: gcore not available"
+            );
+            return;
+        };
+
+        let output = run_chronon(&[
+            "dump",
+            "--core",
+            core_path.to_str().unwrap(),
+            "--native-only",
+            "--no-source",
+        ]);
+
+        assert!(
+            output.status.success(),
+            "dump --core --native-only failed with status {:?}\nstdout: {}\nstderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            combined.contains("inner_loop")
+                || combined.contains("compute")
+                || combined.contains("main"),
+            "Expected native frames from the non-Python core dump.\nGot: {combined}",
+        );
+        assert!(
+            !combined.contains("only supported for live processes"),
+            "Old core-file restriction should be removed.\nGot: {combined}",
+        );
+    }
+}
 
 mod c_frames {
     use super::*;

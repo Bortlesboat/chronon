@@ -142,6 +142,7 @@ fn dispatch_command(command: Commands) {
             no_source,
             locals,
             native,
+            native_only,
             show_python_runtime,
             no_gc,
             blocking,
@@ -153,7 +154,7 @@ fn dispatch_command(command: Commands) {
                 display: commands::dump::DumpDisplayOptions { no_source, locals },
                 profiling: cli::ProfilingFlags {
                     native,
-                    native_only: false,
+                    native_only,
                     show_python_runtime,
                     no_gc,
                     blocking,

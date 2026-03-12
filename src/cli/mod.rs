@@ -184,6 +184,7 @@ Examples:
   chronon dump --pid 1234                 Dump all threads
   chronon dump --pid 1234 --locals        Dump stack frames with local variables
   chronon dump --native --pid 1234        Include native frames
+  chronon dump --native-only --pid 1234   Native-only stack dump (samply-style)
   chronon dump --core core.1234           Analyze a core dump
   chronon dump --core core --no-source    Frames only, no source"
     )]
@@ -211,6 +212,10 @@ Examples:
         /// Enable native stack unwinding (hybrid Python + C stacks)
         #[arg(long, help_heading = "Stack Unwinding")]
         native: bool,
+
+        /// Dump native-only stacks (skip Python detection and merge)
+        #[arg(long, conflicts_with = "native", help_heading = "Stack Unwinding")]
+        native_only: bool,
 
         /// Show Python runtime frames (libpython internals) in native mode
         #[arg(long, help_heading = "Stack Unwinding")]
@@ -444,7 +449,7 @@ pub struct ProfilingFlags {
     pub native: bool,
     /// Profile as native-only (skip Python detection entirely).
     pub native_only: bool,
-    /// Show Python runtime frames (libpython internals) in native/native-only mode.
+    /// Show Python runtime frames (libpython internals) in native mode.
     pub show_python_runtime: bool,
     /// Exclude GC frames from output.
     pub no_gc: bool,

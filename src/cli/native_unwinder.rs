@@ -2,6 +2,9 @@
 //!
 //! Uses `ProcessController` for seize-once pattern with polling-based
 //! library load notification.
+#[cfg(target_os = "linux")]
+use std::path::Path;
+
 use chronon::python::stack::ThreadStatus;
 use chronon::types::FrameList;
 use chronon::{
@@ -10,7 +13,10 @@ use chronon::{
 };
 
 #[cfg(target_os = "linux")]
-use chronon::LinuxLiveCapture;
+use chronon::{CoreFileCapture, CoreFileProcess, LibDiscoveryMethod, LinuxLiveCapture};
+
+#[cfg(target_os = "linux")]
+use chronon_process::ThreadCapture;
 
 #[cfg(target_os = "linux")]
 use chronon_suspend::ProcessController;
@@ -21,7 +27,12 @@ use chronon::MacOSLiveCapture;
 #[cfg(target_os = "macos")]
 use chronon_suspend::ProcessController;
 
-use chronon::native::ThreadCapture;
+/// Convert native frames into a `FrameList` for the dump pipeline.
+fn native_frames_to_frame_list(frames: Vec<chronon::NativeFrame>) -> FrameList {
+    let hybrid_frames: Vec<HybridFrame> = frames.into_iter().map(HybridFrame::Native).collect();
+    let hybrid_stack = HybridStack::with_frames(hybrid_frames);
+    FrameList::from_hybrid(hybrid_stack)
+}
 
 #[inline]
 fn should_capture_thread(
@@ -50,6 +61,15 @@ pub struct NativeOnlyUnwinder {
     r_debug_reader: Option<
         chronon::native::r_debug::RDebugReader<chronon_process::process::linux::LinuxProcess>,
     >,
+}
+
+/// Native-only unwinder for Linux core files, without Python runtime discovery.
+#[cfg(target_os = "linux")]
+pub struct CoreNativeOnlyUnwinder {
+    capture: CoreFileCapture<CoreFileProcess>,
+    native_unwinder: NativeUnwinder,
+    /// Unwinder statistics.
+    pub stats: UnwinderStats,
 }
 
 #[cfg(target_os = "macos")]
@@ -230,16 +250,84 @@ impl NativeOnlyUnwinder {
                 continue;
             }
 
-            let hybrid_frames: Vec<HybridFrame> = native_stack
-                .frames
-                .into_iter()
-                .map(HybridFrame::Native)
-                .collect();
-            let hybrid_stack = HybridStack::with_frames(hybrid_frames);
-            let frame_list = FrameList::from_hybrid(hybrid_stack);
+            let frame_list = native_frames_to_frame_list(native_stack.frames);
 
             if !frame_list.is_empty() {
                 callback(tid as u64, &frame_list, status)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CoreNativeOnlyUnwinder {
+    pub fn from_core_file(path: &Path, lib_method: LibDiscoveryMethod) -> Result<Self> {
+        let core = CoreFileProcess::open(path, lib_method)?;
+        let thread_states = core.parse_thread_states().map_err(|e| {
+            chronon::Error::RuntimeError(format!(
+                "Failed to parse thread states from core file: {e}"
+            ))
+        })?;
+
+        if thread_states.is_empty() {
+            return Err(chronon::Error::RuntimeError(
+                "No thread states found in core file".to_string(),
+            ));
+        }
+
+        let native_unwinder =
+            NativeUnwinder::for_core_file(core.shared_libs(), NativeConfig::default())?;
+        let capture = CoreFileCapture::new(thread_states, core);
+
+        Ok(Self {
+            capture,
+            native_unwinder,
+            stats: UnwinderStats::default(),
+        })
+    }
+
+    /// Sample all threads in the core file and invoke the callback for each native stack.
+    pub fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
+    where
+        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
+    {
+        self.stats.total_samples += 1;
+
+        let thread_ids: Vec<u64> = self
+            .capture
+            .thread_states
+            .iter()
+            .map(|state| state.tid as u64)
+            .collect();
+
+        for tid in thread_ids {
+            let Some(mut captured) = self.capture.capture_inner(NativeThreadId::new(tid)) else {
+                continue;
+            };
+
+            let regs = captured.regs;
+            let mut read_fn = captured.stack.as_read_fn();
+            let native_stack = match self
+                .native_unwinder
+                .unwind_with_memory_reader(&regs, &mut read_fn)
+            {
+                Ok(stack) => stack,
+                Err(e) => {
+                    tracing::trace!("Core native unwind failed for {}: {}", tid, e);
+                    continue;
+                }
+            };
+
+            if native_stack.is_empty() {
+                continue;
+            }
+
+            let frame_list = native_frames_to_frame_list(native_stack.frames);
+
+            if !frame_list.is_empty() {
+                callback(tid, &frame_list, ThreadStatus::UNKNOWN)?;
             }
         }
 
@@ -416,13 +504,7 @@ impl NativeOnlyUnwinder {
                 continue;
             }
 
-            let hybrid_frames: Vec<HybridFrame> = native_stack
-                .frames
-                .into_iter()
-                .map(HybridFrame::Native)
-                .collect();
-            let hybrid_stack = HybridStack::with_frames(hybrid_frames);
-            let frame_list = FrameList::from_hybrid(hybrid_stack);
+            let frame_list = native_frames_to_frame_list(native_stack.frames);
 
             if !frame_list.is_empty() {
                 callback(tid, &frame_list, status)?;

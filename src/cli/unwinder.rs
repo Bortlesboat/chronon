@@ -14,6 +14,8 @@ use chronon::{
 
 use chronon::types::FrameList;
 
+#[cfg(all(feature = "native", target_os = "linux"))]
+use super::native_unwinder::CoreNativeOnlyUnwinder;
 #[cfg(feature = "native")]
 use super::native_unwinder::NativeOnlyUnwinder;
 
@@ -353,5 +355,39 @@ impl InitUnwinder for NativeOnlyUnwinder {
 
     fn pid(&self) -> i32 {
         self.pid
+    }
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+impl InitUnwinder for CoreNativeOnlyUnwinder {
+    fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
+        Ok(Vec::new())
+    }
+
+    fn for_each_thread_stack<F>(&mut self, callback: F) -> Result<()>
+    where
+        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
+    {
+        self.sample_all_threads(callback)
+    }
+
+    fn frame_cache(&self) -> Option<&FrameCache> {
+        None
+    }
+
+    fn get_stats(&self) -> Result<&UnwinderStats> {
+        Ok(&self.stats)
+    }
+
+    fn python_version(&self) -> (u8, u8, u8) {
+        (0, 0, 0)
+    }
+
+    fn supports_exception_detection(&self) -> bool {
+        false
+    }
+
+    fn pid(&self) -> i32 {
+        0
     }
 }

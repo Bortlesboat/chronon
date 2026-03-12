@@ -1,15 +1,21 @@
 //! Dump command implementation.
 
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 
 use colored::Colorize;
 
 #[cfg(target_os = "linux")]
-use chronon::{CoreFileUnwinder, RemoteUnwinder};
-use chronon::{ProfilingMode, ThreadSelection, UnwinderConfig};
+use chronon::{CoreFileUnwinder, InitializedHybridCoreFileUnwinder, RemoteUnwinder};
+use chronon::{
+    FrameList, NativeThreadId, ProfilingMode, ThreadSelection, ThreadStatus, UnwinderConfig,
+};
 
 use crate::cli::commands::dump_locals::format_frame_locals;
 use crate::cli::formatter::FrameFormatter;
+#[cfg(all(feature = "native", target_os = "linux"))]
+use crate::cli::native_unwinder::CoreNativeOnlyUnwinder;
 use crate::cli::output::{
     fatal, fatal_error, print_incomplete_warning, print_interpreter_header, print_no_frames,
     print_thread_header, symbols, warn,
@@ -17,8 +23,81 @@ use crate::cli::output::{
 use crate::cli::source::SourceProvider;
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, UninitUnwinder};
 use crate::cli::CoreLibMethod;
+use std::fmt::Display;
 
 const DUMP_MAX_ITERATIONS: u32 = 1024;
+
+#[cfg(feature = "native")]
+fn create_native_unwinder(pid: i32) -> impl InitUnwinder {
+    let unwinder = AnyUnwinder::create_native_only(pid, ProfilingMode::All)
+        .unwrap_or_else(|e| fatal_error("Failed to create native unwinder", e));
+    unwinder
+        .init(ThreadSelection::AllThreads)
+        .unwrap_or_else(|e| fatal_error("Failed to initialize native unwinder", e))
+}
+
+#[cfg(feature = "native")]
+fn run_live_native_only_dump(pid: i32, opts: &DumpOptions) {
+    let mut unwinder = create_native_unwinder(pid);
+    let source_desc = format!("PID {pid}");
+    run_dump_native_only(&mut unwinder, &source_desc, opts);
+}
+
+#[cfg(not(feature = "native"))]
+fn fatal_native_feature_required() {
+    fatal(
+        "--native-only requires the `native` feature. Rebuild with default features or --features native.",
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn try_create_python_aware_core_native_unwinder(
+    core_path: &Path,
+    lib_method: chronon::LibDiscoveryMethod,
+    config: UnwinderConfig,
+) -> chronon::Result<InitializedHybridCoreFileUnwinder> {
+    let mut unwinder = CoreFileUnwinder::from_core_file_with_native(core_path, lib_method)?;
+    unwinder.apply_config(config);
+    let unwinder = unwinder.into_native()?;
+    unwinder.init(ThreadSelection::AllThreads)
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn create_core_native_unwinder(
+    core_path: &Path,
+    lib_method: chronon::LibDiscoveryMethod,
+) -> CoreNativeOnlyUnwinder {
+    CoreNativeOnlyUnwinder::from_core_file(core_path, lib_method)
+        .unwrap_or_else(|e| fatal_error("Failed to open core file", e))
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn run_core_native_only_dump(
+    core_path: &Path,
+    lib_method: chronon::LibDiscoveryMethod,
+    config: UnwinderConfig,
+    source_desc: &str,
+    opts: &DumpOptions,
+) {
+    let mut native_config = config;
+    native_config.native.enabled = true;
+
+    match try_create_python_aware_core_native_unwinder(core_path, lib_method, native_config) {
+        Ok(mut unwinder) => {
+            run_dump_native_only(&mut unwinder, source_desc, opts);
+        }
+        Err(err) => {
+            if !err.is_not_python() {
+                warn(&format!(
+                    "Python-aware core unwinding failed: {err}. Falling back to pure native core unwinding."
+                ));
+            }
+
+            let mut unwinder = create_core_native_unwinder(core_path, lib_method);
+            run_dump_native_only(&mut unwinder, source_desc, opts);
+        }
+    }
+}
 
 /// Display settings for dump command.
 #[derive(Debug, Clone, Copy, Default)]
@@ -33,6 +112,76 @@ pub struct DumpOptions {
     pub display: DumpDisplayOptions,
     pub profiling: crate::cli::ProfilingFlags,
 }
+
+struct RenderedThread {
+    thread_id: NativeThreadId,
+    status: ThreadStatus,
+    frames: Vec<String>,
+}
+
+fn should_filter_runtime(opts: &DumpOptions) -> bool {
+    !opts.profiling.show_python_runtime && opts.profiling.native
+}
+
+fn build_frame_formatter<'a>(
+    opts: &DumpOptions,
+    source_provider: &'a mut SourceProvider,
+) -> FrameFormatter<'a> {
+    let formatter = FrameFormatter::new().with_filter_python_runtime(should_filter_runtime(opts));
+    if opts.display.no_source {
+        formatter
+    } else {
+        formatter.with_source(source_provider)
+    }
+}
+
+fn run_with_retries<T, E>(
+    mut attempt_dump: impl FnMut() -> std::result::Result<T, E>,
+    is_complete: impl Fn(&T) -> bool,
+) -> T
+where
+    E: Display,
+{
+    let mut result = None;
+    let mut found_complete = false;
+
+    for attempt in 0..DUMP_MAX_ITERATIONS {
+        match attempt_dump() {
+            Ok(value) => {
+                found_complete = is_complete(&value);
+                result = Some(value);
+                if found_complete {
+                    break;
+                }
+            }
+            Err(e) => {
+                if attempt == DUMP_MAX_ITERATIONS - 1 {
+                    fatal_error(
+                        &format!("Getting stack trace after {DUMP_MAX_ITERATIONS} attempts"),
+                        e,
+                    );
+                }
+            }
+        }
+    }
+
+    if !found_complete {
+        warn(&format!(
+            "No complete stack trace found after {DUMP_MAX_ITERATIONS} attempts"
+        ));
+    }
+
+    result.expect("dump retry loop should return a successful result or exit on the last error")
+}
+
+fn print_dump_header(source_desc: &str) {
+    println!(
+        "\n{} Stack dump for {}",
+        symbols::BULLET.cyan(),
+        source_desc.yellow().bold()
+    );
+}
+
 pub fn run(
     pid: Option<i32>,
     core: Option<PathBuf>,
@@ -61,7 +210,30 @@ pub fn run(
     };
 
     if let (Some(p), None) = (pid, core.as_ref()) {
+        if opts.profiling.native_only {
+            #[cfg(feature = "native")]
+            {
+                run_live_native_only_dump(p, opts);
+                return;
+            }
+
+            #[cfg(not(feature = "native"))]
+            {
+                fatal_native_feature_required();
+            }
+        }
+
         if !chronon::is_python_process(p) {
+            #[cfg(feature = "native")]
+            if opts.profiling.native {
+                warn(&format!(
+                    "Process {p} was not identified as Python. Falling back to native-only dump."
+                ));
+
+                run_live_native_only_dump(p, opts);
+                return;
+            }
+
             fatal(format!(
                 "Process {p} does not appear to be a Python process"
             ));
@@ -97,18 +269,23 @@ pub fn run(
 
                 let source_desc = format!("core file {}", core_path.display());
 
+                if opts.profiling.native_only {
+                    #[cfg(feature = "native")]
+                    {
+                        run_core_native_only_dump(&core_path, method, config, &source_desc, opts);
+                        return;
+                    }
+
+                    #[cfg(not(feature = "native"))]
+                    {
+                        fatal_native_feature_required();
+                    }
+                }
+
                 if opts.profiling.native {
                     let mut unwinder =
-                        CoreFileUnwinder::from_core_file_with_native(&core_path, method)
+                        try_create_python_aware_core_native_unwinder(&core_path, method, config)
                             .unwrap_or_else(|e| fatal_error("Failed to open core file", e));
-                    // Apply config before initializing the native unwinder so native settings take effect.
-                    unwinder.apply_config(config);
-                    let unwinder = unwinder
-                        .into_native()
-                        .unwrap_or_else(|e| fatal_error("Failed to init native unwinder", e));
-                    let mut unwinder = unwinder
-                        .init(ThreadSelection::AllThreads)
-                        .unwrap_or_else(|e| fatal_error("Failed to initialize unwinder", e));
                     run_dump(&mut unwinder, &source_desc, opts);
                 } else {
                     let mut unwinder = RemoteUnwinder::from_core_file(&core_path, method)
@@ -137,59 +314,74 @@ pub fn run(
 }
 
 fn run_dump<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, opts: &DumpOptions) {
-    let mut result = Vec::new();
-    let mut found_complete = false;
-
-    for attempt in 0..DUMP_MAX_ITERATIONS {
-        match unwinder.get_stack_trace() {
-            Ok(r) => {
-                let has_frames = r
-                    .iter()
-                    .any(|interp| interp.threads.iter().any(|t| !t.stack.is_empty()));
-
-                if has_frames {
-                    result = r;
-                    found_complete = true;
-                    break;
-                }
-                result = r;
-            }
-            Err(e) => {
-                if attempt == DUMP_MAX_ITERATIONS - 1 {
-                    fatal_error(
-                        &format!("Getting stack trace after {DUMP_MAX_ITERATIONS} attempts"),
-                        e,
-                    );
-                }
-            }
-        }
-    }
-
-    if !found_complete {
-        warn(&format!(
-            "No complete stack trace found after {DUMP_MAX_ITERATIONS} attempts"
-        ));
-    }
-
+    let result = run_with_retries(
+        || unwinder.get_stack_trace(),
+        |trace| {
+            trace
+                .iter()
+                .any(|interp| interp.threads.iter().any(|thread| !thread.stack.is_empty()))
+        },
+    );
     print_results(&result, source_desc, opts);
 }
 
-fn print_results(result: &[chronon::InterpreterResult], source_desc: &str, opts: &DumpOptions) {
-    println!(
-        "\n{} Stack dump for {}",
-        symbols::BULLET.cyan(),
-        source_desc.yellow().bold()
+fn run_dump_native_only<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, opts: &DumpOptions) {
+    let rendered_threads = run_with_retries(
+        || {
+            let mut rendered_threads = Vec::new();
+            collect_native_only_threads(unwinder, opts, &mut rendered_threads)?;
+            Ok::<_, chronon::Error>(rendered_threads)
+        },
+        |threads| threads.iter().any(|thread| !thread.frames.is_empty()),
     );
+    print_native_only_results(&rendered_threads, source_desc);
+}
 
-    let filter_runtime = !opts.profiling.show_python_runtime && opts.profiling.native;
+fn collect_native_only_threads<U: InitUnwinder>(
+    unwinder: &mut U,
+    opts: &DumpOptions,
+    rendered_threads: &mut Vec<RenderedThread>,
+) -> chronon::Result<()> {
     let mut source_provider = SourceProvider::new();
-    let mut formatter = if opts.display.no_source {
-        FrameFormatter::new().with_filter_python_runtime(filter_runtime)
-    } else {
-        FrameFormatter::new()
-            .with_source(&mut source_provider)
-            .with_filter_python_runtime(filter_runtime)
-    };
+    let filter_runtime = should_filter_runtime(opts);
+    let mut formatter = build_frame_formatter(opts, &mut source_provider);
+
+    unwinder.for_each_thread_stack(|tid, stack, status| {
+        rendered_threads.push(RenderedThread {
+            thread_id: NativeThreadId::new(tid),
+            status,
+            frames: render_native_only_stack(&mut formatter, stack, filter_runtime),
+        });
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
+fn render_native_only_stack(
+    formatter: &mut FrameFormatter<'_>,
+    stack: &FrameList,
+    filter_runtime: bool,
+) -> Vec<String> {
+    let mut visible = stack
+        .iter_all()
+        .filter(|frame| frame.is_native())
+        .filter(|frame| !FrameFormatter::should_skip_frame_ref_with_filter(frame, filter_runtime))
+        .peekable();
+    let mut rendered = Vec::with_capacity(stack.len());
+    while let Some(frame) = visible.next() {
+        let is_last = visible.peek().is_none();
+        rendered.push(formatter.format_frame_ref(rendered.len(), &frame, is_last));
+    }
+    rendered
+}
+
+fn print_results(result: &[chronon::InterpreterResult], source_desc: &str, opts: &DumpOptions) {
+    print_dump_header(source_desc);
+
+    let filter_runtime = should_filter_runtime(opts);
+    let mut source_provider = SourceProvider::new();
+    let mut formatter = build_frame_formatter(opts, &mut source_provider);
 
     for interp in result {
         print_interpreter_header(interp.interpreter_id);
@@ -200,25 +392,23 @@ fn print_results(result: &[chronon::InterpreterResult], source_desc: &str, opts:
             if thread.stack.is_empty() {
                 print_no_frames();
             } else {
-                let visible_indices: Vec<usize> = thread
+                let visible_frame_count = thread
                     .stack
                     .iter()
-                    .enumerate()
-                    .filter(|(_, frame)| {
+                    .filter(|frame| {
                         !FrameFormatter::should_skip_frame_with_filter(frame, filter_runtime)
                     })
-                    .map(|(idx, _)| idx)
-                    .collect();
+                    .count();
 
-                if visible_indices.is_empty() {
+                if visible_frame_count == 0 {
                     print_no_frames();
                 } else {
                     let mut rendered_index = 0usize;
-                    let mut next_visible_idx = 0usize;
+                    let mut remaining_visible = visible_frame_count;
                     let mut python_locals_index = 0usize;
                     let all_python_locals = thread.python_frame_locals.as_ref();
 
-                    for (frame_idx, frame) in thread.stack.iter().enumerate() {
+                    for frame in thread.stack.iter() {
                         let mut locals_for_frame = None;
                         if let Some(py_frame) = frame.as_python() {
                             if !py_frame.is_synthetic() {
@@ -228,13 +418,12 @@ fn print_results(result: &[chronon::InterpreterResult], source_desc: &str, opts:
                             }
                         }
 
-                        let is_visible =
-                            visible_indices.get(next_visible_idx).copied() == Some(frame_idx);
-                        if !is_visible {
+                        if FrameFormatter::should_skip_frame_with_filter(&frame, filter_runtime) {
                             continue;
                         }
 
-                        let is_last = next_visible_idx + 1 == visible_indices.len();
+                        remaining_visible -= 1;
+                        let is_last = remaining_visible == 0;
                         println!(
                             "{}",
                             formatter.format_stack_frame(rendered_index, &frame, is_last)
@@ -248,13 +437,30 @@ fn print_results(result: &[chronon::InterpreterResult], source_desc: &str, opts:
                         }
 
                         rendered_index += 1;
-                        next_visible_idx += 1;
                     }
                 }
             }
 
             if let Some(ref reason) = thread.incomplete_reason {
                 print_incomplete_warning(reason);
+            }
+        }
+    }
+
+    println!();
+}
+
+fn print_native_only_results(threads: &[RenderedThread], source_desc: &str) {
+    print_dump_header(source_desc);
+
+    for thread in threads {
+        print_thread_header(thread.thread_id, thread.status);
+
+        if thread.frames.is_empty() {
+            print_no_frames();
+        } else {
+            for frame in &thread.frames {
+                println!("{frame}");
             }
         }
     }
