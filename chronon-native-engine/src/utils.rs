@@ -1,6 +1,6 @@
 //! Shared native helpers.
 
-pub use chronon_python_engine::is_python_module;
+pub use chronon_process::startup::is_python_module;
 
 /// Extract a filename from a path, falling back to the full path.
 #[inline]

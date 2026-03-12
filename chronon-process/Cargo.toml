@@ -15,7 +15,6 @@ workspace = true
 [dependencies]
 libc = "0.2"
 nix = { version = "0.29", features = ["process", "fs", "mman", "uio"] }
-thiserror = "1.0"
 memmap2 = "0.9"
 goblin = "0.9"
 bytemuck = { version = "1.14", features = ["derive"] }

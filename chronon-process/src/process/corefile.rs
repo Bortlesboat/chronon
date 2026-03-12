@@ -340,29 +340,7 @@ impl CoreFileProcess {
             }
         }
 
-        process.python_binary_path = process
-            .shared_libs
-            .iter()
-            .find(|lib| {
-                lib.path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.contains("python") && !n.contains(".so"))
-            })
-            .map(|lib| lib.path.clone());
-
-        if process.python_binary_path.is_none() {
-            process.python_binary_path = process
-                .shared_libs
-                .iter()
-                .find(|lib| {
-                    lib.path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.contains("libpython"))
-                })
-                .map(|lib| lib.path.clone());
-        }
+        process.python_binary_path = process.find_python_library().map(|lib| lib.path.clone());
 
         Ok(process)
     }
@@ -938,13 +916,21 @@ impl CoreFileProcess {
         Ok(())
     }
 
-    pub fn find_library(&self, pattern: &str) -> Option<&SharedLibrary> {
-        self.shared_libs.iter().find(|lib| {
-            lib.path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.contains(pattern))
-        })
+    /// Find the Python runtime library or executable among the shared libs.
+    ///
+    /// Looks for `libpython<version>.so` first, then falls back to a
+    /// `python<version>` executable name.
+    pub fn find_python_library(&self) -> Option<&SharedLibrary> {
+        let find_by = |pred: fn(&str) -> bool| {
+            self.shared_libs.iter().find(move |lib| {
+                lib.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(pred)
+            })
+        };
+        find_by(crate::startup::lib_name_matches_libpython)
+            .or_else(|| find_by(crate::startup::is_python_executable_name))
     }
 
     /// Parse thread states from `NT_PRSTATUS` notes in the core file.

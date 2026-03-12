@@ -9,7 +9,12 @@ use mach2::message::mach_msg_type_number_t;
 use mach2::port::{mach_port_t, MACH_PORT_NULL};
 use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_read_overwrite;
+use mach2::vm_region::{vm_region_basic_info_data_64_t, VM_REGION_BASIC_INFO_64};
 use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t, vm_offset_t};
+use std::ffi::CStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 // FFI declaration for mach_vm_write
 extern "C" {
@@ -25,15 +30,213 @@ use std::os::raw::c_int;
 // FFI declarations for task_for_pid
 extern "C" {
     fn task_for_pid(target_tport: mach_port_t, pid: c_int, task: *mut task_t) -> i32;
+    fn proc_pidpath(pid: c_int, buffer: *mut std::ffi::c_void, buffersize: u32) -> c_int;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidAccess {
+    Exists,
+    NotFound,
+}
+
+#[inline]
+fn classify_pid_access(pid: i32) -> PidAccess {
+    if pid <= 0 {
+        return PidAccess::NotFound;
+    }
+
+    // SAFETY: `kill(pid, 0)` probes process existence/permission and does not
+    // actually send a signal.
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        return PidAccess::Exists;
+    }
+
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => PidAccess::NotFound,
+        // EPERM means the process exists but we lack permission.
+        Some(libc::EPERM) => PidAccess::Exists,
+        _ => PidAccess::Exists,
+    }
+}
+
+/// Check whether a process exists without allocating.
+#[must_use]
+pub fn process_exists(pid: i32) -> bool {
+    classify_pid_access(pid) == PidAccess::Exists
+}
+
+/// Resolve the executable path for a process ID via `proc_pidpath`.
+#[must_use]
+pub fn executable_path(pid: i32) -> Option<PathBuf> {
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buf` is a valid writable buffer with length `buf.len()`,
+    // and `proc_pidpath` writes at most `buffersize` bytes.
+    let len = unsafe {
+        proc_pidpath(
+            pid as c_int,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            buf.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+
+    let cstr = CStr::from_bytes_until_nul(&buf).ok()?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(cstr.to_bytes())))
+}
+
+/// RAII wrapper for a Mach port send right.
+///
+/// Deallocates the port via `mach_port_deallocate` on drop.
+#[derive(Debug)]
+pub struct OwnedMachPort(mach_port_t);
+
+impl Drop for OwnedMachPort {
+    fn drop(&mut self) {
+        if self.0 != MACH_PORT_NULL {
+            unsafe {
+                mach2::mach_port::mach_port_deallocate(mach_task_self(), self.0);
+            }
+        }
+    }
+}
+
+impl OwnedMachPort {
+    #[must_use]
+    pub fn raw(&self) -> mach_port_t {
+        self.0
+    }
+}
+
+/// Obtain a Mach task port for a process ID.
+///
+/// Returns an [`OwnedMachPort`] that deallocates on drop.
+///
+/// # Errors
+/// Returns:
+/// - [`Error::ProcessNotFound`] if the PID does not exist
+/// - [`Error::PermissionDenied`] if the process exists but `task_for_pid` fails
+pub fn get_task_for_pid(pid: i32) -> Result<OwnedMachPort> {
+    if classify_pid_access(pid) == PidAccess::NotFound {
+        return Err(Error::ProcessNotFound(format!("pid {pid}")));
+    }
+
+    let mut task: task_t = MACH_PORT_NULL;
+    let result = unsafe { task_for_pid(mach_task_self(), pid as c_int, &raw mut task) };
+    if result != KERN_SUCCESS || task == MACH_PORT_NULL {
+        return Err(match classify_pid_access(pid) {
+            PidAccess::NotFound => Error::ProcessNotFound(format!("pid {pid}")),
+            PidAccess::Exists => Error::PermissionDenied(format!("pid {pid}")),
+        });
+    }
+    Ok(OwnedMachPort(task))
+}
+
+/// Information about a single memory-mapped region in a target process.
+pub struct MappedRegion<'a> {
+    /// Full path of the mapped file.
+    pub path: &'a str,
+    /// Base address of the region.
+    pub address: u64,
+    /// Region protection flags (from `vm_region_basic_info_data_64_t`).
+    protection: i32,
+}
+
+impl MappedRegion<'_> {
+    #[must_use]
+    pub fn filename(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(self.path)
+    }
+
+    /// Whether this region has read permission.
+    #[must_use]
+    pub fn is_readable(&self) -> bool {
+        (self.protection & mach2::vm_prot::VM_PROT_READ) != 0
+    }
+
+    /// Whether this region has execute permission.
+    #[must_use]
+    pub fn is_executable(&self) -> bool {
+        (self.protection & mach2::vm_prot::VM_PROT_EXECUTE) != 0
+    }
+}
+
+/// Enumerate memory-mapped file regions of a process.
+///
+/// Uses `mach_vm_region` + `proc_regionfilename` to iterate regions.
+/// Calls `f` for each region that has a mapped file. Returns `Break(T)` if the
+/// callback breaks early, or `Continue(())` if all regions were visited.
+pub fn for_each_mapped_region<T>(
+    pid: i32,
+    task: &OwnedMachPort,
+    mut f: impl FnMut(&MappedRegion<'_>) -> std::ops::ControlFlow<T>,
+) -> std::ops::ControlFlow<T> {
+    use mach2::vm::mach_vm_region;
+
+    let mut address: u64 = 0;
+    let mut path_buf = [0u8; libc::MAXPATHLEN as usize + 1];
+
+    loop {
+        let mut size: u64 = 0;
+        let mut count = vm_region_basic_info_data_64_t::count();
+        // SAFETY: vm_region_basic_info_data_64_t is repr(C) with primitive types.
+        // Zero-initialization is valid; mach_vm_region will overwrite it.
+        let mut region_info: vm_region_basic_info_data_64_t = unsafe { std::mem::zeroed() };
+        let mut object_name: u32 = 0;
+
+        let kr = unsafe {
+            mach_vm_region(
+                task.raw(),
+                &raw mut address,
+                &raw mut size,
+                VM_REGION_BASIC_INFO_64,
+                (&raw mut region_info).cast::<i32>(),
+                &raw mut count,
+                &raw mut object_name,
+            )
+        };
+
+        if kr != KERN_SUCCESS || size == 0 {
+            break;
+        }
+
+        let path_len = unsafe {
+            libc::proc_regionfilename(
+                pid,
+                address,
+                path_buf.as_mut_ptr().cast::<libc::c_void>(),
+                libc::MAXPATHLEN as u32,
+            )
+        };
+
+        if path_len > 0 {
+            let path_bytes = &path_buf[..path_len as usize];
+            let path_str = std::str::from_utf8(path_bytes).unwrap_or("");
+            if !path_str.is_empty() {
+                let region = MappedRegion {
+                    path: path_str,
+                    address,
+                    protection: region_info.protection,
+                };
+                f(&region)?;
+            }
+        }
+
+        address += size;
+    }
+
+    std::ops::ControlFlow::Continue(())
 }
 
 /// A handle to a macOS process for memory reading.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct MacOSProcess {
     /// Target process ID.
     pid: i32,
     /// Mach task port for the target process.
-    task: task_t,
+    task: Arc<OwnedMachPort>,
 }
 
 impl MacOSProcess {
@@ -46,32 +249,30 @@ impl MacOSProcess {
     /// Returns `PermissionDenied` if `task_for_pid` fails, or `ProcessNotFound`
     /// if the resulting task port is null.
     pub fn new(pid: i32) -> Result<Self> {
-        let mut task: task_t = MACH_PORT_NULL;
-
-        let result = unsafe { task_for_pid(mach_task_self(), pid as c_int, &raw mut task) };
-
-        if result != KERN_SUCCESS {
-            return Err(Error::PermissionDenied(format!("pid {pid}")));
-        }
-
-        if task == MACH_PORT_NULL {
-            return Err(Error::ProcessNotFound(format!("pid {pid}")));
-        }
-
-        Ok(Self { pid, task })
+        let task = get_task_for_pid(pid)?;
+        Ok(Self {
+            pid,
+            task: Arc::new(task),
+        })
     }
 
     /// Get the Mach task port.
     #[must_use]
     pub fn task(&self) -> task_t {
-        self.task
+        self.task.raw()
+    }
+
+    /// Get a shared reference to the owned Mach task port.
+    #[must_use]
+    pub fn task_port(&self) -> &Arc<OwnedMachPort> {
+        &self.task
     }
 
     /// Write memory directly using `mach_vm_write`.
     fn write_direct(&self, addr: usize, data: &[u8]) -> Result<()> {
         let kr = unsafe {
             mach_vm_write(
-                self.task,
+                self.task.raw(),
                 addr as mach_vm_address_t,
                 data.as_ptr() as vm_offset_t,
                 // Buffer length fits in mach_msg_type_number_t (u32)
@@ -110,7 +311,7 @@ impl ProcessMemory for MacOSProcess {
 
         let kr = unsafe {
             mach_vm_read_overwrite(
-                self.task,
+                self.task.raw(),
                 addr_usize as mach_vm_address_t,
                 buf.len() as mach_vm_size_t,
                 buf.as_mut_ptr() as mach_vm_address_t,
@@ -164,7 +365,7 @@ impl ProcessMemory for MacOSProcess {
     }
 
     fn task(&self) -> mach2::mach_types::task_t {
-        self.task
+        self.task.raw()
     }
 }
 
@@ -186,7 +387,7 @@ mod tests {
         // Just verify we get a reasonable error if we don't have permission
         if result.is_err() {
             match result.unwrap_err() {
-                Error::PermissionDenied { .. } => {}
+                Error::PermissionDenied(_) => {}
                 e => panic!("Unexpected error: {:?}", e),
             }
         }
@@ -196,6 +397,10 @@ mod tests {
     fn test_macos_process_invalid_pid() {
         // Test with clearly invalid PID
         let result = MacOSProcess::new(-1);
-        assert!(result.is_err(), "Should fail for invalid PID");
+        assert!(
+            matches!(result, Err(Error::ProcessNotFound(_))),
+            "invalid pid should map to ProcessNotFound, got: {:?}",
+            result
+        );
     }
 }

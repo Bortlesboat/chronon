@@ -38,7 +38,7 @@ pub fn get_py_runtime_address(pid: i32) -> Result<usize> {
                 "get_py_runtime_address: Trying candidate '{}'",
                 candidate
             );
-            let address = search_process_maps_macos(pid, task, "PyRuntime", candidate)?;
+            let address = search_process_maps_macos(pid, &task, "PyRuntime", candidate)?;
             if address != 0 {
                 debug_log!(
                     "PyRuntime found",
@@ -79,8 +79,7 @@ pub fn get_py_runtime_address_from_core(
 
     // Try libpython first (shared library builds), then python executable (static builds)
     let python_lib = core
-        .find_library("libpython")
-        .or_else(|| core.find_library("python"))
+        .find_python_library()
         .ok_or_else(|| Error::NotPython("Python binary not found in core file link_map".into()))?;
 
     let python_path = &python_lib.path;
@@ -117,11 +116,9 @@ pub fn get_py_runtime_address_from_core(
         .section_headers
         .iter()
         .find(|s| {
-            if let Some(name) = elf.shdr_strtab.get_at(s.sh_name) {
-                name == "PyRuntime" || name == ".PyRuntime"
-            } else {
-                false
-            }
+            elf.shdr_strtab
+                .get_at(s.sh_name)
+                .is_some_and(chronon_process::startup::is_pyruntime_section_name)
         })
         .ok_or_else(|| Error::NotPython("PyRuntime section not found in Python binary".into()))?;
 
@@ -333,144 +330,74 @@ pub fn find_section_in_elf(
 }
 
 #[cfg(target_os = "macos")]
-fn pid_to_task(pid: i32) -> Result<u32> {
-    use mach2::kern_return::KERN_SUCCESS;
-    use mach2::port::mach_port_t;
-    use mach2::traps::{mach_task_self, task_for_pid};
-
-    let mut task: mach_port_t = 0;
-    // SAFETY: task_for_pid is a Mach system call that:
-    // - Takes our own task port (mach_task_self() is always valid)
-    // - Takes a valid PID (verified by caller)
-    // - Writes to a valid mutable pointer (&mut task)
-    // The kernel validates permissions and returns an error code if unauthorized.
-    let result = unsafe { task_for_pid(mach_task_self(), pid, &raw mut task) };
-    if result != KERN_SUCCESS {
-        return Err(Error::PermissionDenied(format!(
-            "Cannot get task port for PID {pid} (kern_return_t: {result}). \
+fn pid_to_task(pid: i32) -> Result<chronon_process::process::macos::OwnedMachPort> {
+    chronon_process::process::macos::get_task_for_pid(pid).map_err(|e| match e {
+        Error::ProcessNotFound(_) => e,
+        _ => Error::PermissionDenied(format!(
+            "Cannot get task port for PID {pid}. \
              This typically requires running as root or having the \
              'com.apple.system-task-ports' entitlement."
-        )));
-    }
-    Ok(task)
+        )),
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn search_process_maps_macos(pid: i32, task: u32, secname: &str, substr: &str) -> Result<usize> {
-    use libc::{proc_regionfilename, MAXPATHLEN};
+fn search_process_maps_macos(
+    pid: i32,
+    task: &chronon_process::process::macos::OwnedMachPort,
+    secname: &str,
+    substr: &str,
+) -> Result<usize> {
     use mach2::kern_return::KERN_SUCCESS;
     use mach2::vm::mach_vm_read_overwrite;
-    use mach2::vm::mach_vm_region;
-    use mach2::vm_prot::VM_PROT_READ;
-    use mach2::vm_region::vm_region_basic_info_data_64_t;
     use mach2::vm_types::mach_vm_size_t;
+    use std::ops::ControlFlow;
 
-    const VM_REGION_BASIC_INFO_64: i32 = 9;
+    let result = chronon_process::process::macos::for_each_mapped_region(pid, task, |region| {
+        if !region.is_readable() || !region.is_executable() {
+            return ControlFlow::Continue(());
+        }
 
-    let mut address: u64 = 0;
-    let mut size: u64 = 0;
-    // Struct size fits in u32 as required by Mach API
-    let mut count: u32 = std::mem::size_of::<vm_region_basic_info_data_64_t>() as u32;
-    // SAFETY: vm_region_basic_info_data_64_t is a repr(C) struct of primitive types.
-    // Zero-initialization is valid, and mach_vm_region will overwrite it.
-    let mut region_info: vm_region_basic_info_data_64_t = unsafe { std::mem::zeroed() };
-    let mut object_name: u32 = 0;
-    let mut map_filename = vec![0u8; MAXPATHLEN as usize + 1];
+        if !region.filename().starts_with(substr) {
+            return ControlFlow::Continue(());
+        }
 
-    loop {
-        // SAFETY: mach_vm_region is a Mach system call that:
-        // - task is a valid task port obtained from task_for_pid
-        // - address/size are valid mutable pointers for output
-        // - region_info points to a zeroed vm_region_basic_info_data_64_t
-        // - count is initialized to the struct size
-        // - object_name is a valid mutable pointer for output
+        // Validate this region is the actual Mach-O __TEXT base by checking
+        // for the MH_MAGIC_64 header. On macOS arm64, dyld may create small
+        // branch island/stub pages associated with a library that are NOT the
+        // __TEXT segment. Using a stub address as the ASLR base corrupts the
+        // slide computation and produces wrong section addresses.
+        let mut magic_bytes = [0u8; 4];
+        let mut read_size: mach_vm_size_t = 0;
         let kr = unsafe {
-            mach_vm_region(
-                task,
-                &raw mut address,
-                &raw mut size,
-                VM_REGION_BASIC_INFO_64,
-                (&raw mut region_info).cast::<i32>(),
-                &raw mut count,
-                &raw mut object_name,
+            mach_vm_read_overwrite(
+                task.raw(),
+                region.address,
+                4,
+                magic_bytes.as_mut_ptr() as u64,
+                &raw mut read_size,
             )
         };
-
-        if kr != KERN_SUCCESS {
-            break;
+        let magic = u32::from_le_bytes(magic_bytes);
+        let is_macho_header = kr == KERN_SUCCESS
+            && read_size == 4
+            && (magic == goblin::mach::header::MH_MAGIC_64
+                || magic == goblin::mach::header::MH_MAGIC);
+        if !is_macho_header {
+            return ControlFlow::Continue(());
         }
 
-        // Skip non-readable regions
-        if (region_info.protection & VM_PROT_READ) == 0 {
-            address += size;
-            continue;
+        match search_macho_file(secname, Path::new(region.path), region.address as usize) {
+            Ok(result) if result != 0 => ControlFlow::Break(Ok(result)),
+            Ok(_) => ControlFlow::Continue(()),
+            Err(e) => ControlFlow::Break(Err(e)),
         }
+    });
 
-        // SAFETY: proc_regionfilename is a macOS system call that:
-        // - pid is a valid process ID
-        // - address is a valid memory address within the process
-        // - map_filename is a valid buffer of MAXPATHLEN+1 bytes
-        // - MAXPATHLEN is the correct buffer size limit
-        let path_len = unsafe {
-            proc_regionfilename(
-                pid,
-                address,
-                map_filename.as_mut_ptr().cast::<libc::c_void>(),
-                MAXPATHLEN as u32,
-            )
-        };
-
-        if path_len <= 0 {
-            address += size;
-            continue;
-        }
-        let path_str = String::from_utf8_lossy(&map_filename[..path_len as usize]);
-        let filename = path_str.rsplit('/').next().unwrap_or(&path_str);
-
-        if filename.starts_with(substr) {
-            // Validate this region is the actual Mach-O __TEXT base by checking
-            // for the MH_MAGIC_64 header. On macOS arm64, dyld may create small
-            // branch island/stub pages associated with a library that are NOT the
-            // __TEXT segment. Using a stub address as the ASLR base corrupts the
-            // slide computation and produces wrong section addresses.
-            let mut magic_bytes = [0u8; 4];
-            let mut read_size: mach_vm_size_t = 0;
-            // SAFETY: mach_vm_read_overwrite reads from the target process into
-            // our buffer. task is a valid Mach task port, address is a valid
-            // readable address in the target, and magic_bytes is a valid 4-byte buffer.
-            let kr = unsafe {
-                mach_vm_read_overwrite(
-                    task,
-                    address,
-                    4,
-                    magic_bytes.as_mut_ptr() as u64,
-                    &raw mut read_size,
-                )
-            };
-
-            let magic = u32::from_le_bytes(magic_bytes);
-            let is_macho_header = kr == KERN_SUCCESS
-                && read_size == 4
-                && (magic == goblin::mach::header::MH_MAGIC_64
-                    || magic == goblin::mach::header::MH_MAGIC);
-
-            if !is_macho_header {
-                address += size;
-                continue;
-            }
-
-            // 64-bit platform: u64 address fits in usize
-            let result =
-                search_macho_file(secname, Path::new(path_str.as_ref()), address as usize)?;
-            if result != 0 {
-                return Ok(result);
-            }
-        }
-
-        address += size;
+    match result {
+        ControlFlow::Break(r) => r,
+        ControlFlow::Continue(()) => Ok(0),
     }
-
-    Ok(0)
 }
 
 #[cfg(target_os = "macos")]

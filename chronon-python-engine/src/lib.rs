@@ -181,13 +181,7 @@ pub fn is_python_process(pid: libc::pid_t) -> bool {
     matches!(runtime::search::get_py_runtime_address(pid), Ok(addr) if addr != 0)
 }
 
-/// Check if a module name indicates a Python runtime module.
-#[inline]
-#[must_use]
-pub fn is_python_module(name: &str) -> bool {
-    let name_lower = name.to_lowercase();
-    name_lower.contains("python") || name_lower.contains("libpython")
-}
+pub use chronon_process::startup::is_python_module;
 
 #[macro_export]
 macro_rules! debug_log {
@@ -212,26 +206,5 @@ mod tests {
         // WHEN / THEN
         assert!(is_prerelease_version(alpha_version));
         assert!(!is_prerelease_version(final_version));
-    }
-
-    #[test]
-    fn test_is_python_module() {
-        // GIVEN
-        let python_modules = ["libpython3.13.so", "python3.13", "Python3.dll"];
-        let non_python_modules = ["libstdc++.so", "libc.so.6"];
-
-        // WHEN / THEN
-        for name in python_modules {
-            assert!(
-                is_python_module(name),
-                "{name} should be detected as Python"
-            );
-        }
-        for name in non_python_modules {
-            assert!(
-                !is_python_module(name),
-                "{name} should not be detected as Python"
-            );
-        }
     }
 }

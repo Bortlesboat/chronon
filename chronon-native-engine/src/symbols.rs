@@ -57,60 +57,6 @@ fn is_eval_frame(func_name: &str) -> bool {
     func_name.starts_with("_TAIL_CALL_") && func_name.contains(".llvm.")
 }
 
-#[inline]
-fn strip_ascii_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = value.get(..prefix.len())?;
-    if head.eq_ignore_ascii_case(prefix) {
-        value.get(prefix.len()..)
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn is_dotted_numeric(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-}
-
-#[inline]
-fn is_python_executable_name(basename: &str) -> bool {
-    match strip_ascii_prefix(basename, "python") {
-        Some(rest) => rest.is_empty() || is_dotted_numeric(rest),
-        None => false,
-    }
-}
-
-#[inline]
-fn is_libpython_runtime_name(basename: &str) -> bool {
-    let Some(rest) = strip_ascii_prefix(basename, "libpython") else {
-        return false;
-    };
-    let lower = rest.to_ascii_lowercase();
-
-    // libpython<version>.so or libpython<version>.so.<abi>
-    if let Some(pos) = lower.find(".so") {
-        let version = &rest[..pos];
-        let tail = &rest[pos + 3..];
-        if is_dotted_numeric(version) && (tail.is_empty() || tail.starts_with('.')) {
-            return true;
-        }
-    }
-
-    // libpython<version>.dylib
-    if let Some(pos) = lower.find(".dylib") {
-        let version = &rest[..pos];
-        let tail = &rest[pos + ".dylib".len()..];
-        if is_dotted_numeric(version) && tail.is_empty() {
-            return true;
-        }
-    }
-
-    false
-}
-
 /// Check if a module path is the Python runtime itself (the `python` binary or
 /// `libpythonX.Y.so`), as opposed to extension modules and third-party libs.
 #[inline]
@@ -120,7 +66,7 @@ fn is_python_runtime_module(module_path: &str) -> bool {
         .and_then(|name| name.to_str())
         .unwrap_or(module_path);
 
-    is_python_executable_name(basename) || is_libpython_runtime_name(basename)
+    chronon_process::startup::is_python_module(basename)
 }
 
 /// Resolver that uses a separate debug file (from debuginfod) for symbol lookup.

@@ -64,6 +64,8 @@ pub struct NativeOnlyUnwinder {
     skip_non_matching_threads: bool,
     capture: MacOSLiveCapture,
     controller: ProcessController,
+    /// Keep the Mach task port alive for the lifetime of the unwinder.
+    _task_port: std::sync::Arc<chronon_process::process::macos::OwnedMachPort>,
 }
 
 #[cfg(target_os = "linux")]
@@ -249,7 +251,11 @@ impl NativeOnlyUnwinder {
 impl NativeOnlyUnwinder {
     pub fn new(pid: i32, mode: ProfilingMode) -> Result<Self> {
         let process = chronon::attach(pid)?;
-        let task = process.task();
+        let task_port = process
+            .task_port()
+            .expect("attach() returns a real process")
+            .clone();
+        let task = task_port.raw();
         let config = NativeConfig::default();
         let native_unwinder = NativeUnwinder::new(pid, task, config)?;
         let capture = MacOSLiveCapture::new(task, chronon::DEFAULT_NATIVE_STACK_SIZE);
@@ -264,6 +270,7 @@ impl NativeOnlyUnwinder {
             skip_non_matching_threads: !matches!(mode, ProfilingMode::All),
             capture,
             controller,
+            _task_port: task_port,
         })
     }
 

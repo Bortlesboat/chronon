@@ -194,114 +194,14 @@ fn resolve_executable(name: &str) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Check if an ELF binary on disk contains a `PyRuntime` section, indicating
-/// it is (or embeds) a Python interpreter. Also checks dynamic dependencies
-/// for `libpython` to handle dynamically-linked Python.
-///
-/// This is a static check on the file — no running process needed.
 #[cfg(target_os = "linux")]
-fn binary_has_py_runtime(path: &Path) -> bool {
-    use goblin::Object;
-    use memmap2::Mmap;
-
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-
-    // SAFETY: We memory-map a binary we just opened for read-only inspection.
-    // We assume the file is not modified or deleted while mapped; this is
-    // reasonable for executables on disk during a profiling session.
-    let Ok(mmap) = (unsafe { Mmap::map(&file) }) else {
-        return false;
-    };
-
-    let Ok(object) = Object::parse(&mmap) else {
-        return false;
-    };
-
-    match object {
-        Object::Elf(elf) => {
-            // Check for PyRuntime section (statically-linked Python)
-            for section in &elf.section_headers {
-                if let Some(name) = elf.shdr_strtab.get_at(section.sh_name) {
-                    let name = name.strip_prefix('.').unwrap_or(name);
-                    if name == "PyRuntime" {
-                        return true;
-                    }
-                }
-            }
-
-            // Check dynamic dependencies for libpython (dynamically-linked Python)
-            for lib in &elf.libraries {
-                if lib.to_lowercase().contains("python") {
-                    return true;
-                }
-            }
-
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Check if a Mach-O binary contains a `PyRuntime` section or links against
-/// libpython.
-#[cfg(target_os = "macos")]
-fn check_macho_for_python(macho: &goblin::mach::MachO) -> bool {
-    // Check for PyRuntime section
-    for segment in &macho.segments {
-        if let Ok(sections) = segment.sections() {
-            for (section, _) in sections {
-                if let Ok(name) = section.name() {
-                    if name == "PyRuntime" {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-
-    // Check dynamic dependencies for libpython
-    for lib in &macho.libs {
-        if lib.to_lowercase().contains("python") {
-            return true;
-        }
-    }
-
-    false
+fn binary_has_python_marker(path: &Path) -> bool {
+    chronon_process::startup::linux::file_is_python_binary(path)
 }
 
 #[cfg(target_os = "macos")]
-fn binary_has_py_runtime(path: &Path) -> bool {
-    use goblin::Object;
-    use memmap2::Mmap;
-
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-
-    // SAFETY: We memory-map a binary we just opened for read-only inspection.
-    // We assume the file is not modified or deleted while mapped; this is
-    // reasonable for executables on disk during a profiling session.
-    let Ok(mmap) = (unsafe { Mmap::map(&file) }) else {
-        return false;
-    };
-
-    let Ok(object) = Object::parse(&mmap) else {
-        return false;
-    };
-
-    match object {
-        Object::Mach(goblin::mach::Mach::Binary(macho)) => check_macho_for_python(&macho),
-        Object::Mach(goblin::mach::Mach::Fat(fat)) => (0..fat.narches).any(|i| {
-            fat.get(i).is_ok_and(|arch| {
-                matches!(arch,
-                    goblin::mach::SingleArch::MachO(ref macho) if check_macho_for_python(macho)
-                )
-            })
-        }),
-        _ => false,
-    }
+fn binary_has_python_marker(path: &Path) -> bool {
+    chronon_process::startup::macos::file_is_python_binary(path)
 }
 
 /// Maximum time to wait for Python debug offsets to become available after spawn.
@@ -681,7 +581,7 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
     let python_hint = if config.opts.profiling.native_only {
         false
     } else {
-        resolve_executable(&executable).is_some_and(|p| binary_has_py_runtime(&p))
+        resolve_executable(&executable).is_some_and(|p| binary_has_python_marker(&p))
     };
 
     let display_cmd = if args.is_empty() {
@@ -1011,11 +911,7 @@ fn is_process_gone(pid: i32, _child: &mut Option<&mut Child>, proc_seen: &mut bo
 
     #[cfg(target_os = "macos")]
     {
-        extern "C" {
-            fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_char, buffersize: u32) -> i32;
-        }
-        let mut buf = [0u8; 4096];
-        let ok = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) > 0 };
+        let ok = chronon_process::process::macos::process_exists(pid);
         if ok {
             *proc_seen = true;
             false

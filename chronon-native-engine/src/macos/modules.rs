@@ -20,7 +20,6 @@ use mach2::vm::mach_vm_read_overwrite;
 use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
 use memmap2::Mmap;
 use std::collections::HashMap;
-use std::ffi::CStr;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -28,34 +27,6 @@ use std::sync::Arc;
 
 /// `TASK_DYLD_INFO_COUNT` - size of `task_dyld_info` in 32-bit words
 const TASK_DYLD_INFO_COUNT: mach_msg_type_number_t = 5;
-
-/// Maximum path length for `proc_pidpath`
-const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
-
-extern "C" {
-    fn proc_pidpath(pid: i32, buffer: *mut libc::c_char, buffersize: u32) -> i32;
-}
-
-/// Get the executable path for a process using `proc_pidpath`.
-fn get_executable_path(pid: i32) -> Option<PathBuf> {
-    let mut buffer = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
-    // Buffer length fits in u32 (PROC_PIDPATHINFO_MAXSIZE is small)
-    let ret = unsafe {
-        proc_pidpath(
-            pid,
-            buffer.as_mut_ptr().cast::<libc::c_char>(),
-            buffer.len() as u32,
-        )
-    };
-
-    if ret > 0 {
-        // ret is the length of the path
-        let path = unsafe { CStr::from_ptr(buffer.as_ptr().cast::<libc::c_char>()) };
-        path.to_str().ok().map(PathBuf::from)
-    } else {
-        None
-    }
-}
 
 /// `task_dyld_info` structure
 #[repr(C)]
@@ -496,7 +467,7 @@ impl DyldModuleManager {
                             "dyld image 0: path read failed ({}), using proc_pidpath fallback",
                             e
                         );
-                        get_executable_path(self.pid)
+                        chronon_process::process::macos::executable_path(self.pid)
                     } else {
                         tracing::trace!(
                             name: "Mach-O text segment",
@@ -800,7 +771,7 @@ mod tests {
         // Test getting our own executable path
         // process::id() returns u32 but Unix PIDs are i32; safe for valid PIDs
         let pid = std::process::id() as i32;
-        let path = get_executable_path(pid);
+        let path = chronon_process::process::macos::executable_path(pid);
 
         // Should succeed for our own process
         assert!(path.is_some(), "Should get executable path for self");
@@ -812,7 +783,7 @@ mod tests {
     #[test]
     fn test_get_executable_path_invalid_pid() {
         // Test with invalid PID
-        let path = get_executable_path(-1);
+        let path = chronon_process::process::macos::executable_path(-1);
         assert!(path.is_none(), "Invalid PID should return None");
     }
 

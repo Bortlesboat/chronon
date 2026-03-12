@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn collapsed_stack_does_not_start_with_separator_when_initial_frames_are_skipped() {
-        let frames = vec![
+        let frames = [
             ResolvedFrameForHeatmap {
                 file_idx: 99,
                 function_idx: 0,

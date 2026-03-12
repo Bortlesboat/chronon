@@ -314,6 +314,17 @@ impl Process {
             Process::Mock(_) => 0, // Mock doesn't have a real task port
         }
     }
+
+    /// Get a shared reference to the owned Mach task port (macOS only).
+    ///
+    /// Returns `None` for mock processes.
+    #[cfg(target_os = "macos")]
+    pub fn task_port(&self) -> Option<&std::sync::Arc<macos::OwnedMachPort>> {
+        match self {
+            Process::MacOS(p) => Some(p.task_port()),
+            Process::Mock(_) => None,
+        }
+    }
 }
 
 /// Create a process handle for the given PID.

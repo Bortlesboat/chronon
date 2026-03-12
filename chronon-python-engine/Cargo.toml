@@ -14,14 +14,12 @@ workspace = true
 
 [dependencies]
 chronon-process = { path = "../chronon-process" }
-chronon-suspend = { path = "../chronon-suspend" }
 bytemuck = { version = "1.14", features = ["derive"] }
 libc = "0.2"
 goblin = "0.9"
 memmap2 = "0.9"
 memchr = "2.7"
 tracing = "0.1"
-thiserror = "1.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"

@@ -120,6 +120,7 @@ pub mod capture;
 pub mod children;
 pub mod elf;
 pub mod process;
+pub mod startup;
 pub mod types;
 
 pub use capture::{CapturedState, StackAccess, ThreadCapture};
