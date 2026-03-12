@@ -22,13 +22,22 @@ cargo build --release
 
 The binary will be available at `target/release/chronon`.
 
+On macOS, attaching to another live process via `task_for_pid` requires either
+running as root or a binary signed with the debugger entitlement. For a local
+development build, you can ad-hoc sign `chronon` like this:
+
+```bash
+./scripts/codesign_macos_debugger.sh
+./scripts/codesign_macos_debugger.sh ./target/debug/chronon
+```
+
 ## Build Features
 
 Chronon uses Cargo feature flags to control optional functionality. All features below are enabled by default:
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `native` | Yes | Native stack unwinding via framehop/blazesym for hybrid Python + C traces |
+| `native` | Yes | Native stack unwinding via framehop/wholesym for hybrid Python + C traces |
 | `compression` | Yes | Binary format compression via zstd |
 | `debuginfod` | Yes | Fetch debug symbols from debuginfod servers (Linux only) |
 | `self-trace` | No | Emit Perfetto-compatible self-traces of chronon's sampling phases |

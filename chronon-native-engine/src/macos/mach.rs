@@ -8,6 +8,7 @@
 //! only performs read operations on stopped threads.
 
 use super::check_kern_return;
+use super::remote_memory::ForeignMemory;
 use crate::error::{Error, Result};
 use crate::CapturedThreadState;
 #[cfg(target_arch = "aarch64")]
@@ -16,7 +17,6 @@ use chronon_process::CapturedRegs;
 #[cfg(target_arch = "x86_64")]
 use chronon_process::X86_64Regs;
 use chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE;
-use mach2::kern_return::KERN_SUCCESS;
 use mach2::mach_types::thread_act_t;
 use mach2::message::mach_msg_type_number_t;
 use mach2::port::mach_port_t;
@@ -24,7 +24,7 @@ use mach2::task::task_threads;
 use mach2::thread_act::thread_get_state;
 use mach2::thread_status::thread_state_t;
 use mach2::traps::mach_task_self;
-use mach2::vm::{mach_vm_deallocate, mach_vm_read_overwrite};
+use mach2::vm::mach_vm_deallocate;
 use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
 use std::mem;
 
@@ -33,9 +33,6 @@ use mach2::{structs::x86_thread_state64_t, thread_status::x86_THREAD_STATE64};
 
 #[cfg(target_arch = "aarch64")]
 use mach2::{structs::arm_thread_state64_t, thread_status::ARM_THREAD_STATE64};
-
-#[cfg(target_arch = "aarch64")]
-use std::sync::OnceLock;
 
 /// Thread act port array type (matches mach2's typedef)
 type ThreadActPortArrayT = *mut thread_act_t;
@@ -52,7 +49,7 @@ pub struct MachThreadInfo {
 /// Mach-based thread state capturer.
 ///
 /// Handles the Mach dance (suspend, `get_state`, resume) and
-/// stack memory reading via `mach_vm_read_overwrite`.
+/// stack memory reading via remapped task pages.
 pub struct MachCapture {
     /// Mach task port for the target process
     task: mach_port_t,
@@ -75,6 +72,11 @@ impl MachCapture {
     pub fn with_stack_size(mut self, size: usize) -> Self {
         self.stack_size = size;
         self
+    }
+
+    #[must_use]
+    pub fn task(&self) -> mach_port_t {
+        self.task
     }
 
     /// Get the list of threads in the task.
@@ -129,12 +131,45 @@ impl MachCapture {
         &self,
         thread_act: thread_act_t,
     ) -> Result<CapturedThreadState> {
+        let mut memory = ForeignMemory::new(self.task);
+        self.capture_stopped_thread(thread_act, |sp| {
+            self.read_stack_memory_with_memory(&mut memory, sp)
+        })
+    }
+
+    /// Capture thread state using a caller-provided remapped-memory cache.
+    ///
+    /// Reusing the same `ForeignMemory` across samples avoids remapping the
+    /// same stack pages every time we capture a thread.
+    #[tracing::instrument(
+        name = "Mach: capture registers+stack (cached memory)",
+        level = "trace",
+        skip(self, memory)
+    )]
+    pub fn capture_stopped_thread_with_memory(
+        &self,
+        thread_act: thread_act_t,
+        memory: &mut ForeignMemory,
+    ) -> Result<CapturedThreadState> {
+        self.capture_stopped_thread(thread_act, |sp| {
+            self.read_stack_memory_with_memory(memory, sp)
+        })
+    }
+
+    fn capture_stopped_thread<F>(
+        &self,
+        thread_act: thread_act_t,
+        read_stack_memory: F,
+    ) -> Result<CapturedThreadState>
+    where
+        F: FnOnce(u64) -> Result<Vec<u8>>,
+    {
         // 1. Get registers
         let regs = Self::get_registers(thread_act)?;
 
         // 2. Read stack memory
         let sp = regs.sp();
-        let stack_data = self.read_stack_memory(sp)?;
+        let stack_data = read_stack_memory(sp)?;
 
         Ok(CapturedThreadState {
             regs,
@@ -200,148 +235,32 @@ impl MachCapture {
         };
         check_kern_return(kr, "thread_get_state failed")?;
 
-        // Strip pointer authentication bits on arm64e
-        let mask = get_ptr_auth_mask();
-
         Ok(CapturedRegs::Aarch64(Aarch64Regs::new(
-            state.__pc & mask,
-            state.__sp,
-            state.__fp,
-            state.__lr & mask,
+            state.__pc, state.__sp, state.__fp, state.__lr,
         )))
     }
 
-    /// Read stack memory from the target process.
-    ///
-    /// Uses `mach_vm_read_overwrite` for efficient remote memory reading.
-    #[tracing::instrument(name = "Mach: read stack memory", level = "trace", skip(self), fields(sp = %format!("0x{:x}", sp)))]
-    fn read_stack_memory(&self, sp: u64) -> Result<Vec<u8>> {
-        let mut buffer = vec![0u8; self.stack_size];
-        let mut bytes_read: mach_vm_size_t = 0;
-
-        // SAFETY: mach_vm_read_overwrite is a Mach kernel call that:
-        // - self.task is a valid task port from task_for_pid
-        // - sp is the stack pointer from the target thread's registers
-        // - buffer is a valid mutable buffer of self.stack_size bytes
-        // - bytes_read is a valid output pointer
-        let kr = unsafe {
-            mach_vm_read_overwrite(
-                self.task,
-                sp as mach_vm_address_t,
-                self.stack_size as mach_vm_size_t,
-                buffer.as_mut_ptr() as mach_vm_address_t,
-                &raw mut bytes_read,
-            )
-        };
-
-        if kr != KERN_SUCCESS {
-            // Try reading less if we hit unmapped memory
-            tracing::debug!(
-                name: "Mach memory read failed",
-                "mach_vm_read_overwrite failed at sp 0x{:x}: kern_return {}",
-                sp,
-                kr
-            );
-            return self.read_stack_memory_fallback(sp);
-        }
-
-        // 64-bit platform: Mach byte count fits in usize
-        buffer.truncate(bytes_read as usize);
-        Ok(buffer)
-    }
-
-    /// Fallback stack reading that handles partial reads.
-    // 64-bit platform: Mach u64 addresses/sizes fit in usize
-    fn read_stack_memory_fallback(&self, sp: u64) -> Result<Vec<u8>> {
-        let page_size = 4096usize;
-        let mut buffer = Vec::with_capacity(self.stack_size);
-
-        let mut offset = 0usize;
-        while offset < self.stack_size {
-            let chunk_size = std::cmp::min(page_size, self.stack_size - offset);
-            let mut chunk = vec![0u8; chunk_size];
-            let mut bytes_read: mach_vm_size_t = 0;
-
-            // SAFETY: mach_vm_read_overwrite is a Mach kernel call that:
-            // - self.task is a valid task port
-            // - sp + offset is within the target's stack region
-            // - chunk is a valid mutable buffer of chunk_size bytes
-            // - bytes_read is a valid output pointer
-            let kr = unsafe {
-                mach_vm_read_overwrite(
-                    self.task,
-                    (sp as usize + offset) as mach_vm_address_t,
-                    chunk_size as mach_vm_size_t,
-                    chunk.as_mut_ptr() as mach_vm_address_t,
-                    &raw mut bytes_read,
-                )
-            };
-
-            if kr == KERN_SUCCESS && bytes_read > 0 {
-                buffer.extend_from_slice(&chunk[..bytes_read as usize]);
-                offset += bytes_read as usize;
-            } else {
-                // Stop reading on any error
-                break;
-            }
-        }
-
-        if buffer.is_empty() {
-            Err(Error::MemoryRead {
+    fn read_stack_memory_with_memory(
+        &self,
+        memory: &mut ForeignMemory,
+        sp: u64,
+    ) -> Result<Vec<u8>> {
+        memory
+            .copy_prefix(sp, self.stack_size)
+            .map_err(|source| Error::MemoryRead {
                 address: sp as usize,
                 size: self.stack_size,
-                source: std::io::Error::other("Failed to read any stack memory"),
+                source: std::io::Error::other(source.to_string()),
             })
-        } else {
-            Ok(buffer)
-        }
     }
 }
 
-/// Get the pointer authentication mask for stripping PAC bits on aarch64.
-///
-/// On Apple Silicon, pointers can have pointer authentication codes (PAC)
-/// embedded in the upper bits. These must be stripped before using addresses
-/// for unwinding.
-#[cfg(target_arch = "aarch64")]
-fn get_ptr_auth_mask() -> u64 {
-    static PTR_AUTH_MASK: OnceLock<u64> = OnceLock::new();
-
-    *PTR_AUTH_MASK.get_or_init(|| {
-        // Try to read machdep.virtual_address_size sysctl
-        let addr_bits = get_virtual_address_size().unwrap_or(47);
-        u64::MAX >> (64 - addr_bits)
-    })
-}
-
-/// Read the `machdep.virtual_address_size` sysctl to determine pointer width.
-#[cfg(target_arch = "aarch64")]
-fn get_virtual_address_size() -> Option<u32> {
-    let name = c"machdep.virtual_address_size";
-    let mut value: i32 = 0;
-    let mut size = std::mem::size_of::<i32>();
-
-    // SAFETY: sysctlbyname is a BSD system call that:
-    // - name is a valid null-terminated C string literal
-    // - value is a valid mutable i32 buffer
-    // - size is initialized to size_of::<i32>() and will be updated
-    // - No new value is being set (null_mut, 0)
-    let result = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            (&raw mut value).cast::<libc::c_void>(),
-            &raw mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-
-    if result == 0 && value > 0 && value <= 64 {
-        let value = value as u32;
-        Some(value)
-    } else {
-        None
-    }
+#[must_use]
+pub fn find_thread_act(thread_acts: &[thread_act_t], tid: u64) -> Option<thread_act_t> {
+    thread_acts
+        .iter()
+        .copied()
+        .find(|&thread_act| get_thread_id(thread_act).is_ok_and(|id| id == tid))
 }
 
 /// Get thread identifier info for a Mach thread.

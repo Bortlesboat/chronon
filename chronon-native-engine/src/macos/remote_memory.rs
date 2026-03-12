@@ -1,0 +1,459 @@
+use super::check_kern_return;
+use crate::error::{Error, Result};
+use mach2::port::mach_port_t;
+use mach2::traps::mach_task_self;
+use mach2::vm::{mach_vm_deallocate, mach_vm_remap};
+use mach2::vm_inherit::VM_INHERIT_SHARE;
+use mach2::vm_page_size::{mach_vm_trunc_page, vm_page_size};
+use mach2::vm_prot::{vm_prot_t, VM_PROT_NONE, VM_PROT_READ};
+use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+use std::ops::{Deref, Range};
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub enum SectionBytes {
+    Remapped(VmSubData),
+    Owned(Arc<[u8]>),
+}
+
+impl Deref for SectionBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            SectionBytes::Remapped(data) => data.deref(),
+            SectionBytes::Owned(data) => data.deref(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for SectionBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.deref()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VmSubData {
+    page_aligned_data: VmData,
+    address_range: Range<u64>,
+}
+
+impl VmSubData {
+    pub fn map_from_task(task: mach_port_t, address: u64, size: u64) -> Result<Self> {
+        if size == 0 {
+            return Err(Error::RuntimeError(
+                "Cannot remap an empty remote memory range".to_string(),
+            ));
+        }
+
+        let last_byte = address
+            .checked_add(size - 1)
+            .ok_or_else(|| Error::RuntimeError("Remote memory range overflowed".to_string()))?;
+        let aligned_start_addr = trunc_page(address);
+        let aligned_end_addr = page_end(last_byte)?;
+        let aligned_size = aligned_end_addr
+            .checked_sub(aligned_start_addr)
+            .ok_or_else(|| Error::RuntimeError("Remote memory range overflowed".to_string()))?;
+        let range_end = checked_range_end(address, size, "Remote memory range")?;
+
+        Ok(Self {
+            page_aligned_data: VmData::map_from_task(task, aligned_start_addr, aligned_size)?,
+            address_range: address..range_end,
+        })
+    }
+
+    pub fn get_full_slice(&self) -> &[u8] {
+        self.page_aligned_data
+            .get_slice(self.address_range.clone())
+            .expect("VmSubData address range is validated during construction")
+    }
+}
+
+impl Deref for VmSubData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.get_full_slice()
+    }
+}
+
+impl AsRef<[u8]> for VmSubData {
+    fn as_ref(&self) -> &[u8] {
+        self.deref()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VmData {
+    address_range: Range<u64>,
+    mapping: Arc<VmMapping>,
+}
+
+impl VmData {
+    pub fn map_from_task(task: mach_port_t, original_address: u64, size: u64) -> Result<Self> {
+        let (address_range, mapping) = map_remote_range(task, original_address, size)?;
+        Ok(Self {
+            address_range,
+            mapping: Arc::new(mapping),
+        })
+    }
+
+    /// Get a byte slice for the given address range within this mapping.
+    pub fn get_slice(&self, address_range: Range<u64>) -> Result<&[u8]> {
+        slice_from_mapping(&self.mapping, &self.address_range, address_range)
+    }
+}
+
+#[derive(Debug)]
+struct ForeignVmData {
+    address_range: Range<u64>,
+    mapping: VmMapping,
+}
+
+impl ForeignVmData {
+    fn map_from_task(task: mach_port_t, original_address: u64, size: u64) -> Result<Self> {
+        let (address_range, mapping) = map_remote_range(task, original_address, size)?;
+        Ok(Self {
+            address_range,
+            mapping,
+        })
+    }
+
+    fn get_slice(&self, address_range: Range<u64>) -> Result<&[u8]> {
+        slice_from_mapping(&self.mapping, &self.address_range, address_range)
+    }
+}
+
+fn current_task() -> mach_port_t {
+    unsafe { mach_task_self() }
+}
+
+fn page_size_u64() -> u64 {
+    unsafe { vm_page_size as u64 }
+}
+
+fn page_size_usize() -> usize {
+    unsafe { vm_page_size }
+}
+
+fn trunc_page(address: u64) -> u64 {
+    unsafe { mach_vm_trunc_page(address) }
+}
+
+fn checked_range_end(start: u64, len: u64, context: &str) -> Result<u64> {
+    start.checked_add(len).ok_or_else(|| {
+        Error::RuntimeError(format!(
+            "{context} overflowed: start=0x{start:x}, len={len}"
+        ))
+    })
+}
+
+fn page_end(last_byte: u64) -> Result<u64> {
+    checked_range_end(trunc_page(last_byte), page_size_u64(), "Remote page end")
+}
+
+fn deallocate_pages(data: mach_vm_address_t, size: mach_vm_size_t) {
+    let _ = unsafe { mach_vm_deallocate(current_task(), data, size) };
+}
+
+struct RemappedPages {
+    data: mach_vm_address_t,
+    cur_protection: vm_prot_t,
+}
+
+fn remap_pages(task: mach_port_t, original_address: u64, size: u64) -> Result<RemappedPages> {
+    let mut data: mach_vm_address_t = 0;
+    let mut cur_protection: vm_prot_t = VM_PROT_NONE;
+    let mut max_protection: vm_prot_t = VM_PROT_NONE;
+    let range_end = checked_range_end(original_address, size, "Remote remap range")?;
+
+    let kr = unsafe {
+        mach_vm_remap(
+            current_task(),
+            &mut data,
+            size,
+            0,
+            1,
+            task,
+            original_address,
+            0,
+            &mut cur_protection,
+            &mut max_protection,
+            VM_INHERIT_SHARE,
+        )
+    };
+    check_kern_return(
+        kr,
+        &format!(
+            "mach_vm_remap failed for remote range 0x{original_address:x}..0x{:x}",
+            range_end
+        ),
+    )?;
+
+    Ok(RemappedPages {
+        data,
+        cur_protection,
+    })
+}
+
+fn map_remote_range(
+    task: mach_port_t,
+    original_address: u64,
+    size: u64,
+) -> Result<(Range<u64>, VmMapping)> {
+    let aligned_addr = trunc_page(original_address);
+    let page_size = page_size_u64();
+    if aligned_addr != original_address {
+        return Err(Error::RuntimeError(format!(
+            "mach_vm_remap requires a page-aligned address, got 0x{original_address:x}"
+        )));
+    }
+    if size == 0 || !size.is_multiple_of(page_size) {
+        return Err(Error::RuntimeError(format!(
+            "mach_vm_remap requires a non-zero page-aligned size, got {size}"
+        )));
+    }
+
+    let remapped = remap_pages(task, original_address, size)?;
+
+    if remapped.cur_protection & VM_PROT_READ == 0 {
+        deallocate_pages(remapped.data, size);
+        return Err(Error::RuntimeError(format!(
+            "Remapped remote range 0x{original_address:x} is not readable"
+        )));
+    }
+
+    let range_end = checked_range_end(original_address, size, "Remote mapping range")?;
+
+    Ok((
+        original_address..range_end,
+        VmMapping::new(remapped.data, size as usize)?,
+    ))
+}
+
+fn slice_from_mapping<'a>(
+    mapping: &'a VmMapping,
+    base_range: &Range<u64>,
+    address_range: Range<u64>,
+) -> Result<&'a [u8]> {
+    let (offset, len) = resolve_subrange(base_range, &address_range)?;
+    mapping.get_slice(offset, len)
+}
+
+fn resolve_subrange(base_range: &Range<u64>, address_range: &Range<u64>) -> Result<(usize, usize)> {
+    if address_range.start > address_range.end {
+        return Err(Error::RuntimeError(format!(
+            "Remote subrange start exceeds end: 0x{:x}..0x{:x}",
+            address_range.start, address_range.end
+        )));
+    }
+    if address_range.start < base_range.start || address_range.end > base_range.end {
+        return Err(Error::RuntimeError(format!(
+            "Remote subrange 0x{:x}..0x{:x} is outside mapping 0x{:x}..0x{:x}",
+            address_range.start, address_range.end, base_range.start, base_range.end
+        )));
+    }
+
+    let offset = usize::try_from(address_range.start - base_range.start).map_err(|_| {
+        Error::RuntimeError(format!(
+            "Remote subrange offset does not fit usize: 0x{:x}..0x{:x}",
+            address_range.start, address_range.end
+        ))
+    })?;
+    let len = usize::try_from(address_range.end - address_range.start).map_err(|_| {
+        Error::RuntimeError(format!(
+            "Remote subrange length does not fit usize: 0x{:x}..0x{:x}",
+            address_range.start, address_range.end
+        ))
+    })?;
+
+    Ok((offset, len))
+}
+
+#[derive(Debug)]
+struct VmMapping {
+    data: NonNull<u8>,
+    data_size: usize,
+}
+
+impl VmMapping {
+    fn new(data: mach_vm_address_t, data_size: usize) -> Result<Self> {
+        let data = NonNull::new(data as *mut u8).ok_or_else(|| {
+            deallocate_pages(data, data_size as mach_vm_size_t);
+            Error::RuntimeError("mach_vm_remap returned a null mapping".to_string())
+        })?;
+        Ok(Self { data, data_size })
+    }
+
+    fn get_slice(&self, offset: usize, len: usize) -> Result<&[u8]> {
+        let end = offset.checked_add(len).ok_or_else(|| {
+            Error::RuntimeError(format!(
+                "VmMapping slice overflow: offset={offset}, len={len}, size={}",
+                self.data_size
+            ))
+        })?;
+        if end > self.data_size {
+            return Err(Error::RuntimeError(format!(
+                "VmMapping slice out of bounds: offset={offset}, len={len}, size={}",
+                self.data_size
+            )));
+        }
+
+        // SAFETY: `VmMapping` owns a readable Mach mapping for `data_size` bytes and
+        // callers only request in-bounds subranges of that mapping.
+        Ok(unsafe { std::slice::from_raw_parts(self.data.as_ptr().add(offset), len) })
+    }
+}
+
+impl Drop for VmMapping {
+    fn drop(&mut self) {
+        deallocate_pages(
+            self.data.as_ptr() as mach_vm_address_t,
+            self.data_size as mach_vm_size_t,
+        );
+    }
+}
+
+// SAFETY: `VmMapping` owns a Mach mapping that is only exposed as shared byte slices.
+// The pointer remains valid for the lifetime of the mapping and is deallocated on drop.
+unsafe impl Send for VmMapping {}
+
+// SAFETY: shared access only yields immutable slices into the mapped region.
+unsafe impl Sync for VmMapping {}
+
+#[derive(Debug)]
+pub struct ForeignMemory {
+    task: mach_port_t,
+    data: Vec<ForeignVmData>,
+}
+
+impl ForeignMemory {
+    #[must_use]
+    pub fn new(task: mach_port_t) -> Self {
+        Self {
+            task,
+            data: Vec::new(),
+        }
+    }
+
+    pub fn read_u64_at_address(&mut self, address: u64) -> Result<u64> {
+        let end = checked_range_end(address, 8, "Address overflow reading u64")?;
+        let slice = self.get_slice(address..end)?;
+        let bytes: [u8; 8] = slice.try_into().map_err(|_| {
+            Error::RuntimeError(format!("Failed to decode remote u64 at 0x{address:x}"))
+        })?;
+        Ok(u64::from_ne_bytes(bytes))
+    }
+
+    pub fn copy_prefix(&mut self, address: u64, max_len: usize) -> Result<Vec<u8>> {
+        if max_len == 0 {
+            return Ok(Vec::new());
+        }
+        let page_size = page_size_usize();
+
+        let full_end = address
+            .checked_add(max_len as u64)
+            .ok_or_else(|| Error::RuntimeError("Remote memory range overflowed".to_string()))?;
+        if let Ok(slice) = self.get_slice(address..full_end) {
+            return Ok(slice.to_vec());
+        }
+
+        let mut buffer = Vec::with_capacity(max_len);
+        let mut offset = 0usize;
+
+        while offset < max_len {
+            let next_end = (offset + page_size).min(max_len);
+            let start = address + offset as u64;
+            let end = address + next_end as u64;
+
+            match self.get_slice(start..end) {
+                Ok(slice) => {
+                    buffer.extend_from_slice(slice);
+                    offset = next_end;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if buffer.is_empty() {
+            Err(Error::RuntimeError(format!(
+                "Failed to remap any remote memory at 0x{address:x}"
+            )))
+        } else {
+            Ok(buffer)
+        }
+    }
+
+    pub fn get_slice(&mut self, range: Range<u64>) -> Result<&[u8]> {
+        let vm_data = self.get_data_for_range(range.clone())?;
+        vm_data.get_slice(range)
+    }
+
+    fn get_data_for_range(&mut self, address_range: Range<u64>) -> Result<&ForeignVmData> {
+        let first_byte_addr = address_range.start;
+        let last_byte_addr = address_range
+            .end
+            .checked_sub(1)
+            .ok_or_else(|| Error::RuntimeError("Empty remote memory range".to_string()))?;
+        if let Some(index) = self.data.iter().position(|data| {
+            data.address_range.start <= first_byte_addr && data.address_range.end > last_byte_addr
+        }) {
+            return Ok(&self.data[index]);
+        }
+
+        let start_addr = trunc_page(first_byte_addr);
+        let end_addr = page_end(last_byte_addr)?;
+        let data = ForeignVmData::map_from_task(self.task, start_addr, end_addr - start_addr)?;
+
+        let replace_from = self
+            .data
+            .partition_point(|cached| cached.address_range.end <= start_addr);
+        let replace_to = self
+            .data
+            .partition_point(|cached| cached.address_range.start < end_addr);
+        self.data
+            .splice(replace_from..replace_to, std::iter::once(data));
+        Ok(&self.data[replace_from])
+    }
+}
+
+// SAFETY: `ForeignMemory` is only mutated behind `&mut self` or external synchronization.
+unsafe impl Send for ForeignMemory {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_subrange_accepts_in_bounds_ranges() {
+        let (offset, len) = resolve_subrange(&(0x1000..0x2000), &(0x1080..0x10a0)).unwrap();
+        assert_eq!((offset, len), (0x80, 0x20));
+    }
+
+    #[test]
+    fn resolve_subrange_rejects_start_before_base() {
+        let err = resolve_subrange(&(0x1000..0x2000), &(0x0fff..0x1010)).unwrap_err();
+        assert!(err.to_string().contains("outside mapping"));
+    }
+
+    #[test]
+    fn resolve_subrange_rejects_end_after_base() {
+        let err = resolve_subrange(&(0x1000..0x2000), &(0x1ff0..0x2001)).unwrap_err();
+        assert!(err.to_string().contains("outside mapping"));
+    }
+
+    #[test]
+    fn resolve_subrange_rejects_reversed_ranges() {
+        let err = resolve_subrange(&(0x1000..0x2000), &(0x1100..0x1000)).unwrap_err();
+        assert!(err.to_string().contains("start exceeds end"));
+    }
+
+    #[test]
+    fn read_u64_at_address_rejects_overflow() {
+        let mut memory = ForeignMemory::new(0);
+        let err = memory.read_u64_at_address(u64::MAX - 7).unwrap_err();
+        assert!(err.to_string().contains("Address overflow reading u64"));
+    }
+}

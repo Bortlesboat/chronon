@@ -1,32 +1,35 @@
 //! Module loading and Mach-O section extraction for native stack unwinding on macOS.
 //!
 //! This module uses dyld APIs to discover loaded libraries and extracts unwind
-//! information (__`unwind_info`, __`eh_frame`) for framehop. We use `task_info` to get
-//! the `dyld_all_image_infos` address, read the info array from target process
-//! memory, parse Mach-O headers from disk to extract unwind sections, and build
-//! framehop Module objects for stack unwinding.
+//! information (`__unwind_info`, `__eh_frame`, `__eh_frame_hdr`) for framehop.
+//! We use `task_info` to get the `dyld_all_image_infos` address, read the info
+//! array from target process memory, prefer live-image section loading, and
+//! fall back to on-disk Mach-O parsing when needed.
 
 use bytemuck::{Pod, Zeroable};
+use flate2::{Decompress, FlushDecompress};
 
-use super::check_kern_return;
+use super::remote_memory::{SectionBytes, VmSubData};
+use super::{check_kern_return, map_file_readonly};
 use crate::error::{Error, Result};
+use crate::FramehopSectionData;
 use crate::{is_python_module, path_to_name, ModuleInfoRecord, ModuleSource};
-use goblin::mach::{Mach, MachO};
+use goblin::mach::MachO;
 use mach2::message::mach_msg_type_number_t;
 use mach2::port::mach_port_t;
 use mach2::task::task_info;
 use mach2::task_info::{task_info_t, TASK_DYLD_INFO};
-use mach2::vm::mach_vm_read_overwrite;
 use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
-use memmap2::Mmap;
+use object::macho::{LC_SEGMENT_64, MH_MAGIC_64};
+use object::{CompressionFormat, FileKind, Object, ObjectSection};
 use std::collections::HashMap;
-use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// `TASK_DYLD_INFO_COUNT` - size of `task_dyld_info` in 32-bit words
 const TASK_DYLD_INFO_COUNT: mach_msg_type_number_t = 5;
+const REMOTE_PATH_BUFFER_LEN: usize = 4096;
 
 /// `task_dyld_info` structure
 #[repr(C)]
@@ -53,7 +56,7 @@ struct TaskDyldInfo {
 ///   ... more fields ...
 ///   infoArrayChangeTimestamp: u64 (at offset ~0x48 on 64-bit)
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy, Pod, Zeroable)]
 struct DyldAllImageInfos {
     version: u32,
     info_array_count: u32,
@@ -84,6 +87,61 @@ struct DyldImageInfo {
     file_path: u64,    // Pointer to path string
     file_mod_date: u64,
 }
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct RemoteMachHeader64 {
+    magic: u32,
+    cputype: u32,
+    cpusubtype: u32,
+    filetype: u32,
+    ncmds: u32,
+    sizeofcmds: u32,
+    flags: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct RemoteLoadCommand {
+    cmd: u32,
+    cmdsize: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct RemoteSegmentCommand64 {
+    cmd: u32,
+    cmdsize: u32,
+    segname: [u8; 16],
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    maxprot: u32,
+    initprot: u32,
+    nsects: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct RemoteSection64 {
+    sectname: [u8; 16],
+    segname: [u8; 16],
+    addr: u64,
+    size: u64,
+    offset: u32,
+    align: u32,
+    reloff: u32,
+    nreloc: u32,
+    flags: u32,
+    reserved1: u32,
+    reserved2: u32,
+    reserved3: u32,
+}
+
+type MachoCacheKey = (PathBuf, u64);
 
 /// Information about a loaded module/DSO in the target process.
 #[derive(Debug, Clone)]
@@ -121,7 +179,7 @@ impl ModuleInfoRecord for ModuleInfo {
 ///
 /// The data fields are wrapped in `Arc` to enable cheap cloning when sharing
 /// section info between components. This avoids redundant allocations.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MachoSectionInfo {
     /// Base stated virtual address (from Mach-O headers, typically 0 for dylibs)
     pub base_svma: u64,
@@ -145,16 +203,25 @@ pub struct MachoSectionInfo {
     pub unwind_info_svma: Option<u64>,
 
     /// __`unwind_info` section data (Arc-wrapped for zero-copy sharing across modules)
-    pub unwind_info: Option<Arc<[u8]>>,
+    pub unwind_info: Option<SectionBytes>,
 
     /// __`eh_frame` section address (SVMA) - DWARF CFI
     pub eh_frame_svma: Option<u64>,
 
     /// __`eh_frame` section data (Arc-wrapped for zero-copy sharing across modules)
-    pub eh_frame: Option<Arc<[u8]>>,
+    pub eh_frame: Option<SectionBytes>,
+
+    /// __`eh_frame_hdr` section range (SVMA)
+    pub eh_frame_hdr_svma: Option<Range<u64>>,
+
+    /// __`eh_frame_hdr` section data (Arc-wrapped for zero-copy sharing across modules)
+    pub eh_frame_hdr: Option<SectionBytes>,
+
+    /// __`debug_frame` section data (Arc-wrapped for zero-copy sharing across modules)
+    pub debug_frame: Option<SectionBytes>,
 
     /// __TEXT segment data (Arc-wrapped for zero-copy sharing across modules)
-    pub text_segment: Option<Arc<[u8]>>,
+    pub text_segment: Option<SectionBytes>,
 }
 
 /// Manages loaded modules for a target process on macOS.
@@ -177,8 +244,8 @@ pub struct DyldModuleManager {
     /// Generation counter for cache invalidation
     generation: u64,
 
-    /// Cached module data by path
-    macho_cache: HashMap<PathBuf, MachoSectionInfo>,
+    /// Cached module data by `(path, base_avma)`
+    macho_cache: HashMap<MachoCacheKey, MachoSectionInfo>,
 
     /// `dyld_all_image_infos` address (cached)
     all_image_info_addr: Option<u64>,
@@ -326,43 +393,7 @@ impl DyldModuleManager {
         if changed {
             self.modules = new_modules;
             self.generation += 1;
-
-            // Load Mach-O sections for new modules
-            let paths_to_load: Vec<(usize, PathBuf)> = self
-                .modules
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.section_info.is_none())
-                .map(|(i, m)| (i, m.path.clone()))
-                .collect();
-
-            for (idx, path) in paths_to_load {
-                match self.load_macho_sections(&path) {
-                    Ok(section_info) => {
-                        if let Some(text_segment) = &section_info.text_segment_svma {
-                            let base = self.modules[idx].base_avma;
-                            let vmsize = text_segment.end - text_segment.start;
-                            self.modules[idx].avma_range = base..(base + vmsize);
-                            tracing::trace!(
-                                name: "Mach-O segment found",
-                                "Updated avma_range for {}: 0x{:x}..0x{:x}",
-                                path.display(),
-                                base,
-                                base + vmsize
-                            );
-                        }
-                        self.modules[idx].section_info = Some(section_info);
-                    }
-                    Err(e) => {
-                        tracing::trace!(
-                            name: "Mach-O module loaded",
-                            "Failed to load Mach-O sections from {}: {}",
-                            path.display(),
-                            e
-                        );
-                    }
-                }
-            }
+            self.macho_cache.clear();
         }
 
         Ok(changed)
@@ -388,25 +419,7 @@ impl DyldModuleManager {
 
     /// Read `dyld_all_image_infos` from the target process.
     fn read_all_image_infos(&self, addr: u64) -> Result<DyldAllImageInfos> {
-        let mut infos = DyldAllImageInfos::default();
-        let size = std::mem::size_of::<DyldAllImageInfos>();
-        let mut bytes_read: mach_vm_size_t = 0;
-
-        let kr = unsafe {
-            mach_vm_read_overwrite(
-                self.task,
-                addr as mach_vm_address_t,
-                size as mach_vm_size_t,
-                &raw mut infos as mach_vm_address_t,
-                &raw mut bytes_read,
-            )
-        };
-        check_kern_return(
-            kr,
-            &format!("Failed to read dyld_all_image_infos at 0x{addr:x}"),
-        )?;
-
-        Ok(infos)
+        read_remote_pod(self.task, addr)
     }
 
     /// Read the image info array from the target process.
@@ -416,35 +429,19 @@ impl DyldModuleManager {
         }
 
         let count = infos.info_array_count as usize;
-        let entry_size = std::mem::size_of::<DyldImageInfo>();
-        let total_size = count * entry_size;
-
-        let mut buffer = vec![0u8; total_size];
-        let mut bytes_read: mach_vm_size_t = 0;
-
-        let kr = unsafe {
-            mach_vm_read_overwrite(
-                self.task,
-                infos.info_array as mach_vm_address_t,
-                total_size as mach_vm_size_t,
-                buffer.as_mut_ptr() as mach_vm_address_t,
-                &raw mut bytes_read,
-            )
-        };
-        check_kern_return(
-            kr,
-            &format!(
-                "Failed to read image info array at 0x{:x}",
-                infos.info_array
-            ),
-        )?;
+        let total_size = count
+            .checked_mul(std::mem::size_of::<DyldImageInfo>())
+            .ok_or_else(|| Error::RuntimeError("dyld image info array overflowed".to_string()))?;
+        let image_info_data =
+            VmSubData::map_from_task(self.task, infos.info_array, total_size as u64)?;
 
         let mut modules = Vec::with_capacity(count);
-
-        for i in 0..count {
-            let offset = i * entry_size;
-            let image_info: DyldImageInfo =
-                *bytemuck::from_bytes(&buffer[offset..offset + entry_size]);
+        for (i, chunk) in image_info_data
+            .as_ref()
+            .chunks_exact(std::mem::size_of::<DyldImageInfo>())
+            .enumerate()
+        {
+            let image_info = bytemuck::pod_read_unaligned::<DyldImageInfo>(chunk);
 
             tracing::trace!(
                 name: "Mach-O image info",
@@ -513,45 +510,56 @@ impl DyldModuleManager {
         if addr == 0 {
             return Err(Error::RuntimeError("Null string pointer".to_string()));
         }
-
-        // Read up to 4KB for the path
-        let max_len = 4096;
-        let mut buffer = vec![0u8; max_len];
-        let mut bytes_read: mach_vm_size_t = 0;
-
-        let kr = unsafe {
-            mach_vm_read_overwrite(
-                self.task,
-                addr as mach_vm_address_t,
-                max_len as mach_vm_size_t,
-                buffer.as_mut_ptr() as mach_vm_address_t,
-                &raw mut bytes_read,
-            )
-        };
-        check_kern_return(kr, &format!("Failed to read string at 0x{addr:x}"))?;
-
-        // Find null terminator
-        // 64-bit platform: Mach byte count fits in usize
-        let len = buffer
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(bytes_read as usize);
-        buffer.truncate(len);
-
-        String::from_utf8(buffer)
-            .map_err(|e| Error::RuntimeError(format!("Invalid UTF-8 in path: {e}")))
+        read_remote_utf8_string::<REMOTE_PATH_BUFFER_LEN>(self.task, addr)
     }
 
-    /// Load Mach-O sections needed for unwinding from a file.
-    fn load_macho_sections(&mut self, path: &Path) -> Result<MachoSectionInfo> {
-        if let Some(cached) = self.macho_cache.get(path) {
+    /// Load Mach-O sections needed for unwinding from the live process image.
+    ///
+    /// We still consult the file on disk for `debug_frame` if the live image
+    /// doesn't provide unwind sections.
+    fn load_macho_sections(&mut self, path: &Path, base_avma: u64) -> Result<MachoSectionInfo> {
+        let cache_key = (path.to_path_buf(), base_avma);
+        if let Some(cached) = self.macho_cache.get(&cache_key) {
             return Ok(cached.clone());
         }
 
-        let section_info = load_macho_sections_from_path(path)?;
-        self.macho_cache
-            .insert(path.to_path_buf(), section_info.clone());
+        let mut section_info = load_macho_sections_from_process(self.task, base_avma)?;
+        load_debug_frame_if_needed(&mut section_info, || load_debug_frame_from_path(path))?;
+        self.macho_cache.insert(cache_key, section_info.clone());
         Ok(section_info)
+    }
+
+    fn ensure_section_info_loaded(&mut self) {
+        let pending: Vec<(usize, PathBuf, u64)> = self
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, module)| module.section_info.is_none())
+            .map(|(idx, module)| (idx, module.path.clone(), module.base_avma))
+            .collect();
+
+        for (idx, path, base_avma) in pending {
+            match self.load_macho_sections(&path, base_avma) {
+                Ok(section_info) => self.apply_section_info(idx, section_info),
+                Err(e) => {
+                    tracing::trace!(
+                        name: "Mach-O module loaded",
+                        "Failed to load Mach-O sections from {}: {}",
+                        path.display(),
+                        e
+                    );
+                }
+            }
+        }
+    }
+
+    fn apply_section_info(&mut self, idx: usize, section_info: MachoSectionInfo) {
+        if let Some(text_segment) = &section_info.text_segment_svma {
+            let base = self.modules[idx].base_avma;
+            let vmsize = text_segment.end - text_segment.start;
+            self.modules[idx].avma_range = base..(base + vmsize);
+        }
+        self.modules[idx].section_info = Some(section_info);
     }
 
     /// Build framehop modules from loaded module information.
@@ -560,7 +568,8 @@ impl DyldModuleManager {
         level = "debug",
         skip(self)
     )]
-    pub fn build_framehop_modules(&self) -> Vec<framehop::Module<Arc<[u8]>>> {
+    pub fn build_framehop_modules(&mut self) -> Vec<framehop::Module<FramehopSectionData>> {
+        self.ensure_section_info_loaded();
         self.modules.iter().filter_map(module_to_framehop).collect()
     }
 }
@@ -584,68 +593,300 @@ impl ModuleSource for DyldModuleManager {
 // 64-bit platform: Mach-O u64 offsets/sizes fit in usize
 #[tracing::instrument(name = "Load Mach-O unwind sections", level = "debug", skip(), fields(path = %path.display()))]
 pub fn load_macho_sections_from_path(path: &Path) -> Result<MachoSectionInfo> {
-    let file = File::open(path)?;
-    let mmap = unsafe { Mmap::map(&file) }?;
-
-    let mach = Mach::parse(&mmap).map_err(|e| {
+    let mmap = map_file_readonly(path)?;
+    let data = match FileKind::parse(mmap.as_ref()) {
+        Ok(FileKind::MachOFat32 | FileKind::MachOFat64) => native_macho_slice(mmap.as_ref())
+            .ok_or_else(|| {
+                Error::RuntimeError(format!(
+                    "No matching architecture found in fat binary {}",
+                    path.display()
+                ))
+            })?,
+        Ok(_) => mmap.as_ref(),
+        Err(e) => {
+            return Err(Error::RuntimeError(format!(
+                "Failed to parse Mach-O {}: {}",
+                path.display(),
+                e
+            )));
+        }
+    };
+    let macho = MachO::parse(data, 0).map_err(|e| {
         Error::RuntimeError(format!("Failed to parse Mach-O {}: {}", path.display(), e))
     })?;
+    let mut info = extract_macho_sections_from_slice(&macho, data);
+    load_debug_frame_if_needed(&mut info, || Ok(load_debug_frame_from_slice(data)))?;
+    Ok(info)
+}
 
-    match mach {
-        Mach::Binary(macho) => Ok(extract_macho_sections(&macho, &mmap)),
-        Mach::Fat(fat) => {
-            // For fat binaries, find the slice matching the current architecture
-            #[cfg(target_arch = "x86_64")]
-            let target_arch = goblin::mach::cputype::CPU_TYPE_X86_64;
-            #[cfg(target_arch = "aarch64")]
-            let target_arch = goblin::mach::cputype::CPU_TYPE_ARM64;
+fn read_remote_pod<T: Pod>(task: mach_port_t, addr: u64) -> Result<T> {
+    let data = VmSubData::map_from_task(task, addr, std::mem::size_of::<T>() as u64)?;
+    Ok(bytemuck::pod_read_unaligned(data.as_ref()))
+}
 
-            for arch in fat.iter_arches() {
-                let arch = arch.map_err(|e| {
-                    Error::RuntimeError(format!("Failed to iterate fat arches: {e}"))
-                })?;
+fn read_remote_utf8_string<const N: usize>(task: mach_port_t, addr: u64) -> Result<String> {
+    let buffer = VmSubData::map_from_task(task, addr, N as u64)?;
+    let readable = buffer.as_ref();
+    let len = readable
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(readable.len());
 
-                if arch.cputype() == target_arch {
-                    let slice_start = arch.offset as usize;
-                    let slice_end = (arch.offset + arch.size) as usize;
-                    let data = &mmap[slice_start..slice_end];
-                    let macho = MachO::parse(data, 0).map_err(|e| {
-                        Error::RuntimeError(format!("Failed to parse Mach-O slice: {e}"))
-                    })?;
-                    return Ok(extract_macho_sections_from_slice(&macho, data));
-                }
-            }
+    std::str::from_utf8(&readable[..len])
+        .map(str::to_owned)
+        .map_err(|e| Error::RuntimeError(format!("Invalid UTF-8 in path: {e}")))
+}
 
-            Err(Error::RuntimeError(format!(
-                "No matching architecture found in fat binary {}",
-                path.display()
-            )))
-        }
+fn read_pod_from_bytes<T: Pod>(bytes: &[u8], what: &str) -> Result<T> {
+    let size = std::mem::size_of::<T>();
+    let bytes = bytes
+        .get(..size)
+        .ok_or_else(|| Error::RuntimeError(what.to_string()))?;
+    Ok(bytemuck::pod_read_unaligned(bytes))
+}
+
+fn trim_fixed_name(bytes: &[u8; 16]) -> &[u8] {
+    match bytes.iter().position(|&b| b == 0) {
+        Some(end) => &bytes[..end],
+        None => bytes,
     }
 }
 
-/// Extract sections from a parsed Mach-O using memory-mapped data.
-fn extract_macho_sections(macho: &MachO, mmap: &Mmap) -> MachoSectionInfo {
-    extract_macho_sections_from_slice(macho, mmap.as_ref())
+fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result<MachoSectionInfo> {
+    let header_data = VmSubData::map_from_task(
+        task,
+        base_avma,
+        std::mem::size_of::<RemoteMachHeader64>() as u64,
+    )?;
+    let header = read_pod_from_bytes::<RemoteMachHeader64>(
+        header_data.as_ref(),
+        "Remote image header was truncated",
+    )?;
+    let magic = u32::from_le(header.magic);
+    if magic != MH_MAGIC_64 {
+        return Err(Error::RuntimeError(format!(
+            "Remote image at 0x{base_avma:x} does not start with MH_MAGIC_64"
+        )));
+    }
+    let header_size = std::mem::size_of::<RemoteMachHeader64>();
+    let command_count = u32::from_le(header.ncmds) as usize;
+    let sizeofcmds = u32::from_le(header.sizeofcmds) as usize;
+    let total_header_size = header_size
+        .checked_add(sizeofcmds)
+        .ok_or_else(|| Error::RuntimeError("Remote Mach-O load commands overflowed".to_string()))?;
+    let header_and_command_data =
+        VmSubData::map_from_task(task, base_avma, total_header_size as u64)?;
+    let load_commands = header_and_command_data
+        .as_ref()
+        .get(header_size..total_header_size)
+        .ok_or_else(|| {
+            Error::RuntimeError("Remote Mach-O load commands were truncated".to_string())
+        })?;
+
+    let mut info = MachoSectionInfo::default();
+    let mut text_segment_size = 0u64;
+    let mut offset = 0usize;
+
+    for _ in 0..command_count {
+        let command = read_pod_from_bytes::<RemoteLoadCommand>(
+            load_commands.get(offset..).ok_or_else(|| {
+                Error::RuntimeError("Failed to parse Mach-O load command header".to_string())
+            })?,
+            "Failed to parse Mach-O load command header",
+        )?;
+        let cmdsize = u32::from_le(command.cmdsize) as usize;
+        if cmdsize < std::mem::size_of::<RemoteLoadCommand>() {
+            return Err(Error::RuntimeError(
+                "Invalid Mach-O load command size".to_string(),
+            ));
+        }
+        let command_end = offset.checked_add(cmdsize).ok_or_else(|| {
+            Error::RuntimeError("Remote Mach-O load command overflowed".to_string())
+        })?;
+        let command_data = load_commands
+            .get(offset..command_end)
+            .ok_or_else(|| Error::RuntimeError("Invalid Mach-O load command size".to_string()))?;
+        offset = command_end;
+
+        if u32::from_le(command.cmd) != LC_SEGMENT_64 {
+            continue;
+        }
+
+        let segment = read_pod_from_bytes::<RemoteSegmentCommand64>(
+            command_data,
+            "Invalid Mach-O segment command size",
+        )?;
+        if trim_fixed_name(&segment.segname) != b"__TEXT" {
+            continue;
+        }
+
+        info.base_svma = u64::from_le(segment.vmaddr);
+        text_segment_size = u64::from_le(segment.vmsize);
+        info.text_segment_svma = Some(info.base_svma..(info.base_svma + text_segment_size));
+
+        let section_count = u32::from_le(segment.nsects) as usize;
+        let sections_size = section_count
+            .checked_mul(std::mem::size_of::<RemoteSection64>())
+            .ok_or_else(|| Error::RuntimeError("Mach-O section table overflowed".to_string()))?;
+        let sections_offset = std::mem::size_of::<RemoteSegmentCommand64>();
+        let sections_end = sections_offset
+            .checked_add(sections_size)
+            .ok_or_else(|| Error::RuntimeError("Mach-O section table overflowed".to_string()))?;
+        let sections = command_data
+            .get(sections_offset..sections_end)
+            .ok_or_else(|| Error::RuntimeError("Invalid Mach-O section table size".to_string()))?;
+
+        for chunk in sections.chunks_exact(std::mem::size_of::<RemoteSection64>()) {
+            let section = bytemuck::pod_read_unaligned::<RemoteSection64>(chunk);
+            let section_name = trim_fixed_name(&section.sectname);
+            let svma = u64::from_le(section.addr);
+            let size = u64::from_le(section.size);
+
+            match section_name {
+                b"__text" => {
+                    info.text_svma = Some(svma..(svma + size));
+                }
+                b"__stubs" => {
+                    info.stubs_svma = Some(svma..(svma + size));
+                }
+                b"__stub_helper" => {
+                    info.stub_helper_svma = Some(svma..(svma + size));
+                }
+                b"__got" => {
+                    info.got_svma = Some(svma..(svma + size));
+                }
+                b"__unwind_info" | b"__eh_frame" | b"__eh_frame_hdr" if size > 0 => {
+                    let avma = svma
+                        .checked_sub(info.base_svma)
+                        .and_then(|section_offset| base_avma.checked_add(section_offset))
+                        .ok_or_else(|| {
+                            Error::RuntimeError(format!(
+                                "Invalid section mapping for {}",
+                                String::from_utf8_lossy(section_name)
+                            ))
+                        })?;
+                    let section_data =
+                        SectionBytes::Remapped(VmSubData::map_from_task(task, avma, size)?);
+                    match section_name {
+                        b"__unwind_info" => {
+                            info.unwind_info_svma = Some(svma);
+                            info.unwind_info = Some(section_data);
+                        }
+                        b"__eh_frame" => {
+                            info.eh_frame_svma = Some(svma);
+                            info.eh_frame = Some(section_data);
+                        }
+                        b"__eh_frame_hdr" => {
+                            info.eh_frame_hdr_svma = Some(svma..(svma + size));
+                            info.eh_frame_hdr = Some(section_data);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if text_segment_size > 0 {
+        info.text_segment = Some(SectionBytes::Remapped(VmSubData::map_from_task(
+            task,
+            base_avma,
+            text_segment_size,
+        )?));
+    }
+
+    Ok(info)
+}
+
+/// Extract the native-architecture slice from a (possibly fat) Mach-O binary.
+///
+/// Returns `Some(data)` unchanged for thin binaries and `None` when no
+/// matching architecture is found in a universal binary.
+pub fn native_macho_slice(data: &[u8]) -> Option<&[u8]> {
+    use object::macho;
+    use object::read::macho::FatArch;
+
+    #[cfg(target_arch = "aarch64")]
+    const TARGET_CPU: u32 = macho::CPU_TYPE_ARM64;
+    #[cfg(target_arch = "x86_64")]
+    const TARGET_CPU: u32 = macho::CPU_TYPE_X86_64;
+
+    fn find_arch<'d, A: FatArch>(arches: &[A], data: &'d [u8], target: u32) -> Option<&'d [u8]> {
+        for arch in arches {
+            if arch.cputype() == target {
+                return arch.data(data).ok();
+            }
+        }
+        None
+    }
+
+    match FileKind::parse(data).ok()? {
+        FileKind::MachOFat32 => {
+            use object::read::macho::MachOFatFile32;
+            let fat = MachOFatFile32::parse(data).ok()?;
+            find_arch(fat.arches(), data, TARGET_CPU)
+        }
+        FileKind::MachOFat64 => {
+            use object::read::macho::MachOFatFile64;
+            let fat = MachOFatFile64::parse(data).ok()?;
+            find_arch(fat.arches(), data, TARGET_CPU)
+        }
+        _ => Some(data),
+    }
+}
+
+fn load_debug_frame_from_path(path: &Path) -> Result<Option<SectionBytes>> {
+    let mmap = map_file_readonly(path)?;
+    Ok(native_macho_slice(mmap.as_ref()).and_then(load_debug_frame_from_slice))
+}
+
+fn load_debug_frame_if_needed(
+    info: &mut MachoSectionInfo,
+    loader: impl FnOnce() -> Result<Option<SectionBytes>>,
+) -> Result<()> {
+    if info.unwind_info.is_none() && info.eh_frame.is_none() && info.debug_frame.is_none() {
+        info.debug_frame = loader()?;
+    }
+    Ok(())
+}
+
+fn load_debug_frame_from_slice(data: &[u8]) -> Option<SectionBytes> {
+    let obj = object::File::parse(data).ok()?;
+    let debug_frame_section = obj
+        .section_by_name("__debug_frame")
+        .or_else(|| obj.section_by_name(".debug_frame"))?;
+    let compressed_range = debug_frame_section.compressed_file_range().ok()?;
+
+    match compressed_range.format {
+        CompressionFormat::None => {
+            let start = compressed_range.offset as usize;
+            let size = compressed_range.uncompressed_size as usize;
+            let end = start.checked_add(size)?;
+            Some(SectionBytes::Owned(Arc::from(data.get(start..end)?)))
+        }
+        CompressionFormat::Zlib => {
+            let start = compressed_range.offset as usize;
+            let size = compressed_range.compressed_size as usize;
+            let end = start.checked_add(size)?;
+            let compressed = data.get(start..end)?;
+            let mut decompressed = Vec::with_capacity(compressed_range.uncompressed_size as usize);
+            let mut decompress = Decompress::new(true);
+            decompress
+                .decompress_vec(compressed, &mut decompressed, FlushDecompress::Finish)
+                .ok()?;
+            Some(SectionBytes::Owned(Arc::from(decompressed)))
+        }
+        CompressionFormat::Unknown => None,
+        _ => None,
+    }
 }
 
 /// Extract sections from a parsed Mach-O using a byte slice.
 /// This is used for both regular binaries and fat binary slices.
 // 64-bit platform: Mach-O u64 offsets/sizes fit in usize
 fn extract_macho_sections_from_slice(macho: &MachO, data: &[u8]) -> MachoSectionInfo {
-    let mut info = MachoSectionInfo {
-        base_svma: 0,
-        text_segment_svma: None,
-        text_svma: None,
-        stubs_svma: None,
-        stub_helper_svma: None,
-        got_svma: None,
-        unwind_info_svma: None,
-        unwind_info: None,
-        eh_frame_svma: None,
-        eh_frame: None,
-        text_segment: None,
-    };
+    let mut info = MachoSectionInfo::default();
 
     // Find __TEXT segment for base SVMA
     for seg in &macho.segments {
@@ -658,7 +899,9 @@ fn extract_macho_sections_from_slice(macho: &MachO, data: &[u8]) -> MachoSection
             let fileoff = seg.fileoff as usize;
             let filesize = seg.filesize as usize;
             if fileoff + filesize <= data.len() {
-                info.text_segment = Some(Arc::from(data[fileoff..fileoff + filesize].to_vec()));
+                info.text_segment = Some(SectionBytes::Owned(Arc::from(
+                    &data[fileoff..fileoff + filesize],
+                )));
             }
         }
     }
@@ -671,7 +914,9 @@ fn extract_macho_sections_from_slice(macho: &MachO, data: &[u8]) -> MachoSection
             let offset = section.offset as usize;
 
             let section_data = if offset + size as usize <= data.len() {
-                Some(Arc::from(data[offset..offset + size as usize].to_vec()))
+                Some(SectionBytes::Owned(Arc::from(
+                    &data[offset..offset + size as usize],
+                )))
             } else {
                 None
             };
@@ -697,6 +942,10 @@ fn extract_macho_sections_from_slice(macho: &MachO, data: &[u8]) -> MachoSection
                     info.eh_frame_svma = Some(addr);
                     info.eh_frame = section_data;
                 }
+                "__eh_frame_hdr" => {
+                    info.eh_frame_hdr_svma = Some(addr..(addr + size));
+                    info.eh_frame_hdr = section_data;
+                }
                 _ => {}
             }
         }
@@ -707,7 +956,7 @@ fn extract_macho_sections_from_slice(macho: &MachO, data: &[u8]) -> MachoSection
 
 /// Convert a `ModuleInfo` to a framehop Module.
 #[tracing::instrument(name = "Convert Mach-O module to framehop", level = "trace", skip(module), fields(name = %module.name))]
-pub fn module_to_framehop(module: &ModuleInfo) -> Option<framehop::Module<Arc<[u8]>>> {
+pub fn module_to_framehop(module: &ModuleInfo) -> Option<framehop::Module<FramehopSectionData>> {
     let section_info = module.section_info.as_ref()?;
 
     let explicit_info = framehop::ExplicitModuleSectionInfo {
@@ -723,9 +972,9 @@ pub fn module_to_framehop(module: &ModuleInfo) -> Option<framehop::Module<Arc<[u
             a..(a + size)
         }),
         eh_frame: section_info.eh_frame.clone(),
-        eh_frame_hdr_svma: None, // Mach-O doesn't have .eh_frame_hdr
-        eh_frame_hdr: None,
-        debug_frame: None,
+        eh_frame_hdr_svma: section_info.eh_frame_hdr_svma.clone(),
+        eh_frame_hdr: section_info.eh_frame_hdr.clone(),
+        debug_frame: section_info.debug_frame.clone(),
         text_segment_svma: section_info.text_segment_svma.clone(),
         text_segment: section_info.text_segment.clone(),
     };
@@ -741,6 +990,9 @@ pub fn module_to_framehop(module: &ModuleInfo) -> Option<framehop::Module<Arc<[u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use goblin::mach::Mach;
+    use memmap2::Mmap;
+    use std::fs::File;
 
     #[test]
     fn test_dyld_all_image_infos_struct_size() {
@@ -825,10 +1077,8 @@ mod tests {
                                 assert!(macho.header.cputype != 0);
                             }
                             Mach::Fat(fat) => {
-                                // Fat binary - should have multiple arches
-                                if let Ok(arches) = fat.arches() {
-                                    assert!(!arches.is_empty());
-                                }
+                                let mut arches = fat.iter_arches();
+                                assert!(matches!(arches.next(), Some(Ok(_))));
                             }
                         }
                     }

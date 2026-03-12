@@ -32,22 +32,33 @@ pub enum StackAccess {
         /// Base address (stack pointer at capture time)
         base: u64,
     },
+    /// Pre-captured buffer with on-demand fallback for out-of-range reads.
+    BufferedReader {
+        /// Stack memory bytes captured at the stack pointer.
+        data: Vec<u8>,
+        /// Base address (stack pointer at capture time)
+        base: u64,
+        /// Fallback reader for addresses outside the captured buffer.
+        reader: Box<dyn FnMut(u64) -> Option<u64> + Send>,
+    },
     /// On-demand reader (core files).
     Reader(Box<dyn FnMut(u64) -> Option<u64> + Send>),
+}
+
+/// Try to read a native-endian `u64` from `data` at `addr - base`.
+fn read_u64_from_buffer(data: &[u8], base: u64, addr: u64) -> Option<u64> {
+    let offset = addr.checked_sub(base)? as usize;
+    let bytes: [u8; 8] = data.get(offset..offset + 8)?.try_into().ok()?;
+    Some(u64::from_ne_bytes(bytes))
 }
 
 impl StackAccess {
     /// Read a u64 from the stack at the given address.
     pub fn read_u64(&mut self, addr: u64) -> Option<u64> {
         match self {
-            StackAccess::Buffer { data, base } => {
-                // 64-bit platform: u64 address fits in usize
-                let offset = addr.checked_sub(*base)? as usize;
-                if offset + 8 > data.len() {
-                    return None;
-                }
-                let bytes: [u8; 8] = data[offset..offset + 8].try_into().ok()?;
-                Some(u64::from_ne_bytes(bytes))
+            StackAccess::Buffer { data, base } => read_u64_from_buffer(data, *base, addr),
+            StackAccess::BufferedReader { data, base, reader } => {
+                read_u64_from_buffer(data, *base, addr).or_else(|| reader(addr))
             }
             StackAccess::Reader(read_fn) => read_fn(addr),
         }

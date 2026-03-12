@@ -60,26 +60,45 @@ fn classify_pid_access(pid: i32) -> PidAccess {
     }
 }
 
-/// Check whether a process exists without allocating.
+/// Call `proc_pidpath` into `buf`, returning the number of bytes written
+/// (including the NUL terminator) or a negative value on failure.
+///
+/// # Safety contract
+/// `buf` must be a valid writable buffer; `proc_pidpath` writes at most
+/// `buf.len()` bytes.
+fn raw_proc_pidpath(pid: i32, buf: &mut [u8]) -> i32 {
+    unsafe {
+        proc_pidpath(
+            pid as c_int,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            buf.len() as u32,
+        )
+    }
+}
+
+/// Check whether a process is still alive.
+///
+/// Uses `proc_pidpath` rather than `kill(pid, 0)` because the latter returns
+/// success for zombie processes (children that exited but haven't been reaped),
+/// which would cause callers like the profiling loop to spin indefinitely on a
+/// dead process.
+///
+/// Unlike [`executable_path`], this avoids allocating a `PathBuf` — it only
+/// checks whether `proc_pidpath` succeeds, making it suitable for hot loops.
 #[must_use]
 pub fn process_exists(pid: i32) -> bool {
-    classify_pid_access(pid) == PidAccess::Exists
+    if pid <= 0 {
+        return false;
+    }
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    raw_proc_pidpath(pid, &mut buf) > 0
 }
 
 /// Resolve the executable path for a process ID via `proc_pidpath`.
 #[must_use]
 pub fn executable_path(pid: i32) -> Option<PathBuf> {
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: `buf` is a valid writable buffer with length `buf.len()`,
-    // and `proc_pidpath` writes at most `buffersize` bytes.
-    let len = unsafe {
-        proc_pidpath(
-            pid as c_int,
-            buf.as_mut_ptr() as *mut std::ffi::c_void,
-            buf.len() as u32,
-        )
-    };
-    if len <= 0 {
+    if raw_proc_pidpath(pid, &mut buf) <= 0 {
         return None;
     }
 
