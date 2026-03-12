@@ -45,7 +45,7 @@ except ImportError:
             "Args",
             (),
             {
-                "duration": 30.0,
+                "duration": None,
                 "interval": 100,
                 "native": False,
                 "blocking": False,
@@ -69,8 +69,15 @@ if HAS_IPYTHON:
     class ProfileMagic(_MagicsBase):
         """IPython magic for profiling cell code with chronon."""
 
+        _DEFAULT_DURATION_SECS = 24.0 * 60.0 * 60.0
         _MIN_DURATION_SECS = 0.1
         _EXEC_START_DELAY_SECS = 0.01
+
+        def _profile_duration_secs(self, args: Any) -> float:
+            duration = args.duration
+            if duration is None:
+                duration = self._DEFAULT_DURATION_SECS
+            return max(duration, self._MIN_DURATION_SECS)
 
         def _sampling_mode(self, mode: str) -> SamplingMode:
             mode_map = {
@@ -94,7 +101,7 @@ if HAS_IPYTHON:
             return profile_process(
                 pid=os.getpid(),
                 output_path=profile_path,
-                duration_secs=max(args.duration, self._MIN_DURATION_SECS),
+                duration_secs=self._profile_duration_secs(args),
                 sample_interval_us=args.interval,
                 mode=self._sampling_mode(args.mode),
                 native=args.native,
@@ -113,6 +120,13 @@ if HAS_IPYTHON:
                 return
             shutil.copy(profile_path, output)
             print(f"Profile saved to {output}")
+
+        def _finish_profile_job(self, job: Any, args: Any) -> Any:
+            # Stop sampling as soon as the cell completes; `duration` remains
+            # a hard upper bound for long-running cells.
+            if not job.done:
+                job.cancel()
+            return job.wait(timeout=self._profile_duration_secs(args) + 5)
 
         def _render_profile(self, cell: str, code_path: str, profile_path: str) -> None:
             profile = read_profile(profile_path)
@@ -154,8 +168,8 @@ if HAS_IPYTHON:
             "-d",
             "--duration",
             type=float,
-            default=30.0,
-            help="Maximum profiling duration in seconds (default: 30)",
+            default=None,
+            help="Maximum profiling duration in seconds; omitted means profile until the cell finishes",
         )
         @argument(
             "-i",
@@ -194,6 +208,7 @@ if HAS_IPYTHON:
         def profile(self, line: str, cell: str) -> None:
             """
             Profile the cell while running in the current notebook kernel process.
+            Profiling stops when the cell finishes or the maximum duration is reached.
             """
             args = parse_argstring(self.profile, line)
 
@@ -205,7 +220,7 @@ if HAS_IPYTHON:
                 job = self._start_profile_job(args, profile_path)
                 self._execute_cell(cell, code_path)
 
-                result = job.wait(timeout=args.duration + 5)
+                result = self._finish_profile_job(job, args)
                 if result.sample_count <= 0 or not os.path.exists(profile_path):
                     print("No samples collected (workload may have finished too quickly)")
                     return
