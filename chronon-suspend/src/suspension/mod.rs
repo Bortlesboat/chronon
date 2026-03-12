@@ -40,6 +40,68 @@ pub enum StopReason {
     Signal(i32),
 }
 
+/// Evidence that a specific stop operation completed for a thread.
+///
+/// The generation changes on each successful stop so callers cannot safely
+/// reuse stale stop tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadStopped {
+    tid: ThreadId,
+    generation: u64,
+    reason: StopReason,
+}
+
+impl ThreadStopped {
+    pub(crate) fn new(tid: ThreadId, generation: u64, reason: StopReason) -> Self {
+        Self {
+            tid,
+            generation,
+            reason,
+        }
+    }
+
+    #[must_use]
+    pub fn tid(self) -> ThreadId {
+        self.tid
+    }
+
+    #[must_use]
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub fn reason(self) -> StopReason {
+        self.reason
+    }
+}
+
+/// Evidence that a specific stopped thread has been resumed.
+///
+/// This token is intentionally unforgeable outside the crate and is used to
+/// gate transitions from "captured while stopped" to "safe to unwind".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadResumed {
+    tid: ThreadId,
+    generation: u64,
+}
+
+impl ThreadResumed {
+    pub(crate) fn new(tid: ThreadId, generation: u64) -> Self {
+        Self { tid, generation }
+    }
+
+    #[must_use]
+    pub fn tid(self) -> ThreadId {
+        self.tid
+    }
+
+    #[must_use]
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
 /// Result of draining events from the process.
 #[derive(Debug, Default)]
 pub struct PollResult {

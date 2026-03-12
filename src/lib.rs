@@ -310,8 +310,9 @@ pub use chronon_unwind::{
 pub use chronon_process::CapturedRegs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use chronon_unwind::{
-    CapturedState, HybridFrame, HybridStack, NativeConfig, NativeFrame, NativeStack, NativeSymbol,
-    NativeUnwinder, NativeUnwinderStats, StackAccess, SymbolizerWrapper, ThreadCapture,
+    CapturedWhileStopped, HybridFrame, HybridStack, LiveNativeCapture, NativeConfig, NativeFrame,
+    NativeStack, NativeSymbol, NativeUnwinder, NativeUnwinderStats, ReadyToUnwind,
+    SymbolizerWrapper,
 };
 
 pub use chronon_suspend as suspension;

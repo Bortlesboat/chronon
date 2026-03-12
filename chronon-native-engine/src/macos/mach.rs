@@ -9,8 +9,8 @@
 
 use super::check_kern_return;
 use super::remote_memory::ForeignMemory;
+use crate::capture::CapturedThreadState;
 use crate::error::{Error, Result};
-use crate::CapturedThreadState;
 #[cfg(target_arch = "aarch64")]
 use chronon_process::Aarch64Regs;
 use chronon_process::CapturedRegs;
@@ -50,7 +50,7 @@ pub struct MachThreadInfo {
 ///
 /// Handles the Mach dance (suspend, `get_state`, resume) and
 /// stack memory reading via remapped task pages.
-pub struct MachCapture {
+pub(crate) struct MachCapture {
     /// Mach task port for the target process
     task: mach_port_t,
     /// Stack capture size in bytes
@@ -117,26 +117,6 @@ impl MachCapture {
         Ok(thread_acts)
     }
 
-    /// Capture thread state from an already-stopped thread.
-    ///
-    /// Reads registers and stack memory from a thread that has been suspended
-    /// via `blocking::ProcessController` or `blocking::MacOSSuspension`.
-    ///
-    /// Callers must ensure the thread is already suspended before invoking this.
-    ///
-    /// # Errors
-    /// Returns an error if reading registers or stack memory fails.
-    #[tracing::instrument(name = "Mach: capture registers+stack", level = "trace", skip(self))]
-    pub fn capture_stopped_thread_inner(
-        &self,
-        thread_act: thread_act_t,
-    ) -> Result<CapturedThreadState> {
-        let mut memory = ForeignMemory::new(self.task);
-        self.capture_stopped_thread(thread_act, |sp| {
-            self.read_stack_memory_with_memory(&mut memory, sp)
-        })
-    }
-
     /// Capture thread state using a caller-provided remapped-memory cache.
     ///
     /// Reusing the same `ForeignMemory` across samples avoids remapping the
@@ -146,7 +126,7 @@ impl MachCapture {
         level = "trace",
         skip(self, memory)
     )]
-    pub fn capture_stopped_thread_with_memory(
+    pub(crate) fn capture_stopped_thread_with_memory(
         &self,
         thread_act: thread_act_t,
         memory: &mut ForeignMemory,

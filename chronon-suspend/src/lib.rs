@@ -14,9 +14,9 @@
 //!
 //! ```rust,ignore
 //! use chronon_suspend::ProcessController;
-//! use chronon_native_engine::{LinuxLiveCapture, NativeConfig, NativeUnwinderCore};
-//! use chronon_process::capture::ThreadCapture;
-//! use chronon_process::NativeThreadId;
+//! use chronon_native_engine::{
+//!     LinuxLiveCapture, LiveNativeCapture, NativeConfig, NativeUnwinderCore,
+//! };
 //!
 //! let pid = 12345;
 //! let mut ctl = ProcessController::new(pid);
@@ -35,18 +35,21 @@
 //! let mut unwinder = NativeUnwinderCore::new(pid, NativeConfig::default());
 //!
 //! for &tid_raw in &tids {
-//!     let reason = ctl.stop_thread(tid_raw)?;
-//!     println!("thread {} stopped: {:?}", tid_raw, reason);
+//!     let stop_token = ctl.stop_thread(tid_raw)?;
+//!     println!("thread {} stopped: {:?}", tid_raw, stop_token.reason());
 //!
-//!     // 4. Capture registers + stack, then unwind.
-//!     let tid = NativeThreadId::new(tid_raw as u64);
-//!     if let Some(mut state) = capture.capture_inner(tid) {
-//!         let stack = unwinder.unwind(&mut state, |_| false)?;
+//!     // 4. Capture registers + stack while stopped.
+//!     if let Some(captured) = LiveNativeCapture::capture(&capture, stop_token) {
+//!         // 5. Resume before any native unwind or symbolization.
+//!         let resumed = ctl.continue_thread(stop_token, None)?;
+//!         let mut captured = captured
+//!             .after_resume(resumed)
+//!             .expect("resume token must match stopped capture");
+//!         let stack = unwinder.unwind_live(&mut captured, |_| false)?;
 //!         println!("  {} frames", stack.len());
+//!     } else {
+//!         let _ = ctl.continue_thread(stop_token, None)?;
 //!     }
-//!
-//!     // 5. Resume the thread so it continues running.
-//!     ctl.continue_thread(tid_raw, None)?;
 //! }
 //!
 //! // 6. Detach from all threads. Also runs automatically on Drop.
@@ -73,9 +76,9 @@
 //!     }
 //!
 //!     for &tid in &ctl.enumerate_threads()? {
-//!         ctl.stop_thread(tid)?;
+//!         let stopped = ctl.stop_thread(tid)?;
 //!         // ... capture and unwind ...
-//!         ctl.continue_thread(tid, None)?;
+//!         ctl.continue_thread(stopped, None)?;
 //!     }
 //!
 //!     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -122,7 +125,7 @@
 pub mod suspension;
 
 pub use suspension::{ControllerEvent, EventKind, EventQueue};
-pub use suspension::{PollResult, StopReason, ThreadId};
+pub use suspension::{PollResult, StopReason, ThreadId, ThreadResumed, ThreadStopped};
 
 #[cfg(target_os = "linux")]
 pub use suspension::linux::ProcessController;

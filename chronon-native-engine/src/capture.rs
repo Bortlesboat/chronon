@@ -2,10 +2,82 @@
 
 use chronon_process::capture::{CapturedState, StackAccess, ThreadCapture};
 use chronon_process::{CapturedRegs, NativeThreadId};
+use std::marker::PhantomData;
+
+/// Marker type for native captures created while the target thread is stopped.
+pub enum CapturedWhileStopped {}
+
+/// Marker type for native captures that are safe to pass to live native unwind.
+pub enum ReadyToUnwind {}
+
+/// Typed wrapper around live native capture state.
+///
+/// The marker prevents calling live native unwind until the capture has been
+/// explicitly transitioned to the post-resume state using a resume token.
+pub struct LiveNativeCapture<State> {
+    captured: CapturedState,
+    stopped_tid: chronon_suspend::ThreadId,
+    stop_generation: u64,
+    _marker: PhantomData<State>,
+}
+
+impl LiveNativeCapture<CapturedWhileStopped> {
+    /// Capture a stopped thread into the typed live-native wrapper.
+    pub fn capture<T: ThreadCapture + ?Sized>(
+        capture: &T,
+        stopped: chronon_suspend::ThreadStopped,
+    ) -> Option<Self> {
+        let tid = NativeThreadId::new(stopped.tid() as u64);
+        let captured = capture.capture_inner(tid)?;
+        if captured.tid as u64 != tid.as_u64() {
+            return None;
+        }
+        Some(Self::from_stopped(captured, stopped))
+    }
+
+    /// Wrap captured state taken while the target thread is stopped.
+    pub(crate) fn from_stopped(
+        captured: CapturedState,
+        stopped: chronon_suspend::ThreadStopped,
+    ) -> Self {
+        Self {
+            captured,
+            stopped_tid: stopped.tid(),
+            stop_generation: stopped.generation(),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Transition to the ready-to-unwind state after the thread has been resumed.
+    ///
+    /// Consumes the `ThreadResumed` token to prove the thread is no longer stopped.
+    pub fn after_resume(
+        self,
+        resume: chronon_suspend::ThreadResumed,
+    ) -> std::result::Result<LiveNativeCapture<ReadyToUnwind>, &'static str> {
+        if resume.tid() != self.stopped_tid || resume.generation() != self.stop_generation {
+            return Err("resume token does not match stopped native capture");
+        }
+
+        Ok(LiveNativeCapture {
+            captured: self.captured,
+            stopped_tid: self.stopped_tid,
+            stop_generation: self.stop_generation,
+            _marker: PhantomData,
+        })
+    }
+}
+
+impl<State> LiveNativeCapture<State> {
+    /// Mutable access to the underlying captured state.
+    pub(crate) fn captured_mut(&mut self) -> &mut CapturedState {
+        &mut self.captured
+    }
+}
 
 /// Captured thread state for native unwinding.
 #[derive(Debug, Clone)]
-pub struct CapturedThreadState {
+pub(crate) struct CapturedThreadState {
     /// Captured CPU registers (IP, SP, BP/FP, etc.)
     pub regs: CapturedRegs,
     /// Stack memory bytes starting from SP
@@ -16,6 +88,7 @@ pub struct CapturedThreadState {
     pub tid: i32,
 }
 
+#[cfg(test)]
 impl CapturedThreadState {
     /// Read a u64 from the captured stack at the given address.
     #[must_use]
@@ -26,11 +99,6 @@ impl CapturedThreadState {
         }
         let bytes: [u8; 8] = self.stack_data[offset..offset + 8].try_into().ok()?;
         Some(u64::from_ne_bytes(bytes))
-    }
-
-    /// Create a `read_stack` closure for use with framehop.
-    pub fn read_stack_fn(&self) -> impl Fn(u64) -> std::result::Result<u64, ()> + '_ {
-        move |addr: u64| self.read_stack_u64(addr).ok_or(())
     }
 }
 
@@ -166,12 +234,14 @@ mod macos_live {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    /// Live macOS process capture via Mach thread state APIs.
     pub struct MacOSLiveCapture {
         mach_capture: MachCapture,
         foreign_memory_by_tid: Mutex<HashMap<u64, Arc<Mutex<ForeignMemory>>>>,
     }
 
     impl MacOSLiveCapture {
+        /// Create capture for the given Mach task.
         #[must_use]
         pub fn new(task: mach_port_t, stack_size: usize) -> Self {
             let stack_size = if stack_size == 0 {
@@ -185,6 +255,7 @@ mod macos_live {
             }
         }
 
+        /// Get the Mach task port.
         #[must_use]
         pub fn task(&self) -> mach_port_t {
             self.mach_capture.task()

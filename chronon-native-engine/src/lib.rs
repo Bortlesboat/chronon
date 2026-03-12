@@ -13,9 +13,9 @@
 //!
 //! ```rust,ignore
 //! use chronon_suspend::ProcessController;
-//! use chronon_native_engine::{LinuxLiveCapture, NativeConfig, NativeUnwinderCore};
-//! use chronon_process::capture::ThreadCapture;
-//! use chronon_process::NativeThreadId;
+//! use chronon_native_engine::{
+//!     LinuxLiveCapture, LiveNativeCapture, NativeConfig, NativeUnwinderCore,
+//! };
 //!
 //! let pid = 12345;
 //!
@@ -23,24 +23,33 @@
 //! // ProcessController ptrace-seizes every thread in /proc/<pid>/task/.
 //! let mut ctl = ProcessController::new(pid);
 //! ctl.seize_all_threads()?;
+//! let tid_i32 = 12345;
+//! let stop_token = ctl.stop_thread(tid_i32)?;
 //!
-//! // Step 2 — capture registers + stack.
+//! // Step 2 — capture registers + stack while stopped.
 //! // LinuxLiveCapture reads registers via ptrace(GETREGS) and copies
-//! // 32 KiB of stack via process_vm_readv.  The returned CapturedState
-//! // contains a CapturedRegs (RIP, RSP, RBP) and a stack buffer.
+//! // 32 KiB of stack via process_vm_readv.  Wrap the result in a
+//! // LiveNativeCapture to track the stopped/resumed state.
 //! let capture = LinuxLiveCapture::new(pid, 32 * 1024);
-//! let tid = NativeThreadId::new(12345);
-//! let mut state = capture.capture_inner(tid)
+//! let captured = LiveNativeCapture::capture(&capture, stop_token)
 //!     .expect("capture failed -- is the thread stopped?");
 //!
-//! // Step 3 — unwind.
+//! // Step 3 — resume the thread.
+//! // The ThreadResumed token proves the thread is running again,
+//! // which is required before unwinding the captured stack.
+//! let resumed = ctl.continue_thread(stop_token, None)?;
+//! let mut ready = captured
+//!     .after_resume(resumed)
+//!     .expect("resume token must match stopped capture");
+//!
+//! // Step 4 — unwind.
 //! // The is_python_runtime callback marks CPython eval-loop frames so
 //! // chronon-unwind can splice in Python frames later.  Pass |_| false
 //! // if you don't care about Python.
 //! let mut unwinder = NativeUnwinderCore::new(pid, NativeConfig::default());
-//! let native_stack = unwinder.unwind(&mut state, |_pc| false)?;
+//! let native_stack = unwinder.unwind_live(&mut ready, |_pc| false)?;
 //!
-//! // Step 4 — inspect the result.
+//! // Step 5 — inspect the result.
 //! // NativeStack is ordered innermost (top of stack) to outermost (main).
 //! println!("{} frames (truncated={})", native_stack.len(), native_stack.is_truncated());
 //! for frame in native_stack.frames() {
@@ -56,48 +65,11 @@
 //!     }
 //! }
 //!
-//! // Don't forget to let the process continue.
+//! // Don't forget to detach when you're done sampling.
 //! ctl.detach_all();
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! # How to get from a core file to frames
-//!
-//! ```rust,ignore
-//! use chronon_process::{CoreFileProcess, LibDiscoveryMethod};
-//! use chronon_native_engine::{CoreFileCapture, NativeConfig, NativeUnwinderCore};
-//! use chronon_process::capture::ThreadCapture;
-//! use chronon_process::NativeThreadId;
-//!
-//! // Open the core file: this parses ELF headers, PT_LOAD segments,
-//! // and NT_PRSTATUS notes.
-//! let core = CoreFileProcess::open(
-//!     std::path::Path::new("python.core"),
-//!     LibDiscoveryMethod::Auto,
-//! )?;
-//!
-//! // Extract per-thread register state from the core.
-//! let thread_states = core.parse_thread_states()?;
-//!
-//! // Wrap in a CoreFileCapture.  Unlike LinuxLiveCapture (which copies a
-//! // stack buffer), this reads stack memory on demand from the core's
-//! // PT_LOAD segments via a closure.
-//! let capture = CoreFileCapture::new(thread_states.clone(), core.clone());
-//!
-//! let mut unwinder = NativeUnwinderCore::new(0, NativeConfig::default());
-//!
-//! for ts in &thread_states {
-//!     let tid = NativeThreadId::new(ts.tid as u64);
-//!     if let Some(mut state) = capture.capture_inner(tid) {
-//!         let stack = unwinder.unwind(&mut state, |_| false)?;
-//!         println!("tid={}: {} frames", ts.tid, stack.len());
-//!         for frame in stack.frames() {
-//!             println!("  {}", frame.func_name());
-//!         }
-//!     }
-//! }
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
 //! # Configuring the unwinder
 //!
 //! [`NativeConfig`] controls stack capture size, symbolization, inline frame
@@ -115,22 +87,11 @@
 //!
 //! # Unwind methods
 //!
-//! [`NativeUnwinderCore`] has three entry points depending on what kind
-//! of captured state you have:
-//!
-//! [`NativeUnwinderCore::unwind`] takes a `&mut CapturedState` (what
-//! `capture_inner()` returns). This is the one you'll use in the examples
-//! above and the most common entry point.
-//!
-//! [`NativeUnwinderCore::unwind_from_captured`] takes a
-//! `&CapturedThreadState`, which is the crate's own struct containing a
-//! `Vec<u8>` stack buffer and a `stack_base` address. Use this if you're
-//! constructing thread state from your own data source.
-//!
-//! [`NativeUnwinderCore::unwind_with_memory_reader`] takes raw
-//! `CapturedRegs` and a `FnMut(u64) -> Result<u64, ()>` for reading stack
-//! memory. This is the most flexible -- you provide registers and a read
-//! callback, and the unwinder doesn't care where they came from.
+//! [`NativeUnwinderCore::unwind_live`] is the public live-process entry point.
+//! It takes a
+//! `&mut LiveNativeCapture<ReadyToUnwind>`. Use this for live-process
+//! profiling -- the typestate ensures you captured while the thread was
+//! stopped and only unwind after resuming it.
 //!
 //! # Utilities
 //!
@@ -160,9 +121,9 @@ pub(crate) type FramehopSectionData = crate::macos::SectionBytes;
 #[cfg(not(target_os = "macos"))]
 pub(crate) type FramehopSectionData = std::sync::Arc<[u8]>;
 
-pub use capture::CapturedThreadState;
 #[cfg(target_os = "macos")]
 pub use capture::MacOSLiveCapture;
+pub use capture::{CapturedWhileStopped, LiveNativeCapture, ReadyToUnwind};
 #[cfg(target_os = "linux")]
 pub use capture::{CoreFileCapture, LinuxLiveCapture};
 pub use error::{Error, Result};

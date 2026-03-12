@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tracing::{debug, trace};
 
-use super::{EventKind, EventQueue, PollResult, StopReason};
+use super::{EventKind, EventQueue, PollResult, StopReason, ThreadResumed, ThreadStopped};
 
 /// `PTRACE_EVENT_CLONE` (value 3) - thread creation via clone.
 const PTRACE_EVENT_CLONE: i32 = 3;
@@ -113,8 +113,16 @@ fn is_group_stop(tid: i32, sig: Signal) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThreadState {
-    Running,
-    Stopped(StopReason),
+    Running { generation: u64 },
+    Stopped { reason: StopReason, generation: u64 },
+}
+
+impl ThreadState {
+    fn generation(self) -> u64 {
+        match self {
+            Self::Running { generation } | Self::Stopped { generation, .. } => generation,
+        }
+    }
 }
 
 enum DrainAction {
@@ -239,14 +247,15 @@ impl ProcessController {
                 return Err(Error::RuntimeError(format!("seize {tid}: {e}")));
             }
         }
-        self.threads.insert(tid, ThreadState::Running);
+        self.threads
+            .insert(tid, ThreadState::Running { generation: 0 });
         self.record_event(Some(tid), EventKind::ThreadSeized);
         Ok(())
     }
-    pub fn stop_thread(&mut self, tid: i32) -> Result<StopReason> {
-        if let Some(ThreadState::Stopped(r)) = self.threads.get(&tid) {
-            trace!(target: "ptrace::thread", tid, ?r, "thread already stopped");
-            return Ok(*r);
+    pub fn stop_thread(&mut self, tid: i32) -> Result<ThreadStopped> {
+        if let Some(ThreadState::Stopped { reason, generation }) = self.threads.get(&tid) {
+            trace!(target: "ptrace::thread", tid, ?reason, "thread already stopped");
+            return Ok(ThreadStopped::new(tid, *generation, *reason));
         }
 
         if !self.threads.contains_key(&tid) {
@@ -258,8 +267,14 @@ impl ProcessController {
 
         let nix_tid = Pid::from_raw(tid);
         trace!(target: "ptrace::thread", tid, "sending PTRACE_INTERRUPT");
+        let generation = self
+            .threads
+            .get(&tid)
+            .map(|state| state.generation().saturating_add(1))
+            .unwrap_or(1);
+
         match ptrace::interrupt(nix_tid) {
-            Ok(()) => self.wait_for_thread(tid, STOP_WAIT_TIMEOUT),
+            Ok(()) => self.wait_for_thread(tid, generation, STOP_WAIT_TIMEOUT),
             Err(nix::errno::Errno::ESRCH) => {
                 self.threads.remove(&tid);
                 Err(Error::ProcessNotFound(format!("{tid} exited")))
@@ -267,38 +282,61 @@ impl ProcessController {
             Err(e) => Err(Error::RuntimeError(format!("interrupt {tid}: {e}"))),
         }
     }
-    pub fn continue_thread(&mut self, tid: i32, signal: Option<Signal>) -> Result<()> {
+    pub fn continue_thread(
+        &mut self,
+        stopped: ThreadStopped,
+        signal: Option<Signal>,
+    ) -> Result<ThreadResumed> {
+        let tid = stopped.tid();
+        let generation = stopped.generation();
         let nix_tid = Pid::from_raw(tid);
 
         if matches!(
             self.threads.get(&tid),
-            Some(ThreadState::Stopped(StopReason::GroupStop))
+            Some(ThreadState::Stopped {
+                reason: StopReason::GroupStop,
+                generation: current_generation,
+            }) if *current_generation == generation
         ) {
             trace!(target: "ptrace::thread", tid, "resuming group-stopped thread with PTRACE_LISTEN");
             return match ptrace_listen(nix_tid) {
                 Ok(()) => {
-                    self.threads.insert(tid, ThreadState::Running);
+                    self.threads
+                        .insert(tid, ThreadState::Running { generation });
                     self.record_event(Some(tid), EventKind::ThreadResumed);
-                    Ok(())
+                    Ok(ThreadResumed::new(tid, generation))
                 }
                 Err(nix::errno::Errno::ESRCH) => {
                     self.threads.remove(&tid);
-                    Ok(())
+                    Ok(ThreadResumed::new(tid, generation))
                 }
                 Err(e) => Err(Error::RuntimeError(format!("listen {tid}: {e}"))),
             };
         }
 
+        if !matches!(
+            self.threads.get(&tid),
+            Some(ThreadState::Stopped {
+                generation: current_generation,
+                ..
+            }) if *current_generation == generation
+        ) {
+            return Err(Error::RuntimeError(format!(
+                "stale or mismatched stop token for tid {tid}"
+            )));
+        }
+
         trace!(target: "ptrace::thread", tid, ?signal, "resuming thread with PTRACE_CONT");
         match ptrace::cont(nix_tid, signal) {
             Ok(()) => {
-                self.threads.insert(tid, ThreadState::Running);
+                self.threads
+                    .insert(tid, ThreadState::Running { generation });
                 self.record_event(Some(tid), EventKind::ThreadResumed);
-                Ok(())
+                Ok(ThreadResumed::new(tid, generation))
             }
             Err(nix::errno::Errno::ESRCH) => {
                 self.threads.remove(&tid);
-                Ok(())
+                Ok(ThreadResumed::new(tid, generation))
             }
             Err(e) => Err(Error::RuntimeError(format!("cont {tid}: {e}"))),
         }
@@ -432,7 +470,8 @@ impl ProcessController {
                 if let Err(e) = ptrace::cont(new_nix_tid, None) {
                     debug!(target: "ptrace::drain", new_tid, "failed to resume clone child: {}", e);
                 }
-                self.threads.insert(new_tid, ThreadState::Running);
+                self.threads
+                    .insert(new_tid, ThreadState::Running { generation: 0 });
                 trace!(target: "ptrace::drain", new_tid, parent_tid, "new thread added");
                 self.record_event(
                     Some(new_tid),
@@ -450,7 +489,8 @@ impl ProcessController {
                 if let Err(e) = ptrace::cont(new_nix_tid, None) {
                     debug!(target: "ptrace::drain", new_tid, "failed to resume clone child: {}", e);
                 }
-                self.threads.insert(new_tid, ThreadState::Running);
+                self.threads
+                    .insert(new_tid, ThreadState::Running { generation: 0 });
                 self.record_event(
                     Some(new_tid),
                     EventKind::ThreadCreated {
@@ -485,7 +525,7 @@ impl ProcessController {
         for tid in tids {
             let nix_tid = Pid::from_raw(tid);
 
-            if matches!(self.threads.get(&tid), Some(ThreadState::Running))
+            if matches!(self.threads.get(&tid), Some(ThreadState::Running { .. }))
                 && ptrace::interrupt(nix_tid).is_ok()
             {
                 // The waitpid might return a CLONE event if the thread was
@@ -531,7 +571,12 @@ impl ProcessController {
         self.threads.clear();
     }
 
-    fn wait_for_thread(&mut self, target: i32, timeout: Duration) -> Result<StopReason> {
+    fn wait_for_thread(
+        &mut self,
+        target: i32,
+        generation: u64,
+        timeout: Duration,
+    ) -> Result<ThreadStopped> {
         let target_pid = Pid::from_raw(target);
         let deadline = Instant::now() + timeout;
 
@@ -561,8 +606,9 @@ impl ProcessController {
             match status {
                 WaitStatus::Stopped(_, sig) => {
                     let reason = self.classify_stop(target, sig);
-                    self.threads.insert(target, ThreadState::Stopped(reason));
-                    return Ok(reason);
+                    self.threads
+                        .insert(target, ThreadState::Stopped { reason, generation });
+                    return Ok(ThreadStopped::new(target, generation, reason));
                 }
                 WaitStatus::PtraceEvent(_, _, event) if event == PTRACE_EVENT_CLONE => {
                     // Thread cloned between our PTRACE_INTERRUPT and waitpid.
@@ -588,7 +634,8 @@ impl ProcessController {
                                 if let Err(e) = ptrace::cont(new_nix_tid, None) {
                                     debug!(target: "ptrace::thread", new_tid, "failed to resume clone child: {}", e);
                                 }
-                                self.threads.insert(new_tid, ThreadState::Running);
+                                self.threads
+                                    .insert(new_tid, ThreadState::Running { generation: 0 });
                                 self.record_event(
                                     Some(new_tid),
                                     EventKind::ThreadCreated {
@@ -607,9 +654,18 @@ impl ProcessController {
                     }
 
                     // The parent is stopped at the clone trap
-                    self.threads
-                        .insert(target, ThreadState::Stopped(StopReason::Interrupted));
-                    return Ok(StopReason::Interrupted);
+                    self.threads.insert(
+                        target,
+                        ThreadState::Stopped {
+                            reason: StopReason::Interrupted,
+                            generation,
+                        },
+                    );
+                    return Ok(ThreadStopped::new(
+                        target,
+                        generation,
+                        StopReason::Interrupted,
+                    ));
                 }
                 WaitStatus::PtraceEvent(_, _, event) => {
                     let reason = if event == PTRACE_EVENT_STOP {
@@ -617,8 +673,9 @@ impl ProcessController {
                     } else {
                         StopReason::Trap
                     };
-                    self.threads.insert(target, ThreadState::Stopped(reason));
-                    return Ok(reason);
+                    self.threads
+                        .insert(target, ThreadState::Stopped { reason, generation });
+                    return Ok(ThreadStopped::new(target, generation, reason));
                 }
                 WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => {
                     self.threads.remove(&target);

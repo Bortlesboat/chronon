@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::mem;
 use tracing::{debug, trace};
 
-use super::{EventKind, EventQueue, PollResult, StopReason};
+use super::{EventKind, EventQueue, PollResult, StopReason, ThreadResumed, ThreadStopped};
 
 extern "C" {
     fn mach_port_deallocate(task: mach_port_t, name: mach_port_t) -> i32;
@@ -29,6 +29,7 @@ extern "C" {
 struct ThreadInfo {
     port: thread_act_t,
     state: ThreadState,
+    generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +110,7 @@ impl ProcessController {
                 e.insert(ThreadInfo {
                     port: thread_port,
                     state: ThreadState::Running,
+                    generation: 0,
                 });
                 self.record_event(Some(thread_port), EventKind::ThreadSeized);
             } else {
@@ -119,11 +121,11 @@ impl ProcessController {
 
         Ok(())
     }
-    pub fn stop_thread(&mut self, tid: u32) -> Result<StopReason> {
+    pub fn stop_thread(&mut self, tid: u32) -> Result<ThreadStopped> {
         if let Some(info) = self.threads.get(&tid) {
             if let ThreadState::Stopped(reason) = info.state {
                 trace!(target: "mach::thread", tid, ?reason, "thread already stopped");
-                return Ok(reason);
+                return Ok(ThreadStopped::new(tid, info.generation, reason));
             }
         }
 
@@ -144,18 +146,30 @@ impl ProcessController {
         let reason = StopReason::Interrupted;
         if let Some(info) = self.threads.get_mut(&tid) {
             info.state = ThreadState::Stopped(reason);
+            info.generation = info.generation.saturating_add(1);
+            let generation = info.generation;
+            let token = ThreadStopped::new(tid, generation, reason);
+            let _ = info;
+            self.record_event(Some(tid), EventKind::ThreadStopped { reason });
+            return Ok(token);
         }
-        self.record_event(Some(tid), EventKind::ThreadStopped { reason });
-        Ok(reason)
+        Err(Error::RuntimeError(format!("Unknown thread {tid}")))
     }
-    pub fn continue_thread(&mut self, tid: u32, _signal: Option<i32>) -> Result<()> {
+    pub fn continue_thread(
+        &mut self,
+        stopped: ThreadStopped,
+        _signal: Option<i32>,
+    ) -> Result<ThreadResumed> {
+        let tid = stopped.tid();
+        let generation = stopped.generation();
         let info = self.threads.get(&tid).copied();
 
         match info {
             Some(ThreadInfo {
                 port,
                 state: ThreadState::Stopped(_),
-            }) => {
+                generation: current_generation,
+            }) if current_generation == generation => {
                 trace!(target: "mach::thread", tid, "resuming thread");
                 let kr = unsafe { thread_resume(port) };
                 if kr != KERN_SUCCESS {
@@ -163,15 +177,18 @@ impl ProcessController {
                     if let Some(old) = self.threads.remove(&tid) {
                         unsafe { mach_port_deallocate(mach_task_self(), old.port) };
                     }
-                    return Ok(());
+                    return Ok(ThreadResumed::new(tid, generation));
                 }
                 if let Some(info) = self.threads.get_mut(&tid) {
                     info.state = ThreadState::Running;
                 }
                 self.record_event(Some(tid), EventKind::ThreadResumed);
-                Ok(())
+                Ok(ThreadResumed::new(tid, generation))
             }
-            _ => Ok(()),
+            Some(_) => Err(Error::RuntimeError(format!(
+                "stale or mismatched stop token for tid {tid}"
+            ))),
+            None => Ok(ThreadResumed::new(tid, generation)),
         }
     }
     pub fn drain_events(&mut self) -> Result<PollResult> {
@@ -215,6 +232,7 @@ impl ProcessController {
                     ThreadInfo {
                         port: thread_port,
                         state: ThreadState::Running,
+                        generation: 0,
                     },
                 );
                 new_count += 1;

@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 chronon-process = { path = "../chronon-process" }
+chronon-suspend = { path = "../chronon-suspend" }
 chronon-python-engine = { path = "../chronon-python-engine" }
 libc = "0.2"
 tracing = "0.1"

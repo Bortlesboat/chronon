@@ -10,11 +10,11 @@ pub mod hybrid;
 pub mod unwinder;
 
 pub use chronon_native_engine::{
-    is_python_module, path_to_name, CapturedThreadState, ModuleInfoRecord, ModuleSource,
-    NativeConfig, NativeFrame, NativeFramehopErrorKind, NativeStack, NativeSymbol,
-    NativeUnwindStopReason, NativeUnwinderStats, SymModule, SymbolizerWrapper, SymbolsRc,
+    is_python_module, path_to_name, CapturedWhileStopped, LiveNativeCapture, ModuleInfoRecord,
+    ModuleSource, NativeConfig, NativeFrame, NativeFramehopErrorKind, NativeStack, NativeSymbol,
+    NativeUnwindStopReason, NativeUnwinderStats, ReadyToUnwind, SymModule, SymbolizerWrapper,
+    SymbolsRc,
 };
-pub use chronon_process::capture::{CapturedState, StackAccess, ThreadCapture};
 pub use hybrid::{HybridFrame, HybridStack};
 pub use unwinder::NativeUnwinder;
 
@@ -31,13 +31,11 @@ pub use chronon_native_engine::linux::r_debug;
 #[cfg(target_os = "linux")]
 pub use chronon_native_engine::linux::CoreModuleLoader;
 #[cfg(target_os = "linux")]
-pub use chronon_native_engine::linux::PtraceCapture;
-#[cfg(target_os = "linux")]
 pub use chronon_native_engine::linux::{ModuleInfo as LinuxModuleInfo, ModuleManager};
 
 #[cfg(target_os = "macos")]
 pub use chronon_native_engine::macos::mach;
 #[cfg(target_os = "macos")]
-pub use chronon_native_engine::macos::mach::{get_thread_id, MachCapture, MachThreadInfo};
+pub use chronon_native_engine::macos::mach::{get_thread_id, MachThreadInfo};
 #[cfg(target_os = "macos")]
 pub use chronon_native_engine::macos::{DyldModuleManager, ModuleInfo as MacOSModuleInfo};

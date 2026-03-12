@@ -2,10 +2,9 @@
 
 use crate::FramehopSectionData;
 use crate::{
-    CapturedThreadState, NativeConfig, NativeFrame, NativeStack, NativeUnwindStopReason,
-    NativeUnwinderStats, SymModule, SymbolizerWrapper,
+    LiveNativeCapture, NativeConfig, NativeFrame, NativeStack, NativeUnwindStopReason,
+    NativeUnwinderStats, ReadyToUnwind, SymModule, SymbolizerWrapper,
 };
-use chronon_process::capture::CapturedState;
 use chronon_process::CapturedRegs;
 use framehop::Unwinder;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -103,56 +102,24 @@ impl NativeUnwinderCore {
         }
     }
 
-    /// Unwind frames from an already captured thread state.
+    /// Unwind frames from post-resume live captured state.
     ///
     /// # Errors
     /// Returns an error when register conversion fails for the host architecture.
-    pub fn unwind_from_captured<F>(
+    pub fn unwind_live<F>(
         &mut self,
-        captured: &CapturedThreadState,
+        captured: &mut LiveNativeCapture<ReadyToUnwind>,
         mut is_python_runtime: F,
     ) -> std::result::Result<NativeStack, String>
     where
         F: FnMut(u64) -> bool,
     {
-        let (pc, regs) = Self::convert_regs(&captured.regs)?;
-        let stack_base = captured.stack_base;
-        let stack_data = &captured.stack_data;
-
-        let mut read_stack = |addr: u64| -> std::result::Result<u64, ()> {
-            let offset = addr.checked_sub(stack_base).ok_or(())?;
-            let idx = offset as usize;
-            if idx + 8 > stack_data.len() {
-                return Err(());
-            }
-            let bytes: [u8; 8] = stack_data[idx..idx + 8].try_into().map_err(|_| ())?;
-            Ok(u64::from_ne_bytes(bytes))
-        };
-
-        Ok(self.unwind_with_reader(pc, regs, &mut read_stack, &mut is_python_runtime))
-    }
-
-    /// Unwind frames from a generic captured state wrapper.
-    ///
-    /// # Errors
-    /// Returns an error when register conversion fails for the host architecture.
-    pub fn unwind<F>(
-        &mut self,
-        captured: &mut CapturedState,
-        mut is_python_runtime: F,
-    ) -> std::result::Result<NativeStack, String>
-    where
-        F: FnMut(u64) -> bool,
-    {
+        let captured = captured.captured_mut();
         let (pc, regs) = Self::convert_regs(&captured.regs)?;
         let mut read_fn = captured.stack.as_read_fn();
         Ok(self.unwind_with_reader(pc, regs, &mut read_fn, &mut is_python_runtime))
     }
 
-    /// Unwind frames using a caller-provided stack memory reader.
-    ///
-    /// # Errors
-    /// Returns an error when register conversion fails for the host architecture.
     pub fn unwind_with_memory_reader<R, F>(
         &mut self,
         regs: &CapturedRegs,

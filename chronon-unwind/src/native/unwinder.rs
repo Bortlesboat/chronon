@@ -4,10 +4,13 @@
 //! delegating framehop unwinding and symbolization to `chronon-native-engine`.
 
 use crate::native::{
-    CapturedState, CapturedThreadState, NativeConfig, NativeStack, NativeUnwinderStats,
+    LiveNativeCapture, NativeConfig, NativeStack, NativeUnwinderStats, ReadyToUnwind,
 };
 use chronon_native_engine::{ModuleSource, NativeUnwinderCore, SymModule};
 use chronon_process::{Error, Result};
+
+#[cfg(target_os = "linux")]
+use chronon_process::CapturedRegs;
 
 #[cfg(target_os = "linux")]
 use chronon_native_engine::linux::{CoreModuleLoader, LinkMapReader, ModuleManager};
@@ -18,9 +21,6 @@ use chronon_process::process::corefile::SharedLibrary;
 use chronon_native_engine::macos::DyldModuleManager;
 #[cfg(target_os = "macos")]
 use mach2::port::mach_port_t;
-
-#[cfg(target_os = "linux")]
-use chronon_process::CapturedRegs;
 
 #[cfg(all(
     target_os = "linux",
@@ -180,76 +180,19 @@ impl NativeUnwinder {
         Ok(())
     }
 
-    #[tracing::instrument(
-        name = "Unwind native stack (captured)",
-        level = "debug",
-        skip(self, captured)
-    )]
-    /// Unwind a stack from pre-captured register/stack state.
-    ///
-    /// # Errors
-    /// Returns an error when unwinding fails.
-    pub fn unwind_from_captured(&mut self, captured: &CapturedThreadState) -> Result<NativeStack> {
-        self.core
-            .unwind_from_captured(captured, |addr| self.module_manager.is_python_address(addr))
-            .map_err(Error::RuntimeError)
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tracing::instrument(
-        name = "Unwind native stack (core file)",
-        level = "debug",
-        skip(self, regs, read_memory)
-    )]
-    /// Unwind using a caller-provided memory reader, typically for core files.
-    ///
-    /// # Errors
-    /// Returns an error when unwinding fails.
-    pub fn unwind_with_memory_reader<F>(
-        &mut self,
-        regs: &CapturedRegs,
-        mut read_memory: F,
-    ) -> Result<NativeStack>
-    where
-        F: FnMut(u64) -> std::result::Result<u64, ()>,
-    {
-        crate::debug_log!(
-            "Native unwind start",
-            "unwind_with_memory_reader: Starting unwind from regs"
-        );
-
-        let result = self
-            .core
-            .unwind_with_memory_reader(regs, &mut read_memory, |addr| {
-                if let Some(ref loader) = self.core_module_loader {
-                    loader.is_python_address(addr)
-                } else {
-                    self.module_manager.is_python_address(addr)
-                }
-            })
-            .map_err(Error::RuntimeError);
-
-        if let Ok(ref stack) = result {
-            crate::debug_log!(
-                "Native unwind complete",
-                "unwind_with_memory_reader: Unwound {} frames",
-                stack.frames.len()
-            );
-        }
-
-        result
-    }
-
     #[tracing::instrument(name = "Unwind native stack", level = "debug", skip(self, captured))]
-    /// Unwind native frames from captured state.
+    /// Unwind native frames from post-resume live captured state.
     ///
     /// # Errors
     /// Returns an error when unwinding fails.
-    pub fn unwind(&mut self, captured: &mut CapturedState) -> Result<NativeStack> {
+    pub fn unwind_live(
+        &mut self,
+        captured: &mut LiveNativeCapture<ReadyToUnwind>,
+    ) -> Result<NativeStack> {
         #[cfg(target_os = "linux")]
         {
             self.core
-                .unwind(captured, |addr| {
+                .unwind_live(captured, |addr| {
                     if let Some(ref loader) = self.core_module_loader {
                         loader.is_python_address(addr)
                     } else {
@@ -262,9 +205,29 @@ impl NativeUnwinder {
         #[cfg(target_os = "macos")]
         {
             self.core
-                .unwind(captured, |addr| self.module_manager.is_python_address(addr))
+                .unwind_live(captured, |addr| self.module_manager.is_python_address(addr))
                 .map_err(Error::RuntimeError)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn unwind_with_memory_reader<F>(
+        &mut self,
+        regs: &CapturedRegs,
+        mut read_memory: F,
+    ) -> Result<NativeStack>
+    where
+        F: FnMut(u64) -> std::result::Result<u64, ()>,
+    {
+        self.core
+            .unwind_with_memory_reader(regs, &mut read_memory, |addr| {
+                if let Some(ref loader) = self.core_module_loader {
+                    loader.is_python_address(addr)
+                } else {
+                    self.module_manager.is_python_address(addr)
+                }
+            })
+            .map_err(Error::RuntimeError)
     }
 
     #[must_use]

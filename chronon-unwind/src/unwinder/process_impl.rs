@@ -3,7 +3,9 @@
 //! This module contains the implementation of `RemoteUnwinder` for the `Process` type,
 //! providing methods like `init()` and `get_stack_trace()`.
 
-use crate::native::NativeFramehopErrorKind;
+use crate::native::{
+    CapturedWhileStopped, LiveNativeCapture, NativeFramehopErrorKind, ReadyToUnwind,
+};
 use crate::python::stack::threads;
 use crate::stats::SampleErrorKind;
 use crate::types::frame::FrameList;
@@ -26,11 +28,22 @@ const MAX_THREADS: usize = 4096;
 
 type NativeUnwindResult = std::result::Result<crate::native::NativeStack, Error>;
 
+enum CapturedNativeState {
+    Live(LiveNativeCapture<CapturedWhileStopped>),
+    #[cfg(target_os = "linux")]
+    Core(chronon_process::capture::CapturedState),
+}
+
+enum ReadyNativeState {
+    Live(LiveNativeCapture<ReadyToUnwind>),
+    #[cfg(target_os = "linux")]
+    Core(chronon_process::capture::CapturedState),
+}
+
 /// State captured while a thread is stopped for unwinding.
 struct StoppedThreadState {
-    tid: NativeThreadId,
-    stopped: bool,
-    native_state: Option<chronon_process::capture::CapturedState>,
+    stopped: Option<chronon_suspend::ThreadStopped>,
+    native_state: Option<CapturedNativeState>,
 }
 
 /// Result of attempting to merge native and Python stacks.
@@ -439,16 +452,16 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         let state = self.prepare_thread_for_unwind(ctx.tstate_addr)?;
         let _span = state
             .stopped
-            .then(|| tracing::debug_span!("Thread stopped", tid = %state.tid).entered());
+            .map(|stopped| tracing::debug_span!("Thread stopped", tid = stopped.tid()).entered());
 
         let unwind_result = threads::unwind_stack_for_thread(self, ctx, cpu_state);
-        self.finish_thread_unwind(&state);
+        let native_state = self.finish_thread_unwind(state);
         let mut unwind_result = unwind_result?;
 
-        if let (Some(native_state), Some(ref mut thread_info)) =
-            (state.native_state, &mut unwind_result.thread_info)
+        if let (Some(mut native_state), Some(ref mut thread_info)) =
+            (native_state, &mut unwind_result.thread_info)
         {
-            let Some(native_stack) = self.unwind_native_stack(native_state) else {
+            let Some(native_stack) = self.unwind_native_stack(&mut native_state) else {
                 return Ok(unwind_result);
             };
             self.merge_native_stack(thread_info, native_stack)?;
@@ -470,35 +483,35 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
     /// Stop a thread using `ProcessController` (Linux) or `ThreadStopper` (macOS).
     ///
-    /// Returns true if the thread was successfully stopped.
-    /// For core files, threads are already frozen so this always returns true.
+    /// Returns a stop token if the thread was successfully stopped.
+    /// For core files, threads are already frozen so this returns `None`.
     /// Caller must call `resume_thread` when done.
     #[tracing::instrument(name = "Stop thread", level = "debug", skip(self), fields(tid = %tid))]
-    fn stop_thread(&mut self, tid: NativeThreadId) -> bool {
+    fn stop_thread(&mut self, tid: NativeThreadId) -> Option<chronon_suspend::ThreadStopped> {
         #[cfg(target_os = "linux")]
         {
             // Core file threads are already frozen — no suspension needed.
             if matches!(self.handle, Process::CoreFile(_)) {
-                return true;
+                return None;
             }
 
             let tid_i32 = tid.as_u64() as i32;
 
             if let Some(controller) = self.process_controller_mut() {
                 match controller.stop_thread(tid_i32) {
-                    Ok(_) => return true,
+                    Ok(token) => return Some(token),
                     Err(Error::ProcessNotFound(_)) => {
                         // Thread exited between enumeration and stop —
                         // normal race condition, not actionable by the user.
                         tracing::debug!(tid = tid_i32, "thread exited before native unwinding");
-                        return false;
+                        return None;
                     }
                     Err(e) => {
                         tracing::warn!(
                             tid = tid_i32,
                             "failed to stop thread for native unwinding: {e}"
                         );
-                        return false;
+                        return None;
                     }
                 }
             }
@@ -509,7 +522,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 );
             }
 
-            false
+            None
         }
 
         #[cfg(target_os = "macos")]
@@ -521,21 +534,18 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                         "native/blocking profiling requires process controller but it was not initialized"
                     );
                 }
-                return false;
+                return None;
             };
 
             // Find thread_act matching the thread_id
             let thread_acts = controller.enumerate_threads();
-            let Some(thread_act) = crate::native::mach::find_thread_act(&thread_acts, tid.as_u64())
-            else {
-                return false;
-            };
+            let thread_act = crate::native::mach::find_thread_act(&thread_acts, tid.as_u64())?;
 
             match controller.stop_thread(thread_act) {
-                Ok(_) => true,
+                Ok(token) => Some(token),
                 Err(e) => {
                     tracing::warn!(tid = %tid, "failed to stop thread for native unwinding: {e}");
-                    false
+                    None
                 }
             }
         }
@@ -543,49 +553,64 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = tid;
-            false
+            None
         }
     }
 
     /// Resume a stopped thread.
     #[cfg(target_os = "linux")]
-    fn resume_thread(&mut self, tid: NativeThreadId) {
-        let tid_i32 = tid.as_u64() as i32;
-
+    fn resume_thread(
+        &mut self,
+        stopped: chronon_suspend::ThreadStopped,
+    ) -> Option<chronon_suspend::ThreadResumed> {
         if let Some(controller) = self.process_controller_mut() {
-            if let Err(e) = controller.continue_thread(tid_i32, None) {
-                tracing::warn!(tid = tid_i32, "failed to resume thread: {e}");
+            match controller.continue_thread(stopped, None) {
+                Ok(token) => return Some(token),
+                Err(e) => tracing::warn!(tid = stopped.tid(), "failed to resume thread: {e}"),
             }
         }
+        None
     }
 
     /// Resume a stopped thread.
     #[cfg(target_os = "macos")]
-    fn resume_thread(&mut self, tid: NativeThreadId) {
-        let Some(controller) = self.process_controller_mut() else {
-            return;
-        };
+    fn resume_thread(
+        &mut self,
+        stopped: chronon_suspend::ThreadStopped,
+    ) -> Option<chronon_suspend::ThreadResumed> {
+        let controller = self.process_controller_mut()?;
 
-        // Find thread_act matching the thread_id
-        let thread_acts = controller.enumerate_threads();
-        let Some(thread_act) = crate::native::mach::find_thread_act(&thread_acts, tid.as_u64())
-        else {
-            return;
-        };
-
-        if let Err(e) = controller.continue_thread(thread_act, None) {
-            tracing::warn!(tid = %tid, "failed to resume thread: {e}");
+        match controller.continue_thread(stopped, None) {
+            Ok(token) => Some(token),
+            Err(e) => {
+                tracing::warn!(tid = stopped.tid(), "failed to resume thread: {e}");
+                None
+            }
         }
     }
 
     /// Capture native state for a thread (assumes thread is already suspended).
-    #[tracing::instrument(name = "Capture native registers+stack", level = "debug", skip(self), fields(tid = %tid))]
+    #[tracing::instrument(name = "Capture native registers+stack", level = "debug", skip(self, stopped), fields(tid = %tid))]
     fn capture_native_state(
         &self,
         tid: NativeThreadId,
-    ) -> Option<chronon_process::capture::CapturedState> {
+        stopped: Option<chronon_suspend::ThreadStopped>,
+    ) -> Option<CapturedNativeState> {
         let capture = self.native_capture.as_ref()?;
-        let result = capture.capture_inner(tid);
+        #[cfg(target_os = "linux")]
+        let result = if matches!(self.handle, Process::CoreFile(_)) {
+            capture.capture_inner(tid).map(CapturedNativeState::Core)
+        } else {
+            stopped
+                .and_then(|token| LiveNativeCapture::capture(capture, token))
+                .map(CapturedNativeState::Live)
+        };
+
+        #[cfg(target_os = "macos")]
+        let result = stopped
+            .and_then(|token| LiveNativeCapture::capture(capture, token))
+            .map(CapturedNativeState::Live);
+
         if result.is_none() {
             self.stats
                 .error_stats
@@ -603,13 +628,12 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ) -> Result<StoppedThreadState> {
         let tid = self.get_thread_id_for_tstate(tstate_addr)?;
         let stopped = self.stop_thread(tid);
-        let native_state = if self.native_config.enabled && stopped {
-            self.capture_native_state(tid)
+        let native_state = if self.native_config.enabled {
+            self.capture_native_state(tid, stopped)
         } else {
             None
         };
         Ok(StoppedThreadState {
-            tid,
             stopped,
             native_state,
         })
@@ -617,27 +641,52 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
     /// Resume a thread after unwinding. Must be called even if unwinding failed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn finish_thread_unwind(&mut self, state: &StoppedThreadState) {
-        if state.stopped {
-            self.resume_thread(state.tid);
+    fn finish_thread_unwind(&mut self, state: StoppedThreadState) -> Option<ReadyNativeState> {
+        if let Some(stopped) = state.stopped {
+            let resumed = self.resume_thread(stopped)?;
+            return match state.native_state {
+                Some(CapturedNativeState::Live(capture)) => capture
+                    .after_resume(resumed)
+                    .ok()
+                    .map(ReadyNativeState::Live),
+                #[cfg(target_os = "linux")]
+                Some(CapturedNativeState::Core(capture)) => Some(ReadyNativeState::Core(capture)),
+                None => None,
+            };
         }
+        state.native_state.map(|capture| match capture {
+            CapturedNativeState::Live(_) => unreachable!("live native capture requires stop token"),
+            #[cfg(target_os = "linux")]
+            CapturedNativeState::Core(capture) => ReadyNativeState::Core(capture),
+        })
     }
 
     /// Resume a thread after unwinding (no-op on unsupported platforms).
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn finish_thread_unwind(&mut self, _state: &StoppedThreadState) {}
+    fn finish_thread_unwind(&mut self, state: StoppedThreadState) -> Option<ReadyNativeState> {
+        let _ = state;
+        None
+    }
 
     /// Check if thread suspension is needed for unwinding.
     fn needs_thread_suspension(&self) -> bool {
         self.native_config.enabled || self.profiling_config.blocking
     }
 
+    /// Unwind native frames from post-resume captured state.
     fn unwind_native_stack(
         &mut self,
-        mut captured: chronon_process::capture::CapturedState,
+        captured: &mut ReadyNativeState,
     ) -> Option<NativeUnwindResult> {
-        self.native_unwinder_opt_mut()
-            .map(|nu| nu.unwind(&mut captured))
+        self.native_unwinder_opt_mut().map(|nu| match captured {
+            ReadyNativeState::Live(capture) => nu.unwind_live(capture),
+            #[cfg(target_os = "linux")]
+            ReadyNativeState::Core(capture) => {
+                let regs = capture.regs;
+                let mut read_fn = capture.stack.as_read_fn();
+                nu.unwind_with_memory_reader(&regs, &mut read_fn)
+            }
+        })
     }
 
     fn process_native_unwind_result(
@@ -917,10 +966,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         let state = self.prepare_thread_for_unwind(ctx.tstate_addr)?;
         let _span = state
             .stopped
-            .then(|| tracing::debug_span!("Thread stopped", tid = %state.tid).entered());
+            .map(|stopped| tracing::debug_span!("Thread stopped", tid = stopped.tid()).entered());
 
         let unwind_result = threads::unwind_frames_only(self, ctx, cpu_state);
-        self.finish_thread_unwind(&state);
+        let native_state = self.finish_thread_unwind(state);
         let (frame_list, next_tstate, thread_id, status) = unwind_result?;
 
         // Respect mode filtering before native merge: a filtered-out Python thread
@@ -931,13 +980,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             return Ok((FrameList::new(), next_tstate, thread_id, status));
         }
 
-        let frame_list = match state
-            .native_state
-            .and_then(|state| self.unwind_native_stack(state))
-        {
-            Some(native_stack) => self.merge_native_to_frame_list(frame_list, native_stack)?,
-            None => frame_list,
-        };
+        let frame_list =
+            match native_state.and_then(|mut state| self.unwind_native_stack(&mut state)) {
+                Some(native_stack) => self.merge_native_to_frame_list(frame_list, native_stack)?,
+                None => frame_list,
+            };
 
         Ok((frame_list, next_tstate, thread_id, status))
     }
@@ -998,18 +1045,22 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
     /// Unwind a native-only thread (no Python frames).
     fn unwind_native_only_thread(&mut self, tid: NativeThreadId) -> Option<FrameList> {
-        let stopped = self.stop_thread(tid);
-        if !stopped {
-            return None;
-        }
-
-        let native_state = self.capture_native_state(tid);
+        let stopped = self.stop_thread(tid)?;
+        let native_state = self.capture_native_state(tid, Some(stopped));
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        self.resume_thread(tid);
+        let resumed = self.resume_thread(stopped)?;
 
         let native_stack = match native_state
-            .and_then(|state| self.unwind_native_stack(state))
+            .and_then(|capture| match capture {
+                CapturedNativeState::Live(capture) => capture
+                    .after_resume(resumed)
+                    .ok()
+                    .map(ReadyNativeState::Live),
+                #[cfg(target_os = "linux")]
+                CapturedNativeState::Core(capture) => Some(ReadyNativeState::Core(capture)),
+            })
+            .and_then(|mut state| self.unwind_native_stack(&mut state))
             .map(|r| self.process_native_unwind_result(r))
         {
             Some(ProcessedNativeUnwind::Stack(stack)) if !stack.is_empty() => stack,

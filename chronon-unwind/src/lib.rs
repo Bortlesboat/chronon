@@ -317,8 +317,9 @@ pub use unwinder::{HybridUnwinder, InitializedHybridUnwinder};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::{
-    CapturedState, HybridFrame, HybridStack, NativeConfig, NativeFrame, NativeStack, NativeSymbol,
-    NativeUnwinder, NativeUnwinderStats, StackAccess, SymbolizerWrapper, ThreadCapture,
+    CapturedWhileStopped, HybridFrame, HybridStack, LiveNativeCapture, NativeConfig, NativeFrame,
+    NativeStack, NativeSymbol, NativeUnwinder, NativeUnwinderStats, ReadyToUnwind,
+    SymbolizerWrapper,
 };
 
 #[cfg(target_os = "linux")]

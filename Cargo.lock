@@ -322,6 +322,7 @@ dependencies = [
  "bytemuck",
  "chronon-process",
  "chronon-python-engine",
+ "chronon-suspend",
  "flate2",
  "framehop",
  "goblin",
