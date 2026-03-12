@@ -404,8 +404,8 @@ mod tests {
         let result = MacOSProcess::new(pid);
 
         // Just verify we get a reasonable error if we don't have permission
-        if result.is_err() {
-            match result.unwrap_err() {
+        if let Err(err) = result {
+            match err {
                 Error::PermissionDenied(_) => {}
                 e => panic!("Unexpected error: {:?}", e),
             }

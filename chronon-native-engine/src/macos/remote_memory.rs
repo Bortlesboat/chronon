@@ -1,3 +1,8 @@
+//! Remapped virtual memory access for reading another process's address space.
+//!
+//! Uses `mach_vm_remap` to map pages from a foreign task into the current
+//! address space, providing zero-copy read access to remote memory.
+
 use super::check_kern_return;
 use crate::error::{Error, Result};
 use mach2::port::mach_port_t;
@@ -11,6 +16,7 @@ use std::ops::{Deref, Range};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+/// Section bytes stored as either zero-copy remapped memory or owned data.
 #[derive(Debug, Clone)]
 pub enum SectionBytes {
     Remapped(VmSubData),
@@ -34,6 +40,7 @@ impl AsRef<[u8]> for SectionBytes {
     }
 }
 
+/// Subrange of a page-aligned virtual memory mapping from a foreign task.
 #[derive(Debug, Clone)]
 pub struct VmSubData {
     page_aligned_data: VmData,
@@ -41,6 +48,10 @@ pub struct VmSubData {
 }
 
 impl VmSubData {
+    /// Remap a memory range from the target task with automatic page alignment.
+    ///
+    /// # Errors
+    /// Returns an error if the range overflows or the remap fails.
     pub fn map_from_task(task: mach_port_t, address: u64, size: u64) -> Result<Self> {
         if size == 0 {
             return Err(Error::RuntimeError(
@@ -64,6 +75,7 @@ impl VmSubData {
         })
     }
 
+    /// Get the full byte slice for the original (pre-alignment) address range.
     pub fn get_full_slice(&self) -> &[u8] {
         self.page_aligned_data
             .get_slice(self.address_range.clone())
@@ -85,6 +97,7 @@ impl AsRef<[u8]> for VmSubData {
     }
 }
 
+/// Page-aligned virtual memory mapping from a target task.
 #[derive(Debug, Clone)]
 pub struct VmData {
     address_range: Range<u64>,
@@ -92,6 +105,10 @@ pub struct VmData {
 }
 
 impl VmData {
+    /// Remap a page-aligned memory range from the target task.
+    ///
+    /// # Errors
+    /// Returns an error if the address is not page-aligned or the remap fails.
     pub fn map_from_task(task: mach_port_t, original_address: u64, size: u64) -> Result<Self> {
         let (address_range, mapping) = map_remote_range(task, original_address, size)?;
         Ok(Self {
@@ -323,6 +340,10 @@ unsafe impl Send for VmMapping {}
 // SAFETY: shared access only yields immutable slices into the mapped region.
 unsafe impl Sync for VmMapping {}
 
+/// Cached read-only access to memory in a foreign process.
+///
+/// Remapped pages are cached and reused across reads to avoid repeated
+/// `mach_vm_remap` calls for the same address ranges.
 #[derive(Debug)]
 pub struct ForeignMemory {
     task: mach_port_t,
@@ -330,6 +351,7 @@ pub struct ForeignMemory {
 }
 
 impl ForeignMemory {
+    /// Create a new memory accessor for the given Mach task.
     #[must_use]
     pub fn new(task: mach_port_t) -> Self {
         Self {
@@ -338,6 +360,10 @@ impl ForeignMemory {
         }
     }
 
+    /// Read a u64 from the target process at the given address.
+    ///
+    /// # Errors
+    /// Returns an error if the memory cannot be remapped or read.
     pub fn read_u64_at_address(&mut self, address: u64) -> Result<u64> {
         let end = checked_range_end(address, 8, "Address overflow reading u64")?;
         let slice = self.get_slice(address..end)?;
@@ -347,6 +373,10 @@ impl ForeignMemory {
         Ok(u64::from_ne_bytes(bytes))
     }
 
+    /// Copy up to `max_len` bytes starting at `address`, stopping at the first unreadable page.
+    ///
+    /// # Errors
+    /// Returns an error if no bytes can be read at all.
     pub fn copy_prefix(&mut self, address: u64, max_len: usize) -> Result<Vec<u8>> {
         if max_len == 0 {
             return Ok(Vec::new());
@@ -386,6 +416,10 @@ impl ForeignMemory {
         }
     }
 
+    /// Get a read-only slice of memory in the target process.
+    ///
+    /// # Errors
+    /// Returns an error if the range cannot be remapped.
     pub fn get_slice(&mut self, range: Range<u64>) -> Result<&[u8]> {
         let vm_data = self.get_data_for_range(range.clone())?;
         vm_data.get_slice(range)

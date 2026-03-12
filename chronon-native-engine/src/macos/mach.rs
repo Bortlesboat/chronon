@@ -74,6 +74,7 @@ impl MachCapture {
         self
     }
 
+    /// Get the Mach task port.
     #[must_use]
     pub fn task(&self) -> mach_port_t {
         self.task
@@ -235,6 +236,7 @@ impl MachCapture {
     }
 }
 
+/// Find the Mach thread port matching the given thread ID.
 #[must_use]
 pub fn find_thread_act(thread_acts: &[thread_act_t], tid: u64) -> Option<thread_act_t> {
     thread_acts

@@ -728,6 +728,7 @@ impl SymbolizerWrapper {
         self.modules = modules;
     }
 
+    /// Resolve a batch of instruction addresses to symbol information.
     #[cfg(target_os = "linux")]
     #[tracing::instrument(name = "Batch symbolize addresses", level = "debug", skip(self, addrs), fields(addr_count = addrs.len()))]
     pub fn symbolize_batch(&mut self, addrs: &[u64]) -> Vec<SymbolsRc> {
@@ -775,6 +776,7 @@ impl SymbolizerWrapper {
         results
     }
 
+    /// Resolve a batch of instruction addresses to symbol information.
     #[cfg(target_os = "macos")]
     #[tracing::instrument(name = "Batch symbolize addresses", level = "debug", skip(self, addrs), fields(addr_count = addrs.len()))]
     pub fn symbolize_batch(&mut self, addrs: &[u64]) -> Vec<SymbolsRc> {
