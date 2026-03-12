@@ -135,6 +135,10 @@ Examples:
         #[arg(long, conflicts_with = "native", help_heading = "Stack Unwinding")]
         native_only: bool,
 
+        /// Sample all OS threads, not just Python ones (requires --native)
+        #[arg(long, requires = "native", help_heading = "Stack Unwinding")]
+        native_all_threads: bool,
+
         /// Show Python runtime frames (libpython internals) in native mode
         #[arg(long, help_heading = "Stack Unwinding")]
         show_python_runtime: bool,
@@ -446,6 +450,8 @@ pub struct ProfilingFlags {
     pub no_gc: bool,
     /// Enable blocking mode (suspend target during sampling).
     pub blocking: bool,
+    /// Sample all OS threads, not just Python ones.
+    pub native_all_threads: bool,
 }
 
 impl ProfileMode {

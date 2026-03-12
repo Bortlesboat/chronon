@@ -67,7 +67,7 @@ mod tests {
                 enabled: false,
                 stack_size: DEFAULT_NATIVE_STACK_SIZE,
                 symbolize: true,
-                include_native_threads: true,
+                include_native_threads: false,
             },
             python: PythonUnwindConfig {
                 gc: true,

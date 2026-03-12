@@ -92,6 +92,7 @@ fn create_unwinder_config(mode: chronon::ProfilingMode, opts: &RunOptions) -> Un
         },
         native: NativeUnwindConfig {
             enabled: opts.profiling.native,
+            include_native_threads: opts.profiling.native_all_threads,
             ..Default::default()
         },
         python: PythonUnwindConfig {
@@ -1124,8 +1125,10 @@ fn sample_loop(
                 unwinder,
                 timing,
                 collector.sample_count(),
-                error_count,
-                total_attempts,
+                &SampleLoopResult {
+                    error_count,
+                    total_attempts,
+                },
                 last_thread_count,
                 show_stats,
                 progress_tick,
@@ -1144,15 +1147,14 @@ fn maybe_print_progress(
     unwinder: &InitializedAnyUnwinder,
     timing: &SampleTiming,
     sample_count: u64,
-    error_count: u64,
-    total_attempts: u64,
+    loop_stats: &SampleLoopResult,
     thread_count: u32,
     show_stats: bool,
     progress_tick: usize,
 ) {
     let elapsed = timing.start_time.elapsed().as_secs_f64();
     let elapsed_safe = elapsed.max(0.001);
-    let collected_rate = total_attempts as f64 / elapsed_safe;
+    let collected_rate = loop_stats.total_attempts as f64 / elapsed_safe;
 
     let timing_segment = if let Some(max_dur) = timing.end_duration {
         let total_secs = max_dur.as_secs_f64();
@@ -1168,7 +1170,7 @@ fn maybe_print_progress(
     };
 
     if show_stats {
-        let error_pct = SampleLoopResult { error_count, total_attempts }.error_percentage();
+        let error_pct = loop_stats.error_percentage();
 
         let merge_error_suffix = if let Ok(stats) = unwinder.get_stats() {
             let merge_errors = stats
@@ -1207,11 +1209,11 @@ fn maybe_print_progress(
             "samples".bright_black(),
             sample_count.to_string().cyan(),
             "iterations".bright_black(),
-            total_attempts.to_string().cyan(),
+            loop_stats.total_attempts.to_string().cyan(),
             format_sample_rate(collected_rate),
             thread_segment,
             "errors".bright_black(),
-            error_count.to_string().yellow(),
+            loop_stats.error_count.to_string().yellow(),
             error_pct,
             merge_error_suffix
         );
