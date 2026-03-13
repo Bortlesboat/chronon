@@ -33,7 +33,16 @@ pub trait Collector {
         status: ThreadStatus,
     ) -> std::io::Result<()>;
 
-    /// Finalize and write output.
+    /// Write a point-in-time snapshot of the profile collected so far.
+    ///
+    /// The collector remains usable after this call — new samples can
+    /// continue to be collected and subsequent snapshots will include them.
+    ///
+    /// # Errors
+    /// Returns an I/O error if writing the output fails.
+    fn snapshot(&mut self, output: &str) -> std::io::Result<()>;
+
+    /// Finalize and write output, consuming the collector.
     ///
     /// # Errors
     /// Returns an I/O error if writing the output fails.

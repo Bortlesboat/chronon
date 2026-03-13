@@ -440,6 +440,82 @@ impl<W: Write + Seek> ProfileWriter<W> {
         self.frame_indices_scratch = frame_indices;
     }
 
+    /// Write a complete snapshot of the profile to a separate file.
+    ///
+    /// The writer remains usable after this call. Pending RLE runs are
+    /// flushed to the sample sink so the snapshot is complete, but
+    /// encoding state is preserved for continued sampling.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the snapshot file fails.
+    pub fn snapshot<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
+        if let Some(err) = self.sample_sink.take_write_error() {
+            return Err(err);
+        }
+
+        // Flush pending RLE for all threads into the sample sink
+        for ((thread_id, interpreter_id), state) in &mut self.thread_states {
+            encoding::flush_rle(
+                &mut self.sample_encode_buffer,
+                *thread_id,
+                *interpreter_id,
+                state,
+            );
+        }
+        self.flush_encode_buffer_to_sink();
+        if let Some(err) = self.sample_sink.take_write_error() {
+            return Err(err);
+        }
+
+        let file = File::create(path)?;
+        let mut out = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
+        Header::write_placeholder(&mut out)?;
+
+        let sample_data_size = match self.options.compression {
+            Compression::None => self.sample_sink.copy_plain_into(&mut out)?,
+            #[cfg(feature = "compression")]
+            Compression::Zstd => self
+                .sample_sink
+                .copy_zstd_into(&mut out, self.options.zstd_level)?,
+        };
+        let string_table_offset = HEADER_SIZE as u64 + sample_data_size;
+
+        self.table_scratch.clear();
+        tables::write_string_table(&self.strings, &mut self.table_scratch);
+        out.write_all(&self.table_scratch)?;
+
+        let frame_table_offset = string_table_offset + self.table_scratch.len() as u64;
+
+        self.table_scratch.clear();
+        tables::write_frame_table(&self.frames, &mut self.table_scratch);
+        out.write_all(&self.table_scratch)?;
+
+        let footer_offset = frame_table_offset + self.table_scratch.len() as u64;
+        let total_file_size = footer_offset + super::header::FOOTER_SIZE as u64;
+        let string_count = self.strings.len() as u32;
+        let frame_count = self.frames.len() as u32;
+        let footer = Footer::new(string_count, frame_count, total_file_size);
+        footer.write(&mut out)?;
+
+        let mut header = self.header;
+        header.sample_count = self.sample_count;
+        header.thread_count = self.thread_ids.len() as u32;
+        header.string_table_offset = string_table_offset;
+        header.frame_table_offset = frame_table_offset;
+        header.compression = match self.options.compression {
+            Compression::None => COMPRESSION_NONE,
+            #[cfg(feature = "compression")]
+            Compression::Zstd => COMPRESSION_ZSTD,
+        };
+
+        out.seek(SeekFrom::Start(0))?;
+        header.write(&mut out)?;
+        out.flush()?;
+
+        Ok(())
+    }
+
     /// Finish writing and finalize the file.
     ///
     /// This flushes all buffers, writes tables, footer, and updates the header.

@@ -15,6 +15,7 @@ use super::utils::{basename_start_index, remove_file_quiet, write_escaped_json};
 use super::Collector;
 
 const OUTPUT_BUF_CAPACITY: usize = 256 * 1024;
+const THREAD_IDS_SCRATCH_CAPACITY: usize = 64;
 
 #[derive(Hash, Eq, PartialEq, Clone, Copy)]
 enum FrameKey {
@@ -385,6 +386,7 @@ pub struct ChrometraceCollector {
     interner: FrameInterner,
     trace: TraceWriter,
     threads: FxHashMap<u64, ThreadState>,
+    thread_ids_scratch: Vec<u64>,
 }
 
 impl ChrometraceCollector {
@@ -418,6 +420,7 @@ impl ChrometraceCollector {
             interner: FrameInterner::new(),
             trace,
             threads: FxHashMap::default(),
+            thread_ids_scratch: Vec::with_capacity(THREAD_IDS_SCRATCH_CAPACITY),
         })
     }
 
@@ -429,6 +432,42 @@ impl ChrometraceCollector {
     }
 }
 
+impl ChrometraceCollector {
+    fn collect_sorted_thread_ids(&mut self) {
+        self.thread_ids_scratch.clear();
+        self.thread_ids_scratch.extend(self.threads.keys().copied());
+        self.thread_ids_scratch.sort_unstable();
+    }
+
+    /// Write closing E events for all open stacks, then `]}`.
+    fn write_closing_events(&mut self, writer: &mut impl Write) -> io::Result<()> {
+        self.collect_sorted_thread_ids();
+        let mut wrote_event = true; // main file already has events
+        for &thread_id in &self.thread_ids_scratch {
+            let state = &self.threads[&thread_id];
+            if !state.has_sample {
+                continue;
+            }
+            let end_ts = state
+                .last_sample_ts_us
+                .saturating_add(self.sample_interval_us);
+            for _ in (0..state.current_stack.len()).rev() {
+                if wrote_event {
+                    writer.write_all(b",")?;
+                }
+                wrote_event = true;
+                write!(
+                    writer,
+                    r#"{{"ph":"E","pid":{},"tid":{},"ts":{}}}"#,
+                    self.trace.pid, thread_id, end_ts
+                )?;
+            }
+        }
+
+        writer.write_all(b"]}")
+    }
+}
+
 impl Collector for ChrometraceCollector {
     fn collect(
         &mut self,
@@ -437,8 +476,6 @@ impl Collector for ChrometraceCollector {
         frame_list: &FrameList,
         status: ThreadStatus,
     ) -> io::Result<()> {
-        // Keep parity with previous collector behavior: samples with no stack
-        // frames are ignored.
         if frame_list.is_empty() {
             return Ok(());
         }
@@ -477,20 +514,30 @@ impl Collector for ChrometraceCollector {
         Ok(())
     }
 
+    fn snapshot(&mut self, output: &str) -> io::Result<()> {
+        if self.sample_count == 0 {
+            return Ok(());
+        }
+
+        self.trace.writer.flush()?;
+        std::fs::copy(&self.output_path, output)?;
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(output)?;
+        self.write_closing_events(&mut file)?;
+        file.flush()
+    }
+
     fn finish(mut self: Box<Self>, output: &str) -> io::Result<()> {
         if self.sample_count == 0 {
             remove_file_quiet(&self.output_path);
             return Ok(());
         }
 
-        let mut thread_ids: Vec<u64> = self.threads.keys().copied().collect();
-        thread_ids.sort_unstable();
+        self.collect_sorted_thread_ids();
 
-        // Every open B event needs a matching E or Perfetto shows broken
-        // unclosed spans.  Synthesize the closing timestamp as last_sample +
-        // interval so the final slice has visible width instead of being
-        // zero-duration.
-        for thread_id in thread_ids {
+        // Close all open B events with matching E events so Perfetto
+        // doesn't show broken unclosed spans.
+        for &thread_id in &self.thread_ids_scratch {
             let state = &self.threads[&thread_id];
             if !state.has_sample {
                 continue;

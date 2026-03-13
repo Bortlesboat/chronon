@@ -22,6 +22,7 @@ const FNV_PRIME: u64 = 0x0100_0000_01b3;
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 // Binary spool header marker/version for streamed run records.
 const SPOOL_MAGIC: &[u8] = b"CHSSPOOL1";
+const IO_BUF_CAPACITY: usize = 256 * 1024;
 
 /// A frame in the speedscope format.
 #[derive(Clone)]
@@ -118,7 +119,7 @@ impl SpeedscopeCollector {
     ) -> io::Result<Self> {
         let output_path = PathBuf::from(output);
         let file = File::create(&output_path)?;
-        let mut spool_writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut spool_writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
         spool_writer.write_all(SPOOL_MAGIC)?;
 
         Ok(Self {
@@ -301,7 +302,7 @@ impl SpeedscopeCollector {
         F: FnMut(u64, u64, &[u32]) -> io::Result<()>,
     {
         let file = File::open(spool_path)?;
-        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
 
         read_and_validate_magic(&mut reader, SPOOL_MAGIC, "invalid speedscope spool header")?;
 
@@ -476,6 +477,28 @@ impl Collector for SpeedscopeCollector {
         Ok(())
     }
 
+    fn snapshot(&mut self, output: &str) -> io::Result<()> {
+        self.flush_pending_runs()?;
+        self.spool_writer.flush()?;
+
+        if self.sample_count == 0 {
+            return Ok(());
+        }
+
+        let snap_path = PathBuf::from(output);
+        let tmp_path = sidecar_path(&snap_path, "snap.tmp");
+        remove_file_quiet(&tmp_path);
+
+        let file = File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
+        Self::write_final_json(&self.frames, &self.profiles, &mut writer, &self.output_path)?;
+        writer.flush()?;
+        drop(writer);
+
+        std::fs::rename(&tmp_path, &snap_path)?;
+        Ok(())
+    }
+
     fn finish(self: Box<Self>, output: &str) -> io::Result<()> {
         let mut this = *self;
 
@@ -508,7 +531,7 @@ impl Collector for SpeedscopeCollector {
         std::fs::rename(&output_path, &spool_path)?;
 
         let final_file = File::create(&final_path)?;
-        let mut final_writer = BufWriter::with_capacity(256 * 1024, final_file);
+        let mut final_writer = BufWriter::with_capacity(IO_BUF_CAPACITY, final_file);
         Self::write_final_json(&frames, &profiles, &mut final_writer, &spool_path)?;
         final_writer.flush()?;
         drop(final_writer);

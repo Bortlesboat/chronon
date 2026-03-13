@@ -48,12 +48,16 @@ impl Collector for FlamegraphCollector {
         Ok(())
     }
 
-    fn finish(self: Box<Self>, output: &str) -> std::io::Result<()> {
+    fn snapshot(&mut self, output: &str) -> std::io::Result<()> {
         if self.stack_counts.is_empty() {
             return Ok(());
         }
-        let final_counts = self.stack_counts.into_collapsed_counts();
-        write_flamegraph_svg(&final_counts, output, self.pid, self.sample_count)
+        let counts = self.stack_counts.to_collapsed_counts();
+        write_flamegraph_svg(&counts, output, self.pid, self.sample_count)
+    }
+
+    fn finish(mut self: Box<Self>, output: &str) -> std::io::Result<()> {
+        self.snapshot(output)
     }
 
     fn sample_count(&self) -> u64 {

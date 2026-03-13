@@ -232,22 +232,27 @@ impl PointerHashedCounts {
         self.stacks.is_empty()
     }
 
-    pub(crate) fn into_collapsed_counts(self) -> FxHashMap<String, u64> {
+    pub(crate) fn to_collapsed_counts(&self) -> FxHashMap<String, u64> {
         let mut result = FxHashMap::with_capacity_and_hasher(self.stacks.len(), FxBuildHasher);
         let mut buf = String::with_capacity(4096);
 
-        for (_, (frames, count)) in self.stacks {
+        for (frames, count) in self.stacks.values() {
             for (i, frame) in frames.iter().enumerate() {
                 if i > 0 {
                     buf.push(';');
                 }
                 frame.write_collapsed(&mut buf);
             }
-            *result.entry(buf.clone()).or_insert(0) += count;
+            *result.entry(buf.clone()).or_insert(0) += *count;
             buf.clear();
         }
 
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_collapsed_counts(self) -> FxHashMap<String, u64> {
+        self.to_collapsed_counts()
     }
 }
 

@@ -723,6 +723,27 @@ impl Collector for GeckoCollector {
         self.process_and_add_sample(thread_id, time_ms, frame_list, status)
     }
 
+    fn snapshot(&mut self, output: &str) -> io::Result<()> {
+        if self.threads.is_empty() || self.sample_count == 0 {
+            return Ok(());
+        }
+
+        self.spool_writer.flush()?;
+
+        let snap_path = PathBuf::from(output);
+        let tmp_path = sidecar_path(&snap_path, "snap.tmp");
+        remove_file_quiet(&tmp_path);
+
+        let file = File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(SPOOL_BUF_CAPACITY, file);
+        self.write_json(&mut writer, &self.output_path)?;
+        writer.flush()?;
+        drop(writer);
+
+        std::fs::rename(&tmp_path, &snap_path)?;
+        Ok(())
+    }
+
     fn finish(self: Box<Self>, output: &str) -> std::io::Result<()> {
         let mut this = *self;
         if this.threads.is_empty() {

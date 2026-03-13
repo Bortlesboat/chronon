@@ -51,28 +51,15 @@ impl StackCollapseCollector {
     }
 }
 
-impl Collector for StackCollapseCollector {
-    fn collect(
-        &mut self,
-        _thread_id: u64,
-        _timestamp_us: u64,
-        frame_list: &FrameList,
-        _status: chronon_unwind::python::stack::ThreadStatus,
-    ) -> io::Result<()> {
-        self.stack_counts
-            .record_frame_list(frame_list, self.filter_python_runtime);
-        self.sample_count += 1;
-        Ok(())
-    }
-
-    fn finish(self: Box<Self>, output: &str) -> io::Result<()> {
+impl StackCollapseCollector {
+    fn write_collapsed(&self, output: &str) -> io::Result<()> {
         if self.stack_counts.is_empty() {
             return Ok(());
         }
 
-        let final_counts = self.stack_counts.into_collapsed_counts();
+        let counts = self.stack_counts.to_collapsed_counts();
 
-        let mut lines: Vec<(&str, u64)> = final_counts
+        let mut lines: Vec<(&str, u64)> = counts
             .iter()
             .map(|(stack, &count)| (stack.as_str(), count))
             .collect();
@@ -89,8 +76,30 @@ impl Collector for StackCollapseCollector {
             writer.write_all(b"\n")?;
         }
 
-        writer.flush()?;
+        writer.flush()
+    }
+}
+
+impl Collector for StackCollapseCollector {
+    fn collect(
+        &mut self,
+        _thread_id: u64,
+        _timestamp_us: u64,
+        frame_list: &FrameList,
+        _status: chronon_unwind::python::stack::ThreadStatus,
+    ) -> io::Result<()> {
+        self.stack_counts
+            .record_frame_list(frame_list, self.filter_python_runtime);
+        self.sample_count += 1;
         Ok(())
+    }
+
+    fn snapshot(&mut self, output: &str) -> io::Result<()> {
+        self.write_collapsed(output)
+    }
+
+    fn finish(mut self: Box<Self>, output: &str) -> io::Result<()> {
+        self.snapshot(output)
     }
 
     fn sample_count(&self) -> u64 {

@@ -131,6 +131,12 @@ impl Collector for BinaryCollector {
         Ok(())
     }
 
+    fn snapshot(&mut self, output: &str) -> std::io::Result<()> {
+        self.writer
+            .snapshot(output)
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+
     fn finish(self: Box<Self>, _output: &str) -> std::io::Result<()> {
         self.writer
             .finish()
