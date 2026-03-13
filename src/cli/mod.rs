@@ -155,6 +155,19 @@ Examples:
         #[arg(long, help_heading = "Advanced")]
         gecko_skip_idle: bool,
 
+        /// Control channel for runtime commands (enable/disable/snapshot/stop).
+        ///
+        /// Accepts a path or transport spec:
+        ///   --control fifo:/tmp/chronon-ctl   (named pipe, default transport)
+        ///   --control unix:/tmp/chronon.sock   (Unix domain socket, request/response)
+        ///   --control /tmp/chronon-ctl         (defaults to fifo)
+        ///
+        /// FIFO send:  echo snapshot > /tmp/chronon-ctl
+        /// Unix send:  printf 'snapshot\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
+        /// Unix reply: ok snapshot /path/to/profile.001.svg
+        #[arg(long, help_heading = "Advanced", value_name = "SPEC")]
+        control: Option<String>,
+
         /// Print failed-sample statistics after profiling
         #[arg(long, help_heading = "Advanced")]
         show_stats: bool,

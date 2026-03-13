@@ -174,6 +174,7 @@ Options:
       --no-gc               Exclude garbage collection frames
       --blocking            Suspend threads during sampling
       --gecko-skip-idle     Skip idle threads in Gecko output
+      --control <SPEC>      Runtime control channel: fifo:<path> or unix:<path>
       --self-trace <PATH>   Emit Perfetto-compatible self-trace to PATH (requires self-trace feature)
 ```
 
@@ -185,6 +186,21 @@ chronon run -- python3 -m mymodule arg1 arg2          # Run a Python module
 chronon run --native -- python3 script.py --arg       # Hybrid Python + native traces
 chronon run --native-only -- /usr/bin/myapp            # Profile a native binary
 chronon run --pid 1234 -f gecko -o out.gecko.json     # Firefox Profiler format
+```
+
+Runtime control examples:
+```bash
+# FIFO (fire-and-forget)
+chronon run --control fifo:/tmp/chronon-ctl -- python3 app.py
+echo snapshot > /tmp/chronon-ctl
+echo stop > /tmp/chronon-ctl
+
+# Unix socket (request/response; sender can block on reply)
+chronon run --control unix:/tmp/chronon.sock -- python3 app.py
+printf 'snapshot\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
+# => ok snapshot /tmp/profile.001.svg
+printf 'stop\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
+# => ok stop
 ```
 
 ### dump

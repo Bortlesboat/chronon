@@ -1,8 +1,12 @@
 //! Shared test utilities for chronon integration tests.
+
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
+
+mod chronon_binary_path;
+pub use chronon_binary_path::chronon_binary_path;
 
 const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -97,6 +101,31 @@ pub fn wait_for_signal(stream: &mut TcpStream, expected: &[u8]) -> Result<Vec<u8
             Err(e) => return Err(format!("Read error: {e}")),
         }
     }
+}
+
+#[must_use]
+pub fn socket_ready_script(port: u16, sleep_secs: u64) -> String {
+    format!(
+        r"
+import socket, time
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+sock.sendall(b'ready\n')
+time.sleep({sleep_secs})
+"
+    )
+}
+
+/// # Panics
+/// Panics if setting up the Python fixture or socket connection fails.
+#[must_use]
+pub fn setup_python_with_socket(sleep_secs: u64) -> (PythonFixture, TcpStream) {
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = socket_ready_script(port, sleep_secs);
+    let fixture = PythonFixture::spawn_script(&script);
+    let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+    wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+    (fixture, stream)
 }
 
 pub struct PythonFixture {

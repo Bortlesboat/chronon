@@ -12,13 +12,14 @@
 
 mod common;
 
-use std::net::TcpStream;
-use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use tempfile::{NamedTempFile, TempDir};
 
-use common::{accept_with_timeout, create_server_socket_ephemeral, wait_for_signal, PythonFixture};
+use common::{
+    accept_with_timeout, chronon_binary_path, create_server_socket_ephemeral,
+    setup_python_with_socket, socket_ready_script, wait_for_signal, PythonFixture,
+};
 
 /// Read a file and parse it as JSON.
 fn read_json_file(path: &str) -> serde_json::Value {
@@ -31,73 +32,6 @@ fn read_json_file(path: &str) -> serde_json::Value {
             &content[..content.len().min(500)]
         )
     })
-}
-
-fn socket_ready_script(port: u16, sleep_secs: u64) -> String {
-    format!(
-        r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-time.sleep({sleep_secs})
-"
-    )
-}
-
-#[must_use]
-pub fn socket_ready_script_with_body(port: u16, body: &str, sleep_secs: u64) -> String {
-    format!(
-        r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-{body}
-time.sleep({sleep_secs})
-"
-    )
-}
-
-/// # Panics
-/// Panics if setting up the Python fixture or socket connection fails.
-#[must_use]
-pub fn setup_python_with_socket(sleep_secs: u64) -> (PythonFixture, TcpStream) {
-    let (listener, port) = create_server_socket_ephemeral();
-    let script = socket_ready_script(port, sleep_secs);
-    let fixture = PythonFixture::spawn_script(&script);
-    let mut stream = accept_with_timeout(&listener).expect("Accept failed");
-    wait_for_signal(&mut stream, b"ready").expect("Signal failed");
-    (fixture, stream)
-}
-
-/// Get the path to the chronon binary built by cargo.
-fn chronon_binary_path() -> PathBuf {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_chronon") {
-        return PathBuf::from(path);
-    }
-
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-    let base = PathBuf::from(&manifest_dir);
-
-    // Check various target directories (llvm-cov uses a different target dir)
-    let candidates = [
-        base.join("target/debug/chronon"),
-        base.join("target/release/chronon"),
-        base.join("target/llvm-cov-target/debug/chronon"),
-        base.join("target/llvm-cov-target/release/chronon"),
-    ];
-
-    for path in &candidates {
-        if path.exists() {
-            return path.clone();
-        }
-    }
-
-    panic!(
-        "Cannot find chronon binary. Set CARGO_BIN_EXE_chronon or build first with `cargo build`.\n\
-         Searched: {candidates:?}",
-    );
 }
 
 /// Run the chronon binary with the given arguments.

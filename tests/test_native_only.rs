@@ -17,38 +17,16 @@
 
 #![cfg(all(target_os = "linux", feature = "native"))]
 
+#[path = "common/chronon_binary_path.rs"]
+mod common_binary_path;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
 use tempfile::{NamedTempFile, TempDir};
 
-fn chronon_binary_path() -> PathBuf {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_chronon") {
-        return PathBuf::from(path);
-    }
-
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-    let base = PathBuf::from(&manifest_dir);
-
-    let candidates = [
-        base.join("target/debug/chronon"),
-        base.join("target/release/chronon"),
-        base.join("target/llvm-cov-target/debug/chronon"),
-        base.join("target/llvm-cov-target/release/chronon"),
-    ];
-
-    for path in &candidates {
-        if path.exists() {
-            return path.clone();
-        }
-    }
-
-    panic!(
-        "Cannot find chronon binary. Set CARGO_BIN_EXE_chronon or build first with `cargo build`.\n\
-         Searched: {candidates:?}",
-    );
-}
+use common_binary_path::chronon_binary_path;
 
 fn run_chronon(args: &[&str]) -> Output {
     Command::new(chronon_binary_path())

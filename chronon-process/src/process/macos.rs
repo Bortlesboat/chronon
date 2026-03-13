@@ -27,7 +27,7 @@ extern "C" {
 }
 use std::os::raw::c_int;
 
-// FFI declarations for task_for_pid
+// FFI declarations for task_for_pid and proc_pidpath
 extern "C" {
     fn task_for_pid(target_tport: mach_port_t, pid: c_int, task: *mut task_t) -> i32;
     fn proc_pidpath(pid: c_int, buffer: *mut std::ffi::c_void, buffersize: u32) -> c_int;

@@ -24,6 +24,7 @@ use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder, Un
 use crate::cli::{collector_factory, OutputFormat, ProfileMode};
 use chronon_formats::collectors::Collector;
 
+use crate::control::{self, ControlChannel, ControlCommand};
 use crate::subprocess_tracker;
 
 struct TrackerGuard {
@@ -122,6 +123,8 @@ pub struct RunConfig {
     pub format: OutputFormat,
     pub duration: u64,
     pub rate_str: String,
+    /// Control channel spec (e.g. "fifo:/tmp/chronon-ctl").
+    pub control: Option<String>,
     /// Show detailed error statistics after profiling.
     pub show_stats: bool,
     /// Track subprocesses recursively.
@@ -950,6 +953,7 @@ fn error_needs_exit_confirmation(error: &chronon_process::Error) -> bool {
 struct SampleLoopResult {
     error_count: u64,
     total_attempts: u64,
+    stop_via_control: bool,
 }
 
 impl SampleLoopResult {
@@ -962,13 +966,80 @@ impl SampleLoopResult {
     }
 }
 
+struct SampleLoopContext<'a> {
+    timing: &'a SampleTiming,
+    running: &'a AtomicBool,
+    show_stats: bool,
+    child: Option<&'a mut Child>,
+    control: Option<&'a mut ControlChannel>,
+    output_base: &'a str,
+}
+
+fn handle_control_command(
+    ctl: &mut ControlChannel,
+    cmd: ControlCommand,
+    collector: &mut dyn Collector,
+    output_base: &str,
+    collection_enabled: &mut bool,
+    snapshot_seq: &mut u32,
+) -> bool {
+    match cmd {
+        ControlCommand::Snapshot => {
+            *snapshot_seq += 1;
+            let snap_path = control::snapshot_filename(output_base, *snapshot_seq);
+            eprintln!(
+                "\n{} Snapshot #{} → {}",
+                symbols::BULLET.cyan(),
+                snapshot_seq,
+                snap_path
+            );
+            if let Err(e) = collector.snapshot(&snap_path) {
+                eprintln!("{} Snapshot failed: {e}", "Warning:".yellow().bold());
+                ctl.respond_err(cmd, &e.to_string());
+            } else if !std::path::Path::new(&snap_path).exists() {
+                eprintln!(
+                    "{} Snapshot skipped: no samples collected yet",
+                    "Warning:".yellow().bold()
+                );
+                *snapshot_seq -= 1;
+                ctl.respond_err(cmd, "no samples collected yet");
+            } else {
+                let reply_path = std::fs::canonicalize(&snap_path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| snap_path.clone());
+                ctl.respond_ok(cmd, Some(&reply_path));
+            }
+            false
+        }
+        ControlCommand::Enable => {
+            if !*collection_enabled {
+                *collection_enabled = true;
+                eprintln!("\n{} Collection resumed", symbols::BULLET.green());
+            }
+            ctl.respond_ok(cmd, None);
+            false
+        }
+        ControlCommand::Disable => {
+            if *collection_enabled {
+                *collection_enabled = false;
+                eprintln!("\n{} Collection paused", symbols::BULLET.yellow());
+            }
+            ctl.respond_ok(cmd, None);
+            false
+        }
+        ControlCommand::Stop => {
+            tracing::debug!("sample_loop exit: stop via control channel");
+            eprintln!("\n{} Stopped via control channel", symbols::BULLET.cyan());
+            true
+        }
+    }
+}
+
 /// Run the sampling loop, collecting samples until the session ends.
 fn sample_loop(
     unwinder: &mut InitializedAnyUnwinder,
     collector: &mut dyn Collector,
-    timing: &SampleTiming,
-    running: &AtomicBool,
-    show_stats: bool,
+    mut ctx: SampleLoopContext<'_>,
 ) -> SampleLoopResult {
     let mut error_count: u64 = 0;
     let mut total_attempts: u64 = 0;
@@ -977,23 +1048,43 @@ fn sample_loop(
     let mut last_exit_probe = None;
     let mut progress_tick: usize = 0;
     let mut last_thread_count: u32 = 0;
+    let mut snapshot_seq: u32 = 0;
+    let mut collection_enabled = true;
+    let mut stop_via_control = false;
     let interactive = std::io::stdout().is_terminal();
 
     loop {
-        if let Some(max_dur) = timing.end_duration {
-            if timing.start_time.elapsed() >= max_dur {
+        if let Some(max_dur) = ctx.timing.end_duration {
+            if ctx.timing.start_time.elapsed() >= max_dur {
                 tracing::debug!("sample_loop exit: duration limit reached");
                 break;
             }
         }
 
-        if !running.load(Ordering::SeqCst) {
+        if !ctx.running.load(Ordering::SeqCst) {
             tracing::debug!("sample_loop exit: user interrupted");
             println!("\n{} Interrupted by user", symbols::BULLET.yellow());
             break;
         }
 
-        if let Some(interval) = timing.sample_interval {
+        // Poll control channel for commands.
+        if let Some(ref mut ctl) = ctx.control {
+            if let Some(cmd) = ctl.try_recv() {
+                if handle_control_command(
+                    ctl,
+                    cmd,
+                    collector,
+                    ctx.output_base,
+                    &mut collection_enabled,
+                    &mut snapshot_seq,
+                ) {
+                    stop_via_control = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some(interval) = ctx.timing.sample_interval {
             let elapsed = last_sample.elapsed();
             if let Some(sleep_for) = interval.checked_sub(elapsed) {
                 std::thread::sleep(sleep_for);
@@ -1001,8 +1092,13 @@ fn sample_loop(
             last_sample = Instant::now();
         }
 
-        let elapsed_us = u64::try_from(timing.start_time.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let current_timestamp_us = timing.start_timestamp_us.saturating_add(elapsed_us);
+        if !collection_enabled {
+            continue;
+        }
+
+        let elapsed_us =
+            u64::try_from(ctx.timing.start_time.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let current_timestamp_us = ctx.timing.start_timestamp_us.saturating_add(elapsed_us);
 
         let _span = tracing::debug_span!("sample", n = collector.sample_count()).entered();
 
@@ -1071,14 +1167,15 @@ fn sample_loop(
             last_progress_update = Instant::now();
             maybe_print_progress(
                 unwinder,
-                timing,
+                ctx.timing,
                 collector.sample_count(),
                 &SampleLoopResult {
                     error_count,
                     total_attempts,
+                    stop_via_control: false,
                 },
                 last_thread_count,
-                show_stats,
+                ctx.show_stats,
                 progress_tick,
             );
             progress_tick = progress_tick.wrapping_add(1);
@@ -1088,6 +1185,7 @@ fn sample_loop(
     SampleLoopResult {
         error_count,
         total_attempts,
+        stop_via_control,
     }
 }
 
@@ -1309,22 +1407,48 @@ fn run_profiling_loop(
         end_duration,
         sample_interval,
     };
+    // Set up control channel if requested.
+    let mut control_channel = session.config.control.as_ref().map(|spec| {
+        let channel = control::parse_control_spec(spec)
+            .unwrap_or_else(|e| fatal(format!("Failed to create control channel: {e}")));
+        eprintln!(
+            "{} Control channel listening on {}",
+            symbols::BULLET.cyan(),
+            channel.path().display()
+        );
+        channel
+    });
+
     let result = sample_loop(
         unwinder,
         collector.as_mut(),
-        &timing,
-        &session.running,
-        session.config.show_stats,
+        SampleLoopContext {
+            timing: &timing,
+            running: &session.running,
+            show_stats: session.config.show_stats,
+            child: child.take(),
+            control: control_channel.as_mut(),
+            output_base: &session.config.output,
+        },
     );
-
     let sample_count = collector.sample_count();
-    finalize_output(
+
+    let finalize_result = finalize_output(
         collector,
         &result,
         start_time.elapsed().as_secs_f64(),
         &session.config.output,
         session.config.show_stats,
-    )?;
+    );
+    if result.stop_via_control {
+        if let Some(ctl) = control_channel.as_mut() {
+            match &finalize_result {
+                Ok(()) => ctl.respond_ok(ControlCommand::Stop, None),
+                Err(e) => ctl.respond_err(ControlCommand::Stop, e),
+            }
+        }
+    }
+    finalize_result?;
 
     // Show detailed error statistics if requested
     if session.config.show_stats {

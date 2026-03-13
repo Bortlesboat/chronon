@@ -1,6 +1,7 @@
 //! Chronon CLI.
 
 mod cli;
+mod control;
 mod subprocess_tracker;
 
 use clap::Parser;
@@ -100,6 +101,7 @@ fn dispatch_command(command: Commands) {
             no_gc,
             blocking,
             gecko_skip_idle,
+            control,
             show_stats,
             subprocesses,
             poll_interval,
@@ -115,6 +117,7 @@ fn dispatch_command(command: Commands) {
                     format,
                     duration,
                     rate_str: rate,
+                    control,
                     show_stats,
                     subprocesses,
                     poll_interval_ms: poll_interval,

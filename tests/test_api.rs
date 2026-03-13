@@ -1,6 +1,6 @@
 //! API tests for the chronon public API surface.
 
-mod common;
+pub mod common;
 
 use std::time::Duration;
 

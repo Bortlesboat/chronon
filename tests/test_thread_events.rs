@@ -10,7 +10,7 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-mod common;
+pub mod common;
 
 use std::io::{Read, Write};
 use std::sync::{Mutex, MutexGuard, OnceLock};
