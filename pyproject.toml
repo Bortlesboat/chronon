@@ -27,6 +27,11 @@ dependencies = []
 jupyter = ["ipython>=7.0"]
 dev = ["pytest", "maturin>=1.9.4,<2", "ipython>=7.0"]
 
+[tool.uv]
+cache-keys = [{file = "Cargo.lock"}, {file = "**/Cargo.toml"}, {file = "**/*.rs"}]
+# Uncomment for debug builds during development (faster compile, slower runtime):
+# config-settings = { build-args = '--profile=dev' }
+
 [tool.maturin]
 python-source = "python"
 module-name = "chronon._native"
