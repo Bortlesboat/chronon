@@ -45,6 +45,16 @@ const CLONE_CHILD_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 /// Upper bound for waiting a running thread to stop before detach.
 const DETACH_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 
+fn map_proc_task_read_error(pid: i32, path: &str, err: std::io::Error) -> Error {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => Error::ProcessNotFound(format!("pid {pid}")),
+        std::io::ErrorKind::PermissionDenied => {
+            Error::PermissionDenied(format!("cannot read {path}: {err}"))
+        }
+        _ => Error::RuntimeError(format!("cannot read {path}: {err}")),
+    }
+}
+
 /// `PTRACE_LISTEN` syscall wrapper.
 fn ptrace_listen(pid: Pid) -> nix::Result<()> {
     let ret = unsafe {
@@ -188,8 +198,8 @@ impl ProcessController {
 
     fn discover_threads_from_proc(&self) -> Result<Vec<i32>> {
         let path = format!("/proc/{}/task", self.pid);
-        let entries = std::fs::read_dir(&path)
-            .map_err(|e| Error::RuntimeError(format!("cannot read {path}: {e}")))?;
+        let entries =
+            std::fs::read_dir(&path).map_err(|e| map_proc_task_read_error(self.pid, &path, e))?;
 
         Ok(entries
             .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())

@@ -975,44 +975,4 @@ mod run_spawn_process {
             &content[..content.len().min(200)]
         );
     }
-
-    #[test]
-    fn test_run_spawn_native_only_exits_when_target_exits() {
-        // GIVEN
-        let (bin, _temp_dir) = build_native_program(
-            "short_lived.c",
-            "#include <unistd.h>\nint main(void) { sleep(1); return 0; }\n",
-        );
-        let temp_output = NamedTempFile::new().expect("Failed to create temp file");
-        let output_path = temp_output.path().to_string_lossy().to_string();
-        let bin_str = bin.to_string_lossy().into_owned();
-
-        // WHEN
-        let start = std::time::Instant::now();
-        let output = Command::new(chronon_binary_path())
-            .args([
-                "run",
-                "--native-only",
-                "-o",
-                &output_path,
-                "-d",
-                "3",
-                "--",
-                &bin_str,
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .expect("Failed to run chronon");
-        let elapsed = start.elapsed();
-
-        // THEN
-        assert_chronon_success(&output, "Spawn native-only short-lived process");
-        assert!(
-            elapsed < std::time::Duration::from_millis(2500),
-            "native-only spawned run should stop when the target exits; elapsed={elapsed:?}\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 }

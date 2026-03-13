@@ -18,6 +18,9 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+// Re-export for internal use.
+pub(super) use crate::profiler_types::SamplingError;
+
 // Shared string table used by stream snapshots so repeated symbols
 // across samples reuse the same allocation.
 type SharedStrTable = HashMap<Arc<str>, Arc<str>>;
@@ -270,18 +273,18 @@ pub(super) fn build_sampler_and_writer(
         ProfileWriter<std::io::BufWriter<std::fs::File>>,
         u64,
     ),
-    String,
+    SamplingError,
 > {
     let sampler =
         build_sampler_builder(config.mode, config.native, config.blocking, config.opcodes)
             .attach(pid)
-            .map_err(|e| e.to_string())?;
+            .map_err(SamplingError::from_api)?;
 
     let mut writer = ProfileWriter::create(output_path, WriteOptions::no_compression())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| SamplingError::Other(e.to_string()))?;
     let start_time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| SamplingError::Other(e.to_string()))?
         .as_micros();
     let start_time = u64::try_from(start_time).unwrap_or(u64::MAX);
     writer.set_start_timestamp(start_time);
@@ -297,7 +300,7 @@ pub(super) fn sample_until_file(
     config: CaptureConfig,
     cancel: &AtomicBool,
     duration: Option<Duration>,
-) -> Result<u64, String> {
+) -> Result<u64, SamplingError> {
     let (mut sampler, mut writer, start_timestamp_us) =
         build_sampler_and_writer(pid, output_path, &config)?;
     let interval = Duration::from_micros(config.sample_interval_us);
@@ -330,17 +333,23 @@ pub(super) fn sample_until_file(
                 }
             }
             Err(err) => {
+                if err.is_permission_denied() {
+                    return Err(SamplingError::from_api(err));
+                }
                 consecutive_failures += 1;
                 if consecutive_failures >= MAX_CONSECUTIVE_SAMPLE_FAILURES {
-                    return Err(format!(
-                        "sampling failed {MAX_CONSECUTIVE_SAMPLE_FAILURES} consecutive times (last error: {err})"
-                    ));
+                    return Err(SamplingError::Other(format!(
+                        "sampling failed {MAX_CONSECUTIVE_SAMPLE_FAILURES} \
+                         consecutive times (last error: {err})"
+                    )));
                 }
             }
         }
     }
 
-    writer.finish().map_err(|e| e.to_string())?;
+    writer
+        .finish()
+        .map_err(|e| SamplingError::Other(e.to_string()))?;
     Ok(sample_count)
 }
 
@@ -348,7 +357,7 @@ pub(super) fn sample_until_stream(
     pid: i32,
     config: CaptureConfig,
     cancel: &AtomicBool,
-    sender: &SyncSender<Result<SampleRecord, String>>,
+    sender: &SyncSender<Result<SampleRecord, SamplingError>>,
     duration: Option<Duration>,
 ) {
     let attach_result =
@@ -357,7 +366,7 @@ pub(super) fn sample_until_stream(
     let mut sampler = match attach_result {
         Ok(s) => s,
         Err(e) => {
-            let _ = sender.send(Err(e.to_string()));
+            let _ = sender.send(Err(SamplingError::from_api(e)));
             return;
         }
     };
@@ -395,11 +404,16 @@ pub(super) fn sample_until_stream(
                 }
             }
             Err(err) => {
+                if err.is_permission_denied() {
+                    let _ = sender.send(Err(SamplingError::from_api(err)));
+                    return;
+                }
                 consecutive_failures += 1;
                 if consecutive_failures >= MAX_CONSECUTIVE_SAMPLE_FAILURES {
-                    let _ = sender.send(Err(format!(
-                        "sampling failed {MAX_CONSECUTIVE_SAMPLE_FAILURES} consecutive times (last error: {err})"
-                    )));
+                    let _ = sender.send(Err(SamplingError::Other(format!(
+                        "sampling failed {MAX_CONSECUTIVE_SAMPLE_FAILURES} \
+                         consecutive times (last error: {err})"
+                    ))));
                     return;
                 }
             }

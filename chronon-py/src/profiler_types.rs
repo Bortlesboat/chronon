@@ -1,11 +1,46 @@
 use crate::thread_flags::{py_bool, ThreadFlags};
+use pyo3::exceptions::{PyPermissionError, PyRuntimeError};
 use pyo3::prelude::*;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+
+/// Error type for background profiling operations that preserves
+/// permission-denied semantics across thread boundaries.
+#[derive(Debug, Clone)]
+pub(crate) enum SamplingError {
+    PermissionDenied(String),
+    Other(String),
+}
+
+impl SamplingError {
+    pub(crate) fn from_api(err: chronon::api::Error) -> Self {
+        if err.is_permission_denied() {
+            SamplingError::PermissionDenied(err.to_string())
+        } else {
+            SamplingError::Other(err.to_string())
+        }
+    }
+
+    pub(crate) fn into_pyerr(self) -> PyErr {
+        match self {
+            SamplingError::PermissionDenied(msg) => PyPermissionError::new_err(msg),
+            SamplingError::Other(msg) => PyRuntimeError::new_err(msg),
+        }
+    }
+}
+
+impl fmt::Display for SamplingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SamplingError::PermissionDenied(msg) | SamplingError::Other(msg) => f.write_str(msg),
+        }
+    }
+}
 
 /// Sampling mode enumeration.
 #[pyclass(eq, eq_int)]
@@ -187,7 +222,7 @@ impl ProfileRunResult {
 pub(super) struct JobData {
     pub(super) state: JobState,
     pub(super) result: Option<ProfileRunResult>,
-    pub(super) error: Option<String>,
+    pub(super) error: Option<SamplingError>,
 }
 
 impl Default for JobData {
@@ -279,6 +314,6 @@ impl SampleRecord {
 #[pyclass(unsendable)]
 pub struct ProcessRecordStream {
     pub(super) cancel: Arc<AtomicBool>,
-    pub(super) receiver: Option<Receiver<Result<SampleRecord, String>>>,
+    pub(super) receiver: Option<Receiver<Result<SampleRecord, SamplingError>>>,
     pub(super) handle: Option<JoinHandle<()>>,
 }

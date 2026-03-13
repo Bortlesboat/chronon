@@ -619,21 +619,12 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
         {
             // Brief wait for the process to finish loading
             std::thread::sleep(Duration::from_millis(50));
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    fatal(format!("Process exited immediately with status: {status}"));
-                }
-                Err(e) => {
-                    fatal(format!("Failed to check process status: {e}"));
-                }
-                Ok(None) => {}
-            }
+            check_early_exit(&mut child, "immediately");
 
             match AnyUnwinder::create_native_only(pid, mode) {
                 Ok(u) => u,
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child(&mut child);
                     fatal_error("Failed to create native unwinder", e);
                 }
             }
@@ -641,8 +632,7 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
 
         #[cfg(not(feature = "native"))]
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child(&mut child);
             fatal(
                 "--native-only requires the `native` feature. \
                  Rebuild with the `native` feature enabled."
@@ -663,17 +653,7 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
         let mut python_unwinder = None;
 
         while Instant::now() < deadline {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    fatal(format!(
-                        "Process exited during startup with status: {status}"
-                    ));
-                }
-                Err(e) => {
-                    fatal(format!("Failed to check process status: {e}"));
-                }
-                Ok(None) => {}
-            }
+            check_early_exit(&mut child, "during startup");
 
             match AnyUnwinder::create(pid, config.opts.profiling.native, unwinder_config) {
                 Ok(u) => {
@@ -691,83 +671,57 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
             u
         } else {
             if config.opts.mode.requires_python() {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(e) = last_python_err {
-                    if python_hint {
-                        fatal_error(
-                            &format!(
-                                "Command '{}' does not appear to start a Python process. \
-                                 --mode {} requires a Python process.",
-                                executable,
-                                config.opts.mode.name()
-                            ),
-                            e,
-                        );
-                    } else {
-                        fatal_error(
-                            &format!(
-                                "Command '{}' is not a Python process. \
-                                 --mode {} requires a Python process.",
-                                executable,
-                                config.opts.mode.name()
-                            ),
-                            e,
-                        );
-                    }
-                }
-                if python_hint {
-                    fatal(format!(
+                kill_child(&mut child);
+                let msg = if python_hint {
+                    format!(
                         "Command '{}' does not appear to start a Python process. \
                          --mode {} requires a Python process.",
                         executable,
                         config.opts.mode.name()
-                    ));
+                    )
                 } else {
-                    fatal(format!(
+                    format!(
                         "Command '{}' is not a Python process. \
                          --mode {} requires a Python process.",
                         executable,
                         config.opts.mode.name()
-                    ));
+                    )
+                };
+                if let Some(e) = last_python_err {
+                    fatal_error(&msg, e);
                 }
+                fatal(msg);
             }
 
             if !config.opts.profiling.native {
-                let _ = child.kill();
-                let _ = child.wait();
-                if python_hint {
-                    fatal(format!(
+                kill_child(&mut child);
+                let msg = if python_hint {
+                    format!(
                         "Command '{executable}' did not expose Python runtime debug offsets. \
                          Use --native to profile native processes, or --native-only to skip Python probing."
-                    ));
+                    )
                 } else {
-                    fatal(format!(
+                    format!(
                         "Command '{executable}' is not a Python process. \
                          Use --native to profile native processes, or --native-only to skip Python detection entirely."
-                    ));
-                }
+                    )
+                };
+                fatal(msg);
             }
 
             #[cfg(feature = "native")]
             {
-                if python_hint {
-                    eprintln!(
-                        "{} Python runtime was not discovered in time. Falling back to native-only profiling.",
-                        "Warning:".yellow().bold()
-                    );
+                let fallback_msg = if python_hint {
+                    "Python runtime was not discovered in time. Falling back to native-only profiling."
                 } else {
-                    eprintln!(
-                        "{} Target does not appear to be Python. Falling back to native-only profiling.",
-                        "Warning:".yellow().bold()
-                    );
-                }
+                    "Target does not appear to be Python. Falling back to native-only profiling."
+                };
+                eprintln!("{} {fallback_msg}", "Warning:".yellow().bold());
 
                 match AnyUnwinder::create_native_only(pid, mode) {
                     Ok(u) => u,
                     Err(e) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_child(&mut child);
                         fatal_error("Failed to create native unwinder", e);
                     }
                 }
@@ -775,19 +729,19 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
 
             #[cfg(not(feature = "native"))]
             {
-                let _ = child.kill();
-                let _ = child.wait();
-                if python_hint {
-                    fatal(format!(
+                kill_child(&mut child);
+                let native_feature_msg = if python_hint {
+                    format!(
                         "Command '{executable}' did not expose Python runtime debug offsets. \
                          Build with the `native` feature to profile non-Python binaries."
-                    ));
+                    )
                 } else {
-                    fatal(format!(
+                    format!(
                         "Command '{executable}' is not a Python process. \
                          Build with the `native` feature to profile non-Python binaries."
-                    ));
-                }
+                    )
+                };
+                fatal(native_feature_msg);
             }
         }
     };
@@ -795,15 +749,14 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
     let mut unwinder = match uninit_unwinder.init(ThreadSelection::AllThreads) {
         Ok(u) => u,
         Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child(&mut child);
             fatal_error("Failed to initialize unwinder", e);
         }
     };
 
     // Validate exception mode is supported (requires Python 3.15+)
     if config.opts.mode.requires_exception_detection() && !unwinder.supports_exception_detection() {
-        let _ = child.kill();
+        kill_child(&mut child);
         fatal(
             "Exception profiling mode requires Python 3.15 or later.\n\
              The target process does not support exception detection."
@@ -837,8 +790,7 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
     // including exit events from threads that die during detach.
     drop(unwinder);
 
-    let _ = child.kill();
-    reap_child(&mut child);
+    kill_child(&mut child);
 
     drop(tracker_handle);
 
@@ -892,6 +844,30 @@ fn animated_status_dot(step: usize) -> colored::ColoredString {
     }
 }
 
+/// Kill the child process and wait for it to be reaped.
+fn kill_child(child: &mut Child) {
+    let _ = child.kill();
+    reap_child(child);
+}
+
+/// If the target process has already exited, reap it and abort with a fatal
+/// message that includes `context` (e.g. "immediately" or "during startup").
+fn check_early_exit(child: &mut Child, context: &str) {
+    let pid = child.id() as i32;
+    if is_process_gone(pid) {
+        // Grab the exit status before reaping (try_wait is non-blocking and
+        // may succeed if the zombie is already visible to a plain waitpid).
+        let status = child.try_wait().ok().flatten();
+        // Use reap_child for platform-aware cleanup (handles ptrace zombies
+        // via __WALL on Linux) rather than bare child.wait().
+        reap_child(child);
+        match status {
+            Some(s) => fatal(format!("Process exited {context} with status: {s}")),
+            None => fatal(format!("Process exited {context}")),
+        }
+    }
+}
+
 /// Confirm whether the target process has exited.
 ///
 /// This is intentionally kept out of the steady-state hot path. The sampling
@@ -900,10 +876,50 @@ fn animated_status_dot(step: usize) -> colored::ColoredString {
 fn is_process_gone(pid: i32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        match std::fs::read_link(format!("/proc/{pid}/exe")) {
-            Ok(_) => false,
-            Err(err) => matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+        let mut tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+            Ok(tasks) => tasks,
+            Err(err) => return matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+        };
+
+        // If any non-leader thread is still present, the process is still
+        // alive even if the thread-group leader has already become a zombie.
+        let mut saw_leader = false;
+        for entry in &mut tasks {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            let Ok(tid) = file_name.parse::<i32>() else {
+                continue;
+            };
+            if tid != pid {
+                return false;
+            }
+            saw_leader = true;
         }
+
+        if !saw_leader {
+            return true;
+        }
+
+        let stat = match std::fs::read(format!("/proc/{pid}/task/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(err) => return matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+        };
+
+        let Some(close_paren) = stat.iter().rposition(|&byte| byte == b')') else {
+            return false;
+        };
+        let Some(&state) = stat.get(close_paren + 2) else {
+            return false;
+        };
+
+        // A lone zombie/dead leader means the process has exited but has not
+        // yet been reaped by its parent.
+        matches!(state, b'Z' | b'X' | b'x')
     }
 
     #[cfg(target_os = "macos")]
@@ -1323,10 +1339,6 @@ fn run_profiling_loop(
 /// Uses `chronon_suspend::reap_process` on Linux to handle residual ptrace-exit
 /// zombies via `__WALL`. Falls back to `Child::wait()` on other platforms.
 fn reap_child(child: &mut Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
-
     #[cfg(target_os = "linux")]
     {
         chronon_suspend::reap_process(child.id() as i32, Duration::from_secs(5));

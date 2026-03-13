@@ -25,6 +25,14 @@ pub enum Error {
     Internal(chronon_unwind::Error),
 }
 
+impl Error {
+    /// Check if this error indicates a permission problem.
+    #[must_use]
+    pub fn is_permission_denied(&self) -> bool {
+        matches!(self, Error::PermissionDenied(_))
+    }
+}
+
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -56,6 +64,26 @@ impl From<chronon_unwind::Error> for Error {
         }
         Error::Internal(e)
     }
+}
+
+/// Map a low-level unwind error to an API error, routing permission-denied
+/// errors to `Error::PermissionDenied` and everything else to `fallback`.
+#[inline]
+fn map_unwind_error(err: chronon_unwind::Error, fallback: fn(String) -> Error) -> Error {
+    if err.is_permission_denied() {
+        return Error::PermissionDenied(err.to_string());
+    }
+    fallback(err.to_string())
+}
+
+#[inline]
+fn map_attach_error(err: chronon_unwind::Error) -> Error {
+    map_unwind_error(err, Error::Attach)
+}
+
+#[inline]
+fn map_sample_error(err: chronon_unwind::Error) -> Error {
+    map_unwind_error(err, Error::Sample)
 }
 
 /// Result type for sampling operations.
@@ -750,8 +778,8 @@ impl Sampler {
             debug: DebugConfig::default(),
         };
 
-        let unwinder = HybridUnwinder::attach_with_config(pid, unwinder_config)
-            .map_err(|e| Error::Attach(e.to_string()))?;
+        let unwinder =
+            HybridUnwinder::attach_with_config(pid, unwinder_config).map_err(map_attach_error)?;
 
         let selection = match config.mode {
             SamplingMode::GilOnly => ThreadSelection::OnlyActive,
@@ -777,10 +805,7 @@ impl Sampler {
     #[inline]
     pub fn sample(&mut self) -> Result<&StackTrace> {
         self.result.clear();
-        let results = self
-            .unwinder
-            .get_stack_trace()
-            .map_err(|e| Error::Sample(e.to_string()))?;
+        let results = self.unwinder.get_stack_trace().map_err(map_sample_error)?;
 
         for interp in &results {
             for thread_info in &interp.threads {
@@ -812,10 +837,7 @@ impl Sampler {
     #[inline]
     pub fn sample_into(&mut self, out: &mut StackTrace) -> Result<()> {
         out.clear();
-        let results = self
-            .unwinder
-            .get_stack_trace()
-            .map_err(|e| Error::Sample(e.to_string()))?;
+        let results = self.unwinder.get_stack_trace().map_err(map_sample_error)?;
 
         for interp in &results {
             for thread_info in &interp.threads {
@@ -931,5 +953,32 @@ mod tests {
             line: None,
         };
         assert_eq!(format!("{frame}"), "malloc [libc.so.6]");
+    }
+
+    #[test]
+    fn test_map_attach_error_preserves_permission_denied() {
+        let err = chronon_unwind::Error::PermissionDenied("ptrace denied".to_string());
+        match map_attach_error(err) {
+            Error::PermissionDenied(msg) => assert!(msg.contains("ptrace denied")),
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_map_sample_error_preserves_permission_denied() {
+        let err = chronon_unwind::Error::PermissionDenied("ptrace denied".to_string());
+        match map_sample_error(err) {
+            Error::PermissionDenied(msg) => assert!(msg.contains("ptrace denied")),
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_map_sample_error_non_permission_stays_sample() {
+        let err = chronon_unwind::Error::RuntimeError("something broke".to_string());
+        match map_sample_error(err) {
+            Error::Sample(msg) => assert!(msg.contains("something broke")),
+            other => panic!("expected Sample, got {other:?}"),
+        }
     }
 }

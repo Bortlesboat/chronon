@@ -6,7 +6,7 @@ use crate::profiler_internal::{
 };
 use crate::profiler_types::{
     reap_join_handle, CaptureConfig, JobData, JobState, ProcessRecordStream, ProfileProcessJob,
-    ProfileRunResult, SampleRecord, SamplingMode, ThreadSnapshot,
+    ProfileRunResult, SampleRecord, SamplingError, SamplingMode, ThreadSnapshot,
 };
 use crate::thread_flags::py_bool;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -14,7 +14,12 @@ use pyo3::prelude::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
+
+const LIVE_SAMPLE_RETRIES: u32 = 3;
+const LIVE_SAMPLE_RETRY_DELAY: Duration = Duration::from_millis(2);
+const NATIVE_MERGE_ALIGNMENT_ERROR: &str = "Native/Python stack merge alignment failed";
 
 #[inline]
 fn parse_duration(value: f64, allow_zero: bool, error_message: &'static str) -> PyResult<Duration> {
@@ -70,6 +75,14 @@ fn validate_pid(pid: i32) -> PyResult<()> {
     Ok(())
 }
 
+#[inline]
+fn is_retryable_live_sample_error(err: &chronon::api::Error) -> bool {
+    matches!(
+        err,
+        chronon::api::Error::Sample(msg) if msg.contains(NATIVE_MERGE_ALIGNMENT_ERROR)
+    )
+}
+
 #[pymethods]
 impl Profiler {
     /// Attach to a running Python process.
@@ -107,10 +120,30 @@ impl Profiler {
     /// Take a single sample, returning stack trace as typed thread objects.
     ///
     fn sample(&mut self) -> PyResult<Vec<ThreadSnapshot>> {
-        let trace = self.sampler.sample().map_err(sampler_err_to_py)?;
-        Ok(snapshot_threads_from(
-            trace.threads(),
-            &mut self.sample_interners,
+        for attempt in 0..=LIVE_SAMPLE_RETRIES {
+            match self.sampler.sample() {
+                Ok(trace) => {
+                    return Ok(snapshot_threads_from(
+                        trace.threads(),
+                        &mut self.sample_interners,
+                    ));
+                }
+                Err(err) => {
+                    if attempt == LIVE_SAMPLE_RETRIES || !is_retryable_live_sample_error(&err) {
+                        return Err(sampler_err_to_py(err));
+                    }
+
+                    thread::sleep(LIVE_SAMPLE_RETRY_DELAY);
+                    self.sampler =
+                        build_sampler_builder(self.mode, self.native, self.blocking, false)
+                            .attach(self.pid)
+                            .map_err(sampler_err_to_py)?;
+                }
+            }
+        }
+
+        Err(PyRuntimeError::new_err(
+            "live sample retry loop exhausted unexpectedly",
         ))
     }
 
@@ -130,6 +163,30 @@ impl Profiler {
             py_bool(self.native),
             py_bool(self.blocking)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_retryable_live_sample_error;
+
+    #[test]
+    fn native_merge_alignment_failures_are_retryable() {
+        let err =
+            chronon::api::Error::Sample("Native/Python stack merge alignment failed".to_string());
+        assert!(is_retryable_live_sample_error(&err));
+    }
+
+    #[test]
+    fn unrelated_sample_failures_are_not_retryable() {
+        let err = chronon::api::Error::Sample("thread list corrupted".to_string());
+        assert!(!is_retryable_live_sample_error(&err));
+    }
+
+    #[test]
+    fn attach_failures_are_not_retryable() {
+        let err = chronon::api::Error::Attach("process vanished".to_string());
+        assert!(!is_retryable_live_sample_error(&err));
     }
 }
 
@@ -197,11 +254,11 @@ impl ProfileProcessJob {
                 .result
                 .clone()
                 .ok_or_else(|| PyRuntimeError::new_err("profile job cancelled")),
-            JobState::Failed => Err(PyRuntimeError::new_err(
-                data.error
-                    .clone()
-                    .unwrap_or_else(|| "profile job failed".to_string()),
-            )),
+            JobState::Failed => Err(data
+                .error
+                .clone()
+                .map(|e| e.into_pyerr())
+                .unwrap_or_else(|| PyRuntimeError::new_err("profile job failed"))),
             _ => Err(PyRuntimeError::new_err("unexpected profile job state")),
         }
     }
@@ -251,7 +308,7 @@ impl ProcessRecordStream {
 
         match result {
             Ok(Ok(record)) => Ok(Some(record)),
-            Ok(Err(err)) => Err(PyRuntimeError::new_err(err)),
+            Ok(Err(err)) => Err(err.into_pyerr()),
             Err(_) => {
                 self.receiver.take();
                 Ok(None)
@@ -349,7 +406,9 @@ pub fn profile_process(
                                 JobState::Failed
                             };
                             if data.error.is_none() {
-                                data.error = Some("profile thread panicked".to_string());
+                                data.error = Some(SamplingError::Other(
+                                    "profile thread panicked".to_string(),
+                                ));
                             }
                             cvar.notify_all();
                         }

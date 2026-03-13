@@ -206,6 +206,19 @@ pub fn parse_proc_maps(content: &str) -> Vec<ProcMapsEntry> {
 }
 
 #[cfg(target_os = "linux")]
+fn map_proc_maps_read_error(pid: i32, maps_file_path: &str, err: std::io::Error) -> Error {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => Error::ProcessNotFound(format!("pid {pid}")),
+        std::io::ErrorKind::PermissionDenied => Error::PermissionDenied(format!(
+            "Cannot read process memory map file '{maps_file_path}' for PID {pid}: {err}"
+        )),
+        _ => Error::OsError(format!(
+            "Cannot read process memory map file '{maps_file_path}' for PID {pid}: {err}"
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
     debug_log!(
         "Section search start",
@@ -215,11 +228,8 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
     );
 
     let maps_file_path = format!("/proc/{pid}/maps");
-    let maps_content = std::fs::read_to_string(&maps_file_path).map_err(|e| {
-        Error::OsError(format!(
-            "Cannot open process memory map file '{maps_file_path}' for PID {pid} section search: {e}"
-        ))
-    })?;
+    let maps_content = std::fs::read_to_string(&maps_file_path)
+        .map_err(|e| map_proc_maps_read_error(pid, &maps_file_path, e))?;
 
     for entry in parse_proc_maps(&maps_content) {
         if entry.path.starts_with('[') && entry.path.ends_with(']') {

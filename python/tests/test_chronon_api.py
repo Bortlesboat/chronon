@@ -234,6 +234,14 @@ class TestProfiler:
             assert frame.line > 0
             assert type(frame.is_native) is bool
 
+    def test_profiler_native_attach_to_self_raises_permission_error(self) -> None:
+        """Native self-profiling should surface a structured permission error."""
+        if sys.platform != "linux":
+            pytest.skip("Linux-specific ptrace permission test")
+
+        with pytest.raises(PermissionError, match="cannot ptrace own process"):
+            Profiler(os.getpid(), native=True)
+
     def test_profiler_invalid_pid(self) -> None:
         """Test that profiler raises exception for nonexistent PID."""
         # GIVEN

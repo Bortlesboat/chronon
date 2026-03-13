@@ -27,6 +27,8 @@ from .helpers import (
     get_function_names,
     assert_frame_matches,
     profile_process_blocking,
+    require_child_attach_permissions,
+    require_native_attach_permissions,
 )
 
 class TestProfileRecording:
@@ -300,6 +302,8 @@ class TestNativeStack:
         self, server_socket: ServerSocketFixture, temp_script: ScriptFactory
     ) -> None:
         """Test that native mode includes native frames."""
+        require_native_attach_permissions()
+
         # GIVEN
 
         sock, port = server_socket

@@ -1,6 +1,7 @@
 """Pytest configuration and fixtures for chronon tests."""
 
 import contextlib
+import functools
 import os
 import socket
 import subprocess
@@ -23,6 +24,7 @@ import pytest
 
 from chronon import (
     FrameSnapshot,
+    Profiler,
     SamplingMode,
     ThreadSnapshot,
     profile_process,
@@ -44,6 +46,68 @@ PopenArgs: TypeAlias = list[str]
 
 class SupportsSample(Protocol):
     def sample(self) -> ThreadSample: ...
+
+
+def _probe_attach_permission(
+    action: Callable[[int], None],
+    timeout: float = 2.0,
+) -> str | None:
+    """Probe whether *action(pid)* succeeds on a child process.
+
+    Returns ``None`` on success, or the ``PermissionError`` message on failure.
+    Retries transient ``RuntimeError`` / ``ValueError`` until *timeout*.
+    """
+    probe = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                action(probe.pid)
+                return None
+            except PermissionError as exc:
+                return str(exc)
+            except (RuntimeError, ValueError):
+                time.sleep(0.05)
+        return None
+    finally:
+        _cleanup_process(probe)
+
+
+@functools.lru_cache(maxsize=1)
+def _child_attach_permission_error() -> str | None:
+    """Probe whether the current test process can ptrace-attach to its own child."""
+    return _probe_attach_permission(lambda pid: Profiler(pid, blocking=True))
+
+
+def require_child_attach_permissions() -> None:
+    """Skip tests when ptrace attach to child processes is unavailable."""
+    error = _child_attach_permission_error()
+    if error is not None:
+        pytest.skip(f"Cannot ptrace-attach to child processes in this environment: {error}")
+
+
+@functools.lru_cache(maxsize=1)
+def _native_attach_permission_error() -> str | None:
+    """Probe whether native (ptrace-based) profiling works on a child process."""
+    def _try_native_sample(pid: int) -> None:
+        profiler = Profiler(pid, native=True)
+        profiler.sample()
+    return _probe_attach_permission(_try_native_sample)
+
+
+def require_native_attach_permissions() -> None:
+    """Skip tests when native (ptrace) profiling of child processes is unavailable."""
+    error = _native_attach_permission_error()
+    if error is not None:
+        pytest.skip(f"Cannot ptrace-attach with native mode in this environment: {error}")
 
 
 def profile_process_blocking(
@@ -511,6 +575,8 @@ def spawn_test_subprocess(
         even if errors occur during setup or execution. The server socket
         is closed immediately after accept() to free the port.
     """
+    require_child_attach_permissions()
+
     port = _find_unused_port()
 
     socket_code = f"""
@@ -568,6 +634,8 @@ def managed_subprocess(args: PopenArgs, **kwargs: Any) -> Iterator[AnyPopen]:
         The process is guaranteed to be terminated (SIGTERM then SIGKILL)
         when the context exits, even if an exception occurs.
     """
+    require_child_attach_permissions()
+
     proc = subprocess.Popen(args, **kwargs)
     try:
         yield proc

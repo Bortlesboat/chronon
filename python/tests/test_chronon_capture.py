@@ -62,17 +62,12 @@ class TestProcessCaptureAPI:
 
     def test_profile_process_wait_rejects_invalid_timeout(self, tmp_path: Path) -> None:
         output_path = tmp_path / "profile_invalid_timeout.bin"
-        try:
-            job = profile_process(
-                999999999,
-                str(output_path),
-                duration_secs=0.1,
-                sample_interval_us=10000,
-            )
-        except RuntimeError as exc:
-            if "Permission denied" in str(exc) or "Failed to attach" in str(exc):
-                pytest.skip("Cannot attach to arbitrary PIDs without elevated privileges")
-            raise
+        job = profile_process(
+            os.getpid(),
+            str(output_path),
+            duration_secs=0.1,
+            sample_interval_us=10000,
+        )
 
         with pytest.raises(
             ValueError, match="timeout must be a finite non-negative number"
