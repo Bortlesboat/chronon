@@ -242,3 +242,101 @@ class TestProcessCaptureAPI:
         payload = profile._heatmap_data(__file__)
         assert payload.runtime_stats.total_samples == sample_count
         assert isinstance(payload.collapsed_stacks, list)
+
+    def test_snapshot_during_profiling(self, tmp_path: Path) -> None:
+        output_path = tmp_path / "profile_snap.bin"
+        snapshot_path = tmp_path / "snap_explicit.bin"
+        with spawn_test_subprocess(
+            '_test_sock.sendall(b"working")\nwhile True:\n    pass\n',
+            wait_for_working=True,
+        ) as subproc:
+            proc = subproc.process
+            job = profile_process(
+                proc.pid,
+                str(output_path),
+                duration_secs=2.0,
+                sample_interval_us=10000,
+            )
+            # Let some samples accumulate.
+            time.sleep(0.3)
+            result_path = job.snapshot(str(snapshot_path))
+            assert Path(result_path) == snapshot_path
+            assert snapshot_path.exists()
+            snap_profile = read_profile(str(snapshot_path))
+            assert snap_profile.sample_count > 0
+
+            job.cancel()
+            job.wait(timeout=5.0)
+
+    def test_snapshot_auto_filename(self, tmp_path: Path) -> None:
+        output_path = tmp_path / "profile_auto.bin"
+        with spawn_test_subprocess(
+            '_test_sock.sendall(b"working")\nwhile True:\n    pass\n',
+            wait_for_working=True,
+        ) as subproc:
+            proc = subproc.process
+            job = profile_process(
+                proc.pid,
+                str(output_path),
+                duration_secs=2.0,
+                sample_interval_us=10000,
+            )
+            time.sleep(0.3)
+            path1 = job.snapshot()
+            path2 = job.snapshot()
+            assert Path(path1).exists()
+            assert Path(path2).exists()
+            assert path1 != path2
+            assert "001" in str(path1)
+            assert "002" in str(path2)
+
+            job.cancel()
+            job.wait(timeout=5.0)
+
+    def test_snapshot_after_done(self, tmp_path: Path) -> None:
+        output_path = tmp_path / "profile_done.bin"
+        with spawn_test_subprocess(
+            '_test_sock.sendall(b"working")\nwhile True:\n    pass\n',
+            wait_for_working=True,
+        ) as subproc:
+            proc = subproc.process
+            job = profile_process(
+                proc.pid,
+                str(output_path),
+                duration_secs=0.2,
+                sample_interval_us=10000,
+            )
+            job.wait(timeout=5.0)
+
+            with pytest.raises(RuntimeError, match="no longer running"):
+                job.snapshot()
+
+    def test_multiple_snapshots(self, tmp_path: Path) -> None:
+        output_path = tmp_path / "profile_multi.bin"
+        snap1 = tmp_path / "snap1.bin"
+        snap2 = tmp_path / "snap2.bin"
+        with spawn_test_subprocess(
+            '_test_sock.sendall(b"working")\nwhile True:\n    pass\n',
+            wait_for_working=True,
+        ) as subproc:
+            proc = subproc.process
+            job = profile_process(
+                proc.pid,
+                str(output_path),
+                duration_secs=2.0,
+                sample_interval_us=10000,
+            )
+            time.sleep(0.3)
+            job.snapshot(str(snap1))
+            time.sleep(0.1)
+            job.snapshot(str(snap2))
+
+            assert snap1.exists()
+            assert snap2.exists()
+            p1 = read_profile(str(snap1))
+            p2 = read_profile(str(snap2))
+            assert p1.sample_count > 0
+            assert p2.sample_count >= p1.sample_count
+
+            job.cancel()
+            job.wait(timeout=5.0)

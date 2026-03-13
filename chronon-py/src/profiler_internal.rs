@@ -1,6 +1,7 @@
 use crate::profiler_common::MAX_CONSECUTIVE_SAMPLE_FAILURES;
 use crate::profiler_types::{
-    CaptureConfig, FrameSnapshot, JobData, JobState, SampleRecord, SamplingMode, ThreadSnapshot,
+    CaptureConfig, FrameSnapshot, JobData, SampleRecord, SamplingMode, SnapshotRequest,
+    ThreadSnapshot,
 };
 use crate::thread_flags::ThreadFlags;
 use chronon_formats::collectors::binary_format::{
@@ -14,7 +15,7 @@ use std::collections::HashMap;
 use std::io::{Seek, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -227,10 +228,7 @@ pub(super) fn wait_for_job_terminal(
         .map_err(|_| PyRuntimeError::new_err("job lock poisoned"))?;
 
     loop {
-        if matches!(
-            data.state,
-            JobState::Done | JobState::Failed | JobState::Cancelled
-        ) {
+        if data.state.is_terminal() {
             return Ok(data.clone());
         }
 
@@ -245,12 +243,7 @@ pub(super) fn wait_for_job_terminal(
                     .wait_timeout(data, remaining)
                     .map_err(|_| PyRuntimeError::new_err("job lock poisoned"))?;
                 data = next;
-                if wait.timed_out()
-                    && !matches!(
-                        data.state,
-                        JobState::Done | JobState::Failed | JobState::Cancelled
-                    )
-                {
+                if wait.timed_out() && !data.state.is_terminal() {
                     return Err(PyTimeoutError::new_err("profile job wait timed out"));
                 }
             }
@@ -300,6 +293,7 @@ pub(super) fn sample_until_file(
     config: CaptureConfig,
     cancel: &AtomicBool,
     duration: Option<Duration>,
+    snapshot_rx: Receiver<SnapshotRequest>,
 ) -> Result<u64, SamplingError> {
     let (mut sampler, mut writer, start_timestamp_us) =
         build_sampler_and_writer(pid, output_path, &config)?;
@@ -313,6 +307,11 @@ pub(super) fn sample_until_file(
     loop {
         if !sampling_loop_tick(pid, cancel, start, duration, interval, &mut needs_sleep) {
             break;
+        }
+
+        if let Ok(req) = snapshot_rx.try_recv() {
+            let result = writer.snapshot(&req.path).map_err(|e| e.to_string());
+            let _ = req.response.send(result);
         }
 
         match sampler.sample() {
@@ -345,6 +344,13 @@ pub(super) fn sample_until_file(
                 }
             }
         }
+    }
+
+    // Drain any pending snapshot requests so callers don't hang.
+    while let Ok(req) = snapshot_rx.try_recv() {
+        let _ = req.response.send(Err(
+            "profiling ended before snapshot could be written".into()
+        ));
     }
 
     writer

@@ -12,6 +12,7 @@
 
 mod common;
 
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use tempfile::{NamedTempFile, TempDir};

@@ -3,8 +3,8 @@ use pyo3::exceptions::{PyPermissionError, PyRuntimeError};
 use pyo3::prelude::*;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -40,6 +40,12 @@ impl fmt::Display for SamplingError {
             SamplingError::PermissionDenied(msg) | SamplingError::Other(msg) => f.write_str(msg),
         }
     }
+}
+
+/// A request to write a point-in-time snapshot of the profile data.
+pub(crate) struct SnapshotRequest {
+    pub(crate) path: PathBuf,
+    pub(crate) response: SyncSender<Result<(), String>>,
 }
 
 /// Sampling mode enumeration.
@@ -192,6 +198,12 @@ pub enum JobState {
     Cancelled = 4,
 }
 
+impl JobState {
+    pub(crate) fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+}
+
 #[pyclass(frozen, eq)]
 #[derive(Clone, PartialEq)]
 pub struct ProfileRunResult {
@@ -242,6 +254,8 @@ pub struct ProfileProcessJob {
     pub(super) shared: Arc<(Mutex<JobData>, Condvar)>,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) handle: Option<JoinHandle<()>>,
+    pub(super) snapshot_tx: SyncSender<SnapshotRequest>,
+    pub(super) snapshot_seq: AtomicU32,
 }
 
 static JOIN_REAPER: OnceLock<Option<Sender<JoinHandle<()>>>> = OnceLock::new();

@@ -11,19 +11,27 @@ use std::time::{Duration, Instant};
 use scopeguard::guard;
 use tempfile::TempDir;
 
+use chronon_formats::collectors::binary_format::header::{FOOTER_SIZE, HEADER_SIZE};
+use chronon_formats::collectors::binary_format::{MAGIC, VERSION};
+
 use common::{chronon_binary_path, setup_python_with_socket};
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-fn spawn_chronon_with_control(pid: i32, output: &Path, control_spec: &str) -> std::process::Child {
+fn spawn_chronon_with_control(
+    pid: i32,
+    format: &str,
+    output: &Path,
+    control_spec: &str,
+) -> std::process::Child {
     Command::new(chronon_binary_path())
         .args([
             "run",
             "-p",
             &pid.to_string(),
             "-f",
-            "stackcollapse",
+            format,
             "-o",
             output.to_str().expect("utf8 output path"),
             "-d",
@@ -59,6 +67,7 @@ fn test_control_fifo_stop_ends_run_early() {
     let mut chronon = guard(
         spawn_chronon_with_control(
             fixture.pid(),
+            "stackcollapse",
             &output,
             &format!("fifo:{}", control.display()),
         ),
@@ -85,16 +94,112 @@ fn test_control_fifo_stop_ends_run_early() {
     assert!(output.exists(), "expected output file {}", output.display());
 }
 
-#[test]
-fn test_control_unix_snapshot_and_stop_responses() {
+/// Read a file as text, panicking with a format-tagged message on failure.
+fn read_text(format: &str, path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("[{format}] read output: {e}"))
+}
+
+/// Read and parse a JSON file, panicking with a format-tagged message on failure.
+fn read_json(format: &str, path: &Path) -> serde_json::Value {
+    let content = read_text(format, path);
+    serde_json::from_str(&content).unwrap_or_else(|e| panic!("[{format}] invalid JSON: {e}"))
+}
+
+/// Validate that an output file contains well-formed data for the given format.
+fn validate_format(format: &str, path: &Path) {
+    match format {
+        "stackcollapse" => {
+            let content = read_text(format, path);
+            assert!(!content.is_empty(), "[{format}] output is empty");
+            for line in content.lines() {
+                let last_space = line.rfind(' ');
+                assert!(
+                    last_space.is_some(),
+                    "[{format}] line missing space-separated count: {line:?}"
+                );
+                let count_str = &line[last_space.unwrap() + 1..];
+                assert!(
+                    count_str.parse::<u64>().is_ok(),
+                    "[{format}] invalid sample count {count_str:?} in line: {line:?}"
+                );
+            }
+        }
+        "flamegraph" => {
+            let content = read_text(format, path);
+            assert!(
+                content.contains("<svg"),
+                "[{format}] output is not valid SVG (missing <svg tag)"
+            );
+        }
+        "gecko" => {
+            let json = read_json(format, path);
+            assert!(json.get("meta").is_some(), "[{format}] missing 'meta' key");
+            assert!(
+                json.get("threads").is_some(),
+                "[{format}] missing 'threads' key"
+            );
+        }
+        "speedscope" => {
+            let json = read_json(format, path);
+            assert!(
+                json.get("$schema")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains("speedscope")),
+                "[{format}] missing or wrong '$schema' key"
+            );
+            assert!(
+                json.get("profiles").is_some(),
+                "[{format}] missing 'profiles' key"
+            );
+            assert!(
+                json.get("shared").is_some(),
+                "[{format}] missing 'shared' key"
+            );
+        }
+        "chrometrace" => {
+            let json = read_json(format, path);
+            assert!(
+                json.get("traceEvents").and_then(|v| v.as_array()).is_some(),
+                "[{format}] missing or invalid 'traceEvents' array"
+            );
+        }
+        "binary" => {
+            let bytes =
+                std::fs::read(path).unwrap_or_else(|e| panic!("[{format}] read output: {e}"));
+            let min_size = HEADER_SIZE + FOOTER_SIZE;
+            assert!(
+                bytes.len() >= min_size,
+                "[{format}] binary file too small ({} bytes, need >= {min_size})",
+                bytes.len()
+            );
+            let magic = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            assert_eq!(magic, MAGIC, "[{format}] bad binary magic");
+            let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            assert_eq!(
+                version, VERSION,
+                "[{format}] unexpected binary version {version}"
+            );
+        }
+        _ => panic!("unknown format: {format}"),
+    }
+}
+
+/// Shared snapshot-and-stop test logic for any output format.
+///
+/// Spawns chronon with a unix control socket and the given format,
+/// issues a snapshot command, validates the response and output file
+/// contents, then issues stop and verifies clean exit. Both the
+/// snapshot and the final output are validated for format correctness.
+fn run_snapshot_test(format: &str, output_filename: &str) {
     let (fixture, _stream) = setup_python_with_socket(30);
     let temp = TempDir::new().expect("temp dir");
-    let output = temp.path().join("profile.folded");
+    let output = temp.path().join(output_filename);
     let control = temp.path().join("chronon.sock");
 
     let mut chronon = guard(
         spawn_chronon_with_control(
             fixture.pid(),
+            format,
             &output,
             &format!("unix:{}", control.display()),
         ),
@@ -129,11 +234,11 @@ fn test_control_unix_snapshot_and_stop_responses() {
         }
         assert!(
             snapshot_reply.starts_with("err snapshot "),
-            "unexpected snapshot reply: {snapshot_reply:?}"
+            "[{format}] unexpected snapshot reply: {snapshot_reply:?}"
         );
         assert!(
             snapshot_start.elapsed() < WAIT_TIMEOUT,
-            "timed out waiting for samples before snapshot"
+            "[{format}] timed out waiting for samples before snapshot"
         );
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -145,23 +250,19 @@ fn test_control_unix_snapshot_and_stop_responses() {
     );
     assert!(
         snapshot_path.is_absolute(),
-        "snapshot path is not absolute: {}",
+        "[{format}] snapshot path is not absolute: {}",
         snapshot_path.display()
     );
-    let canonical_snapshot_path =
-        std::fs::canonicalize(&snapshot_path).expect("canonicalize snapshot path");
+    let canonical = std::fs::canonicalize(&snapshot_path).expect("canonicalize snapshot path");
     assert_eq!(
         snapshot_path,
-        canonical_snapshot_path,
-        "snapshot path is not canonical: {}",
+        canonical,
+        "[{format}] snapshot path is not canonical: {}",
         snapshot_path.display()
     );
-    assert!(
-        snapshot_path.exists(),
-        "snapshot output does not exist: {}",
-        snapshot_path.display()
-    );
+    validate_format(format, &snapshot_path);
 
+    // -- stop --
     stream.write_all(b"stop\n").expect("write stop");
     stream.flush().expect("flush stop");
 
@@ -173,8 +274,41 @@ fn test_control_unix_snapshot_and_stop_responses() {
         .wait_timeout(WAIT_TIMEOUT)
         .expect("wait timeout check")
         .expect("chronon did not exit after stop");
-    assert!(status.success(), "chronon failed with status {status}");
-    assert!(output.exists(), "expected output file {}", output.display());
+    assert!(
+        status.success(),
+        "[{format}] chronon failed with status {status}"
+    );
+    validate_format(format, &output);
+}
+
+#[test]
+fn test_control_snapshot_stackcollapse() {
+    run_snapshot_test("stackcollapse", "profile.folded");
+}
+
+#[test]
+fn test_control_snapshot_flamegraph() {
+    run_snapshot_test("flamegraph", "profile.svg");
+}
+
+#[test]
+fn test_control_snapshot_gecko() {
+    run_snapshot_test("gecko", "profile.gecko.json");
+}
+
+#[test]
+fn test_control_snapshot_speedscope() {
+    run_snapshot_test("speedscope", "profile.speedscope.json");
+}
+
+#[test]
+fn test_control_snapshot_chrometrace() {
+    run_snapshot_test("chrometrace", "profile.chrometrace.json");
+}
+
+#[test]
+fn test_control_snapshot_binary() {
+    run_snapshot_test("binary", "profile.bin");
 }
 
 trait ChildWaitTimeout {

@@ -970,7 +970,6 @@ struct SampleLoopContext<'a> {
     timing: &'a SampleTiming,
     running: &'a AtomicBool,
     show_stats: bool,
-    child: Option<&'a mut Child>,
     control: Option<&'a mut ControlChannel>,
     output_base: &'a str,
 }
@@ -1426,7 +1425,6 @@ fn run_profiling_loop(
             timing: &timing,
             running: &session.running,
             show_stats: session.config.show_stats,
-            child: child.take(),
             control: control_channel.as_mut(),
             output_base: &session.config.output,
         },

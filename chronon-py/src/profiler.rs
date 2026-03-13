@@ -6,7 +6,7 @@ use crate::profiler_internal::{
 };
 use crate::profiler_types::{
     reap_join_handle, CaptureConfig, JobData, JobState, ProcessRecordStream, ProfileProcessJob,
-    ProfileRunResult, SampleRecord, SamplingError, SamplingMode, ThreadSnapshot,
+    ProfileRunResult, SampleRecord, SamplingError, SamplingMode, SnapshotRequest, ThreadSnapshot,
 };
 use crate::thread_flags::py_bool;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -220,10 +220,7 @@ impl ProfileProcessJob {
 
     #[getter]
     fn done(&self) -> PyResult<bool> {
-        Ok(matches!(
-            self.state()?,
-            JobState::Done | JobState::Failed | JobState::Cancelled
-        ))
+        Ok(self.state()?.is_terminal())
     }
 
     fn poll(&self) -> PyResult<JobState> {
@@ -232,6 +229,58 @@ impl ProfileProcessJob {
 
     fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Write a point-in-time snapshot of the profile data collected so far.
+    ///
+    /// The profiling session continues after the snapshot is written.
+    /// Blocks (with GIL released) until the file is written.
+    ///
+    /// Args:
+    ///     output: Path to write the snapshot to. If ``None``, an
+    ///         auto-generated sequential filename is used (e.g.
+    ///         ``output.001.bin``, ``output.002.bin``).
+    ///
+    /// Returns:
+    ///     The path the snapshot was written to.
+    ///
+    /// Raises:
+    ///     ``RuntimeError``: If the profiling job is no longer running.
+    #[pyo3(signature = (output=None))]
+    fn snapshot(&self, py: Python<'_>, output: Option<PathBuf>) -> PyResult<PathBuf> {
+        if self.state()?.is_terminal() {
+            return Err(PyRuntimeError::new_err(
+                "cannot snapshot: profiling job is no longer running",
+            ));
+        }
+
+        let path = output.unwrap_or_else(|| {
+            let seq = self.snapshot_seq.fetch_add(1, Ordering::Relaxed);
+            let name = chronon_formats::output::snapshot_filename(
+                &self.output_path.to_string_lossy(),
+                seq,
+            );
+            PathBuf::from(name)
+        });
+
+        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let req = SnapshotRequest {
+            path: path.clone(),
+            response: resp_tx,
+        };
+
+        self.snapshot_tx
+            .send(req)
+            .map_err(|_| PyRuntimeError::new_err("cannot snapshot: profiling thread has exited"))?;
+
+        // Block waiting for the response with GIL released.
+        py.detach(move || {
+            resp_rx
+                .recv()
+                .unwrap_or(Err("profiling thread exited before responding".into()))
+        })
+        .map(|()| path)
+        .map_err(PyRuntimeError::new_err)
     }
 
     fn wait(&mut self, py: Python<'_>, timeout: Option<f64>) -> PyResult<ProfileRunResult> {
@@ -387,6 +436,7 @@ pub fn profile_process(
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_thread = Arc::clone(&cancel);
     let output_path_thread = output_path.clone();
+    let (snapshot_tx, snapshot_rx) = std::sync::mpsc::sync_channel::<SnapshotRequest>(1);
 
     let handle = std::thread::Builder::new()
         .name(format!("chronon-profile-process-{pid}"))
@@ -435,6 +485,7 @@ pub fn profile_process(
                 config,
                 &cancel_thread,
                 Some(duration),
+                snapshot_rx,
             );
             let elapsed = start.elapsed().as_secs_f64();
 
@@ -475,6 +526,8 @@ pub fn profile_process(
         shared,
         cancel,
         handle: Some(handle),
+        snapshot_tx,
+        snapshot_seq: std::sync::atomic::AtomicU32::new(1),
     })
 }
 
