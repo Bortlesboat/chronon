@@ -11,6 +11,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use chronon_unwind::native::NativeFrame;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
+use super::opcode_labels::OpcodeLabels;
+
 const FRAME_BUF_CAPACITY: usize = 32;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -168,24 +170,17 @@ impl PointerHashedCounts {
     }
 
     #[inline]
-    pub(crate) fn record_frame_list(
+    fn hash_frames<'a>(
         &mut self,
-        frame_list: &FrameList,
+        frames: impl Iterator<Item = FrameRef<'a>>,
         filter_python_runtime: bool,
-    ) {
-        if frame_list.is_empty() {
-            return;
-        }
-
-        self.hash_buf = 0;
-        let mut seen_visible_frame = false;
-
-        // First pass: compute hash
-        for frame_ref in frame_list.iter_all_flamegraph_order() {
+    ) -> bool {
+        let mut seen_visible = false;
+        for frame_ref in frames {
             match frame_ref {
                 FrameRef::Python(pf) => {
                     self.hash_python_frame(pf);
-                    seen_visible_frame = true;
+                    seen_visible = true;
                 }
                 FrameRef::Native(nf) => {
                     if filter_python_runtime
@@ -194,22 +189,21 @@ impl PointerHashedCounts {
                         continue;
                     }
                     self.hash_native_frame(nf);
-                    seen_visible_frame = true;
+                    seen_visible = true;
                 }
             }
         }
-        if !seen_visible_frame {
-            return;
-        }
+        seen_visible
+    }
 
-        // Check if we've seen this stack before
-        if self.try_increment_existing() {
-            return;
-        }
-
-        // Second pass: collect frame data
+    #[inline]
+    fn collect_frames<'a>(
+        &mut self,
+        frames: impl Iterator<Item = FrameRef<'a>>,
+        filter_python_runtime: bool,
+    ) {
         self.frame_buf.clear();
-        for frame_ref in frame_list.iter_all_flamegraph_order() {
+        for frame_ref in frames {
             match frame_ref {
                 FrameRef::Python(pf) => self.push_python_frame(pf),
                 FrameRef::Native(nf) => {
@@ -221,6 +215,54 @@ impl PointerHashedCounts {
                     self.push_native_frame(nf);
                 }
             }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_frame_list(
+        &mut self,
+        frame_list: &FrameList,
+        filter_python_runtime: bool,
+        opcode_labels: Option<&OpcodeLabels>,
+    ) {
+        if frame_list.is_empty() {
+            return;
+        }
+
+        self.hash_buf = 0;
+
+        // First pass: compute hash
+        let seen = if let Some(labels) = opcode_labels {
+            self.hash_frames(
+                labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
+                filter_python_runtime,
+            )
+        } else {
+            self.hash_frames(
+                frame_list.iter_all_flamegraph_order(),
+                filter_python_runtime,
+            )
+        };
+        if !seen {
+            return;
+        }
+
+        // Check if we've seen this stack before
+        if self.try_increment_existing() {
+            return;
+        }
+
+        // Second pass: collect frame data
+        if let Some(labels) = opcode_labels {
+            self.collect_frames(
+                labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
+                filter_python_runtime,
+            );
+        } else {
+            self.collect_frames(
+                frame_list.iter_all_flamegraph_order(),
+                filter_python_runtime,
+            );
         }
         if self.frame_buf.is_empty() {
             return;
@@ -297,7 +339,7 @@ mod tests {
         let frame_list = make_frame_list(&frames);
 
         // WHEN
-        counts.record_frame_list(&frame_list, false);
+        counts.record_frame_list(&frame_list, false, None);
 
         // THEN
         assert!(!counts.is_empty());
@@ -317,7 +359,7 @@ mod tests {
 
         // WHEN
         for _ in 0..50 {
-            counts.record_frame_list(&frame_list, false);
+            counts.record_frame_list(&frame_list, false, None);
         }
 
         // THEN
@@ -335,8 +377,8 @@ mod tests {
         let frames_b = vec![make_frame("func_b", "b.py", 2)];
 
         // WHEN
-        counts.record_frame_list(&make_frame_list(&frames_a), false);
-        counts.record_frame_list(&make_frame_list(&frames_b), false);
+        counts.record_frame_list(&make_frame_list(&frames_a), false, None);
+        counts.record_frame_list(&make_frame_list(&frames_b), false, None);
 
         // THEN
         let collapsed = counts.into_collapsed_counts();
@@ -357,7 +399,7 @@ mod tests {
         ];
 
         // WHEN
-        counts.record_frame_list(&make_frame_list(&frames), false);
+        counts.record_frame_list(&make_frame_list(&frames), false, None);
 
         // THEN
         let collapsed = counts.into_collapsed_counts();
@@ -373,7 +415,7 @@ mod tests {
         let frame_list = make_frame_list(&[]);
 
         // WHEN
-        counts.record_frame_list(&frame_list, false);
+        counts.record_frame_list(&frame_list, false, None);
 
         // THEN
         assert!(counts.is_empty());
@@ -395,8 +437,8 @@ mod tests {
         );
 
         // WHEN
-        counts.record_frame_list(&frame_list_a, false);
-        counts.record_frame_list(&frame_list_b, false);
+        counts.record_frame_list(&frame_list_a, false, None);
+        counts.record_frame_list(&frame_list_b, false, None);
 
         // THEN
         let collapsed = counts.into_collapsed_counts();

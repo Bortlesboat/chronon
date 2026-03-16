@@ -22,7 +22,7 @@ use super::utils::{
     escape_json_string, read_and_validate_magic, read_f64, read_i32, read_u64_opt,
     remove_file_quiet, sidecar_path,
 };
-use super::Collector;
+use super::{Collector, OpcodeLabels};
 
 pub use state::{PendingMarker, StateTracker};
 pub use strings::StringTable;
@@ -122,6 +122,7 @@ pub struct GeckoCollector {
     pid: i32,
     options: GeckoOptions,
     filter_python_runtime: bool,
+    opcode_labels: Option<Box<OpcodeLabels>>,
 }
 
 impl GeckoCollector {
@@ -170,6 +171,7 @@ impl GeckoCollector {
             pid,
             options,
             filter_python_runtime: false,
+            opcode_labels: None,
         })
     }
 
@@ -220,6 +222,13 @@ impl GeckoCollector {
         self
     }
 
+    /// Enable opcode frame expansion.
+    #[must_use]
+    pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
+        self.opcode_labels = Some(Box::new(labels));
+        self
+    }
+
     fn track_thread_status(&mut self, tid: u64, status: ThreadStatus, current_time: f64) {
         let mut markers = std::mem::take(&mut self.marker_buf);
         self.state_tracker
@@ -243,11 +252,11 @@ impl GeckoCollector {
         self.marker_buf = markers;
     }
 
-    fn process_and_add_sample(
+    fn process_and_add_sample<'a>(
         &mut self,
         tid: u64,
         time_ms: f64,
-        frame_list: &FrameList,
+        frames: impl Iterator<Item = FrameRef<'a>>,
         status: ThreadStatus,
     ) -> io::Result<()> {
         self.track_thread_status(tid, status, time_ms);
@@ -257,7 +266,7 @@ impl GeckoCollector {
         }
 
         let mut frame_data = std::mem::take(&mut self.frame_data_buf);
-        self.collect_frame_data_into(frame_list, &mut frame_data);
+        self.collect_frame_data_into(frames, &mut frame_data);
 
         let is_main = self.threads.is_empty();
         let thread = self
@@ -313,12 +322,14 @@ impl GeckoCollector {
         prefix
     }
 
-    fn collect_frame_data_into(&mut self, frame_list: &FrameList, out: &mut Vec<FrameData>) {
+    fn collect_frame_data_into<'a>(
+        &mut self,
+        frames: impl Iterator<Item = FrameRef<'a>>,
+        out: &mut Vec<FrameData>,
+    ) {
         out.clear();
 
-        // Iterate in stack order (top to bottom), which is what we need for
-        // building the prefix chain in process_and_add_sample
-        for frame_ref in frame_list.iter_all() {
+        for frame_ref in frames {
             match frame_ref {
                 FrameRef::Python(pf) => out.push(self.python_frame_data(pf)),
                 FrameRef::Native(nf) => {
@@ -720,7 +731,19 @@ impl Collector for GeckoCollector {
         // Microsecond timestamp converted to millisecond f64 for Gecko format
         let time_ms = timestamp_us as f64 / 1000.0 - self.start_time_ms;
         self.last_sample_time_ms = time_ms;
-        self.process_and_add_sample(thread_id, time_ms, frame_list, status)
+        let labels = self.opcode_labels.take();
+        let result = if let Some(ref labels) = labels {
+            self.process_and_add_sample(
+                thread_id,
+                time_ms,
+                labels.expand_stack(frame_list.iter_all()),
+                status,
+            )
+        } else {
+            self.process_and_add_sample(thread_id, time_ms, frame_list.iter_all(), status)
+        };
+        self.opcode_labels = labels;
+        result
     }
 
     fn snapshot(&mut self, output: &str) -> io::Result<()> {

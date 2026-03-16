@@ -14,7 +14,7 @@ use super::utils::{
     escape_json_string, read_and_validate_magic, read_u32, read_u64, read_u64_opt,
     remove_file_quiet, sidecar_path,
 };
-use super::Collector;
+use super::{Collector, OpcodeLabels};
 
 // 64-bit FNV-1a prime for stack fingerprinting.
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -105,6 +105,7 @@ pub struct SpeedscopeCollector {
     sample_count: u64,
     sample_buf: Vec<u32>,
     filter_python_runtime: bool,
+    opcode_labels: Option<Box<OpcodeLabels>>,
 }
 
 impl SpeedscopeCollector {
@@ -136,6 +137,7 @@ impl SpeedscopeCollector {
             sample_count: 0,
             sample_buf: Vec::with_capacity(64),
             filter_python_runtime: false,
+            opcode_labels: None,
         })
     }
 
@@ -143,6 +145,13 @@ impl SpeedscopeCollector {
     #[must_use]
     pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
         self.filter_python_runtime = filter;
+        self
+    }
+
+    /// Enable opcode frame expansion.
+    #[must_use]
+    pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
+        self.opcode_labels = Some(Box::new(labels));
         self
     }
 
@@ -271,13 +280,13 @@ impl SpeedscopeCollector {
         }
     }
 
-    /// Process a frame list into the sample buffer.
+    /// Process frames into the sample buffer.
     #[inline]
-    fn process_frame_list(&mut self, frame_list: &FrameList) -> u64 {
+    fn process_frames<'a>(&mut self, frames: impl Iterator<Item = FrameRef<'a>>) -> u64 {
         self.sample_buf.clear();
         let mut hash = FNV_OFFSET_BASIS;
 
-        for frame_ref in frame_list.iter_all_flamegraph_order() {
+        for frame_ref in frames {
             let idx = match frame_ref {
                 FrameRef::Python(pf) => self.get_or_create_python_frame(pf),
                 FrameRef::Native(nf) => {
@@ -457,7 +466,13 @@ impl Collector for SpeedscopeCollector {
             return Ok(());
         }
 
-        let stack_hash = self.process_frame_list(frame_list);
+        let labels = self.opcode_labels.take();
+        let stack_hash = if let Some(ref labels) = labels {
+            self.process_frames(labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()))
+        } else {
+            self.process_frames(frame_list.iter_all_flamegraph_order())
+        };
+        self.opcode_labels = labels;
         if self.sample_buf.is_empty() {
             return Ok(());
         }

@@ -12,7 +12,7 @@ use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::utils::{basename_start_index, remove_file_quiet, write_escaped_json};
-use super::Collector;
+use super::{Collector, OpcodeLabels};
 
 const OUTPUT_BUF_CAPACITY: usize = 256 * 1024;
 const THREAD_IDS_SCRATCH_CAPACITY: usize = 64;
@@ -171,10 +171,14 @@ impl FrameInterner {
         }
     }
 
-    fn process_frame_list(&mut self, frame_list: &FrameList, status: ThreadStatus) {
+    fn process_frames<'a>(
+        &mut self,
+        frames: impl Iterator<Item = FrameRef<'a>>,
+        status: ThreadStatus,
+    ) {
         self.sample_buf.clear();
 
-        for frame_ref in frame_list.iter_all_flamegraph_order() {
+        for frame_ref in frames {
             let idx = match frame_ref {
                 FrameRef::Python(pf) => self.get_or_create_python_frame(pf),
                 FrameRef::Native(nf) => {
@@ -387,6 +391,7 @@ pub struct ChrometraceCollector {
     trace: TraceWriter,
     threads: FxHashMap<u64, ThreadState>,
     thread_ids_scratch: Vec<u64>,
+    opcode_labels: Option<OpcodeLabels>,
 }
 
 impl ChrometraceCollector {
@@ -421,6 +426,7 @@ impl ChrometraceCollector {
             trace,
             threads: FxHashMap::default(),
             thread_ids_scratch: Vec::with_capacity(THREAD_IDS_SCRATCH_CAPACITY),
+            opcode_labels: None,
         })
     }
 
@@ -428,6 +434,13 @@ impl ChrometraceCollector {
     #[must_use]
     pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
         self.interner.filter_python_runtime = filter;
+        self
+    }
+
+    /// Enable opcode frame expansion.
+    #[must_use]
+    pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
+        self.opcode_labels = Some(labels);
         self
     }
 }
@@ -480,7 +493,15 @@ impl Collector for ChrometraceCollector {
             return Ok(());
         }
 
-        self.interner.process_frame_list(frame_list, status);
+        if let Some(ref labels) = self.opcode_labels {
+            self.interner.process_frames(
+                labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
+                status,
+            );
+        } else {
+            self.interner
+                .process_frames(frame_list.iter_all_flamegraph_order(), status);
+        }
 
         if self.interner.sample_buf.is_empty() {
             return Ok(());

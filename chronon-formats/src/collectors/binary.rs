@@ -89,10 +89,11 @@ impl BinaryCollector {
             }
 
             let frame_idx = match frame_ref {
-                FrameRef::Python(pf) => self.writer.intern_frame(
+                FrameRef::Python(pf) => self.writer.intern_frame_with_opcode(
                     pf.file_name.as_ref(),
                     pf.func_name.as_ref(),
                     pf.location.lineno,
+                    pf.opcode,
                 ),
                 FrameRef::Native(nf) => {
                     if let Some(ref sym) = nf.symbol {

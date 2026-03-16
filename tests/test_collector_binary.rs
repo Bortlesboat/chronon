@@ -1,7 +1,7 @@
 //! Integration tests for `BinaryCollector`.
 
 use chronon::python::stack::ThreadStatus;
-use chronon::types::FrameList;
+use chronon::types::{FrameInfo, FrameList, LocationInfo};
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
 use chronon::{HybridFrame, HybridStack};
 use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
@@ -112,6 +112,40 @@ mod binary_collector {
             .get_string(frame.func_name_idx)
             .expect("Invalid string");
         assert_eq!(funcname, "my_func");
+    }
+
+    #[test]
+    fn test_binary_preserves_python_opcodes() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frame_list = FrameList::owned(vec![FrameInfo::new(
+            "test.py",
+            LocationInfo {
+                lineno: 42,
+                end_lineno: 42,
+                column: 0,
+                end_column: 0,
+            },
+            "opcode_target",
+            Some(124),
+            false,
+        )]);
+
+        // WHEN
+        collector
+            .collect(12345, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        let mut cursor = reader.samples();
+        let sample = cursor.next().unwrap().unwrap();
+        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+        assert_eq!(frame.opcode, Some(124));
     }
 
     #[test]

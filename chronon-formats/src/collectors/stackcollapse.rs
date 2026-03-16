@@ -17,13 +17,14 @@ use std::io::{self, BufWriter, Write};
 use chronon_unwind::types::FrameList;
 
 use super::stacks::PointerHashedCounts;
-use super::Collector;
+use super::{Collector, OpcodeLabels};
 
 /// Collector that writes collapsed/folded stack traces as plain text.
 pub struct StackCollapseCollector {
     stack_counts: PointerHashedCounts,
     sample_count: u64,
     filter_python_runtime: bool,
+    opcode_labels: Option<OpcodeLabels>,
 }
 
 impl Default for StackCollapseCollector {
@@ -40,6 +41,7 @@ impl StackCollapseCollector {
             stack_counts: PointerHashedCounts::new(),
             sample_count: 0,
             filter_python_runtime: false,
+            opcode_labels: None,
         }
     }
 
@@ -47,6 +49,13 @@ impl StackCollapseCollector {
     #[must_use]
     pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
         self.filter_python_runtime = filter;
+        self
+    }
+
+    /// Enable opcode frame expansion.
+    #[must_use]
+    pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
+        self.opcode_labels = Some(labels);
         self
     }
 }
@@ -88,8 +97,11 @@ impl Collector for StackCollapseCollector {
         frame_list: &FrameList,
         _status: chronon_unwind::python::stack::ThreadStatus,
     ) -> io::Result<()> {
-        self.stack_counts
-            .record_frame_list(frame_list, self.filter_python_runtime);
+        self.stack_counts.record_frame_list(
+            frame_list,
+            self.filter_python_runtime,
+            self.opcode_labels.as_ref(),
+        );
         self.sample_count += 1;
         Ok(())
     }

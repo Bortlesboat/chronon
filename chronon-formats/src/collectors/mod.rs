@@ -4,6 +4,7 @@ mod binary;
 mod chrometrace;
 mod flamegraph;
 pub mod gecko;
+pub mod opcode_labels;
 mod speedscope;
 mod stackcollapse;
 pub(crate) mod stacks;
@@ -13,6 +14,7 @@ pub use binary::BinaryCollector;
 pub use chrometrace::ChrometraceCollector;
 pub use flamegraph::FlamegraphCollector;
 pub use gecko::{GeckoCollector, GeckoOptions};
+pub use opcode_labels::{OpcodeLabels, OpcodeNameTable};
 pub use speedscope::SpeedscopeCollector;
 pub use stackcollapse::StackCollapseCollector;
 
@@ -20,8 +22,12 @@ use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::FrameList;
 
 /// Trait for collecting profiling samples and producing output.
+///
+/// Each collector implements `collect()` directly.  Collectors that support
+/// `--opcodes` use `OpcodeLabels::expand_stack()` / `expand_flamegraph()`
+/// iterator adapters to inline synthetic opcode frames with zero allocation.
 pub trait Collector {
-    /// Collect a single sample with thread status.
+    /// Process a single profiling sample.
     ///
     /// # Errors
     /// Returns an I/O error if writing sample data fails.
