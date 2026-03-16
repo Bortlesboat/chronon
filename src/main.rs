@@ -100,6 +100,7 @@ fn dispatch_command(command: Commands) {
             show_python_runtime,
             no_gc,
             blocking,
+            opcodes,
             gecko_skip_idle,
             control,
             show_stats,
@@ -132,6 +133,7 @@ fn dispatch_command(command: Commands) {
                             blocking,
                             native_all_threads,
                         },
+                        opcodes,
                         gecko_skip_idle,
                     },
                 },
@@ -170,7 +172,8 @@ fn dispatch_command(command: Commands) {
             input,
             format,
             output,
-        } => commands::replay::run(input, format, output),
+            opcodes,
+        } => commands::replay::run(input, format, output, opcodes),
 
         Commands::Benchmark {
             pid,

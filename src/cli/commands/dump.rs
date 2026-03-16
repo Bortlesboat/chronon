@@ -23,6 +23,7 @@ use crate::cli::output::{
 use crate::cli::source::SourceProvider;
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, UninitUnwinder};
 use crate::cli::CoreLibMethod;
+use crate::cli::PythonVersion;
 use std::fmt::Display;
 
 const DUMP_MAX_ITERATIONS: u32 = 1024;
@@ -126,8 +127,13 @@ fn should_filter_runtime(opts: &DumpOptions) -> bool {
 fn build_frame_formatter<'a>(
     opts: &DumpOptions,
     source_provider: &'a mut SourceProvider,
+    python_version: Option<PythonVersion>,
 ) -> FrameFormatter<'a> {
-    let formatter = FrameFormatter::new().with_filter_python_runtime(should_filter_runtime(opts));
+    let mut formatter =
+        FrameFormatter::new().with_filter_python_runtime(should_filter_runtime(opts));
+    if let Some(version) = python_version {
+        formatter = formatter.with_python_version(version);
+    }
     if opts.display.no_source {
         formatter
     } else {
@@ -314,6 +320,18 @@ pub fn run(
 }
 
 fn run_dump<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, opts: &DumpOptions) {
+    let python_version = {
+        let (major, minor, micro) = unwinder.python_version();
+        if major > 0 {
+            Some(PythonVersion {
+                major,
+                minor,
+                micro,
+            })
+        } else {
+            None
+        }
+    };
     let result = run_with_retries(
         || unwinder.get_stack_trace(),
         |trace| {
@@ -322,7 +340,7 @@ fn run_dump<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, opts: &DumpOpt
                 .any(|interp| interp.threads.iter().any(|thread| !thread.stack.is_empty()))
         },
     );
-    print_results(&result, source_desc, opts);
+    print_results(&result, source_desc, opts, python_version);
 }
 
 fn run_dump_native_only<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, opts: &DumpOptions) {
@@ -344,7 +362,7 @@ fn collect_native_only_threads<U: InitUnwinder>(
 ) -> chronon::Result<()> {
     let mut source_provider = SourceProvider::new();
     let filter_runtime = should_filter_runtime(opts);
-    let mut formatter = build_frame_formatter(opts, &mut source_provider);
+    let mut formatter = build_frame_formatter(opts, &mut source_provider, None);
 
     unwinder.for_each_thread_stack(|tid, stack, status| {
         rendered_threads.push(RenderedThread {
@@ -376,12 +394,17 @@ fn render_native_only_stack(
     rendered
 }
 
-fn print_results(result: &[chronon::InterpreterResult], source_desc: &str, opts: &DumpOptions) {
+fn print_results(
+    result: &[chronon::InterpreterResult],
+    source_desc: &str,
+    opts: &DumpOptions,
+    python_version: Option<PythonVersion>,
+) {
     print_dump_header(source_desc);
 
     let filter_runtime = should_filter_runtime(opts);
     let mut source_provider = SourceProvider::new();
-    let mut formatter = build_frame_formatter(opts, &mut source_provider);
+    let mut formatter = build_frame_formatter(opts, &mut source_provider, python_version);
 
     for interp in result {
         print_interpreter_header(interp.interpreter_id);

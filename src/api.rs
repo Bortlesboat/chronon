@@ -694,7 +694,8 @@ impl SamplerBuilder {
     /// When enabled, the sampler captures the bytecode opcode being executed
     /// at each sample point. This enables instruction-level profiling.
     ///
-    /// Note: Requires Python 3.15+ for opcode name resolution.
+    /// The API exposes raw opcode numbers. CLI output can resolve names for
+    /// supported CPython versions using hardcoded per-version tables.
     #[must_use]
     pub fn opcodes(mut self) -> Self {
         self.features.opcodes = true;

@@ -19,7 +19,7 @@ use chronon::stats::{ErrorStatsFormatter, SampleErrorKind};
 use chronon::{ThreadSelection, UnwinderConfig};
 use chronon_formats::output::format_sample_rate;
 
-use crate::cli::output::{fatal, fatal_error, symbols};
+use crate::cli::output::{fatal, fatal_error, symbols, warn};
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 use crate::cli::{collector_factory, OutputFormat, ProfileMode};
 use chronon_formats::collectors::Collector;
@@ -98,6 +98,7 @@ fn create_unwinder_config(mode: chronon::ProfilingMode, opts: &RunOptions) -> Un
         },
         python: PythonUnwindConfig {
             gc: !opts.profiling.no_gc,
+            opcodes: opts.opcodes,
             cache_frames: true,
             ..Default::default()
         },
@@ -113,6 +114,7 @@ pub struct RunOptions {
     pub mode: ProfileMode,
     pub binary_compression: bool,
     pub profiling: crate::cli::ProfilingFlags,
+    pub opcodes: bool,
     /// Skip idle threads in Gecko output.
     pub gecko_skip_idle: bool,
 }
@@ -479,6 +481,7 @@ fn start_subprocess_tracker(
         binary_compression: config.opts.binary_compression,
         no_gc: config.opts.profiling.no_gc,
         blocking: config.opts.profiling.blocking,
+        opcodes: config.opts.opcodes,
         gecko_skip_idle: config.opts.gecko_skip_idle,
         show_stats: config.show_stats,
         poll_interval_ms: config.poll_interval_ms,
@@ -1380,15 +1383,28 @@ fn run_profiling_loop(
     } else {
         0
     };
-
-    let mut collector = collector_factory::build_run_collector(
+    let python_version = unwinder.python_version().into();
+    let opcode_plan = collector_factory::plan_opcode_labels(
         session.config.format,
-        session.pid,
-        &session.config.output,
-        unwinder.python_version().into(),
+        python_version,
+        session.config.opts.opcodes,
+    );
+    if let Some(message) = opcode_plan.warning.as_deref() {
+        warn(message);
+    }
+
+    let collector_ctx = collector_factory::CollectorContext {
+        format: session.config.format,
+        pid: session.pid,
+        output: &session.config.output,
+        python_version,
         start_timestamp_us,
         sample_interval_us,
+    };
+    let mut collector = collector_factory::build_run_collector(
+        &collector_ctx,
         &session.config.opts,
+        opcode_plan.labels,
     )
     .unwrap_or_else(|err| fatal(err));
 

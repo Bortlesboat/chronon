@@ -5,8 +5,10 @@ use std::borrow::Cow;
 use chronon::{FrameInfo, FrameRef, NativeFrame, StackFrame, StackFrameRef};
 use colored::Colorize;
 
+use super::opcode_names;
 use super::output::symbols;
 use super::source::SourceProvider;
+use super::PythonVersion;
 
 pub fn format_func_name(name: &str, is_native: bool) -> String {
     if name == "<module>" {
@@ -61,6 +63,8 @@ pub struct FrameFormatter<'a> {
     source_provider: Option<&'a mut SourceProvider>,
     show_source: bool,
     filter_python_runtime: bool,
+    /// Python (major, minor) version for opcode name resolution.
+    python_version: Option<PythonVersion>,
 }
 
 impl<'a> FrameFormatter<'a> {
@@ -69,6 +73,7 @@ impl<'a> FrameFormatter<'a> {
             source_provider: None,
             show_source: false,
             filter_python_runtime: false,
+            python_version: None,
         }
     }
 
@@ -83,6 +88,11 @@ impl<'a> FrameFormatter<'a> {
         self
     }
 
+    pub fn with_python_version(mut self, version: PythonVersion) -> Self {
+        self.python_version = Some(version);
+        self
+    }
+
     pub fn should_skip_frame_with_filter(frame: &StackFrameRef<'_>, filter: bool) -> bool {
         if !filter {
             return false;
@@ -94,7 +104,7 @@ impl<'a> FrameFormatter<'a> {
     }
 
     pub fn format_frame_info(&mut self, index: usize, frame: &FrameInfo, is_last: bool) -> String {
-        let base = Self::format_frame_info_basic(index, frame, is_last);
+        let base = self.format_frame_info_basic(index, frame, is_last);
 
         if self.show_source {
             if let Some(ref mut provider) = self.source_provider {
@@ -112,7 +122,7 @@ impl<'a> FrameFormatter<'a> {
         base
     }
 
-    fn format_frame_info_basic(index: usize, frame: &FrameInfo, is_last: bool) -> String {
+    fn format_frame_info_basic(&self, index: usize, frame: &FrameInfo, is_last: bool) -> String {
         let connector = frame_connector(is_last);
         let func_display = format_func_name(frame.func_name.as_ref(), false);
         let file_display = format_file_path(frame.file_name.as_ref(), frame.is_synthetic());
@@ -120,7 +130,17 @@ impl<'a> FrameFormatter<'a> {
         let loc_display = format_location(loc.lineno, loc.column, loc.end_lineno, loc.end_column);
 
         let opcode_display = match frame.opcode {
-            Some(op) => format!(" {}", format!("op={op}").bright_black().italic()),
+            Some(op) => {
+                let name = self
+                    .python_version
+                    .and_then(|v| opcode_names::opcode_name(v.major, v.minor, op))
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    format!(" {}", format!("op={op}").bright_black().italic())
+                } else {
+                    format!(" {}", name.to_string().bright_black().italic())
+                }
+            }
             None => String::new(),
         };
 

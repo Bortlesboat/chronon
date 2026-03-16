@@ -35,11 +35,10 @@ impl OpcodeLabels {
     /// Build labels from a name table (typically from `opcode_names::opcode_table()`).
     pub fn new(names: &OpcodeNameTable) -> Self {
         let labels: [Rc<str>; 256] = std::array::from_fn(|i| {
-            let s = match names[i] {
+            Rc::from(match names[i] {
                 Some(name) => format!("opcode:{name}"),
                 None => format!("opcode:{i}"),
-            };
-            Rc::from(s)
+            })
         });
 
         let synthetic_file: Rc<str> = SYNTHETIC_FILENAME.into();

@@ -225,6 +225,59 @@ mod run_output_formats {
     }
 
     #[test]
+    fn test_run_stackcollapse_with_opcodes_output() {
+        let (listener, port) = create_server_socket_ephemeral();
+        let script = format!(
+            r#"
+import socket
+import time
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(("localhost", {port}))
+
+def target():
+    sock.sendall(b"ready\n")
+    time.sleep(10)
+
+target()
+"#
+        );
+        let fixture = PythonFixture::spawn_script(&script);
+        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon(&[
+            "run",
+            "-p",
+            &fixture.pid().to_string(),
+            "-f",
+            "stackcollapse",
+            "--opcodes",
+            "-o",
+            &output_path,
+            "-d",
+            "1",
+        ]);
+
+        assert_chronon_success(&output, "Stackcollapse profiling with opcodes");
+        let content =
+            std::fs::read_to_string(&output_path).expect("Failed to read stackcollapse output");
+        assert!(
+            content.contains("target"),
+            "Output should contain the Python frame name.\nContent preview: {}",
+            &content[..content.len().min(500)]
+        );
+        assert!(
+            content.contains("opcode:"),
+            "Output should contain synthetic opcode frames.\nContent preview: {}",
+            &content[..content.len().min(500)]
+        );
+    }
+
+    #[test]
     fn test_run_chrometrace_output() {
         // GIVEN
         let (fixture, _stream) = setup_python_with_socket(10);
@@ -310,6 +363,73 @@ mod replay_command {
             .and_then(|v| v.as_array())
             .expect("Chrometrace replay JSON should have traceEvents array");
         assert!(!events.is_empty(), "Chrometrace replay should have events");
+    }
+
+    #[test]
+    fn test_replay_stackcollapse_with_opcodes_output() {
+        let (listener, port) = create_server_socket_ephemeral();
+        let script = format!(
+            r#"
+import socket
+import time
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(("localhost", {port}))
+
+def target():
+    sock.sendall(b"ready\n")
+    time.sleep(10)
+
+target()
+"#
+        );
+        let fixture = PythonFixture::spawn_script(&script);
+        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+
+        let temp_binary = NamedTempFile::new().expect("Failed to create temp binary file");
+        let binary_path = temp_binary.path().to_string_lossy().to_string();
+        let profile_output = run_chronon(&[
+            "run",
+            "-p",
+            &fixture.pid().to_string(),
+            "-f",
+            "binary",
+            "--opcodes",
+            "-o",
+            &binary_path,
+            "-d",
+            "1",
+        ]);
+        assert_chronon_success(&profile_output, "Binary profiling with opcodes for replay");
+
+        let temp_folded = NamedTempFile::new().expect("Failed to create temp folded file");
+        let folded_path = temp_folded.path().to_string_lossy().to_string();
+
+        let replay_output = run_chronon(&[
+            "replay",
+            &binary_path,
+            "-f",
+            "stackcollapse",
+            "--opcodes",
+            "-o",
+            &folded_path,
+        ]);
+
+        assert_chronon_success(&replay_output, "Replay to stackcollapse with opcodes");
+
+        let content =
+            std::fs::read_to_string(&folded_path).expect("Failed to read replayed output");
+        assert!(
+            content.contains("target"),
+            "Replay output should contain the Python frame name.\nContent preview: {}",
+            &content[..content.len().min(500)]
+        );
+        assert!(
+            content.contains("opcode:"),
+            "Replay output should contain synthetic opcode frames.\nContent preview: {}",
+            &content[..content.len().min(500)]
+        );
     }
 }
 

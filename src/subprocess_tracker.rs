@@ -38,6 +38,8 @@ pub struct SubprocessConfig {
     pub no_gc: bool,
     /// Blocking mode.
     pub blocking: bool,
+    /// Insert synthetic opcode frames into stack output.
+    pub opcodes: bool,
     /// Show Python runtime frames in native mode.
     pub show_python_runtime: bool,
     /// Compress binary output with zstd (`--format binary` only).
@@ -105,6 +107,9 @@ fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Option<Child> {
     }
     if config.blocking {
         cmd.arg("--blocking");
+    }
+    if config.opcodes {
+        cmd.arg("--opcodes");
     }
     if config.gecko_skip_idle {
         cmd.arg("--gecko-skip-idle");

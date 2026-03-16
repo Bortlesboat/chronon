@@ -7,6 +7,7 @@ pub mod commands;
 pub mod formatter;
 #[cfg(feature = "native")]
 pub mod native_unwinder;
+mod opcode_names;
 pub mod output;
 pub mod source;
 pub mod unwinder;
@@ -73,6 +74,7 @@ Examples:
   chronon run --pid 1234 -o out.svg       Attach and write flamegraph
   chronon run -d 30 -- python3 app.py     Profile for 30 seconds
   chronon run -r 10k --native -- ./app    10kHz hybrid profiling
+  chronon run --opcodes -f stackcollapse -- python3 app.py
   chronon run -f gecko -- python3 app.py  Firefox Profiler format
   chronon run --subprocesses -- gunicorn  Track child workers"
     )]
@@ -150,6 +152,10 @@ Examples:
         /// Suspend target during sampling (more accurate, higher overhead)
         #[arg(long, help_heading = "Stack Unwinding")]
         blocking: bool,
+
+        /// Insert synthetic per-frame opcode frames into the collected stack output
+        #[arg(long, help_heading = "Stack Unwinding")]
+        opcodes: bool,
 
         /// Skip idle threads in Gecko output
         #[arg(long, help_heading = "Advanced")]
@@ -251,6 +257,7 @@ Examples:
     /// Examples:
     ///   chronon replay profile.bin                              # flamegraph SVG
     ///   chronon replay profile.bin -f speedscope -o out.json    # speedscope JSON
+    ///   chronon replay profile.bin -f stackcollapse --opcodes   # synthetic opcode frames
     #[command(verbatim_doc_comment)]
     Replay {
         /// Path to the binary profile file (.bin)
@@ -263,6 +270,10 @@ Examples:
         /// Output file path (default depends on format)
         #[arg(short = 'o', long)]
         output: Option<String>,
+
+        /// Insert synthetic per-frame opcode frames into the replayed output
+        #[arg(long)]
+        opcodes: bool,
     },
 
     /// Measure raw sampling throughput

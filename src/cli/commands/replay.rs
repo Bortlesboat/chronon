@@ -15,10 +15,15 @@ use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, LocationInfo};
 
 use crate::cli::collector_factory;
-use crate::cli::output::{fatal, fatal_error, symbols};
+use crate::cli::output::{fatal, fatal_error, symbols, warn};
 use crate::cli::ReplayOutputFormat;
 
-pub fn run(input: String, format: Option<ReplayOutputFormat>, output: Option<String>) {
+pub fn run(
+    input: String,
+    format: Option<ReplayOutputFormat>,
+    output: Option<String>,
+    opcodes: bool,
+) {
     let format = format
         .unwrap_or(ReplayOutputFormat::Flamegraph)
         .as_output_format();
@@ -37,12 +42,18 @@ pub fn run(input: String, format: Option<ReplayOutputFormat>, output: Option<Str
         output.cyan().bold(),
         format.label().bright_black()
     );
+    let python_version = reader.python_version().into();
+    let opcode_plan = collector_factory::plan_opcode_labels(format, python_version, opcodes);
+    if let Some(message) = opcode_plan.warning.as_deref() {
+        warn(message);
+    }
 
     let mut collector = match collector_factory::build_replay_collector(
         format,
         output,
         reader.start_timestamp(),
         reader.sample_interval(),
+        opcode_plan.labels,
     ) {
         Ok(collector) => collector,
         Err(err) => fatal(err),
