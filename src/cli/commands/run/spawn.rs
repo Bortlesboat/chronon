@@ -11,9 +11,8 @@ use crate::cli::output::{fatal, fatal_error, symbols};
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, UninitUnwinder};
 
 use super::{
-    check_early_exit, config, kill_child, run_profiling_loop, start_subprocess_tracker,
-    ProfilingSession, RunConfig, NON_PYTHON_INIT_TIMEOUT, PYTHON_INIT_POLL_INTERVAL,
-    PYTHON_INIT_TIMEOUT,
+    config, lifecycle, run_profiling_loop, ProfilingSession, RunConfig,
+    NON_PYTHON_INIT_TIMEOUT, PYTHON_INIT_POLL_INTERVAL, PYTHON_INIT_TIMEOUT,
 };
 
 pub(super) fn run_spawn(
@@ -74,12 +73,12 @@ pub(super) fn run_spawn(
         #[cfg(feature = "native")]
         {
             std::thread::sleep(Duration::from_millis(50));
-            check_early_exit(&mut child, "immediately");
+            lifecycle::check_early_exit(&mut child, "immediately");
 
             match AnyUnwinder::create_native_only(pid, mode) {
                 Ok(unwinder) => unwinder,
                 Err(err) => {
-                    kill_child(&mut child);
+                    lifecycle::kill_child(&mut child);
                     fatal_error("Failed to create native unwinder", err);
                 }
             }
@@ -87,7 +86,7 @@ pub(super) fn run_spawn(
 
         #[cfg(not(feature = "native"))]
         {
-            kill_child(&mut child);
+            lifecycle::kill_child(&mut child);
             fatal(
                 "--native-only requires the `native` feature. \
                  Rebuild with the `native` feature enabled."
@@ -105,7 +104,7 @@ pub(super) fn run_spawn(
         let mut python_unwinder = None;
 
         while Instant::now() < deadline {
-            check_early_exit(&mut child, "during startup");
+            lifecycle::check_early_exit(&mut child, "during startup");
 
             match AnyUnwinder::create(pid, config.opts.profiling.native, unwinder_config) {
                 Ok(unwinder) => {
@@ -123,7 +122,7 @@ pub(super) fn run_spawn(
             unwinder
         } else {
             if config.opts.mode.requires_python() {
-                kill_child(&mut child);
+                lifecycle::kill_child(&mut child);
                 let message = if python_hint {
                     format!(
                         "Command '{}' does not appear to start a Python process. \
@@ -146,7 +145,7 @@ pub(super) fn run_spawn(
             }
 
             if !config.opts.profiling.native {
-                kill_child(&mut child);
+                lifecycle::kill_child(&mut child);
                 let message = if python_hint {
                     format!(
                         "Command '{executable}' did not expose Python runtime debug offsets. \
@@ -173,7 +172,7 @@ pub(super) fn run_spawn(
                 match AnyUnwinder::create_native_only(pid, mode) {
                     Ok(unwinder) => unwinder,
                     Err(err) => {
-                        kill_child(&mut child);
+                        lifecycle::kill_child(&mut child);
                         fatal_error("Failed to create native unwinder", err);
                     }
                 }
@@ -181,7 +180,7 @@ pub(super) fn run_spawn(
 
             #[cfg(not(feature = "native"))]
             {
-                kill_child(&mut child);
+                lifecycle::kill_child(&mut child);
                 let native_feature_message = if python_hint {
                     format!(
                         "Command '{executable}' did not expose Python runtime debug offsets. \
@@ -201,13 +200,13 @@ pub(super) fn run_spawn(
     let mut unwinder = match uninit_unwinder.init(ThreadSelection::AllThreads) {
         Ok(unwinder) => unwinder,
         Err(err) => {
-            kill_child(&mut child);
+            lifecycle::kill_child(&mut child);
             fatal_error("Failed to initialize unwinder", err);
         }
     };
 
     if config.opts.mode.requires_exception_detection() && !unwinder.supports_exception_detection() {
-        kill_child(&mut child);
+        lifecycle::kill_child(&mut child);
         fatal(
             "Exception profiling mode requires Python 3.15 or later.\n\
              The target process does not support exception detection."
@@ -222,7 +221,7 @@ pub(super) fn run_spawn(
     );
 
     let tracker_handle = if config.subprocesses {
-        start_subprocess_tracker(pid, running.clone(), config)
+        lifecycle::start_subprocess_tracker(pid, running.clone(), config)
     } else {
         None
     };
@@ -237,7 +236,7 @@ pub(super) fn run_spawn(
     let result = run_profiling_loop(&mut unwinder, &session);
 
     drop(unwinder);
-    kill_child(&mut child);
+    lifecycle::kill_child(&mut child);
     drop(tracker_handle);
 
     if let Err(err) = result {

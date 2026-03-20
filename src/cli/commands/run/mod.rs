@@ -5,9 +5,7 @@
 //! `PyRuntime` section before spawning.
 
 use std::io::{IsTerminal, Write};
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,52 +20,13 @@ use crate::cli::{collector_factory, OutputFormat, ProfileMode};
 use chronon_formats::collectors::Collector;
 
 use crate::control::{self, ControlChannel, ControlCommand};
-use crate::subprocess_tracker;
 
 mod attach;
 mod config;
+mod lifecycle;
 mod spawn;
 
 pub use config::{RunConfig, RunOptions};
-
-struct TrackerGuard {
-    handle: Option<std::thread::JoinHandle<Vec<(i32, std::process::Child)>>>,
-    shutdown_tx: Option<Sender<()>>,
-}
-
-impl TrackerGuard {
-    fn new(
-        handle: std::thread::JoinHandle<Vec<(i32, std::process::Child)>>,
-        shutdown_tx: Sender<()>,
-    ) -> Self {
-        Self {
-            handle: Some(handle),
-            shutdown_tx: Some(shutdown_tx),
-        }
-    }
-}
-
-impl Drop for TrackerGuard {
-    fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-
-        let Some(handle) = self.handle.take() else {
-            return;
-        };
-
-        match handle.join() {
-            Ok(children) => subprocess_tracker::wait_for_children(children),
-            Err(_) => {
-                eprintln!(
-                    "{} Subprocess tracker thread panicked",
-                    "Warning:".yellow().bold()
-                );
-            }
-        }
-    }
-}
 
 /// Microseconds per second for interval calculations.
 const MICROS_PER_SECOND: u64 = 1_000_000;
@@ -130,50 +89,6 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
     }
 }
 
-/// Build a [`subprocess_tracker::SubprocessConfig`] from the current run configuration
-/// and spawn a background tracker thread.
-fn start_subprocess_tracker(
-    pid: i32,
-    running: Arc<AtomicBool>,
-    config: &RunConfig,
-) -> Option<TrackerGuard> {
-    let sub_config = subprocess_tracker::SubprocessConfig {
-        output: config.output.clone(),
-        format_name: config.format.cli_name().to_string(),
-        rate: config.rate_str.clone(),
-        mode_name: config.opts.mode.name().to_string(),
-        native: config.opts.profiling.native,
-        native_only: config.opts.profiling.native_only,
-        show_python_runtime: config.opts.profiling.show_python_runtime,
-        binary_compression: config.opts.binary_compression,
-        no_gc: config.opts.profiling.no_gc,
-        blocking: config.opts.profiling.blocking,
-        opcodes: config.opts.opcodes,
-        gecko_skip_idle: config.opts.gecko_skip_idle,
-        show_stats: config.show_stats,
-        poll_interval_ms: config.poll_interval_ms,
-    };
-
-    println!(
-        "{} Subprocess tracking {}",
-        symbols::BULLET.magenta(),
-        "enabled".magenta().bold()
-    );
-
-    let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
-    match subprocess_tracker::spawn_tracker(pid, running, shutdown_rx, sub_config) {
-        Ok(handle) => Some(TrackerGuard::new(handle, shutdown_tx)),
-        Err(e) => {
-            eprintln!(
-                "{} Failed to start subprocess tracker thread: {}",
-                "Warning:".yellow().bold(),
-                e
-            );
-            None
-        }
-    }
-}
-
 /// Print profiling messages and run the sampling loop.
 fn run_profiling_session(
     pid: i32,
@@ -204,7 +119,7 @@ fn run_profiling_session(
     }
 
     let tracker_handle = if config.subprocesses {
-        start_subprocess_tracker(pid, running.clone(), config)
+        lifecycle::start_subprocess_tracker(pid, running.clone(), config)
     } else {
         None
     };
@@ -268,108 +183,6 @@ fn animated_status_dot(step: usize) -> colored::ColoredString {
         2 => STATUS_DOT.bright_cyan(),
         _ => STATUS_DOT.cyan(),
     }
-}
-
-/// Kill the child process and wait for it to be reaped.
-fn kill_child(child: &mut Child) {
-    let _ = child.kill();
-    reap_child(child);
-}
-
-/// If the target process has already exited, reap it and abort with a fatal
-/// message that includes `context` (e.g. "immediately" or "during startup").
-fn check_early_exit(child: &mut Child, context: &str) {
-    let pid = child.id() as i32;
-    if is_process_gone(pid) {
-        // Grab the exit status before reaping (try_wait is non-blocking and
-        // may succeed if the zombie is already visible to a plain waitpid).
-        let status = child.try_wait().ok().flatten();
-        // Use reap_child for platform-aware cleanup (handles ptrace zombies
-        // via __WALL on Linux) rather than bare child.wait().
-        reap_child(child);
-        match status {
-            Some(s) => fatal(format!("Process exited {context} with status: {s}")),
-            None => fatal(format!("Process exited {context}")),
-        }
-    }
-}
-
-/// Confirm whether the target process has exited.
-///
-/// This is intentionally kept out of the steady-state hot path. The sampling
-/// loop only calls it after suspicious iterations (for example, a sampling
-/// error or repeated iterations with no collected stacks).
-fn is_process_gone(pid: i32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let mut tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
-            Ok(tasks) => tasks,
-            Err(err) => return matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
-        };
-
-        // If any non-leader thread is still present, the process is still
-        // alive even if the thread-group leader has already become a zombie.
-        let mut saw_leader = false;
-        for entry in &mut tasks {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let file_name = entry.file_name();
-            let Some(file_name) = file_name.to_str() else {
-                continue;
-            };
-            let Ok(tid) = file_name.parse::<i32>() else {
-                continue;
-            };
-            if tid != pid {
-                return false;
-            }
-            saw_leader = true;
-        }
-
-        if !saw_leader {
-            return true;
-        }
-
-        let stat = match std::fs::read(format!("/proc/{pid}/task/{pid}/stat")) {
-            Ok(stat) => stat,
-            Err(err) => return matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
-        };
-
-        let Some(close_paren) = stat.iter().rposition(|&byte| byte == b')') else {
-            return false;
-        };
-        let Some(&state) = stat.get(close_paren + 2) else {
-            return false;
-        };
-
-        // A lone zombie/dead leader means the process has exited but has not
-        // yet been reaped by its parent.
-        matches!(state, b'Z' | b'X' | b'x')
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        !chronon_process::process::macos::process_exists(pid)
-    }
-}
-
-/// Rate-limit confirmation probes so suspicious steady-state runs do not turn
-/// into a process-existence syscall on every iteration.
-const PROCESS_GONE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
-
-fn should_confirm_process_exit(last_probe: &mut Option<Instant>) -> bool {
-    match last_probe {
-        Some(last) if last.elapsed() < PROCESS_GONE_PROBE_INTERVAL => false,
-        _ => {
-            *last_probe = Some(Instant::now());
-            true
-        }
-    }
-}
-
-fn error_needs_exit_confirmation(error: &chronon_process::Error) -> bool {
-    error.is_process_gone() || error.os_error_code() == Some(libc::ENOENT)
 }
 
 /// Counts from the sampling loop.
@@ -538,10 +351,10 @@ fn sample_loop(
         }
 
         if let Err(e) = &result {
-            let looks_like_exit = error_needs_exit_confirmation(e);
+            let looks_like_exit = lifecycle::error_needs_exit_confirmation(e);
             if looks_like_exit
-                && should_confirm_process_exit(&mut last_exit_probe)
-                && is_process_gone(unwinder.pid())
+                && lifecycle::should_confirm_process_exit(&mut last_exit_probe)
+                && lifecycle::is_process_gone(unwinder.pid())
             {
                 tracing::debug!(
                     "sample_loop exit: confirmed process gone after sampler error (pid={}): {}",
@@ -561,8 +374,8 @@ fn sample_loop(
             }
             error_count += 1;
         } else if thread_count == 0
-            && should_confirm_process_exit(&mut last_exit_probe)
-            && is_process_gone(unwinder.pid())
+            && lifecycle::should_confirm_process_exit(&mut last_exit_probe)
+            && lifecycle::is_process_gone(unwinder.pid())
         {
             tracing::debug!(
                 "sample_loop exit: confirmed process gone after empty iteration (pid={})",
@@ -576,7 +389,9 @@ fn sample_loop(
         // On macOS, a zombie's task port yields KERN_INVALID_ARGUMENT which
         // is mapped to EFAULT (a normal profiling error), so the error-path
         // exit check above won't fire.
-        if should_confirm_process_exit(&mut last_exit_probe) && is_process_gone(unwinder.pid()) {
+        if lifecycle::should_confirm_process_exit(&mut last_exit_probe)
+            && lifecycle::is_process_gone(unwinder.pid())
+        {
             tracing::debug!(
                 "sample_loop exit: periodic probe confirmed process gone (pid={})",
                 unwinder.pid()
@@ -890,20 +705,4 @@ fn run_profiling_loop(
     }
 
     Ok(())
-}
-
-/// Reap a spawned child process after profiling.
-///
-/// Uses `chronon_suspend::reap_process` on Linux to handle residual ptrace-exit
-/// zombies via `__WALL`. Falls back to `Child::wait()` on other platforms.
-fn reap_child(child: &mut Child) {
-    #[cfg(target_os = "linux")]
-    {
-        chronon_suspend::reap_process(child.id() as i32, Duration::from_secs(5));
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = child.wait();
-    }
 }
