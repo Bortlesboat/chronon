@@ -5,9 +5,7 @@
 //! `PyRuntime` section before spawning.
 
 use std::io::{IsTerminal, Write};
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -16,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use colored::Colorize;
 
 use chronon::stats::{ErrorStatsFormatter, SampleErrorKind};
-use chronon::{ThreadSelection, UnwinderConfig};
+use chronon::ThreadSelection;
 use chronon_formats::output::format_sample_rate;
 
 use crate::cli::output::{fatal, fatal_error, symbols, warn};
@@ -26,6 +24,10 @@ use chronon_formats::collectors::Collector;
 
 use crate::control::{self, ControlChannel, ControlCommand};
 use crate::subprocess_tracker;
+
+mod config;
+
+pub use config::{RunConfig, RunOptions};
 
 struct TrackerGuard {
     handle: Option<std::thread::JoinHandle<Vec<(i32, std::process::Child)>>>,
@@ -66,148 +68,8 @@ impl Drop for TrackerGuard {
     }
 }
 
-/// Nanoseconds per second for rate calculations.
-const NANOS_PER_SECOND: u64 = 1_000_000_000;
-
 /// Microseconds per second for interval calculations.
 const MICROS_PER_SECOND: u64 = 1_000_000;
-
-/// Get the profiling mode, using `ProfilingMode::All` for Gecko format to capture thread status.
-fn get_profiling_mode(format: &OutputFormat, opts: &RunOptions) -> chronon::ProfilingMode {
-    match format {
-        OutputFormat::Gecko => chronon::ProfilingMode::All,
-        _ => opts.mode.to_profiling_mode(),
-    }
-}
-
-/// Create unwinder configuration with standard settings.
-fn create_unwinder_config(mode: chronon::ProfilingMode, opts: &RunOptions) -> UnwinderConfig {
-    use chronon::{DebugConfig, NativeUnwindConfig, ProfilingConfig, PythonUnwindConfig};
-
-    UnwinderConfig {
-        profiling: ProfilingConfig {
-            mode,
-            blocking: opts.profiling.blocking,
-            skip_non_matching_threads: !matches!(mode, chronon::ProfilingMode::All),
-            ..Default::default()
-        },
-        native: NativeUnwindConfig {
-            enabled: opts.profiling.native,
-            include_native_threads: opts.profiling.native_all_threads,
-            ..Default::default()
-        },
-        python: PythonUnwindConfig {
-            gc: !opts.profiling.no_gc,
-            opcodes: opts.opcodes,
-            cache_frames: true,
-            ..Default::default()
-        },
-        debug: DebugConfig {
-            collect_stats: true,
-            ..Default::default()
-        },
-    }
-}
-
-/// Options for run command.
-pub struct RunOptions {
-    pub mode: ProfileMode,
-    pub binary_compression: bool,
-    pub profiling: crate::cli::ProfilingFlags,
-    pub opcodes: bool,
-    /// Skip idle threads in Gecko output.
-    pub gecko_skip_idle: bool,
-}
-
-/// Full configuration for a profiling run, combining output settings with runtime options.
-pub struct RunConfig {
-    pub output: String,
-    pub format: OutputFormat,
-    pub duration: u64,
-    pub rate_str: String,
-    /// Control channel spec (e.g. "fifo:/tmp/chronon-ctl").
-    pub control: Option<String>,
-    /// Show detailed error statistics after profiling.
-    pub show_stats: bool,
-    /// Track subprocesses recursively.
-    pub subprocesses: bool,
-    /// Subprocess discovery polling interval in milliseconds.
-    pub poll_interval_ms: u64,
-    pub opts: RunOptions,
-}
-
-/// Threshold above which we warn about overhead (100 kHz)
-const HIGH_RATE_THRESHOLD: u64 = 100_000;
-
-/// Warn users about high overhead configurations
-fn warn_high_overhead_config(target_rate: u64, opts: &RunOptions) {
-    let is_high_rate = target_rate == 0 || target_rate > HIGH_RATE_THRESHOLD;
-
-    if !is_high_rate {
-        return;
-    }
-
-    let rate_desc = if target_rate == 0 {
-        "maximum".to_string()
-    } else {
-        format_rate(target_rate)
-    };
-
-    if opts.profiling.native && opts.profiling.blocking {
-        eprintln!(
-            "{} Using --native --blocking at {} sample rate may cause ~75% slowdown on target process.",
-            "Warning:".yellow().bold(),
-            rate_desc
-        );
-        eprintln!("         Consider using -r 50k or lower to reduce overhead.\n");
-    } else if opts.profiling.blocking {
-        eprintln!(
-            "{} Using --blocking at {} sample rate may cause ~90% slowdown on target process.",
-            "Warning:".yellow().bold(),
-            rate_desc
-        );
-        eprintln!("         Consider using -r 100k or lower to reduce overhead.\n");
-    } else if opts.profiling.native {
-        eprintln!(
-            "{} Using --native at {} sample rate may cause ~75% slowdown on target process.",
-            "Warning:".yellow().bold(),
-            rate_desc
-        );
-        eprintln!("         Consider using -r 100k or lower to reduce overhead.\n");
-    }
-}
-
-/// Resolve a command name to its full path using `$PATH`.
-///
-/// If the name already contains a path separator, it is returned as-is
-/// (assuming it's an absolute or relative path). Otherwise, `$PATH` is
-/// searched for a matching executable.
-fn resolve_executable(name: &str) -> Option<std::path::PathBuf> {
-    let path = Path::new(name);
-    // Already a path (absolute or relative with directory component)
-    if path.components().count() > 1 {
-        return if path.exists() {
-            Some(path.to_path_buf())
-        } else {
-            None
-        };
-    }
-    // Search $PATH
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
-}
-
-#[cfg(target_os = "linux")]
-fn binary_has_python_marker(path: &Path) -> bool {
-    chronon_process::startup::linux::file_is_python_binary(path)
-}
-
-#[cfg(target_os = "macos")]
-fn binary_has_python_marker(path: &Path) -> bool {
-    chronon_process::startup::macos::file_is_python_binary(path)
-}
 
 /// Maximum time to wait for Python debug offsets to become available after spawn.
 const PYTHON_INIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -221,72 +83,6 @@ const NON_PYTHON_INIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Interval between retries when waiting for Python to initialize.
 const PYTHON_INIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Sample rate parser for CLI input.
-///
-/// Accepted values:
-/// - `0` or `max` for unthrottled sampling
-/// - numeric Hz values like `1000`, `500hz`
-/// - `k`/`khz` suffixes like `10k`, `10khz`
-/// - `m` suffix like `1m`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SampleRate(u64);
-
-impl SampleRate {
-    #[inline]
-    fn hz(self) -> u64 {
-        self.0
-    }
-}
-
-impl FromStr for SampleRate {
-    type Err = String;
-
-    fn from_str(rate_str: &str) -> Result<Self, Self::Err> {
-        let rate_str = rate_str.trim().to_lowercase();
-        if rate_str == "0" || rate_str == "max" || rate_str.is_empty() {
-            return Ok(Self(0));
-        }
-
-        let (num_part, multiplier) = if rate_str.ends_with("khz") {
-            (&rate_str[..rate_str.len() - 3], 1000u64)
-        } else if rate_str.ends_with("hz") {
-            (&rate_str[..rate_str.len() - 2], 1u64)
-        } else if rate_str.ends_with('k') {
-            (&rate_str[..rate_str.len() - 1], 1000u64)
-        } else if rate_str.ends_with('m') {
-            (&rate_str[..rate_str.len() - 1], 1_000_000u64)
-        } else {
-            (rate_str.as_str(), 1u64)
-        };
-
-        if num_part.is_empty() {
-            return Err(format!("Invalid sample rate: '{rate_str}'"));
-        }
-
-        let value = num_part
-            .parse::<u64>()
-            .map_err(|_| format!("Invalid sample rate: '{rate_str}'"))?;
-        value
-            .checked_mul(multiplier)
-            .map(Self)
-            .ok_or_else(|| format!("Sample rate too large: '{rate_str}'"))
-    }
-}
-
-/// Parse rate string like "100", "1k", "10k", "100k", "1m"
-fn parse_rate(rate_str: &str) -> Result<u64, String> {
-    SampleRate::from_str(rate_str).map(SampleRate::hz)
-}
-
-/// Calculate the sample interval from the target rate.
-fn calculate_sample_interval(target_rate: u64) -> Option<Duration> {
-    if target_rate > 0 {
-        Some(Duration::from_nanos(NANOS_PER_SECOND / target_rate))
-    } else {
-        None
-    }
-}
-
 pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
     if matches!(config.format, OutputFormat::Gecko)
         && !matches!(config.opts.mode, ProfileMode::Wall)
@@ -299,12 +95,12 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
         );
     }
 
-    let target_rate = match parse_rate(&config.rate_str) {
+    let target_rate = match config::parse_rate(&config.rate_str) {
         Ok(rate) => rate,
         Err(err) => fatal(err),
     };
 
-    warn_high_overhead_config(target_rate, &config.opts);
+    config::warn_high_overhead_config(target_rate, &config.opts);
 
     if pid.is_none() && command.is_empty() {
         fatal("Either --pid or a command to run must be specified".to_string());
@@ -333,7 +129,7 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
     }
 }
 fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
-    let mode = get_profiling_mode(&config.format, &config.opts);
+    let mode = config::get_profiling_mode(&config.format, &config.opts);
 
     // --native-only: skip Python detection entirely, go straight to native-only
     if config.opts.profiling.native_only {
@@ -437,7 +233,7 @@ fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &Run
         pid.to_string().yellow().bold()
     );
 
-    let unwinder_config = create_unwinder_config(mode, &config.opts);
+    let unwinder_config = config::create_unwinder_config(mode, &config.opts);
 
     let unwinder = AnyUnwinder::create(pid, config.opts.profiling.native, unwinder_config)
         .unwrap_or_else(|e| fatal_error("Failed to create unwinder", e));
@@ -516,7 +312,7 @@ fn run_profiling_session(
     unwinder: &mut InitializedAnyUnwinder,
 ) {
     let rate_msg = if target_rate > 0 {
-        format!(" at {}", format_rate(target_rate))
+        format!(" at {}", config::format_rate(target_rate))
     } else {
         " at max speed".to_string()
     };
@@ -558,16 +354,6 @@ fn run_profiling_session(
     }
 }
 
-/// Format rate with appropriate unit (Hz, kHz, MHz)
-fn format_rate(rate: u64) -> String {
-    if rate >= 1_000_000 {
-        format!("{:.1}MHz", rate as f64 / 1_000_000.0)
-    } else if rate >= 1000 {
-        format!("{:.1}kHz", rate as f64 / 1000.0)
-    } else {
-        format!("{rate}Hz")
-    }
-}
 fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
     let executable = command[0].clone();
     let args = command[1..].to_vec();
@@ -587,7 +373,8 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
     let python_hint = if config.opts.profiling.native_only {
         false
     } else {
-        resolve_executable(&executable).is_some_and(|p| binary_has_python_marker(&p))
+        config::resolve_executable(&executable)
+            .is_some_and(|path| config::binary_has_python_marker(&path))
     };
 
     let display_cmd = if args.is_empty() {
@@ -617,8 +404,8 @@ fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, con
         pid.to_string().yellow().bold()
     );
 
-    let mode = get_profiling_mode(&config.format, &config.opts);
-    let unwinder_config = create_unwinder_config(mode, &config.opts);
+    let mode = config::get_profiling_mode(&config.format, &config.opts);
+    let unwinder_config = config::create_unwinder_config(mode, &config.opts);
 
     let uninit_unwinder = if config.opts.profiling.native_only {
         #[cfg(feature = "native")]
@@ -1414,7 +1201,7 @@ fn run_profiling_loop(
         None
     };
 
-    let sample_interval = calculate_sample_interval(session.target_rate);
+    let sample_interval = config::calculate_sample_interval(session.target_rate);
 
     let timing = SampleTiming {
         start_time,
@@ -1485,27 +1272,5 @@ fn reap_child(child: &mut Child) {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = child.wait();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_rate;
-
-    #[test]
-    fn parse_rate_khz_suffix_works() {
-        assert_eq!(parse_rate("10khz"), Ok(10_000));
-        assert_eq!(parse_rate("1kHz"), Ok(1_000));
-    }
-
-    #[test]
-    fn parse_rate_hz_suffix_works() {
-        assert_eq!(parse_rate("100hz"), Ok(100));
-    }
-
-    #[test]
-    fn parse_rate_invalid_input_errors() {
-        assert!(parse_rate("1O0").is_err());
-        assert!(parse_rate("khz").is_err());
     }
 }
