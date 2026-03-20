@@ -25,6 +25,7 @@ use chronon_formats::collectors::Collector;
 use crate::control::{self, ControlChannel, ControlCommand};
 use crate::subprocess_tracker;
 
+mod attach;
 mod config;
 
 pub use config::{RunConfig, RunOptions};
@@ -123,140 +124,10 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
     }
 
     if let Some(target_pid) = pid {
-        run_attach(target_pid, target_rate, running, config);
+        attach::run_attach(target_pid, target_rate, running, config);
     } else {
         run_spawn(command, target_rate, running, config);
     }
-}
-fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
-    let mode = config::get_profiling_mode(&config.format, &config.opts);
-
-    // --native-only: skip Python detection entirely, go straight to native-only
-    if config.opts.profiling.native_only {
-        if config.opts.mode.requires_python() {
-            fatal(format!(
-                "--native-only cannot be used with --mode {}. \
-                 GIL and exception modes require a Python process.",
-                config.opts.mode.name()
-            ));
-        }
-
-        #[cfg(feature = "native")]
-        {
-            println!(
-                "{} Attaching to process {} (native-only mode)...",
-                symbols::BULLET.cyan(),
-                pid.to_string().yellow().bold()
-            );
-
-            let unwinder = AnyUnwinder::create_native_only(pid, mode)
-                .unwrap_or_else(|e| fatal_error("Failed to create native unwinder", e));
-            let mut unwinder = unwinder
-                .init(ThreadSelection::AllThreads)
-                .unwrap_or_else(|e| fatal_error("Failed to initialize native unwinder", e));
-
-            println!(
-                "{} {}",
-                symbols::BULLET.green(),
-                "Successfully attached (native-only mode)!".green().bold()
-            );
-
-            return run_profiling_session(pid, target_rate, running, config, &mut unwinder);
-        }
-
-        #[cfg(not(feature = "native"))]
-        fatal(
-            "--native-only requires the `native` feature. \
-             Rebuild with the `native` feature enabled."
-                .to_string(),
-        );
-    }
-
-    let is_python = chronon::is_python_process(pid);
-
-    if !is_python {
-        // Reject Python-specific modes for non-Python processes
-        if config.opts.mode.requires_python() {
-            fatal(format!(
-                "Process {pid} is not a Python process. \
-                 --mode {} requires a Python process.",
-                config.opts.mode.name()
-            ));
-        }
-
-        if !config.opts.profiling.native {
-            fatal(format!(
-                "Process {pid} is not a Python process. \
-                 Use --native to profile native processes, or --native-only to skip Python detection entirely."
-            ));
-        }
-
-        #[cfg(feature = "native")]
-        {
-            eprintln!(
-                "{} Process {} is not a Python process. Falling back to native-only profiling.",
-                "Warning:".yellow().bold(),
-                pid
-            );
-
-            println!(
-                "{} Attaching to process {} (native mode)...",
-                symbols::BULLET.cyan(),
-                pid.to_string().yellow().bold()
-            );
-
-            let unwinder = AnyUnwinder::create_native_only(pid, mode)
-                .unwrap_or_else(|e| fatal_error("Failed to create native unwinder", e));
-            let mut unwinder = unwinder
-                .init(ThreadSelection::AllThreads)
-                .unwrap_or_else(|e| fatal_error("Failed to initialize native unwinder", e));
-
-            println!(
-                "{} {}",
-                symbols::BULLET.green(),
-                "Successfully attached (native-only mode)!".green().bold()
-            );
-
-            return run_profiling_session(pid, target_rate, running, config, &mut unwinder);
-        }
-
-        #[cfg(not(feature = "native"))]
-        fatal(format!(
-            "Process {pid} is not a Python process. \
-             Build with the `native` feature to enable native-only profiling."
-        ));
-    }
-
-    println!(
-        "{} Attaching to Python process {}...",
-        symbols::BULLET.cyan(),
-        pid.to_string().yellow().bold()
-    );
-
-    let unwinder_config = config::create_unwinder_config(mode, &config.opts);
-
-    let unwinder = AnyUnwinder::create(pid, config.opts.profiling.native, unwinder_config)
-        .unwrap_or_else(|e| fatal_error("Failed to create unwinder", e));
-    let mut unwinder = unwinder
-        .init(ThreadSelection::AllThreads)
-        .unwrap_or_else(|e| fatal_error("Failed to initialize unwinder", e));
-
-    // Validate exception mode is supported (requires Python 3.15+)
-    if config.opts.mode.requires_exception_detection() && !unwinder.supports_exception_detection() {
-        fatal(
-            "Exception profiling mode requires Python 3.15 or later.\n\
-             The target process does not support exception detection."
-                .to_string(),
-        );
-    }
-
-    println!(
-        "{} {}",
-        symbols::BULLET.green(),
-        "Successfully attached!".green().bold()
-    );
-
-    run_profiling_session(pid, target_rate, running, config, &mut unwinder);
 }
 
 /// Build a [`subprocess_tracker::SubprocessConfig`] from the current run configuration
