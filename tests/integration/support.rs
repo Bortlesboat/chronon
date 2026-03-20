@@ -185,7 +185,12 @@ pub fn wait_for_signal(stream: &mut TcpStream, expected: &[u8]) -> Result<Vec<u8
                 ));
             }
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Err(format!(
                     "Timeout waiting for signal. Expected: {:?}, Got: {:?}",
                     String::from_utf8_lossy(expected),
@@ -226,7 +231,12 @@ pub fn wait_for_signals(stream: &mut TcpStream, expected: &[&[u8]]) -> Result<Ve
                 ));
             }
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Err(format!(
                     "Timeout waiting for signals. Expected: {:?}, Got: {:?}",
                     expected

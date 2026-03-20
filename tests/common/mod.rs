@@ -45,6 +45,9 @@ pub fn accept_with_timeout(listener: &TcpListener) -> Result<TcpStream, String> 
     loop {
         match listener.accept() {
             Ok((stream, _addr)) => {
+                stream
+                    .set_nonblocking(false)
+                    .map_err(|e| format!("Failed to set accepted stream blocking mode: {e}"))?;
                 let _ = listener.set_nonblocking(false);
                 return Ok(stream);
             }
@@ -91,7 +94,12 @@ pub fn wait_for_signal(stream: &mut TcpStream, expected: &[u8]) -> Result<Vec<u8
                 ));
             }
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Err(format!(
                     "Timeout waiting for signal. Expected: {:?}, Got: {:?}",
                     String::from_utf8_lossy(expected),
