@@ -1,12 +1,9 @@
 //! Thread Handling - Iterating Python Threads and Checking Status.
 //!
 //! Threads are linked from `interpreter->threads.head`. For CPU profiling,
-//! we check if a thread is on-CPU via `/proc/pid/task/tid/stat` (Linux) or
-//! `proc_pidinfo` (macOS).
+//! we query the shared `chronon_process::state` backend for OS thread state.
 
 use bitflags::bitflags;
-#[cfg(target_os = "macos")]
-use bytemuck::{Pod, Zeroable};
 
 use crate::debug_log;
 use crate::python::stack::frames::{copy_stack_chunks, FrameWalker};
@@ -22,11 +19,6 @@ use chronon_python_engine::{
     ThreadStateAddr,
 };
 
-#[cfg(target_os = "linux")]
-use std::fs::File;
-#[cfg(target_os = "linux")]
-use std::io::Read;
-
 /// CPU execution state of a thread, as reported by the OS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuState {
@@ -36,6 +28,14 @@ pub enum CpuState {
     Idle,
     /// Could not determine thread state (e.g., core file or OS error).
     Unknown,
+}
+
+fn map_process_cpu_state(state: chronon_process::state::CpuState) -> CpuState {
+    match state {
+        chronon_process::state::CpuState::Running => CpuState::Running,
+        chronon_process::state::CpuState::Idle => CpuState::Idle,
+        chronon_process::state::CpuState::Unknown => CpuState::Unknown,
+    }
 }
 
 bitflags! {
@@ -181,7 +181,6 @@ pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
     tid: u64,
     pthread_id: u64,
 ) -> CpuState {
-    use std::io::Write as _;
     let _ = pthread_id;
 
     // Core files don't have live process state - return unknown
@@ -197,75 +196,12 @@ pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
         return CpuState::Unknown;
     }
 
-    let pid = unwinder.handle.pid();
-    let read_state = |candidate_tid: u64| -> Option<CpuState> {
-        // Read /proc/PID/task/TID/stat to get thread state from kernel
-        // Use stack-allocated buffer to avoid heap allocation per thread
-        let mut path_buf = [0u8; 64];
-        let path_len = {
-            let mut cursor = std::io::Cursor::new(&mut path_buf[..]);
-            let _ = write!(cursor, "/proc/{pid}/task/{candidate_tid}/stat");
-            // Path buffer is 64 bytes; cursor position always fits in usize
-            cursor.position() as usize
-        };
-        // SAFETY: The path is constructed from fixed ASCII and integer digits only.
-        let stat_path = unsafe { std::str::from_utf8_unchecked(&path_buf[..path_len]) };
-
-        let mut file = match File::open(stat_path) {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::trace!(name: "Stat file open failed", tid = candidate_tid, path = %stat_path, error = %e, "Failed to open stat file");
-                return None;
-            }
-        };
-
-        // 2048 bytes sufficient for /proc/PID/task/TID/stat (typically ~300 bytes)
-        let mut buffer = [0u8; 2048];
-        let bytes_read = match file.read(&mut buffer[..2047]) {
-            Ok(n) => n,
-            Err(e) => {
-                tracing::trace!(name: "Stat file read failed", tid = candidate_tid, error = %e, "Failed to read stat file");
-                return None;
-            }
-        };
-        if bytes_read == 0 {
-            tracing::trace!(name: "Stat file empty", tid = candidate_tid, "Empty stat file");
-            return None;
-        }
-
-        // Parse: "pid (comm) state ..." - state is 3rd field after closing paren.
-        let bytes = &buffer[..bytes_read];
-        let Some(p) = memchr::memchr(b')', bytes) else {
-            tracing::trace!(name: "Stat file parse error", tid = candidate_tid, "No ')' found in stat file");
-            return None;
-        };
-
-        let mut idx = p + 2;
-        if idx < bytes.len() && bytes[idx] == b' ' {
-            idx += 1;
-        }
-        if idx >= bytes.len() {
-            tracing::trace!(name: "Stat index out of bounds", tid = candidate_tid, "State char index out of bounds");
-            return None;
-        }
-
-        // Linux process states (man proc):
-        // R = running, S = sleeping, D = disk wait, T = stopped (signal),
-        // t = tracing stop (ptrace), Z = zombie, I = idle, X = dead
-        let state_char = bytes[idx] as char;
-        let state = match bytes[idx] {
-            b'R' => CpuState::Running,
-            b'S' | b'D' | b'T' | b't' | b'Z' | b'I' | b'X' => CpuState::Idle,
-            _ => {
-                tracing::trace!(name: "Unknown thread state", tid = candidate_tid, state = %state_char, "Unknown state char");
-                CpuState::Unknown
-            }
-        };
-        tracing::trace!(name: "Thread CPU state", tid = candidate_tid, state = %state_char, ?state, "Thread CPU state");
-        Some(state)
-    };
-
-    read_state(candidate_tid).unwrap_or(CpuState::Unknown)
+    let state = chronon_process::state::thread_cpu_state(
+        unwinder.handle.pid(),
+        NativeThreadId::new(candidate_tid),
+    );
+    tracing::trace!(name: "Thread CPU state", tid = candidate_tid, ?state, "Thread CPU state");
+    map_process_cpu_state(state)
 }
 
 #[cfg(target_os = "macos")]
@@ -280,10 +216,7 @@ pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
 
     // These constants are not exported by libc, define them manually
     const PROC_PIDLISTTHREADS: i32 = 6;
-    const PROC_PIDTHREADINFO: i32 = 5;
-
     const MAX_NATIVE_THREADS: usize = 4096;
-    const TH_STATE_RUNNING: i32 = 1;
 
     // On macOS, pthread_t (from PyThreadState) != kernel thread ID (from proc_pidinfo).
     // We compute the offset once by finding the minimum delta between all kernel TIDs
@@ -325,49 +258,12 @@ pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
     }
 
     let tid_with_offset = pthread_id + unwinder.thread_id_offset;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Pod, Zeroable)]
-    struct ProcThreadInfo {
-        user_time: u64,
-        system_time: u64,
-        cpu_usage: i32,
-        policy: i32,
-        run_state: i32,
-        flags: i32,
-        sleep_time: i32,
-        curpri: i32,
-        priority: i32,
-        maxpriority: i32,
-        name: [u8; 64],
-    }
-
-    let mut ti: ProcThreadInfo = Zeroable::zeroed();
-    // SAFETY: proc_pidinfo is a macOS system call that:
-    // - Takes a valid PID from unwinder.handle.pid()
-    // - PROC_PIDTHREADINFO returns info for a specific thread
-    // - tid_with_offset is the kernel thread ID computed from pthread_id
-    // - ti is a valid mutable ProcThreadInfo struct (Pod + Zeroable)
-    // - The size parameter matches the struct size
-    let result = unsafe {
-        proc_pidinfo(
-            unwinder.handle.pid(),
-            PROC_PIDTHREADINFO,
-            tid_with_offset,
-            (&raw mut ti).cast::<libc::c_void>(),
-            // Struct size fits in i32 as required by proc_pidinfo API
-            std::mem::size_of::<ProcThreadInfo>() as i32,
-        )
-    };
-    if result as usize != std::mem::size_of::<ProcThreadInfo>() {
-        return CpuState::Unknown;
-    }
-
-    if ti.run_state == TH_STATE_RUNNING {
-        return CpuState::Running;
-    }
-
-    CpuState::Idle
+    let state = chronon_process::state::thread_cpu_state(
+        unwinder.handle.pid(),
+        NativeThreadId::new(tid_with_offset),
+    );
+    tracing::trace!(name: "Thread CPU state", tid = tid_with_offset, ?state, "Thread CPU state");
+    map_process_cpu_state(state)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -538,7 +434,14 @@ fn collect_frames_for_thread<
                 let lpf_addr = current_tstate.as_remote()
                     + unwinder.debug_offsets.thread_state.last_profiled_frame as usize;
                 let zero: usize = 0;
-                let _ = unwinder.handle.write_memory(lpf_addr, &zero.to_ne_bytes());
+                if let Err(write_err) = unwinder.handle.write_memory(lpf_addr, &zero.to_ne_bytes())
+                {
+                    tracing::warn!(
+                        tid,
+                        error = %write_err,
+                        "failed to reset last_profiled_frame after frame walk error; frame cache may be stale"
+                    );
+                }
                 chunks.clear();
                 return Err(e.with_context(format!(
                     "failed to collect frames for thread {} at 0x{:x}",
@@ -565,9 +468,16 @@ fn collect_frames_for_thread<
         // CPython offset values fit in usize on 64-bit platforms
         let lpf_addr = current_tstate.as_remote()
             + unwinder.debug_offsets.thread_state.last_profiled_frame as usize;
-        let _ = unwinder
+        if let Err(write_err) = unwinder
             .handle
-            .write_memory(lpf_addr, &frame_addr.as_usize().to_ne_bytes());
+            .write_memory(lpf_addr, &frame_addr.as_usize().to_ne_bytes())
+        {
+            tracing::warn!(
+                tid,
+                error = %write_err,
+                "failed to update last_profiled_frame; frame cache may be stale on next sample"
+            );
+        }
     }
 
     chunks.clear();

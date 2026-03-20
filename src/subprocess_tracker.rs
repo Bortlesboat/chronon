@@ -211,8 +211,13 @@ pub fn wait_for_children(children: Vec<(i32, Child)>) {
             return;
         };
 
-        unsafe {
-            libc::kill(chronon_pid, libc::SIGINT);
+        if let Err(err) = chronon_process::state::interrupt_process(chronon_pid) {
+            tracing::debug!(
+                "Failed to send SIGINT to subprocess profiler {} for target pid {}: {}",
+                chronon_pid,
+                target_pid,
+                err
+            );
         }
     }
 

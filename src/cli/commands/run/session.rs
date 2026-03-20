@@ -1,0 +1,289 @@
+//! Profiling session orchestration.
+//!
+//! Owns the lifecycle of a single profiling run: prints the banner, builds a
+//! collector, runs the sampling loop, writes output, and optionally prints
+//! error statistics.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use colored::Colorize;
+
+use chronon::stats::ErrorStatsFormatter;
+use chronon_formats::collectors::Collector;
+
+use crate::cli::collector_factory;
+use crate::cli::output::{fatal, symbols, warn};
+use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
+use crate::control::{self, ControlCommand};
+
+use super::config::{calculate_sample_interval, format_rate};
+use super::lifecycle::start_subprocess_tracker;
+use super::sampling::{sample_loop, SampleLoopContext, SampleLoopResult, SampleTiming};
+use super::RunConfig;
+
+/// Microseconds per second for interval calculations.
+const MICROS_PER_SECOND: u64 = 1_000_000;
+
+/// Runtime state for an active profiling session.
+pub(super) struct ProfilingSession<'a> {
+    pid: i32,
+    target_rate: u64,
+    running: Arc<AtomicBool>,
+    config: &'a RunConfig,
+}
+
+impl<'a> ProfilingSession<'a> {
+    /// Create a new session from a target PID, rate, interrupt flag, and config.
+    pub(super) fn new(
+        pid: i32,
+        target_rate: u64,
+        running: Arc<AtomicBool>,
+        config: &'a RunConfig,
+    ) -> Self {
+        Self {
+            pid,
+            target_rate,
+            running,
+            config,
+        }
+    }
+}
+
+/// Print a one-line banner showing the profiling duration and sample rate.
+pub(super) fn print_profiling_banner(duration: u64, target_rate: u64) {
+    let rate_msg = if target_rate > 0 {
+        format!(" at {}", format_rate(target_rate))
+    } else {
+        " at max speed".to_string()
+    };
+
+    if duration > 0 {
+        println!(
+            "{} Profiling for {} seconds{} (Ctrl-C to stop early)...",
+            symbols::BULLET.blue(),
+            duration.to_string().yellow().bold(),
+            rate_msg.cyan()
+        );
+    } else {
+        println!(
+            "{} Profiling{} until Ctrl-C...",
+            symbols::BULLET.blue(),
+            rate_msg.cyan()
+        );
+    }
+}
+
+/// Run a complete profiling session for an attach target: optionally start
+/// subprocess tracking, run the sampling loop, and clean up.
+///
+/// # Errors
+///
+/// Returns an error message if the profiling loop or output finalization fails.
+pub(super) fn run_profiling_session(
+    unwinder: &mut InitializedAnyUnwinder,
+    session: &ProfilingSession<'_>,
+) -> Result<(), String> {
+    let tracker_handle = if session.config.subprocesses {
+        start_subprocess_tracker(session.pid, session.running.clone(), session.config)
+    } else {
+        None
+    };
+
+    let result = run_profiling_loop(unwinder, session);
+    drop(tracker_handle);
+    result
+}
+
+/// Build a collector, run the sampling loop, finalize output, and optionally
+/// print error statistics.
+///
+/// This is the inner profiling driver shared by both attach and spawn paths.
+///
+/// # Errors
+///
+/// Returns an error message if collector creation, sampling, or output writing fails.
+pub(super) fn run_profiling_loop(
+    unwinder: &mut InitializedAnyUnwinder,
+    session: &ProfilingSession<'_>,
+) -> Result<(), String> {
+    let start_time = Instant::now();
+    let start_timestamp_us = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX);
+    let sample_interval_us = if session.target_rate > 0 {
+        MICROS_PER_SECOND / session.target_rate
+    } else {
+        0
+    };
+    let python_version = unwinder.python_version().into();
+    let opcode_plan = collector_factory::plan_opcode_labels(
+        session.config.format,
+        python_version,
+        session.config.opts.opcodes,
+    );
+    if let Some(message) = opcode_plan.warning.as_deref() {
+        warn(message);
+    }
+
+    let collector_ctx = collector_factory::CollectorContext {
+        format: session.config.format,
+        pid: session.pid,
+        output: &session.config.output,
+        python_version,
+        start_timestamp_us,
+        sample_interval_us,
+    };
+    let mut collector = collector_factory::build_run_collector(
+        &collector_ctx,
+        &session.config.opts,
+        opcode_plan.labels,
+    )
+    .unwrap_or_else(|err| fatal(err));
+
+    let end_duration = if session.config.duration > 0 {
+        Some(Duration::from_secs(session.config.duration))
+    } else {
+        None
+    };
+
+    let timing = SampleTiming {
+        start_time,
+        start_timestamp_us,
+        end_duration,
+        sample_interval: calculate_sample_interval(session.target_rate),
+    };
+    let mut control_channel = session.config.control.as_ref().map(|spec| {
+        let channel = control::parse_control_spec(spec)
+            .unwrap_or_else(|err| fatal(format!("Failed to create control channel: {err}")));
+        eprintln!(
+            "{} Control channel listening on {}",
+            symbols::BULLET.cyan(),
+            channel.path().display()
+        );
+        channel
+    });
+
+    let result = sample_loop(
+        unwinder,
+        collector.as_mut(),
+        SampleLoopContext {
+            timing: &timing,
+            running: &session.running,
+            show_stats: session.config.show_stats,
+            control: control_channel.as_mut(),
+            output_base: &session.config.output,
+        },
+    )?;
+    let sample_count = collector.sample_count();
+
+    let finalize_result = finalize_output(
+        collector,
+        &result,
+        start_time.elapsed().as_secs_f64(),
+        &session.config.output,
+        session.config.show_stats,
+    );
+    if result.stop_via_control {
+        if let Some(ctl) = control_channel.as_mut() {
+            match &finalize_result {
+                Ok(()) => ctl.respond_ok(ControlCommand::Stop, None),
+                Err(err) => ctl.respond_err(ControlCommand::Stop, err),
+            }
+        }
+    }
+    finalize_result?;
+
+    if session.config.show_stats {
+        print_error_stats(unwinder, sample_count);
+    }
+
+    Ok(())
+}
+
+/// Print summary and write the collected profile to disk.
+fn finalize_output(
+    collector: Box<dyn Collector>,
+    loop_result: &SampleLoopResult,
+    elapsed_secs: f64,
+    output: &str,
+    show_stats: bool,
+) -> Result<(), String> {
+    let sample_count = collector.sample_count();
+    println!();
+    if show_stats {
+        println!(
+            "{} Collected {} samples over {} iterations ({} errors, {:.1}%) in {:.1}s",
+            symbols::BULLET.green(),
+            sample_count.to_string().cyan().bold(),
+            loop_result.total_attempts.to_string().cyan(),
+            loop_result.error_count.to_string().yellow(),
+            loop_result.error_percentage(),
+            elapsed_secs
+        );
+    } else {
+        println!(
+            "{} Collected {} samples in {:.1}s",
+            symbols::BULLET.green(),
+            sample_count.to_string().cyan().bold(),
+            elapsed_secs
+        );
+    }
+
+    if sample_count == 0 {
+        eprintln!("{} No stack samples collected!", "Warning:".yellow().bold());
+        return Ok(());
+    }
+
+    println!(
+        "{} Writing to {}...",
+        symbols::BULLET.blue(),
+        output.cyan().bold()
+    );
+
+    collector
+        .finish(output)
+        .map_err(|err| format!("Failed to write output: {err}"))?;
+
+    println!(
+        "{} {} written successfully!",
+        symbols::BULLET.green(),
+        output.cyan().bold()
+    );
+
+    Ok(())
+}
+
+/// Print detailed failed-sample statistics from the unwinder.
+fn print_error_stats(unwinder: &InitializedAnyUnwinder, sample_count: u64) {
+    let Ok(stats) = unwinder.get_stats() else {
+        return;
+    };
+
+    println!("\n{}", "=".repeat(50).cyan());
+    println!("{}", "Failed Sample Statistics".cyan().bold());
+    println!("{}", "=".repeat(50).cyan());
+
+    let formatter = ErrorStatsFormatter::new(&stats.error_stats, sample_count, sample_count);
+    let mut output = String::new();
+    if formatter.write_to(&mut output).is_ok() {
+        for line in output.lines() {
+            if line.contains("Total samples:") || line.contains("Successful:") {
+                println!("{}", line.green());
+            } else if line.contains("Sample errors:") {
+                println!("{}", line.yellow());
+            } else if line.contains("●") {
+                println!("{}", line.red());
+            } else if line.ends_with(':') && !line.contains("●") {
+                println!("{}", line.cyan().bold());
+            } else {
+                println!("{line}");
+            }
+        }
+    }
+}

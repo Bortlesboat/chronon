@@ -1,3 +1,9 @@
+//! Process lifecycle helpers for profiling runs.
+//!
+//! Provides subprocess tracking, child cleanup, early-exit detection,
+//! exec-transition monitoring, and process-gone confirmation used by both the
+//! attach and spawn profiling paths.
+
 use std::process::Child;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
@@ -6,7 +12,13 @@ use std::time::{Duration, Instant};
 
 use colored::Colorize;
 
-use crate::cli::output::{fatal, symbols};
+use chronon_process::state::{
+    process_exists, process_image_changed, process_image_identity, ProcessImageIdentity,
+};
+
+use crate::cli::output::symbols;
+use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
+use crate::cli::ProfileMode;
 use crate::subprocess_tracker;
 
 use super::RunConfig;
@@ -50,6 +62,15 @@ impl Drop for TrackerGuard {
     }
 }
 
+/// Rate-limit confirmation probes so suspicious steady-state runs do not turn
+/// into a process-existence syscall on every iteration.
+const PROCESS_GONE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+const EXEC_TRANSITION_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Spawn a background thread that discovers and profiles subprocesses of `pid`.
+///
+/// Returns a [`TrackerGuard`] that shuts down the tracker and waits for
+/// child processes on drop. Returns `None` if the tracker thread fails to start.
 pub(super) fn start_subprocess_tracker(
     pid: i32,
     running: Arc<AtomicBool>,
@@ -92,79 +113,176 @@ pub(super) fn start_subprocess_tracker(
     }
 }
 
+/// Kill and reap a spawned child process.
 pub(super) fn kill_child(child: &mut Child) {
     let _ = child.kill();
     reap_child(child);
 }
 
+/// Abort with a fatal message if the child has already exited.
+///
+/// `context` is spliced into the error message (e.g. `"immediately"`,
+/// `"during startup"`).
 pub(super) fn check_early_exit(child: &mut Child, context: &str) {
     let pid = child.id() as i32;
-    if is_process_gone(pid) {
-        let status = child.try_wait().ok().flatten();
-        reap_child(child);
-        match status {
-            Some(status) => fatal(format!("Process exited {context} with status: {status}")),
-            None => fatal(format!("Process exited {context}")),
+    if process_exists(pid) {
+        return;
+    }
+
+    let status = child.try_wait().ok().flatten();
+    reap_child(child);
+    match status {
+        Some(status) => {
+            crate::cli::output::fatal(format!("Process exited {context} with status: {status}"))
         }
+        None => crate::cli::output::fatal(format!("Process exited {context}")),
     }
 }
 
-pub(super) fn is_process_gone(pid: i32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let mut tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
-            Ok(tasks) => tasks,
-            Err(err) => return matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
-        };
+/// Verify that the unwinder supports exception detection when the profiling
+/// mode requires it (Python 3.15+).
+///
+/// # Errors
+///
+/// Returns an error message if exception profiling was requested but the
+/// target's Python version does not support it.
+pub(super) fn ensure_exception_detection_supported(
+    mode: &ProfileMode,
+    unwinder: &InitializedAnyUnwinder,
+) -> Result<(), String> {
+    if mode.requires_exception_detection() && !unwinder.supports_exception_detection() {
+        return Err("Exception profiling mode requires Python 3.15 or later.\n\
+             The target process does not support exception detection."
+            .to_string());
+    }
 
-        let mut saw_leader = false;
-        for entry in &mut tasks {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let file_name = entry.file_name();
-            let Some(file_name) = file_name.to_str() else {
-                continue;
-            };
-            let Ok(tid) = file_name.parse::<i32>() else {
-                continue;
-            };
-            if tid != pid {
-                return false;
-            }
-            saw_leader = true;
+    Ok(())
+}
+
+/// Rate-limited watcher that detects process exit and exec transitions
+/// during the sampling loop.
+///
+/// Probes are throttled so that steady-state sampling does not turn into
+/// a process-existence syscall on every iteration.
+pub(super) struct ProcessWatch {
+    pid: i32,
+    last_exit_probe: Option<Instant>,
+    last_exec_probe: Option<Instant>,
+    initial_process_image: Option<ProcessImageIdentity>,
+    logged_process_image_unavailable: bool,
+}
+
+impl ProcessWatch {
+    /// Create a new watcher, capturing the process's current image identity.
+    pub(super) fn new(pid: i32) -> Self {
+        Self {
+            pid,
+            last_exit_probe: None,
+            last_exec_probe: None,
+            initial_process_image: process_image_identity(pid),
+            logged_process_image_unavailable: false,
+        }
+    }
+
+    /// Check whether the process has `exec`'d since profiling started.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message describing the image change if an exec
+    /// transition is detected.
+    pub(super) fn check_exec_transition(&mut self) -> Result<(), String> {
+        if !should_run_periodic_probe(&mut self.last_exec_probe, EXEC_TRANSITION_PROBE_INTERVAL) {
+            return Ok(());
         }
 
-        if !saw_leader {
+        if let Some(current) = process_image_identity(self.pid) {
+            if let Some(initial) = self.initial_process_image.as_ref() {
+                if process_image_changed(initial, &current) {
+                    return Err(format!(
+                        "Target process {} changed process image during profiling (exec): '{}' -> '{}'",
+                        self.pid, initial, current
+                    ));
+                }
+
+                if initial.image_marker().is_none() && current.image_marker().is_some() {
+                    self.initial_process_image = Some(current);
+                }
+            } else {
+                self.initial_process_image = Some(current);
+            }
+
+            return Ok(());
+        }
+
+        if !self.logged_process_image_unavailable {
+            tracing::debug!(
+                "exec detection unavailable for pid {} (process image unreadable); continuing without exec transition checks",
+                self.pid
+            );
+            self.logged_process_image_unavailable = true;
+        }
+
+        Ok(())
+    }
+
+    /// Decide whether the sampling loop should exit after a sample attempt.
+    ///
+    /// Returns `true` if the process appears to have exited, based on
+    /// error signals, zero-thread iterations, or periodic liveness probes.
+    pub(super) fn should_stop_after_sample_attempt(
+        &mut self,
+        sample_result: &Result<(), chronon_process::Error>,
+        thread_count: u32,
+        error_count: &mut u64,
+    ) -> bool {
+        if let Err(error) = sample_result {
+            let looks_like_exit = error_needs_exit_confirmation(error);
+            if looks_like_exit && self.confirm_process_exit() {
+                tracing::debug!(
+                    "sample_loop exit: confirmed process gone after sampler error (pid={}): {}",
+                    self.pid,
+                    error
+                );
+                return true;
+            }
+
+            if looks_like_exit {
+                tracing::trace!(
+                    "sample_loop: unconfirmed process-exit error (continuing): {}",
+                    error
+                );
+            } else {
+                tracing::trace!("sample_loop: sampling error (continuing): {}", error);
+            }
+            *error_count += 1;
+        } else if thread_count == 0 && self.confirm_process_exit() {
+            tracing::debug!(
+                "sample_loop exit: confirmed process gone after empty iteration (pid={})",
+                self.pid
+            );
             return true;
         }
 
-        let stat = match std::fs::read(format!("/proc/{pid}/task/{pid}/stat")) {
-            Ok(stat) => stat,
-            Err(err) => return matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
-        };
+        if self.confirm_process_exit() {
+            tracing::debug!(
+                "sample_loop exit: periodic probe confirmed process gone (pid={})",
+                self.pid
+            );
+            return true;
+        }
 
-        let Some(close_paren) = stat.iter().rposition(|&byte| byte == b')') else {
-            return false;
-        };
-        let Some(&state) = stat.get(close_paren + 2) else {
-            return false;
-        };
-
-        matches!(state, b'Z' | b'X' | b'x')
+        false
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        !chronon_process::process::macos::process_exists(pid)
+    fn confirm_process_exit(&mut self) -> bool {
+        should_run_periodic_probe(&mut self.last_exit_probe, PROCESS_GONE_PROBE_INTERVAL)
+            && !process_exists(self.pid)
     }
 }
 
-const PROCESS_GONE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
-
-pub(super) fn should_confirm_process_exit(last_probe: &mut Option<Instant>) -> bool {
+fn should_run_periodic_probe(last_probe: &mut Option<Instant>, interval: Duration) -> bool {
     match last_probe {
-        Some(last) if last.elapsed() < PROCESS_GONE_PROBE_INTERVAL => false,
+        Some(last) if last.elapsed() < interval => false,
         _ => {
             *last_probe = Some(Instant::now());
             true
@@ -172,10 +290,14 @@ pub(super) fn should_confirm_process_exit(last_probe: &mut Option<Instant>) -> b
     }
 }
 
-pub(super) fn error_needs_exit_confirmation(error: &chronon_process::Error) -> bool {
+fn error_needs_exit_confirmation(error: &chronon_process::Error) -> bool {
     error.is_process_gone() || error.os_error_code() == Some(libc::ENOENT)
 }
 
+/// Reap a spawned child process after profiling.
+///
+/// Uses `chronon_suspend::reap_process` on Linux to handle residual ptrace-exit
+/// zombies via `__WALL`. Falls back to `Child::wait()` on other platforms.
 fn reap_child(child: &mut Child) {
     #[cfg(target_os = "linux")]
     {

@@ -8,12 +8,13 @@ use colored::Colorize;
 use chronon::ThreadSelection;
 
 use crate::cli::output::{fatal, fatal_error, symbols};
-use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, UninitUnwinder};
+use crate::cli::unwinder::{AnyUnwinder, UninitUnwinder};
 
-use super::{
-    config, lifecycle, run_profiling_loop, ProfilingSession, RunConfig,
-    NON_PYTHON_INIT_TIMEOUT, PYTHON_INIT_POLL_INTERVAL, PYTHON_INIT_TIMEOUT,
-};
+use super::{config, lifecycle, session, RunConfig};
+
+const PYTHON_INIT_TIMEOUT: Duration = Duration::from_secs(30);
+const NON_PYTHON_INIT_TIMEOUT: Duration = Duration::from_secs(2);
+const PYTHON_INIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(super) fn run_spawn(
     command: &[String],
@@ -24,12 +25,8 @@ pub(super) fn run_spawn(
     let executable = command[0].clone();
     let args = command[1..].to_vec();
 
-    if config.opts.profiling.native_only && config.opts.mode.requires_python() {
-        fatal(format!(
-            "--native-only cannot be used with --mode {}. \
-             GIL and exception modes require a Python process.",
-            config.opts.mode.name()
-        ));
+    if let Err(err) = config::validate_native_only_mode(&config.opts) {
+        fatal(err);
     }
 
     let python_hint = if config.opts.profiling.native_only {
@@ -205,13 +202,10 @@ pub(super) fn run_spawn(
         }
     };
 
-    if config.opts.mode.requires_exception_detection() && !unwinder.supports_exception_detection() {
+    if let Err(err) = lifecycle::ensure_exception_detection_supported(&config.opts.mode, &unwinder)
+    {
         lifecycle::kill_child(&mut child);
-        fatal(
-            "Exception profiling mode requires Python 3.15 or later.\n\
-             The target process does not support exception detection."
-                .to_string(),
-        );
+        fatal(err);
     }
 
     println!(
@@ -226,14 +220,9 @@ pub(super) fn run_spawn(
         None
     };
 
-    let session = ProfilingSession {
-        pid,
-        target_rate,
-        running,
-        config,
-    };
+    let session = session::ProfilingSession::new(pid, target_rate, running, config);
 
-    let result = run_profiling_loop(&mut unwinder, &session);
+    let result = session::run_profiling_loop(&mut unwinder, &session);
 
     drop(unwinder);
     lifecycle::kill_child(&mut child);

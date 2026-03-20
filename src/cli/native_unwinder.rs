@@ -11,6 +11,7 @@ use chronon::{
     CapturedWhileStopped, HybridFrame, HybridStack, LiveNativeCapture, NativeConfig,
     NativeUnwinder, ProfilingMode, Result, UnwinderStats,
 };
+use chronon_process::state::CpuState;
 
 #[cfg(target_os = "linux")]
 use chronon::{CoreFileCapture, CoreFileProcess, LibDiscoveryMethod, LinuxLiveCapture};
@@ -43,6 +44,15 @@ fn should_capture_thread(
     status: ThreadStatus,
 ) -> bool {
     !skip_non_matching_threads || !status.should_skip(mode)
+}
+
+#[inline]
+fn cpu_state_to_thread_status(state: CpuState) -> ThreadStatus {
+    match state {
+        CpuState::Running => ThreadStatus::ON_CPU,
+        CpuState::Idle => ThreadStatus::empty(),
+        CpuState::Unknown => ThreadStatus::UNKNOWN,
+    }
 }
 
 /// Native-only unwinder for profiling non-Python processes.
@@ -125,9 +135,14 @@ impl NativeOnlyUnwinder {
         // Create r_debug reader for polling-based library change detection
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            if let Ok(process) = chronon_process::process::linux::LinuxProcess::new(self.pid) {
-                self.r_debug_reader =
-                    chronon::native::r_debug::RDebugReader::new(self.pid, process);
+            match chronon_process::process::linux::LinuxProcess::new(self.pid) {
+                Ok(process) => {
+                    self.r_debug_reader =
+                        chronon::native::r_debug::RDebugReader::new(self.pid, process);
+                }
+                Err(e) => {
+                    tracing::debug!(pid = self.pid, error = %e, "r_debug polling unavailable: failed to open process handle");
+                }
             }
         }
 
@@ -150,49 +165,26 @@ impl NativeOnlyUnwinder {
     }
 
     fn drain_events(&mut self) {
-        let _ = self.controller.drain_events();
+        if let Err(e) = self.controller.drain_events() {
+            tracing::trace!(pid = self.pid, error = %e, "drain_events failed");
+        }
     }
 
     fn enumerate_threads(&self) -> Vec<i32> {
-        self.controller.enumerate_threads().unwrap_or_default()
+        match self.controller.enumerate_threads() {
+            Ok(tids) => tids,
+            Err(e) => {
+                tracing::debug!(pid = self.pid, error = %e, "thread enumeration failed");
+                Vec::new()
+            }
+        }
     }
 
     fn get_thread_cpu_status(&self, tid: i32) -> ThreadStatus {
-        use std::io::Read;
-
-        let stat_path = format!("/proc/{}/task/{}/stat", self.pid, tid);
-        let Ok(mut file) = std::fs::File::open(&stat_path) else {
-            return ThreadStatus::UNKNOWN;
-        };
-
-        let mut buffer = [0u8; 2048];
-        let Ok(bytes_read) = file.read(&mut buffer[..2047]) else {
-            return ThreadStatus::UNKNOWN;
-        };
-
-        if bytes_read == 0 {
-            return ThreadStatus::UNKNOWN;
-        }
-
-        let bytes = &buffer[..bytes_read];
-        let Some(p) = memchr::memchr(b')', bytes) else {
-            return ThreadStatus::UNKNOWN;
-        };
-
-        let mut idx = p + 2;
-        if idx < bytes.len() && bytes[idx] == b' ' {
-            idx += 1;
-        }
-
-        if idx >= bytes.len() {
-            return ThreadStatus::UNKNOWN;
-        }
-
-        match bytes[idx] {
-            b'R' => ThreadStatus::ON_CPU,
-            b'S' | b'D' | b'T' | b't' | b'Z' | b'I' | b'X' => ThreadStatus::empty(),
-            _ => ThreadStatus::UNKNOWN,
-        }
+        cpu_state_to_thread_status(chronon_process::state::thread_cpu_state(
+            self.pid,
+            NativeThreadId::new(tid as u64),
+        ))
     }
 
     fn capture_thread(
@@ -241,8 +233,8 @@ impl NativeOnlyUnwinder {
                     Ok(resumed) => captures.push((tid, captured, resumed, cpu_status)),
                     Err(e) => tracing::warn!("Failed to resume thread {}: {:?}", tid, e),
                 }
-            } else {
-                let _ = self.controller.continue_thread(stopped, None);
+            } else if let Err(e) = self.controller.continue_thread(stopped, None) {
+                tracing::warn!(tid, error = %e, "failed to resume thread after capture failure");
             }
         }
 
@@ -398,7 +390,9 @@ impl NativeOnlyUnwinder {
     }
 
     fn drain_events(&mut self) {
-        let _ = self.controller.drain_events();
+        if let Err(e) = self.controller.drain_events() {
+            tracing::trace!(pid = self.pid, error = %e, "drain_events failed");
+        }
     }
 
     /// Get thread_act_t values and their corresponding thread IDs.
@@ -414,42 +408,10 @@ impl NativeOnlyUnwinder {
     }
 
     fn get_thread_cpu_status(&self, tid: u64) -> ThreadStatus {
-        use libc::proc_pidinfo;
-
-        const PROC_PIDTHREADINFO: i32 = 5;
-        const TH_STATE_RUNNING: i32 = 1;
-
-        #[repr(C)]
-        #[derive(Default)]
-        struct ProcThreadInfo {
-            user_time: u64,
-            system_time: u64,
-            cpu_usage: i32,
-            policy: i32,
-            run_state: i32,
-            flags: i32,
-            sleep_time: i32,
-        }
-
-        let mut ti = ProcThreadInfo::default();
-        let result = unsafe {
-            proc_pidinfo(
-                self.pid,
-                PROC_PIDTHREADINFO,
-                tid,
-                std::ptr::from_mut(&mut ti).cast::<libc::c_void>(),
-                std::mem::size_of::<ProcThreadInfo>() as i32,
-            )
-        };
-        if result as usize != std::mem::size_of::<ProcThreadInfo>() {
-            return ThreadStatus::UNKNOWN;
-        }
-
-        if ti.run_state == TH_STATE_RUNNING {
-            ThreadStatus::ON_CPU
-        } else {
-            ThreadStatus::empty()
-        }
+        cpu_state_to_thread_status(chronon_process::state::thread_cpu_state(
+            self.pid,
+            chronon_process::NativeThreadId::new(tid),
+        ))
     }
 
     fn stop_thread_act(&mut self, thread_act: u32) -> Result<chronon_suspend::ThreadStopped> {
@@ -532,7 +494,10 @@ impl NativeOnlyUnwinder {
             };
             let native_stack = match self.native_unwinder.unwind_live(&mut captured) {
                 Ok(stack) => stack,
-                Err(_) => continue,
+                Err(e) => {
+                    tracing::trace!("Unwind failed for {}: {}", tid, e);
+                    continue;
+                }
             };
 
             if native_stack.is_empty() {

@@ -121,10 +121,12 @@ pub mod children;
 pub mod elf;
 pub mod process;
 pub mod startup;
+pub mod state;
 pub mod types;
 
 pub use capture::{CapturedState, StackAccess, ThreadCapture};
 pub use process::{attach, MockProcess, Process, ProcessMemory};
+pub use state::{CpuState, ProcessImageIdentity};
 pub use types::address::{AddressDiff, NativeThreadId, RemoteAddress, StructOffset};
 pub use types::error::{Error, ErrorContext, Result};
 pub use types::registers::{Aarch64Regs, CapturedRegs, X86_64Regs};

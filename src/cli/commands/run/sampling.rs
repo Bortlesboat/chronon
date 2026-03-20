@@ -1,0 +1,473 @@
+//! Core sampling loop and progress display.
+//!
+//! Drives the tight collect-sleep-repeat loop that actually gathers stack
+//! samples, handles control-channel commands, and renders a live progress
+//! line on interactive terminals.
+
+use std::fmt;
+use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use colored::Colorize;
+
+use chronon_formats::collectors::Collector;
+
+use crate::cli::output::symbols;
+use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
+use crate::control::{self, ControlChannel, ControlCommand};
+
+use super::lifecycle::ProcessWatch;
+
+/// Timing parameters for the sampling loop.
+pub(super) struct SampleTiming {
+    pub(super) start_time: Instant,
+    pub(super) start_timestamp_us: u64,
+    pub(super) end_duration: Option<Duration>,
+    pub(super) sample_interval: Option<Duration>,
+}
+
+/// Counts from the sampling loop.
+pub(super) struct SampleLoopResult {
+    pub(super) error_count: u64,
+    pub(super) total_attempts: u64,
+    pub(super) stop_via_control: bool,
+}
+
+impl SampleLoopResult {
+    /// Percentage of sampling iterations that returned an error.
+    pub(super) fn error_percentage(&self) -> f64 {
+        if self.total_attempts > 0 {
+            self.error_count as f64 / self.total_attempts as f64 * 100.0
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Borrowed references the sampling loop needs from its caller.
+pub(super) struct SampleLoopContext<'a> {
+    pub(super) timing: &'a SampleTiming,
+    pub(super) running: &'a AtomicBool,
+    pub(super) show_stats: bool,
+    pub(super) control: Option<&'a mut ControlChannel>,
+    pub(super) output_base: &'a str,
+}
+
+/// Progress update interval - update every 100ms for smooth display
+const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
+const STATUS_DOT: &str = "●";
+const ANSI_RESET: &str = "\x1b[0m";
+
+#[derive(Clone, Copy)]
+enum ProgressStyle {
+    BrightBlack,
+    Cyan,
+    BrightCyan,
+    Yellow,
+}
+
+struct DurationDisplay(f64);
+
+impl fmt::Display for DurationDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let clamped = if self.0.is_finite() {
+            self.0.max(0.0)
+        } else {
+            0.0
+        };
+        let total_tenths = Duration::from_secs_f64(clamped).as_millis() / 100;
+        if total_tenths >= 600 {
+            let mins = total_tenths / 600;
+            let rem_tenths = total_tenths % 600;
+            let rem_secs = rem_tenths / 10;
+            let rem_dec = rem_tenths % 10;
+            write!(f, "{mins:02}:{rem_secs:02}.{rem_dec}")
+        } else {
+            let secs_whole = total_tenths / 10;
+            let dec = total_tenths % 10;
+            write!(f, "{secs_whole:02}.{dec}s")
+        }
+    }
+}
+
+struct SampleRateDisplay(f64);
+
+impl fmt::Display for SampleRateDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rate = self.0;
+        if rate >= 1_000_000.0 {
+            write!(f, "{:.1} MHz", rate / 1_000_000.0)
+        } else if rate >= 1_000.0 {
+            write!(f, "{:.1} kHz", rate / 1_000.0)
+        } else {
+            write!(f, "{rate:.0} Hz")
+        }
+    }
+}
+
+fn progress_style_prefix(style: ProgressStyle) -> &'static str {
+    match style {
+        ProgressStyle::BrightBlack => "\x1b[90m",
+        ProgressStyle::Cyan => "\x1b[36m",
+        ProgressStyle::BrightCyan => "\x1b[96m",
+        ProgressStyle::Yellow => "\x1b[33m",
+    }
+}
+
+fn write_progress_fragment<W: Write, T: fmt::Display>(
+    out: &mut W,
+    colorize: bool,
+    style: ProgressStyle,
+    value: T,
+) -> std::io::Result<()> {
+    if colorize {
+        write!(out, "{}{value}{ANSI_RESET}", progress_style_prefix(style))
+    } else {
+        write!(out, "{value}")
+    }
+}
+
+fn write_labeled_segment<W: Write, T: fmt::Display>(
+    out: &mut W,
+    colorize: bool,
+    label: &str,
+    value_style: ProgressStyle,
+    value: T,
+) -> std::io::Result<()> {
+    write!(out, " | ")?;
+    write_progress_fragment(out, colorize, ProgressStyle::BrightBlack, label)?;
+    write!(out, " ")?;
+    write_progress_fragment(out, colorize, value_style, value)
+}
+
+fn animated_status_dot_style(step: usize) -> ProgressStyle {
+    match step % 4 {
+        0 => ProgressStyle::BrightBlack,
+        1 => ProgressStyle::Cyan,
+        2 => ProgressStyle::BrightCyan,
+        _ => ProgressStyle::Cyan,
+    }
+}
+
+fn write_timing_segment<W: Write>(
+    out: &mut W,
+    colorize: bool,
+    timing: &SampleTiming,
+    elapsed: f64,
+) -> std::io::Result<()> {
+    write!(out, "time ")?;
+    write_progress_fragment(out, colorize, ProgressStyle::Cyan, DurationDisplay(elapsed))?;
+
+    if let Some(max_dur) = timing.end_duration {
+        let total_secs = max_dur.as_secs_f64();
+        let remaining = (total_secs - elapsed).max(0.0);
+        write!(out, "/")?;
+        write_progress_fragment(
+            out,
+            colorize,
+            ProgressStyle::Cyan,
+            DurationDisplay(total_secs),
+        )?;
+        write!(out, " eta ")?;
+        write_progress_fragment(
+            out,
+            colorize,
+            ProgressStyle::Yellow,
+            DurationDisplay(remaining),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn handle_control_command(
+    ctl: &mut ControlChannel,
+    cmd: ControlCommand,
+    collector: &mut dyn Collector,
+    output_base: &str,
+    collection_enabled: &mut bool,
+    snapshot_seq: &mut u32,
+) -> bool {
+    match cmd {
+        ControlCommand::Snapshot => {
+            *snapshot_seq += 1;
+            let snap_path = control::snapshot_filename(output_base, *snapshot_seq);
+            eprintln!(
+                "\n{} Snapshot #{} → {}",
+                symbols::BULLET.cyan(),
+                snapshot_seq,
+                snap_path
+            );
+            if let Err(err) = collector.snapshot(&snap_path) {
+                eprintln!("{} Snapshot failed: {err}", "Warning:".yellow().bold());
+                ctl.respond_err(cmd, &err.to_string());
+            } else if !std::path::Path::new(&snap_path).exists() {
+                eprintln!(
+                    "{} Snapshot skipped: no samples collected yet",
+                    "Warning:".yellow().bold()
+                );
+                *snapshot_seq -= 1;
+                ctl.respond_err(cmd, "no samples collected yet");
+            } else {
+                let reply_path = std::fs::canonicalize(&snap_path)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or(snap_path);
+                ctl.respond_ok(cmd, Some(&reply_path));
+            }
+            false
+        }
+        ControlCommand::Enable => {
+            if !*collection_enabled {
+                *collection_enabled = true;
+                eprintln!("\n{} Collection resumed", symbols::BULLET.green());
+            }
+            ctl.respond_ok(cmd, None);
+            false
+        }
+        ControlCommand::Disable => {
+            if *collection_enabled {
+                *collection_enabled = false;
+                eprintln!("\n{} Collection paused", symbols::BULLET.yellow());
+            }
+            ctl.respond_ok(cmd, None);
+            false
+        }
+        ControlCommand::Stop => {
+            tracing::debug!("sample_loop exit: stop via control channel");
+            eprintln!("\n{} Stopped via control channel", symbols::BULLET.cyan());
+            true
+        }
+    }
+}
+
+fn collect_sample_iteration(
+    unwinder: &mut InitializedAnyUnwinder,
+    collector: &mut dyn Collector,
+    current_timestamp_us: u64,
+) -> (Result<(), chronon_process::Error>, u32) {
+    let mut thread_count: u32 = 0;
+    let result = unwinder.for_each_thread_stack(|thread_id, frame_list, status| {
+        thread_count += 1;
+        if !frame_list.is_empty() {
+            collector.collect(thread_id, current_timestamp_us, frame_list, status)?;
+        }
+        Ok(())
+    });
+
+    (result, thread_count)
+}
+
+/// Run the tight sampling loop until the duration elapses, the user
+/// interrupts, the process exits, or a control-channel stop is received.
+///
+/// # Errors
+///
+/// Returns an error message if an exec transition is detected mid-profiling
+/// or if a fatal waitpid/control error occurs.
+pub(super) fn sample_loop(
+    unwinder: &mut InitializedAnyUnwinder,
+    collector: &mut dyn Collector,
+    mut ctx: SampleLoopContext<'_>,
+) -> Result<SampleLoopResult, String> {
+    let mut error_count: u64 = 0;
+    let mut total_attempts: u64 = 0;
+    let mut last_sample = Instant::now();
+    let mut last_progress_update = Instant::now();
+    let mut progress_tick: usize = 0;
+    let mut last_thread_count: u32 = 0;
+    let mut snapshot_seq: u32 = 0;
+    let mut collection_enabled = true;
+    let mut stop_via_control = false;
+    let interactive = std::io::stdout().is_terminal();
+    let mut process_watch = ProcessWatch::new(unwinder.pid());
+
+    loop {
+        if let Some(max_dur) = ctx.timing.end_duration {
+            if ctx.timing.start_time.elapsed() >= max_dur {
+                tracing::debug!("sample_loop exit: duration limit reached");
+                break;
+            }
+        }
+
+        if !ctx.running.load(Ordering::SeqCst) {
+            tracing::debug!("sample_loop exit: user interrupted");
+            println!("\n{} Interrupted by user", symbols::BULLET.yellow());
+            break;
+        }
+
+        if let Some(ref mut ctl) = ctx.control {
+            if let Some(cmd) = ctl.try_recv() {
+                if handle_control_command(
+                    ctl,
+                    cmd,
+                    collector,
+                    ctx.output_base,
+                    &mut collection_enabled,
+                    &mut snapshot_seq,
+                ) {
+                    stop_via_control = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some(interval) = ctx.timing.sample_interval {
+            let elapsed = last_sample.elapsed();
+            if let Some(sleep_for) = interval.checked_sub(elapsed) {
+                std::thread::sleep(sleep_for);
+            }
+            last_sample = Instant::now();
+        }
+
+        process_watch.check_exec_transition()?;
+
+        if !collection_enabled {
+            continue;
+        }
+
+        let elapsed_us =
+            u64::try_from(ctx.timing.start_time.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let current_timestamp_us = ctx.timing.start_timestamp_us.saturating_add(elapsed_us);
+
+        let _span = tracing::debug_span!("sample", n = collector.sample_count()).entered();
+
+        let (result, thread_count) =
+            collect_sample_iteration(unwinder, collector, current_timestamp_us);
+        total_attempts += 1;
+        if thread_count > 0 {
+            last_thread_count = thread_count;
+        }
+
+        if process_watch.should_stop_after_sample_attempt(&result, thread_count, &mut error_count) {
+            break;
+        }
+
+        if interactive && last_progress_update.elapsed() >= PROGRESS_UPDATE_INTERVAL {
+            last_progress_update = Instant::now();
+            maybe_print_progress(
+                unwinder,
+                ctx.timing,
+                collector.sample_count(),
+                &SampleLoopResult {
+                    error_count,
+                    total_attempts,
+                    stop_via_control: false,
+                },
+                last_thread_count,
+                ctx.show_stats,
+                progress_tick,
+            );
+            progress_tick = progress_tick.wrapping_add(1);
+        }
+    }
+
+    Ok(SampleLoopResult {
+        error_count,
+        total_attempts,
+        stop_via_control,
+    })
+}
+
+fn maybe_print_progress(
+    unwinder: &InitializedAnyUnwinder,
+    timing: &SampleTiming,
+    sample_count: u64,
+    loop_stats: &SampleLoopResult,
+    thread_count: u32,
+    show_stats: bool,
+    progress_tick: usize,
+) {
+    let elapsed = timing.start_time.elapsed().as_secs_f64();
+    let elapsed_safe = elapsed.max(0.001);
+    let collected_rate = loop_stats.total_attempts as f64 / elapsed_safe;
+    let colorize = colored::control::SHOULD_COLORIZE.should_colorize();
+    let mut stdout = std::io::stdout().lock();
+
+    // Common preamble: clear line, status dot, timing, sample count.
+    let _ = write!(stdout, "\r\x1b[2K");
+    let _ = write_progress_fragment(
+        &mut stdout,
+        colorize,
+        animated_status_dot_style(progress_tick),
+        STATUS_DOT,
+    );
+    let _ = write!(stdout, " ");
+    let _ = write_timing_segment(&mut stdout, colorize, timing, elapsed);
+    let _ = write_labeled_segment(
+        &mut stdout,
+        colorize,
+        "samples",
+        ProgressStyle::Cyan,
+        sample_count,
+    );
+
+    if show_stats {
+        let error_pct = loop_stats.error_percentage();
+        let merge_errors = unwinder
+            .get_stats()
+            .ok()
+            .map(|stats| {
+                stats
+                    .error_stats
+                    .get(chronon::stats::SampleErrorKind::MergeTooManyPythonFrames)
+                    + stats
+                        .error_stats
+                        .get(chronon::stats::SampleErrorKind::MergeTooFewPythonFrames)
+            })
+            .unwrap_or(0);
+
+        let _ = write_labeled_segment(
+            &mut stdout,
+            colorize,
+            "iterations",
+            ProgressStyle::Cyan,
+            loop_stats.total_attempts,
+        );
+        let _ = write!(stdout, " @ ");
+        let _ = write_progress_fragment(
+            &mut stdout,
+            colorize,
+            ProgressStyle::Cyan,
+            SampleRateDisplay(collected_rate),
+        );
+
+        if thread_count > 0 {
+            let _ = write_labeled_segment(
+                &mut stdout,
+                colorize,
+                "threads",
+                ProgressStyle::Cyan,
+                thread_count,
+            );
+        }
+
+        let _ = write_labeled_segment(
+            &mut stdout,
+            colorize,
+            "errors",
+            ProgressStyle::Yellow,
+            loop_stats.error_count,
+        );
+        let _ = write!(stdout, " ({error_pct:.1}%)");
+
+        if merge_errors > 0 {
+            let _ = write_labeled_segment(
+                &mut stdout,
+                colorize,
+                "failed merges",
+                ProgressStyle::Yellow,
+                merge_errors,
+            );
+        }
+    } else {
+        let _ = write!(stdout, " @ ");
+        let _ = write_progress_fragment(
+            &mut stdout,
+            colorize,
+            ProgressStyle::Cyan,
+            SampleRateDisplay(collected_rate),
+        );
+    }
+    let _ = stdout.flush();
+}

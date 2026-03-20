@@ -148,6 +148,18 @@ pub(super) fn binary_has_python_marker(path: &Path) -> bool {
     chronon_process::startup::macos::file_is_python_binary(path)
 }
 
+pub(super) fn validate_native_only_mode(opts: &RunOptions) -> Result<(), String> {
+    if opts.profiling.native_only && opts.mode.requires_python() {
+        return Err(format!(
+            "--native-only cannot be used with --mode {}. \
+             GIL and exception modes require a Python process.",
+            opts.mode.name()
+        ));
+    }
+
+    Ok(())
+}
+
 /// Sample rate parser for CLI input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SampleRate(u64);

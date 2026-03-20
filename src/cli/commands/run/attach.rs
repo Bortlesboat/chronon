@@ -1,48 +1,46 @@
+//! Attach-to-running-process path for the `run` command.
+//!
+//! Handles `chronon run --pid <PID>`: detects whether the target is Python,
+//! creates the appropriate unwinder, and enters the profiling loop.
+
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use colored::Colorize;
 
-use chronon::ThreadSelection;
+use chronon::{ProfilingMode, ThreadSelection};
 
 use crate::cli::output::{fatal, fatal_error, symbols};
-use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, UninitUnwinder};
+use crate::cli::unwinder::{AnyUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 
-use super::{config, run_profiling_session, RunConfig};
+use super::config::{create_unwinder_config, get_profiling_mode, validate_native_only_mode};
+use super::lifecycle::ensure_exception_detection_supported;
+use super::session::{print_profiling_banner, run_profiling_session, ProfilingSession};
+use super::RunConfig;
 
+/// Attach to a running process and profile it.
+///
+/// Detects whether the target is Python, falls back to native-only when
+/// appropriate, and runs the profiling session until interrupted or the
+/// duration elapses.
 pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
-    let mode = config::get_profiling_mode(&config.format, &config.opts);
+    let mode = get_profiling_mode(&config.format, &config.opts);
 
     if config.opts.profiling.native_only {
-        if config.opts.mode.requires_python() {
-            fatal(format!(
-                "--native-only cannot be used with --mode {}. \
-                 GIL and exception modes require a Python process.",
-                config.opts.mode.name()
-            ));
+        if let Err(err) = validate_native_only_mode(&config.opts) {
+            fatal(err);
         }
 
         #[cfg(feature = "native")]
         {
-            println!(
-                "{} Attaching to process {} (native-only mode)...",
-                symbols::BULLET.cyan(),
-                pid.to_string().yellow().bold()
+            let mut unwinder = attach_native_unwinder(
+                pid,
+                mode,
+                "native-only mode",
+                "Successfully attached (native-only mode)!",
             );
 
-            let unwinder = AnyUnwinder::create_native_only(pid, mode)
-                .unwrap_or_else(|err| fatal_error("Failed to create native unwinder", err));
-            let mut unwinder = unwinder
-                .init(ThreadSelection::AllThreads)
-                .unwrap_or_else(|err| fatal_error("Failed to initialize native unwinder", err));
-
-            println!(
-                "{} {}",
-                symbols::BULLET.green(),
-                "Successfully attached (native-only mode)!".green().bold()
-            );
-
-            return run_profiling_session(pid, target_rate, running, config, &mut unwinder);
+            return run_attached_session(pid, target_rate, running, config, &mut unwinder);
         }
 
         #[cfg(not(feature = "native"))]
@@ -79,25 +77,14 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
                 pid
             );
 
-            println!(
-                "{} Attaching to process {} (native mode)...",
-                symbols::BULLET.cyan(),
-                pid.to_string().yellow().bold()
+            let mut unwinder = attach_native_unwinder(
+                pid,
+                mode,
+                "native mode",
+                "Successfully attached (native-only mode)!",
             );
 
-            let unwinder = AnyUnwinder::create_native_only(pid, mode)
-                .unwrap_or_else(|err| fatal_error("Failed to create native unwinder", err));
-            let mut unwinder = unwinder
-                .init(ThreadSelection::AllThreads)
-                .unwrap_or_else(|err| fatal_error("Failed to initialize native unwinder", err));
-
-            println!(
-                "{} {}",
-                symbols::BULLET.green(),
-                "Successfully attached (native-only mode)!".green().bold()
-            );
-
-            return run_profiling_session(pid, target_rate, running, config, &mut unwinder);
+            return run_attached_session(pid, target_rate, running, config, &mut unwinder);
         }
 
         #[cfg(not(feature = "native"))]
@@ -113,20 +100,15 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
         pid.to_string().yellow().bold()
     );
 
-    let unwinder_config = config::create_unwinder_config(mode, &config.opts);
-
+    let unwinder_config = create_unwinder_config(mode, &config.opts);
     let unwinder = AnyUnwinder::create(pid, config.opts.profiling.native, unwinder_config)
         .unwrap_or_else(|err| fatal_error("Failed to create unwinder", err));
     let mut unwinder = unwinder
         .init(ThreadSelection::AllThreads)
         .unwrap_or_else(|err| fatal_error("Failed to initialize unwinder", err));
 
-    if config.opts.mode.requires_exception_detection() && !unwinder.supports_exception_detection() {
-        fatal(
-            "Exception profiling mode requires Python 3.15 or later.\n\
-             The target process does not support exception detection."
-                .to_string(),
-        );
+    if let Err(err) = ensure_exception_detection_supported(&config.opts.mode, &unwinder) {
+        fatal(err);
     }
 
     println!(
@@ -135,5 +117,47 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
         "Successfully attached!".green().bold()
     );
 
-    run_profiling_session(pid, target_rate, running, config, &mut unwinder);
+    run_attached_session(pid, target_rate, running, config, &mut unwinder);
+}
+
+fn run_attached_session(
+    pid: i32,
+    target_rate: u64,
+    running: Arc<AtomicBool>,
+    config: &RunConfig,
+    unwinder: &mut InitializedAnyUnwinder,
+) {
+    print_profiling_banner(config.duration, target_rate);
+    let session = ProfilingSession::new(pid, target_rate, running, config);
+    if let Err(err) = run_profiling_session(unwinder, &session) {
+        fatal(format!("Profiling failed: {err}"));
+    }
+}
+
+#[cfg(feature = "native")]
+fn attach_native_unwinder(
+    pid: i32,
+    mode: ProfilingMode,
+    attach_mode: &str,
+    success_message: &str,
+) -> InitializedAnyUnwinder {
+    println!(
+        "{} Attaching to process {} ({attach_mode})...",
+        symbols::BULLET.cyan(),
+        pid.to_string().yellow().bold()
+    );
+
+    let unwinder = AnyUnwinder::create_native_only(pid, mode)
+        .unwrap_or_else(|err| fatal_error("Failed to create native unwinder", err));
+    let unwinder = unwinder
+        .init(ThreadSelection::AllThreads)
+        .unwrap_or_else(|err| fatal_error("Failed to initialize native unwinder", err));
+
+    println!(
+        "{} {}",
+        symbols::BULLET.green(),
+        success_message.green().bold()
+    );
+
+    unwinder
 }
