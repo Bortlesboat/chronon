@@ -5,7 +5,7 @@
 //! `PyRuntime` section before spawning.
 
 use std::io::{IsTerminal, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -14,11 +14,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use colored::Colorize;
 
 use chronon::stats::{ErrorStatsFormatter, SampleErrorKind};
-use chronon::ThreadSelection;
 use chronon_formats::output::format_sample_rate;
 
-use crate::cli::output::{fatal, fatal_error, symbols, warn};
-use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder, UninitUnwinder};
+use crate::cli::output::{fatal, symbols, warn};
+use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::cli::{collector_factory, OutputFormat, ProfileMode};
 use chronon_formats::collectors::Collector;
 
@@ -27,6 +26,7 @@ use crate::subprocess_tracker;
 
 mod attach;
 mod config;
+mod spawn;
 
 pub use config::{RunConfig, RunOptions};
 
@@ -126,7 +126,7 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
     if let Some(target_pid) = pid {
         attach::run_attach(target_pid, target_rate, running, config);
     } else {
-        run_spawn(command, target_rate, running, config);
+        spawn::run_spawn(command, target_rate, running, config);
     }
 }
 
@@ -217,244 +217,6 @@ fn run_profiling_session(
     };
 
     let result = run_profiling_loop(unwinder, &session);
-
-    drop(tracker_handle);
-
-    if let Err(e) = result {
-        fatal(format!("Profiling failed: {e}"));
-    }
-}
-
-fn run_spawn(command: &[String], target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
-    let executable = command[0].clone();
-    let args = command[1..].to_vec();
-
-    // --native-only: reject Python-specific modes early
-    if config.opts.profiling.native_only && config.opts.mode.requires_python() {
-        fatal(format!(
-            "--native-only cannot be used with --mode {}. \
-             GIL and exception modes require a Python process.",
-            config.opts.mode.name()
-        ));
-    }
-
-    // Best-effort static hint (used only to choose the first probing strategy).
-    // Final decision is made by probing the live process after spawn, which
-    // supports wrapper executables (pyenv/asdf shims, scripts, launchers).
-    let python_hint = if config.opts.profiling.native_only {
-        false
-    } else {
-        config::resolve_executable(&executable)
-            .is_some_and(|path| config::binary_has_python_marker(&path))
-    };
-
-    let display_cmd = if args.is_empty() {
-        executable.clone()
-    } else {
-        format!("{} {}", executable, args.join(" "))
-    };
-
-    println!(
-        "{} Running: {}",
-        symbols::BULLET.cyan(),
-        display_cmd.yellow().bold()
-    );
-
-    let mut child = Command::new(&executable)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap_or_else(|e| fatal(format!("Failed to spawn '{executable}': {e}")));
-    let pid = child.id() as i32;
-
-    println!(
-        "{} Attaching to process {}...",
-        symbols::BULLET.cyan(),
-        pid.to_string().yellow().bold()
-    );
-
-    let mode = config::get_profiling_mode(&config.format, &config.opts);
-    let unwinder_config = config::create_unwinder_config(mode, &config.opts);
-
-    let uninit_unwinder = if config.opts.profiling.native_only {
-        #[cfg(feature = "native")]
-        {
-            // Brief wait for the process to finish loading
-            std::thread::sleep(Duration::from_millis(50));
-            check_early_exit(&mut child, "immediately");
-
-            match AnyUnwinder::create_native_only(pid, mode) {
-                Ok(u) => u,
-                Err(e) => {
-                    kill_child(&mut child);
-                    fatal_error("Failed to create native unwinder", e);
-                }
-            }
-        }
-
-        #[cfg(not(feature = "native"))]
-        {
-            kill_child(&mut child);
-            fatal(
-                "--native-only requires the `native` feature. \
-                 Rebuild with the `native` feature enabled."
-                    .to_string(),
-            );
-        }
-    } else {
-        // Probe the live process for Python runtime readiness. Use a long
-        // timeout for likely-Python binaries and a short timeout for likely
-        // native binaries to avoid long delays on obvious non-Python targets.
-        let probe_timeout = if python_hint {
-            PYTHON_INIT_TIMEOUT
-        } else {
-            NON_PYTHON_INIT_TIMEOUT
-        };
-        let deadline = Instant::now() + probe_timeout;
-        let mut last_python_err = None;
-        let mut python_unwinder = None;
-
-        while Instant::now() < deadline {
-            check_early_exit(&mut child, "during startup");
-
-            match AnyUnwinder::create(pid, config.opts.profiling.native, unwinder_config) {
-                Ok(u) => {
-                    python_unwinder = Some(u);
-                    break;
-                }
-                Err(e) => {
-                    last_python_err = Some(e);
-                    std::thread::sleep(PYTHON_INIT_POLL_INTERVAL);
-                }
-            }
-        }
-
-        if let Some(u) = python_unwinder {
-            u
-        } else {
-            if config.opts.mode.requires_python() {
-                kill_child(&mut child);
-                let msg = if python_hint {
-                    format!(
-                        "Command '{}' does not appear to start a Python process. \
-                         --mode {} requires a Python process.",
-                        executable,
-                        config.opts.mode.name()
-                    )
-                } else {
-                    format!(
-                        "Command '{}' is not a Python process. \
-                         --mode {} requires a Python process.",
-                        executable,
-                        config.opts.mode.name()
-                    )
-                };
-                if let Some(e) = last_python_err {
-                    fatal_error(&msg, e);
-                }
-                fatal(msg);
-            }
-
-            if !config.opts.profiling.native {
-                kill_child(&mut child);
-                let msg = if python_hint {
-                    format!(
-                        "Command '{executable}' did not expose Python runtime debug offsets. \
-                         Use --native to profile native processes, or --native-only to skip Python probing."
-                    )
-                } else {
-                    format!(
-                        "Command '{executable}' is not a Python process. \
-                         Use --native to profile native processes, or --native-only to skip Python detection entirely."
-                    )
-                };
-                fatal(msg);
-            }
-
-            #[cfg(feature = "native")]
-            {
-                let fallback_msg = if python_hint {
-                    "Python runtime was not discovered in time. Falling back to native-only profiling."
-                } else {
-                    "Target does not appear to be Python. Falling back to native-only profiling."
-                };
-                eprintln!("{} {fallback_msg}", "Warning:".yellow().bold());
-
-                match AnyUnwinder::create_native_only(pid, mode) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        kill_child(&mut child);
-                        fatal_error("Failed to create native unwinder", e);
-                    }
-                }
-            }
-
-            #[cfg(not(feature = "native"))]
-            {
-                kill_child(&mut child);
-                let native_feature_msg = if python_hint {
-                    format!(
-                        "Command '{executable}' did not expose Python runtime debug offsets. \
-                         Build with the `native` feature to profile non-Python binaries."
-                    )
-                } else {
-                    format!(
-                        "Command '{executable}' is not a Python process. \
-                         Build with the `native` feature to profile non-Python binaries."
-                    )
-                };
-                fatal(native_feature_msg);
-            }
-        }
-    };
-
-    let mut unwinder = match uninit_unwinder.init(ThreadSelection::AllThreads) {
-        Ok(u) => u,
-        Err(e) => {
-            kill_child(&mut child);
-            fatal_error("Failed to initialize unwinder", e);
-        }
-    };
-
-    // Validate exception mode is supported (requires Python 3.15+)
-    if config.opts.mode.requires_exception_detection() && !unwinder.supports_exception_detection() {
-        kill_child(&mut child);
-        fatal(
-            "Exception profiling mode requires Python 3.15 or later.\n\
-             The target process does not support exception detection."
-                .to_string(),
-        );
-    }
-
-    println!(
-        "{} {}",
-        symbols::BULLET.green(),
-        "Profiling (Ctrl-C to stop)...".green().bold()
-    );
-
-    let tracker_handle = if config.subprocesses {
-        start_subprocess_tracker(pid, running.clone(), config)
-    } else {
-        None
-    };
-
-    let session = ProfilingSession {
-        pid,
-        target_rate,
-        running,
-        config,
-    };
-
-    let result = run_profiling_loop(&mut unwinder, &session);
-
-    // Detach ptrace before reaping. Dropping the unwinder triggers
-    // ProcessController::drop → detach_all(), which cleans up ptrace state
-    // including exit events from threads that die during detach.
-    drop(unwinder);
-
-    kill_child(&mut child);
 
     drop(tracker_handle);
 
