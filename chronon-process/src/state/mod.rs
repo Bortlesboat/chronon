@@ -85,7 +85,11 @@ pub fn process_image_identity(pid: i32) -> Option<ProcessImageIdentity> {
 /// Return `true` if the two identities indicate an `exec` transition.
 ///
 /// Compares executable paths and, when both markers are present, checks
-/// whether the marker value changed.
+/// whether the marker value changed. When one marker is `Some` and the
+/// other is `None` (e.g. a transient procfs read failure), this returns
+/// `false` rather than reporting a change. This is the defensively correct
+/// choice for a profiler: a false exec detection terminates the session,
+/// so we only fire when we have positive evidence that the image changed.
 #[must_use]
 pub fn process_image_changed(
     initial: &ProcessImageIdentity,
