@@ -96,6 +96,11 @@ impl SpawnTraceSessionImpl {
                 )))
             }
             Ok(WaitStatus::Stopped(_, signal)) => {
+                // Suppress SIGSTOP/SIGTSTP during startup tracing to prevent
+                // re-stop loops: forwarding these would immediately re-stop the
+                // tracee, causing a busy loop until the probe deadline expires.
+                // The target receives these signals normally after ptrace
+                // detachment. See macos.rs for the matching macOS behavior.
                 let forward = match signal {
                     Signal::SIGSTOP | Signal::SIGTSTP | Signal::SIGTRAP => None,
                     other => Some(other),
@@ -179,24 +184,38 @@ fn detach_tracee_best_effort(pid: Pid, detach_stop_timeout: Duration) {
             tracing::trace!(pid = pid.as_raw(), "linux startup detach succeeded");
             return;
         }
-        Err(err) if is_benign_detach_error(err) => {
+        Err(err @ nix::errno::Errno::ECHILD) => {
             tracing::trace!(pid = pid.as_raw(), error = %err, "linux startup detach skipped due to benign error");
             return;
+        }
+        Err(nix::errno::Errno::ESRCH) => {
+            // For ptrace operations on Linux, ESRCH is ambiguous: the tracee
+            // may be gone, or it may still be alive but not currently in a
+            // ptrace-stop. Force a stop and retry the detach so we do not
+            // leave the startup tracing relationship active.
+            tracing::trace!(
+                pid = pid.as_raw(),
+                "linux startup initial detach returned ESRCH; retrying after forcing a stop"
+            );
         }
         Err(err) => {
             tracing::trace!(pid = pid.as_raw(), error = %err, "linux startup initial detach failed; retrying after stop");
         }
     }
     if let Err(err) = stop_tracee_for_cleanup(pid, Instant::now() + detach_stop_timeout) {
-        tracing::warn!(
-            "startup detach cleanup stop failed for pid {}: {}",
-            pid,
-            err
+        // This is often benign: the process may have exited between the
+        // initial detach attempt and the forced stop.
+        tracing::trace!(
+            pid = pid.as_raw(),
+            error = %err,
+            "linux startup detach cleanup stop failed (may be benign if process exited)"
         );
     }
     if let Err(err) = ptrace::detach(pid, Some(Signal::SIGCONT)) {
         if !is_benign_detach_error(err) {
-            tracing::warn!("startup detach fallback failed for pid {}: {}", pid, err);
+            // Log at trace level since the preceding stop already failed,
+            // making this second detach failure expected and noisy at warn.
+            tracing::trace!("startup detach fallback failed for pid {}: {}", pid, err);
         }
     }
 }

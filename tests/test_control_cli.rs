@@ -2,22 +2,23 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use scopeguard::guard;
 use tempfile::TempDir;
 
 use chronon_formats::collectors::binary_format::header::{FOOTER_SIZE, HEADER_SIZE};
 use chronon_formats::collectors::binary_format::{MAGIC, VERSION};
+use chronon_formats::output::snapshot_filename;
 
-use common::{chronon_binary_path, setup_python_with_socket};
-
-const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
+use common::{
+    chronon_binary_path, read_line_with_timeout, setup_python_with_socket, ChildWaitTimeout,
+    CONTROL_POLL_INTERVAL, CONTROL_WAIT_TIMEOUT,
+};
 
 fn spawn_chronon_with_control(
     pid: i32,
@@ -45,18 +46,6 @@ fn spawn_chronon_with_control(
         .expect("spawn chronon")
 }
 
-fn wait_for_path(path: &Path) {
-    let start = Instant::now();
-    while !path.exists() {
-        assert!(
-            start.elapsed() < WAIT_TIMEOUT,
-            "Timed out waiting for path: {}",
-            path.display()
-        );
-        std::thread::sleep(POLL_INTERVAL);
-    }
-}
-
 #[test]
 fn test_control_fifo_stop_ends_run_early() {
     let (fixture, _stream) = setup_python_with_socket(30);
@@ -77,21 +66,39 @@ fn test_control_fifo_stop_ends_run_early() {
         },
     );
 
-    wait_for_path(&control);
+    common::wait_for_path(&control, CONTROL_WAIT_TIMEOUT, "control path");
 
     let mut fifo = std::fs::OpenOptions::new()
         .write(true)
         .open(&control)
         .expect("open fifo");
+    let snapshot_path = PathBuf::from(snapshot_filename(
+        output.to_str().expect("utf8 output path"),
+        1,
+    ));
+    let snapshot_start = Instant::now();
+    while !snapshot_path.exists() {
+        fifo.write_all(b"snapshot\n").expect("write snapshot");
+        fifo.flush().expect("flush snapshot");
+        assert!(
+            snapshot_start.elapsed() < CONTROL_WAIT_TIMEOUT,
+            "timed out waiting for FIFO snapshot output {}",
+            snapshot_path.display()
+        );
+        std::thread::sleep(CONTROL_POLL_INTERVAL);
+    }
+    validate_format("stackcollapse", &snapshot_path);
+
     fifo.write_all(b"stop\n").expect("write stop");
     fifo.flush().expect("flush stop");
 
     let status = chronon
-        .wait_timeout(WAIT_TIMEOUT)
+        .wait_timeout(CONTROL_WAIT_TIMEOUT)
         .expect("wait timeout check")
         .expect("chronon did not exit after stop");
     assert!(status.success(), "chronon failed with status {status}");
     assert!(output.exists(), "expected output file {}", output.display());
+    validate_format("stackcollapse", &output);
 }
 
 /// Read a file as text, panicking with a format-tagged message on failure.
@@ -209,11 +216,11 @@ fn run_snapshot_test(format: &str, output_filename: &str) {
         },
     );
 
-    wait_for_path(&control);
+    common::wait_for_path(&control, CONTROL_WAIT_TIMEOUT, "control path");
 
     let mut stream = UnixStream::connect(&control).expect("connect unix control");
     stream
-        .set_read_timeout(Some(WAIT_TIMEOUT))
+        .set_read_timeout(Some(CONTROL_POLL_INTERVAL))
         .expect("set read timeout");
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
 
@@ -224,10 +231,13 @@ fn run_snapshot_test(format: &str, output_filename: &str) {
         stream.write_all(b"snapshot\n").expect("write snapshot");
         stream.flush().expect("flush snapshot");
 
-        snapshot_reply.clear();
-        reader
-            .read_line(&mut snapshot_reply)
-            .expect("read snapshot reply");
+        let remaining = CONTROL_WAIT_TIMEOUT.saturating_sub(snapshot_start.elapsed());
+        read_line_with_timeout(
+            &mut reader,
+            &mut snapshot_reply,
+            remaining,
+            &format!("[{format}] snapshot reply"),
+        );
 
         if snapshot_reply.starts_with("ok snapshot ") {
             break;
@@ -237,10 +247,10 @@ fn run_snapshot_test(format: &str, output_filename: &str) {
             "[{format}] unexpected snapshot reply: {snapshot_reply:?}"
         );
         assert!(
-            snapshot_start.elapsed() < WAIT_TIMEOUT,
+            snapshot_start.elapsed() < CONTROL_WAIT_TIMEOUT,
             "[{format}] timed out waiting for samples before snapshot"
         );
-        std::thread::sleep(POLL_INTERVAL);
+        std::thread::sleep(CONTROL_POLL_INTERVAL);
     }
     let snapshot_path = PathBuf::from(
         snapshot_reply
@@ -267,11 +277,16 @@ fn run_snapshot_test(format: &str, output_filename: &str) {
     stream.flush().expect("flush stop");
 
     let mut stop_reply = String::new();
-    reader.read_line(&mut stop_reply).expect("read stop reply");
+    read_line_with_timeout(
+        &mut reader,
+        &mut stop_reply,
+        CONTROL_WAIT_TIMEOUT,
+        &format!("[{format}] stop reply"),
+    );
     assert_eq!(stop_reply, "ok stop\n");
 
     let status = chronon
-        .wait_timeout(WAIT_TIMEOUT)
+        .wait_timeout(CONTROL_WAIT_TIMEOUT)
         .expect("wait timeout check")
         .expect("chronon did not exit after stop");
     assert!(
@@ -309,29 +324,4 @@ fn test_control_snapshot_chrometrace() {
 #[test]
 fn test_control_snapshot_binary() {
     run_snapshot_test("binary", "profile.bin");
-}
-
-trait ChildWaitTimeout {
-    fn wait_timeout(
-        &mut self,
-        timeout: Duration,
-    ) -> std::io::Result<Option<std::process::ExitStatus>>;
-}
-
-impl ChildWaitTimeout for std::process::Child {
-    fn wait_timeout(
-        &mut self,
-        timeout: Duration,
-    ) -> std::io::Result<Option<std::process::ExitStatus>> {
-        let start = Instant::now();
-        loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(Some(status));
-            }
-            if start.elapsed() >= timeout {
-                return Ok(None);
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
-    }
 }

@@ -18,7 +18,7 @@ use crate::cli::unwinder::{AnyUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 
 use super::config::{
     binary_has_python_marker, create_unwinder_config, get_profiling_mode, resolve_executable,
-    validate_native_only_mode,
+    should_use_traced_spawn_startup, validate_native_only_mode,
 };
 use super::lifecycle::{
     check_early_exit, ensure_exception_detection_supported, kill_child, start_subprocess_tracker,
@@ -46,7 +46,7 @@ impl SpawnRequest {
         } else {
             resolve_executable(&executable).is_some_and(|path| binary_has_python_marker(&path))
         };
-
+        let use_traced_startup = should_use_traced_spawn_startup(&config.opts);
 
         Self {
             executable,

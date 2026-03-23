@@ -23,7 +23,7 @@ const STARTUP_PROBE_TIMEOUT_PYTHON_HINT: Duration = Duration::from_secs(30);
 /// Startup probing timeout for non-Python-hint targets.
 const STARTUP_PROBE_TIMEOUT_NON_PYTHON_HINT: Duration = Duration::from_secs(2);
 /// Interval between unwinder-creation attempts during startup probing.
-const STARTUP_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+const STARTUP_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 /// How long to wait for the child's initial `PTRACE_TRACEME` stop.
 pub(super) const INITIAL_TRACEME_ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long to wait for a ptrace-stop when forcing one during detach cleanup.

@@ -11,6 +11,85 @@ pub use chronon_binary_path::chronon_binary_path;
 const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[allow(dead_code)]
+pub const CONTROL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+pub trait ChildWaitTimeout {
+    fn wait_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>>;
+}
+
+impl ChildWaitTimeout for std::process::Child {
+    fn wait_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(Some(status));
+            }
+            if start.elapsed() >= timeout {
+                return Ok(None);
+            }
+            std::thread::sleep(CONTROL_POLL_INTERVAL);
+        }
+    }
+}
+
+/// Read a complete line from a buffered reader, retrying on `WouldBlock`/`TimedOut`
+/// until `timeout` elapses. Panics with `context` on timeout or unexpected I/O error.
+///
+/// The socket's own read timeout should be set shorter than `timeout` so that
+/// `read_line` returns `WouldBlock`/`TimedOut` periodically, giving us a chance
+/// to check the wall-clock deadline.
+pub fn read_line_with_timeout<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    timeout: Duration,
+    context: &str,
+) {
+    let start = std::time::Instant::now();
+    buf.clear();
+    loop {
+        match reader.read_line(buf) {
+            Ok(0) => {
+                // EOF: the other end closed the connection.
+                panic!("{context}: unexpected EOF while waiting for reply");
+            }
+            Ok(_) => return,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if start.elapsed() >= timeout {
+                    panic!("{context}: timed out waiting for reply: {err}");
+                }
+            }
+            Err(err) => panic!("{context}: failed to read reply: {err}"),
+        }
+        buf.clear();
+        std::thread::sleep(CONTROL_POLL_INTERVAL);
+    }
+}
+
+pub fn wait_for_path(path: &std::path::Path, timeout: Duration, context: &str) {
+    let start = std::time::Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < timeout,
+            "{context}: timed out waiting for path {}",
+            path.display()
+        );
+        std::thread::sleep(CONTROL_POLL_INTERVAL);
+    }
+}
+
 pub fn python_path() -> String {
     std::env::var("CHRONON_TEST_PYTHON").expect(
         "CHRONON_TEST_PYTHON environment variable must be set to Python 3.12+ interpreter path",

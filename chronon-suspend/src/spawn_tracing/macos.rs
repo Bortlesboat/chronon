@@ -26,7 +26,7 @@ pub(super) struct SpawnTraceSessionImpl {
 
 impl SpawnTraceSessionImpl {
     /// Wait for the child's initial trace stop and register a kqueue
-    /// `EVFILT_PROC` watcher for `NOTE_EXEC` and `NOTE_EXIT` events.
+    /// `EVFILT_PROC` watcher for `NOTE_EXEC` events.
     ///
     /// # Errors
     ///
@@ -76,8 +76,14 @@ impl SpawnTraceSessionImpl {
             Some(WaitPidFlag::WNOHANG | WaitPidFlag::WUNTRACED),
         ) {
             Ok(WaitStatus::Stopped(_, signal)) => {
+                // Suppress SIGSTOP/SIGTSTP during startup tracing to prevent
+                // re-stop loops: forwarding SIGSTOP causes an immediate
+                // re-stop, and the next waitpid sees another Stopped(SIGSTOP),
+                // looping until the probe deadline expires. This matches the
+                // Linux behavior in linux.rs. The target will receive these
+                // signals normally after ptrace detachment.
                 let resume_signal = match signal {
-                    Signal::SIGTRAP => None,
+                    Signal::SIGTRAP | Signal::SIGSTOP | Signal::SIGTSTP => None,
                     other => Some(other),
                 };
                 tracing::trace!(
@@ -177,6 +183,10 @@ pub(super) fn prepare_command_for_traced_startup(command: &mut Command) {
     }
 }
 
+/// Buffer for kevent results; one pid with one filter flag means at most
+/// one event per poll, so 4 is comfortably generous.
+const KEVENT_POLL_BUF_SIZE: usize = 4;
+
 struct ProcessEventWaiter {
     kqueue: Kqueue,
 }
@@ -195,7 +205,7 @@ impl ProcessEventWaiter {
             pid.as_raw() as usize,
             EventFilter::EVFILT_PROC,
             EventFlag::EV_ADD | EventFlag::EV_ENABLE | EventFlag::EV_CLEAR,
-            FilterFlag::NOTE_EXEC | FilterFlag::NOTE_EXIT,
+            FilterFlag::NOTE_EXEC,
             0,
             0,
         )];
@@ -218,7 +228,7 @@ impl ProcessEventWaiter {
             FilterFlag::empty(),
             0,
             0,
-        ); 4];
+        ); KEVENT_POLL_BUF_SIZE];
         let count = self
             .kqueue
             .kevent(&[], &mut events, Some(timeout))

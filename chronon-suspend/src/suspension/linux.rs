@@ -246,10 +246,14 @@ impl ProcessController {
                         self.pid,
                     )));
                 }
+                // EPERM here commonly means either ptrace policy blocked the
+                // attach, or another tracer is still attached to the target.
                 return Err(Error::PermissionDenied(format!(
                     "ptrace seize failed for tid {tid} in pid {} (EPERM). \
-                     Check /proc/sys/kernel/yama/ptrace_scope or run with \
-                     elevated privileges (sudo / CAP_SYS_PTRACE)",
+                     The target may already be traced, or the kernel may be \
+                     denying ptrace access.\nCheck /proc/sys/kernel/yama/ptrace_scope, \
+                     CAP_SYS_PTRACE / sudo, and whether another tracer is still \
+                     attached.",
                     self.pid,
                 )));
             }

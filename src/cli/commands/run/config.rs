@@ -151,6 +151,15 @@ pub(super) fn resolve_executable(name: &str) -> Option<std::path::PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Decide whether to use ptrace-based startup tracing for a spawned target.
+///
+/// Traced startup is used for every spawned run except `--native-only`, which
+/// skips Python probing entirely.
+pub(super) fn should_use_traced_spawn_startup(opts: &RunOptions) -> bool {
+    !opts.profiling.native_only
+}
+
+
 /// Validate that `--native-only` is not combined with a Python-only profiling mode.
 ///
 /// # Errors
@@ -262,7 +271,18 @@ pub(super) fn format_rate(rate: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_rate;
+    use super::{parse_rate, should_use_traced_spawn_startup, RunOptions};
+    use crate::cli::{ProfileMode, ProfilingFlags};
+
+    fn run_options() -> RunOptions {
+        RunOptions {
+            mode: ProfileMode::Wall,
+            binary_compression: false,
+            profiling: ProfilingFlags::default(),
+            opcodes: false,
+            gecko_skip_idle: false,
+        }
+    }
 
     #[test]
     fn parse_rate_khz_suffix_works() {
@@ -279,5 +299,25 @@ mod tests {
     fn parse_rate_invalid_input_errors() {
         assert!(parse_rate("1O0").is_err());
         assert!(parse_rate("khz").is_err());
+    }
+
+    #[test]
+    fn traced_spawn_startup_is_enabled_by_default() {
+        let opts = run_options();
+        assert!(should_use_traced_spawn_startup(&opts));
+    }
+
+    #[test]
+    fn traced_spawn_startup_remains_enabled_for_native_mode() {
+        let mut opts = run_options();
+        opts.profiling.native = true;
+        assert!(should_use_traced_spawn_startup(&opts));
+    }
+
+    #[test]
+    fn traced_spawn_startup_is_disabled_for_native_only() {
+        let mut opts = run_options();
+        opts.profiling.native_only = true;
+        assert!(!should_use_traced_spawn_startup(&opts));
     }
 }

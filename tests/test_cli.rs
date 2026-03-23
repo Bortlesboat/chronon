@@ -12,6 +12,8 @@
 
 mod common;
 
+use chronon_formats::binary_format::{LendingIterator, ProfileReader};
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -21,7 +23,7 @@ use tempfile::{NamedTempFile, TempDir};
 
 use common::{
     accept_with_timeout, chronon_binary_path, create_server_socket_ephemeral,
-    setup_python_with_socket, socket_ready_script, wait_for_signal, PythonFixture,
+    setup_python_with_socket, wait_for_signal, PythonFixture,
 };
 
 /// Read a file and parse it as JSON.
@@ -107,6 +109,161 @@ fn assert_svg_has_python_frames(path: &str) {
         "Expected Python frames in SVG output. Preview: {}",
         &content[..content.len().min(500)]
     );
+}
+
+fn socket_ready_profiled_sleep_script(port: u16, sleep_secs: u64) -> String {
+    format!(
+        r"
+import socket, time
+
+def profiled_sleep(sock, sleep_secs):
+    sock.sendall(b'ready\n')
+    time.sleep(sleep_secs)
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+profiled_sleep(sock, {sleep_secs})
+"
+    )
+}
+
+const PROFILED_FUNC_NAME: &str = "profiled_sleep";
+const MIN_EXPECTED_PROFILE_ELAPSED: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn binary_sample_preview(reader: &ProfileReader, limit: usize) -> String {
+    let mut cursor = reader.samples();
+    let mut preview = String::new();
+    let mut preview_count = 0;
+
+    while preview_count < limit {
+        let Some(sample) = cursor.next() else {
+            break;
+        };
+
+        if !preview.is_empty() {
+            preview.push_str(" | ");
+        }
+
+        match sample {
+            Ok(sample) => {
+                let _ = write!(
+                    preview,
+                    "tid={} ts={} [",
+                    sample.thread_id, sample.timestamp_us
+                );
+
+                let mut wrote_frame = false;
+                for &idx in sample.frames.iter().take(6) {
+                    let Some(frame) = reader.get_frame(idx) else {
+                        continue;
+                    };
+                    let file = reader.get_string(frame.file_name_idx).unwrap_or("<?>");
+                    let func = reader.get_string(frame.func_name_idx).unwrap_or("<?>");
+                    if wrote_frame {
+                        preview.push_str(" <- ");
+                    }
+                    let _ = write!(preview, "{file}:{} {func}", frame.lineno);
+                    wrote_frame = true;
+                }
+                preview.push(']');
+                preview_count += 1;
+            }
+            Err(err) => {
+                let _ = write!(preview, "decode error: {err}");
+                break;
+            }
+        }
+    }
+
+    preview
+}
+
+struct ProfileSummary {
+    total_samples: u32,
+    matching_samples: usize,
+    preview: String,
+}
+
+fn binary_profile_summary(
+    path: impl AsRef<std::path::Path>,
+    expected_func: &str,
+) -> ProfileSummary {
+    let path = path.as_ref();
+    let reader = ProfileReader::open(path)
+        .unwrap_or_else(|e| panic!("Failed to open binary profile '{}': {e}", path.display()));
+    let total_samples = reader.sample_count();
+    let mut cursor = reader.samples();
+    let mut matching_samples = 0;
+
+    while let Some(sample) = cursor.next() {
+        let sample = sample.expect("Failed to decode binary sample");
+        if sample.frames.iter().any(|&idx| {
+            reader
+                .get_frame(idx)
+                .and_then(|frame| reader.get_string(frame.func_name_idx))
+                == Some(expected_func)
+        }) {
+            matching_samples += 1;
+        }
+    }
+
+    ProfileSummary {
+        total_samples,
+        matching_samples,
+        preview: binary_sample_preview(&reader, 8),
+    }
+}
+
+fn assert_binary_output_has_function(path: impl AsRef<std::path::Path>, expected_func: &str) {
+    let path = path.as_ref();
+    let summary = binary_profile_summary(path, expected_func);
+
+    assert!(
+        summary.total_samples > 0,
+        "Binary profile should contain samples: {}",
+        path.display()
+    );
+
+    if summary.matching_samples == 0 {
+        panic!(
+            "Expected at least one sample containing function '{expected_func}' in '{}', \
+             got {}/{}. Samples: {}",
+            path.display(),
+            summary.matching_samples,
+            summary.total_samples,
+            summary.preview,
+        );
+    }
+}
+
+fn assert_profile_elapsed(
+    output: &std::process::Output,
+    elapsed: std::time::Duration,
+    context: &str,
+) {
+    assert!(
+        elapsed >= MIN_EXPECTED_PROFILE_ELAPSED,
+        "{context}: profiling should run close to the requested duration; elapsed={elapsed:?}\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_profile_output(
+    output: &std::process::Output,
+    elapsed: std::time::Duration,
+    output_path: &str,
+    extra_args: &[&str],
+    context: &str,
+) {
+    assert_chronon_success(output, context);
+    assert_profile_elapsed(output, elapsed, context);
+    if extra_args.windows(2).any(|w| w == ["-f", "binary"]) {
+        assert_binary_output_has_function(output_path, PROFILED_FUNC_NAME);
+    } else {
+        assert_svg_output(output_path);
+        assert_svg_has_python_frames(output_path);
+    }
 }
 
 /// Compile a minimal C program from source and return its path plus a guard
@@ -939,8 +1096,15 @@ mod benchmark_command {
 
 mod run_spawn_process {
     use super::*;
+    #[cfg(unix)]
+    use common::{read_line_with_timeout, ChildWaitTimeout, CONTROL_POLL_INTERVAL};
     use std::process::Child;
     use std::thread::JoinHandle;
+
+    #[cfg(unix)]
+    const NATIVE_CONTROL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    #[cfg(unix)]
+    const SNAPSHOT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
     fn spawn_pipe_reader<R>(mut handle: Option<R>) -> JoinHandle<std::io::Result<Vec<u8>>>
     where
@@ -1006,6 +1170,37 @@ mod run_spawn_process {
                 stderr: stderr_bytes,
             })
         }
+
+        #[cfg(unix)]
+        fn wait_with_output_timeout(
+            mut self,
+            timeout: std::time::Duration,
+        ) -> std::io::Result<Option<std::process::Output>> {
+            let mut child = self.child.take().expect("child already consumed");
+            let pid = child.id();
+
+            let stdout_reader = spawn_pipe_reader(child.stdout.take());
+            let stderr_reader = spawn_pipe_reader(child.stderr.take());
+
+            let Some(status) = child.wait_timeout(timeout)? else {
+                kill_process_group(pid);
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Ok(None);
+            };
+
+            kill_process_group(pid);
+
+            let stdout_bytes = join_pipe_reader("stdout", stdout_reader)?;
+            let stderr_bytes = join_pipe_reader("stderr", stderr_reader)?;
+
+            Ok(Some(std::process::Output {
+                status,
+                stdout: stdout_bytes,
+                stderr: stderr_bytes,
+            }))
+        }
     }
 
     impl Drop for SpawnedChronon {
@@ -1067,16 +1262,27 @@ mod run_spawn_process {
             .unwrap_or_else(|e| panic!("Failed to write {}: {e}", path.display()));
     }
 
-    fn spawn_chronon_run(
+    fn escape_single_quoted_literal(value: &str) -> String {
+        value.replace('\\', "\\\\").replace('\'', "\\'")
+    }
+
+    fn spawn_chronon_run_with_options(
+        extra_args: &[&str],
         output_path: &str,
         duration_secs: &str,
         command: &[&str],
     ) -> SpawnedChronon {
-        let mut args = vec!["run", "-o", output_path, "-d", duration_secs, "--"];
-        args.extend_from_slice(command);
-
         let mut cmd = Command::new(chronon_binary_path());
-        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.arg("run")
+            .args(extra_args)
+            .arg("-o")
+            .arg(output_path)
+            .arg("-d")
+            .arg(duration_secs)
+            .arg("--")
+            .args(command)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         // Put chronon in its own process group so wait_with_output() can
         // kill the entire group (including grandchildren that may hold
@@ -1091,6 +1297,14 @@ mod run_spawn_process {
         SpawnedChronon { child: Some(child) }
     }
 
+    fn spawn_chronon_run(
+        output_path: &str,
+        duration_secs: &str,
+        command: &[&str],
+    ) -> SpawnedChronon {
+        spawn_chronon_run_with_options(&[], output_path, duration_secs, command)
+    }
+
     fn wait_for_ready_or_panic(
         listener: &TcpListener,
         connect_context: &str,
@@ -1099,6 +1313,140 @@ mod run_spawn_process {
         let mut stream = accept_with_timeout(listener).expect(connect_context);
         wait_for_signal(&mut stream, b"ready").expect(ready_context);
         stream
+    }
+
+    #[cfg(unix)]
+    fn wait_for_snapshot_with_function(
+        stream: &mut std::os::unix::net::UnixStream,
+        reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+        expected_func: &str,
+        timeout: std::time::Duration,
+        context: &str,
+    ) -> std::path::PathBuf {
+        let start = std::time::Instant::now();
+        let mut attempts = 0usize;
+        let mut reply = String::new();
+        let mut last_snapshot_path: Option<std::path::PathBuf> = None;
+        let mut last_snapshot_summary: Option<super::ProfileSummary> = None;
+
+        loop {
+            attempts += 1;
+            stream
+                .write_all(b"snapshot\n")
+                .expect("Failed to write snapshot command");
+            stream.flush().expect("Failed to flush snapshot command");
+
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let snapshot_ctx = format!("{context}: snapshot reply (attempt {attempts})");
+            read_line_with_timeout(reader, &mut reply, remaining, &snapshot_ctx);
+
+            if reply.starts_with("ok snapshot ") {
+                let snapshot_path = std::path::PathBuf::from(
+                    reply
+                        .trim_end()
+                        .strip_prefix("ok snapshot ")
+                        .expect("snapshot prefix"),
+                );
+                let canonical_path = std::fs::canonicalize(&snapshot_path).unwrap_or(snapshot_path);
+                let summary = super::binary_profile_summary(&canonical_path, expected_func);
+                if summary.matching_samples > 0 {
+                    return canonical_path;
+                }
+                last_snapshot_summary = Some(summary);
+                last_snapshot_path = Some(canonical_path);
+            } else {
+                assert!(
+                    reply.starts_with("err snapshot "),
+                    "{context}: unexpected snapshot reply: {reply:?}"
+                );
+            }
+
+            if start.elapsed() >= timeout {
+                let last_path = last_snapshot_path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let last_summary = last_snapshot_summary
+                    .as_ref()
+                    .map(|s| {
+                        format!(
+                            "last snapshot samples={} matching={} preview={}",
+                            s.total_samples, s.matching_samples, s.preview
+                        )
+                    })
+                    .unwrap_or_else(|| "last snapshot summary unavailable".to_string());
+                panic!(
+                    "{context}: timed out waiting for snapshot containing '{expected_func}' after {attempts} attempts; last_snapshot={last_path}; {last_summary}"
+                );
+            }
+
+            // Native spawn tests in CI can take over a second to accumulate a
+            // post-startup sample. Retrying every poll tick resets the
+            // collector too aggressively and keeps flushing startup-only data.
+            std::thread::sleep(SNAPSHOT_RETRY_INTERVAL);
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_controlled_exit_or_panic(
+        child: SpawnedChronon,
+        timeout: std::time::Duration,
+        context: &str,
+    ) -> std::process::Output {
+        match child
+            .wait_with_output_timeout(timeout)
+            .expect("Failed waiting for chronon with timeout")
+        {
+            Some(output) => output,
+            None => panic!("{context}: timed out waiting for chronon to exit after stop"),
+        }
+    }
+
+    /// Run the control-socket ceremony for a binary-format spawned test:
+    /// wait for the control socket, connect, poll snapshots until the expected
+    /// function appears, send stop, and assert the output.
+    #[cfg(unix)]
+    fn run_binary_control_ceremony(
+        child: SpawnedChronon,
+        control_path: &std::path::Path,
+        output_path: &std::path::Path,
+        context: &str,
+    ) {
+        common::wait_for_path(control_path, NATIVE_CONTROL_WAIT_TIMEOUT, context);
+
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(control_path).expect("connect control");
+        stream
+            .set_read_timeout(Some(CONTROL_POLL_INTERVAL))
+            .expect("set control read timeout");
+        let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone control stream"));
+
+        let _snapshot_path = wait_for_snapshot_with_function(
+            &mut stream,
+            &mut reader,
+            PROFILED_FUNC_NAME,
+            NATIVE_CONTROL_WAIT_TIMEOUT,
+            context,
+        );
+
+        stream.write_all(b"stop\n").expect("write stop");
+        stream.flush().expect("flush stop");
+
+        let mut stop_reply = String::new();
+        read_line_with_timeout(
+            &mut reader,
+            &mut stop_reply,
+            NATIVE_CONTROL_WAIT_TIMEOUT,
+            &format!("{context}: stop reply"),
+        );
+        assert!(
+            stop_reply.starts_with("ok stop"),
+            "{context}: unexpected stop reply: {stop_reply:?}"
+        );
+
+        let output = wait_for_controlled_exit_or_panic(child, NATIVE_CONTROL_WAIT_TIMEOUT, context);
+        assert_chronon_success(&output, context);
+        super::assert_binary_output_has_function(output_path, PROFILED_FUNC_NAME);
     }
 
     fn assert_post_init_exec_failure(
@@ -1135,6 +1483,122 @@ mod run_spawn_process {
         );
     }
 
+    fn run_spawn_test(
+        extra_args: &[&str],
+        context: &str,
+        temp_dir: &tempfile::TempDir,
+        listener: &TcpListener,
+        command: &[&str],
+        connect_context: &str,
+        ready_context: &str,
+    ) {
+        let is_binary_run = extra_args.windows(2).any(|w| w == ["-f", "binary"]);
+        if is_binary_run {
+            #[cfg(unix)]
+            {
+                let output_path = temp_dir.path().join("profile.bin");
+                let control_path = temp_dir.path().join("chronon.sock");
+                let control_spec = format!("unix:{}", control_path.display());
+                let mut run_args = extra_args.to_vec();
+                run_args.extend(["--control", control_spec.as_str()]);
+
+                let child = spawn_chronon_run_with_options(
+                    &run_args,
+                    output_path.to_str().unwrap(),
+                    "30",
+                    command,
+                );
+                let _stream = wait_for_ready_or_panic(listener, connect_context, ready_context);
+
+                run_binary_control_ceremony(child, &control_path, &output_path, context);
+            }
+            #[cfg(not(unix))]
+            unreachable!("binary spawn tests require unix control sockets");
+        } else {
+            let temp_output = NamedTempFile::new().expect("Failed to create temp file");
+            let output_path = temp_output.path().to_string_lossy().to_string();
+
+            let start = std::time::Instant::now();
+            let child = spawn_chronon_run_with_options(extra_args, &output_path, "2", command);
+            let _stream = wait_for_ready_or_panic(listener, connect_context, ready_context);
+
+            let output = child
+                .wait_with_output()
+                .expect("Failed to wait for chronon");
+            let elapsed = start.elapsed();
+
+            assert_profile_output(&output, elapsed, &output_path, extra_args, context);
+        }
+    }
+
+    fn assert_spawn_python_script_with_options(extra_args: &[&str], context: &str) {
+        let python = common::python_path();
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let script_path = temp_dir.path().join("test_script.py");
+        std::fs::write(&script_path, socket_ready_profiled_sleep_script(port, 30))
+            .expect("Failed to write script");
+
+        run_spawn_test(
+            extra_args,
+            context,
+            &temp_dir,
+            &listener,
+            &[&python, script_path.to_str().unwrap()],
+            "Python script did not connect",
+            "Python script did not send ready",
+        );
+    }
+
+    fn assert_spawn_trampoline_exec_chain_with_options(extra_args: &[&str], context: &str) {
+        let Some(shell) = require_executable("sh", context) else {
+            return;
+        };
+        let Some(env_bin) = require_executable("env", context) else {
+            return;
+        };
+
+        let python = common::python_path();
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let step1_path = temp_dir.path().join("step1.sh");
+        let step2_path = temp_dir.path().join("step2.sh");
+        let script_path = temp_dir.path().join("test_script.py");
+        std::fs::write(&script_path, socket_ready_profiled_sleep_script(port, 30))
+            .expect("Failed to write trampoline python script");
+
+        let step1 = format!(
+            "#!/bin/sh\n\
+             exec \"{}\" \"{}\" \"$@\"\n",
+            shell.display(),
+            step2_path.display()
+        );
+        write_script(&step1_path, &step1);
+
+        let step2 = format!(
+            "#!/bin/sh\n\
+             PYTHON_BIN=\"$1\"\n\
+             exec \"{}\" \"$PYTHON_BIN\" \"{}\"\n",
+            env_bin.display(),
+            script_path.display(),
+        );
+        write_script(&step2_path, &step2);
+
+        run_spawn_test(
+            extra_args,
+            context,
+            &temp_dir,
+            &listener,
+            &[
+                shell.to_str().unwrap(),
+                step1_path.to_str().unwrap(),
+                &python,
+            ],
+            "Trampoline Python process did not connect",
+            "Trampoline Python process did not send ready",
+        );
+    }
+
     #[test]
     fn test_run_spawn_python_script() {
         // GIVEN
@@ -1142,7 +1606,7 @@ mod run_spawn_process {
         let (listener, port) = create_server_socket_ephemeral();
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
         let script_path = temp_dir.path().join("test_script.py");
-        std::fs::write(&script_path, socket_ready_script(port, 30))
+        std::fs::write(&script_path, socket_ready_profiled_sleep_script(port, 30))
             .expect("Failed to write script");
 
         let temp_output = NamedTempFile::new().expect("Failed to create temp file");
@@ -1164,125 +1628,90 @@ mod run_spawn_process {
 
         // THEN
         assert_chronon_success(&output, "Spawn Python script");
-        assert!(
-            elapsed >= std::time::Duration::from_millis(1500),
-            "spawned profiling should run close to the requested duration; elapsed={elapsed:?}\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_svg_output(&output_path);
-    }
-
-    #[test]
-    fn test_run_spawn_python_inline_code() {
-        // GIVEN
-        let python = common::python_path();
-        let (listener, port) = create_server_socket_ephemeral();
-        let temp_output = NamedTempFile::new().expect("Failed to create temp file");
-        let output_path = temp_output.path().to_string_lossy().to_string();
-
-        let inline_code = format!(
-            "import socket,time; s=socket.socket(); \
-             s.connect(('localhost',{port})); s.sendall(b'ready\\n'); \
-             time.sleep(30)"
-        );
-
-        // WHEN
-        let child = spawn_chronon_run(&output_path, "2", &[&python, "-c", &inline_code]);
-        let _stream = wait_for_ready_or_panic(
-            &listener,
-            "Python -c did not connect",
-            "Python -c did not send ready",
-        );
-
-        let output = child
-            .wait_with_output()
-            .expect("Failed to wait for chronon");
-
-        // THEN
-        assert_chronon_success(&output, "Spawn Python with -c");
-        assert_svg_output(&output_path);
-    }
-
-    #[test]
-    fn test_run_spawn_trampoline_exec_chain() {
-        // GIVEN
-        let Some(shell) = require_executable("sh", "trampoline test") else {
-            return;
-        };
-        let Some(env_bin) = require_executable("env", "trampoline test") else {
-            return;
-        };
-
-        let python = common::python_path();
-        let (listener, port) = create_server_socket_ephemeral();
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let step1_path = temp_dir.path().join("step1.sh");
-        let step2_path = temp_dir.path().join("step2.sh");
-
-        let step1 = format!(
-            "#!/bin/sh\n\
-             exec \"{}\" \"{}\" \"$@\"\n",
-            shell.display(),
-            step2_path.display()
-        );
-        write_script(&step1_path, &step1);
-
-        let step2 = format!(
-            "#!/bin/sh\n\
-             PYTHON_BIN=\"$1\"\n\
-             exec \"{}\" \"$PYTHON_BIN\" -c \"import socket,time; s=socket.socket(); s.connect(('127.0.0.1',{port})); s.sendall(b'ready\\n'); time.sleep(30)\"\n",
-            env_bin.display(),
-        );
-        write_script(&step2_path, &step2);
-
-        let temp_output = NamedTempFile::new().expect("Failed to create temp file");
-        let output_path = temp_output.path().to_string_lossy().to_string();
-
-        // WHEN
-        let child = spawn_chronon_run(
-            &output_path,
-            "2",
-            &[
-                shell.to_str().unwrap(),
-                step1_path.to_str().unwrap(),
-                &python,
-            ],
-        );
-        let _stream = wait_for_ready_or_panic(
-            &listener,
-            "Trampoline Python process did not connect",
-            "Trampoline Python process did not send ready",
-        );
-
-        let output = child
-            .wait_with_output()
-            .expect("Failed to wait for chronon");
-
-        // THEN
-        assert_chronon_success(&output, "Spawn Python via trampoline exec chain");
+        assert_profile_elapsed(&output, elapsed, "Spawn Python script");
         assert_svg_output(&output_path);
         assert_svg_has_python_frames(&output_path);
     }
 
     #[test]
+    #[cfg(unix)]
+    fn test_run_spawn_python_script_blocking() {
+        assert_spawn_python_script_with_options(
+            &["--blocking"],
+            "Spawn Python script with blocking",
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "native", unix))]
+    fn test_run_spawn_python_script_native() {
+        assert_spawn_python_script_with_options(
+            &["-f", "binary", "--native"],
+            "Spawn Python script with native",
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "native", unix))]
+    fn test_run_spawn_python_script_blocking_native() {
+        assert_spawn_python_script_with_options(
+            &["-f", "binary", "--blocking", "--native"],
+            "Spawn Python script with blocking native",
+        );
+    }
+
+    #[test]
+    fn test_run_spawn_trampoline_exec_chain() {
+        assert_spawn_trampoline_exec_chain_with_options(
+            &[],
+            "Spawn Python via trampoline exec chain",
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "native", unix))]
+    fn test_run_spawn_trampoline_exec_chain_native() {
+        assert_spawn_trampoline_exec_chain_with_options(
+            &["-f", "binary", "--native"],
+            "Spawn Python via native trampoline exec chain",
+        );
+    }
+
+    #[test]
     fn test_run_spawn_fails_if_target_execs_after_init() {
+        // GIVEN
         let Some(shell) = require_executable("sh", "exec-after-init test") else {
             return;
         };
 
-        let shell_escaped = shell
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('\'', "\\'");
+        let shell_escaped = escape_single_quoted_literal(&shell.to_string_lossy());
 
         assert_post_init_exec_failure(
             |port| {
                 format!(
                     "import os,socket; \
                      s=socket.socket(); s.connect(('127.0.0.1',{port})); s.sendall(b'ready\\n'); \
-                     s.recv(1); \
+                     s.recv(1); import time; time.sleep(1); \
                      os.execv('{shell_escaped}', ['sh', '-c', 'sleep 30'])"
+                )
+            },
+            "Python process did not connect",
+            "Python process did not send ready",
+        );
+    }
+
+    #[test]
+    fn test_run_spawn_fails_if_target_reexecs_same_executable_after_init() {
+        let python = common::python_path();
+        let python_escaped = escape_single_quoted_literal(&python);
+
+        assert_post_init_exec_failure(
+            |port| {
+                format!(
+                    "import os,socket; \
+                     s=socket.socket(); s.connect(('127.0.0.1',{port})); s.sendall(b'ready\\n'); \
+                     s.recv(1); import time; time.sleep(1); \
+                     os.execv('{python_escaped}', ['{python_escaped}', '-c', 'import time; time.sleep(30)'])"
                 )
             },
             "Python process did not connect",

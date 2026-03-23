@@ -14,18 +14,6 @@ use std::path::Path;
 
 pub const PROGRESS_INDICATOR_MASK: u64 = 0xFFF;
 
-/// Format a sample rate for display (Hz, kHz, or MHz).
-#[must_use]
-pub fn format_sample_rate(rate: f64) -> String {
-    if rate >= 1_000_000.0 {
-        format!("{:.1} MHz", rate / 1_000_000.0)
-    } else if rate >= 1_000.0 {
-        format!("{:.1} kHz", rate / 1_000.0)
-    } else {
-        format!("{rate:.0} Hz")
-    }
-}
-
 /// Write collapsed stack format to the output file and generate SVG.
 ///
 /// # Errors

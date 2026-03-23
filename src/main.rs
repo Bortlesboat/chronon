@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 //! Chronon CLI.
 
 mod cli;

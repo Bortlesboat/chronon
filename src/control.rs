@@ -5,10 +5,10 @@
 //! profiling session over a Unix socket or named pipe (FIFO).
 //!
 //! Supported commands:
-//! - `enable`   — resume sample collection
-//! - `disable`  — pause sample collection (profiling keeps running, samples are discarded)
-//! - `snapshot` — flush current data to disk and continue with a fresh collector
-//! - `stop`     — stop profiling gracefully (equivalent to Ctrl-C)
+//! - `enable`   : resume sample collection
+//! - `disable`  : pause sample collection (profiling keeps running, samples are discarded)
+//! - `snapshot` : flush current data to disk and continue with a fresh collector
+//! - `stop`     : stop profiling gracefully (equivalent to Ctrl-C)
 //!
 //! For `unix:` transport, each command receives a one-line response:
 //! - `ok <command> [detail]`
@@ -16,11 +16,11 @@
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use nix::fcntl::{open, OFlag};
 use nix::sys::stat::Mode;
 use nix::unistd::mkfifo;
 
@@ -55,9 +55,9 @@ enum Transport {
 /// Parse a control channel specification string.
 ///
 /// Accepted formats:
-/// - `unix:<path>` — Unix domain socket
-/// - `fifo:<path>` — Named pipe (FIFO)
-/// - `<path>` — defaults to FIFO
+/// - `unix:<path>` (Unix domain socket)
+/// - `fifo:<path>` (Named pipe / FIFO)
+/// - `<path>` (defaults to FIFO)
 pub fn parse_control_spec(spec: &str) -> Result<ControlChannel, String> {
     let (transport, path) = if let Some(rest) = spec.strip_prefix("unix:") {
         (Transport::UnixSocket(PathBuf::from(rest)), rest)
@@ -157,11 +157,16 @@ impl ControlChannel {
                 if reader.is_none() {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ = stream.set_nonblocking(true);
-                            *reader = Some(BufReader::new(stream));
+                            if let Err(e) = stream.set_nonblocking(true) {
+                                tracing::warn!(error = %e, "failed to set control socket to non-blocking; dropping connection to avoid blocking the profiling loop");
+                            } else {
+                                *reader = Some(BufReader::new(stream));
+                            }
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(_) => {}
+                        Err(e) => {
+                            tracing::debug!(error = %e, "control socket accept failed");
+                        }
                     }
                 }
 
@@ -180,8 +185,8 @@ impl ControlChannel {
                         },
                         Ok(PollRead::WouldBlock) => None,
                         Ok(PollRead::Eof) | Err(_) => {
-                            // Connection closed or errored — drop it so we
-                            // can accept a new one.
+                            // Connection closed or errored, so drop it and
+                            // accept a new one.
                             *reader = None;
                             None
                         }
@@ -192,9 +197,18 @@ impl ControlChannel {
             }
             ControlChannelInner::Fifo { reader, line_buf } => {
                 match try_read_line(reader, line_buf) {
-                    Ok(PollRead::Line(line)) => line.parse().ok(),
+                    Ok(PollRead::Line(line)) => match line.parse() {
+                        Ok(cmd) => Some(cmd),
+                        Err(_) => {
+                            tracing::debug!(line = %line, "invalid control command on FIFO; ignoring");
+                            None
+                        }
+                    },
                     Ok(PollRead::WouldBlock | PollRead::Eof) => None,
-                    Err(_) => None,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "FIFO read error");
+                        None
+                    }
                 }
             }
         }
@@ -377,13 +391,16 @@ fn create_fifo(path: &Path) -> Result<(), String> {
 /// We open with `O_RDWR | O_NONBLOCK` so that:
 /// 1. The open() call itself doesn't block waiting for a writer.
 /// 2. Reads return `WouldBlock` instead of EOF when no writer is connected.
+///
+/// FIFO open semantics are documented in `fifo(7)`:
+/// https://man7.org/linux/man-pages/man7/fifo.7.html
 fn open_fifo_nonblocking(path: &Path) -> Result<std::fs::File, String> {
-    use std::os::fd::FromRawFd;
-
-    let fd = open(path, OFlag::O_RDWR | OFlag::O_NONBLOCK, Mode::empty())
-        .map_err(|e| format!("Failed to open FIFO {}: {e}", path.display()))?;
-    // SAFETY: `open` returned a valid owned fd and we transfer ownership into `File`.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("Failed to open FIFO {}: {e}", path.display()))
 }
 
 pub use chronon_formats::output::snapshot_filename;

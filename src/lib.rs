@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 //! High-level API for profiling live Python processes and core dumps.
 //!
 //! Chronon captures Python stack traces (and optionally native C/C++/Rust frames)
