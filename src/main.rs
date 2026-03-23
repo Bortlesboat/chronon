@@ -107,6 +107,7 @@ fn dispatch_command(command: Commands) {
             show_stats,
             subprocesses,
             poll_interval,
+            startup_timeout,
             #[cfg(feature = "self-trace")]
                 self_trace: _,
         } => {
@@ -137,6 +138,7 @@ fn dispatch_command(command: Commands) {
                         opcodes,
                         gecko_skip_idle,
                     },
+                    startup_timeout_ms: startup_timeout,
                 },
             );
         }

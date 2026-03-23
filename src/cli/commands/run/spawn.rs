@@ -31,6 +31,7 @@ struct SpawnRequest {
     executable: String,
     args: Vec<String>,
     python_hint: bool,
+    use_traced_startup: bool,
 }
 
 impl SpawnRequest {
@@ -52,6 +53,7 @@ impl SpawnRequest {
             executable,
             args,
             python_hint,
+            use_traced_startup,
         }
     }
 
@@ -136,10 +138,8 @@ fn bootstrap_spawn_target(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    // Skip traced startup for native-only mode: it uses a direct unwinder
-    // creation path that does not need exec event monitoring.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if !config.opts.profiling.native_only {
+    if request.use_traced_startup {
         chronon_suspend::spawn_tracing::prepare_command_for_traced_startup(&mut cmd);
     }
 
@@ -189,12 +189,14 @@ fn bootstrap_spawn_target(
             );
         }
     } else {
+        let startup_timeout = Duration::from_millis(config.startup_timeout_ms);
         let startup_context = startup::StartupProbeContext::new(
             &request.executable,
             request.python_hint,
             mode,
             &config.opts,
             unwinder_config,
+            startup_timeout,
         );
         tracing::debug!(pid, "handoff to traced spawn startup sequence");
         startup::run_spawn_startup(&mut child, startup_context).unwrap_or_else(|err| fatal(err))

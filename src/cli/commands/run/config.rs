@@ -41,6 +41,8 @@ pub struct RunConfig {
     pub poll_interval_ms: u64,
     /// Runtime profiling options (mode, native, blocking, etc.).
     pub opts: RunOptions,
+    /// Maximum time (in milliseconds) for the startup attach/probe sequence.
+    pub startup_timeout_ms: u64,
 }
 
 /// Nanoseconds per second for rate calculations.
@@ -158,7 +160,6 @@ pub(super) fn resolve_executable(name: &str) -> Option<std::path::PathBuf> {
 pub(super) fn should_use_traced_spawn_startup(opts: &RunOptions) -> bool {
     !opts.profiling.native_only
 }
-
 
 /// Validate that `--native-only` is not combined with a Python-only profiling mode.
 ///

@@ -15,17 +15,10 @@ use std::fmt;
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-/// Startup probing timeout for likely-Python targets.
-///
-/// Keep this generous to handle heavy import paths (for example ML stacks)
-/// that can legitimately take tens of seconds before the runtime is ready.
-const STARTUP_PROBE_TIMEOUT_PYTHON_HINT: Duration = Duration::from_secs(30);
-/// Startup probing timeout for non-Python-hint targets.
-const STARTUP_PROBE_TIMEOUT_NON_PYTHON_HINT: Duration = Duration::from_secs(2);
+/// Default startup attach/probe timeout in milliseconds.
+pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 500;
 /// Interval between unwinder-creation attempts during startup probing.
-const STARTUP_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(5);
-/// How long to wait for the child's initial `PTRACE_TRACEME` stop.
-pub(super) const INITIAL_TRACEME_ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
+const STARTUP_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 /// How long to wait for a ptrace-stop when forcing one during detach cleanup.
 pub(super) const STARTUP_DETACH_STOP_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum retry attempts when killing a child after a failed startup probe.
@@ -126,7 +119,9 @@ pub(super) struct StartupProbeContext<'a> {
     mode: chronon::ProfilingMode,
     opts: &'a RunOptions,
     unwinder_config: UnwinderConfig,
+    startup_timeout: Duration,
 }
+
 impl<'a> StartupProbeContext<'a> {
     /// Build a context from the spawn request parameters.
     pub(super) fn new(
@@ -135,6 +130,7 @@ impl<'a> StartupProbeContext<'a> {
         mode: chronon::ProfilingMode,
         opts: &'a RunOptions,
         unwinder_config: UnwinderConfig,
+        startup_timeout: Duration,
     ) -> Self {
         Self {
             executable,
@@ -142,11 +138,8 @@ impl<'a> StartupProbeContext<'a> {
             mode,
             opts,
             unwinder_config,
+            startup_timeout,
         }
-    }
-    /// Get the startup probe timeout based on the Python hint.
-    pub(super) fn startup_timeout(self) -> Duration {
-        startup_probe_timeout(self.python_hint)
     }
     /// Attempt to create a Python-aware unwinder for `pid`.
     ///
@@ -210,14 +203,18 @@ impl<'a> StartupProbeContext<'a> {
         }
         #[cfg(feature = "native")]
         {
+            let timeout_ms = self.startup_timeout.as_millis();
             if self.python_hint {
                 eprintln!(
-                    "{} Python runtime was not discovered in time. Falling back to native-only profiling.",
+                    "{} Python runtime was not discovered within {timeout_ms}ms. \
+                     Falling back to native-only profiling. \
+                     Try increasing --startup-timeout if profiling a slow-starting Python process.",
                     "Warning:".yellow().bold()
                 );
             } else {
                 eprintln!(
-                    "{} Target does not appear to be Python. Falling back to native-only profiling.",
+                    "{} Target does not appear to be Python (probed for {timeout_ms}ms). \
+                     Falling back to native-only profiling.",
                     "Warning:".yellow().bold()
                 );
             }
@@ -243,28 +240,27 @@ impl<'a> StartupProbeContext<'a> {
         }
     }
 }
+
 /// Tracks the absolute deadline for startup probing.
 pub(super) struct StartupProbeDeadline {
     deadline: Instant,
 }
+
 impl StartupProbeDeadline {
     /// Create deadlines from an explicit timeout duration.
-    pub(super) fn new(timeout: Duration) -> Self {
+    #[cfg(test)]
+    fn new(timeout: Duration) -> Self {
         Self {
             deadline: Instant::now() + timeout,
         }
     }
+    /// Create deadlines from a pre-computed absolute deadline.
+    fn from_deadline(deadline: Instant) -> Self {
+        Self { deadline }
+    }
     /// Return `true` if the deadline has passed.
     pub(super) fn is_expired(&self) -> bool {
         Instant::now() >= self.deadline
-    }
-}
-
-fn startup_probe_timeout(python_hint: bool) -> Duration {
-    if python_hint {
-        STARTUP_PROBE_TIMEOUT_PYTHON_HINT
-    } else {
-        STARTUP_PROBE_TIMEOUT_NON_PYTHON_HINT
     }
 }
 
@@ -450,7 +446,7 @@ fn run_startup_loop(
         executable = context.executable,
         python_hint = context.python_hint,
         mode = context.opts.mode.name(),
-        startup_timeout = ?context.startup_timeout(),
+        startup_timeout = ?context.startup_timeout,
         retry_interval = ?STARTUP_PROBE_RETRY_INTERVAL,
         "startup probing configured"
     );
@@ -478,7 +474,9 @@ fn run_startup_loop(
     match outcome {
         StartupLoopOutcome::Created => {
             tracing::debug!(pid, "startup probing completed successfully");
-            Ok(unwinder.expect("unwinder set when Created"))
+            Ok(unwinder.expect(
+                "run_startup_loop_core returned Created but unwinder closure was never called",
+            ))
         }
         StartupLoopOutcome::TimedOut => {
             let libpython_loaded = process_has_loaded_libpython(pid);
@@ -541,11 +539,13 @@ pub(super) fn run_spawn_startup(
         native_only = context.opts.profiling.native_only,
         "spawn startup probing requested"
     );
-    let deadlines = StartupProbeDeadline::new(context.startup_timeout());
+    // Single shared deadline so the total wall time is bounded by
+    // startup_timeout, covering both the attach and probe phases.
+    let overall_deadline = Instant::now() + context.startup_timeout;
     let session = match SpawnTraceSession::attach_traceme_child(
         pid,
         SpawnTraceConfig {
-            initial_attach_timeout: INITIAL_TRACEME_ATTACH_TIMEOUT,
+            initial_attach_timeout: context.startup_timeout,
             detach_stop_timeout: STARTUP_DETACH_STOP_TIMEOUT,
         },
     ) {
@@ -554,12 +554,13 @@ pub(super) fn run_spawn_startup(
             return cleanup_failed_spawn_startup_child(child, pid, map_spawn_trace_error(err));
         }
     };
-    let result = {
-        let mut adapter = TracedStartupAdapter { session };
-        let result = run_startup_loop(&mut adapter, context, &deadlines);
-        drop(adapter);
-        result
-    };
+    let deadlines = StartupProbeDeadline::from_deadline(overall_deadline);
+    // The PTRACE_TRACEME relationship (owned by the adapter/session) must be
+    // fully released before the profiling loop's PTRACE_SEIZE can attach.
+    // The explicit drop(adapter) below ensures this ordering.
+    let mut adapter = TracedStartupAdapter { session };
+    let result = run_startup_loop(&mut adapter, context, &deadlines);
+    drop(adapter);
     match result {
         Ok(unwinder) => {
             tracing::debug!(pid, "spawn startup probing finished successfully");
@@ -698,8 +699,8 @@ mod tests {
     }
 
     impl MockEventSource {
-        /// Create a source that is never Python.
-        fn never_python() -> Self {
+        /// Create an empty source with no scheduled events.
+        fn empty() -> Self {
             Self {
                 start: Instant::now(),
                 scheduled: VecDeque::new(),
@@ -751,7 +752,7 @@ mod tests {
 
     #[test]
     fn create_fails_then_succeeds() {
-        let mut source = MockEventSource::never_python();
+        let mut source = MockEventSource::empty();
         let deadlines = StartupProbeDeadline::new(Duration::from_millis(500));
         let mut attempts = 0;
 
@@ -767,7 +768,7 @@ mod tests {
 
     #[test]
     fn create_never_succeeds_times_out() {
-        let mut source = MockEventSource::never_python();
+        let mut source = MockEventSource::empty();
         let deadlines = StartupProbeDeadline::new(Duration::from_millis(100));
         let mut attempts = 0;
 
@@ -784,7 +785,7 @@ mod tests {
     #[test]
     fn process_exits_returns_error() {
         let mut source =
-            MockEventSource::never_python().with_exit_at(Duration::from_millis(10), "exited 0");
+            MockEventSource::empty().with_exit_at(Duration::from_millis(10), "exited 0");
         let deadlines = StartupProbeDeadline::new(Duration::from_millis(500));
 
         let result =
@@ -797,7 +798,7 @@ mod tests {
 
     #[test]
     fn exec_chain_multiple_non_python_execs_before_python() {
-        let mut source = MockEventSource::never_python()
+        let mut source = MockEventSource::empty()
             .with_exec_at(Duration::from_millis(20))
             .with_exec_at(Duration::from_millis(40))
             .with_exec_at(Duration::from_millis(60));
@@ -812,9 +813,10 @@ mod tests {
 
         assert_eq!(result.unwrap(), StartupLoopOutcome::Created);
     }
+
     #[test]
     fn create_never_succeeds_times_out_even_with_execs() {
-        let mut source = MockEventSource::never_python()
+        let mut source = MockEventSource::empty()
             .with_exec_at(Duration::from_millis(20))
             .with_exec_at(Duration::from_millis(40));
         let deadlines = StartupProbeDeadline::new(Duration::from_millis(100));
@@ -827,5 +829,36 @@ mod tests {
         );
 
         assert_eq!(result.unwrap(), StartupLoopOutcome::TimedOut);
+    }
+
+    /// Event source that returns an error from resume().
+    struct FailingResumeSource;
+
+    impl StartupEventSource for FailingResumeSource {
+        fn pid_raw(&self) -> i32 {
+            42
+        }
+        fn poll_event(&mut self) -> StartupResult<StartupEvent> {
+            Ok(StartupEvent::Idle)
+        }
+        fn resume(&self) -> StartupResult<()> {
+            Err(StartupError::operation("ptrace continue", "ESRCH"))
+        }
+    }
+
+    #[test]
+    fn resume_failure_propagates_error() {
+        let mut source = FailingResumeSource;
+        let deadlines = StartupProbeDeadline::new(Duration::from_millis(500));
+
+        let result =
+            run_startup_loop_core(&mut source, Duration::from_millis(1), &deadlines, |_pid| {
+                false
+            });
+
+        assert_eq!(
+            result.unwrap_err(),
+            StartupError::operation("ptrace continue", "ESRCH")
+        );
     }
 }

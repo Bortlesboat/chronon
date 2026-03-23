@@ -189,6 +189,12 @@ Examples:
         #[arg(long, default_value_t = chronon::children::DEFAULT_POLL_INTERVAL_MS, help_heading = "Advanced", value_name = "MS")]
         poll_interval: u64,
 
+        /// Startup attach/probe timeout in milliseconds
+        #[arg(long, default_value_t = commands::run::DEFAULT_STARTUP_TIMEOUT_MS,
+              value_parser = clap::value_parser!(u64).range(1..),
+              help_heading = "Advanced", value_name = "MS")]
+        startup_timeout: u64,
+
         /// Write a Perfetto-compatible self-trace to PATH
         #[arg(long, value_name = "PATH", help_heading = "Advanced", value_hint = ValueHint::FilePath)]
         #[cfg(feature = "self-trace")]

@@ -21,6 +21,7 @@ mod spawn;
 mod startup;
 
 pub use config::{RunConfig, RunOptions};
+pub use startup::DEFAULT_STARTUP_TIMEOUT_MS;
 
 /// Entry point for the `run` subcommand.
 ///
