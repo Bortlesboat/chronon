@@ -18,6 +18,7 @@ mod lifecycle;
 mod sampling;
 mod session;
 mod spawn;
+mod startup;
 
 pub use config::{RunConfig, RunOptions};
 

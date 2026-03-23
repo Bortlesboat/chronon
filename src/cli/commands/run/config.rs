@@ -9,9 +9,13 @@ use chronon::UnwinderConfig;
 
 /// Options for run command.
 pub struct RunOptions {
+    /// Wall / CPU / GIL / exception profiling mode.
     pub mode: ProfileMode,
+    /// Enable binary (gzip) compression for output files.
     pub binary_compression: bool,
+    /// Fine-grained profiling feature flags (native, blocking, etc.).
     pub profiling: crate::cli::ProfilingFlags,
+    /// Collect Python bytecode opcodes alongside stack frames.
     pub opcodes: bool,
     /// Skip idle threads in Gecko output.
     pub gecko_skip_idle: bool,
@@ -19,9 +23,13 @@ pub struct RunOptions {
 
 /// Full configuration for a profiling run, combining output settings with runtime options.
 pub struct RunConfig {
+    /// Output file path (e.g. `profile.json`).
     pub output: String,
+    /// Output format (Gecko JSON, Speedscope, raw, etc.).
     pub format: OutputFormat,
+    /// Maximum profiling duration in seconds (0 = unlimited).
     pub duration: u64,
+    /// Sample rate as provided on the CLI (e.g. `"10k"`, `"1m"`, `"100"`).
     pub rate_str: String,
     /// Control channel spec (e.g. "fifo:/tmp/chronon-ctl").
     pub control: Option<String>,
@@ -31,6 +39,7 @@ pub struct RunConfig {
     pub subprocesses: bool,
     /// Subprocess discovery polling interval in milliseconds.
     pub poll_interval_ms: u64,
+    /// Runtime profiling options (mode, native, blocking, etc.).
     pub opts: RunOptions,
 }
 
@@ -122,6 +131,10 @@ pub(super) fn warn_high_overhead_config(target_rate: u64, opts: &RunOptions) {
 }
 
 /// Resolve a command name to its full path using `$PATH`.
+///
+/// If the name already contains a path separator, it is returned as-is
+/// (assuming it's an absolute or relative path). Otherwise, `$PATH` is
+/// searched for a matching executable.
 pub(super) fn resolve_executable(name: &str) -> Option<std::path::PathBuf> {
     let path = Path::new(name);
     if path.components().count() > 1 {
@@ -138,16 +151,12 @@ pub(super) fn resolve_executable(name: &str) -> Option<std::path::PathBuf> {
         .find(|path| path.is_file())
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn binary_has_python_marker(path: &Path) -> bool {
-    chronon_process::startup::linux::file_is_python_binary(path)
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn binary_has_python_marker(path: &Path) -> bool {
-    chronon_process::startup::macos::file_is_python_binary(path)
-}
-
+/// Validate that `--native-only` is not combined with a Python-only profiling mode.
+///
+/// # Errors
+///
+/// Returns an error message if `--native-only` is used with a mode that
+/// requires Python (e.g. GIL, exception).
 pub(super) fn validate_native_only_mode(opts: &RunOptions) -> Result<(), String> {
     if opts.profiling.native_only && opts.mode.requires_python() {
         return Err(format!(
@@ -160,7 +169,27 @@ pub(super) fn validate_native_only_mode(opts: &RunOptions) -> Result<(), String>
     Ok(())
 }
 
+/// Check whether the executable at `path` looks like a Python binary by
+/// inspecting platform-specific markers (ELF symbols on Linux, Mach-O on macOS).
+#[cfg(target_os = "linux")]
+pub(super) fn binary_has_python_marker(path: &Path) -> bool {
+    chronon_process::startup::linux::file_is_python_binary(path)
+}
+
+/// Check whether the executable at `path` looks like a Python binary by
+/// inspecting platform-specific markers (ELF symbols on Linux, Mach-O on macOS).
+#[cfg(target_os = "macos")]
+pub(super) fn binary_has_python_marker(path: &Path) -> bool {
+    chronon_process::startup::macos::file_is_python_binary(path)
+}
+
 /// Sample rate parser for CLI input.
+///
+/// Accepted values:
+/// - `0` or `max` for unthrottled sampling
+/// - numeric Hz values like `1000`, `500hz`
+/// - `k`/`khz` suffixes like `10k`, `10khz`
+/// - `m` suffix like `1m`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SampleRate(u64);
 

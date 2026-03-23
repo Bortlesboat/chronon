@@ -12,6 +12,8 @@
 
 mod common;
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -89,6 +91,24 @@ fn assert_output_contains_any(output: &Output, patterns: &[&str], context: &str)
     );
 }
 
+fn assert_svg_output(path: &str) {
+    let content = std::fs::read_to_string(path).expect("Failed to read output file");
+    assert!(
+        content.contains("<svg"),
+        "Output should be SVG flamegraph, got: {}",
+        &content[..content.len().min(200)]
+    );
+}
+
+fn assert_svg_has_python_frames(path: &str) {
+    let content = std::fs::read_to_string(path).expect("Failed to read output file");
+    assert!(
+        content.contains("&lt;module&gt;"),
+        "Expected Python frames in SVG output. Preview: {}",
+        &content[..content.len().min(500)]
+    );
+}
+
 /// Compile a minimal C program from source and return its path plus a guard
 /// that keeps the temp dir alive.
 fn build_native_program(source_name: &str, source: &str) -> (PathBuf, TempDir) {
@@ -142,15 +162,8 @@ mod run_output_formats {
         let output = run_chronon_profile(fixture.pid(), "flamegraph", &output_path, 1);
 
         assert_chronon_success(&output, "Flamegraph profiling");
-        let content =
-            std::fs::read_to_string(&output_path).expect("Failed to read flamegraph output");
-        assert!(content.contains("<svg"), "Output should be SVG format");
-        assert!(
-            content.contains("&lt;module&gt;"),
-            "Flamegraph should contain '&lt;module&gt;' from profiled Python frames.\n\
-             Content preview: {}",
-            &content[..content.len().min(500)]
-        );
+        assert_svg_output(&output_path);
+        assert_svg_has_python_frames(&output_path);
     }
 
     #[test]
@@ -926,6 +939,201 @@ mod benchmark_command {
 
 mod run_spawn_process {
     use super::*;
+    use std::process::Child;
+    use std::thread::JoinHandle;
+
+    fn spawn_pipe_reader<R>(mut handle: Option<R>) -> JoinHandle<std::io::Result<Vec<u8>>>
+    where
+        R: Read + Send + 'static,
+    {
+        std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            if let Some(ref mut h) = handle {
+                h.read_to_end(&mut bytes)?;
+            }
+            Ok(bytes)
+        })
+    }
+
+    fn join_pipe_reader(
+        name: &'static str,
+        handle: JoinHandle<std::io::Result<Vec<u8>>>,
+    ) -> std::io::Result<Vec<u8>> {
+        handle
+            .join()
+            .map_err(|_| std::io::Error::other(format!("{name} reader thread panicked")))?
+    }
+
+    #[cfg(unix)]
+    fn kill_process_group(pid: u32) {
+        // SAFETY: negative pid targets the child process group created by the test helper.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+
+    struct SpawnedChronon {
+        child: Option<Child>,
+    }
+
+    impl SpawnedChronon {
+        fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
+            let mut child = self.child.take().expect("child already consumed");
+            let pid = child.id();
+
+            // Drain both pipes concurrently so chronon cannot block on a full
+            // stdout/stderr buffer before it exits.
+            let stdout_reader = spawn_pipe_reader(child.stdout.take());
+            let stderr_reader = spawn_pipe_reader(child.stderr.take());
+
+            // Wait for chronon itself to exit.
+            let status = child.wait()?;
+
+            // Kill the entire process group to clean up any grandchildren
+            // (e.g. `sleep 30` from an exec chain test) that may have
+            // inherited the piped stdout/stderr file descriptors.  Without
+            // this, read_to_end below would block until those grandchildren
+            // exit on their own.
+            #[cfg(unix)]
+            kill_process_group(pid);
+
+            let stdout_bytes = join_pipe_reader("stdout", stdout_reader)?;
+            let stderr_bytes = join_pipe_reader("stderr", stderr_reader)?;
+
+            Ok(std::process::Output {
+                status,
+                stdout: stdout_bytes,
+                stderr: stderr_bytes,
+            })
+        }
+    }
+
+    impl Drop for SpawnedChronon {
+        fn drop(&mut self) {
+            let Some(child) = self.child.as_mut() else {
+                return;
+            };
+            // Kill the entire process group (chronon + any children/grandchildren).
+            #[cfg(unix)]
+            kill_process_group(child.id());
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+
+    fn find_executable(name: &str) -> Option<PathBuf> {
+        #[cfg(unix)]
+        fn is_executable(path: &std::path::Path) -> bool {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        }
+
+        #[cfg(not(unix))]
+        fn is_executable(path: &std::path::Path) -> bool {
+            path.is_file()
+        }
+
+        let path_var = std::env::var_os("PATH")?;
+        std::env::split_paths(&path_var)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file() && is_executable(p))
+    }
+
+    fn require_executable(name: &str, context: &str) -> Option<PathBuf> {
+        let executable = find_executable(name);
+        if executable.is_none() {
+            if should_enforce_tool_presence_in_ci() {
+                panic!("Missing required executable '{name}' in CI");
+            }
+            eprintln!("Skipping {context}: '{name}' not found in PATH");
+        }
+        executable
+    }
+
+    fn should_enforce_tool_presence_in_ci() -> bool {
+        std::env::var("CI").is_ok_and(|v| {
+            let lowered = v.to_ascii_lowercase();
+            lowered == "1" || lowered == "true" || lowered == "yes"
+        })
+    }
+
+    fn write_script(path: &std::path::Path, body: &str) {
+        std::fs::write(path, body)
+            .unwrap_or_else(|e| panic!("Failed to write {}: {e}", path.display()));
+    }
+
+    fn spawn_chronon_run(
+        output_path: &str,
+        duration_secs: &str,
+        command: &[&str],
+    ) -> SpawnedChronon {
+        let mut args = vec!["run", "-o", output_path, "-d", duration_secs, "--"];
+        args.extend_from_slice(command);
+
+        let mut cmd = Command::new(chronon_binary_path());
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        // Put chronon in its own process group so wait_with_output() can
+        // kill the entire group (including grandchildren that may hold
+        // inherited pipe FDs open).
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let child = cmd.spawn().expect("Failed to spawn chronon");
+        SpawnedChronon { child: Some(child) }
+    }
+
+    fn wait_for_ready_or_panic(
+        listener: &TcpListener,
+        connect_context: &str,
+        ready_context: &str,
+    ) -> TcpStream {
+        let mut stream = accept_with_timeout(listener).expect(connect_context);
+        wait_for_signal(&mut stream, b"ready").expect(ready_context);
+        stream
+    }
+
+    fn assert_post_init_exec_failure(
+        build_inline_code: impl FnOnce(u16) -> String,
+        connect_context: &str,
+        ready_context: &str,
+    ) {
+        let python = common::python_path();
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_output = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_output.path().to_string_lossy().to_string();
+        let inline_code = build_inline_code(port);
+
+        let child = spawn_chronon_run(&output_path, "30", &[&python, "-c", &inline_code]);
+        let mut stream = wait_for_ready_or_panic(&listener, connect_context, ready_context);
+        stream
+            .write_all(b"x")
+            .expect("Failed to signal python exec transition");
+
+        let output = child
+            .wait_with_output()
+            .expect("Failed to wait for chronon");
+
+        assert!(
+            !output.status.success(),
+            "Run should fail when target execs after initialization.\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_output_contains_any(
+            &output,
+            &["changed process image during profiling", "exec transition"],
+            "stderr should explain exec transition failure",
+        );
+    }
 
     #[test]
     fn test_run_spawn_python_script() {
@@ -942,24 +1150,12 @@ mod run_spawn_process {
 
         // WHEN
         let start = std::time::Instant::now();
-        let child = Command::new(chronon_binary_path())
-            .args([
-                "run",
-                "-o",
-                &output_path,
-                "-d",
-                "2",
-                "--",
-                &python,
-                script_path.to_str().unwrap(),
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("Failed to spawn chronon");
-
-        let mut stream = accept_with_timeout(&listener).expect("Python script did not connect");
-        wait_for_signal(&mut stream, b"ready").expect("Python script did not send ready");
+        let child = spawn_chronon_run(&output_path, "2", &[&python, script_path.to_str().unwrap()]);
+        let _stream = wait_for_ready_or_panic(
+            &listener,
+            "Python script did not connect",
+            "Python script did not send ready",
+        );
 
         let output = child
             .wait_with_output()
@@ -974,12 +1170,7 @@ mod run_spawn_process {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let content = std::fs::read_to_string(&output_path).expect("Failed to read output file");
-        assert!(
-            content.contains("<svg"),
-            "Output should be SVG flamegraph, got: {}",
-            &content[..content.len().min(200)]
-        );
+        assert_svg_output(&output_path);
     }
 
     #[test]
@@ -997,25 +1188,12 @@ mod run_spawn_process {
         );
 
         // WHEN
-        let child = Command::new(chronon_binary_path())
-            .args([
-                "run",
-                "-o",
-                &output_path,
-                "-d",
-                "2",
-                "--",
-                &python,
-                "-c",
-                &inline_code,
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("Failed to spawn chronon");
-
-        let mut stream = accept_with_timeout(&listener).expect("Python -c did not connect");
-        wait_for_signal(&mut stream, b"ready").expect("Python -c did not send ready");
+        let child = spawn_chronon_run(&output_path, "2", &[&python, "-c", &inline_code]);
+        let _stream = wait_for_ready_or_panic(
+            &listener,
+            "Python -c did not connect",
+            "Python -c did not send ready",
+        );
 
         let output = child
             .wait_with_output()
@@ -1023,11 +1201,92 @@ mod run_spawn_process {
 
         // THEN
         assert_chronon_success(&output, "Spawn Python with -c");
-        let content = std::fs::read_to_string(&output_path).expect("Failed to read output file");
-        assert!(
-            content.contains("<svg"),
-            "Output should be SVG flamegraph, got: {}",
-            &content[..content.len().min(200)]
+        assert_svg_output(&output_path);
+    }
+
+    #[test]
+    fn test_run_spawn_trampoline_exec_chain() {
+        // GIVEN
+        let Some(shell) = require_executable("sh", "trampoline test") else {
+            return;
+        };
+        let Some(env_bin) = require_executable("env", "trampoline test") else {
+            return;
+        };
+
+        let python = common::python_path();
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let step1_path = temp_dir.path().join("step1.sh");
+        let step2_path = temp_dir.path().join("step2.sh");
+
+        let step1 = format!(
+            "#!/bin/sh\n\
+             exec \"{}\" \"{}\" \"$@\"\n",
+            shell.display(),
+            step2_path.display()
+        );
+        write_script(&step1_path, &step1);
+
+        let step2 = format!(
+            "#!/bin/sh\n\
+             PYTHON_BIN=\"$1\"\n\
+             exec \"{}\" \"$PYTHON_BIN\" -c \"import socket,time; s=socket.socket(); s.connect(('127.0.0.1',{port})); s.sendall(b'ready\\n'); time.sleep(30)\"\n",
+            env_bin.display(),
+        );
+        write_script(&step2_path, &step2);
+
+        let temp_output = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_output.path().to_string_lossy().to_string();
+
+        // WHEN
+        let child = spawn_chronon_run(
+            &output_path,
+            "2",
+            &[
+                shell.to_str().unwrap(),
+                step1_path.to_str().unwrap(),
+                &python,
+            ],
+        );
+        let _stream = wait_for_ready_or_panic(
+            &listener,
+            "Trampoline Python process did not connect",
+            "Trampoline Python process did not send ready",
+        );
+
+        let output = child
+            .wait_with_output()
+            .expect("Failed to wait for chronon");
+
+        // THEN
+        assert_chronon_success(&output, "Spawn Python via trampoline exec chain");
+        assert_svg_output(&output_path);
+        assert_svg_has_python_frames(&output_path);
+    }
+
+    #[test]
+    fn test_run_spawn_fails_if_target_execs_after_init() {
+        let Some(shell) = require_executable("sh", "exec-after-init test") else {
+            return;
+        };
+
+        let shell_escaped = shell
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'");
+
+        assert_post_init_exec_failure(
+            |port| {
+                format!(
+                    "import os,socket; \
+                     s=socket.socket(); s.connect(('127.0.0.1',{port})); s.sendall(b'ready\\n'); \
+                     s.recv(1); \
+                     os.execv('{shell_escaped}', ['sh', '-c', 'sleep 30'])"
+                )
+            },
+            "Python process did not connect",
+            "Python process did not send ready",
         );
     }
 }

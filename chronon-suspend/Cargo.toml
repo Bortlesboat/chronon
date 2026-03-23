@@ -15,7 +15,7 @@ workspace = true
 [dependencies]
 chronon-process = { path = "../chronon-process" }
 libc = "0.2"
-nix = { version = "0.29", features = ["process", "ptrace"] }
+nix = { version = "0.29", features = ["process", "ptrace", "event"] }
 tracing = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

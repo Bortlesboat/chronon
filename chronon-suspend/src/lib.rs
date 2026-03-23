@@ -122,6 +122,7 @@
 //! `Interrupted` (profiler stopped it), `Trap` (breakpoint), `GroupStop`
 //! (Linux ptrace group-stop), `MachException` (macOS), or `Signal(sig)`
 //! (received an OS signal).
+pub mod spawn_tracing;
 pub mod suspension;
 
 pub use suspension::{ControllerEvent, EventKind, EventQueue};
