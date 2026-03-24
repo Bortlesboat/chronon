@@ -2,7 +2,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use crate::cli::output::{warn_with, CliDiagnostic};
+use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
 use crate::cli::{CaptureOptions, OutputFormat};
 
 /// Options for run command.
@@ -133,8 +133,21 @@ pub(super) fn should_use_traced_spawn_startup(opts: &RunOptions) -> bool {
 ///
 /// Returns an error message if `--native-only` is used with a mode that
 /// requires Python (e.g. GIL, exception).
-pub(super) fn validate_native_only_mode(opts: &RunOptions) -> Result<(), String> {
+fn validate_native_only_mode(opts: &RunOptions) -> Result<(), String> {
     opts.capture.validate_native_only()
+}
+
+/// Validate `--native-only` mode and abort with a diagnostic on conflict.
+pub(super) fn ensure_native_only_mode_valid(opts: &RunOptions) {
+    if let Err(err) = validate_native_only_mode(opts) {
+        fatal_with(
+            CliDiagnostic::error(
+                "`--native-only` cannot be combined with the requested profiling mode.",
+            )
+            .cause(err)
+            .fix("Use `--mode wall` or `--mode cpu` with `--native-only`, or point Chronon at a Python process."),
+        );
+    }
 }
 
 /// Check whether the executable at `path` looks like a Python binary by

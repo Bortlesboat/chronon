@@ -106,18 +106,8 @@ impl NativeUnwinder {
             .map_err(|e| Error::RuntimeError(e.to_string()))?;
 
         let mut core = NativeUnwinderCore::new(-1, config);
-        let sym_modules: Vec<SymModule> = core_loader
-            .modules()
-            .iter()
-            .map(|m| SymModule {
-                path: m.path.clone(),
-                avma_range: m.avma_range.clone(),
-                base_avma: m.base_avma,
-                base_svma: m.base_svma,
-                is_executable: m.is_executable,
-                is_python_runtime: false,
-            })
-            .collect();
+        let sym_modules: Vec<SymModule> =
+            core_loader.modules().iter().map(SymModule::from).collect();
         core.set_symbol_modules(sym_modules);
         core.replace_framehop_modules(core_loader.build_framehop_modules());
 
@@ -165,26 +155,7 @@ impl NativeUnwinder {
                 .module_manager
                 .modules()
                 .iter()
-                .map(|m| {
-                    #[cfg(target_os = "linux")]
-                    let base_svma = m.base_svma;
-                    #[cfg(target_os = "macos")]
-                    let base_svma = m.section_info.as_ref().map_or(0, |s| s.base_svma);
-                    // On Linux, is_executable comes from /proc/pid/maps perms.
-                    // On macOS, symbol kind filtering handles this, so default to true.
-                    #[cfg(target_os = "linux")]
-                    let is_executable = m.is_executable;
-                    #[cfg(target_os = "macos")]
-                    let is_executable = true;
-                    SymModule {
-                        path: m.path.clone(),
-                        avma_range: m.avma_range.clone(),
-                        base_avma: m.base_avma,
-                        base_svma,
-                        is_executable,
-                        is_python_runtime: false,
-                    }
-                })
+                .map(SymModule::from)
                 .collect();
             self.core.set_symbol_modules(sym_modules);
         }
@@ -341,8 +312,19 @@ impl NativeUnwinder {
     #[cfg(target_os = "macos")]
     pub fn check_and_refresh_modules(&mut self) -> bool {
         if self.module_manager.check_for_changes() {
-            let _ = self.refresh_modules();
-            true
+            match self.refresh_modules() {
+                Ok(()) => true,
+                Err(err) => {
+                    if err.is_process_gone() || err.os_error_code() == Some(libc::ENOENT) {
+                        tracing::debug!("Skipping native module refresh after target exit: {err}");
+                    } else {
+                        tracing::warn!(
+                            "Failed to refresh native modules after change detection: {err}"
+                        );
+                    }
+                    false
+                }
+            }
         } else {
             false
         }

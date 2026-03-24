@@ -118,6 +118,24 @@ pub fn interrupt_process(pid: i32) -> Result<()> {
     send_signal(pid, libc::SIGINT)
 }
 
+fn send_signal(pid: i32, signal: libc::c_int) -> Result<()> {
+    // SAFETY: `kill` is the OS API for signaling another process. The caller
+    // supplies the PID and signal number; this function only forwards them.
+    let rc = unsafe { libc::kill(pid, signal) };
+    if rc == 0 {
+        return Ok(());
+    }
+
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => Err(Error::ProcessNotFound(format!("pid {pid}"))),
+        Some(libc::EPERM) => Err(Error::PermissionDenied(format!("pid {pid}"))),
+        _ => Err(Error::OsError(format!(
+            "kill(pid={pid}, signal={signal}) failed: {err}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,23 +169,5 @@ mod tests {
             &id("/usr/bin/python3", None),
             &id("/usr/bin/python3", Some(1))
         ));
-    }
-}
-
-fn send_signal(pid: i32, signal: libc::c_int) -> Result<()> {
-    // SAFETY: `kill` is the OS API for signaling another process. The caller
-    // supplies the PID and signal number; this function only forwards them.
-    let rc = unsafe { libc::kill(pid, signal) };
-    if rc == 0 {
-        return Ok(());
-    }
-
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::ESRCH) => Err(Error::ProcessNotFound(format!("pid {pid}"))),
-        Some(libc::EPERM) => Err(Error::PermissionDenied(format!("pid {pid}"))),
-        _ => Err(Error::OsError(format!(
-            "kill(pid={pid}, signal={signal}) failed: {err}"
-        ))),
     }
 }

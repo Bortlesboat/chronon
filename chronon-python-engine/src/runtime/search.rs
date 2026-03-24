@@ -96,6 +96,37 @@ pub fn get_py_runtime_address(pid: i32) -> Result<usize> {
 /// # Errors
 /// Returns an error if the Python binary cannot be found or the `PyRuntime` section is missing.
 #[cfg(target_os = "linux")]
+fn resolve_core_python_load_bias(
+    elf: &goblin::elf::Elf,
+    python_lib: &chronon_process::process::corefile::SharedLibrary,
+) -> Result<u64> {
+    use chronon_process::elf::collect_load_segments;
+    use chronon_process::elf::compute_vma_bias_for_mapping_strict;
+
+    if python_lib.is_rendezvous {
+        return Ok(python_lib.avma_start);
+    }
+
+    let segments = collect_load_segments(elf);
+    let mapping_size = python_lib.avma_end.saturating_sub(python_lib.avma_start);
+    compute_vma_bias_for_mapping_strict(
+        &segments,
+        python_lib.file_off_start,
+        python_lib.avma_start,
+        mapping_size,
+    )
+    .ok_or_else(|| {
+        Error::InvalidData(format!(
+            "Could not correlate Python core mapping 0x{:x}-0x{:x} (file offset 0x{:x}) in '{}' to an ELF PT_LOAD contribution",
+            python_lib.avma_start,
+            python_lib.avma_end,
+            python_lib.file_off_start,
+            python_lib.path.display(),
+        ))
+    })
+}
+
+#[cfg(target_os = "linux")]
 pub fn get_py_runtime_address_from_core(
     core: &chronon_process::process::corefile::CoreFileProcess,
 ) -> Result<usize> {
@@ -128,25 +159,7 @@ pub fn get_py_runtime_address_from_core(
         })
         .ok_or_else(|| Error::NotPython("PyRuntime section not found in Python binary".into()))?;
 
-    // Compute load_bias: the runtime relocation applied by the dynamic linker.
-    // For rendezvous entries: avma_start IS the load bias (l_addr).
-    // For NT_FILE entries: derive from the mapping and matched PT_LOAD segment
-    // using the same page-aligned matching as the native engine.
-    use chronon_process::elf::collect_load_segments;
-    use chronon_process::elf::find_load_segment_for_file_offset;
-    let load_bias = if python_lib.is_rendezvous {
-        python_lib.avma_start
-    } else {
-        let segments = collect_load_segments(&elf);
-        find_load_segment_for_file_offset(&segments, python_lib.file_off_start)
-            .map(|seg| {
-                python_lib
-                    .avma_start
-                    .wrapping_sub(python_lib.file_off_start - seg.p_offset)
-                    .wrapping_sub(seg.p_vaddr)
-            })
-            .unwrap_or(0)
-    };
+    let load_bias = resolve_core_python_load_bias(&elf, python_lib)?;
 
     // Formula: runtime_addr = load_bias + section.sh_addr
     // (section.sh_addr is the VMA from ELF, load_bias adjusts for ASLR)

@@ -6,8 +6,8 @@
 //! unwinder creation, timing out to a native-only fallback when appropriate.
 use super::RunOptions;
 use crate::cli::output::{
-    detected_unsupported_python_runtime, unsupported_python_runtime_message, warn_with,
-    CliDiagnostic, UnsupportedPythonRuntimeMessage,
+    detected_unsupported_python_runtime, unsupported_python_runtime_message,
+    version_is_definitively_unsupported, warn_with, CliDiagnostic, UnsupportedPythonRuntimeMessage,
 };
 use crate::cli::unwinder::AnyUnwinder;
 use chronon::error_messages::program_display_name;
@@ -25,6 +25,10 @@ use std::time::{Duration, Instant};
 
 /// Default startup probe timeout in milliseconds.
 pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 500;
+
+const FIX_RETRY_PYTHON_OR_NATIVE: &str = "Retry with a Python process that stays alive long enough to sample, or use `--mode wall` / `--mode cpu` with `--native` for non-Python targets.";
+const FIX_USE_NATIVE_MODE: &str =
+    "Use `--mode wall` or `--mode cpu` with `--native`, or point Chronon at a Python process.";
 /// Give the initial traced startup stop its own minimum budget.
 ///
 /// The first `PTRACE_TRACEME` / `PT_TRACE_ME` stop is an OS-level spawn
@@ -232,6 +236,12 @@ fn detect_unsupported_python_runtime_from_executable(
     executable: &str,
 ) -> Option<UnsupportedPythonRuntimeMessage> {
     let version = detect_python_version_from_executable(executable)?;
+    // Executable-only version probing cannot distinguish Chronon's patched 3.12
+    // runtime from upstream 3.12, so only emit the fast-exit unsupported hint
+    // when the version alone is enough to prove incompatibility.
+    if !version_is_definitively_unsupported(&version) {
+        return None;
+    }
     Some(unsupported_python_runtime_message(&version))
 }
 
@@ -371,7 +381,7 @@ impl<'a> StartupProbeContext<'a> {
                             self.executable,
                             self.opts.capture.mode.name(),
                         ),
-                        "Retry with a Python process that stays alive long enough to sample, or use `--mode wall` / `--mode cpu` with `--native` for non-Python targets.",
+                        FIX_RETRY_PYTHON_OR_NATIVE,
                     ));
                 }
                 return Err(StartupError::direct(
@@ -384,7 +394,7 @@ impl<'a> StartupProbeContext<'a> {
                         self.executable,
                         self.opts.capture.mode.name(),
                     ),
-                    "Use `--mode wall` or `--mode cpu` with `--native`, or point Chronon at a Python process.",
+                    FIX_USE_NATIVE_MODE,
                 ));
             }
             return Err(StartupError::direct(
@@ -397,7 +407,7 @@ impl<'a> StartupProbeContext<'a> {
                     self.executable,
                     self.opts.capture.mode.name()
                 ),
-                "Retry with a Python process that stays alive long enough to sample, or use `--mode wall` / `--mode cpu` with `--native` for non-Python targets.",
+                FIX_RETRY_PYTHON_OR_NATIVE,
             ));
         }
         if !self.opts.capture.native {

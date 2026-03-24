@@ -76,7 +76,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Attach(msg) => write!(f, "failed to attach to target process: {msg}"),
-            Error::NotPython => write!(f, "target process is not a supported Python runtime"),
+            Error::NotPython => f.write_str(crate::error_messages::not_python_message()),
             Error::Sample { message, .. } => write!(f, "failed to collect sample: {message}"),
             Error::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             Error::Internal(e) => write!(f, "{e}"),
@@ -96,13 +96,10 @@ impl From<chronon_unwind::Error> for Error {
     }
 }
 
-/// Map a low-level unwind error to an API error, routing well-known error
-/// classes to their dedicated variants and everything else to `fallback`.
+/// Map a low-level unwind error to an API error, routing permission-denied
+/// errors to their dedicated variant and everything else to `fallback`.
 #[inline]
 fn map_unwind_error(err: chronon_unwind::Error, fallback: fn(String) -> Error) -> Error {
-    if err.is_not_python() {
-        return Error::NotPython;
-    }
     if err.is_permission_denied() {
         return Error::PermissionDenied(err.to_string());
     }
@@ -869,8 +866,9 @@ impl Sampler {
     #[inline]
     pub fn sample(&mut self) -> Result<&StackTrace> {
         let mut result = std::mem::take(&mut self.result);
-        self.fill_stack_trace(&mut result)?;
+        let fill_result = self.fill_stack_trace(&mut result);
         self.result = result;
+        fill_result?;
         Ok(&self.result)
     }
 
@@ -1012,13 +1010,16 @@ mod tests {
     }
 
     #[test]
-    fn test_map_attach_error_preserves_not_python() {
+    fn test_map_attach_error_keeps_not_python_detail_on_attach() {
         let err = chronon_unwind::Error::NotPython(
             "Failed to find PyRuntime section in process 1234".to_string(),
         );
         match map_attach_error(err) {
-            Error::NotPython => {}
-            other => panic!("expected NotPython, got {other:?}"),
+            Error::Attach(message) => {
+                assert!(message.contains("Not a Python process"));
+                assert!(message.contains("Failed to find PyRuntime section"));
+            }
+            other => panic!("expected Attach, got {other:?}"),
         }
     }
 
@@ -1058,7 +1059,7 @@ mod tests {
     #[test]
     fn test_not_python_display_uses_user_facing_message() {
         let rendered = format!("{}", Error::NotPython);
-        assert!(rendered.contains("not a supported Python runtime"));
+        assert!(rendered.contains("not a Python interpreter"));
     }
 
     #[test]

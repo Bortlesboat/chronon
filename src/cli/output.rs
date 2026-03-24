@@ -212,7 +212,7 @@ pub fn native_feature_required_diagnostic() -> CliDiagnostic {
         .fix("Rebuild Chronon with default features or `--features native`.")
 }
 
-pub fn add_permission_guidance(mut message: CliDiagnostic) -> CliDiagnostic {
+fn add_permission_guidance(mut message: CliDiagnostic) -> CliDiagnostic {
     let guidance = permission_guidance();
     message = message.detail(guidance.context);
     for detail in guidance.details {
@@ -404,6 +404,14 @@ pub fn pid_program_name(pid: i32) -> Option<String> {
     Some(program_display_name(identity.executable_path()))
 }
 
+/// Build a summary line for a non-Python process, including the program name when known.
+pub fn non_python_summary(pid: i32) -> String {
+    match pid_program_name(pid) {
+        Some(program) => format!("Process {pid} is running `{program}`, not Python."),
+        None => format!("Process {pid} is not running Python."),
+    }
+}
+
 /// Structured wording for a detected-but-unsupported Python runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsupportedPythonRuntimeMessage {
@@ -456,9 +464,15 @@ impl From<UnsupportedPythonRuntimeMessage> for CliDiagnostic {
     }
 }
 
+pub(crate) fn version_is_definitively_unsupported(version: &DetectedPythonVersion) -> bool {
+    !version.is_supported_upstream_runtime() && !version.is_upstream_312()
+}
+
 pub fn detected_unsupported_python_runtime(pid: i32) -> Option<UnsupportedPythonRuntimeMessage> {
-    let process = chronon_process::attach(pid).ok()?;
-    let version = detect_live_python_version(pid, &process)?;
+    let version = detect_live_python_version(pid)?;
+    if !version_is_definitively_unsupported(&version) {
+        return None;
+    }
     Some(unsupported_python_runtime_message(&version))
 }
 
@@ -482,7 +496,7 @@ pub fn target_pid_diagnostic(
     target_error_diagnostic(summary, err)
 }
 
-pub fn format_thread_status(status: ThreadStatus) -> String {
+fn format_thread_status(status: ThreadStatus) -> String {
     let mut badges = Vec::new();
 
     if status.contains(ThreadStatus::HAS_GIL) {

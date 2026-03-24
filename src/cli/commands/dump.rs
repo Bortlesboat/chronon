@@ -19,7 +19,7 @@ use crate::cli::native_unwinder::CoreNativeOnlyUnwinder;
 #[cfg(not(feature = "native"))]
 use crate::cli::output::native_feature_required_diagnostic;
 use crate::cli::output::{
-    ensure_process_exists, fatal_with, pid_program_name, print_incomplete_warning,
+    ensure_process_exists, fatal_with, non_python_summary, print_incomplete_warning,
     print_interpreter_header, print_no_frames, print_thread_header, symbols,
     target_error_diagnostic, target_pid_diagnostic, warn_with, CliDiagnostic,
 };
@@ -225,30 +225,10 @@ pub fn run(
     #[allow(unused)] lib_method: &CoreLibMethod,
     opts: &DumpOptions,
 ) {
-    use chronon::{DebugConfig, NativeUnwindConfig, ProfilingConfig, PythonUnwindConfig};
-
-    let config = UnwinderConfig {
-        profiling: ProfilingConfig {
-            mode: ProfilingMode::All,
-            blocking: opts.capture.blocking,
-            ..Default::default()
-        },
-        native: NativeUnwindConfig {
-            enabled: opts.capture.native,
-            ..Default::default()
-        },
-        python: PythonUnwindConfig {
-            gc: !opts.capture.no_gc,
-            opcodes: opts.capture.opcodes,
-            locals: opts.capture.locals,
-            ..Default::default()
-        },
-        debug: DebugConfig::default(),
-    };
+    let config = opts.capture.to_unwinder_config(ProfilingMode::All);
 
     if let (Some(p), None) = (pid, core.as_ref()) {
         ensure_process_exists(p);
-        let program = pid_program_name(p);
 
         if opts.capture.native_only {
             #[cfg(feature = "native")]
@@ -264,11 +244,6 @@ pub fn run(
         }
 
         if !chronon::is_python_process(p) {
-            let non_python_summary = program.as_ref().map_or_else(
-                || format!("Process {p} is not running Python."),
-                |program| format!("Process {p} is running `{program}`, not Python."),
-            );
-
             #[cfg(feature = "native")]
             if opts.capture.native {
                 run_live_native_only_dump(p, opts);
@@ -276,7 +251,7 @@ pub fn run(
             }
 
             fatal_with(
-                CliDiagnostic::error(non_python_summary)
+                CliDiagnostic::error(non_python_summary(p))
                     .detail("Chronon's default dump mode reads Python frames. This target only exposes native stacks.")
                     .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely."),
             );

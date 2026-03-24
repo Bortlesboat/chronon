@@ -3,21 +3,19 @@
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use colored::{Color, Colorize};
+use colored::Colorize;
 
 use chronon::{ThreadSelection, UnwinderConfig};
 
 use crate::cli::output::{fatal_with, target_pid_diagnostic};
 use crate::cli::stats_output::{
     print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
-    SamplingStatsSummary,
+    success_rate_color, SamplingStatsSummary,
 };
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 use crate::cli::ThreadMode;
 
 const BENCHMARK_PROGRESS_INTERVAL: u64 = 10000;
-const SUCCESS_RATE_HIGH_THRESHOLD: f64 = 95.0;
-const SUCCESS_RATE_MEDIUM_THRESHOLD: f64 = 80.0;
 
 struct BenchmarkResults {
     wall_time: f64,
@@ -182,13 +180,7 @@ fn run_benchmark(unwinder: &mut InitializedAnyUnwinder, duration_seconds: u64) -
             };
             let success_rate = (sample_count as f64 / total_attempts as f64) * 100.0;
 
-            let success_color = if success_rate >= SUCCESS_RATE_HIGH_THRESHOLD {
-                Color::Green
-            } else if success_rate >= SUCCESS_RATE_MEDIUM_THRESHOLD {
-                Color::Yellow
-            } else {
-                Color::Red
-            };
+            let success_color = success_rate_color(success_rate);
 
             print!(
                 "\r{} {total_attempts} | {} {} | {} {} | {} {}    ",

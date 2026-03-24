@@ -3,10 +3,14 @@
 //! This module provides address-to-symbol resolution for native stack frames.
 //! It handles caching and batch symbolization.
 
-use crate::NativeSymbol;
+use crate::{ModuleImageBase, NativeSymbol};
 
+#[cfg(target_os = "linux")]
+use crate::linux::ModuleInfo as LinuxModuleInfo;
 #[cfg(target_os = "macos")]
 use crate::macos::map_file_readonly;
+#[cfg(target_os = "macos")]
+use crate::macos::ModuleInfo as MacOSModuleInfo;
 #[cfg(target_os = "macos")]
 use memmap2::Mmap;
 #[cfg(target_os = "macos")]
@@ -34,21 +38,53 @@ use std::rc::Rc;
 
 /// Module information for symbolization.
 ///
-/// Each SymModule represents a single memory mapping with per-mapping bases.
-/// Symbolization always computes the address form required by the active
-/// backend from the mapping bases (`SVMA` on Linux, `Relative` on macOS).
-/// This works correctly for binaries with non-uniform PT_LOAD bias.
+/// Each `SymModule` represents a single memory mapping with a mapping-specific
+/// `avma_range` and an optional resolved image base.
+/// Symbolization computes the address form required by the active backend from
+/// that shared image base (`SVMA` on Linux, `Relative` on macOS). Unresolved
+/// mappings are skipped.
 #[derive(Clone)]
 pub struct SymModule {
     pub path: PathBuf,
     pub avma_range: Range<u64>,
-    pub base_avma: u64,
-    pub base_svma: u64,
+    pub image_base: Option<ModuleImageBase>,
     /// Whether this mapping has executable permissions.
     /// Non-executable mappings (data sections) should not be symbolized.
     pub is_executable: bool,
     /// Whether this module is the Python runtime binary/shared library.
     pub is_python_runtime: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl From<&LinuxModuleInfo> for SymModule {
+    fn from(module: &LinuxModuleInfo) -> Self {
+        Self {
+            path: module.path.clone(),
+            avma_range: module.avma_range.clone(),
+            image_base: module.image_base,
+            is_executable: module.is_executable,
+            is_python_runtime: false,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<&MacOSModuleInfo> for SymModule {
+    fn from(module: &MacOSModuleInfo) -> Self {
+        Self {
+            path: module.path.clone(),
+            avma_range: module.avma_range.clone(),
+            image_base: Some(ModuleImageBase::new(
+                module.base_avma,
+                module
+                    .section_info
+                    .as_ref()
+                    .map_or(0, |info| info.base_svma),
+            )),
+            is_executable: true,
+            is_python_runtime: false,
+        }
+    }
 }
 
 /// Cached symbols - wrapped in Rc for cheap cloning
@@ -752,10 +788,14 @@ impl SymbolizerWrapper {
                 self.cache.insert(addr, Rc::clone(&empty));
                 continue;
             };
+            let Some(image_base) = module.image_base else {
+                self.cache.insert(addr, Rc::clone(&empty));
+                continue;
+            };
 
             let path = module.path.clone();
-            let svma = addr - module.base_avma + module.base_svma;
-            let module_offset = addr - module.base_avma;
+            let svma = image_base.svma_for_avma(addr);
+            let module_offset = image_base.relative_address(addr);
             let module_rc = module_name_rc(&path);
 
             let symbols = self
@@ -793,14 +833,17 @@ impl SymbolizerWrapper {
                 continue;
             }
 
-            // Find module containing this address
             let module_info = self.modules.iter().find(|m| m.avma_range.contains(&addr));
             let Some(module) = module_info else {
                 self.cache.insert(addr, Rc::clone(&empty));
                 continue;
             };
+            let Some(image_base) = module.image_base else {
+                self.cache.insert(addr, Rc::clone(&empty));
+                continue;
+            };
 
-            let relative_addr = addr - module.base_avma;
+            let relative_addr = image_base.relative_address(addr);
             let path = module.path.clone();
             let is_python_runtime = module.is_python_runtime;
             let module_rc = module_name_rc(&path);
@@ -1214,8 +1257,7 @@ mod tests {
         SymModule {
             path: PathBuf::from(path),
             avma_range: 0x1000..0x2000,
-            base_avma: 0x1000,
-            base_svma: 0x1000,
+            image_base: Some(ModuleImageBase::new(0x1000, 0x1000)),
             is_executable: true,
             is_python_runtime: false,
         }

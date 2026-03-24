@@ -297,8 +297,8 @@ impl DyldModuleManager {
             let refreshed_addr = self.resolve_all_image_info_addr(true)?;
             if refreshed_addr != info_addr {
                 info_addr = refreshed_addr;
-                infos = self.read_all_image_infos(info_addr)?;
             }
+            infos = self.read_all_image_infos(info_addr)?;
         }
 
         Ok((info_addr, infos))
@@ -318,11 +318,8 @@ impl DyldModuleManager {
             Err(_) => return false,
         };
 
-        if infos.version >= 14 && infos.info_array_change_timestamp != 0 {
-            if infos.info_array_change_timestamp != self.last_change_timestamp {
-                self.last_change_timestamp = infos.info_array_change_timestamp;
-                return true;
-            }
+        if self.has_pending_timestamp_change(&infos) {
+            return true;
         } else {
             // Fallback for older dyld: check if image count changed
             // This is less reliable but better than nothing
@@ -408,7 +405,21 @@ impl DyldModuleManager {
             self.macho_cache.clear();
         }
 
+        self.record_processed_timestamp(&image_infos);
+
         Ok(changed || pending_section_info)
+    }
+
+    fn has_pending_timestamp_change(&self, infos: &DyldAllImageInfos) -> bool {
+        infos.version >= 14
+            && infos.info_array_change_timestamp != 0
+            && infos.info_array_change_timestamp != self.last_change_timestamp
+    }
+
+    fn record_processed_timestamp(&mut self, infos: &DyldAllImageInfos) {
+        if infos.version >= 14 && infos.info_array_change_timestamp != 0 {
+            self.last_change_timestamp = infos.info_array_change_timestamp;
+        }
     }
 
     /// Get the `dyld_all_image_infos` address via `task_info`.

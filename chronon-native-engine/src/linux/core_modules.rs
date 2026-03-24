@@ -4,14 +4,13 @@
 //! similar to `ModuleManager` but for offline analysis of core dumps.
 //!
 //! Creates one framehop module per memory mapping (not per library) with
-//! per-mapping bases computed from ELF PT_LOAD segments. This ensures
-//! framehop's invariant `AVMA - base_avma == SVMA - base_svma` holds
-//! for each mapping, even when PT_LOAD biases differ across segments.
+//! mapping-specific ranges and image-wide bases.
 
 use super::elf_loader;
-use super::modules::{ElfSectionInfo, ModuleInfo};
+use super::types::{ElfSectionInfo, ModuleInfo};
 use crate::error::{Error, Result};
 use crate::FramehopSectionData;
+use crate::ModuleImageBase;
 use crate::{is_python_module, path_to_name, ModuleSource};
 use chronon_process::process::corefile::SharedLibrary;
 
@@ -26,7 +25,7 @@ use std::path::{Path, PathBuf};
 /// Unlike `ModuleManager` which reads from /proc/[pid]/maps,
 /// `CoreModuleLoader` works with the `SharedLibrary` list from `CoreFileProcess`.
 ///
-/// Creates one `ModuleInfo` per memory mapping with per-mapping bases.
+/// Creates one `ModuleInfo` per memory mapping with image-wide bases.
 pub struct CoreModuleLoader {
     /// Loaded modules with DWARF info (one per mapping)
     modules: Vec<ModuleInfo>,
@@ -95,25 +94,51 @@ impl CoreModuleLoader {
         let section_info = self.load_or_get_elf_sections(path)?;
         let name = path_to_name(path);
         let is_python = is_python_module(&name);
-
-        // Compute per-mapping bases from the matched PT_LOAD segment
-        let base_avma = lib.avma_start - lib.file_off_start;
-        let base_svma = chronon_process::elf::find_load_segment_for_file_offset(
+        let layout = elf_loader::ElfImageLayout::new(&section_info);
+        let resolved = layout.resolve_mapping(
+            lib.file_off_start,
+            lib.avma_start,
+            lib.avma_end.saturating_sub(lib.avma_start),
+        );
+        // When resolve_mapping fails (common in core files with partial or
+        // unaligned mappings), fall back to a bias-based computation so the
+        // mapping is still available for unwinding/symbolization.
+        let (image_base, is_executable) = if let Some(resolved) = resolved {
+            (Some(resolved.image_base), resolved.is_executable)
+        } else if let Some(seg) = chronon_process::elf::find_load_segment_for_file_offset(
             &section_info.load_segments,
             lib.file_off_start,
-        )
-        .map(|seg| seg.p_vaddr - seg.p_offset)
-        .unwrap_or(section_info.base_svma);
+        ) {
+            let bias = chronon_process::elf::compute_vma_bias(
+                seg.p_offset,
+                seg.p_vaddr,
+                lib.file_off_start,
+                lib.avma_start,
+            );
+            let base_svma = seg.p_vaddr.wrapping_sub(seg.p_offset);
+            (
+                Some(ModuleImageBase::new(
+                    base_svma.wrapping_add(bias),
+                    base_svma,
+                )),
+                true, // NT_FILE doesn't provide perms; assume executable
+            )
+        } else {
+            let base_avma = lib.avma_start.wrapping_sub(lib.file_off_start);
+            (
+                Some(ModuleImageBase::new(base_avma, section_info.base_svma)),
+                true,
+            )
+        };
 
         self.modules.push(ModuleInfo {
             name,
             path: path.clone(),
             avma_range: lib.avma_start..lib.avma_end,
-            base_avma,
-            base_svma,
+            image_base,
             file_off_start: lib.file_off_start,
             is_python,
-            is_executable: true, // NT_FILE doesn't provide perms; assume executable
+            is_executable,
             section_info: Some(section_info),
         });
 
@@ -129,23 +154,26 @@ impl CoreModuleLoader {
         let name = path_to_name(path);
         let is_python = is_python_module(&name);
         let load_bias = lib.avma_start; // rendezvous base_addr is the load bias
+        let layout = elf_loader::ElfImageLayout::new(&section_info);
 
         for seg in &section_info.load_segments {
             let avma_start = load_bias + seg.p_vaddr;
             let avma_end = avma_start + seg.p_memsz;
             let file_off_start = seg.p_offset;
-            let base_avma = avma_start - file_off_start;
-            let base_svma = seg.p_vaddr - seg.p_offset;
+            let resolved =
+                layout.resolve_mapping(file_off_start, avma_start, avma_end - avma_start);
+            let image_base = resolved.map(|resolved| resolved.image_base);
+            let is_executable =
+                resolved.map_or((seg.p_flags & 0x1) != 0, |resolved| resolved.is_executable);
 
             self.modules.push(ModuleInfo {
                 name: name.clone(),
                 path: path.clone(),
                 avma_range: avma_start..avma_end,
-                base_avma,
-                base_svma,
+                image_base,
                 file_off_start,
                 is_python,
-                is_executable: (seg.p_flags & 0x1) != 0, // PF_X
+                is_executable,
                 section_info: Some(section_info.clone()),
             });
         }
@@ -171,7 +199,7 @@ impl CoreModuleLoader {
         Ok(section_info)
     }
 
-    /// Build framehop modules from loaded module information.
+    /// Build framehop modules from loaded executable module mappings.
     #[tracing::instrument(
         name = "Build framehop modules (core file)",
         level = "debug",
@@ -180,6 +208,7 @@ impl CoreModuleLoader {
     pub fn build_framehop_modules(&self) -> Vec<framehop::Module<FramehopSectionData>> {
         self.modules
             .iter()
+            .filter(|module| module.is_executable)
             .filter_map(elf_loader::module_to_framehop)
             .collect()
     }
@@ -200,10 +229,57 @@ impl ModuleSource for CoreModuleLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux::test_fixtures::{fake_exec_section_info, fake_underflow_section_info};
+    use std::path::PathBuf;
 
     #[test]
     fn test_core_module_loader_empty() {
         let loader = CoreModuleLoader::from_shared_libs(&[]).unwrap();
         assert!(loader.modules().is_empty());
+    }
+
+    #[test]
+    fn test_elf_image_layout_marks_underflow_segment_non_executable() {
+        let section_info = fake_underflow_section_info();
+        let resolved = elf_loader::ElfImageLayout::new(&section_info)
+            .resolve_mapping(0x11b000, 0x7f90_3cfe_1000, 0x7000)
+            .unwrap();
+
+        assert!(!resolved.is_executable);
+        assert_eq!(resolved.image_base.avma, 0x7f90_3cec_7000);
+    }
+
+    #[test]
+    fn test_build_framehop_modules_skips_non_executable_core_mappings() {
+        let loader = CoreModuleLoader {
+            modules: vec![
+                ModuleInfo {
+                    name: "libsodium.so".into(),
+                    path: PathBuf::from("/lib/libsodium.so"),
+                    avma_range: 0x7f90_3cfe_1000..0x7f90_3cfe_e000,
+                    image_base: Some(ModuleImageBase::new(0x7f90_3cec_6000, 0)),
+                    file_off_start: 0x11b000,
+                    is_python: false,
+                    is_executable: false,
+                    section_info: Some(fake_underflow_section_info()),
+                },
+                ModuleInfo {
+                    name: "libpython.so".into(),
+                    path: PathBuf::from("/lib/libpython.so"),
+                    avma_range: 0x1000..0x2000,
+                    image_base: Some(ModuleImageBase::new(0x1000, 0)),
+                    file_off_start: 0,
+                    is_python: true,
+                    is_executable: true,
+                    section_info: Some(fake_exec_section_info()),
+                },
+            ],
+            elf_cache: HashMap::new(),
+        };
+
+        let fh_modules = loader.build_framehop_modules();
+
+        assert_eq!(fh_modules.len(), 1);
+        assert_eq!(fh_modules[0].name(), "libpython.so");
     }
 }

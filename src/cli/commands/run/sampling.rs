@@ -271,17 +271,27 @@ fn wait_until_deadline(deadline: Instant) {
 }
 
 #[inline]
-fn advance_sample_deadline(mut deadline: Instant, now: Instant, interval: Duration) -> Instant {
+fn advance_sample_deadline(deadline: Instant, now: Instant, interval: Duration) -> Instant {
     if interval.is_zero() {
         return now;
     }
 
-    loop {
-        match deadline.checked_add(interval) {
-            Some(next_deadline) if next_deadline <= now => deadline = next_deadline,
-            Some(next_deadline) => return next_deadline,
-            None => return now,
-        }
+    // Use O(1) arithmetic instead of a loop to avoid stalling the sampling
+    // thread when the interval is very small and the overshoot is large
+    // (e.g. 1 MHz rate with a 100ms scheduling delay = 100k iterations).
+    // Stay in u64 to avoid u128 software division on the hot path.
+    let elapsed_nanos = now.saturating_duration_since(deadline).as_nanos() as u64;
+    let interval_nanos = interval.as_nanos() as u64;
+    let skip_count = elapsed_nanos / interval_nanos;
+    let Some(skip_nanos) = skip_count
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(interval_nanos))
+    else {
+        return now;
+    };
+    match deadline.checked_add(Duration::from_nanos(skip_nanos)) {
+        Some(next) => next,
+        None => now,
     }
 }
 

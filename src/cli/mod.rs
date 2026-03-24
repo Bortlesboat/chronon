@@ -107,8 +107,12 @@ pub(crate) struct RunArgs {
     #[arg(short = 'p', long)]
     pid: Option<i32>,
 
-    /// Command to run (after `--`, e.g. `chronon run -- python3 app.py`)
-    #[arg(last = true, value_hint = ValueHint::CommandWithArguments)]
+    /// Command to run (any executable, passed through as-is)
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_hint = ValueHint::CommandWithArguments
+    )]
     command: Vec<String>,
 
     /// Output file path [default: profile.<ext>]

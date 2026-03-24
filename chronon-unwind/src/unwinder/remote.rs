@@ -134,8 +134,10 @@ pub(crate) struct UnwinderBuilder {
     mode: ProfilingMode,
 }
 
+/// Number of early samples during which macOS eagerly refreshes modules
+/// (unconditional refresh) before switching to dyld timestamp polling.
 #[cfg(target_os = "macos")]
-const MACOS_EAGER_MODULE_REFRESH_SAMPLES: u64 = 8;
+pub const MACOS_EAGER_MODULE_REFRESH_SAMPLES: u64 = 8;
 
 impl UnwinderBuilder {
     pub fn build(self) -> RemoteUnwinder<Process, NoNativeCapture, Uninitialized, NativeDisabled> {

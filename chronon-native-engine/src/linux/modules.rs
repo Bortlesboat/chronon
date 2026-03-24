@@ -3,97 +3,14 @@
 //! This module parses `/proc/[pid]/maps` to discover loaded libraries and
 //! extracts DWARF unwind information (.`eh_frame`, .`eh_frame_hdr`) for framehop.
 
+use super::types::{ElfSectionInfo, ModuleInfo};
 use crate::error::Result;
 use crate::FramehopSectionData;
-use crate::{is_python_module, path_to_name, ModuleInfoRecord, ModuleSource};
-use std::collections::HashMap;
-use std::ops::Range;
+#[cfg(test)]
+use crate::ModuleImageBase;
+use crate::{is_python_module, path_to_name, ModuleSource};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-/// Information about a loaded module/DSO in the target process.
-///
-/// Each `ModuleInfo` represents a single memory mapping (not a whole library).
-/// Multiple `ModuleInfo` entries may share the same path but have different
-/// `avma_range`, `base_avma`, and `base_svma` values.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModuleInfo {
-    /// Module name (e.g., "libpython3.12.so.1.0")
-    pub name: String,
-
-    /// Full path to the module file
-    pub path: PathBuf,
-
-    /// Address range in process memory (AVMA - Actual Virtual Memory Address)
-    pub avma_range: Range<u64>,
-
-    /// Base address for relocation calculations.
-    /// Per-mapping: `base_avma = avma_start - file_off_start`.
-    pub base_avma: u64,
-
-    /// Per-mapping base SVMA from the matched PT_LOAD segment.
-    /// `base_svma = seg.p_vaddr - seg.p_offset` for the PT_LOAD backing this mapping.
-    /// Satisfies framehop's invariant: `AVMA - base_avma == SVMA - base_svma`.
-    pub base_svma: u64,
-
-    /// File offset corresponding to `avma_range.start`.
-    pub file_off_start: u64,
-
-    /// Whether this is the Python runtime module
-    pub is_python: bool,
-
-    /// Whether this mapping has executable permissions (from /proc/pid/maps)
-    pub is_executable: bool,
-
-    /// ELF section information for framehop (loaded lazily)
-    pub section_info: Option<ElfSectionInfo>,
-}
-
-impl ModuleInfoRecord for ModuleInfo {
-    fn avma_range(&self) -> &Range<u64> {
-        &self.avma_range
-    }
-
-    fn is_python(&self) -> bool {
-        self.is_python
-    }
-}
-
-pub use chronon_process::elf::LoadSegment;
-
-/// ELF section addresses and data needed for DWARF unwinding.
-///
-/// The `eh_frame` and `eh_frame_hdr` fields are wrapped in `Arc` to enable
-/// cheap cloning when sharing section info between multiple memory mappings
-/// of the same library. This avoids redundant allocations (typical `eh_frame`
-/// is 50-200KB, so sharing is significant).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ElfSectionInfo {
-    /// Base stated virtual address (from ELF headers, first PT_LOAD page-aligned)
-    pub base_svma: u64,
-
-    /// .text section range (SVMA)
-    pub text_svma: Option<Range<u64>>,
-
-    /// .`eh_frame` section address (SVMA)
-    pub eh_frame_svma: Option<u64>,
-
-    /// .`eh_frame` section data (Arc-wrapped for zero-copy sharing across modules)
-    pub eh_frame: Option<Arc<[u8]>>,
-
-    /// .`eh_frame_hdr` section address (SVMA)
-    pub eh_frame_hdr_svma: Option<u64>,
-
-    /// .`eh_frame_hdr` section data (Arc-wrapped for zero-copy sharing across modules)
-    pub eh_frame_hdr: Option<Arc<[u8]>>,
-
-    /// .got section range (SVMA) - needed for some DWARF expressions
-    pub got_svma: Option<Range<u64>>,
-
-    /// PT_LOAD segments sorted by file offset.
-    /// Used to compute per-mapping base_svma from file offsets.
-    pub load_segments: Vec<LoadSegment>,
-}
 
 /// Manages loaded modules for a target process.
 ///
@@ -103,16 +20,9 @@ pub struct ElfSectionInfo {
 /// Supports polling-based change detection via `check_for_changes()` which
 /// monitors the tail of the `link_map` chain for new library loads.
 pub struct ModuleManager {
-    /// Target process ID
     pid: i32,
-
-    /// Loaded modules
     modules: Vec<ModuleInfo>,
-
-    /// Generation counter for cache invalidation
     generation: u64,
-
-    /// Cached module data by path
     elf_cache: HashMap<PathBuf, ElfSectionInfo>,
 
     /// Address of the last `link_map` entry (the one with `l_next == NULL`).
@@ -230,10 +140,12 @@ impl ModuleManager {
         let mut new_modules = Self::parse_maps(&content);
         preserve_existing_section_info(&self.modules, &mut new_modules);
         let changed = new_modules.len() != self.modules.len()
-            || new_modules
-                .iter()
-                .zip(self.modules.iter())
-                .any(|(a, b)| a.path != b.path || a.avma_range != b.avma_range);
+            || new_modules.iter().zip(self.modules.iter()).any(|(a, b)| {
+                a.path != b.path
+                    || a.avma_range != b.avma_range
+                    || a.file_off_start != b.file_off_start
+                    || a.is_executable != b.is_executable
+            });
 
         if changed {
             self.modules = new_modules;
@@ -289,15 +201,13 @@ impl ModuleManager {
         let path_buf = PathBuf::from(path);
         let name = path_to_name(&path_buf);
         let is_python = is_python_module(&name);
-        let base_avma = start.saturating_sub(file_offset);
         let is_executable = perms.contains('x');
 
         Some(ModuleInfo {
             name,
             path: path_buf,
             avma_range: start..end,
-            base_avma,
-            base_svma: 0, // computed later after ELF is loaded
+            image_base: None,
             file_off_start: file_offset,
             is_python,
             is_executable,
@@ -305,34 +215,24 @@ impl ModuleManager {
         })
     }
 
-    /// Compute per-mapping base_svma for all modules.
+    /// Compute image-wide bases for all loaded mappings.
     ///
-    /// For each module, matches its `file_off_start` to a PT_LOAD segment
-    /// and sets `base_svma = seg.p_vaddr - seg.p_offset`. This ensures
-    /// framehop's invariant holds per-mapping even for non-uniform PT_LOAD bias.
+    /// Each mapping keeps its own `avma_range`, but the resolved image base is
+    /// shared across mappings of the same object when correlation succeeds.
     fn compute_mapping_bases(&mut self) {
-        // Build lookup: path -> load_segments (cloned to avoid borrow conflict)
-        let mut segments_by_path: HashMap<PathBuf, Vec<LoadSegment>> = HashMap::new();
-        for module in &self.modules {
-            if let Some(ref info) = module.section_info {
-                segments_by_path
-                    .entry(module.path.clone())
-                    .or_insert_with(|| info.load_segments.clone());
-            }
-        }
-
         for module in &mut self.modules {
-            if let Some(segments) = segments_by_path.get(&module.path) {
-                if let Some(seg) = chronon_process::elf::find_load_segment_for_file_offset(
-                    segments,
+            let Some(ref info) = module.section_info else {
+                continue;
+            };
+
+            let layout = super::elf_loader::ElfImageLayout::new(info);
+            module.image_base = layout
+                .resolve_mapping(
                     module.file_off_start,
-                ) {
-                    module.base_svma = seg.p_vaddr - seg.p_offset;
-                } else if let Some(ref info) = module.section_info {
-                    // Fallback to global base_svma
-                    module.base_svma = info.base_svma;
-                }
-            }
+                    module.avma_range.start,
+                    module.mapping_span(),
+                )
+                .map(|resolved| resolved.image_base);
         }
     }
 
@@ -350,7 +250,7 @@ impl ModuleManager {
     }
 
     fn ensure_section_info_loaded(&mut self) {
-        let pending_paths: Vec<PathBuf> = self
+        let pending_paths: HashSet<PathBuf> = self
             .modules
             .iter()
             .filter(|module| module.section_info.is_none())
@@ -360,7 +260,7 @@ impl ModuleManager {
         let mut loaded = HashMap::new();
         for path in pending_paths {
             let section_info = self.load_elf_sections(&path).ok();
-            loaded.entry(path).or_insert(section_info);
+            loaded.insert(path, section_info);
         }
 
         for module in &mut self.modules {
@@ -374,16 +274,10 @@ impl ModuleManager {
         self.compute_mapping_bases();
     }
 
-    /// Build framehop modules from loaded module information.
+    /// Build framehop modules from loaded executable module mappings.
     ///
-    /// Creates one framehop Module per `/proc/[pid]/maps` mapping, where each Module
-    /// gets its own tight `avma_range` and per-mapping `base_avma`/`base_svma`.
-    ///
-    /// Each mapping's bases are computed to satisfy framehop's invariant:
-    ///   `AVMA - base_avma == SVMA - base_svma`
-    /// where:
-    ///   `base_avma = avma_start - file_off_start`
-    ///   `base_svma = seg.p_vaddr - seg.p_offset` (matched PT_LOAD segment)
+    /// Creates one framehop Module per executable `/proc/[pid]/maps` mapping
+    /// with a tight `avma_range` and a resolved image base.
     ///
     /// Section data (.eh_frame, etc.) is shared across all mappings of the same
     /// library via Arc-wrapped buffers.
@@ -391,7 +285,6 @@ impl ModuleManager {
     pub fn build_framehop_modules(&mut self) -> Vec<framehop::Module<FramehopSectionData>> {
         self.ensure_section_info_loaded();
 
-        // Build lookup: path -> ElfSectionInfo (from whichever mapping has it)
         let mut section_info_by_path: HashMap<&PathBuf, &ElfSectionInfo> = HashMap::new();
         for module in &self.modules {
             if let Some(ref info) = module.section_info {
@@ -399,27 +292,12 @@ impl ModuleManager {
             }
         }
 
-        // Create one framehop Module per mapping with per-mapping bases
         self.modules
             .iter()
+            .filter(|module| module.is_executable)
             .filter_map(|module| {
-                // Only create modules for paths that have section info
                 let section_info = section_info_by_path.get(&module.path)?;
-
-                // Create a ModuleInfo with this mapping's own avma_range and bases
-                let module_for_framehop = ModuleInfo {
-                    name: module.name.clone(),
-                    path: module.path.clone(),
-                    avma_range: module.avma_range.clone(),
-                    base_avma: module.base_avma,
-                    base_svma: module.base_svma,
-                    file_off_start: module.file_off_start,
-                    is_python: module.is_python,
-                    is_executable: module.is_executable,
-                    section_info: Some((*section_info).clone()),
-                };
-
-                super::elf_loader::module_to_framehop(&module_for_framehop)
+                super::elf_loader::module_to_framehop_with_section_info(module, section_info)
             })
             .collect()
     }
@@ -446,9 +324,9 @@ fn preserve_existing_section_info(previous: &[ModuleInfo], new_modules: &mut [Mo
                     &module.path,
                     module.avma_range.start,
                     module.avma_range.end,
-                    module.base_avma,
+                    module.file_off_start,
                 ),
-                (module.base_svma, section_info),
+                section_info,
             );
         }
     }
@@ -459,10 +337,9 @@ fn preserve_existing_section_info(previous: &[ModuleInfo], new_modules: &mut [Mo
                 &module.path,
                 module.avma_range.start,
                 module.avma_range.end,
-                module.base_avma,
+                module.file_off_start,
             );
-            if let Some((base_svma, section_info)) = preserved.remove(&key) {
-                module.base_svma = base_svma;
+            if let Some(section_info) = preserved.remove(&key) {
                 module.section_info = Some(section_info);
             }
         }
@@ -472,6 +349,9 @@ fn preserve_existing_section_info(previous: &[ModuleInfo], new_modules: &mut [Mo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux::test_fixtures::{
+        fake_exec_section_info, fake_hard_case_section_info, fake_underflow_section_info,
+    };
 
     #[test]
     fn test_parse_maps_line() {
@@ -483,8 +363,7 @@ mod tests {
             name: "libc.so.6".to_string(),
             path: PathBuf::from("/lib/x86_64-linux-gnu/libc.so.6"),
             avma_range: 0x7f12_3456_0000..0x7f12_3457_0000,
-            base_avma: 0x7f12_3455_f000, // start - offset = 0x7f1234560000 - 0x1000
-            base_svma: 0,
+            image_base: None,
             file_off_start: 0x1000,
             is_python: false,
             is_executable: true,
@@ -500,8 +379,7 @@ mod tests {
             name: "libpython3.12.so.1.0".to_string(),
             path: PathBuf::from("/usr/lib/libpython3.12.so.1.0"),
             avma_range: 0x7f56_7890_0000..0x7f56_78a0_0000,
-            base_avma: 0x7f56_7890_0000, // offset is 0
-            base_svma: 0,
+            image_base: None,
             file_off_start: 0,
             is_python: true,
             is_executable: true,
@@ -520,7 +398,8 @@ mod tests {
         // This simulates a typical shared library with multiple mappings
 
         // Real-world example: libpython3.13.so.1.0 segments
-        // Note: all segments calculate the same base_avma (start - file_offset)
+        // Parsing should keep tight mapping ranges and leave image-base
+        // resolution for the ELF correlation step.
         let lines = [
             "7fbecf400000-7fbecf43a000 r--p 00000000 00:1d 4526268 /usr/lib/libpython3.13.so.1.0",
             "7fbecf43a000-7fbecf703000 r-xp 0003a000 00:1d 4526268 /usr/lib/libpython3.13.so.1.0",
@@ -535,13 +414,10 @@ mod tests {
             .collect();
         assert_eq!(modules.len(), 5);
 
-        // All should have the same base_avma
-        let expected_base = 0x7fbe_cf40_0000_u64; // First segment start (offset 0)
         for module in &modules {
             assert_eq!(
-                module.base_avma, expected_base,
-                "All segments should calculate same base_avma: segment at {:x} has base {:x}",
-                module.avma_range.start, module.base_avma
+                module.image_base, None,
+                "parse_maps_line should not guess image bases before ELF correlation"
             );
         }
 
@@ -577,13 +453,8 @@ mod tests {
             .collect();
         assert_eq!(modules.len(), 3);
 
-        // All should have the same base_avma despite the gap
-        let expected_base = 0x7f00_0000_0000_u64;
         for module in &modules {
-            assert_eq!(
-                module.base_avma, expected_base,
-                "Segments with gap should still have same base_avma"
-            );
+            assert_eq!(module.image_base, None);
         }
 
         // Each module should have its own tight avma_range (no gap spanning)
@@ -614,26 +485,6 @@ mod tests {
         }
     }
 
-    /// Create a fake `ElfSectionInfo` for testing.
-    fn fake_section_info() -> ElfSectionInfo {
-        ElfSectionInfo {
-            base_svma: 0,
-            text_svma: Some(0x1000..0x2000),
-            eh_frame_svma: Some(0x3000),
-            eh_frame: Some(Arc::from(vec![0u8; 64])),
-            eh_frame_hdr_svma: Some(0x3100),
-            eh_frame_hdr: Some(Arc::from(vec![0u8; 32])),
-            got_svma: Some(0x4000..0x4100),
-            load_segments: vec![LoadSegment {
-                p_offset: 0,
-                p_filesz: 0x5000,
-                p_memsz: 0x5000,
-                p_vaddr: 0,
-                p_flags: 0x5, // PF_R | PF_X
-            }],
-        }
-    }
-
     #[test]
     fn test_build_framehop_one_module_per_mapping() {
         // A library with 3 contiguous mappings should produce 3 framehop modules,
@@ -643,19 +494,17 @@ mod tests {
                 name: "libfoo.so".into(),
                 path: PathBuf::from("/lib/libfoo.so"),
                 avma_range: 0x1000..0x2000,
-                base_avma: 0x1000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x1000, 0)),
                 file_off_start: 0,
                 is_python: false,
                 is_executable: true,
-                section_info: Some(fake_section_info()),
+                section_info: Some(fake_exec_section_info()),
             },
             ModuleInfo {
                 name: "libfoo.so".into(),
                 path: PathBuf::from("/lib/libfoo.so"),
                 avma_range: 0x2000..0x3000,
-                base_avma: 0x1000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x1000, 0)),
                 file_off_start: 0x1000,
                 is_python: false,
                 is_executable: true,
@@ -665,8 +514,7 @@ mod tests {
                 name: "libfoo.so".into(),
                 path: PathBuf::from("/lib/libfoo.so"),
                 avma_range: 0x3000..0x4000,
-                base_avma: 0x1000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x1000, 0)),
                 file_off_start: 0x2000,
                 is_python: false,
                 is_executable: true,
@@ -704,30 +552,27 @@ mod tests {
                 name: "libA.so".into(),
                 path: PathBuf::from("/lib/libA.so"),
                 avma_range: 0x1000..0x2000,
-                base_avma: 0x1000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x1000, 0)),
                 file_off_start: 0,
                 is_python: false,
                 is_executable: true,
-                section_info: Some(fake_section_info()),
+                section_info: Some(fake_exec_section_info()),
             },
             ModuleInfo {
                 name: "libB.so".into(),
                 path: PathBuf::from("/lib/libB.so"),
                 avma_range: 0x2000..0x3000,
-                base_avma: 0x2000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x2000, 0)),
                 file_off_start: 0,
                 is_python: false,
                 is_executable: true,
-                section_info: Some(fake_section_info()),
+                section_info: Some(fake_exec_section_info()),
             },
             ModuleInfo {
                 name: "libA.so".into(),
                 path: PathBuf::from("/lib/libA.so"),
                 avma_range: 0x4000..0x5000,
-                base_avma: 0x1000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x1000, 0)),
                 file_off_start: 0x3000,
                 is_python: false,
                 is_executable: true,
@@ -775,8 +620,7 @@ mod tests {
                 name: "libnosections.so".into(),
                 path: PathBuf::from("/lib/libnosections.so"),
                 avma_range: 0x1000..0x2000,
-                base_avma: 0x1000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x1000, 0)),
                 file_off_start: 0,
                 is_python: false,
                 is_executable: true,
@@ -786,8 +630,7 @@ mod tests {
                 name: "libnosections.so".into(),
                 path: PathBuf::from("/lib/libnosections.so"),
                 avma_range: 0x2000..0x3000,
-                base_avma: 0x1000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x1000, 0)),
                 file_off_start: 0x1000,
                 is_python: false,
                 is_executable: true,
@@ -809,19 +652,17 @@ mod tests {
                 name: "libA.so".into(),
                 path: PathBuf::from("/lib/libA.so"),
                 avma_range: 0x1000..0x2000,
-                base_avma: 0x1000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x1000, 0)),
                 file_off_start: 0,
                 is_python: false,
                 is_executable: true,
-                section_info: Some(fake_section_info()),
+                section_info: Some(fake_exec_section_info()),
             },
             ModuleInfo {
                 name: "libA.so".into(),
                 path: PathBuf::from("/lib/libA.so"),
                 avma_range: 0x2000..0x3000,
-                base_avma: 0x1000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x1000, 0)),
                 file_off_start: 0x1000,
                 is_python: false,
                 is_executable: true,
@@ -831,19 +672,17 @@ mod tests {
                 name: "libB.so".into(),
                 path: PathBuf::from("/lib/libB.so"),
                 avma_range: 0x5000..0x6000,
-                base_avma: 0x5000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x5000, 0)),
                 file_off_start: 0,
                 is_python: false,
                 is_executable: true,
-                section_info: Some(fake_section_info()),
+                section_info: Some(fake_exec_section_info()),
             },
             ModuleInfo {
                 name: "libB.so".into(),
                 path: PathBuf::from("/lib/libB.so"),
                 avma_range: 0x6000..0x7000,
-                base_avma: 0x5000,
-                base_svma: 0,
+                image_base: Some(ModuleImageBase::new(0x5000, 0)),
                 file_off_start: 0x1000,
                 is_python: false,
                 is_executable: true,
@@ -873,6 +712,45 @@ mod tests {
         for m in &lib_b {
             assert_eq!(m.base_avma(), 0x5000);
         }
+    }
+
+    #[test]
+    fn test_build_framehop_skips_non_executable_underflow_mapping() {
+        let modules = vec![ModuleInfo {
+            name: "libsodium.so".into(),
+            path: PathBuf::from("/lib/libsodium.so"),
+            avma_range: 0x7f90_3cfe_1000..0x7f90_3cfe_e000,
+            image_base: Some(ModuleImageBase::new(0x7f90_3cec_6000, 0)),
+            file_off_start: 0x11b000,
+            is_python: false,
+            is_executable: false,
+            section_info: Some(fake_underflow_section_info()),
+        }];
+
+        let mut mgr = ModuleManager::with_modules(modules);
+        let fh_modules = mgr.build_framehop_modules();
+
+        assert!(fh_modules.is_empty());
+    }
+
+    #[test]
+    fn test_build_framehop_uses_image_base_for_hard_case_mapping() {
+        let modules = vec![ModuleInfo {
+            name: "libxul.so".into(),
+            path: PathBuf::from("/lib/libxul.so"),
+            avma_range: 0x55d6_0538_4000..0x55d6_062e_1000,
+            image_base: Some(ModuleImageBase::new(0x55d6_03ec_7000, 0)),
+            file_off_start: 0x14bd000,
+            is_python: false,
+            is_executable: true,
+            section_info: Some(fake_hard_case_section_info()),
+        }];
+
+        let mut mgr = ModuleManager::with_modules(modules);
+        let fh_modules = mgr.build_framehop_modules();
+
+        assert_eq!(fh_modules.len(), 1);
+        assert_eq!(fh_modules[0].base_avma(), 0x55d6_03ec_6000);
     }
 
     struct MockLinkMapReader {

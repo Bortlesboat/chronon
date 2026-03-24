@@ -6,6 +6,7 @@
 
 use goblin::elf::program_header::PT_LOAD;
 use goblin::elf::Elf;
+use std::sync::OnceLock;
 
 /// A PT_LOAD segment from an ELF binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,18 +58,106 @@ pub fn collect_load_segments(elf: &Elf) -> Vec<LoadSegment> {
 /// the segment with the larger `page_floor(p_offset)` wins. Since segments are
 /// sorted by `p_offset`, reverse iteration returns the most-specific match.
 ///
-/// # Platform assumptions
-///
-/// Uses a 4 KiB page size, matching the system page size on x86_64 Linux.
-/// This must be updated if the crate targets aarch64 with 16 KiB or 64 KiB pages.
+/// Uses the current host's runtime page size when evaluating page-aligned
+/// segment ranges.
 pub fn find_load_segment_for_file_offset(
     segments: &[LoadSegment],
     file_off: u64,
 ) -> Option<&LoadSegment> {
-    find_load_segment_for_file_offset_pagesz(segments, file_off, PAGE_SIZE)
+    find_load_segment_for_file_offset_pagesz(segments, file_off, system_page_size())
 }
 
-const PAGE_SIZE: u64 = 0x1000;
+/// Find the PT_LOAD segment whose file contribution should be used as the
+/// reference for computing an image-wide AVMA bias for a mapping.
+///
+/// This deliberately does not use simple overlap. A mapping can be larger than
+/// the file-backed part of the segment due to alignment or BSS, and some real
+/// systems expose partial mappings of a segment. We therefore accept either:
+/// - the segment fully containing the mapping's file range, or
+/// - the mapping's file range fully containing the segment's file range.
+pub fn find_load_contribution_for_file_range(
+    segments: &[LoadSegment],
+    file_off: u64,
+    mapping_span: u64,
+) -> Option<&LoadSegment> {
+    segments
+        .iter()
+        .find(|seg| file_ranges_correlate(seg.p_offset, seg.p_filesz, file_off, mapping_span))
+}
+
+/// Compute the SVMA-to-AVMA bias for a mapping using the matching PT_LOAD
+/// contribution from the ELF image.
+///
+/// The returned bias is image-wide: adding it to the ELF image's base SVMA
+/// yields the actual image base AVMA in the target process.
+pub fn compute_vma_bias_for_mapping_strict(
+    segments: &[LoadSegment],
+    mapping_start_file_offset: u64,
+    mapping_start_avma: u64,
+    mapping_span: u64,
+) -> Option<u64> {
+    let seg =
+        find_load_contribution_for_file_range(segments, mapping_start_file_offset, mapping_span)?;
+    Some(compute_vma_bias_for_load_segment(
+        seg,
+        mapping_start_file_offset,
+        mapping_start_avma,
+    ))
+}
+
+const DEFAULT_PAGE_SIZE: u64 = 0x1000;
+
+fn system_page_size() -> u64 {
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size > 0 {
+            page_size as u64
+        } else {
+            DEFAULT_PAGE_SIZE
+        }
+    })
+}
+
+/// Check whether two file ranges mutually contain each other (either A
+/// contains B or B contains A).
+pub fn file_ranges_correlate(a_start: u64, a_size: u64, b_start: u64, b_size: u64) -> bool {
+    let a_end = a_start.saturating_add(a_size);
+    let b_end = b_start.saturating_add(b_size);
+    (a_start <= b_start && b_end <= a_end) || (b_start <= a_start && a_end <= b_end)
+}
+
+/// Compute the SVMA-to-AVMA bias from a known reference point.
+///
+/// Given a reference whose file offset and SVMA are known, together with the
+/// mapping's start file offset and start AVMA, returns the bias such that
+/// `svma + bias == avma` for any address in the image.
+pub fn compute_vma_bias(
+    reference_file_offset: u64,
+    reference_svma: u64,
+    mapping_start_file_offset: u64,
+    mapping_start_avma: u64,
+) -> u64 {
+    // Use wrapping arithmetic throughout: the intermediate values and final
+    // bias are all valid as wrapping u64 since SVMA-to-AVMA biases can be
+    // negative when viewed as unsigned.
+    let file_delta = reference_file_offset.wrapping_sub(mapping_start_file_offset);
+    let reference_avma = mapping_start_avma.wrapping_add(file_delta);
+    reference_avma.wrapping_sub(reference_svma)
+}
+
+fn compute_vma_bias_for_load_segment(
+    seg: &LoadSegment,
+    mapping_start_file_offset: u64,
+    mapping_start_avma: u64,
+) -> u64 {
+    compute_vma_bias(
+        seg.p_offset,
+        seg.p_vaddr,
+        mapping_start_file_offset,
+        mapping_start_avma,
+    )
+}
 
 /// Inner implementation with explicit page size (for testing with non-4K pages).
 fn find_load_segment_for_file_offset_pagesz(
@@ -268,5 +357,27 @@ mod tests {
 
         let computed_svma = entry_avma - base_avma + base_svma;
         assert_eq!(computed_svma, entry_svma, "round-trip SVMA must match");
+    }
+
+    #[test]
+    fn test_find_load_contribution_for_file_range_prefers_containing_segment() {
+        let segs = rust_pie_segments();
+
+        let matched = find_load_contribution_for_file_range(&segs, 0x13000, 0x41000).unwrap();
+        assert_eq!(matched.p_offset, 0x13c10);
+    }
+
+    #[test]
+    fn test_compute_vma_bias_for_mapping_strict_rejects_page_overlap_guess() {
+        let segs = vec![LoadSegment {
+            p_offset: 0x13c10,
+            p_filesz: 0x1000,
+            p_memsz: 0x1000,
+            p_vaddr: 0x23c10,
+            p_flags: 0x5,
+        }];
+
+        let strict = compute_vma_bias_for_mapping_strict(&segs, 0x13000, 0x5555_5556_8000, 0x800);
+        assert_eq!(strict, None);
     }
 }

@@ -18,8 +18,8 @@ use crate::cli::output::{fatal_with, symbols, target_error_diagnostic, CliDiagno
 use crate::cli::unwinder::{AnyUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 
 use super::config::{
-    binary_has_python_marker, create_unwinder_config, get_profiling_mode, resolve_executable,
-    should_use_traced_spawn_startup, validate_native_only_mode,
+    binary_has_python_marker, create_unwinder_config, ensure_native_only_mode_valid,
+    get_profiling_mode, resolve_executable, should_use_traced_spawn_startup,
 };
 use super::lifecycle::{
     check_early_exit, ensure_exception_detection_supported, kill_child, start_subprocess_tracker,
@@ -81,13 +81,7 @@ pub(super) fn run_spawn(
     running: Arc<AtomicBool>,
     config: &RunConfig,
 ) {
-    if let Err(err) = validate_native_only_mode(&config.opts) {
-        fatal_with(
-            CliDiagnostic::error("`--native-only` cannot be combined with the requested profiling mode.")
-                .cause(err)
-                .fix("Use `--mode wall` or `--mode cpu` with `--native-only`, or point Chronon at a Python process."),
-        );
-    }
+    ensure_native_only_mode_valid(&config.opts);
 
     let request = SpawnRequest::new(command, config);
     let mut target = bootstrap_spawn_target(&request, target_rate, config);

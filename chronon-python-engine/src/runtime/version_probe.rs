@@ -11,7 +11,6 @@ use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
 use chronon_process::startup::lib_name_matches_libpython;
 use chronon_process::startup::{is_python_executable_name, is_python_module};
-use chronon_process::ProcessMemory;
 use regex::bytes::Regex;
 
 #[cfg(target_os = "linux")]
@@ -73,10 +72,7 @@ impl fmt::Display for DetectedPythonVersion {
 }
 
 #[must_use]
-pub fn detect_live_python_version<P: ProcessMemory>(
-    pid: i32,
-    _process: &P,
-) -> Option<DetectedPythonVersion> {
+pub fn detect_live_python_version(pid: i32) -> Option<DetectedPythonVersion> {
     #[cfg(target_os = "linux")]
     {
         detect_live_python_version_linux(pid)
@@ -96,11 +92,14 @@ pub fn detect_live_python_version<P: ProcessMemory>(
 
 #[must_use]
 pub fn detect_python_version_from_executable(executable: &str) -> Option<DetectedPythonVersion> {
+    let executable = normalize_deleted_path_for_probe(executable);
     let basename = module_basename(executable);
     if !is_python_executable_name(basename) {
         return None;
     }
-    detect_python_version_from_binary(executable)
+    let resolved = resolve_executable_for_probe(executable)?;
+    let resolved = resolved.to_string_lossy();
+    detect_python_version_from_binary(resolved.as_ref())
 }
 
 #[cfg(target_os = "linux")]
@@ -112,14 +111,16 @@ fn detect_live_python_version_linux(pid: i32) -> Option<DetectedPythonVersion> {
     let mut seen = std::collections::HashSet::new();
     let mut python_binaries: Vec<String> = Vec::new();
     for entry in &entries {
-        if entry.path.starts_with('[')
-            || entry.path.ends_with(']')
-            || !path_is_python_module(&entry.path)
-        {
+        if entry.path.starts_with('[') || entry.path.ends_with(']') {
             continue;
         }
-        if seen.insert(entry.path.as_str()) {
-            python_binaries.push(entry.path.clone());
+        let path = normalize_deleted_path_for_probe(&entry.path);
+        if !path_is_python_module(path) {
+            continue;
+        }
+        let owned = path.to_string();
+        if seen.insert(owned.clone()) {
+            python_binaries.push(owned);
         }
     }
     python_binaries.sort_by_key(|p| {
@@ -188,14 +189,15 @@ fn version_regex() -> &'static Regex {
     })
 }
 
-/// Matches null-terminated `PY_VERSION` strings like `\03.11.15\0` in `.rodata`.
-/// Null-byte boundaries prevent false positives from longer strings like
+/// Matches null-terminated `PY_VERSION` strings like `3.11.15\0` in `.rodata`.
+/// The string may start at the beginning of the scanned slice or after a null
+/// byte. Those boundaries prevent false positives from longer strings like
 /// `GLIBC_2.28` or `protobuf 3.21.12`.
 fn rodata_version_regex() -> &'static Regex {
     static RODATA_VERSION_REGEX: OnceLock<Regex> = OnceLock::new();
     RODATA_VERSION_REGEX.get_or_init(|| {
         Regex::new(
-            r"\x00(?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2})(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+)?\x00",
+            r"(?:^|\x00)(?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2})(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+)?\x00",
         )
         .expect("rodata version regex should compile")
     })
@@ -233,8 +235,24 @@ fn module_basename(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+fn resolve_executable_for_probe(executable: &str) -> Option<std::path::PathBuf> {
+    let path = Path::new(executable);
+    if path.components().count() > 1 {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(executable))
+        .find(|candidate| candidate.is_file())
+}
+
 fn path_is_python_module(path: &str) -> bool {
     is_python_module(module_basename(path))
+}
+
+fn normalize_deleted_path_for_probe(path: &str) -> &str {
+    path.strip_suffix(" (deleted)").unwrap_or(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -397,7 +415,7 @@ mod tests {
 
     #[test]
     fn scans_full_sys_version_in_binary_data() {
-        let data = b"\0stuff\03.11.15+ (main, Oct 24 2022, 18:26:48) [GCC 12.2.0]\0more";
+        let data = b"\x00stuff\x0003.11.15+ (main, Oct 24 2022, 18:26:48) [GCC 12.2.0]\x00more";
         let version = scan_version_bytes(data, VersionSource::BinaryString)
             .expect("full sys.version string should be detected");
 
@@ -410,7 +428,7 @@ mod tests {
 
     #[test]
     fn rejects_bare_version_without_parenthetical() {
-        let result = scan_version_bytes(b"\03.11.15+\0", VersionSource::BinaryString);
+        let result = scan_version_bytes(b"\x0003.11.15+\x00", VersionSource::BinaryString);
         assert!(result.is_none());
     }
 

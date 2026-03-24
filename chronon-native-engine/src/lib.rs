@@ -110,6 +110,7 @@ pub mod error;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod module_base;
 pub mod module_traits;
 pub mod symbols;
 pub mod types;
@@ -127,6 +128,7 @@ pub use capture::{CapturedWhileStopped, LiveNativeCapture, ReadyToUnwind};
 #[cfg(target_os = "linux")]
 pub use capture::{CoreFileCapture, LinuxLiveCapture};
 pub use error::{Error, Result};
+pub use module_base::ModuleImageBase;
 pub use module_traits::{ModuleInfoRecord, ModuleSource};
 pub use symbols::{SymModule, SymbolizerWrapper, SymbolsRc};
 pub use types::{

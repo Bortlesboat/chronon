@@ -48,7 +48,9 @@ impl LiveNativeCapture<CapturedWhileStopped> {
         stopped: chronon_suspend::ThreadStopped,
     ) -> Option<Self> {
         let captured = capture.capture_inner(native_tid)?;
-        if captured.tid as u64 != stopped.tid() as u64 {
+        // captured.tid is i32 (from thread_act as i32); compare as u32
+        // to avoid sign-extension when the port value has bit 31 set.
+        if captured.tid as u32 != stopped.tid() {
             return None;
         }
         Some(Self::from_stopped(captured, stopped))
@@ -134,28 +136,20 @@ mod linux_live {
 
     /// Live Linux process capture via ptrace.
     pub struct LinuxLiveCapture {
-        pid: i32,
         stack_size: usize,
     }
 
     impl LinuxLiveCapture {
         /// Create capture for the given process.
         #[must_use]
-        pub fn new(pid: i32, stack_size: usize) -> Self {
+        pub fn new(_pid: i32, stack_size: usize) -> Self {
             Self {
-                pid,
                 stack_size: if stack_size == 0 {
                     chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE
                 } else {
                     stack_size
                 },
             }
-        }
-
-        /// Get the process ID.
-        #[must_use]
-        pub fn pid(&self) -> i32 {
-            self.pid
         }
 
         fn capture_stopped_thread(&self, tid: i32) -> Option<CapturedThreadState> {

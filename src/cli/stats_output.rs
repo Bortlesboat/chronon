@@ -7,6 +7,18 @@ use chronon::stats::ErrorStatsFormatter;
 use super::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 
 const STATS_HEADER_WIDTH: usize = 60;
+const SUCCESS_RATE_HIGH_THRESHOLD: f64 = 95.0;
+const SUCCESS_RATE_MEDIUM_THRESHOLD: f64 = 80.0;
+
+pub(crate) fn success_rate_color(rate: f64) -> Color {
+    if rate >= SUCCESS_RATE_HIGH_THRESHOLD {
+        Color::Green
+    } else if rate >= SUCCESS_RATE_MEDIUM_THRESHOLD {
+        Color::Yellow
+    } else {
+        Color::Red
+    }
+}
 
 enum SamplingStatsKind {
     Benchmark,
@@ -89,10 +101,7 @@ impl SamplingStatsSummary {
     fn sample_count_for_rate(&self) -> u64 {
         match self.kind {
             SamplingStatsKind::Benchmark => self.successful_count,
-            // Run collectors count per-thread samples, so use successful
-            // sampling iterations here to keep the reported rate comparable
-            // to the configured cadence and benchmark output.
-            SamplingStatsKind::ProfilingRun { .. } => self.successful_count,
+            SamplingStatsKind::ProfilingRun { collected_samples } => collected_samples,
         }
     }
 
@@ -137,49 +146,52 @@ impl SamplingStatsSummary {
     }
 }
 
-pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
+fn print_section_header(title: &str, color: Color) {
     let separator = "=".repeat(STATS_HEADER_WIDTH + 1);
-    println!("\n{}", separator.green().bold());
-    println!("{}", stats.title.green().bold());
-    println!("{}", separator.green().bold());
+    println!("\n{}", separator.color(color).bold());
+    println!("{}", title.color(color).bold());
+    println!("{}", separator.color(color).bold());
+}
+
+fn print_stat(label: &str, value: &str, color: Color) {
+    println!("  {} {}", label.cyan(), value.color(color));
+}
+
+pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
+    print_section_header(stats.title, Color::Green);
 
     println!("\n{}", "Basic Statistics:".cyan().bold());
-    println!(
-        "  {} {} seconds",
-        "Wall time:".cyan(),
-        format!("{:.3}", stats.wall_time_secs).yellow()
+    print_stat(
+        "Wall time:",
+        &format!("{:.3} seconds", stats.wall_time_secs),
+        Color::Yellow,
     );
-    println!(
-        "  {} {}",
-        "Total attempts:".cyan(),
-        format!("{}", stats.total_attempts).magenta()
+    print_stat(
+        "Total attempts:",
+        &format!("{}", stats.total_attempts),
+        Color::Magenta,
     );
-    println!(
-        "  {} {}",
-        stats.success_label().cyan(),
-        format!("{}", stats.successful_count).green()
+    print_stat(
+        stats.success_label(),
+        &format!("{}", stats.successful_count),
+        Color::Green,
     );
-    println!(
-        "  {} {}",
-        stats.failure_label().cyan(),
-        format!("{}", stats.failed_count).red()
+    print_stat(
+        stats.failure_label(),
+        &format!("{}", stats.failed_count),
+        Color::Red,
     );
     if let Some((label, value)) = stats.extra_basic_stat() {
-        println!("  {} {}", label.cyan(), format!("{value}").magenta());
+        print_stat(label, &format!("{value}"), Color::Magenta);
     }
 
     let success_rate = stats.success_rate();
-    let success_color = if success_rate >= 95.0 {
-        Color::Green
-    } else if success_rate >= 80.0 {
-        Color::Yellow
-    } else {
-        Color::Red
-    };
     println!(
         "  {} {}",
         "Success rate:".cyan(),
-        format!("{success_rate:.2}%").color(success_color).bold()
+        format!("{success_rate:.2}%")
+            .color(success_rate_color(success_rate))
+            .bold()
     );
 
     let average_call_time_us = stats.average_call_time_us();
@@ -195,30 +207,30 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     };
 
     println!("\n{}", "Performance Metrics:".cyan().bold());
-    println!(
-        "  {} {} \u{b5}s",
-        "Average call time:".cyan(),
-        format!("{average_call_time_us:.2}").yellow()
+    print_stat(
+        "Average call time:",
+        &format!("{average_call_time_us:.2} \u{b5}s"),
+        Color::Yellow,
     );
-    println!(
-        "  {} {} calls/sec",
-        "Work rate:".cyan(),
-        format!("{work_rate_hz:.1}").magenta()
+    print_stat(
+        "Work rate:",
+        &format!("{work_rate_hz:.1} calls/sec"),
+        Color::Magenta,
     );
-    println!(
-        "  {} {} samples/sec",
-        "Sample rate:".cyan(),
-        format!("{sample_rate_hz:.1}").magenta()
+    print_stat(
+        "Sample rate:",
+        &format!("{sample_rate_hz:.1} samples/sec"),
+        Color::Magenta,
     );
-    println!(
-        "  {} {} seconds",
-        "Total work time:".cyan(),
-        format!("{:.3}", stats.total_work_time_secs).yellow()
+    print_stat(
+        "Total work time:",
+        &format!("{:.3} seconds", stats.total_work_time_secs),
+        Color::Yellow,
     );
-    println!(
-        "  {} {}",
-        "Work efficiency:".cyan(),
-        format!("{work_efficiency:.1}%").color(efficiency_color)
+    print_stat(
+        "Work efficiency:",
+        &format!("{work_efficiency:.1}%"),
+        efficiency_color,
     );
 }
 
@@ -227,16 +239,13 @@ pub(crate) fn print_unwinder_stats_summary(unwinder: &InitializedAnyUnwinder) {
         return;
     };
 
-    let separator = "=".repeat(STATS_HEADER_WIDTH + 1);
-    println!("\n{}", separator.cyan().bold());
-    println!("{}", "Unwinder Statistics".cyan().bold());
-    println!("{}", separator.cyan().bold());
+    print_section_header("Unwinder Statistics", Color::Cyan);
 
     println!("\n{}", "Frame Cache:".bold());
-    println!(
-        "  {} {}",
-        "Total samples:".cyan(),
-        format!("{}", stats.total_samples).magenta()
+    print_stat(
+        "Total samples:",
+        &format!("{}", stats.total_samples),
+        Color::Magenta,
     );
 
     if let Some(frame_cache) = unwinder.frame_cache() {
@@ -248,26 +257,14 @@ pub(crate) fn print_unwinder_stats_summary(unwinder: &InitializedAnyUnwinder) {
             0.0
         };
 
-        println!(
-            "  {} {}",
-            "Cache hits:".cyan(),
-            format!("{}", fc_stats.hits).green()
+        print_stat("Cache hits:", &format!("{}", fc_stats.hits), Color::Green);
+        print_stat(
+            "Partial hits:",
+            &format!("{}", fc_stats.partial_hits),
+            Color::Yellow,
         );
-        println!(
-            "  {} {}",
-            "Partial hits:".cyan(),
-            format!("{}", fc_stats.partial_hits).yellow()
-        );
-        println!(
-            "  {} {}",
-            "Cache misses:".cyan(),
-            format!("{}", fc_stats.misses).red()
-        );
-        println!(
-            "  {} {}",
-            "Hit rate:".cyan(),
-            format!("{hit_rate:.1}%").green()
-        );
+        print_stat("Cache misses:", &format!("{}", fc_stats.misses), Color::Red);
+        print_stat("Hit rate:", &format!("{hit_rate:.1}%"), Color::Green);
     } else {
         println!("  {} disabled", "Cache:".cyan());
     }
@@ -283,10 +280,7 @@ pub(crate) fn print_unwinder_stats_summary(unwinder: &InitializedAnyUnwinder) {
 }
 
 pub(crate) fn print_failed_sample_stats(stats: &chronon::UnwinderStats, sample_count: u64) {
-    let separator = "=".repeat(STATS_HEADER_WIDTH + 1);
-    println!("\n{}", separator.cyan().bold());
-    println!("{}", "Failed Sample Statistics".cyan().bold());
-    println!("{}", separator.cyan().bold());
+    print_section_header("Failed Sample Statistics", Color::Cyan);
 
     // Use sample_count (per-thread) as the denominator, not stats.total_samples
     // (per-iteration). The error_stats entries are recorded per-thread, so the
@@ -304,7 +298,7 @@ fn print_stats_line(line: &str) {
     let line = line
         .replace("Failed:", "Failed samples:")
         .replace("No sample errors", "No failed samples");
-    if line.starts_with("Overview:") || line.ends_with(':') && !line.contains('\u{25cf}') {
+    if line.starts_with("Overview:") || (line.ends_with(':') && !line.contains('\u{25cf}')) {
         println!("{}", line.bold());
     } else if line.contains('\u{25cf}') {
         print_error_entry(&line);
@@ -360,7 +354,7 @@ fn parse_percentage_color(text: &str) -> Color {
 
 fn print_error_entry(line: &str) {
     if let Some(bullet_pos) = line.find('\u{25cf}') {
-        let after_bullet = &line[bullet_pos + 3..];
+        let after_bullet = &line[bullet_pos + '\u{25cf}'.len_utf8()..];
         let pct_color = parse_percentage_color(after_bullet);
 
         let bar_start = after_bullet
@@ -394,7 +388,7 @@ mod tests {
 
         assert_eq!(summary.success_label(), "Successful attempts:");
         assert_eq!(summary.failure_label(), "Failed attempts:");
-        assert_eq!(summary.sample_count_for_rate(), 7);
+        assert_eq!(summary.sample_count_for_rate(), 20);
         assert_eq!(summary.extra_basic_stat(), Some(("Collected samples:", 20)));
         assert_eq!(summary.success_rate(), 70.0);
     }
@@ -411,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn profiling_run_sample_rate_uses_successful_attempts_not_collected_thread_samples() {
+    fn profiling_run_sample_rate_uses_collected_thread_samples() {
         let summary = SamplingStatsSummary::profiling_run(
             "Profiling Statistics",
             2.0,
@@ -422,7 +416,7 @@ mod tests {
             0.5,
         );
 
-        assert_eq!(summary.sample_rate_hz(), 90.0);
+        assert_eq!(summary.sample_rate_hz(), 1800.0);
     }
 
     #[test]

@@ -89,14 +89,6 @@ pub enum ProcessExit {
     Disappeared,
 }
 
-impl ProcessExit {
-    /// Whether the process finished successfully.
-    #[must_use]
-    pub fn is_success(&self) -> bool {
-        matches!(self, Self::Exited(0))
-    }
-}
-
 impl fmt::Display for ProcessExit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

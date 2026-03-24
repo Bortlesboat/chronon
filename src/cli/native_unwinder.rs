@@ -26,13 +26,10 @@ use chronon_process::ThreadCapture;
 use chronon_suspend::ProcessController;
 
 #[cfg(target_os = "macos")]
-use chronon::MacOSLiveCapture;
+use chronon::{MacOSLiveCapture, MACOS_EAGER_MODULE_REFRESH_SAMPLES};
 
 #[cfg(target_os = "macos")]
 use chronon_suspend::ProcessController;
-
-#[cfg(target_os = "macos")]
-const MACOS_EAGER_MODULE_REFRESH_SAMPLES: u64 = 8;
 
 /// Convert native frames into a `FrameList` for the dump pipeline.
 fn native_frames_to_frame_list(frames: Vec<chronon::NativeFrame>) -> FrameList {

@@ -7,6 +7,50 @@ use crate::{
 };
 use chronon_process::CapturedRegs;
 use framehop::Unwinder;
+
+/// Walk frames using the architecture-specific register type and collect
+/// raw (unsymbolized) native frames.
+///
+/// This is a macro rather than a generic function because `framehop::Unwinder`
+/// uses distinct register types per architecture (`UnwindRegsX86_64` vs
+/// `UnwindRegsAarch64`) that do not share a trait.
+macro_rules! do_unwind_with_reader_raw {
+    ($self:expr, $pc:expr, $regs:expr, $read_fn:expr, $is_python_runtime:expr) => {{
+        let mut frames = Vec::with_capacity(128);
+        let mut iter =
+            $self
+                .unwinder
+                .iter_frames($pc, $regs, &mut $self.cache, $read_fn);
+
+        let mut stop_reason = NativeUnwindStopReason::Complete;
+        loop {
+            match iter.next() {
+                Ok(Some(frame_addr)) => {
+                    if frames.len() >= $self.config.max_frames {
+                        stop_reason = NativeUnwindStopReason::MaxFrames;
+                        break;
+                    }
+                    let addr = frame_addr.address_for_lookup();
+                    frames.push(NativeFrame {
+                        pc: addr,
+                        sp: 0,
+                        symbol: None,
+                        is_python_runtime: $is_python_runtime(addr),
+                    });
+                    $self.stats.record_frame();
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::debug!(name: "Framehop unwind error", "framehop error after {} frames: {:?}", frames.len(), e);
+                    stop_reason = NativeUnwindStopReason::FramehopError(e);
+                    break;
+                }
+            }
+        }
+
+        NativeStack::with_stop_reason(frames, stop_reason)
+    }};
+}
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use std::sync::OnceLock;
 
@@ -166,38 +210,7 @@ impl NativeUnwinderCore {
         R: FnMut(u64) -> std::result::Result<u64, ()>,
         F: FnMut(u64) -> bool,
     {
-        let mut frames = Vec::with_capacity(128);
-        let mut iter = self
-            .unwinder
-            .iter_frames(pc, regs, &mut self.cache, read_fn);
-
-        let mut stop_reason = NativeUnwindStopReason::Complete;
-        loop {
-            match iter.next() {
-                Ok(Some(frame_addr)) => {
-                    if frames.len() >= self.config.max_frames {
-                        stop_reason = NativeUnwindStopReason::MaxFrames;
-                        break;
-                    }
-                    let addr = frame_addr.address_for_lookup();
-                    frames.push(NativeFrame {
-                        pc: addr,
-                        sp: 0,
-                        symbol: None,
-                        is_python_runtime: is_python_runtime(addr),
-                    });
-                    self.stats.record_frame();
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    tracing::debug!(name: "Framehop unwind error", "framehop error after {} frames: {:?}", frames.len(), e);
-                    stop_reason = NativeUnwindStopReason::FramehopError(e);
-                    break;
-                }
-            }
-        }
-
-        NativeStack::with_stop_reason(frames, stop_reason)
+        do_unwind_with_reader_raw!(self, pc, regs, read_fn, is_python_runtime)
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -212,38 +225,7 @@ impl NativeUnwinderCore {
         R: FnMut(u64) -> std::result::Result<u64, ()>,
         F: FnMut(u64) -> bool,
     {
-        let mut frames = Vec::with_capacity(128);
-        let mut iter = self
-            .unwinder
-            .iter_frames(pc, regs, &mut self.cache, read_fn);
-
-        let mut stop_reason = NativeUnwindStopReason::Complete;
-        loop {
-            match iter.next() {
-                Ok(Some(frame_addr)) => {
-                    if frames.len() >= self.config.max_frames {
-                        stop_reason = NativeUnwindStopReason::MaxFrames;
-                        break;
-                    }
-                    let addr = frame_addr.address_for_lookup();
-                    frames.push(NativeFrame {
-                        pc: addr,
-                        sp: 0,
-                        symbol: None,
-                        is_python_runtime: is_python_runtime(addr),
-                    });
-                    self.stats.record_frame();
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    tracing::debug!(name: "Framehop unwind error", "framehop error after {} frames: {:?}", frames.len(), e);
-                    stop_reason = NativeUnwindStopReason::FramehopError(e);
-                    break;
-                }
-            }
-        }
-
-        NativeStack::with_stop_reason(frames, stop_reason)
+        do_unwind_with_reader_raw!(self, pc, regs, read_fn, is_python_runtime)
     }
 
     /// Symbolize an already-unwound native stack.

@@ -212,6 +212,14 @@ fn sample_to_frame_list(frame_table: &[FrameInfo], frame_indices: &[u32]) -> Fra
     FrameList::owned(frames)
 }
 
+fn truncated_profile_diagnostic(input: &str) -> CliDiagnostic {
+    CliDiagnostic::error("The replay input is truncated or is not a Chronon binary profile.")
+        .detail(format!(
+            "`{input}` ended before Chronon could read a complete profile."
+        ))
+        .fix("Retry with a complete `.bin` or `.chronon` file produced by Chronon.")
+}
+
 fn replay_open_diagnostic(input: &str, err: BinaryProfileError) -> CliDiagnostic {
     match err {
         BinaryProfileError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
@@ -222,15 +230,9 @@ fn replay_open_diagnostic(input: &str, err: BinaryProfileError) -> CliDiagnostic
         BinaryProfileError::Io(ref io_err)
             if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
         {
-            CliDiagnostic::error("The replay input is truncated or is not a Chronon binary profile.")
-                .detail(format!("`{input}` ended before Chronon could read a complete profile."))
-                .fix("Retry with a complete `.bin` or `.chronon` file produced by Chronon.")
+            truncated_profile_diagnostic(input)
         }
-        BinaryProfileError::UnexpectedEof => {
-            CliDiagnostic::error("The replay input is truncated or is not a Chronon binary profile.")
-                .detail(format!("`{input}` ended before Chronon could read a complete profile."))
-                .fix("Retry with a complete `.bin` or `.chronon` file produced by Chronon.")
-        }
+        BinaryProfileError::UnexpectedEof => truncated_profile_diagnostic(input),
         err @ BinaryProfileError::InvalidMagic { .. } => {
             CliDiagnostic::error("The replay input is not a Chronon binary profile.")
                 .cause(err.to_string())

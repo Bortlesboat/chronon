@@ -20,7 +20,7 @@ pub use remote::{
 };
 
 #[cfg(target_os = "macos")]
-pub use remote::{HybridUnwinder, InitializedHybridUnwinder};
+pub use remote::{HybridUnwinder, InitializedHybridUnwinder, MACOS_EAGER_MODULE_REFRESH_SAMPLES};
 
 pub use remote::InitializedPythonUnwinder;
 

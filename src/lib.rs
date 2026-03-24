@@ -307,6 +307,7 @@ pub use chronon_suspend::ProcessController;
 #[cfg(target_os = "macos")]
 pub use chronon_unwind::{
     HybridUnwinder, InitializedHybridUnwinder, MacOSLiveCapture, MacOSProcess,
+    MACOS_EAGER_MODULE_REFRESH_SAMPLES,
 };
 
 pub use chronon_process::CapturedRegs;

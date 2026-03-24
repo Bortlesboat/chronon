@@ -12,12 +12,12 @@ use colored::Colorize;
 #[cfg(not(feature = "native"))]
 use crate::cli::output::native_feature_required_diagnostic;
 use crate::cli::output::{
-    ensure_process_exists, fatal_with, pid_program_name, symbols, target_error_diagnostic,
+    ensure_process_exists, fatal_with, non_python_summary, symbols, target_error_diagnostic,
     target_pid_diagnostic, CliDiagnostic,
 };
 use crate::cli::unwinder::{AnyUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 
-use super::config::{create_unwinder_config, get_profiling_mode, validate_native_only_mode};
+use super::config::{create_unwinder_config, ensure_native_only_mode_valid, get_profiling_mode};
 use super::lifecycle::ensure_exception_detection_supported;
 use super::session::{print_profiling_banner, run_profiling_session, ProfilingSession};
 use super::RunConfig;
@@ -30,16 +30,9 @@ use super::RunConfig;
 pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
     let mode = get_profiling_mode(&config.format, &config.opts);
     ensure_process_exists(pid);
-    let program = pid_program_name(pid);
 
     if config.opts.capture.native_only {
-        if let Err(err) = validate_native_only_mode(&config.opts) {
-            fatal_with(
-                CliDiagnostic::error("`--native-only` cannot be combined with the requested profiling mode.")
-                    .cause(err)
-                    .fix("Use `--mode wall` or `--mode cpu` with `--native-only`, or point Chronon at a Python process."),
-            );
-        }
+        ensure_native_only_mode_valid(&config.opts);
 
         #[cfg(feature = "native")]
         {
@@ -60,15 +53,12 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
     let is_python = chronon::is_python_process(pid);
 
     if !is_python {
-        let non_python_summary = program.as_ref().map_or_else(
-            || format!("Process {pid} is not running Python."),
-            |program| format!("Process {pid} is running `{program}`, not Python."),
-        );
+        let summary = non_python_summary(pid);
 
         if config.opts.capture.mode.requires_python() {
             fatal_with(
                 CliDiagnostic::error(format!(
-                    "{non_python_summary} `--mode {}` cannot work here.",
+                    "{summary} `--mode {}` cannot work here.",
                     config.opts.capture.mode.name(),
                 ))
                 .detail("GIL and exception-oriented sampling modes only work once a live Python interpreter is present.")
@@ -78,7 +68,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
 
         if !config.opts.capture.native {
             fatal_with(
-                CliDiagnostic::error(non_python_summary.clone())
+                CliDiagnostic::error(summary.clone())
                     .detail("Chronon's default attach path reads Python frames. This target only exposes native stacks.")
                     .fix("Retry with `--native` to capture native stacks, or `--native-only` to skip Python probing entirely."),
             );
