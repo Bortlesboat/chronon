@@ -6,16 +6,20 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use chronon::{ProfilingMode, ThreadSelection};
+use chronon::ThreadSelection;
 use colored::Colorize;
 
 #[cfg(not(feature = "native"))]
 use crate::cli::output::native_feature_required_diagnostic;
+#[cfg(feature = "native")]
+use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::{
-    ensure_process_exists, fatal_with, non_python_summary, symbols, target_error_diagnostic,
-    target_pid_diagnostic, CliDiagnostic,
+    ensure_process_exists, fatal_with, non_python_summary, symbols, target_pid_diagnostic,
+    CliDiagnostic,
 };
 use crate::cli::unwinder::{AnyUnwinder, InitializedAnyUnwinder, UninitUnwinder};
+#[cfg(feature = "native")]
+use chronon::ProfilingMode;
 
 use super::config::{create_unwinder_config, ensure_native_only_mode_valid, get_profiling_mode};
 use super::lifecycle::ensure_exception_detection_supported;
@@ -88,7 +92,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
 
         #[cfg(not(feature = "native"))]
         fatal_with(
-            CliDiagnostic::error(non_python_summary)
+            CliDiagnostic::error(non_python_summary(pid))
                 .detail("This Chronon build cannot fall back to native profiling because the `native` feature is disabled.")
                 .fix("Rebuild Chronon with the `native` feature, or attach to a Python process."),
         );

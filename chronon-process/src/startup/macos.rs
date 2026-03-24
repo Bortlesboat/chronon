@@ -8,7 +8,7 @@ use std::path::Path;
 
 use memmap2::Mmap;
 
-use super::{is_pyruntime_section_name, lib_name_matches_libpython};
+use super::{is_pyruntime_section_name, lib_name_matches_libpython, ExecutableKind};
 use crate::process::macos::executable_path;
 
 /// Check whether the process with the given PID is a Python executable.
@@ -17,10 +17,16 @@ use crate::process::macos::executable_path;
 /// Mach-O for a `PyRuntime` section or a `libpython` dependency.
 #[must_use]
 pub fn is_python_executable(pid: i32) -> bool {
+    classify_process_executable(pid).is_python_binary()
+}
+
+/// Classify the current executable image for a live process.
+#[must_use]
+pub fn classify_process_executable(pid: i32) -> ExecutableKind {
     let Some(path) = executable_path(pid) else {
-        return false;
+        return ExecutableKind::Unknown;
     };
-    file_is_python_binary(&path)
+    classify_executable_path(&path)
 }
 
 /// Best-effort check for loaded `libpython` images.
@@ -57,32 +63,49 @@ pub fn process_has_loaded_libpython(pid: i32) -> bool {
 /// Inspects the Mach-O for a `PyRuntime` section or a `libpython` dependency.
 #[must_use]
 pub fn file_is_python_binary(path: &Path) -> bool {
+    classify_executable_path(path).is_python_binary()
+}
+
+/// Classify a file on disk as Python, native, or unknown.
+#[must_use]
+pub fn classify_executable_path(path: &Path) -> ExecutableKind {
     let Ok(file) = std::fs::File::open(path) else {
-        return false;
+        return ExecutableKind::Unknown;
     };
     // SAFETY: Memory-mapping a file is safe when the file is opened read-only
     // and we do not modify the backing storage while the mapping is live.
     let Ok(mmap) = (unsafe { Mmap::map(&file) }) else {
-        return false;
+        return ExecutableKind::Unknown;
     };
     let Ok(object) = goblin::Object::parse(&mmap) else {
-        return false;
+        return ExecutableKind::Unknown;
     };
     match object {
-        goblin::Object::Mach(goblin::mach::Mach::Binary(macho)) => macho_is_python(&macho),
-        goblin::Object::Mach(goblin::mach::Mach::Fat(fat)) => (0..fat.narches).any(|i| {
-            fat.get(i).is_ok_and(|arch| {
-                matches!(arch,
-                    goblin::mach::SingleArch::MachO(ref macho) if macho_is_python(macho)
-                )
-            })
-        }),
-        _ => false,
+        goblin::Object::Mach(goblin::mach::Mach::Binary(macho)) => classify_macho(&macho),
+        goblin::Object::Mach(goblin::mach::Mach::Fat(fat)) => {
+            if (0..fat.narches).any(|i| {
+                fat.get(i).is_ok_and(|arch| {
+                    matches!(arch,
+                        goblin::mach::SingleArch::MachO(ref macho)
+                            if classify_macho(macho) == ExecutableKind::PythonBinary
+                    )
+                })
+            }) {
+                ExecutableKind::PythonBinary
+            } else {
+                ExecutableKind::NativeBinary
+            }
+        }
+        _ => ExecutableKind::Unknown,
     }
 }
 
-fn macho_is_python(macho: &goblin::mach::MachO) -> bool {
-    macho_has_pyruntime_section(macho) || macho_depends_on_libpython(macho)
+fn classify_macho(macho: &goblin::mach::MachO) -> ExecutableKind {
+    if macho_has_pyruntime_section(macho) || macho_depends_on_libpython(macho) {
+        ExecutableKind::PythonBinary
+    } else {
+        ExecutableKind::NativeBinary
+    }
 }
 
 fn macho_has_pyruntime_section(macho: &goblin::mach::MachO) -> bool {

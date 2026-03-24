@@ -8,7 +8,7 @@ use std::path::Path;
 
 use memmap2::Mmap;
 
-use super::{is_pyruntime_section_name, lib_name_matches_libpython};
+use super::{is_pyruntime_section_name, lib_name_matches_libpython, ExecutableKind};
 
 /// Check whether the process with the given PID is a Python executable.
 ///
@@ -16,10 +16,16 @@ use super::{is_pyruntime_section_name, lib_name_matches_libpython};
 /// or a `libpython` DT_NEEDED dependency.
 #[must_use]
 pub fn is_python_executable(pid: i32) -> bool {
+    classify_process_executable(pid).is_python_binary()
+}
+
+/// Classify the current executable image for a live process.
+#[must_use]
+pub fn classify_process_executable(pid: i32) -> ExecutableKind {
     let Ok(path) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
-        return false;
+        return ExecutableKind::Unknown;
     };
-    file_is_python_binary(path.as_path())
+    classify_executable_path(path.as_path())
 }
 
 /// Best-effort check for a loaded `libpython` mapping in `/proc/{pid}/maps`.
@@ -48,10 +54,20 @@ fn with_parsed_elf<T>(path: &Path, f: impl FnOnce(&goblin::elf::Elf<'_>) -> T) -
 /// Inspects the ELF for a `PyRuntime` section or a `libpython` dependency.
 #[must_use]
 pub fn file_is_python_binary(path: &Path) -> bool {
+    classify_executable_path(path).is_python_binary()
+}
+
+/// Classify a file on disk as Python, native, or unknown.
+#[must_use]
+pub fn classify_executable_path(path: &Path) -> ExecutableKind {
     with_parsed_elf(path, |elf| {
-        elf_has_pyruntime_section(elf) || elf_depends_on_libpython(elf)
+        if elf_has_pyruntime_section(elf) || elf_depends_on_libpython(elf) {
+            ExecutableKind::PythonBinary
+        } else {
+            ExecutableKind::NativeBinary
+        }
     })
-    .unwrap_or(false)
+    .unwrap_or(ExecutableKind::Unknown)
 }
 
 /// Check whether a file on disk exposes any of `target_symbols`.

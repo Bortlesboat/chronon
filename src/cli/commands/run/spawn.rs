@@ -10,19 +10,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chronon::ThreadSelection;
+use chronon_process::startup::ExecutableKind;
 use colored::Colorize;
 
 #[cfg(not(feature = "native"))]
 use crate::cli::output::native_feature_required_diagnostic;
 use crate::cli::output::{fatal_with, symbols, target_error_diagnostic, CliDiagnostic};
-use crate::cli::unwinder::{AnyUnwinder, InitializedAnyUnwinder, UninitUnwinder};
+#[cfg(feature = "native")]
+use crate::cli::unwinder::AnyUnwinder;
+use crate::cli::unwinder::{InitializedAnyUnwinder, UninitUnwinder};
 
 use super::config::{
-    binary_has_python_marker, create_unwinder_config, ensure_native_only_mode_valid,
-    get_profiling_mode, resolve_executable, should_use_traced_spawn_startup,
+    classify_executable, create_unwinder_config, ensure_native_only_mode_valid, get_profiling_mode,
+    resolve_executable, should_use_traced_spawn_startup,
 };
+#[cfg(feature = "native")]
+use super::lifecycle::check_early_exit;
 use super::lifecycle::{
-    check_early_exit, ensure_exception_detection_supported, kill_child, start_subprocess_tracker,
+    ensure_exception_detection_supported, kill_child, start_subprocess_tracker,
 };
 use super::session::{run_profiling_loop, ProfilingSession};
 use super::startup;
@@ -31,7 +36,8 @@ use super::RunConfig;
 struct SpawnRequest {
     executable: String,
     args: Vec<String>,
-    python_hint: bool,
+    launch_kind: ExecutableKind,
+    direct_binary_launch: bool,
     use_traced_startup: bool,
 }
 
@@ -43,17 +49,20 @@ impl SpawnRequest {
         );
         let executable = command[0].clone();
         let args = command[1..].to_vec();
-        let python_hint = if config.opts.capture.native_only {
-            false
+        let launch_kind = if config.opts.capture.native_only {
+            ExecutableKind::Unknown
         } else {
-            resolve_executable(&executable).is_some_and(|path| binary_has_python_marker(&path))
+            resolve_executable(&executable)
+                .map_or(ExecutableKind::Unknown, |path| classify_executable(&path))
         };
+        let direct_binary_launch = args.is_empty();
         let use_traced_startup = should_use_traced_spawn_startup(&config.opts);
 
         Self {
             executable,
             args,
-            python_hint,
+            launch_kind,
+            direct_binary_launch,
             use_traced_startup,
         }
     }
@@ -118,7 +127,8 @@ fn bootstrap_spawn_target(
         executable = request.executable,
         args = ?request.args,
         target_rate,
-        python_hint = request.python_hint,
+        launch_kind = ?request.launch_kind,
+        direct_binary_launch = request.direct_binary_launch,
         native = config.opts.capture.native,
         native_only = config.opts.capture.native_only,
         mode = config.opts.capture.mode.name(),
@@ -200,7 +210,8 @@ fn bootstrap_spawn_target(
         let startup_timeout = Duration::from_millis(config.startup_timeout_ms);
         let startup_context = startup::StartupProbeContext::new(
             &request.executable,
-            request.python_hint,
+            request.launch_kind,
+            request.direct_binary_launch,
             mode,
             &config.opts,
             unwinder_config,

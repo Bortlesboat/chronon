@@ -15,7 +15,9 @@ use chronon_process::state::{
 };
 use colored::Colorize;
 
-use crate::cli::output::{fatal_with, symbols, warn_with, CliDiagnostic};
+#[cfg(feature = "native")]
+use crate::cli::output::fatal_with;
+use crate::cli::output::{symbols, warn_with, CliDiagnostic};
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::cli::ProfileMode;
 use crate::subprocess_tracker;
@@ -117,6 +119,7 @@ pub(super) fn kill_child(child: &mut Child) {
 ///
 /// `context` is spliced into the error message (e.g. `"immediately"`,
 /// `"during startup"`).
+#[cfg(feature = "native")]
 pub(super) fn check_early_exit(child: &mut Child, context: &str) {
     let pid = child.id() as i32;
     if process_exists(pid) {

@@ -313,7 +313,7 @@ pub use unwinder::{
 };
 
 #[cfg(target_os = "macos")]
-pub use unwinder::{HybridUnwinder, InitializedHybridUnwinder};
+pub use unwinder::{HybridUnwinder, InitializedHybridUnwinder, MACOS_EAGER_MODULE_REFRESH_SAMPLES};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::{

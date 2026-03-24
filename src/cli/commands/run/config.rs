@@ -2,6 +2,8 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
+use chronon_process::startup::ExecutableKind;
+
 use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
 use crate::cli::{CaptureOptions, OutputFormat};
 
@@ -150,18 +152,16 @@ pub(super) fn ensure_native_only_mode_valid(opts: &RunOptions) {
     }
 }
 
-/// Check whether the executable at `path` looks like a Python binary by
-/// inspecting platform-specific markers (ELF symbols on Linux, Mach-O on macOS).
+/// Classify the executable at `path` using platform-specific markers.
 #[cfg(target_os = "linux")]
-pub(super) fn binary_has_python_marker(path: &Path) -> bool {
-    chronon_process::startup::linux::file_is_python_binary(path)
+pub(super) fn classify_executable(path: &Path) -> ExecutableKind {
+    chronon_process::startup::linux::classify_executable_path(path)
 }
 
-/// Check whether the executable at `path` looks like a Python binary by
-/// inspecting platform-specific markers (ELF symbols on Linux, Mach-O on macOS).
+/// Classify the executable at `path` using platform-specific markers.
 #[cfg(target_os = "macos")]
-pub(super) fn binary_has_python_marker(path: &Path) -> bool {
-    chronon_process::startup::macos::file_is_python_binary(path)
+pub(super) fn classify_executable(path: &Path) -> ExecutableKind {
+    chronon_process::startup::macos::classify_executable_path(path)
 }
 
 /// Sample rate parser for CLI input.

@@ -7,10 +7,12 @@ use std::path::PathBuf;
 use colored::Colorize;
 
 #[cfg(target_os = "linux")]
+use chronon::UnwinderConfig;
+#[cfg(target_os = "linux")]
 use chronon::{CoreFileUnwinder, InitializedHybridCoreFileUnwinder, RemoteUnwinder};
-use chronon::{
-    FrameList, NativeThreadId, ProfilingMode, ThreadSelection, ThreadStatus, UnwinderConfig,
-};
+#[cfg(feature = "native")]
+use chronon::{FrameList, NativeThreadId, ThreadStatus};
+use chronon::{ProfilingMode, ThreadSelection};
 
 use crate::cli::commands::dump_locals::format_frame_locals;
 use crate::cli::formatter::FrameFormatter;
@@ -18,10 +20,12 @@ use crate::cli::formatter::FrameFormatter;
 use crate::cli::native_unwinder::CoreNativeOnlyUnwinder;
 #[cfg(not(feature = "native"))]
 use crate::cli::output::native_feature_required_diagnostic;
+#[cfg(feature = "native")]
+use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::{
     ensure_process_exists, fatal_with, non_python_summary, print_incomplete_warning,
-    print_interpreter_header, print_no_frames, print_thread_header, symbols,
-    target_error_diagnostic, target_pid_diagnostic, warn_with, CliDiagnostic,
+    print_interpreter_header, print_no_frames, print_thread_header, symbols, target_pid_diagnostic,
+    warn_with, CliDiagnostic,
 };
 use crate::cli::source::SourceProvider;
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, UninitUnwinder};
@@ -139,6 +143,7 @@ pub struct DumpOptions {
     pub capture: crate::cli::CaptureOptions,
 }
 
+#[cfg(feature = "native")]
 struct RenderedThread {
     thread_id: NativeThreadId,
     status: ThreadStatus,
@@ -402,6 +407,7 @@ fn run_dump<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, opts: &DumpOpt
     print_results(&result, source_desc, opts, python_version);
 }
 
+#[cfg(feature = "native")]
 fn run_dump_native_only<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, opts: &DumpOptions) {
     let rendered_threads = run_with_retries(
         || {
@@ -414,6 +420,7 @@ fn run_dump_native_only<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, op
     print_native_only_results(&rendered_threads, source_desc);
 }
 
+#[cfg(feature = "native")]
 fn collect_native_only_threads<U: InitUnwinder>(
     unwinder: &mut U,
     opts: &DumpOptions,
@@ -435,6 +442,7 @@ fn collect_native_only_threads<U: InitUnwinder>(
     Ok(())
 }
 
+#[cfg(feature = "native")]
 fn render_native_only_stack(
     formatter: &mut FrameFormatter<'_>,
     stack: &FrameList,
@@ -532,6 +540,7 @@ fn print_results(
     println!();
 }
 
+#[cfg(feature = "native")]
 fn print_native_only_results(threads: &[RenderedThread], source_desc: &str) {
     print_dump_header(source_desc);
 

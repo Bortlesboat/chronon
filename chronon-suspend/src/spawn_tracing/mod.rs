@@ -23,6 +23,22 @@ use self::macos as platform;
 /// Convenience alias for spawn-tracing operations.
 pub type Result<T> = std::result::Result<T, SpawnTraceError>;
 
+/// A traced-spawn wait target that can time out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnTraceWait {
+    /// Waiting for the child's first traced stop after `TRACEME`.
+    InitialTraceStop,
+}
+
+impl SpawnTraceWait {
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::InitialTraceStop => "initial trace stop",
+        }
+    }
+}
+
 /// Timeouts that govern a spawn-trace session.
 #[derive(Clone, Copy, Debug)]
 pub struct SpawnTraceConfig {
@@ -38,7 +54,7 @@ pub enum SpawnTraceError {
     /// A specific tracing step failed (e.g. ptrace call, waitpid).
     Operation { step: &'static str, detail: String },
     /// A deadline expired while waiting for a trace event.
-    TimedOut { waiting_for: &'static str },
+    TimedOut { wait: SpawnTraceWait },
 }
 
 impl SpawnTraceError {
@@ -51,8 +67,8 @@ impl SpawnTraceError {
     }
 
     /// Create a [`TimedOut`](Self::TimedOut) error.
-    pub fn timed_out(waiting_for: &'static str) -> Self {
-        Self::TimedOut { waiting_for }
+    pub fn timed_out(wait: SpawnTraceWait) -> Self {
+        Self::TimedOut { wait }
     }
 }
 
@@ -60,7 +76,9 @@ impl fmt::Display for SpawnTraceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Operation { step, detail } => write!(f, "{step} failed: {detail}"),
-            Self::TimedOut { waiting_for } => write!(f, "timed out waiting for {waiting_for}"),
+            Self::TimedOut { wait } => {
+                write!(f, "timed out waiting for {}", wait.description())
+            }
         }
     }
 }

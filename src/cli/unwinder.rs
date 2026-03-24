@@ -1,6 +1,8 @@
 //! Unified unwinder abstraction for CLI commands.
 
 use chronon::python::stack::ThreadStatus;
+#[cfg(feature = "native")]
+use chronon::ProfilingMode;
 #[cfg(target_os = "linux")]
 use chronon::{
     CoreFileUnwinder, HybridCoreFileUnwinder, InitializedCoreFileUnwinder,
@@ -8,8 +10,7 @@ use chronon::{
 };
 use chronon::{
     FrameCache, HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder,
-    InterpreterResult, ProfilingMode, PythonUnwinder, Result, ThreadSelection, UnwinderConfig,
-    UnwinderStats,
+    InterpreterResult, PythonUnwinder, Result, ThreadSelection, UnwinderConfig, UnwinderStats,
 };
 
 use chronon::types::FrameList;

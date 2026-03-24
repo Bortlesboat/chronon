@@ -5,7 +5,8 @@
 //! ptrace handles the stop/resume lifecycle.
 
 use super::{
-    is_benign_detach_error, ProcessExit, Result, SpawnTraceConfig, SpawnTraceError, SpawnTraceEvent,
+    is_benign_detach_error, ProcessExit, Result, SpawnTraceConfig, SpawnTraceError,
+    SpawnTraceEvent, SpawnTraceWait,
 };
 use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
 use nix::sys::ptrace;
@@ -322,7 +323,7 @@ fn wait_for_startup_stop(pid: Pid, deadline: Instant) -> Result<()> {
                 pid = pid.as_raw(),
                 "macos startup timed out waiting for initial stop"
             );
-            return Err(SpawnTraceError::timed_out("startup stop"));
+            return Err(SpawnTraceError::timed_out(SpawnTraceWait::InitialTraceStop));
         }
         std::thread::sleep(Duration::from_millis(1));
     }

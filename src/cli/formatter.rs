@@ -1,8 +1,13 @@
 //! Unified frame formatting.
 
+#[cfg(feature = "native")]
 use std::borrow::Cow;
 
-use chronon::{FrameInfo, FrameRef, NativeFrame, StackFrame, StackFrameRef};
+#[cfg(any(feature = "native", test))]
+use chronon::FrameRef;
+#[cfg(feature = "native")]
+use chronon::NativeFrame;
+use chronon::{FrameInfo, StackFrame, StackFrameRef};
 use colored::Colorize;
 
 use super::opcode_names;
@@ -186,6 +191,7 @@ impl<'a> FrameFormatter<'a> {
         }
     }
 
+    #[cfg(any(feature = "native", test))]
     pub fn should_skip_frame_ref_with_filter(frame: &FrameRef<'_>, filter: bool) -> bool {
         if !filter {
             return false;
@@ -198,6 +204,7 @@ impl<'a> FrameFormatter<'a> {
         }
     }
 
+    #[cfg(feature = "native")]
     pub fn format_frame_ref(
         &mut self,
         index: usize,
@@ -226,6 +233,7 @@ impl<'a> FrameFormatter<'a> {
         )
     }
 
+    #[cfg(feature = "native")]
     fn format_native_frame_ref(index: usize, frame: &NativeFrame, is_last: bool) -> String {
         let func_name = frame.symbol.as_ref().map_or_else(
             || Cow::Owned(format!("<0x{:x}>", frame.pc)),

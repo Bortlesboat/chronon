@@ -4,6 +4,24 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+/// Classification of an executable file or a live process image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutableKind {
+    /// A Python executable or binary linked against `libpython`.
+    PythonBinary,
+    /// A parseable native executable that is definitively not Python.
+    NativeBinary,
+    /// The target could not be classified (script, missing file, parse failure, etc.).
+    Unknown,
+}
+
+impl ExecutableKind {
+    #[must_use]
+    pub const fn is_python_binary(self) -> bool {
+        matches!(self, Self::PythonBinary)
+    }
+}
+
 #[inline]
 fn strip_ascii_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     let head = value.get(..prefix.len())?;

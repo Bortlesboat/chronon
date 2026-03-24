@@ -4,7 +4,8 @@
 //! The session detaches cleanly on drop, forcing a stop first when needed.
 
 use super::{
-    is_benign_detach_error, ProcessExit, Result, SpawnTraceConfig, SpawnTraceError, SpawnTraceEvent,
+    is_benign_detach_error, ProcessExit, Result, SpawnTraceConfig, SpawnTraceError,
+    SpawnTraceEvent, SpawnTraceWait,
 };
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
@@ -267,7 +268,7 @@ fn wait_for_startup_stop(pid: Pid, deadline: Instant) -> Result<()> {
                 pid = pid.as_raw(),
                 "linux startup timed out waiting for initial ptrace stop"
             );
-            return Err(SpawnTraceError::timed_out("ptrace stop"));
+            return Err(SpawnTraceError::timed_out(SpawnTraceWait::InitialTraceStop));
         }
         std::thread::sleep(Duration::from_millis(1));
     }

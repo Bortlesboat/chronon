@@ -5,16 +5,20 @@
 //! startup probe: it polls for exec transitions and periodically attempts
 //! unwinder creation, timing out to a native-only fallback when appropriate.
 use super::RunOptions;
+#[cfg(feature = "native")]
+use crate::cli::output::warn_with;
 use crate::cli::output::{
     detected_unsupported_python_runtime, unsupported_python_runtime_message,
-    version_is_definitively_unsupported, warn_with, CliDiagnostic, UnsupportedPythonRuntimeMessage,
+    version_is_definitively_unsupported, CliDiagnostic, UnsupportedPythonRuntimeMessage,
 };
 use crate::cli::unwinder::AnyUnwinder;
 use chronon::error_messages::program_display_name;
 use chronon::UnwinderConfig;
+use chronon_process::startup::ExecutableKind;
 use chronon_python_engine::runtime::detect_python_version_from_executable;
 use chronon_suspend::spawn_tracing::{
     ProcessExit, SpawnTraceConfig, SpawnTraceError, SpawnTraceEvent, SpawnTraceSession,
+    SpawnTraceWait,
 };
 use std::fmt;
 use std::io::ErrorKind;
@@ -71,7 +75,7 @@ pub(super) enum StartupError {
     /// The target process exited before profiling could start.
     ProcessGone(ProcessExit),
     /// A deadline expired while waiting for a startup event.
-    TimedOut { waiting_for: &'static str },
+    TimedOut { wait: SpawnTraceWait },
     /// A direct user-facing diagnostic with a clear summary/fix.
     Direct {
         summary: String,
@@ -105,8 +109,8 @@ impl StartupError {
     }
 
     /// Create a [`TimedOut`](Self::TimedOut) error.
-    pub(super) fn timed_out(waiting_for: &'static str) -> Self {
-        Self::TimedOut { waiting_for }
+    pub(super) fn timed_out(wait: SpawnTraceWait) -> Self {
+        Self::TimedOut { wait }
     }
 
     /// Create a direct user-facing startup error.
@@ -146,7 +150,7 @@ impl fmt::Display for StartupError {
             Self::Message(message) => f.write_str(message),
             Self::ProcessGone(exit) => write!(f, "process {exit} during startup"),
             Self::Operation { step, detail } => write!(f, "{step} failed: {detail}"),
-            Self::TimedOut { waiting_for } => write!(f, "timed out waiting for {waiting_for}"),
+            Self::TimedOut { wait } => write!(f, "timed out waiting for {}", wait.description()),
             Self::Direct { detail, .. } => f.write_str(detail),
             Self::Cleanup { startup, cleanup } => {
                 write!(f, "{startup}; cleanup failed: {cleanup}")
@@ -166,10 +170,13 @@ impl StartupError {
                 .note(format!(
                     "Cleanup after the failed startup also reported: {cleanup}"
                 )),
-            Self::TimedOut { waiting_for } => CliDiagnostic::error(
+            Self::TimedOut { wait } => CliDiagnostic::error(
                 "Chronon couldn't make the spawned process ready for profiling in time.",
             )
-            .cause(format!("Startup probing timed out while waiting for {waiting_for}."))
+            .cause(format!(
+                "Startup probing timed out while waiting for {}.",
+                wait.description()
+            ))
             .fix("If the command is short-lived, use a longer-running workload or attach to an existing process with `--pid`."),
             Self::Direct {
                 summary,
@@ -251,7 +258,7 @@ fn native_fallback_warning(
     executable: &str,
     timeout: Duration,
     unsupported: Option<UnsupportedPythonRuntimeMessage>,
-    python_hint: bool,
+    executable_kind: ExecutableKind,
     last_python_err: Option<&str>,
 ) -> CliDiagnostic {
     if let Some(message) = unsupported {
@@ -263,27 +270,41 @@ fn native_fallback_warning(
 
     let program = program_display_name(executable);
 
-    if python_hint {
-        let mut diagnostic = CliDiagnostic::warning(format!(
-            "Chronon will continue in native-only mode because `{program}` did not become ready for Python stack collection within {} ms.",
-            timeout.as_millis()
-        ))
-        .detail(
-            "The process looked like Python, but the runtime never exposed the debug-offset data Chronon needs before the startup timeout expired.",
-        );
-        if let Some(err) = last_python_err {
-            diagnostic = diagnostic.note(format!("Last Python startup probe result: {err}"));
+    match executable_kind {
+        ExecutableKind::PythonBinary => {
+            let mut diagnostic = CliDiagnostic::warning(format!(
+                "Chronon will continue in native-only mode because `{program}` did not become ready for Python stack collection within {} ms.",
+                timeout.as_millis()
+            ))
+            .detail(
+                "The process looked like Python, but the runtime never exposed the debug-offset data Chronon needs before the startup timeout expired.",
+            );
+            if let Some(err) = last_python_err {
+                diagnostic = diagnostic.note(format!("Last Python startup probe result: {err}"));
+            }
+            diagnostic
         }
-        return diagnostic;
+        ExecutableKind::NativeBinary => CliDiagnostic::warning(format!(
+            "The spawned program `{program}` is not a Python interpreter. Chronon will continue in native-only mode."
+        ))
+        .detail(format!(
+            "During Chronon's {} ms startup probe, `{program}` never loaded a Python runtime. It stayed a native process, so there were no Python frames to inspect.",
+            timeout.as_millis(),
+        )),
+        ExecutableKind::Unknown => {
+            let mut diagnostic = CliDiagnostic::warning(format!(
+                "Chronon will continue in native-only mode because `{program}` did not become ready for Python stack collection within {} ms.",
+                timeout.as_millis()
+            ))
+            .detail(
+                "Chronon could not confirm a Python runtime before the startup timeout expired.",
+            );
+            if let Some(err) = last_python_err {
+                diagnostic = diagnostic.note(format!("Last Python startup probe result: {err}"));
+            }
+            diagnostic
+        }
     }
-
-    CliDiagnostic::warning(format!(
-        "The spawned program `{program}` is not a Python interpreter. Chronon will continue in native-only mode."
-    ))
-    .detail(format!(
-        "During Chronon's {} ms startup probe, `{program}` never loaded a Python runtime. It stayed a native process, so there were no Python frames to inspect.",
-        timeout.as_millis(),
-    ))
 }
 
 fn exit_status_to_process_exit(status: ExitStatus) -> ProcessExit {
@@ -306,7 +327,9 @@ fn exit_status_to_process_exit(status: ExitStatus) -> ProcessExit {
 #[derive(Clone, Copy)]
 pub(super) struct StartupProbeContext<'a> {
     executable: &'a str,
-    python_hint: bool,
+    launch_kind: ExecutableKind,
+    direct_binary_launch: bool,
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     mode: chronon::ProfilingMode,
     opts: &'a RunOptions,
     unwinder_config: UnwinderConfig,
@@ -317,7 +340,8 @@ impl<'a> StartupProbeContext<'a> {
     /// Build a context from the spawn request parameters.
     pub(super) fn new(
         executable: &'a str,
-        python_hint: bool,
+        launch_kind: ExecutableKind,
+        direct_binary_launch: bool,
         mode: chronon::ProfilingMode,
         opts: &'a RunOptions,
         unwinder_config: UnwinderConfig,
@@ -325,7 +349,8 @@ impl<'a> StartupProbeContext<'a> {
     ) -> Self {
         Self {
             executable,
-            python_hint,
+            launch_kind,
+            direct_binary_launch,
             mode,
             opts,
             unwinder_config,
@@ -349,6 +374,26 @@ impl<'a> StartupProbeContext<'a> {
     pub(super) fn create_unwinder(self, pid: i32) -> chronon::Result<AnyUnwinder> {
         AnyUnwinder::create(pid, self.opts.capture.native, self.unwinder_config)
     }
+
+    fn effective_executable_kind(self, pid: i32) -> ExecutableKind {
+        match classify_process_executable(pid) {
+            ExecutableKind::Unknown if self.direct_binary_launch => self.launch_kind,
+            kind => kind,
+        }
+    }
+
+    fn recover_initial_attach_timeout(self, pid: i32) -> Option<StartupResult<AnyUnwinder>> {
+        if !self.direct_binary_launch {
+            return None;
+        }
+        let executable_kind = match classify_process_executable(pid) {
+            ExecutableKind::Unknown => self.launch_kind,
+            kind => kind,
+        };
+        matches!(executable_kind, ExecutableKind::NativeBinary)
+            .then(|| self.fallback_with_kind(pid, executable_kind, None))
+    }
+
     /// Fall back to native-only profiling or return an error explaining why
     /// the target cannot be profiled.
     ///
@@ -362,77 +407,119 @@ impl<'a> StartupProbeContext<'a> {
         pid: i32,
         last_python_err: Option<String>,
     ) -> StartupResult<AnyUnwinder> {
+        let executable_kind = self.effective_executable_kind(pid);
+        self.fallback_with_kind(pid, executable_kind, last_python_err)
+    }
+
+    fn fallback_with_kind(
+        self,
+        pid: i32,
+        executable_kind: ExecutableKind,
+        last_python_err: Option<String>,
+    ) -> StartupResult<AnyUnwinder> {
         // Probe once and reuse across all branches.
         let unsupported = detected_unsupported_python_runtime(pid);
+        let last_python_err = last_python_err.as_deref();
 
         if self.opts.capture.mode.requires_python() {
             if let Some(message) = unsupported {
                 return Err(StartupError::unsupported_python(message));
             }
-            if let Some(e) = last_python_err {
-                if self.python_hint {
-                    return Err(StartupError::direct(
-                        format!(
-                            "The spawned command never became the Python runtime required by `--mode {}`.",
-                            self.opts.capture.mode.name()
-                        ),
-                        format!(
+            return Err(match executable_kind {
+                ExecutableKind::PythonBinary => {
+                    let summary = format!(
+                        "The spawned command never became the Python runtime required by `--mode {}`.",
+                        self.opts.capture.mode.name()
+                    );
+                    let detail = match last_python_err {
+                        Some(e) => format!(
                             "Chronon started `{}`, but startup probing never found a Python runtime suitable for `--mode {}`. {e}",
                             self.executable,
                             self.opts.capture.mode.name(),
                         ),
-                        FIX_RETRY_PYTHON_OR_NATIVE,
-                    ));
+                        None => format!(
+                            "Chronon started `{}`, but startup probing never found a Python runtime suitable for `--mode {}`.",
+                            self.executable,
+                            self.opts.capture.mode.name()
+                        ),
+                    };
+                    StartupError::direct(summary, detail, FIX_RETRY_PYTHON_OR_NATIVE)
                 }
-                return Err(StartupError::direct(
-                    format!(
-                        "The spawned command is not a Python process, so `--mode {}` cannot work.",
+                ExecutableKind::NativeBinary => {
+                    let detail = match last_python_err {
+                        Some(e) => format!(
+                            "`{}` did not expose a Python runtime for `--mode {}`. {e}",
+                            self.executable,
+                            self.opts.capture.mode.name(),
+                        ),
+                        None => format!(
+                            "`{}` is a native executable, not a Python process, so `--mode {}` cannot work.",
+                            self.executable,
+                            self.opts.capture.mode.name(),
+                        ),
+                    };
+                    StartupError::direct(
+                        format!(
+                            "The spawned command is not a Python process, so `--mode {}` cannot work.",
+                            self.opts.capture.mode.name()
+                        ),
+                        detail,
+                        FIX_USE_NATIVE_MODE,
+                    )
+                }
+                ExecutableKind::Unknown => {
+                    let summary = format!(
+                        "The spawned command never became the Python runtime required by `--mode {}`.",
                         self.opts.capture.mode.name()
-                    ),
-                    format!(
-                        "`{}` did not expose a Python runtime for `--mode {}`. {e}",
-                        self.executable,
-                        self.opts.capture.mode.name(),
-                    ),
-                    FIX_USE_NATIVE_MODE,
-                ));
-            }
-            return Err(StartupError::direct(
-                format!(
-                    "The spawned command never became the Python runtime required by `--mode {}`.",
-                    self.opts.capture.mode.name()
-                ),
-                format!(
-                    "Chronon started `{}`, but startup probing never found a Python runtime suitable for `--mode {}`.",
-                    self.executable,
-                    self.opts.capture.mode.name()
-                ),
-                FIX_RETRY_PYTHON_OR_NATIVE,
-            ));
+                    );
+                    let detail = match last_python_err {
+                        Some(e) => format!(
+                            "Chronon started `{}`, but startup probing never found a Python runtime suitable for `--mode {}`. {e}",
+                            self.executable,
+                            self.opts.capture.mode.name(),
+                        ),
+                        None => format!(
+                            "Chronon started `{}`, but startup probing never found a Python runtime suitable for `--mode {}`.",
+                            self.executable,
+                            self.opts.capture.mode.name()
+                        ),
+                    };
+                    StartupError::direct(summary, detail, FIX_RETRY_PYTHON_OR_NATIVE)
+                }
+            });
         }
         if !self.opts.capture.native {
             if let Some(message) = unsupported {
                 return Err(StartupError::unsupported_python(message));
             }
-            return Err(if self.python_hint {
-                StartupError::direct(
+            return Err(match executable_kind {
+                ExecutableKind::PythonBinary => StartupError::direct(
                     "The spawned command did not expose a supported Python runtime.",
                     format!(
                         "`{}` never exposed the Python runtime debug offsets Chronon needs for Python stack collection.",
                         self.executable
                     ),
                     "If the command is really non-Python, retry with `--native` or `--native-only`. If it is Python, use a supported runtime or attach to a longer-lived target with `--pid`.",
-                )
-            } else {
-                let program = program_display_name(self.executable);
-                StartupError::direct(
-                    format!("The spawned program `{program}` is not a Python interpreter."),
+                ),
+                ExecutableKind::NativeBinary => {
+                    let program = program_display_name(self.executable);
+                    StartupError::direct(
+                        format!("The spawned program `{program}` is not a Python interpreter."),
+                        format!(
+                            "During Chronon's {} ms startup probe, `{program}` never loaded a Python runtime. It stayed a native process, so there were no Python frames to inspect.",
+                            self.startup_timeout().as_millis(),
+                        ),
+                        "Retry with `--native` to collect native stacks too, or `--native-only` to skip Python detection entirely.",
+                    )
+                }
+                ExecutableKind::Unknown => StartupError::direct(
+                    "The spawned command did not expose a Python runtime.",
                     format!(
-                        "During Chronon's {} ms startup probe, `{program}` never loaded a Python runtime. It stayed a native process, so there were no Python frames to inspect.",
-                        self.startup_timeout().as_millis(),
+                        "Chronon could not confirm a Python runtime for `{}` before startup probing ended.",
+                        self.executable
                     ),
-                    "Retry with `--native` to collect native stacks too, or `--native-only` to skip Python detection entirely.",
-                )
+                    "Retry with `--native` or `--native-only` if the command is not Python. If it is Python, use a supported runtime or attach to a longer-lived target with `--pid`.",
+                ),
             });
         }
         #[cfg(feature = "native")]
@@ -441,8 +528,8 @@ impl<'a> StartupProbeContext<'a> {
                 self.executable,
                 self.startup_timeout(),
                 unsupported,
-                self.python_hint,
-                last_python_err.as_deref(),
+                executable_kind,
+                last_python_err,
             ));
             AnyUnwinder::create_native_only(pid, self.mode).map_err(|e| {
                 StartupError::message(format!("Failed to create native unwinder: {e}"))
@@ -450,18 +537,22 @@ impl<'a> StartupProbeContext<'a> {
         }
         #[cfg(not(feature = "native"))]
         {
-            Err(StartupError::message(if self.python_hint {
-                format!(
+            Err(StartupError::message(match executable_kind {
+                ExecutableKind::PythonBinary => format!(
                     "Command '{}' did not expose Python runtime debug offsets. \
                      Build with the `native` feature to profile non-Python binaries.",
                     self.executable
-                )
-            } else {
-                format!(
+                ),
+                ExecutableKind::NativeBinary => format!(
                     "Command '{}' is not a Python process. \
                      Build with the `native` feature to profile non-Python binaries.",
                     self.executable
-                )
+                ),
+                ExecutableKind::Unknown => format!(
+                    "Command '{}' did not expose a Python runtime. \
+                     Build with the `native` feature to profile non-Python binaries, or retry with a supported Python target.",
+                    self.executable
+                ),
             }))
         }
     }
@@ -564,8 +655,17 @@ impl StartupEventSource for TracedStartupAdapter {
 fn map_spawn_trace_error(error: SpawnTraceError) -> StartupError {
     match error {
         SpawnTraceError::Operation { step, detail } => StartupError::operation(step, detail),
-        SpawnTraceError::TimedOut { waiting_for } => StartupError::timed_out(waiting_for),
+        SpawnTraceError::TimedOut { wait } => StartupError::timed_out(wait),
     }
+}
+
+fn is_initial_attach_timeout(err: &StartupError) -> bool {
+    matches!(
+        err,
+        StartupError::TimedOut {
+            wait: SpawnTraceWait::InitialTraceStop
+        }
+    )
 }
 
 /// Outcome of the startup loop state machine.
@@ -677,7 +777,8 @@ fn probe_startup(
     tracing::debug!(
         pid,
         executable = context.executable,
-        python_hint = context.python_hint,
+        launch_kind = ?context.launch_kind,
+        direct_binary_launch = context.direct_binary_launch,
         mode = context.opts.capture.mode.name(),
         startup_timeout = ?context.startup_timeout,
         retry_interval = ?STARTUP_PROBE_RETRY_INTERVAL,
@@ -787,6 +888,16 @@ fn process_has_loaded_libpython(pid: i32) -> bool {
     chronon_process::startup::macos::process_has_loaded_libpython(pid)
 }
 
+#[cfg(target_os = "linux")]
+fn classify_process_executable(pid: i32) -> ExecutableKind {
+    chronon_process::startup::linux::classify_process_executable(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn classify_process_executable(pid: i32) -> ExecutableKind {
+    chronon_process::startup::macos::classify_process_executable(pid)
+}
+
 /// Run traced startup probing: attach to the child via ptrace, poll for exec
 /// transitions and Python readiness, and return an unwinder.
 ///
@@ -805,7 +916,8 @@ pub(super) fn run_spawn_startup(
     tracing::debug!(
         pid,
         executable = context.executable,
-        python_hint = context.python_hint,
+        launch_kind = ?context.launch_kind,
+        direct_binary_launch = context.direct_binary_launch,
         mode = context.opts.capture.mode.name(),
         native = context.opts.capture.native,
         native_only = context.opts.capture.native_only,
@@ -815,6 +927,16 @@ pub(super) fn run_spawn_startup(
         match attach_traced_startup(pid, context, SpawnTraceSession::attach_traceme_child) {
             Ok(parts) => parts,
             Err(err) => {
+                if is_initial_attach_timeout(&err) {
+                    if let Some(recovered) = context.recover_initial_attach_timeout(pid) {
+                        return match recovered {
+                            Ok(unwinder) => Ok(unwinder),
+                            Err(recovered_err) => {
+                                cleanup_failed_spawn_startup_child(child, pid, recovered_err)
+                            }
+                        };
+                    }
+                }
                 return cleanup_failed_spawn_startup_child(child, pid, err);
             }
         };
@@ -1081,6 +1203,7 @@ mod tests {
         let opts = run_options();
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
+            ExecutableKind::Unknown,
             false,
             chronon::ProfilingMode::Wall,
             &opts,
@@ -1097,6 +1220,7 @@ mod tests {
         let opts = run_options();
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
+            ExecutableKind::Unknown,
             false,
             chronon::ProfilingMode::Wall,
             &opts,
@@ -1112,6 +1236,7 @@ mod tests {
         let opts = run_options();
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
+            ExecutableKind::Unknown,
             false,
             chronon::ProfilingMode::Wall,
             &opts,
@@ -1140,7 +1265,7 @@ mod tests {
             "/usr/bin/sleep",
             Duration::from_millis(500),
             None,
-            false,
+            ExecutableKind::NativeBinary,
             None,
         )
         .render();
