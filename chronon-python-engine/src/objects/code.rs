@@ -101,7 +101,9 @@ pub fn parse_linetable(
         // First byte format: bits 7-3 = entry type code, bits 2-0 = (length-1)
         let code = (first_byte >> ENTRY_CODE_SHIFT) & ENTRY_CODE_MASK;
         let length = ((first_byte & ENTRY_LENGTH_MASK) + 1) as usize;
-        let end_addr = addr + length;
+        let Some(end_addr) = addr.checked_add(length) else {
+            return false; // Corrupt linetable data
+        };
 
         match code {
             PY_CODE_LOCATION_INFO_NONE => {
@@ -111,17 +113,25 @@ pub fn parse_linetable(
                 info.end_column = -1;
             }
             PY_CODE_LOCATION_INFO_LONG => {
-                computed_line += scan_signed_varint(&mut ptr);
+                let Some(cl) = computed_line.checked_add(scan_signed_varint(&mut ptr)) else {
+                    return false;
+                };
+                computed_line = cl;
                 info.lineno = computed_line;
-                // Line/column varints fit in i32 for valid Python bytecode
                 {
-                    info.end_lineno = computed_line + scan_varint(&mut ptr) as i32;
-                    info.column = scan_varint(&mut ptr) as i32 - 1;
-                    info.end_column = scan_varint(&mut ptr) as i32 - 1;
+                    let Some(el) = computed_line.checked_add(scan_varint(&mut ptr) as i32) else {
+                        return false;
+                    };
+                    info.end_lineno = el;
+                    info.column = (scan_varint(&mut ptr) as i32).saturating_sub(1);
+                    info.end_column = (scan_varint(&mut ptr) as i32).saturating_sub(1);
                 }
             }
             PY_CODE_LOCATION_INFO_NO_COLUMNS => {
-                computed_line += scan_signed_varint(&mut ptr);
+                let Some(cl) = computed_line.checked_add(scan_signed_varint(&mut ptr)) else {
+                    return false;
+                };
+                computed_line = cl;
                 info.lineno = computed_line;
                 info.end_lineno = computed_line;
                 info.column = -1;
@@ -131,7 +141,11 @@ pub fn parse_linetable(
             | PY_CODE_LOCATION_INFO_ONE_LINE1
             | PY_CODE_LOCATION_INFO_ONE_LINE2 => {
                 // One-line forms: code 10/11/12 means line delta of -1/0/+1 respectively
-                computed_line += i32::from(code) - ONE_LINE_CODE_BASE;
+                let delta = i32::from(code) - ONE_LINE_CODE_BASE; // Always in [-1, 1], safe
+                let Some(cl) = computed_line.checked_add(delta) else {
+                    return false;
+                };
+                computed_line = cl;
                 info.lineno = computed_line;
                 info.end_lineno = computed_line;
                 info.column = read_byte_as_i32(&mut ptr);
@@ -155,7 +169,9 @@ pub fn parse_linetable(
                     (code << SHORT_FORM_COLUMN_SHIFT)
                         | (second_byte >> SHORT_FORM_SECOND_BYTE_SHIFT),
                 );
-                info.end_column = info.column + i32::from(second_byte & SHORT_FORM_SPAN_MASK);
+                info.end_column = info
+                    .column
+                    .saturating_add(i32::from(second_byte & SHORT_FORM_SPAN_MASK));
             }
         }
 
