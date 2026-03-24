@@ -13,7 +13,7 @@ resolver = "2"
 
 [package]
 name = "chronon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A Rust port of CPython's chronon sampling profiler for remote Python process debugging"
 license = "MIT"
