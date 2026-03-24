@@ -5,28 +5,26 @@ use std::time::{Duration, Instant};
 
 use colored::{Color, Colorize};
 
-use chronon::stats::ErrorStatsFormatter;
 use chronon::{ThreadSelection, UnwinderConfig};
 
 use crate::cli::output::{fatal_with, target_pid_diagnostic};
+use crate::cli::stats_output::{
+    print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
+    SamplingStatsSummary,
+};
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 use crate::cli::ThreadMode;
 
 const BENCHMARK_PROGRESS_INTERVAL: u64 = 10000;
 const SUCCESS_RATE_HIGH_THRESHOLD: f64 = 95.0;
 const SUCCESS_RATE_MEDIUM_THRESHOLD: f64 = 80.0;
-const STATS_HEADER_WIDTH: usize = 60;
 
 struct BenchmarkResults {
     wall_time: f64,
     total_attempts: u64,
     sample_count: u64,
     fail_count: u64,
-    success_rate: f64,
     total_work_time: f64,
-    avg_work_time_us: f64,
-    work_rate_hz: f64,
-    samples_per_sec: f64,
 }
 
 pub struct BenchmarkOptions {
@@ -215,110 +213,20 @@ fn run_benchmark(unwinder: &mut InitializedAnyUnwinder, duration_seconds: u64) -
         total_attempts,
         sample_count,
         fail_count,
-        success_rate: if total_attempts > 0 {
-            (sample_count as f64 / total_attempts as f64) * 100.0
-        } else {
-            0.0
-        },
         total_work_time,
-        avg_work_time_us: if total_attempts > 0 {
-            (total_work_time / total_attempts as f64) * 1e6
-        } else {
-            0.0
-        },
-        work_rate_hz: if total_work_time > 0.0 {
-            total_attempts as f64 / total_work_time
-        } else {
-            0.0
-        },
-        samples_per_sec: if wall_time > 0.0 {
-            sample_count as f64 / wall_time
-        } else {
-            0.0
-        },
     }
 }
 
 fn print_benchmark_results(results: &BenchmarkResults) {
-    let separator = "=".repeat(61);
-    println!("\n{}", separator.green().bold());
-    println!("{}", "get_stack_trace() Benchmark Results".green().bold());
-    println!("{}", separator.green().bold());
-
-    println!("\n{}", "Basic Statistics:".cyan().bold());
-    println!(
-        "  {} {} seconds",
-        "Wall time:".cyan(),
-        format!("{:.3}", results.wall_time).yellow()
+    let summary = SamplingStatsSummary::benchmark(
+        "get_stack_trace() Benchmark Results",
+        results.wall_time,
+        results.total_attempts,
+        results.sample_count,
+        results.fail_count,
+        results.total_work_time,
     );
-    println!(
-        "  {} {}",
-        "Total attempts:".cyan(),
-        format!("{}", results.total_attempts).magenta()
-    );
-    println!(
-        "  {} {}",
-        "Successful samples:".cyan(),
-        format!("{}", results.sample_count).green()
-    );
-    println!(
-        "  {} {}",
-        "Failed samples:".cyan(),
-        format!("{}", results.fail_count).red()
-    );
-
-    let success_color = if results.success_rate >= 95.0 {
-        Color::Green
-    } else if results.success_rate >= 80.0 {
-        Color::Yellow
-    } else {
-        Color::Red
-    };
-
-    println!(
-        "  {} {}",
-        "Success rate:".cyan(),
-        format!("{:.2}%", results.success_rate)
-            .color(success_color)
-            .bold()
-    );
-
-    println!("\n{}", "Performance Metrics:".cyan().bold());
-    println!(
-        "  {} {} \u{b5}s",
-        "Average call time:".cyan(),
-        format!("{:.2}", results.avg_work_time_us).yellow()
-    );
-    println!(
-        "  {} {} calls/sec",
-        "Work rate:".cyan(),
-        format!("{:.1}", results.work_rate_hz).magenta()
-    );
-    println!(
-        "  {} {} samples/sec",
-        "Sample rate:".cyan(),
-        format!("{:.1}", results.samples_per_sec).magenta()
-    );
-    println!(
-        "  {} {} seconds",
-        "Total work time:".cyan(),
-        format!("{:.3}", results.total_work_time).yellow()
-    );
-
-    let efficiency = (results.total_work_time / results.wall_time) * 100.0;
-    let efficiency_color = if efficiency >= 80.0 {
-        Color::Green
-    } else if efficiency >= 50.0 {
-        Color::Yellow
-    } else {
-        Color::Red
-    };
-
-    println!(
-        "  {} {}",
-        "Work efficiency:".cyan(),
-        format!("{efficiency:.1}%").color(efficiency_color)
-    );
+    print_sampling_stats_summary(&summary);
 }
 fn print_unwinder_stats(
     unwinder: &InitializedAnyUnwinder,
@@ -326,164 +234,9 @@ fn print_unwinder_stats(
     sample_count: u64,
 ) {
     if let Ok(stats) = unwinder.get_stats() {
-        let separator = "=".repeat(STATS_HEADER_WIDTH + 1);
-        println!("\n{}", separator.cyan().bold());
-        println!("{}", "Unwinder Statistics".cyan().bold());
-        println!("{}", separator.cyan().bold());
-
-        println!("\n{}", "Frame Cache:".bold());
-        println!(
-            "  {} {}",
-            "Total samples:".cyan(),
-            format!("{}", stats.total_samples).magenta()
-        );
-
-        if let Some(frame_cache) = unwinder.frame_cache() {
-            let fc_stats = frame_cache.stats();
-            let total_cache_attempts = fc_stats.hits + fc_stats.partial_hits + fc_stats.misses;
-            let hit_rate = if total_cache_attempts > 0 {
-                (fc_stats.hits as f64 / total_cache_attempts as f64) * 100.0
-            } else {
-                0.0
-            };
-
-            println!(
-                "  {} {}",
-                "Cache hits:".cyan(),
-                format!("{}", fc_stats.hits).green()
-            );
-            println!(
-                "  {} {}",
-                "Partial hits:".cyan(),
-                format!("{}", fc_stats.partial_hits).yellow()
-            );
-            println!(
-                "  {} {}",
-                "Cache misses:".cyan(),
-                format!("{}", fc_stats.misses).red()
-            );
-            println!(
-                "  {} {}",
-                "Hit rate:".cyan(),
-                format!("{hit_rate:.1}%").green()
-            );
-        } else {
-            println!("  {} disabled", "Cache:".cyan());
-        }
-
-        println!("\n{}", "Memory:".bold());
-        let bytes_mb = stats.memory_bytes_read as f64 / (1024.0 * 1024.0);
-        println!(
-            "  {} {} ({})",
-            "Read operations:".cyan(),
-            format!("{}", stats.memory_reads).magenta(),
-            format!("{bytes_mb:.1} MB").yellow()
-        );
-
+        print_unwinder_stats_summary(unwinder);
         if show_error_stats {
-            print_error_stats(stats, sample_count);
+            print_failed_sample_stats(stats, sample_count);
         }
-    }
-}
-
-fn print_error_stats(stats: &chronon::UnwinderStats, sample_count: u64) {
-    let separator = "=".repeat(STATS_HEADER_WIDTH + 1);
-    println!("\n{}", separator.cyan().bold());
-    println!("{}", "Failed Sample Statistics".cyan().bold());
-    println!("{}", separator.cyan().bold());
-
-    // Use sample_count (per-thread) as the denominator, not stats.total_samples
-    // (per-iteration). The error_stats entries are recorded per-thread, so the
-    // denominator must also be per-thread for consistent percentages.
-    let formatter = ErrorStatsFormatter::new(&stats.error_stats, sample_count, sample_count);
-    let mut output = String::new();
-    if formatter.write_to(&mut output).is_ok() {
-        for line in output.lines() {
-            print_stats_line(line);
-        }
-    }
-}
-
-fn print_stats_line(line: &str) {
-    let line = line
-        .replace("Failed:", "Failed samples:")
-        .replace("No sample errors", "No failed samples");
-    if line.starts_with("Overview:") || line.ends_with(':') && !line.contains('\u{25cf}') {
-        println!("{}", line.bold());
-    } else if line.contains('\u{25cf}') {
-        print_error_entry(&line);
-    } else if line.contains("Total samples:")
-        || line.contains("Successful:")
-        || line.contains("Failed samples:")
-    {
-        print_overview_line(&line);
-    } else if line.contains("No failed samples") {
-        println!("  {}", line.trim().green());
-    } else {
-        println!("{line}");
-    }
-}
-
-fn print_overview_line(line: &str) {
-    if let Some((label, rest)) = line.split_once(':') {
-        let label = label.trim();
-        let value = rest.trim();
-
-        let color = if label.contains("Failed") {
-            if value.starts_with('0') {
-                Color::Green
-            } else {
-                Color::Yellow
-            }
-        } else if label.contains("Successful") {
-            Color::Green
-        } else {
-            Color::Magenta
-        };
-
-        println!("  {} {}", format!("{label}:").cyan(), value.color(color));
-    } else {
-        println!("{line}");
-    }
-}
-
-/// Parse a percentage from text like "name (XX.X%)" and return a color.
-fn parse_percentage_color(text: &str) -> Color {
-    let Some(pct_start) = text.find('(') else {
-        return Color::Yellow;
-    };
-    let Some(pct_end) = text.find('%') else {
-        return Color::Yellow;
-    };
-    match text[pct_start + 1..pct_end].trim().parse::<f64>() {
-        Ok(pct) if pct > 50.0 => Color::Red,
-        Ok(pct) if pct > 10.0 => Color::Yellow,
-        Ok(_) => Color::Green,
-        Err(_) => Color::Yellow,
-    }
-}
-
-fn print_error_entry(line: &str) {
-    if let Some(bullet_pos) = line.find('\u{25cf}') {
-        let after_bullet = &line[bullet_pos + 3..];
-        let pct_color = parse_percentage_color(after_bullet);
-
-        let bar_start = after_bullet
-            .find(['\u{2588}', '\u{2591}'])
-            .unwrap_or(after_bullet.len());
-        let (text_part, bar_part) = after_bullet.split_at(bar_start);
-
-        print!("  {} {}", "\u{25cf}".cyan(), text_part.trim().cyan());
-
-        for c in bar_part.chars() {
-            if c == '\u{2588}' {
-                print!("{}", format!("{c}").color(pct_color));
-            } else {
-                print!("{}", format!("{c}").bright_black());
-            }
-        }
-        println!();
-    } else {
-        println!("{line}");
     }
 }

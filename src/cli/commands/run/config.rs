@@ -27,7 +27,7 @@ pub struct RunConfig {
     pub rate_str: String,
     /// Control channel spec (e.g. "fifo:/tmp/chronon-ctl").
     pub control: Option<String>,
-    /// Show detailed error statistics after profiling.
+    /// Show unwinder and failed-sample statistics after profiling.
     pub show_stats: bool,
     /// Track subprocesses recursively.
     pub subprocesses: bool,

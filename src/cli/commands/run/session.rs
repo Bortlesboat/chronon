@@ -10,12 +10,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use colored::Colorize;
 
-use chronon::stats::ErrorStatsFormatter;
 use chronon_formats::collectors::Collector;
 
 use crate::cli::collector_factory;
 use crate::cli::output::{
     fatal_with, output_write_error_diagnostic, symbols, warn_with, CliDiagnostic,
+};
+use crate::cli::stats_output::{
+    print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
+    SamplingStatsSummary,
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::control::{self, ControlCommand};
@@ -199,11 +202,12 @@ pub(super) fn run_profiling_loop(
             .fix("Check the diagnostic above, then retry with a lower rate or a simpler output format if needed.")
     })?;
     let sample_count = collector.sample_count();
+    let elapsed_secs = start_time.elapsed().as_secs_f64();
 
     let finalize_result = finalize_output(
         collector,
         &result,
-        start_time.elapsed().as_secs_f64(),
+        elapsed_secs,
         &session.config.output,
         session.config.show_stats,
     );
@@ -221,7 +225,7 @@ pub(super) fn run_profiling_loop(
     finalize_result?;
 
     if session.config.show_stats {
-        print_error_stats(unwinder, sample_count);
+        print_stats(unwinder, &result, sample_count, elapsed_secs);
     }
 
     Ok(())
@@ -283,31 +287,26 @@ fn finalize_output(
     Ok(())
 }
 
-/// Print detailed failed-sample statistics from the unwinder.
-fn print_error_stats(unwinder: &InitializedAnyUnwinder, sample_count: u64) {
-    let Ok(stats) = unwinder.get_stats() else {
-        return;
-    };
+/// Print benchmark-style sampling metrics, then unwinder and failed-sample statistics.
+fn print_stats(
+    unwinder: &InitializedAnyUnwinder,
+    loop_result: &SampleLoopResult,
+    sample_count: u64,
+    elapsed_secs: f64,
+) {
+    let summary = SamplingStatsSummary::profiling_run(
+        "Profiling Statistics",
+        elapsed_secs,
+        loop_result.total_attempts,
+        loop_result.successful_attempts,
+        loop_result.error_count,
+        sample_count,
+        loop_result.total_work_time_secs,
+    );
+    print_sampling_stats_summary(&summary);
 
-    println!("\n{}", "=".repeat(50).cyan());
-    println!("{}", "Failed Sample Statistics".cyan().bold());
-    println!("{}", "=".repeat(50).cyan());
-
-    let formatter = ErrorStatsFormatter::new(&stats.error_stats, sample_count, sample_count);
-    let mut output = String::new();
-    if formatter.write_to(&mut output).is_ok() {
-        for line in output.lines() {
-            if line.contains("Total samples:") || line.contains("Successful:") {
-                println!("{}", line.green());
-            } else if line.contains("Sample errors:") {
-                println!("{}", line.yellow());
-            } else if line.contains("●") {
-                println!("{}", line.red());
-            } else if line.ends_with(':') && !line.contains("●") {
-                println!("{}", line.cyan().bold());
-            } else {
-                println!("{line}");
-            }
-        }
+    if let Ok(stats) = unwinder.get_stats() {
+        print_unwinder_stats_summary(unwinder);
+        print_failed_sample_stats(stats, sample_count);
     }
 }

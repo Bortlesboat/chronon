@@ -1097,10 +1097,89 @@ mod benchmark_command {
             &output,
             &[
                 "unwinder statistics",
-                "sample error statistics",
+                "failed sample statistics",
                 "frame cache",
             ],
             "show-stats should display unwinder/error statistics sections",
+        );
+    }
+
+    #[test]
+    fn test_run_show_stats_includes_unwinder_and_error_sections() {
+        let (fixture, _stream) = setup_python_with_socket(30);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon(&[
+            "run",
+            "-p",
+            &fixture.pid().to_string(),
+            "-d",
+            "1",
+            "-o",
+            &output_path,
+            "--show-stats",
+        ]);
+
+        assert_chronon_success(&output, "Run --show-stats");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .to_lowercase();
+        assert!(
+            combined.contains("profiling statistics"),
+            "run --show-stats should include the benchmark-style profiling summary.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("basic statistics"),
+            "run --show-stats should include basic statistics.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("performance metrics"),
+            "run --show-stats should include performance metrics.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("wall time"),
+            "run --show-stats should include wall time.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("average call time"),
+            "run --show-stats should include average call time.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("unwinder statistics"),
+            "run --show-stats should include unwinder statistics.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("frame cache"),
+            "run --show-stats should include frame-cache statistics.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("memory"),
+            "run --show-stats should include memory statistics.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("failed sample statistics"),
+            "run --show-stats should keep failed-sample statistics.\nGot: {combined}"
+        );
+    }
+
+    #[test]
+    fn test_benchmark_hidden_from_top_level_help() {
+        let output = run_chronon(&["--help"]);
+        assert_chronon_success(&output, "Top-level --help");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .to_lowercase();
+
+        assert!(
+            !combined.contains("benchmark"),
+            "benchmark command should be hidden from top-level help.\nGot: {combined}"
         );
     }
 

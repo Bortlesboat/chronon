@@ -31,6 +31,8 @@ pub(super) struct SampleTiming {
 pub(super) struct SampleLoopResult {
     pub(super) error_count: u64,
     pub(super) total_attempts: u64,
+    pub(super) successful_attempts: u64,
+    pub(super) total_work_time_secs: f64,
     pub(super) stop_via_control: bool,
 }
 
@@ -274,6 +276,8 @@ pub(super) fn sample_loop(
 ) -> Result<SampleLoopResult, String> {
     let mut error_count: u64 = 0;
     let mut total_attempts: u64 = 0;
+    let mut successful_attempts: u64 = 0;
+    let mut total_work_time_secs: f64 = 0.0;
     let mut last_sample = Instant::now();
     let mut last_progress_update = Instant::now();
     let mut progress_tick: usize = 0;
@@ -332,11 +336,16 @@ pub(super) fn sample_loop(
             u64::try_from(ctx.timing.start_time.elapsed().as_micros()).unwrap_or(u64::MAX);
         let current_timestamp_us = ctx.timing.start_timestamp_us.saturating_add(elapsed_us);
 
-        let _span = tracing::debug_span!("sample", n = collector.sample_count()).entered();
-
+        let sample_count_before = collector.sample_count();
+        let _span = tracing::debug_span!("sample", n = sample_count_before).entered();
+        let work_start = Instant::now();
         let (result, thread_count) =
             collect_sample_iteration(unwinder, collector, current_timestamp_us);
+        total_work_time_secs += work_start.elapsed().as_secs_f64();
         total_attempts += 1;
+        if result.is_ok() {
+            successful_attempts += 1;
+        }
         if thread_count > 0 {
             last_thread_count = thread_count;
         }
@@ -354,6 +363,8 @@ pub(super) fn sample_loop(
                 &SampleLoopResult {
                     error_count,
                     total_attempts,
+                    successful_attempts,
+                    total_work_time_secs,
                     stop_via_control: false,
                 },
                 last_thread_count,
@@ -367,6 +378,8 @@ pub(super) fn sample_loop(
     Ok(SampleLoopResult {
         error_count,
         total_attempts,
+        successful_attempts,
+        total_work_time_secs,
         stop_via_control,
     })
 }

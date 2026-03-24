@@ -10,6 +10,7 @@ pub mod native_unwinder;
 mod opcode_names;
 pub mod output;
 pub mod source;
+pub(crate) mod stats_output;
 pub mod unwinder;
 
 use clap::builder::styling::{AnsiColor, Effects, Styles};
@@ -172,7 +173,7 @@ pub(crate) struct RunArgs {
     #[arg(long, help_heading = "Advanced", value_name = "SPEC")]
     control: Option<String>,
 
-    /// Print failed-sample statistics after profiling
+    /// Print unwinder and failed-sample statistics after profiling
     #[arg(long, help_heading = "Advanced")]
     show_stats: bool,
 
@@ -327,6 +328,7 @@ Examples:
 
     /// Measure raw sampling throughput
     #[command(
+        hide = true,
         visible_alias = "b",
         after_help = "\
 Examples:
