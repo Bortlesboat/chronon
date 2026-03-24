@@ -211,7 +211,9 @@ pub(super) fn parse_rate(rate_str: &str) -> Result<u64, String> {
 /// Calculate the sample interval from the target rate.
 pub(super) fn calculate_sample_interval(target_rate: u64) -> Option<Duration> {
     if target_rate > 0 {
-        Some(Duration::from_nanos(NANOS_PER_SECOND / target_rate))
+        Some(Duration::from_nanos(
+            (NANOS_PER_SECOND / target_rate).max(1),
+        ))
     } else {
         None
     }
@@ -230,6 +232,8 @@ pub(super) fn format_rate(rate: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{parse_rate, should_use_traced_spawn_startup, RunOptions};
     use crate::cli::CaptureOptions;
 
@@ -256,6 +260,14 @@ mod tests {
     fn parse_rate_invalid_input_errors() {
         assert!(parse_rate("1O0").is_err());
         assert!(parse_rate("khz").is_err());
+    }
+
+    #[test]
+    fn calculate_sample_interval_clamps_extreme_rates_to_one_nanosecond() {
+        assert_eq!(
+            super::calculate_sample_interval(1_000_000_001),
+            Some(Duration::from_nanos(1))
+        );
     }
 
     #[test]

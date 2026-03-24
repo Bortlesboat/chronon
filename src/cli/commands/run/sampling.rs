@@ -262,6 +262,29 @@ fn collect_sample_iteration(
     (result, thread_count)
 }
 
+#[inline]
+fn wait_until_deadline(deadline: Instant) {
+    let sleep_for = deadline.saturating_duration_since(Instant::now());
+    if !sleep_for.is_zero() {
+        std::thread::sleep(sleep_for);
+    }
+}
+
+#[inline]
+fn advance_sample_deadline(mut deadline: Instant, now: Instant, interval: Duration) -> Instant {
+    if interval.is_zero() {
+        return now;
+    }
+
+    loop {
+        match deadline.checked_add(interval) {
+            Some(next_deadline) if next_deadline <= now => deadline = next_deadline,
+            Some(next_deadline) => return next_deadline,
+            None => return now,
+        }
+    }
+}
+
 /// Run the tight sampling loop until the duration elapses, the user
 /// interrupts, the process exits, or a control-channel stop is received.
 ///
@@ -278,7 +301,6 @@ pub(super) fn sample_loop(
     let mut total_attempts: u64 = 0;
     let mut successful_attempts: u64 = 0;
     let mut total_work_time_secs: f64 = 0.0;
-    let mut last_sample = Instant::now();
     let mut last_progress_update = Instant::now();
     let mut progress_tick: usize = 0;
     let mut last_thread_count: u32 = 0;
@@ -287,6 +309,11 @@ pub(super) fn sample_loop(
     let mut stop_via_control = false;
     let interactive = std::io::stdout().is_terminal();
     let mut process_watch = ProcessWatch::new(unwinder.pid());
+    // Keep a fixed cadence so sleep overshoot does not permanently lower the achieved rate.
+    let mut next_sample_deadline = ctx
+        .timing
+        .sample_interval
+        .and_then(|interval| ctx.timing.start_time.checked_add(interval));
 
     loop {
         if let Some(max_dur) = ctx.timing.end_duration {
@@ -318,12 +345,11 @@ pub(super) fn sample_loop(
             }
         }
 
-        if let Some(interval) = ctx.timing.sample_interval {
-            let elapsed = last_sample.elapsed();
-            if let Some(sleep_for) = interval.checked_sub(elapsed) {
-                std::thread::sleep(sleep_for);
-            }
-            last_sample = Instant::now();
+        if let (Some(interval), Some(deadline)) = (ctx.timing.sample_interval, next_sample_deadline)
+        {
+            wait_until_deadline(deadline);
+            next_sample_deadline =
+                Some(advance_sample_deadline(deadline, Instant::now(), interval));
         }
 
         process_watch.check_exec_transition()?;
@@ -485,4 +511,46 @@ fn maybe_print_progress(
         );
     }
     let _ = stdout.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::advance_sample_deadline;
+
+    #[test]
+    fn advance_sample_deadline_moves_to_next_interval_after_small_overshoot() {
+        let base = Instant::now();
+        let interval = Duration::from_millis(1);
+        let deadline = base + interval;
+        let now = deadline + Duration::from_micros(250);
+
+        let next = advance_sample_deadline(deadline, now, interval);
+
+        assert_eq!(next.duration_since(base), Duration::from_millis(2));
+    }
+
+    #[test]
+    fn advance_sample_deadline_skips_missed_intervals() {
+        let base = Instant::now();
+        let interval = Duration::from_millis(1);
+        let deadline = base + interval;
+        let now = deadline + Duration::from_micros(2_600);
+
+        let next = advance_sample_deadline(deadline, now, interval);
+
+        assert_eq!(next.duration_since(base), Duration::from_millis(4));
+    }
+
+    #[test]
+    fn advance_sample_deadline_zero_interval_returns_now_without_looping() {
+        let base = Instant::now();
+        let deadline = base;
+        let now = base + Duration::from_millis(1);
+
+        let next = advance_sample_deadline(deadline, now, Duration::ZERO);
+
+        assert_eq!(next, now);
+    }
 }
