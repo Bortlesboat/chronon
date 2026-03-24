@@ -47,8 +47,6 @@ except ImportError:
             {
                 "duration": None,
                 "interval": 100,
-                "native": False,
-                "blocking": False,
                 "opcodes": False,
                 "mode": "wall",
                 "output": None,
@@ -104,8 +102,6 @@ if HAS_IPYTHON:
                 duration_secs=self._profile_duration_secs(args),
                 sample_interval_us=args.interval,
                 mode=self._sampling_mode(args.mode),
-                native=args.native,
-                blocking=args.blocking,
                 opcodes=args.opcodes,
             )
 
@@ -177,12 +173,6 @@ if HAS_IPYTHON:
             type=int,
             default=100,
             help="Sample interval in microseconds (default: 100)",
-        )
-        @argument("--native", action="store_true", help="Enable native stack unwinding")
-        @argument(
-            "--blocking",
-            action="store_true",
-            help="Enable blocking mode (more accurate but slower)",
         )
         @argument(
             "--opcodes",
