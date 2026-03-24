@@ -325,7 +325,7 @@ impl<'a> StartupProbeContext<'a> {
     /// Returns an error if the process is not Python or the runtime is not
     /// yet initialized.
     pub(super) fn create_unwinder(self, pid: i32) -> chronon::Result<AnyUnwinder> {
-        AnyUnwinder::create(pid, self.opts.profiling.native, self.unwinder_config)
+        AnyUnwinder::create(pid, self.opts.capture.native, self.unwinder_config)
     }
     /// Fall back to native-only profiling or return an error explaining why
     /// the target cannot be profiled.
@@ -343,7 +343,7 @@ impl<'a> StartupProbeContext<'a> {
         // Probe once and reuse across all branches.
         let unsupported = detected_unsupported_python_runtime(pid);
 
-        if self.opts.mode.requires_python() {
+        if self.opts.capture.mode.requires_python() {
             if let Some(message) = unsupported {
                 return Err(StartupError::unsupported_python(message));
             }
@@ -352,12 +352,12 @@ impl<'a> StartupProbeContext<'a> {
                     return Err(StartupError::direct(
                         format!(
                             "The spawned command never became the Python runtime required by `--mode {}`.",
-                            self.opts.mode.name()
+                            self.opts.capture.mode.name()
                         ),
                         format!(
                             "Chronon started `{}`, but startup probing never found a Python runtime suitable for `--mode {}`. {e}",
                             self.executable,
-                            self.opts.mode.name(),
+                            self.opts.capture.mode.name(),
                         ),
                         "Retry with a Python process that stays alive long enough to sample, or use `--mode wall` / `--mode cpu` with `--native` for non-Python targets.",
                     ));
@@ -365,12 +365,12 @@ impl<'a> StartupProbeContext<'a> {
                 return Err(StartupError::direct(
                     format!(
                         "The spawned command is not a Python process, so `--mode {}` cannot work.",
-                        self.opts.mode.name()
+                        self.opts.capture.mode.name()
                     ),
                     format!(
                         "`{}` did not expose a Python runtime for `--mode {}`. {e}",
                         self.executable,
-                        self.opts.mode.name(),
+                        self.opts.capture.mode.name(),
                     ),
                     "Use `--mode wall` or `--mode cpu` with `--native`, or point Chronon at a Python process.",
                 ));
@@ -378,17 +378,17 @@ impl<'a> StartupProbeContext<'a> {
             return Err(StartupError::direct(
                 format!(
                     "The spawned command never became the Python runtime required by `--mode {}`.",
-                    self.opts.mode.name()
+                    self.opts.capture.mode.name()
                 ),
                 format!(
                     "Chronon started `{}`, but startup probing never found a Python runtime suitable for `--mode {}`.",
                     self.executable,
-                    self.opts.mode.name()
+                    self.opts.capture.mode.name()
                 ),
                 "Retry with a Python process that stays alive long enough to sample, or use `--mode wall` / `--mode cpu` with `--native` for non-Python targets.",
             ));
         }
-        if !self.opts.profiling.native {
+        if !self.opts.capture.native {
             if let Some(message) = unsupported {
                 return Err(StartupError::unsupported_python(message));
             }
@@ -675,7 +675,7 @@ fn run_startup_loop(
         pid,
         executable = context.executable,
         python_hint = context.python_hint,
-        mode = context.opts.mode.name(),
+        mode = context.opts.capture.mode.name(),
         startup_timeout = ?context.startup_timeout,
         retry_interval = ?STARTUP_PROBE_RETRY_INTERVAL,
         "startup probing configured"
@@ -764,9 +764,9 @@ pub(super) fn run_spawn_startup(
         pid,
         executable = context.executable,
         python_hint = context.python_hint,
-        mode = context.opts.mode.name(),
-        native = context.opts.profiling.native,
-        native_only = context.opts.profiling.native_only,
+        mode = context.opts.capture.mode.name(),
+        native = context.opts.capture.native,
+        native_only = context.opts.capture.native_only,
         "spawn startup probing requested"
     );
     // Single shared deadline so the total wall time is bounded by
@@ -1080,8 +1080,8 @@ mod tests {
 
     #[test]
     fn process_exits_returns_error() {
-        let mut source =
-            MockEventSource::empty().with_exit_at(Duration::from_millis(10), ProcessExit::Exited(0));
+        let mut source = MockEventSource::empty()
+            .with_exit_at(Duration::from_millis(10), ProcessExit::Exited(0));
         let deadlines = StartupProbeDeadline::new(Duration::from_millis(500));
 
         let result =

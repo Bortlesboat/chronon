@@ -30,8 +30,7 @@ struct BenchmarkResults {
 }
 
 pub struct BenchmarkOptions {
-    pub profiling: super::super::ProfilingFlags,
-    pub no_cache: bool,
+    pub capture: super::super::CaptureOptions,
     pub show_stats: bool,
 }
 
@@ -67,12 +66,16 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
     println!(
         "{} {}",
         "Frame caching:".cyan(),
-        if opts.no_cache { "disabled" } else { "enabled" }
+        if opts.capture.cache_frames {
+            "enabled"
+        } else {
+            "disabled"
+        }
     );
     println!(
         "{} {}",
         "Native unwinding:".cyan(),
-        if opts.profiling.native {
+        if opts.capture.native {
             "enabled"
         } else {
             "disabled"
@@ -81,7 +84,7 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
     println!(
         "{} {}",
         "Blocking mode:".cyan(),
-        if opts.profiling.blocking {
+        if opts.capture.blocking {
             "enabled"
         } else {
             "disabled"
@@ -93,15 +96,15 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
     let config = UnwinderConfig {
         profiling: ProfilingConfig {
             only_active_thread,
-            blocking: opts.profiling.blocking,
+            blocking: opts.capture.blocking,
             ..Default::default()
         },
         native: NativeUnwindConfig {
-            enabled: opts.profiling.native,
+            enabled: opts.capture.native,
             ..Default::default()
         },
         python: PythonUnwindConfig {
-            cache_frames: !opts.no_cache,
+            cache_frames: opts.capture.cache_frames,
             ..Default::default()
         },
         debug: DebugConfig {
@@ -110,7 +113,7 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
         },
     };
 
-    let unwinder = AnyUnwinder::create(pid, opts.profiling.native, config).unwrap_or_else(|err| {
+    let unwinder = AnyUnwinder::create(pid, opts.capture.native, config).unwrap_or_else(|err| {
         fatal_with(target_pid_diagnostic(
             format!("Chronon couldn't attach to process {pid} for benchmarking."),
             &err,

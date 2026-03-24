@@ -8,6 +8,31 @@ use std::path::Path;
 
 use crate::debug_log;
 use chronon_process::{Error, Result};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use memmap2::Mmap;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn map_file_readonly(path: &Path, file_kind: &str) -> Result<Mmap> {
+    let file = File::open(path).map_err(|e| {
+        Error::OsError(format!(
+            "Cannot open {file_kind} '{}': {}",
+            path.display(),
+            e
+        ))
+    })?;
+
+    // SAFETY: Memory-mapping a file is safe when:
+    // - The file handle is valid (checked by File::open above)
+    // - We treat the mapped memory as read-only (Mmap default)
+    // - The file is not modified while mapped by this process
+    unsafe { Mmap::map(&file) }.map_err(|e| {
+        Error::OsError(format!(
+            "Cannot memory map {file_kind} '{}': {}",
+            path.display(),
+            e
+        ))
+    })
+}
 
 /// Find `PyRuntime` address in a live process.
 ///
@@ -75,7 +100,6 @@ pub fn get_py_runtime_address_from_core(
     core: &chronon_process::process::corefile::CoreFileProcess,
 ) -> Result<usize> {
     use goblin::elf::Elf;
-    use memmap2::Mmap;
 
     // Try libpython first (shared library builds), then python executable (static builds)
     let python_lib = core
@@ -84,25 +108,7 @@ pub fn get_py_runtime_address_from_core(
 
     let python_path = &python_lib.path;
 
-    let file = File::open(python_path).map_err(|e| {
-        Error::OsError(format!(
-            "Cannot open Python binary '{}': {}",
-            python_path.display(),
-            e
-        ))
-    })?;
-
-    // SAFETY: Memory-mapping a file is safe when:
-    // - The file handle is valid (checked by File::open above)
-    // - We treat the mapped memory as read-only (Mmap default)
-    // - The file is not modified while mapped (Python binary is stable)
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
-        Error::OsError(format!(
-            "Cannot memory map Python binary '{}': {}",
-            python_path.display(),
-            e
-        ))
-    })?;
+    let mmap = map_file_readonly(python_path, "Python binary")?;
 
     let elf = Elf::parse(&mmap).map_err(|e| {
         Error::InvalidData(format!(
@@ -258,31 +264,11 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
 
 #[cfg(target_os = "linux")]
 fn search_elf_file(secname: &str, start_address: usize, elf_file: &Path) -> Result<usize> {
-    use memmap2::Mmap;
-
     if start_address == 0 {
         return Ok(0);
     }
 
-    let file = File::open(elf_file).map_err(|e| {
-        Error::OsError(format!(
-            "Cannot open ELF file '{}': {}",
-            elf_file.display(),
-            e
-        ))
-    })?;
-
-    // SAFETY: Memory-mapping a file is safe when:
-    // - The file handle is valid (checked by File::open above)
-    // - We treat the mapped memory as read-only (Mmap default)
-    // - The file is not modified while mapped (ELF binaries are stable during profiling)
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
-        Error::OsError(format!(
-            "Cannot memory map ELF file '{}': {}",
-            elf_file.display(),
-            e
-        ))
-    })?;
+    let mmap = map_file_readonly(elf_file, "ELF file")?;
 
     find_section_in_elf(&mmap, secname, start_address, elf_file)
 }
@@ -413,28 +399,7 @@ fn search_process_maps_macos(
 #[cfg(target_os = "macos")]
 fn search_macho_file(secname: &str, path: &Path, base: usize) -> Result<usize> {
     use goblin::mach::{Mach, MachO};
-    use memmap2::Mmap;
-
-    let file = File::open(path).map_err(|e| {
-        Error::OsError(format!(
-            "Cannot open binary file '{}' for section '{}' search: {}",
-            path.display(),
-            secname,
-            e
-        ))
-    })?;
-
-    // SAFETY: Memory-mapping a file is safe when:
-    // - The file handle is valid (checked by File::open above)
-    // - We treat the mapped memory as read-only (Mmap default)
-    // - The file is not modified while mapped (binaries are stable during profiling)
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
-        Error::OsError(format!(
-            "Cannot memory map binary file '{}': {}",
-            path.display(),
-            e
-        ))
-    })?;
+    let mmap = map_file_readonly(path, "binary file")?;
 
     let mach = Mach::parse(&mmap).map_err(|e| {
         Error::InvalidData(format!(

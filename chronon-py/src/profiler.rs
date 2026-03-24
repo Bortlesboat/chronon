@@ -1,12 +1,13 @@
 use crate::error::sampler_err_to_py;
 use crate::profiler_common::{Profiler, STREAM_CHANNEL_CAPACITY};
 use crate::profiler_internal::{
-    build_sampler_builder, sample_until_file, sample_until_stream, snapshot_threads_from,
-    wait_for_job_terminal, StreamInterners,
+    sample_until_file, sample_until_stream, snapshot_threads_from, wait_for_job_terminal,
+    StreamInterners,
 };
 use crate::profiler_types::{
-    reap_join_handle, CaptureConfig, JobData, JobState, ProcessRecordStream, ProfileProcessJob,
-    ProfileRunResult, SampleRecord, SamplingError, SamplingMode, SnapshotRequest, ThreadSnapshot,
+    reap_join_handle, CaptureConfig, CaptureOptions, JobData, JobState, ProcessRecordStream,
+    ProfileProcessJob, ProfileRunResult, SampleRecord, SamplingError, SamplingMode,
+    SnapshotRequest, ThreadSnapshot,
 };
 use crate::thread_flags::py_bool;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -100,16 +101,16 @@ impl Profiler {
     #[pyo3(signature = (pid, native=false, mode=SamplingMode::All, blocking=false))]
     fn new(pid: i32, native: bool, mode: SamplingMode, blocking: bool) -> PyResult<Self> {
         validate_pid(pid)?;
-        let sampler = build_sampler_builder(mode, native, blocking, false)
+        let options = CaptureOptions::new(mode, native, blocking, false);
+        let sampler = options
+            .sampler_builder()
             .attach(pid)
             .map_err(sampler_err_to_py)?;
         Ok(Self {
             sampler,
             sample_interners: StreamInterners::with_capacity(256),
             pid,
-            mode,
-            native,
-            blocking,
+            options,
         })
     }
 
@@ -130,10 +131,11 @@ impl Profiler {
                     }
 
                     thread::sleep(LIVE_SAMPLE_RETRY_DELAY);
-                    self.sampler =
-                        build_sampler_builder(self.mode, self.native, self.blocking, false)
-                            .attach(self.pid)
-                            .map_err(sampler_err_to_py)?;
+                    self.sampler = self
+                        .options
+                        .sampler_builder()
+                        .attach(self.pid)
+                        .map_err(sampler_err_to_py)?;
                 }
             }
         }
@@ -155,9 +157,9 @@ impl Profiler {
         format!(
             "Profiler(pid={}, mode={:?}, native={}, blocking={})",
             self.pid,
-            self.mode,
-            py_bool(self.native),
-            py_bool(self.blocking)
+            self.options.mode,
+            py_bool(self.options.native),
+            py_bool(self.options.blocking)
         )
     }
 }
@@ -418,17 +420,13 @@ pub fn profile_process(
     let duration = parse_capture_duration(duration_secs)?;
     validate_sample_interval(sample_interval_us)?;
 
-    let config = CaptureConfig {
-        sample_interval_us,
-        mode,
-        native,
-        blocking,
-        opcodes,
-    };
+    let options = CaptureOptions::new(mode, native, blocking, opcodes);
+    let config = CaptureConfig::new(sample_interval_us, options);
 
     // Fail fast on attachment/config errors so `profile_process` has the same
     // validation timing as `Profiler(...)` instead of deferring to `wait()`.
-    let _ = build_sampler_builder(mode, native, blocking, opcodes)
+    let _ = options
+        .sampler_builder()
         .attach(pid)
         .map_err(sampler_err_to_py)?;
 
@@ -547,13 +545,10 @@ pub fn stream_process(
     validate_sample_interval(sample_interval_us)?;
     let duration = parse_optional_duration(duration_secs, parse_capture_duration)?;
 
-    let config = CaptureConfig {
+    let config = CaptureConfig::new(
         sample_interval_us,
-        mode,
-        native,
-        blocking,
-        opcodes,
-    };
+        CaptureOptions::new(mode, native, blocking, opcodes),
+    );
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_thread = Arc::clone(&cancel);
     let (tx, rx) = std::sync::mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);

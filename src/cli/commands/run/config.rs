@@ -3,19 +3,14 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use crate::cli::output::{warn_with, CliDiagnostic};
-use crate::cli::{OutputFormat, ProfileMode};
-use chronon::UnwinderConfig;
+use crate::cli::{CaptureOptions, OutputFormat};
 
 /// Options for run command.
 pub struct RunOptions {
-    /// Wall / CPU / GIL / exception profiling mode.
-    pub mode: ProfileMode,
+    /// Shared capture options (mode, native, blocking, opcode capture, etc.).
+    pub capture: CaptureOptions,
     /// Enable binary (gzip) compression for output files.
     pub binary_compression: bool,
-    /// Fine-grained profiling feature flags (native, blocking, etc.).
-    pub profiling: crate::cli::ProfilingFlags,
-    /// Collect Python bytecode opcodes alongside stack frames.
-    pub opcodes: bool,
     /// Skip idle threads in Gecko output.
     pub gecko_skip_idle: bool,
 }
@@ -55,42 +50,15 @@ pub(super) fn get_profiling_mode(
     format: &OutputFormat,
     opts: &RunOptions,
 ) -> chronon::ProfilingMode {
-    match format {
-        OutputFormat::Gecko => chronon::ProfilingMode::All,
-        _ => opts.mode.to_profiling_mode(),
-    }
+    opts.capture.profiling_mode_for_output(*format)
 }
 
 /// Create unwinder configuration with standard settings.
 pub(super) fn create_unwinder_config(
     mode: chronon::ProfilingMode,
     opts: &RunOptions,
-) -> UnwinderConfig {
-    use chronon::{DebugConfig, NativeUnwindConfig, ProfilingConfig, PythonUnwindConfig};
-
-    UnwinderConfig {
-        profiling: ProfilingConfig {
-            mode,
-            blocking: opts.profiling.blocking,
-            skip_non_matching_threads: !matches!(mode, chronon::ProfilingMode::All),
-            ..Default::default()
-        },
-        native: NativeUnwindConfig {
-            enabled: opts.profiling.native,
-            include_native_threads: opts.profiling.native_all_threads,
-            ..Default::default()
-        },
-        python: PythonUnwindConfig {
-            gc: !opts.profiling.no_gc,
-            opcodes: opts.opcodes,
-            cache_frames: true,
-            ..Default::default()
-        },
-        debug: DebugConfig {
-            collect_stats: true,
-            ..Default::default()
-        },
-    }
+) -> chronon::UnwinderConfig {
+    opts.capture.to_unwinder_config(mode)
 }
 
 /// Warn users about high overhead configurations
@@ -107,11 +75,11 @@ pub(super) fn warn_high_overhead_config(target_rate: u64, opts: &RunOptions) {
         format_rate(target_rate)
     };
 
-    let (flags, overhead_pct, safe_rate) = if opts.profiling.native && opts.profiling.blocking {
+    let (flags, overhead_pct, safe_rate) = if opts.capture.native && opts.capture.blocking {
         ("`--native --blocking`", 75, "50k")
-    } else if opts.profiling.blocking {
+    } else if opts.capture.blocking {
         ("`--blocking`", 90, "100k")
-    } else if opts.profiling.native {
+    } else if opts.capture.native {
         ("`--native`", 75, "100k")
     } else {
         return;
@@ -156,7 +124,7 @@ pub(super) fn resolve_executable(name: &str) -> Option<std::path::PathBuf> {
 /// Traced startup is used for every spawned run except `--native-only`, which
 /// skips Python probing entirely.
 pub(super) fn should_use_traced_spawn_startup(opts: &RunOptions) -> bool {
-    !opts.profiling.native_only
+    opts.capture.should_use_traced_spawn_startup()
 }
 
 /// Validate that `--native-only` is not combined with a Python-only profiling mode.
@@ -166,15 +134,7 @@ pub(super) fn should_use_traced_spawn_startup(opts: &RunOptions) -> bool {
 /// Returns an error message if `--native-only` is used with a mode that
 /// requires Python (e.g. GIL, exception).
 pub(super) fn validate_native_only_mode(opts: &RunOptions) -> Result<(), String> {
-    if opts.profiling.native_only && opts.mode.requires_python() {
-        return Err(format!(
-            "--native-only cannot be used with --mode {}. \
-             GIL and exception modes require a Python process.",
-            opts.mode.name()
-        ));
-    }
-
-    Ok(())
+    opts.capture.validate_native_only()
 }
 
 /// Check whether the executable at `path` looks like a Python binary by
@@ -271,14 +231,12 @@ pub(super) fn format_rate(rate: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{parse_rate, should_use_traced_spawn_startup, RunOptions};
-    use crate::cli::{ProfileMode, ProfilingFlags};
+    use crate::cli::CaptureOptions;
 
     fn run_options() -> RunOptions {
         RunOptions {
-            mode: ProfileMode::Wall,
+            capture: CaptureOptions::default(),
             binary_compression: false,
-            profiling: ProfilingFlags::default(),
-            opcodes: false,
             gecko_skip_idle: false,
         }
     }
@@ -309,14 +267,14 @@ mod tests {
     #[test]
     fn traced_spawn_startup_remains_enabled_for_native_mode() {
         let mut opts = run_options();
-        opts.profiling.native = true;
+        opts.capture.native = true;
         assert!(should_use_traced_spawn_startup(&opts));
     }
 
     #[test]
     fn traced_spawn_startup_is_disabled_for_native_only() {
         let mut opts = run_options();
-        opts.profiling.native_only = true;
+        opts.capture.native_only = true;
         assert!(!should_use_traced_spawn_startup(&opts));
     }
 }

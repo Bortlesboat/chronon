@@ -136,7 +136,7 @@ pub struct DumpDisplayOptions {
 
 pub struct DumpOptions {
     pub display: DumpDisplayOptions,
-    pub profiling: crate::cli::ProfilingFlags,
+    pub capture: crate::cli::CaptureOptions,
 }
 
 struct RenderedThread {
@@ -146,7 +146,7 @@ struct RenderedThread {
 }
 
 fn should_filter_runtime(opts: &DumpOptions) -> bool {
-    !opts.profiling.show_python_runtime && opts.profiling.native
+    !opts.capture.show_python_runtime && opts.capture.native
 }
 
 fn build_frame_formatter<'a>(
@@ -230,17 +230,17 @@ pub fn run(
     let config = UnwinderConfig {
         profiling: ProfilingConfig {
             mode: ProfilingMode::All,
-            blocking: opts.profiling.blocking,
+            blocking: opts.capture.blocking,
             ..Default::default()
         },
         native: NativeUnwindConfig {
-            enabled: opts.profiling.native,
+            enabled: opts.capture.native,
             ..Default::default()
         },
         python: PythonUnwindConfig {
-            gc: !opts.profiling.no_gc,
-            opcodes: true,
-            locals: opts.display.locals,
+            gc: !opts.capture.no_gc,
+            opcodes: opts.capture.opcodes,
+            locals: opts.capture.locals,
             ..Default::default()
         },
         debug: DebugConfig::default(),
@@ -250,7 +250,7 @@ pub fn run(
         ensure_process_exists(p);
         let program = pid_program_name(p);
 
-        if opts.profiling.native_only {
+        if opts.capture.native_only {
             #[cfg(feature = "native")]
             {
                 run_live_native_only_dump(p, opts);
@@ -270,7 +270,7 @@ pub fn run(
             );
 
             #[cfg(feature = "native")]
-            if opts.profiling.native {
+            if opts.capture.native {
                 run_live_native_only_dump(p, opts);
                 return;
             }
@@ -282,14 +282,13 @@ pub fn run(
             );
         }
 
-        let unwinder =
-            AnyUnwinder::create(p, opts.profiling.native, config).unwrap_or_else(|err| {
-                fatal_with(target_pid_diagnostic(
-                    format!("Chronon couldn't attach to process {p} for dumping."),
-                    &err,
-                    p,
-                ))
-            });
+        let unwinder = AnyUnwinder::create(p, opts.capture.native, config).unwrap_or_else(|err| {
+            fatal_with(target_pid_diagnostic(
+                format!("Chronon couldn't attach to process {p} for dumping."),
+                &err,
+                p,
+            ))
+        });
         let mut unwinder = unwinder
             .init(ThreadSelection::AllThreads)
             .unwrap_or_else(|err| {
@@ -326,7 +325,7 @@ pub fn run(
 
                 let source_desc = format!("core file {}", core_path.display());
 
-                if opts.profiling.native_only {
+                if opts.capture.native_only {
                     #[cfg(feature = "native")]
                     {
                         run_core_native_only_dump(&core_path, method, config, &source_desc, opts);
@@ -339,7 +338,7 @@ pub fn run(
                     }
                 }
 
-                if opts.profiling.native {
+                if opts.capture.native {
                     let mut unwinder =
                         try_create_python_aware_core_native_unwinder(&core_path, method, config)
                             .unwrap_or_else(|e| {

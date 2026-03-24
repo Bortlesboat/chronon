@@ -2,6 +2,8 @@
 use chronon::ThreadInfo;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(feature = "native")]
+use std::sync::OnceLock;
 
 use super::support::*;
 
@@ -465,10 +467,33 @@ const EXPECTED_MODULES: &[(&str, &[&str])] = &[
     ("math", &["math", "libm"]),
 ];
 
+/// `_json` may be either a shared extension module or a builtin module,
+/// depending on how the target CPython was built. Builtins have no mapped
+/// shared object, so native module discovery should not be expected to list
+/// them.
+#[cfg(feature = "native")]
+fn json_backend_is_builtin() -> bool {
+    static JSON_IS_BUILTIN: OnceLock<bool> = OnceLock::new();
+    *JSON_IS_BUILTIN.get_or_init(|| {
+        let python = python_path();
+        let output = std::process::Command::new(&python)
+            .args([
+                "-c",
+                "import sys; raise SystemExit(0 if '_json' in sys.builtin_module_names else 1)",
+            ])
+            .output();
+        matches!(output, Ok(out) if out.status.success())
+    })
+}
+
 /// Assert all expected modules are present
 #[cfg(feature = "native")]
 fn assert_modules_present(modules: &[String], expected: &[&str]) {
     for name in expected {
+        if *name == "json" && json_backend_is_builtin() {
+            continue;
+        }
+
         let patterns = EXPECTED_MODULES
             .iter()
             .find(|(n, _)| n == name)

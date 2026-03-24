@@ -263,7 +263,7 @@ impl NativeUnwinderCore {
         }
     }
 
-    fn symbolize_frames(&mut self, frames: Vec<NativeFrame>) -> Vec<NativeFrame> {
+    fn symbolize_frames(&mut self, mut frames: Vec<NativeFrame>) -> Vec<NativeFrame> {
         let Some(ref mut symbolizer) = self.symbolizer else {
             return frames;
         };
@@ -272,7 +272,24 @@ impl NativeUnwinderCore {
         self.addr_buf.extend(frames.iter().map(|frame| frame.pc));
 
         let symbols_batch = symbolizer.symbolize_batch(&self.addr_buf);
-        let mut expanded = Vec::with_capacity(frames.len());
+
+        if symbols_batch.iter().all(|symbols_rc| symbols_rc.len() <= 1) {
+            for (frame, symbols_rc) in frames.iter_mut().zip(symbols_batch.iter()) {
+                if let Some(symbol) = symbols_rc.first() {
+                    self.stats.record_symbol_resolved();
+                    frame.symbol = Some(symbol.clone());
+                } else {
+                    self.stats.record_symbol_failure();
+                }
+            }
+            return frames;
+        }
+
+        let expanded_len: usize = symbols_batch
+            .iter()
+            .map(|symbols_rc| symbols_rc.len().max(1))
+            .sum();
+        let mut expanded = Vec::with_capacity(expanded_len);
         for (frame, symbols_rc) in frames.into_iter().zip(symbols_batch) {
             if symbols_rc.is_empty() {
                 self.stats.record_symbol_failure();

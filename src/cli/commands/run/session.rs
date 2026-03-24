@@ -125,7 +125,7 @@ pub(super) fn run_profiling_loop(
     let opcode_plan = collector_factory::plan_opcode_labels(
         session.config.format,
         python_version,
-        session.config.opts.opcodes,
+        session.config.opts.capture.opcodes,
     );
     if let Some(message) = opcode_plan.warning.as_deref() {
         warn_with(CliDiagnostic::warning(message));

@@ -43,7 +43,7 @@ impl SpawnRequest {
         );
         let executable = command[0].clone();
         let args = command[1..].to_vec();
-        let python_hint = if config.opts.profiling.native_only {
+        let python_hint = if config.opts.capture.native_only {
             false
         } else {
             resolve_executable(&executable).is_some_and(|path| binary_has_python_marker(&path))
@@ -129,9 +129,9 @@ fn bootstrap_spawn_target(
         args = ?request.args,
         target_rate,
         python_hint = request.python_hint,
-        native = config.opts.profiling.native,
-        native_only = config.opts.profiling.native_only,
-        mode = config.opts.mode.name(),
+        native = config.opts.capture.native,
+        native_only = config.opts.capture.native_only,
+        mode = config.opts.capture.mode.name(),
         "spawn profiling requested"
     );
 
@@ -178,7 +178,7 @@ fn bootstrap_spawn_target(
     let unwinder_config = create_unwinder_config(mode, &config.opts);
     tracing::debug!(pid, mode = ?mode, "spawn profiling mode resolved");
 
-    let uninit_unwinder = if config.opts.profiling.native_only {
+    let uninit_unwinder = if config.opts.capture.native_only {
         #[cfg(feature = "native")]
         {
             std::thread::sleep(Duration::from_millis(50));
@@ -258,7 +258,7 @@ fn bootstrap_spawn_target(
         },
     };
 
-    if let Err(err) = ensure_exception_detection_supported(&config.opts.mode, &unwinder) {
+    if let Err(err) = ensure_exception_detection_supported(&config.opts.capture.mode, &unwinder) {
         tracing::debug!(
             pid,
             "spawn startup unwinder does not support requested exception mode"

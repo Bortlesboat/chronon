@@ -28,7 +28,7 @@ pub use startup::DEFAULT_STARTUP_TIMEOUT_MS;
 /// (when a command is given).
 pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
     if matches!(config.format, OutputFormat::Gecko)
-        && !matches!(config.opts.mode, ProfileMode::Wall)
+        && !matches!(config.opts.capture.mode, ProfileMode::Wall)
     {
         fatal_with(
             CliDiagnostic::error(

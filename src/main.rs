@@ -14,10 +14,9 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter, Registry};
 #[cfg(feature = "self-trace")]
 fn extract_self_trace_path(cli: &Cli) -> Option<&str> {
     match &cli.command {
-        Commands::Run { self_trace, .. } | Commands::Benchmark { self_trace, .. } => {
-            self_trace.as_deref()
-        }
-        Commands::Dump { .. } | Commands::Replay { .. } => None,
+        Commands::Run(args) => args.self_trace_path(),
+        Commands::Benchmark(args) => args.self_trace_path(),
+        Commands::Dump(_) | Commands::Replay(_) => None,
     }
 }
 
@@ -87,125 +86,22 @@ fn init_tracing() -> Result<(), String> {
 
 fn dispatch_command(command: Commands) {
     match command {
-        Commands::Run {
-            pid,
-            command,
-            output,
-            format,
-            binary_compression,
-            duration,
-            rate,
-            mode,
-            native,
-            native_only,
-            native_all_threads,
-            show_python_runtime,
-            no_gc,
-            blocking,
-            opcodes,
-            gecko_skip_idle,
-            control,
-            show_stats,
-            subprocesses,
-            poll_interval,
-            startup_timeout,
-            #[cfg(feature = "self-trace")]
-                self_trace: _,
-        } => {
-            let output = output.unwrap_or_else(|| format.default_filename().to_string());
-            commands::run::run(
-                pid,
-                &command,
-                &commands::run::RunConfig {
-                    output,
-                    format,
-                    duration,
-                    rate_str: rate,
-                    control,
-                    show_stats,
-                    subprocesses,
-                    poll_interval_ms: poll_interval,
-                    opts: commands::run::RunOptions {
-                        mode,
-                        binary_compression,
-                        profiling: cli::ProfilingFlags {
-                            native,
-                            native_only,
-                            show_python_runtime,
-                            no_gc,
-                            blocking,
-                            native_all_threads,
-                        },
-                        opcodes,
-                        gecko_skip_idle,
-                    },
-                    startup_timeout_ms: startup_timeout,
-                },
-            );
+        Commands::Run(args) => {
+            let (pid, command, config) = args.into_parts();
+            commands::run::run(pid, &command, &config);
         }
-
-        Commands::Dump {
-            pid,
-            core,
-            lib_method,
-            no_source,
-            locals,
-            native,
-            native_only,
-            show_python_runtime,
-            no_gc,
-            blocking,
-        } => commands::dump::run(
-            pid,
-            core,
-            &lib_method,
-            &commands::dump::DumpOptions {
-                display: commands::dump::DumpDisplayOptions { no_source, locals },
-                profiling: cli::ProfilingFlags {
-                    native,
-                    native_only,
-                    show_python_runtime,
-                    no_gc,
-                    blocking,
-                    native_all_threads: false,
-                },
-            },
-        ),
-
-        Commands::Replay {
-            input,
-            format,
-            output,
-            opcodes,
-        } => commands::replay::run(input, format, output, opcodes),
-
-        Commands::Benchmark {
-            pid,
-            duration,
-            threads,
-            no_cache,
-            native,
-            blocking,
-            show_stats,
-            #[cfg(feature = "self-trace")]
-                self_trace: _,
-        } => commands::benchmark::run(
-            pid,
-            duration,
-            threads,
-            &commands::benchmark::BenchmarkOptions {
-                profiling: cli::ProfilingFlags {
-                    native,
-                    native_only: false,
-                    show_python_runtime: false,
-                    no_gc: false,
-                    blocking,
-                    native_all_threads: false,
-                },
-                no_cache,
-                show_stats,
-            },
-        ),
+        Commands::Dump(args) => {
+            let (pid, core, lib_method, opts) = args.into_parts();
+            commands::dump::run(pid, core, &lib_method, &opts);
+        }
+        Commands::Replay(args) => {
+            let (input, format, output, opcodes) = args.into_parts();
+            commands::replay::run(input, format, output, opcodes);
+        }
+        Commands::Benchmark(args) => {
+            let (pid, duration, threads, opts) = args.into_parts();
+            commands::benchmark::run(pid, duration, threads, &opts);
+        }
     }
 }
 

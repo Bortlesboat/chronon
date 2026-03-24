@@ -6,6 +6,8 @@
 use std::fmt;
 use std::rc::Rc;
 
+use chronon_formats::collectors::binary_format::StatusFlags;
+
 use crate::{
     HybridUnwinder, InitializedHybridUnwinder, ProfilingMode, ThreadSelection, UnwinderConfig,
 };
@@ -160,6 +162,18 @@ impl From<SamplingMode> for ProfilingMode {
     }
 }
 
+impl SamplingMode {
+    #[inline]
+    fn thread_selection(self) -> ThreadSelection {
+        match self {
+            SamplingMode::GilOnly => ThreadSelection::OnlyActive,
+            SamplingMode::All | SamplingMode::CpuOnly | SamplingMode::Exception => {
+                ThreadSelection::AllThreads
+            }
+        }
+    }
+}
+
 /// Thread execution status flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(transparent)]
@@ -239,26 +253,21 @@ impl ThreadStatus {
 impl From<crate::python::stack::threads::ThreadStatus> for ThreadStatus {
     #[inline]
     fn from(status: crate::python::stack::threads::ThreadStatus) -> Self {
-        let mut bits = 0u8;
-        if status.contains(crate::python::stack::threads::ThreadStatus::HAS_GIL) {
-            bits |= Self::HAS_GIL;
-        }
-        if status.contains(crate::python::stack::threads::ThreadStatus::ON_CPU) {
-            bits |= Self::ON_CPU;
-        }
-        if status.contains(crate::python::stack::threads::ThreadStatus::UNKNOWN) {
-            bits |= Self::UNKNOWN;
-        }
-        if status.contains(crate::python::stack::threads::ThreadStatus::GIL_REQUESTED) {
-            bits |= Self::GIL_REQUESTED;
-        }
-        if status.contains(crate::python::stack::threads::ThreadStatus::HAS_EXCEPTION) {
-            bits |= Self::HAS_EXCEPTION;
-        }
-        if status.contains(crate::python::stack::threads::ThreadStatus::IN_GC) {
-            bits |= Self::IN_GC;
-        }
-        Self(bits)
+        StatusFlags::from(status).into()
+    }
+}
+
+impl From<StatusFlags> for ThreadStatus {
+    #[inline]
+    fn from(flags: StatusFlags) -> Self {
+        Self::from_bits(flags.bits())
+    }
+}
+
+impl From<ThreadStatus> for StatusFlags {
+    #[inline]
+    fn from(status: ThreadStatus) -> Self {
+        StatusFlags::from_bits_truncate(status.bits())
     }
 }
 
@@ -826,17 +835,27 @@ impl Sampler {
         let unwinder =
             HybridUnwinder::attach_with_config(pid, unwinder_config).map_err(map_attach_error)?;
 
-        let selection = match config.mode {
-            SamplingMode::GilOnly => ThreadSelection::OnlyActive,
-            _ => ThreadSelection::AllThreads,
-        };
-
-        let unwinder = unwinder.init(selection).map_err(Error::from)?;
+        let unwinder = unwinder
+            .init(config.mode.thread_selection())
+            .map_err(Error::from)?;
 
         Ok(Self {
             unwinder,
             result: StackTrace::new(),
         })
+    }
+
+    fn fill_stack_trace(&mut self, out: &mut StackTrace) -> Result<()> {
+        out.clear();
+        let results = self.unwinder.get_stack_trace().map_err(map_sample_error)?;
+
+        for interp in &results {
+            for thread_info in &interp.threads {
+                out.push_thread(Self::convert_thread_info(thread_info));
+            }
+        }
+
+        Ok(())
     }
 
     /// Sample all threads once.
@@ -849,15 +868,9 @@ impl Sampler {
     /// Returns an error if the sampling operation fails.
     #[inline]
     pub fn sample(&mut self) -> Result<&StackTrace> {
-        self.result.clear();
-        let results = self.unwinder.get_stack_trace().map_err(map_sample_error)?;
-
-        for interp in &results {
-            for thread_info in &interp.threads {
-                let thread = Self::convert_thread_info(thread_info);
-                self.result.push_thread(thread);
-            }
-        }
+        let mut result = std::mem::take(&mut self.result);
+        self.fill_stack_trace(&mut result)?;
+        self.result = result;
         Ok(&self.result)
     }
 
@@ -881,16 +894,7 @@ impl Sampler {
     /// Returns an error if the sampling operation fails.
     #[inline]
     pub fn sample_into(&mut self, out: &mut StackTrace) -> Result<()> {
-        out.clear();
-        let results = self.unwinder.get_stack_trace().map_err(map_sample_error)?;
-
-        for interp in &results {
-            for thread_info in &interp.threads {
-                let thread = Self::convert_thread_info(thread_info);
-                out.push_thread(thread);
-            }
-        }
-        Ok(())
+        self.fill_stack_trace(out)
     }
 
     /// Convert internal `ThreadInfo` to public Thread.
@@ -944,9 +948,7 @@ impl Sampler {
 ///
 /// Returns an error if attachment or sampling fails.
 pub fn sample(pid: i32) -> Result<StackTrace> {
-    let mut sampler = Sampler::attach(pid)?;
-    let trace = sampler.sample()?;
-    Ok(trace.clone())
+    sample_with(pid, std::convert::identity)
 }
 
 /// Sample a process once with custom settings.

@@ -785,6 +785,21 @@ impl CoreFileProcess {
         }
     }
 
+    fn with_cached_elf<T>(
+        &self,
+        path: &Path,
+        f: impl FnOnce(&CachedElf) -> Result<T>,
+    ) -> Result<T> {
+        let mut cache = self.elf_cache.borrow_mut();
+
+        if !cache.contains_key(path) {
+            let elf = Self::load_elf_file(path)?;
+            cache.insert(path.to_path_buf(), elf);
+        }
+
+        f(cache.get(path).unwrap())
+    }
+
     // 64-bit only target: ELF u64 addresses and offsets fit in usize
     fn read_from_elf_file(
         &self,
@@ -793,39 +808,33 @@ impl CoreFileProcess {
         addr: u64,
         buf: &mut [u8],
     ) -> Result<()> {
-        let mut cache = self.elf_cache.borrow_mut();
+        self.with_cached_elf(path, |elf| {
+            let runtime_offset = addr.wrapping_sub(base_addr);
 
-        if !cache.contains_key(path) {
-            let elf = Self::load_elf_file(path)?;
-            cache.insert(path.to_path_buf(), elf);
-        }
+            for load_seg in &elf.load_segments {
+                if runtime_offset >= load_seg.p_vaddr
+                    && runtime_offset < load_seg.p_vaddr + load_seg.p_filesz
+                {
+                    let offset_in_seg = runtime_offset - load_seg.p_vaddr;
+                    let file_offset = load_seg.p_offset + offset_in_seg;
 
-        let elf = cache.get(path).unwrap();
-        let runtime_offset = addr.wrapping_sub(base_addr);
-
-        for load_seg in &elf.load_segments {
-            if runtime_offset >= load_seg.p_vaddr
-                && runtime_offset < load_seg.p_vaddr + load_seg.p_filesz
-            {
-                let offset_in_seg = runtime_offset - load_seg.p_vaddr;
-                let file_offset = load_seg.p_offset + offset_in_seg;
-
-                if file_offset as usize + buf.len() <= elf.mmap.len() {
-                    buf.copy_from_slice(
-                        &elf.mmap[file_offset as usize..file_offset as usize + buf.len()],
-                    );
-                    return Ok(());
+                    if file_offset as usize + buf.len() <= elf.mmap.len() {
+                        buf.copy_from_slice(
+                            &elf.mmap[file_offset as usize..file_offset as usize + buf.len()],
+                        );
+                        return Ok(());
+                    }
                 }
             }
-        }
 
-        Err(Error::MemoryRead {
-            address: addr as usize,
-            size: buf.len(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Cannot find data in ELF file {}", path.display()),
-            ),
+            Err(Error::MemoryRead {
+                address: addr as usize,
+                size: buf.len(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("Cannot find data in ELF file {}", path.display()),
+                ),
+            })
         })
     }
 
@@ -837,34 +846,28 @@ impl CoreFileProcess {
         file_offset: u64,
         buf: &mut [u8],
     ) -> Result<()> {
-        let mut cache = self.elf_cache.borrow_mut();
+        self.with_cached_elf(path, |elf| {
+            let start = file_offset as usize;
+            let end = start + buf.len();
 
-        if !cache.contains_key(path) {
-            let elf = Self::load_elf_file(path)?;
-            cache.insert(path.to_path_buf(), elf);
-        }
-
-        let elf = cache.get(path).unwrap();
-        let start = file_offset as usize;
-        let end = start + buf.len();
-
-        if end <= elf.mmap.len() {
-            buf.copy_from_slice(&elf.mmap[start..end]);
-            Ok(())
-        } else {
-            Err(Error::MemoryRead {
-                address: file_offset as usize,
-                size: buf.len(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "File offset 0x{:x} out of bounds in {}",
-                        file_offset,
-                        path.display()
+            if end <= elf.mmap.len() {
+                buf.copy_from_slice(&elf.mmap[start..end]);
+                Ok(())
+            } else {
+                Err(Error::MemoryRead {
+                    address: file_offset as usize,
+                    size: buf.len(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "File offset 0x{:x} out of bounds in {}",
+                            file_offset,
+                            path.display()
+                        ),
                     ),
-                ),
-            })
-        }
+                })
+            }
+        })
     }
 
     fn load_elf_file(path: &Path) -> Result<CachedElf> {
@@ -906,14 +909,7 @@ impl CoreFileProcess {
     /// # Errors
     /// Returns an error if the ELF file cannot be opened or parsed.
     pub fn get_or_load_elf(&self, path: &Path) -> Result<()> {
-        let mut cache = self.elf_cache.borrow_mut();
-
-        if !cache.contains_key(path) {
-            let elf = Self::load_elf_file(path)?;
-            cache.insert(path.to_path_buf(), elf);
-        }
-
-        Ok(())
+        self.with_cached_elf(path, |_| Ok(()))
     }
 
     /// Find the Python runtime library or executable among the shared libs.

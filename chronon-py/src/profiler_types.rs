@@ -97,12 +97,51 @@ impl From<SamplingMode> for chronon::SamplingMode {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct CaptureConfig {
-    pub(super) sample_interval_us: u64,
+pub(super) struct CaptureOptions {
     pub(super) mode: SamplingMode,
     pub(super) native: bool,
     pub(super) blocking: bool,
     pub(super) opcodes: bool,
+}
+
+impl CaptureOptions {
+    pub(super) fn new(mode: SamplingMode, native: bool, blocking: bool, opcodes: bool) -> Self {
+        Self {
+            mode,
+            native,
+            blocking,
+            opcodes,
+        }
+    }
+
+    pub(super) fn sampler_builder(self) -> chronon::SamplerBuilder {
+        let mut builder = chronon::Sampler::builder().mode(self.mode.into());
+        if self.native {
+            builder = builder.native();
+        }
+        if self.blocking {
+            builder = builder.blocking();
+        }
+        if self.opcodes {
+            builder = builder.opcodes();
+        }
+        builder
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CaptureConfig {
+    pub(super) sample_interval_us: u64,
+    pub(super) options: CaptureOptions,
+}
+
+impl CaptureConfig {
+    pub(super) fn new(sample_interval_us: u64, options: CaptureOptions) -> Self {
+        Self {
+            sample_interval_us,
+            options,
+        }
+    }
 }
 
 #[pyclass(frozen, eq, hash)]

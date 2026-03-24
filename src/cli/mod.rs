@@ -13,7 +13,7 @@ pub mod source;
 pub mod unwinder;
 
 use clap::builder::styling::{AnsiColor, Effects, Styles};
-use clap::{Parser, Subcommand, ValueEnum, ValueHint};
+use clap::{Args, Parser, Subcommand, ValueEnum, ValueHint};
 
 #[cfg(feature = "compression")]
 const DEFAULT_BINARY_COMPRESSION: bool = true;
@@ -57,6 +57,225 @@ pub struct Cli {
     pub command: Commands,
 }
 
+#[derive(Args, Clone, Copy, Debug, Default)]
+pub(crate) struct BaseProfileArgs {
+    /// Enable native stack unwinding (hybrid Python + C stacks)
+    #[arg(long, help_heading = "Stack Unwinding")]
+    pub native: bool,
+
+    /// Suspend target during sampling (more accurate, higher overhead)
+    #[arg(long, help_heading = "Stack Unwinding")]
+    pub blocking: bool,
+}
+
+#[derive(Args, Clone, Copy, Debug, Default)]
+pub(crate) struct PythonAwareArgs {
+    /// Profile as native-only (skip Python detection entirely)
+    #[arg(long, conflicts_with = "native", help_heading = "Stack Unwinding")]
+    pub native_only: bool,
+
+    /// Show Python runtime frames (libpython internals) in native mode
+    #[arg(long, help_heading = "Stack Unwinding")]
+    pub show_python_runtime: bool,
+
+    /// Exclude GC frames from output
+    #[arg(long, help_heading = "Stack Unwinding")]
+    pub no_gc: bool,
+}
+
+#[derive(Args, Clone, Copy, Debug, Default)]
+pub(crate) struct RunCaptureArgs {
+    #[command(flatten)]
+    pub base: BaseProfileArgs,
+
+    #[command(flatten)]
+    pub python: PythonAwareArgs,
+
+    /// Sample all OS threads, not just Python ones (requires --native)
+    #[arg(long, requires = "native", help_heading = "Stack Unwinding")]
+    pub native_all_threads: bool,
+
+    /// Insert synthetic per-frame opcode frames into the collected stack output
+    #[arg(long, help_heading = "Stack Unwinding")]
+    pub opcodes: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct RunArgs {
+    /// PID of running process to attach to
+    #[arg(short = 'p', long)]
+    pid: Option<i32>,
+
+    /// Command to run (after `--`, e.g. `chronon run -- python3 app.py`)
+    #[arg(last = true, value_hint = ValueHint::CommandWithArguments)]
+    command: Vec<String>,
+
+    /// Output file path [default: profile.<ext>]
+    #[arg(short = 'o', long, help_heading = "Output", value_hint = ValueHint::FilePath)]
+    output: Option<String>,
+
+    /// Output format
+    #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Flamegraph, help_heading = "Output")]
+    format: OutputFormat,
+
+    /// Compress binary output with zstd (--format binary only)
+    #[arg(
+        long,
+        default_value_t = DEFAULT_BINARY_COMPRESSION,
+        action = clap::ArgAction::Set,
+        help_heading = "Output",
+        value_name = "BOOL"
+    )]
+    binary_compression: bool,
+
+    /// Profiling duration in seconds (0 = until exit or Ctrl-C)
+    #[arg(
+        short = 'd',
+        long,
+        default_value_t = 0,
+        help_heading = "Sampling",
+        value_name = "SECONDS"
+    )]
+    duration: u64,
+
+    /// Target sample rate (e.g., 100, 1000, 10k, 100k). 0 = max speed
+    #[arg(
+        short = 'r',
+        long,
+        default_value = "1000",
+        help_heading = "Sampling",
+        value_name = "RATE"
+    )]
+    rate: String,
+
+    /// Profiling mode
+    #[arg(long, value_enum, default_value_t = ProfileMode::Wall, help_heading = "Sampling")]
+    mode: ProfileMode,
+
+    #[command(flatten)]
+    capture: RunCaptureArgs,
+
+    /// Skip idle threads in Gecko output
+    #[arg(long, help_heading = "Advanced")]
+    gecko_skip_idle: bool,
+
+    /// Control channel for runtime commands (enable/disable/snapshot/stop).
+    ///
+    /// Accepts a path or transport spec:
+    ///   --control fifo:/tmp/chronon-ctl   (named pipe, default transport)
+    ///   --control unix:/tmp/chronon.sock   (Unix domain socket, request/response)
+    ///   --control /tmp/chronon-ctl         (defaults to fifo)
+    ///
+    /// FIFO send:  echo snapshot > /tmp/chronon-ctl
+    /// Unix send:  printf 'snapshot\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
+    /// Unix reply: ok snapshot /path/to/profile.001.svg
+    #[arg(long, help_heading = "Advanced", value_name = "SPEC")]
+    control: Option<String>,
+
+    /// Print failed-sample statistics after profiling
+    #[arg(long, help_heading = "Advanced")]
+    show_stats: bool,
+
+    /// Track subprocesses recursively (one output per child).
+    ///
+    /// By default only Python children are tracked; combine with
+    /// --native-only to track all subprocesses.
+    #[arg(long, help_heading = "Advanced")]
+    subprocesses: bool,
+
+    /// Subprocess discovery polling interval
+    #[arg(long, default_value_t = chronon::children::DEFAULT_POLL_INTERVAL_MS, help_heading = "Advanced", value_name = "MS")]
+    poll_interval: u64,
+
+    /// Startup attach/probe timeout in milliseconds
+    #[arg(long, default_value_t = commands::run::DEFAULT_STARTUP_TIMEOUT_MS,
+          value_parser = clap::value_parser!(u64).range(1..),
+          help_heading = "Advanced", value_name = "MS")]
+    startup_timeout: u64,
+
+    /// Write a Perfetto-compatible self-trace to PATH
+    #[arg(long, value_name = "PATH", help_heading = "Advanced", value_hint = ValueHint::FilePath)]
+    #[cfg(feature = "self-trace")]
+    self_trace: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct DumpArgs {
+    /// Process ID to dump (mutually exclusive with --core)
+    #[arg(short = 'p', long, conflicts_with = "core")]
+    pid: Option<i32>,
+
+    /// Core file to analyze (mutually exclusive with --pid)
+    #[arg(short = 'c', long, conflicts_with = "pid", value_hint = ValueHint::FilePath)]
+    core: Option<std::path::PathBuf>,
+
+    /// Method for discovering shared libraries in core files
+    #[arg(long, value_enum, default_value_t = CoreLibMethod::Auto)]
+    lib_method: CoreLibMethod,
+
+    /// Hide source code lines
+    #[arg(long, help_heading = "Display")]
+    no_source: bool,
+
+    /// Show local variables for each Python frame
+    #[arg(long, help_heading = "Display")]
+    locals: bool,
+
+    #[command(flatten)]
+    base: BaseProfileArgs,
+
+    #[command(flatten)]
+    python: PythonAwareArgs,
+}
+
+#[derive(Args)]
+pub(crate) struct ReplayArgs {
+    /// Path to the binary profile file (.bin)
+    input: String,
+
+    /// Output format (default: flamegraph)
+    #[arg(short = 'f', long, value_enum)]
+    format: Option<ReplayOutputFormat>,
+
+    /// Output file path (default depends on format)
+    #[arg(short = 'o', long)]
+    output: Option<String>,
+
+    /// Insert synthetic per-frame opcode frames into the replayed output
+    #[arg(long)]
+    opcodes: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct BenchmarkArgs {
+    /// Process ID to benchmark
+    pid: i32,
+
+    /// Benchmark duration
+    #[arg(short, long, default_value_t = 10, value_name = "SECONDS")]
+    duration: u64,
+
+    /// Thread selection mode
+    #[arg(long, value_enum, default_value_t = ThreadMode::All)]
+    threads: ThreadMode,
+
+    /// Disable frame caching
+    #[arg(long)]
+    no_cache: bool,
+
+    #[command(flatten)]
+    base: BaseProfileArgs,
+
+    /// Print detailed error statistics after benchmarking
+    #[arg(long, help_heading = "Debug")]
+    show_stats: bool,
+
+    /// Write a Perfetto-compatible self-trace to PATH
+    #[arg(long, value_name = "PATH", help_heading = "Debug", value_hint = ValueHint::FilePath)]
+    #[cfg(feature = "self-trace")]
+    self_trace: Option<String>,
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     /// Profile a process and generate a flamegraph
@@ -78,128 +297,7 @@ Examples:
   chronon run -f gecko -- python3 app.py  Firefox Profiler format
   chronon run --subprocesses -- gunicorn  Track child workers"
     )]
-    Run {
-        /// PID of running process to attach to
-        #[arg(short = 'p', long)]
-        pid: Option<i32>,
-
-        /// Command to run (after `--`, e.g. `chronon run -- python3 app.py`)
-        #[arg(last = true, value_hint = ValueHint::CommandWithArguments)]
-        command: Vec<String>,
-
-        /// Output file path [default: profile.<ext>]
-        #[arg(short = 'o', long, help_heading = "Output", value_hint = ValueHint::FilePath)]
-        output: Option<String>,
-
-        /// Output format
-        #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Flamegraph, help_heading = "Output")]
-        format: OutputFormat,
-
-        /// Compress binary output with zstd (--format binary only)
-        #[arg(
-            long,
-            default_value_t = DEFAULT_BINARY_COMPRESSION,
-            action = clap::ArgAction::Set,
-            help_heading = "Output",
-            value_name = "BOOL"
-        )]
-        binary_compression: bool,
-
-        /// Profiling duration in seconds (0 = until exit or Ctrl-C)
-        #[arg(
-            short = 'd',
-            long,
-            default_value_t = 0,
-            help_heading = "Sampling",
-            value_name = "SECONDS"
-        )]
-        duration: u64,
-
-        /// Target sample rate (e.g., 100, 1000, 10k, 100k). 0 = max speed
-        #[arg(
-            short = 'r',
-            long,
-            default_value = "1000",
-            help_heading = "Sampling",
-            value_name = "RATE"
-        )]
-        rate: String,
-
-        /// Profiling mode
-        #[arg(long, value_enum, default_value_t = ProfileMode::Wall, help_heading = "Sampling")]
-        mode: ProfileMode,
-
-        /// Enable native stack unwinding (hybrid Python + C stacks)
-        #[arg(long, help_heading = "Stack Unwinding")]
-        native: bool,
-
-        /// Profile as native-only (skip Python detection entirely)
-        #[arg(long, conflicts_with = "native", help_heading = "Stack Unwinding")]
-        native_only: bool,
-
-        /// Sample all OS threads, not just Python ones (requires --native)
-        #[arg(long, requires = "native", help_heading = "Stack Unwinding")]
-        native_all_threads: bool,
-
-        /// Show Python runtime frames (libpython internals) in native mode
-        #[arg(long, help_heading = "Stack Unwinding")]
-        show_python_runtime: bool,
-
-        /// Exclude GC frames from output
-        #[arg(long, help_heading = "Stack Unwinding")]
-        no_gc: bool,
-
-        /// Suspend target during sampling (more accurate, higher overhead)
-        #[arg(long, help_heading = "Stack Unwinding")]
-        blocking: bool,
-
-        /// Insert synthetic per-frame opcode frames into the collected stack output
-        #[arg(long, help_heading = "Stack Unwinding")]
-        opcodes: bool,
-
-        /// Skip idle threads in Gecko output
-        #[arg(long, help_heading = "Advanced")]
-        gecko_skip_idle: bool,
-
-        /// Control channel for runtime commands (enable/disable/snapshot/stop).
-        ///
-        /// Accepts a path or transport spec:
-        ///   --control fifo:/tmp/chronon-ctl   (named pipe, default transport)
-        ///   --control unix:/tmp/chronon.sock   (Unix domain socket, request/response)
-        ///   --control /tmp/chronon-ctl         (defaults to fifo)
-        ///
-        /// FIFO send:  echo snapshot > /tmp/chronon-ctl
-        /// Unix send:  printf 'snapshot\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
-        /// Unix reply: ok snapshot /path/to/profile.001.svg
-        #[arg(long, help_heading = "Advanced", value_name = "SPEC")]
-        control: Option<String>,
-
-        /// Print failed-sample statistics after profiling
-        #[arg(long, help_heading = "Advanced")]
-        show_stats: bool,
-
-        /// Track subprocesses recursively (one output per child).
-        ///
-        /// By default only Python children are tracked; combine with
-        /// --native-only to track all subprocesses.
-        #[arg(long, help_heading = "Advanced")]
-        subprocesses: bool,
-
-        /// Subprocess discovery polling interval
-        #[arg(long, default_value_t = chronon::children::DEFAULT_POLL_INTERVAL_MS, help_heading = "Advanced", value_name = "MS")]
-        poll_interval: u64,
-
-        /// Startup attach/probe timeout in milliseconds
-        #[arg(long, default_value_t = commands::run::DEFAULT_STARTUP_TIMEOUT_MS,
-              value_parser = clap::value_parser!(u64).range(1..),
-              help_heading = "Advanced", value_name = "MS")]
-        startup_timeout: u64,
-
-        /// Write a Perfetto-compatible self-trace to PATH
-        #[arg(long, value_name = "PATH", help_heading = "Advanced", value_hint = ValueHint::FilePath)]
-        #[cfg(feature = "self-trace")]
-        self_trace: Option<String>,
-    },
+    Run(RunArgs),
 
     /// One-shot stack dump with source context
     #[command(
@@ -213,47 +311,7 @@ Examples:
   chronon dump --core core.1234           Analyze a core dump
   chronon dump --core core --no-source    Frames only, no source"
     )]
-    Dump {
-        /// Process ID to dump (mutually exclusive with --core)
-        #[arg(short = 'p', long, conflicts_with = "core")]
-        pid: Option<i32>,
-
-        /// Core file to analyze (mutually exclusive with --pid)
-        #[arg(short = 'c', long, conflicts_with = "pid", value_hint = ValueHint::FilePath)]
-        core: Option<std::path::PathBuf>,
-
-        /// Method for discovering shared libraries in core files
-        #[arg(long, value_enum, default_value_t = CoreLibMethod::Auto)]
-        lib_method: CoreLibMethod,
-
-        /// Hide source code lines
-        #[arg(long, help_heading = "Display")]
-        no_source: bool,
-
-        /// Show local variables for each Python frame
-        #[arg(long, help_heading = "Display")]
-        locals: bool,
-
-        /// Enable native stack unwinding (hybrid Python + C stacks)
-        #[arg(long, help_heading = "Stack Unwinding")]
-        native: bool,
-
-        /// Dump native-only stacks (skip Python detection and merge)
-        #[arg(long, conflicts_with = "native", help_heading = "Stack Unwinding")]
-        native_only: bool,
-
-        /// Show Python runtime frames (libpython internals) in native mode
-        #[arg(long, help_heading = "Stack Unwinding")]
-        show_python_runtime: bool,
-
-        /// Exclude GC frames from output
-        #[arg(long, help_heading = "Stack Unwinding")]
-        no_gc: bool,
-
-        /// Suspend target during sampling (more accurate, higher overhead)
-        #[arg(long, help_heading = "Stack Unwinding")]
-        blocking: bool,
-    },
+    Dump(DumpArgs),
 
     /// Replay a binary profile into different output formats
     ///
@@ -265,22 +323,7 @@ Examples:
     ///   chronon replay profile.bin -f speedscope -o out.json    # speedscope JSON
     ///   chronon replay profile.bin -f stackcollapse --opcodes   # synthetic opcode frames
     #[command(verbatim_doc_comment)]
-    Replay {
-        /// Path to the binary profile file (.bin)
-        input: String,
-
-        /// Output format (default: flamegraph)
-        #[arg(short = 'f', long, value_enum)]
-        format: Option<ReplayOutputFormat>,
-
-        /// Output file path (default depends on format)
-        #[arg(short = 'o', long)]
-        output: Option<String>,
-
-        /// Insert synthetic per-frame opcode frames into the replayed output
-        #[arg(long)]
-        opcodes: bool,
-    },
+    Replay(ReplayArgs),
 
     /// Measure raw sampling throughput
     #[command(
@@ -292,39 +335,7 @@ Examples:
   chronon benchmark 1234 --native         Benchmark with native unwinding
   chronon benchmark 1234 --show-stats     Show detailed error breakdown"
     )]
-    Benchmark {
-        /// Process ID to benchmark
-        pid: i32,
-
-        /// Benchmark duration
-        #[arg(short, long, default_value_t = 10, value_name = "SECONDS")]
-        duration: u64,
-
-        /// Thread selection mode
-        #[arg(long, value_enum, default_value_t = ThreadMode::All)]
-        threads: ThreadMode,
-
-        /// Disable frame caching
-        #[arg(long)]
-        no_cache: bool,
-
-        /// Enable native stack unwinding (hybrid Python + C stacks)
-        #[arg(long, help_heading = "Stack Unwinding")]
-        native: bool,
-
-        /// Suspend target during sampling (more accurate, higher overhead)
-        #[arg(long, help_heading = "Stack Unwinding")]
-        blocking: bool,
-
-        /// Print detailed error statistics after benchmarking
-        #[arg(long, help_heading = "Debug")]
-        show_stats: bool,
-
-        /// Write a Perfetto-compatible self-trace to PATH
-        #[arg(long, value_name = "PATH", help_heading = "Debug", value_hint = ValueHint::FilePath)]
-        #[cfg(feature = "self-trace")]
-        self_trace: Option<String>,
-    },
+    Benchmark(BenchmarkArgs),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -337,7 +348,7 @@ pub enum ThreadMode {
     Active,
 }
 
-#[derive(Clone, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ProfileMode {
     /// All threads, no CPU status check (fastest)
     Wall,
@@ -469,28 +480,177 @@ impl From<(u8, u8, u8)> for PythonVersion {
     }
 }
 
-/// Shared profiling feature flags used across CLI commands.
-///
-/// Groups the boolean profiling toggles (`native`, `no_gc`, `blocking`)
-/// that appear in both `DumpOptions` and `RunOptions`.
-#[derive(Debug, Clone, Default)]
-pub struct ProfilingFlags {
-    /// Enable native stack unwinding (hybrid Python + C stacks).
+/// Shared capture options reused across CLI commands and subprocess replay.
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureOptions {
+    pub mode: ProfileMode,
     pub native: bool,
-    /// Profile as native-only (skip Python detection entirely).
     pub native_only: bool,
-    /// Show Python runtime frames (libpython internals) in native mode.
     pub show_python_runtime: bool,
-    /// Exclude GC frames from output.
     pub no_gc: bool,
-    /// Enable blocking mode (suspend target during sampling).
     pub blocking: bool,
-    /// Sample all OS threads, not just Python ones.
     pub native_all_threads: bool,
+    pub opcodes: bool,
+    pub cache_frames: bool,
+    pub locals: bool,
+    pub collect_stats: bool,
+}
+
+impl Default for CaptureOptions {
+    fn default() -> Self {
+        Self {
+            mode: ProfileMode::Wall,
+            native: false,
+            native_only: false,
+            show_python_runtime: false,
+            no_gc: false,
+            blocking: false,
+            native_all_threads: false,
+            opcodes: false,
+            cache_frames: true,
+            locals: false,
+            collect_stats: false,
+        }
+    }
+}
+
+impl CaptureOptions {
+    #[must_use]
+    pub(crate) fn for_run(mode: ProfileMode, args: RunCaptureArgs) -> Self {
+        Self {
+            mode,
+            native: args.base.native,
+            native_only: args.python.native_only,
+            show_python_runtime: args.python.show_python_runtime,
+            no_gc: args.python.no_gc,
+            blocking: args.base.blocking,
+            native_all_threads: args.native_all_threads,
+            opcodes: args.opcodes,
+            cache_frames: true,
+            locals: false,
+            collect_stats: true,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn for_dump(base: BaseProfileArgs, python: PythonAwareArgs, locals: bool) -> Self {
+        Self {
+            mode: ProfileMode::All,
+            native: base.native,
+            native_only: python.native_only,
+            show_python_runtime: python.show_python_runtime,
+            no_gc: python.no_gc,
+            blocking: base.blocking,
+            native_all_threads: false,
+            opcodes: true,
+            cache_frames: true,
+            locals,
+            collect_stats: false,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn for_benchmark(base: BaseProfileArgs, cache_frames: bool) -> Self {
+        Self {
+            mode: ProfileMode::Wall,
+            native: base.native,
+            blocking: base.blocking,
+            cache_frames,
+            collect_stats: true,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn to_profiling_mode(self) -> chronon::ProfilingMode {
+        self.mode.to_profiling_mode()
+    }
+
+    #[must_use]
+    pub(crate) fn profiling_mode_for_output(self, format: OutputFormat) -> chronon::ProfilingMode {
+        match format {
+            OutputFormat::Gecko => chronon::ProfilingMode::All,
+            _ => self.to_profiling_mode(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn to_unwinder_config(
+        self,
+        mode: chronon::ProfilingMode,
+    ) -> chronon::UnwinderConfig {
+        use chronon::{DebugConfig, NativeUnwindConfig, ProfilingConfig, PythonUnwindConfig};
+
+        chronon::UnwinderConfig {
+            profiling: ProfilingConfig {
+                mode,
+                blocking: self.blocking,
+                skip_non_matching_threads: !matches!(mode, chronon::ProfilingMode::All),
+                ..Default::default()
+            },
+            native: NativeUnwindConfig {
+                enabled: self.native,
+                include_native_threads: self.native_all_threads,
+                ..Default::default()
+            },
+            python: PythonUnwindConfig {
+                gc: !self.no_gc,
+                opcodes: self.opcodes,
+                cache_frames: self.cache_frames,
+                locals: self.locals,
+            },
+            debug: DebugConfig {
+                collect_stats: self.collect_stats,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn should_use_traced_spawn_startup(self) -> bool {
+        !self.native_only
+    }
+
+    pub(crate) fn validate_native_only(self) -> Result<(), String> {
+        if self.native_only && self.mode.requires_python() {
+            return Err(format!(
+                "--native-only cannot be used with --mode {}. \
+                 GIL and exception modes require a Python process.",
+                self.mode.name()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append_run_flags(self, cmd: &mut std::process::Command) {
+        cmd.arg("--mode").arg(self.mode.name());
+
+        if self.native_only {
+            cmd.arg("--native-only");
+        } else if self.native {
+            cmd.arg("--native");
+        }
+
+        if self.native_all_threads {
+            cmd.arg("--native-all-threads");
+        }
+        if self.show_python_runtime {
+            cmd.arg("--show-python-runtime");
+        }
+        if self.no_gc {
+            cmd.arg("--no-gc");
+        }
+        if self.blocking {
+            cmd.arg("--blocking");
+        }
+        if self.opcodes {
+            cmd.arg("--opcodes");
+        }
+    }
 }
 
 impl ProfileMode {
-    pub fn to_profiling_mode(&self) -> chronon::ProfilingMode {
+    pub fn to_profiling_mode(self) -> chronon::ProfilingMode {
         match self {
             ProfileMode::Wall => chronon::ProfilingMode::Wall,
             ProfileMode::Cpu => chronon::ProfilingMode::Cpu,
@@ -523,5 +683,79 @@ impl ProfileMode {
             ProfileMode::All => "all",
             ProfileMode::Exception => "exception",
         }
+    }
+}
+
+impl RunArgs {
+    #[cfg(feature = "self-trace")]
+    pub(crate) fn self_trace_path(&self) -> Option<&str> {
+        self.self_trace.as_deref()
+    }
+
+    pub(crate) fn into_parts(self) -> (Option<i32>, Vec<String>, commands::run::RunConfig) {
+        let output = self
+            .output
+            .unwrap_or_else(|| self.format.default_filename().to_string());
+        let capture = CaptureOptions::for_run(self.mode, self.capture);
+        let config = commands::run::RunConfig {
+            output,
+            format: self.format,
+            duration: self.duration,
+            rate_str: self.rate,
+            control: self.control,
+            show_stats: self.show_stats,
+            subprocesses: self.subprocesses,
+            poll_interval_ms: self.poll_interval,
+            opts: commands::run::RunOptions {
+                capture,
+                binary_compression: self.binary_compression,
+                gecko_skip_idle: self.gecko_skip_idle,
+            },
+            startup_timeout_ms: self.startup_timeout,
+        };
+        (self.pid, self.command, config)
+    }
+}
+
+impl DumpArgs {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Option<i32>,
+        Option<std::path::PathBuf>,
+        CoreLibMethod,
+        commands::dump::DumpOptions,
+    ) {
+        let opts = commands::dump::DumpOptions {
+            display: commands::dump::DumpDisplayOptions {
+                no_source: self.no_source,
+                locals: self.locals,
+            },
+            capture: CaptureOptions::for_dump(self.base, self.python, self.locals),
+        };
+        (self.pid, self.core, self.lib_method, opts)
+    }
+}
+
+impl ReplayArgs {
+    pub(crate) fn into_parts(self) -> (String, Option<ReplayOutputFormat>, Option<String>, bool) {
+        (self.input, self.format, self.output, self.opcodes)
+    }
+}
+
+impl BenchmarkArgs {
+    #[cfg(feature = "self-trace")]
+    pub(crate) fn self_trace_path(&self) -> Option<&str> {
+        self.self_trace.as_deref()
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (i32, u64, ThreadMode, commands::benchmark::BenchmarkOptions) {
+        let opts = commands::benchmark::BenchmarkOptions {
+            capture: CaptureOptions::for_benchmark(self.base, !self.no_cache),
+            show_stats: self.show_stats,
+        };
+        (self.pid, self.duration, self.threads, opts)
     }
 }

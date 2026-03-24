@@ -77,19 +77,14 @@ pub(super) fn start_subprocess_tracker(
 ) -> Option<TrackerGuard> {
     let sub_config = subprocess_tracker::SubprocessConfig {
         output: config.output.clone(),
-        format_name: config.format.cli_name().to_string(),
+        format: config.format,
         rate: config.rate_str.clone(),
-        mode_name: config.opts.mode.name().to_string(),
-        native: config.opts.profiling.native,
-        native_only: config.opts.profiling.native_only,
-        show_python_runtime: config.opts.profiling.show_python_runtime,
+        capture: config.opts.capture,
         binary_compression: config.opts.binary_compression,
-        no_gc: config.opts.profiling.no_gc,
-        blocking: config.opts.profiling.blocking,
-        opcodes: config.opts.opcodes,
         gecko_skip_idle: config.opts.gecko_skip_idle,
         show_stats: config.show_stats,
         poll_interval_ms: config.poll_interval_ms,
+        startup_timeout_ms: config.startup_timeout_ms,
     };
 
     println!(

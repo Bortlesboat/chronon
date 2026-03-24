@@ -14,6 +14,7 @@ use std::time::Duration;
 use colored::Colorize;
 
 use crate::cli::output::symbols;
+use crate::cli::{CaptureOptions, OutputFormat};
 
 use chronon::children::{self, ChildProcessMonitor};
 
@@ -24,24 +25,12 @@ const CHILD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct SubprocessConfig {
     /// Base output path (e.g., `profile.svg`).
     pub output: String,
-    /// Output format CLI name (e.g., `flamegraph`).
-    pub format_name: String,
+    /// Output format for child profiles.
+    pub format: OutputFormat,
     /// Sample rate string (e.g., `0`, `10k`).
     pub rate: String,
-    /// Profiling mode CLI name (e.g., `wall`).
-    pub mode_name: String,
-    /// Enable native unwinding.
-    pub native: bool,
-    /// Native-only mode (skip Python detection).
-    pub native_only: bool,
-    /// Exclude GC frames.
-    pub no_gc: bool,
-    /// Blocking mode.
-    pub blocking: bool,
-    /// Insert synthetic opcode frames into stack output.
-    pub opcodes: bool,
-    /// Show Python runtime frames in native mode.
-    pub show_python_runtime: bool,
+    /// Shared capture options copied from the parent profiling session.
+    pub capture: CaptureOptions,
     /// Compress binary output with zstd (`--format binary` only).
     pub binary_compression: bool,
     /// Skip idle threads in Gecko output.
@@ -50,6 +39,8 @@ pub struct SubprocessConfig {
     pub show_stats: bool,
     /// Polling interval for subprocess discovery in milliseconds.
     pub poll_interval_ms: u64,
+    /// Startup attach/probe timeout in milliseconds.
+    pub startup_timeout_ms: u64,
 }
 
 /// Spawn a `chronon run --pid <child_pid> --subprocesses …` process.
@@ -82,34 +73,19 @@ fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Option<Child> {
         .arg("--output")
         .arg(&output)
         .arg("--format")
-        .arg(&config.format_name)
+        .arg(config.format.cli_name())
         .arg("--rate")
         .arg(&config.rate)
-        .arg("--mode")
-        .arg(&config.mode_name)
         .arg("--subprocesses")
         .arg("--poll-interval")
-        .arg(config.poll_interval_ms.to_string());
+        .arg(config.poll_interval_ms.to_string())
+        .arg("--startup-timeout")
+        .arg(config.startup_timeout_ms.to_string());
+
+    config.capture.append_run_flags(&mut cmd);
 
     if config.binary_compression {
         cmd.arg("--binary-compression").arg("true");
-    }
-    if config.native_only {
-        cmd.arg("--native-only");
-    } else if config.native {
-        cmd.arg("--native");
-    }
-    if config.show_python_runtime {
-        cmd.arg("--show-python-runtime");
-    }
-    if config.no_gc {
-        cmd.arg("--no-gc");
-    }
-    if config.blocking {
-        cmd.arg("--blocking");
-    }
-    if config.opcodes {
-        cmd.arg("--opcodes");
     }
     if config.gecko_skip_idle {
         cmd.arg("--gecko-skip-idle");
@@ -156,7 +132,7 @@ pub fn spawn_tracker(
             while running.load(Ordering::SeqCst) {
                 let new_pids = monitor.poll();
                 for child_pid in new_pids {
-                    if !config.native_only && !chronon::is_python_process(child_pid) {
+                    if !config.capture.native_only && !chronon::is_python_process(child_pid) {
                         tracing::debug!(
                             "Skipping non-Python subprocess {} of {}",
                             child_pid,

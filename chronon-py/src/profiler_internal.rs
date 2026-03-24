@@ -1,7 +1,6 @@
 use crate::profiler_common::MAX_CONSECUTIVE_SAMPLE_FAILURES;
 use crate::profiler_types::{
-    CaptureConfig, FrameSnapshot, JobData, SampleRecord, SamplingMode, SnapshotRequest,
-    ThreadSnapshot,
+    CaptureConfig, FrameSnapshot, JobData, SampleRecord, SnapshotRequest, ThreadSnapshot,
 };
 use crate::thread_flags::ThreadFlags;
 use chronon_formats::collectors::binary_format::{
@@ -62,50 +61,6 @@ impl StreamInterners {
     fn function(&mut self, value: &str) -> Arc<str> {
         Self::intern_in(&mut self.functions, value)
     }
-}
-
-#[inline]
-pub(super) fn status_flags(status: chronon::ApiThreadStatus) -> StatusFlags {
-    let mut flags = StatusFlags::empty();
-    if status.has_gil() {
-        flags |= StatusFlags::HAS_GIL;
-    }
-    if status.is_on_cpu() {
-        flags |= StatusFlags::ON_CPU;
-    }
-    if status.is_unknown() {
-        flags |= StatusFlags::UNKNOWN;
-    }
-    if status.gil_requested() {
-        flags |= StatusFlags::GIL_REQUESTED;
-    }
-    if status.has_exception() {
-        flags |= StatusFlags::HAS_EXCEPTION;
-    }
-    if status.in_gc() {
-        flags |= StatusFlags::IN_GC;
-    }
-    flags
-}
-
-#[inline]
-pub(super) fn build_sampler_builder(
-    mode: SamplingMode,
-    native: bool,
-    blocking: bool,
-    opcodes: bool,
-) -> chronon::SamplerBuilder {
-    let mut builder = chronon::Sampler::builder().mode(mode.into());
-    if native {
-        builder = builder.native();
-    }
-    if blocking {
-        builder = builder.blocking();
-    }
-    if opcodes {
-        builder = builder.opcodes();
-    }
-    builder
 }
 
 #[inline]
@@ -268,10 +223,11 @@ pub(super) fn build_sampler_and_writer(
     ),
     SamplingError,
 > {
-    let sampler =
-        build_sampler_builder(config.mode, config.native, config.blocking, config.opcodes)
-            .attach(pid)
-            .map_err(SamplingError::from_api)?;
+    let sampler = config
+        .options
+        .sampler_builder()
+        .attach(pid)
+        .map_err(SamplingError::from_api)?;
 
     let mut writer = ProfileWriter::create(output_path, WriteOptions::no_compression())
         .map_err(|e| SamplingError::Other(e.to_string()))?;
@@ -319,13 +275,12 @@ pub(super) fn sample_until_file(
                 consecutive_failures = 0;
                 let timestamp_us = elapsed_timestamp_us(start_timestamp_us, start);
                 for thread in trace.threads() {
-                    let status = status_flags(thread.status());
                     write_thread_sample(
                         &mut writer,
                         thread,
                         timestamp_us,
-                        status,
-                        config.opcodes,
+                        thread.status().into(),
+                        config.options.opcodes,
                         &mut frame_indices,
                     );
                     sample_count = sample_count.saturating_add(1);
@@ -366,9 +321,7 @@ pub(super) fn sample_until_stream(
     sender: &SyncSender<Result<SampleRecord, SamplingError>>,
     duration: Option<Duration>,
 ) {
-    let attach_result =
-        build_sampler_builder(config.mode, config.native, config.blocking, config.opcodes)
-            .attach(pid);
+    let attach_result = config.options.sampler_builder().attach(pid);
     let mut sampler = match attach_result {
         Ok(s) => s,
         Err(e) => {

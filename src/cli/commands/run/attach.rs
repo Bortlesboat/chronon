@@ -32,7 +32,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
     ensure_process_exists(pid);
     let program = pid_program_name(pid);
 
-    if config.opts.profiling.native_only {
+    if config.opts.capture.native_only {
         if let Err(err) = validate_native_only_mode(&config.opts) {
             fatal_with(
                 CliDiagnostic::error("`--native-only` cannot be combined with the requested profiling mode.")
@@ -65,18 +65,18 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
             |program| format!("Process {pid} is running `{program}`, not Python."),
         );
 
-        if config.opts.mode.requires_python() {
+        if config.opts.capture.mode.requires_python() {
             fatal_with(
                 CliDiagnostic::error(format!(
                     "{non_python_summary} `--mode {}` cannot work here.",
-                    config.opts.mode.name(),
+                    config.opts.capture.mode.name(),
                 ))
                 .detail("GIL and exception-oriented sampling modes only work once a live Python interpreter is present.")
                 .fix("Use `--mode wall` or `--mode cpu` with `--native`, or attach to a Python process."),
             );
         }
 
-        if !config.opts.profiling.native {
+        if !config.opts.capture.native {
             fatal_with(
                 CliDiagnostic::error(non_python_summary.clone())
                     .detail("Chronon's default attach path reads Python frames. This target only exposes native stacks.")
@@ -111,7 +111,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
     );
 
     let unwinder_config = create_unwinder_config(mode, &config.opts);
-    let unwinder = AnyUnwinder::create(pid, config.opts.profiling.native, unwinder_config)
+    let unwinder = AnyUnwinder::create(pid, config.opts.capture.native, unwinder_config)
         .unwrap_or_else(|err| {
             fatal_with(target_pid_diagnostic(
                 format!("Chronon couldn't attach to process {pid}."),
@@ -131,7 +131,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
             ))
         });
 
-    if let Err(err) = ensure_exception_detection_supported(&config.opts.mode, &unwinder) {
+    if let Err(err) = ensure_exception_detection_supported(&config.opts.capture.mode, &unwinder) {
         fatal_with(err);
     }
 

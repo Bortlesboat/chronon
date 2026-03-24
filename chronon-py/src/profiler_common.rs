@@ -1,7 +1,7 @@
 //! Shared profiler bindings internals.
 
 use crate::profiler_internal::StreamInterners;
-use crate::profiler_types::SamplingMode;
+use crate::profiler_types::CaptureOptions;
 use pyo3::prelude::*;
 
 pub(crate) const MAX_CONSECUTIVE_SAMPLE_FAILURES: u32 = 100;
@@ -17,7 +17,5 @@ pub struct Profiler {
     pub(crate) sampler: chronon::Sampler,
     pub(crate) sample_interners: StreamInterners,
     pub(crate) pid: i32,
-    pub(crate) mode: SamplingMode,
-    pub(crate) native: bool,
-    pub(crate) blocking: bool,
+    pub(crate) options: CaptureOptions,
 }
