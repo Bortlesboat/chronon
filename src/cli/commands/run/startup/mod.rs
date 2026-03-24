@@ -1092,7 +1092,7 @@ fn cleanup_failed_spawn_startup_child(
     }
 }
 
-fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {
+pub(super) fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {
     matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound)
         || matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ECHILD))
 }

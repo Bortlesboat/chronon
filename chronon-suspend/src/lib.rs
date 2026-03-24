@@ -121,7 +121,10 @@
 //! When a thread is stopped, the controller reports why via [`StopReason`]:
 //! `Interrupted` (profiler stopped it), `Trap` (breakpoint), `GroupStop`
 //! (Linux ptrace group-stop), `MachException` (macOS), or `Signal(sig)`
-//! (received an OS signal).
+//! (received an OS signal). On Linux, calling `continue_thread(stopped, None)`
+//! after `StopReason::Signal(sig)` re-delivers that pending signal; pass
+//! `Some(other_sig)` to override it. Signal suppression is not currently
+//! supported by this API.
 pub mod spawn_tracing;
 pub mod suspension;
 

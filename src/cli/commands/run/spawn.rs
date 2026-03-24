@@ -27,7 +27,8 @@ use super::config::{
 #[cfg(feature = "native")]
 use super::lifecycle::check_early_exit;
 use super::lifecycle::{
-    ensure_exception_detection_supported, kill_child, start_subprocess_tracker,
+    ensure_exception_detection_supported, kill_child, shutdown_profiled_child,
+    start_subprocess_tracker,
 };
 use super::session::{run_profiling_loop, ProfilingSession};
 use super::startup;
@@ -110,7 +111,7 @@ pub(super) fn run_spawn(
     let result = run_profiling_loop(&mut target.unwinder, &session);
 
     drop(target.unwinder);
-    kill_child(&mut target.child);
+    shutdown_profiled_child(&mut target.child);
     drop(tracker_handle);
 
     if let Err(err) = result {

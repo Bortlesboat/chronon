@@ -22,6 +22,7 @@ use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::cli::ProfileMode;
 use crate::subprocess_tracker;
 
+use super::startup::is_benign_child_cleanup_error;
 use super::RunConfig;
 
 pub(super) struct TrackerGuard {
@@ -67,6 +68,9 @@ impl Drop for TrackerGuard {
 /// into a process-existence syscall on every iteration.
 const PROCESS_GONE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const EXEC_TRANSITION_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+const CHILD_EXIT_GRACE_PERIOD: Duration = Duration::from_secs(1);
+const FORCED_CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(1);
+const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Spawn a background thread that discovers and profiles subprocesses of `pid`.
 ///
@@ -113,6 +117,28 @@ pub(super) fn start_subprocess_tracker(
 pub(super) fn kill_child(child: &mut Child) {
     let _ = child.kill();
     reap_child(child);
+}
+
+/// Shut down a profiled spawned child after the unwinder has detached.
+///
+/// Give the child a short grace period to exit naturally (for example, from
+/// terminal-delivered SIGINT). If it is still alive, force-kill it and reap it
+/// as a normal child.
+pub(super) fn shutdown_profiled_child(child: &mut Child) {
+    if wait_for_child_exit(child, CHILD_EXIT_GRACE_PERIOD) {
+        return;
+    }
+
+    if let Err(err) = child.kill() {
+        tracing::debug!(error = %err, "failed to kill profiled child");
+    }
+    if !wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT) {
+        let pid = child.id() as i32;
+        tracing::warn!(
+            pid,
+            "profiled child did not exit promptly after forced kill"
+        );
+    }
 }
 
 /// Abort with a fatal message if the child has already exited.
@@ -298,6 +324,25 @@ fn error_needs_exit_confirmation(error: &chronon_process::Error) -> bool {
     error.is_process_gone() || error.os_error_code() == Some(libc::ENOENT)
 }
 
+fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Err(err) if is_benign_child_cleanup_error(&err) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(CHILD_EXIT_POLL_INTERVAL);
+            }
+            Ok(None) => return false,
+            Err(err) => {
+                tracing::debug!(error = %err, "child try_wait failed during shutdown");
+                return false;
+            }
+        }
+    }
+}
+
 /// Reap a spawned child process after profiling.
 ///
 /// Uses `chronon_suspend::reap_process` on Linux to handle residual ptrace-exit
@@ -305,7 +350,10 @@ fn error_needs_exit_confirmation(error: &chronon_process::Error) -> bool {
 fn reap_child(child: &mut Child) {
     #[cfg(target_os = "linux")]
     {
-        chronon_suspend::reap_process(child.id() as i32, Duration::from_secs(5));
+        let pid = child.id() as i32;
+        if !chronon_suspend::reap_process(pid, Duration::from_secs(5)) {
+            tracing::warn!(pid, "timed out or failed while reaping profiled child");
+        }
     }
 
     #[cfg(not(target_os = "linux"))]

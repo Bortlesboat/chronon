@@ -1063,20 +1063,13 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             return Some(threads::CpuState::Unknown);
         }
 
-        let first = threads::get_thread_status(self, tid as u64, pthread_id as u64);
-        if !matches!(first, threads::CpuState::Running) {
-            return Some(first);
-        }
-
-        // In native/blocking flow a single 'R' read can be a short runnable blip.
-        // Require two consecutive pre-stop running reads to classify as on-CPU.
-        std::thread::sleep(std::time::Duration::from_micros(500));
-        let second = threads::get_thread_status(self, tid as u64, pthread_id as u64);
-        Some(match second {
-            threads::CpuState::Running => threads::CpuState::Running,
-            threads::CpuState::Idle => threads::CpuState::Idle,
-            threads::CpuState::Unknown => threads::CpuState::Unknown,
-        })
+        // Use a single pre-stop scheduler read here. A second immediate read in
+        // this hot path does not improve classification and only adds overhead.
+        Some(threads::get_thread_status(
+            self,
+            tid as u64,
+            pthread_id as u64,
+        ))
     }
 
     /// Merge native frames with Python frames, returning as `FrameList`.
