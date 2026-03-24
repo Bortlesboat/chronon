@@ -15,7 +15,7 @@
 //! cargo test --test test_native_only
 //! ```
 
-#![cfg(all(target_os = "linux", feature = "native"))]
+#![cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
 
 #[path = "common/chronon_binary_path.rs"]
 mod common_binary_path;
@@ -462,6 +462,7 @@ fn compile_rust_fixture(dir: &Path, name: &str, source: &str) -> PathBuf {
     bin_path
 }
 
+#[cfg(target_os = "linux")]
 fn generate_core_file(pid: i32) -> Option<(TempDir, PathBuf)> {
     let core_dir = TempDir::new().expect("Failed to create temp dir for core");
     let core_prefix = core_dir.path().join("core");
@@ -715,6 +716,7 @@ fn main() {
 }
 "#;
 
+#[cfg(target_os = "linux")]
 mod core_dump {
     use super::*;
 

@@ -3,6 +3,8 @@
 //! This wrapper keeps platform module discovery in `chronon-unwind` while
 //! delegating framehop unwinding and symbolization to `chronon-native-engine`.
 
+#[cfg(target_os = "macos")]
+use crate::native::CapturedWhileStopped;
 use crate::native::{
     LiveNativeCapture, NativeConfig, NativeStack, NativeUnwinderStats, ReadyToUnwind,
 };
@@ -195,14 +197,14 @@ impl NativeUnwinder {
     ///
     /// # Errors
     /// Returns an error when unwinding fails.
-    pub fn unwind_live(
+    pub fn unwind_live_raw<State>(
         &mut self,
-        captured: &mut LiveNativeCapture<ReadyToUnwind>,
+        captured: &mut LiveNativeCapture<State>,
     ) -> Result<NativeStack> {
         #[cfg(target_os = "linux")]
         {
             self.core
-                .unwind_live(captured, |addr| {
+                .unwind_live_raw(captured, |addr| {
                     if let Some(ref loader) = self.core_module_loader {
                         loader.is_python_address(addr)
                     } else {
@@ -215,9 +217,40 @@ impl NativeUnwinder {
         #[cfg(target_os = "macos")]
         {
             self.core
-                .unwind_live(captured, |addr| self.module_manager.is_python_address(addr))
+                .unwind_live_raw(captured, |addr| self.module_manager.is_python_address(addr))
                 .map_err(Error::RuntimeError)
         }
+    }
+
+    /// Unwind native frames from post-resume live captured state.
+    ///
+    /// # Errors
+    /// Returns an error when unwinding fails.
+    pub fn unwind_live(
+        &mut self,
+        captured: &mut LiveNativeCapture<ReadyToUnwind>,
+    ) -> Result<NativeStack> {
+        let raw_stack = self.unwind_live_raw(captured)?;
+        Ok(self.symbolize_stack(raw_stack))
+    }
+
+    #[cfg(target_os = "macos")]
+    /// Unwind native frames while the thread is still stopped, without
+    /// symbolization.
+    ///
+    /// # Errors
+    /// Returns an error when unwinding fails.
+    pub fn unwind_while_stopped(
+        &mut self,
+        captured: &mut LiveNativeCapture<CapturedWhileStopped>,
+    ) -> Result<NativeStack> {
+        self.unwind_live_raw(captured)
+    }
+
+    /// Symbolize an already-unwound native stack.
+    #[must_use]
+    pub fn symbolize_stack(&mut self, stack: NativeStack) -> NativeStack {
+        self.core.symbolize_stack(stack)
     }
 
     #[cfg(target_os = "linux")]

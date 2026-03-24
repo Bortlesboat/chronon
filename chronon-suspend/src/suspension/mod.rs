@@ -60,6 +60,12 @@ impl ThreadStopped {
         }
     }
 
+    /// Return the thread identity carried by this stop token.
+    ///
+    /// This value is only guaranteed to be meaningful to the matching
+    /// `ProcessController` stop/resume path. On Linux it is the native thread
+    /// id. On macOS it is the Mach `thread_act` port used to suspend and resume
+    /// the thread.
     #[must_use]
     pub fn tid(self) -> ThreadId {
         self.tid

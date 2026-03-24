@@ -151,10 +151,6 @@ fn page_size_u64() -> u64 {
     unsafe { vm_page_size as u64 }
 }
 
-fn page_size_usize() -> usize {
-    unsafe { vm_page_size }
-}
-
 fn trunc_page(address: u64) -> u64 {
     unsafe { mach_vm_trunc_page(address) }
 }
@@ -375,33 +371,31 @@ impl ForeignMemory {
 
     /// Copy up to `max_len` bytes starting at `address`, stopping at the first unreadable page.
     ///
+    /// This intentionally remaps the prefix one page-bounded chunk at a time.
+    /// Large aligned stack windows often cross guard pages on macOS, so a
+    /// whole-range remap is less robust than gathering the readable prefix.
+    ///
     /// # Errors
     /// Returns an error if no bytes can be read at all.
     pub fn copy_prefix(&mut self, address: u64, max_len: usize) -> Result<Vec<u8>> {
         if max_len == 0 {
             return Ok(Vec::new());
         }
-        let page_size = page_size_usize();
-
-        let full_end = address
-            .checked_add(max_len as u64)
-            .ok_or_else(|| Error::RuntimeError("Remote memory range overflowed".to_string()))?;
-        if let Ok(slice) = self.get_slice(address..full_end) {
-            return Ok(slice.to_vec());
-        }
 
         let mut buffer = Vec::with_capacity(max_len);
         let mut offset = 0usize;
+        let requested_end = address
+            .checked_add(max_len as u64)
+            .ok_or_else(|| Error::RuntimeError("Remote memory range overflowed".to_string()))?;
 
         while offset < max_len {
-            let next_end = (offset + page_size).min(max_len);
             let start = address + offset as u64;
-            let end = address + next_end as u64;
+            let end = requested_end.min(page_end(start)?);
 
             match self.get_slice(start..end) {
                 Ok(slice) => {
                     buffer.extend_from_slice(slice);
-                    offset = next_end;
+                    offset += slice.len();
                 }
                 Err(_) => break,
             }

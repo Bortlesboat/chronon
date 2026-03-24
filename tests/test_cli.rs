@@ -622,7 +622,7 @@ mod run_error_cases {
     }
 
     #[test]
-    #[cfg(all(feature = "native", target_os = "linux"))]
+    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
     fn test_run_non_python_pid_falls_back_to_native() {
         let (child, _temp_dir) = spawn_native_sleeper();
         let pid = child.id();
@@ -965,7 +965,7 @@ t2.join()
     }
 
     #[test]
-    #[cfg(all(feature = "native", target_os = "linux"))]
+    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
     fn test_dump_non_python_pid_falls_back_to_native_only() {
         let (child, _temp_dir) = spawn_native_sleeper();
         let pid = child.id();

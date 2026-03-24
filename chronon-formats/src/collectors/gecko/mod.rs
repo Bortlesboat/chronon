@@ -778,7 +778,6 @@ impl Collector for GeckoCollector {
         this.spool_writer.flush()?;
 
         if this.sample_count == 0 {
-            eprintln!("Warning: No samples collected, not writing profile");
             remove_file_quiet(&this.output_path);
             return Ok(());
         }

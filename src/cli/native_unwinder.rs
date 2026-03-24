@@ -31,6 +31,9 @@ use chronon::MacOSLiveCapture;
 #[cfg(target_os = "macos")]
 use chronon_suspend::ProcessController;
 
+#[cfg(target_os = "macos")]
+const MACOS_EAGER_MODULE_REFRESH_SAMPLES: u64 = 8;
+
 /// Convert native frames into a `FrameList` for the dump pipeline.
 fn native_frames_to_frame_list(frames: Vec<chronon::NativeFrame>) -> FrameList {
     let hybrid_frames: Vec<HybridFrame> = frames.into_iter().map(HybridFrame::Native).collect();
@@ -383,8 +386,18 @@ impl NativeOnlyUnwinder {
         Ok(())
     }
 
+    /// Refresh aggressively during early process startup so dyld-published
+    /// modules become available as soon as they appear.
     fn maybe_refresh_modules(&mut self) {
-        if self.native_unwinder.check_and_refresh_modules() {
+        if self.sample_count <= MACOS_EAGER_MODULE_REFRESH_SAMPLES {
+            if let Err(e) = self.native_unwinder.refresh_modules() {
+                tracing::trace!(
+                    sample = self.sample_count,
+                    error = %e,
+                    "eager macOS native module refresh failed"
+                );
+            }
+        } else if self.native_unwinder.check_and_refresh_modules() {
             tracing::debug!("Library change detected via dyld timestamp polling");
         }
     }
@@ -395,22 +408,22 @@ impl NativeOnlyUnwinder {
         }
     }
 
-    /// Get thread_act_t values and their corresponding thread IDs.
-    fn enumerate_threads_with_acts(&self) -> Vec<(u32, u64)> {
+    /// Get thread_act_t values and their corresponding thread identifiers.
+    fn enumerate_threads_with_acts(&self) -> Vec<(u32, u64, u64)> {
         self.controller
             .enumerate_threads()
             .into_iter()
             .filter_map(|thread_act| {
-                let tid = chronon::native::mach::get_thread_id(thread_act).ok()?;
-                Some((thread_act, tid))
+                let info = chronon::native::mach::get_thread_identifier(thread_act).ok()?;
+                Some((thread_act, info.thread_id, info.thread_handle))
             })
             .collect()
     }
 
-    fn get_thread_cpu_status(&self, tid: u64) -> ThreadStatus {
+    fn get_thread_cpu_status(&self, thread_handle: u64) -> ThreadStatus {
         cpu_state_to_thread_status(chronon_process::state::thread_cpu_state(
             self.pid,
-            chronon_process::NativeThreadId::new(tid),
+            chronon_process::NativeThreadId::new(thread_handle),
         ))
     }
 
@@ -431,9 +444,29 @@ impl NativeOnlyUnwinder {
 
     fn capture_thread(
         &self,
+        native_tid: u64,
         stopped: chronon_suspend::ThreadStopped,
     ) -> Option<LiveNativeCapture<CapturedWhileStopped>> {
-        LiveNativeCapture::capture(&self.capture, stopped)
+        LiveNativeCapture::<CapturedWhileStopped>::capture_for_tid(
+            &self.capture,
+            chronon_process::NativeThreadId::new(native_tid),
+            stopped,
+        )
+    }
+
+    fn symbolize_after_resume(
+        &mut self,
+        raw_result: chronon::Result<chronon::NativeStack>,
+    ) -> Option<chronon::NativeStack> {
+        let raw_stack = match raw_result {
+            Ok(stack) => stack,
+            Err(e) => {
+                tracing::trace!("While-stopped native unwind failed: {}", e);
+                return None;
+            }
+        };
+
+        Some(self.native_unwinder.symbolize_stack(raw_stack))
     }
 
     /// Sample all threads and invoke the callback for each thread's stack.
@@ -450,16 +483,9 @@ impl NativeOnlyUnwinder {
 
         // Get threads with their thread_act and thread_id
         let threads = self.enumerate_threads_with_acts();
-        let mut captures: Vec<(
-            u32,
-            u64,
-            LiveNativeCapture<CapturedWhileStopped>,
-            chronon_suspend::ThreadResumed,
-            ThreadStatus,
-        )> = Vec::with_capacity(threads.len());
 
-        for (thread_act, tid) in threads {
-            let cpu_status = self.get_thread_cpu_status(tid);
+        for (thread_act, tid, thread_handle) in threads {
+            let cpu_status = self.get_thread_cpu_status(thread_handle);
             if !should_capture_thread(self.mode, self.skip_non_matching_threads, cpu_status) {
                 continue;
             }
@@ -473,31 +499,27 @@ impl NativeOnlyUnwinder {
             };
 
             // Capture while stopped
-            if let Some(captured) = self.capture_thread(stopped) {
-                match self.continue_thread_act(stopped) {
-                    Ok(resumed) => captures.push((thread_act, tid, captured, resumed, cpu_status)),
-                    Err(e) => tracing::warn!("Failed to resume thread {}: {:?}", tid, e),
+            let Some(mut captured) = self.capture_thread(tid, stopped) else {
+                if let Err(e) = self.continue_thread_act(stopped) {
+                    tracing::warn!("Failed to resume thread {}: {:?}", tid, e);
                 }
-            } else if let Err(e) = self.continue_thread_act(stopped) {
-                tracing::warn!("Failed to resume thread {}: {:?}", tid, e);
-            }
-        }
-
-        // Phase 2: Unwind + symbolize (all threads running)
-        for (_thread_act, tid, captured, resumed, status) in captures {
-            let Ok(mut captured) = captured.after_resume(resumed) else {
-                tracing::warn!(
-                    "Skipped native unwind for {} due to mismatched resume token",
-                    tid
-                );
                 continue;
             };
-            let native_stack = match self.native_unwinder.unwind_live(&mut captured) {
-                Ok(stack) => stack,
+
+            let raw_result = self.native_unwinder.unwind_while_stopped(&mut captured);
+
+            match self.continue_thread_act(stopped) {
+                Ok(_resumed) => {}
                 Err(e) => {
-                    tracing::trace!("Unwind failed for {}: {}", tid, e);
+                    tracing::warn!("Failed to resume thread {}: {:?}", tid, e);
                     continue;
                 }
+            }
+
+            let native_stack = self.symbolize_after_resume(raw_result);
+
+            let Some(native_stack) = native_stack else {
+                continue;
             };
 
             if native_stack.is_empty() {
@@ -507,7 +529,7 @@ impl NativeOnlyUnwinder {
             let frame_list = native_frames_to_frame_list(native_stack.frames);
 
             if !frame_list.is_empty() {
-                callback(tid, &frame_list, status)?;
+                callback(tid, &frame_list, cpu_status)?;
             }
         }
 

@@ -188,7 +188,7 @@ pub(crate) struct RunArgs {
     #[arg(long, default_value_t = chronon::children::DEFAULT_POLL_INTERVAL_MS, help_heading = "Advanced", value_name = "MS")]
     poll_interval: u64,
 
-    /// Startup attach/probe timeout in milliseconds
+    /// Startup probe timeout in milliseconds after initial traced attach.
     #[arg(long, default_value_t = commands::run::DEFAULT_STARTUP_TIMEOUT_MS,
           value_parser = clap::value_parser!(u64).range(1..),
           help_heading = "Advanced", value_name = "MS")]

@@ -3,7 +3,7 @@
 use crate::FramehopSectionData;
 use crate::{
     LiveNativeCapture, NativeConfig, NativeFrame, NativeStack, NativeUnwindStopReason,
-    NativeUnwinderStats, ReadyToUnwind, SymModule, SymbolizerWrapper,
+    NativeUnwinderStats, SymModule, SymbolizerWrapper,
 };
 use chronon_process::CapturedRegs;
 use framehop::Unwinder;
@@ -102,13 +102,16 @@ impl NativeUnwinderCore {
         }
     }
 
-    /// Unwind frames from post-resume live captured state.
+    /// Unwind frames from live captured state without symbolization.
+    ///
+    /// This is used by the temporary macOS experiment that walks frames while
+    /// the thread is still suspended, then symbolizes after resume.
     ///
     /// # Errors
     /// Returns an error when register conversion fails for the host architecture.
-    pub fn unwind_live<F>(
+    pub fn unwind_live_raw<State, F>(
         &mut self,
-        captured: &mut LiveNativeCapture<ReadyToUnwind>,
+        captured: &mut LiveNativeCapture<State>,
         mut is_python_runtime: F,
     ) -> std::result::Result<NativeStack, String>
     where
@@ -117,7 +120,23 @@ impl NativeUnwinderCore {
         let captured = captured.captured_mut();
         let (pc, regs) = Self::convert_regs(&captured.regs)?;
         let mut read_fn = captured.stack.as_read_fn();
-        Ok(self.unwind_with_reader(pc, regs, &mut read_fn, &mut is_python_runtime))
+        Ok(self.unwind_with_reader_raw(pc, regs, &mut read_fn, &mut is_python_runtime))
+    }
+
+    /// Unwind frames from post-resume live captured state.
+    ///
+    /// # Errors
+    /// Returns an error when register conversion fails for the host architecture.
+    pub fn unwind_live<State, F>(
+        &mut self,
+        captured: &mut LiveNativeCapture<State>,
+        mut is_python_runtime: F,
+    ) -> std::result::Result<NativeStack, String>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        let raw_stack = self.unwind_live_raw(captured, &mut is_python_runtime)?;
+        Ok(self.symbolize_stack(raw_stack))
     }
 
     pub fn unwind_with_memory_reader<R, F>(
@@ -131,11 +150,12 @@ impl NativeUnwinderCore {
         F: FnMut(u64) -> bool,
     {
         let (pc, regs) = Self::convert_regs(regs)?;
-        Ok(self.unwind_with_reader(pc, regs, read_fn, &mut is_python_runtime))
+        let raw_stack = self.unwind_with_reader_raw(pc, regs, read_fn, &mut is_python_runtime);
+        Ok(self.symbolize_stack(raw_stack))
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn unwind_with_reader<R, F>(
+    fn unwind_with_reader_raw<R, F>(
         &mut self,
         pc: u64,
         regs: framehop::x86_64::UnwindRegsX86_64,
@@ -177,13 +197,11 @@ impl NativeUnwinderCore {
             }
         }
 
-        let frames = self.symbolize_frames(frames);
-        self.stats.record_sample();
         NativeStack::with_stop_reason(frames, stop_reason)
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn unwind_with_reader<R, F>(
+    fn unwind_with_reader_raw<R, F>(
         &mut self,
         pc: u64,
         regs: framehop::aarch64::UnwindRegsAarch64,
@@ -225,9 +243,15 @@ impl NativeUnwinderCore {
             }
         }
 
-        let frames = self.symbolize_frames(frames);
-        self.stats.record_sample();
         NativeStack::with_stop_reason(frames, stop_reason)
+    }
+
+    /// Symbolize an already-unwound native stack.
+    #[must_use]
+    pub fn symbolize_stack(&mut self, mut stack: NativeStack) -> NativeStack {
+        stack.frames = self.symbolize_frames(stack.frames);
+        self.stats.record_sample();
+        stack
     }
 
     #[cfg(target_arch = "x86_64")]

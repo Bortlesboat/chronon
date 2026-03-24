@@ -530,7 +530,6 @@ impl Collector for SpeedscopeCollector {
         } = this;
 
         if sample_count == 0 {
-            eprintln!("Warning: No samples collected, not writing profile");
             remove_file_quiet(&output_path);
             return Ok(());
         }

@@ -273,6 +273,37 @@ impl DyldModuleManager {
         }
     }
 
+    fn resolve_all_image_info_addr(&mut self, refresh_cached: bool) -> Result<u64> {
+        if refresh_cached || self.all_image_info_addr.is_none() {
+            self.all_image_info_addr = Some(self.get_all_image_info_addr()?);
+        }
+        Ok(self
+            .all_image_info_addr
+            .expect("dyld info address should be initialized"))
+    }
+
+    /// Read `dyld_all_image_infos`, re-querying `TASK_DYLD_INFO` while startup
+    /// still reports an empty image list.
+    ///
+    /// On spawned processes, an early `TASK_DYLD_INFO` snapshot can point us at
+    /// a `dyld_all_image_infos` view whose image array is not populated yet. If
+    /// we are still in that empty-startup state, retry `task_info` once instead
+    /// of pinning the empty snapshot for the rest of the run.
+    fn read_current_image_infos(&mut self) -> Result<(u64, DyldAllImageInfos)> {
+        let mut info_addr = self.resolve_all_image_info_addr(self.modules.is_empty())?;
+        let mut infos = self.read_all_image_infos(info_addr)?;
+
+        if self.modules.is_empty() && infos.info_array_count == 0 {
+            let refreshed_addr = self.resolve_all_image_info_addr(true)?;
+            if refreshed_addr != info_addr {
+                info_addr = refreshed_addr;
+                infos = self.read_all_image_infos(info_addr)?;
+            }
+        }
+
+        Ok((info_addr, infos))
+    }
+
     /// Check if libraries may have changed by polling the `infoArrayChangeTimestamp`.
     ///
     /// This is a lightweight check that reads the `dyld_all_image_infos` structure
@@ -282,25 +313,11 @@ impl DyldModuleManager {
     /// Returns `true` if a refresh is needed (libraries may have changed).
     /// Returns `false` if no change detected.
     pub fn check_for_changes(&mut self) -> bool {
-        // Get dyld_all_image_infos address
-        let info_addr = match self.all_image_info_addr {
-            Some(addr) => addr,
-            None => match self.get_all_image_info_addr() {
-                Ok(addr) => {
-                    self.all_image_info_addr = Some(addr);
-                    addr
-                }
-                Err(_) => return false,
-            },
-        };
-
-        // Read the current info
-        let infos = match self.read_all_image_infos(info_addr) {
-            Ok(infos) => infos,
+        let infos = match self.read_current_image_infos() {
+            Ok((_, infos)) => infos,
             Err(_) => return false,
         };
 
-        // Check if timestamp has changed (only valid for version >= 14)
         if infos.version >= 14 && infos.info_array_change_timestamp != 0 {
             if infos.info_array_change_timestamp != self.last_change_timestamp {
                 self.last_change_timestamp = infos.info_array_change_timestamp;
@@ -373,17 +390,12 @@ impl DyldModuleManager {
     /// Returns an error if reading dyld image information from the target process fails.
     #[tracing::instrument(name = "Refresh dyld modules", level = "debug", skip(self))]
     pub fn refresh(&mut self) -> Result<bool> {
-        // Get dyld_all_image_infos address
-        let info_addr = if let Some(addr) = self.all_image_info_addr {
-            addr
-        } else {
-            let addr = self.get_all_image_info_addr()?;
-            self.all_image_info_addr = Some(addr);
-            addr
-        };
-
-        let image_infos = self.read_all_image_infos(info_addr)?;
+        let (_, image_infos) = self.read_current_image_infos()?;
         let new_modules = self.read_image_info_array(&image_infos)?;
+        let pending_section_info = self
+            .modules
+            .iter()
+            .any(|module| module.section_info.is_none());
         let changed = new_modules.len() != self.modules.len()
             || new_modules
                 .iter()
@@ -396,7 +408,7 @@ impl DyldModuleManager {
             self.macho_cache.clear();
         }
 
-        Ok(changed)
+        Ok(changed || pending_section_info)
     }
 
     /// Get the `dyld_all_image_infos` address via `task_info`.
@@ -523,7 +535,23 @@ impl DyldModuleManager {
             return Ok(cached.clone());
         }
 
-        let mut section_info = load_macho_sections_from_process(self.task, base_avma)?;
+        let mut section_info = match load_macho_sections_from_process(self.task, base_avma) {
+            Ok(info) => info,
+            Err(process_err) => {
+                tracing::trace!(
+                    base_avma = format_args!("0x{base_avma:x}"),
+                    path = %path.display(),
+                    error = %process_err,
+                    "live Mach-O section load failed; falling back to on-disk image"
+                );
+
+                // Spawned processes can expose the image to dyld before the
+                // remote header is fully readable as a Mach-O image. Fall back
+                // to the on-disk binary so symbolization still has section
+                // metadata for the first successful samples.
+                load_macho_sections_from_path(path)?
+            }
+        };
         load_debug_frame_if_needed(&mut section_info, || load_debug_frame_from_path(path))?;
         self.macho_cache.insert(cache_key, section_info.clone());
         Ok(section_info)

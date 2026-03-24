@@ -265,6 +265,9 @@ fn finalize_output(
             CliDiagnostic::warning("Chronon did not collect any stack samples.")
                 .fix("Check that the target stayed alive long enough and try a longer duration or a lower sample rate."),
         );
+        collector
+            .finish(output)
+            .map_err(|err| output_write_error_diagnostic(output, &err))?;
         return Ok(());
     }
 

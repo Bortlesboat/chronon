@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon::ThreadInfo;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use super::support::*;
 
 /// Scripts for native unwinding tests
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native_scripts {
     /// Single thread with 4-deep call stack using functools.partial
     pub const SINGLE_THREAD: &str = r#"
@@ -80,7 +80,7 @@ first_func()
 }
 
 /// Extract Python function names from a thread's frames (excludes native frames)
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn get_python_funcs(thread: &ThreadInfo) -> Vec<String> {
     thread
         .stack
@@ -91,7 +91,7 @@ fn get_python_funcs(thread: &ThreadInfo) -> Vec<String> {
 }
 
 /// Extract Python function names from stack frames
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
 fn get_hybrid_python_funcs(thread: &ThreadInfo) -> Option<Vec<String>> {
     let funcs: Vec<String> = thread
         .stack
@@ -107,7 +107,7 @@ fn get_hybrid_python_funcs(thread: &ThreadInfo) -> Option<Vec<String>> {
 }
 
 /// Count native frames in stack
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
 fn count_native_frames(thread: &ThreadInfo) -> usize {
     thread
         .stack
@@ -144,7 +144,7 @@ fn generate_core_file(pid: i32) -> Option<PathBuf> {
 
 /// Test native unwinding with a simple 4-deep call stack using functools.partial.
 #[test]
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
 fn test_native_unwinding_single_thread() {
     // GIVEN
     let (listener, port) = create_server_socket_ephemeral();
@@ -205,7 +205,7 @@ fn test_native_unwinding_single_thread() {
 
 /// Test native unwinding with 3 threads (main + 2 workers).
 #[test]
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
 fn test_native_unwinding_multiple_threads() {
     // GIVEN
     let (listener, port) = create_server_socket_ephemeral();

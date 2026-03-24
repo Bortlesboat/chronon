@@ -134,6 +134,9 @@ pub(crate) struct UnwinderBuilder {
     mode: ProfilingMode,
 }
 
+#[cfg(target_os = "macos")]
+const MACOS_EAGER_MODULE_REFRESH_SAMPLES: u64 = 8;
+
 impl UnwinderBuilder {
     pub fn build(self) -> RemoteUnwinder<Process, NoNativeCapture, Uninitialized, NativeDisabled> {
         self.build_with_capture(None)
@@ -747,7 +750,12 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         }
     }
 
-    /// Refresh native modules if needed (polling-based).
+    /// Refresh native modules if needed.
+    ///
+    /// Linux relies on steady-state `r_debug` polling after attach. macOS gets
+    /// a few eager refreshes during early startup because dyld can expose a
+    /// runnable process before its image list is fully populated. After those
+    /// initial samples, the code falls back to normal dyld timestamp polling.
     pub fn maybe_refresh_native_modules(&mut self) {
         #[cfg(all(
             target_os = "linux",
@@ -763,7 +771,17 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
 
         #[cfg(target_os = "macos")]
         if let Some(unwinder) = N::as_mut(&mut self.native_unwinder) {
-            if unwinder.check_and_refresh_modules() {
+            self.native_sample_count = self.native_sample_count.saturating_add(1);
+
+            if self.native_sample_count <= MACOS_EAGER_MODULE_REFRESH_SAMPLES {
+                if let Err(e) = unwinder.refresh_modules() {
+                    tracing::trace!(
+                        sample = self.native_sample_count,
+                        error = %e,
+                        "eager macOS native module refresh failed"
+                    );
+                }
+            } else if unwinder.check_and_refresh_modules() {
                 tracing::debug!("Library change detected via dyld timestamp polling");
             }
         }

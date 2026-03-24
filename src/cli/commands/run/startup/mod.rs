@@ -23,8 +23,15 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
-/// Default startup attach/probe timeout in milliseconds.
+/// Default startup probe timeout in milliseconds.
 pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 500;
+/// Give the initial traced startup stop its own minimum budget.
+///
+/// The first `PTRACE_TRACEME` / `PT_TRACE_ME` stop is an OS-level spawn
+/// handshake, not the Python-readiness probe itself. If we charge both phases
+/// against the same tiny default budget, direct spawned binaries can time out
+/// before startup probing even begins.
+const MIN_INITIAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Interval between unwinder-creation attempts during startup probing.
 const STARTUP_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 /// How long to wait for a ptrace-stop when forcing one during detach cleanup.
@@ -318,6 +325,11 @@ impl<'a> StartupProbeContext<'a> {
     pub(super) fn startup_timeout(self) -> Duration {
         self.startup_timeout
     }
+
+    pub(super) fn initial_attach_timeout(self) -> Duration {
+        self.startup_timeout().max(MIN_INITIAL_ATTACH_TIMEOUT)
+    }
+
     /// Attempt to create a Python-aware unwinder for `pid`.
     ///
     /// # Errors
@@ -562,6 +574,12 @@ enum StartupLoopAction {
     Fail(StartupError),
 }
 
+struct StartupProbeResult {
+    outcome: StartupLoopOutcome,
+    unwinder: Option<AnyUnwinder>,
+    last_python_err: Option<String>,
+}
+
 fn transition_for_event(event: StartupEvent) -> StartupLoopAction {
     match event {
         StartupEvent::Exec => StartupLoopAction::RetryNow,
@@ -580,41 +598,16 @@ fn transition_for_event(event: StartupEvent) -> StartupLoopAction {
 /// sampling starts. The goal is to decide "is Python unwindable yet?" quickly and
 /// reliably, then hand off to the normal sampling path.
 ///
-/// Hey, I heard you talking about doing this with breakpoints. Ah yes.
-/// We tried; it looked glorious in theory, but startup-time breakpoint
-/// choreography is a footgun here.
+/// This path intentionally does not use breakpoint-driven loader readiness.
+/// During process startup the relevant libraries may not be mapped yet, loader
+/// event ordering differs across Linux and macOS, and embedded Python can
+/// appear later via `dlopen("libpython")` without an `exec`. Treating
+/// `try_create` as the readiness oracle keeps the retry cadence, timeout
+/// handling, and fallback behavior in one place.
 ///
-/// What "breakpoint-first startup detection" gets wrong in practice:
-/// - The process can stop under ptrace before the dynamic loader has mapped the
-///   libraries we care about. So the "obvious" breakpoint address either does
-///   not exist yet, or exists in a mapping that will move/change under us.
-/// - Defining "loader is ready" is not a single cross-platform state. Linux and
-///   macOS expose different signals and ordering, and macOS adds extra linker
-///   state machinery (`r_brk`-style rendezvous handling and friends).
-/// - Getting this right means a lot of delicate sequencing code: stop/resume
-///   edges, symbol lookup retries, stale-address invalidation, and failure-mode
-///   cleanup. That complexity is hard to validate and easy to regress.
-/// - Embedded Python is a separate trap: host binary starts as non-Python and
-///   later does `dlopen("libpython")` with no `exec`. Exec-gated or executable-
-///   signature-gated logic misses this class unless we bolt on more heuristics.
-///
-/// Practical rule for this startup path:
-/// treat `try_create` as the readiness oracle. Platform-specific event sources
-/// are only there for liveness and exec progress, and this loop owns the retry
-/// cadence. That keeps pacing, timeout behavior, and failure semantics in one
-/// place instead of scattering them across the platform backends.
-///
-/// Concretely: a failed `try_create` during startup is expected and non-fatal.
-/// It usually means "runtime not initialized yet" (or symbols/modules not
-/// stable yet), not "this process can never be profiled". We keep retrying
-/// until either:
-/// - `try_create` succeeds, or
-/// - startup deadline expires, or
-/// - process exits.
-///
-/// This keeps the failure model simple and predictable in one place: no
-/// breakpoint lifecycle bookkeeping, no loader-readiness state machine, and no
-/// hidden coupling to platform-specific linker event ordering.
+/// Failed `try_create` attempts are therefore expected during startup. They
+/// usually mean "runtime not initialized yet" rather than "profiling is
+/// impossible", so this loop retries until success, timeout, or process exit.
 fn run_startup_loop_core(
     source: &mut impl StartupEventSource,
     retry_interval: Duration,
@@ -665,11 +658,11 @@ fn run_startup_loop_core(
 }
 
 /// Production wrapper: runs the startup loop and handles unwinder creation / fallback.
-fn run_startup_loop(
+fn probe_startup(
     source: &mut impl StartupEventSource,
     context: StartupProbeContext<'_>,
     deadlines: &StartupProbeDeadline,
-) -> StartupResult<AnyUnwinder> {
+) -> StartupResult<StartupProbeResult> {
     let pid = source.pid_raw();
     tracing::debug!(
         pid,
@@ -701,10 +694,22 @@ fn run_startup_loop(
                 }
             },
         )?;
-    match outcome {
+    Ok(StartupProbeResult {
+        outcome,
+        unwinder,
+        last_python_err,
+    })
+}
+
+fn finish_startup_probe(
+    pid: i32,
+    context: StartupProbeContext<'_>,
+    probe: StartupProbeResult,
+) -> StartupResult<AnyUnwinder> {
+    match probe.outcome {
         StartupLoopOutcome::Created => {
             tracing::debug!(pid, "startup probing completed successfully");
-            Ok(unwinder.expect(
+            Ok(probe.unwinder.expect(
                 "run_startup_loop_core returned Created but unwinder closure was never called",
             ))
         }
@@ -713,10 +718,10 @@ fn run_startup_loop(
             tracing::debug!(
                 pid,
                 libpython_loaded,
-                last_python_error = last_python_err.as_deref().unwrap_or("<none>"),
+                last_python_error = probe.last_python_err.as_deref().unwrap_or("<none>"),
                 "startup probe timed out; evaluating fallback"
             );
-            let timeout_err = match (last_python_err, libpython_loaded) {
+            let timeout_err = match (probe.last_python_err, libpython_loaded) {
                 (Some(err), _) => Some(err),
                 (None, true) => Some(
                     "detected loaded libpython, but Python unwinder initialization did not succeed before startup timeout".to_string(),
@@ -733,6 +738,33 @@ fn run_startup_loop(
             fallback
         }
     }
+}
+
+fn run_startup_loop(
+    source: &mut impl StartupEventSource,
+    context: StartupProbeContext<'_>,
+    deadlines: &StartupProbeDeadline,
+) -> StartupResult<AnyUnwinder> {
+    let pid = source.pid_raw();
+    let probe = probe_startup(source, context, deadlines)?;
+    finish_startup_probe(pid, context, probe)
+}
+
+fn attach_traced_startup<T>(
+    pid: i32,
+    context: StartupProbeContext<'_>,
+    attach: impl FnOnce(i32, SpawnTraceConfig) -> std::result::Result<T, SpawnTraceError>,
+) -> StartupResult<(T, StartupProbeDeadline)> {
+    let session = attach(
+        pid,
+        SpawnTraceConfig {
+            initial_attach_timeout: context.initial_attach_timeout(),
+            detach_stop_timeout: STARTUP_DETACH_STOP_TIMEOUT,
+        },
+    )
+    .map_err(map_spawn_trace_error)?;
+    let deadlines = StartupProbeDeadline::from_deadline(Instant::now() + context.startup_timeout());
+    Ok((session, deadlines))
 }
 
 #[cfg(target_os = "linux")]
@@ -769,28 +801,23 @@ pub(super) fn run_spawn_startup(
         native_only = context.opts.capture.native_only,
         "spawn startup probing requested"
     );
-    // Single shared deadline so the total wall time is bounded by
-    // startup_timeout, covering both the attach and probe phases.
-    let overall_deadline = Instant::now() + context.startup_timeout;
-    let session = match SpawnTraceSession::attach_traceme_child(
-        pid,
-        SpawnTraceConfig {
-            initial_attach_timeout: context.startup_timeout,
-            detach_stop_timeout: STARTUP_DETACH_STOP_TIMEOUT,
-        },
-    ) {
-        Ok(session) => session,
-        Err(err) => {
-            return cleanup_failed_spawn_startup_child(child, pid, map_spawn_trace_error(err));
-        }
-    };
-    let deadlines = StartupProbeDeadline::from_deadline(overall_deadline);
+    let (session, deadlines) =
+        match attach_traced_startup(pid, context, SpawnTraceSession::attach_traceme_child) {
+            Ok(parts) => parts,
+            Err(err) => {
+                return cleanup_failed_spawn_startup_child(child, pid, err);
+            }
+        };
     // The PTRACE_TRACEME relationship (owned by the adapter/session) must be
     // fully released before the profiling loop's PTRACE_SEIZE can attach.
     // The explicit drop(adapter) below ensures this ordering.
     let mut adapter = TracedStartupAdapter { session };
-    let result = run_startup_loop(&mut adapter, context, &deadlines);
+    let probe = probe_startup(&mut adapter, context, &deadlines);
     drop(adapter);
+    let result = match probe {
+        Ok(probe) => finish_startup_probe(pid, context, probe),
+        Err(err) => Err(err),
+    };
     match result {
         Ok(unwinder) => {
             tracing::debug!(pid, "spawn startup probing finished successfully");
@@ -941,6 +968,8 @@ fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::commands::run::RunOptions;
+    use crate::cli::CaptureOptions;
     use std::collections::VecDeque;
 
     /// Mock event for test scenarios. Converted to `StartupEvent` on dequeue.
@@ -1027,6 +1056,71 @@ mod tests {
         assert!(!is_benign_child_cleanup_error(&std::io::Error::other(
             "unexpected cleanup failure",
         )));
+    }
+
+    fn run_options() -> RunOptions {
+        RunOptions {
+            capture: CaptureOptions::default(),
+            binary_compression: false,
+            gecko_skip_idle: false,
+        }
+    }
+
+    #[test]
+    fn initial_attach_timeout_has_two_second_floor() {
+        let opts = run_options();
+        let context = StartupProbeContext::new(
+            "/usr/bin/sleep",
+            false,
+            chronon::ProfilingMode::Wall,
+            &opts,
+            chronon::UnwinderConfig::default(),
+            Duration::from_millis(500),
+        );
+
+        assert_eq!(context.initial_attach_timeout(), Duration::from_secs(2));
+        assert_eq!(context.startup_timeout(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn initial_attach_timeout_respects_larger_probe_timeout() {
+        let opts = run_options();
+        let context = StartupProbeContext::new(
+            "/usr/bin/sleep",
+            false,
+            chronon::ProfilingMode::Wall,
+            &opts,
+            chronon::UnwinderConfig::default(),
+            Duration::from_secs(5),
+        );
+
+        assert_eq!(context.initial_attach_timeout(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn traced_attach_starts_probe_deadline_after_attach_returns() {
+        let opts = run_options();
+        let context = StartupProbeContext::new(
+            "/usr/bin/sleep",
+            false,
+            chronon::ProfilingMode::Wall,
+            &opts,
+            chronon::UnwinderConfig::default(),
+            Duration::from_millis(120),
+        );
+
+        let (_token, deadlines) = attach_traced_startup(42, context, |_pid, config| {
+            assert_eq!(config.initial_attach_timeout, Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(50));
+            Ok::<_, SpawnTraceError>(())
+        })
+        .expect("attach helper should succeed");
+
+        let remaining = deadlines.deadline.saturating_duration_since(Instant::now());
+        assert!(
+            remaining >= Duration::from_millis(90),
+            "probe deadline should start after attach completes; remaining={remaining:?}"
+        );
     }
 
     #[cfg(feature = "native")]

@@ -249,14 +249,27 @@ pub fn find_thread_act(thread_acts: &[thread_act_t], tid: u64) -> Option<thread_
 ///
 /// This retrieves the thread ID (tid) that can be matched against
 /// Python's `native_thread_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadIdentifierInfo {
+    /// System-wide unique thread identifier.
+    pub thread_id: u64,
+    /// libproc thread handle used by `proc_pidinfo(PROC_PIDTHREADINFO, ...)`.
+    pub thread_handle: u64,
+}
+
+/// Get thread identifier info for a Mach thread.
+///
+/// The returned `thread_id` is the system-wide unique thread ID. The returned
+/// `thread_handle` is the libproc handle expected by APIs such as
+/// `proc_pidinfo(PROC_PIDTHREADINFO, ...)`.
 ///
 /// # Errors
 /// Returns an error if the Mach `thread_info` call fails.
-#[tracing::instrument(name = "Mach: get thread ID", level = "trace")]
-pub fn get_thread_id(thread_act: thread_act_t) -> Result<u64> {
+#[tracing::instrument(name = "Mach: get thread identifier", level = "trace")]
+pub fn get_thread_identifier(thread_act: thread_act_t) -> Result<ThreadIdentifierInfo> {
     #[repr(C)]
     #[derive(Default)]
-    struct ThreadIdentifierInfo {
+    struct RawThreadIdentifierInfo {
         thread_id: u64,
         thread_handle: u64,
         dispatch_qaddr: u64,
@@ -265,9 +278,9 @@ pub fn get_thread_id(thread_act: thread_act_t) -> Result<u64> {
     const THREAD_IDENTIFIER_INFO: u32 = 4;
     // Struct size in i32 units fits in u32
     const THREAD_IDENTIFIER_INFO_COUNT: u32 =
-        (std::mem::size_of::<ThreadIdentifierInfo>() / std::mem::size_of::<i32>()) as u32;
+        (std::mem::size_of::<RawThreadIdentifierInfo>() / std::mem::size_of::<i32>()) as u32;
 
-    let mut info = ThreadIdentifierInfo::default();
+    let mut info = RawThreadIdentifierInfo::default();
     let mut count = THREAD_IDENTIFIER_INFO_COUNT;
 
     // FFI declaration for thread_info
@@ -283,7 +296,7 @@ pub fn get_thread_id(thread_act: thread_act_t) -> Result<u64> {
     // SAFETY: thread_info is a Mach kernel call that:
     // - thread_act is a valid thread port from task_threads
     // - THREAD_IDENTIFIER_INFO is a valid info flavor
-    // - info is a valid mutable ThreadIdentifierInfo buffer
+    // - info is a valid mutable RawThreadIdentifierInfo buffer
     // - count is initialized to the correct struct size in i32 units
     let kr = unsafe {
         thread_info(
@@ -295,7 +308,19 @@ pub fn get_thread_id(thread_act: thread_act_t) -> Result<u64> {
     };
     check_kern_return(kr, "thread_info(THREAD_IDENTIFIER_INFO) failed")?;
 
-    Ok(info.thread_id)
+    Ok(ThreadIdentifierInfo {
+        thread_id: info.thread_id,
+        thread_handle: info.thread_handle,
+    })
+}
+
+/// Get the system-wide unique thread ID for a Mach thread.
+///
+/// # Errors
+/// Returns an error if the Mach `thread_info` call fails.
+#[tracing::instrument(name = "Mach: get thread ID", level = "trace")]
+pub fn get_thread_id(thread_act: thread_act_t) -> Result<u64> {
+    Ok(get_thread_identifier(thread_act)?.thread_id)
 }
 
 #[cfg(test)]

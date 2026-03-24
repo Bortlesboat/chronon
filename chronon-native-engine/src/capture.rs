@@ -16,13 +16,14 @@ pub enum ReadyToUnwind {}
 /// explicitly transitioned to the post-resume state using a resume token.
 pub struct LiveNativeCapture<State> {
     captured: CapturedState,
-    stopped_tid: chronon_suspend::ThreadId,
+    stop_token_tid: chronon_suspend::ThreadId,
     stop_generation: u64,
     _marker: PhantomData<State>,
 }
 
 impl LiveNativeCapture<CapturedWhileStopped> {
     /// Capture a stopped thread into the typed live-native wrapper.
+    #[cfg(not(target_os = "macos"))]
     pub fn capture<T: ThreadCapture + ?Sized>(
         capture: &T,
         stopped: chronon_suspend::ThreadStopped,
@@ -35,6 +36,24 @@ impl LiveNativeCapture<CapturedWhileStopped> {
         Some(Self::from_stopped(captured, stopped))
     }
 
+    /// Capture a stopped thread using an explicit native thread id.
+    ///
+    /// On macOS, stop tokens carry the Mach thread port, while the capture
+    /// backend still needs the native tid to resolve that port back to the
+    /// corresponding thread.
+    #[cfg(target_os = "macos")]
+    pub fn capture_for_tid<T: ThreadCapture + ?Sized>(
+        capture: &T,
+        native_tid: NativeThreadId,
+        stopped: chronon_suspend::ThreadStopped,
+    ) -> Option<Self> {
+        let captured = capture.capture_inner(native_tid)?;
+        if captured.tid as u64 != stopped.tid() as u64 {
+            return None;
+        }
+        Some(Self::from_stopped(captured, stopped))
+    }
+
     /// Wrap captured state taken while the target thread is stopped.
     pub(crate) fn from_stopped(
         captured: CapturedState,
@@ -42,7 +61,7 @@ impl LiveNativeCapture<CapturedWhileStopped> {
     ) -> Self {
         Self {
             captured,
-            stopped_tid: stopped.tid(),
+            stop_token_tid: stopped.tid(),
             stop_generation: stopped.generation(),
             _marker: PhantomData,
         }
@@ -55,13 +74,13 @@ impl LiveNativeCapture<CapturedWhileStopped> {
         self,
         resume: chronon_suspend::ThreadResumed,
     ) -> std::result::Result<LiveNativeCapture<ReadyToUnwind>, &'static str> {
-        if resume.tid() != self.stopped_tid || resume.generation() != self.stop_generation {
+        if resume.tid() != self.stop_token_tid || resume.generation() != self.stop_generation {
             return Err("resume token does not match stopped native capture");
         }
 
         Ok(LiveNativeCapture {
             captured: self.captured,
-            stopped_tid: self.stopped_tid,
+            stop_token_tid: self.stop_token_tid,
             stop_generation: self.stop_generation,
             _marker: PhantomData,
         })
@@ -297,6 +316,9 @@ mod macos_live {
                             if addr % 8 != 0 {
                                 return None;
                             }
+                            // Reads outside the buffered prefix fall back to live task memory.
+                            // On resumed threads this can observe racing stack updates, which
+                            // is acceptable for the current macOS design.
                             let mut memory = foreign_memory.lock().ok()?;
                             memory.read_u64_at_address(addr).ok()
                         }
@@ -366,6 +388,7 @@ mod core_file {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chronon_process::Aarch64Regs;
 
     #[test]
     fn test_stack_access_buffer() {
@@ -377,5 +400,32 @@ mod tests {
 
         assert!(access.read_u64(0x0FFF).is_none());
         assert!(access.read_u64(0x1001).is_none());
+    }
+
+    #[test]
+    fn test_captured_thread_state_read_stack_u64() {
+        let state = CapturedThreadState {
+            regs: CapturedRegs::Aarch64(Aarch64Regs::new(0x2000, 0x1000, 0x1010, 0x3000)),
+            stack_data: vec![
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
+                0x17, 0x18,
+            ],
+            stack_base: 0x1000,
+            tid: 42,
+        };
+
+        assert_eq!(
+            state.read_stack_u64(0x1000),
+            Some(u64::from_ne_bytes([
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08
+            ]))
+        );
+        assert_eq!(
+            state.read_stack_u64(0x1008),
+            Some(u64::from_ne_bytes([
+                0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18
+            ]))
+        );
+        assert_eq!(state.read_stack_u64(0x1010), None);
     }
 }
