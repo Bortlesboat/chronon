@@ -18,7 +18,10 @@ pub enum Error {
     /// Target process is not a Python process.
     NotPython,
     /// Sampling failed.
-    Sample(String),
+    Sample {
+        message: String,
+        kind: Option<SampleFailureKind>,
+    },
     /// Permission denied (with details about what failed).
     PermissionDenied(String),
     /// Internal error (wraps the detailed error).
@@ -31,6 +34,31 @@ impl Error {
     pub fn is_permission_denied(&self) -> bool {
         matches!(self, Error::PermissionDenied(_))
     }
+
+    /// Return the structured sample failure kind, if this was a sample error.
+    #[must_use]
+    pub fn sample_failure_kind(&self) -> Option<SampleFailureKind> {
+        match self {
+            Error::Sample { kind, .. } => *kind,
+            _ => None,
+        }
+    }
+
+    /// Check if this sample failure is transient enough to retry immediately.
+    #[must_use]
+    pub fn is_retryable_live_sample_failure(&self) -> bool {
+        matches!(
+            self.sample_failure_kind(),
+            Some(SampleFailureKind::NativePythonMergeAlignment)
+        )
+    }
+}
+
+/// Structured sample failure kinds preserved across the public API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleFailureKind {
+    /// Native and Python stacks could not be aligned for a single sample.
+    NativePythonMergeAlignment,
 }
 
 impl std::error::Error for Error {
@@ -45,9 +73,9 @@ impl std::error::Error for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Attach(msg) => write!(f, "attach failed: {msg}"),
-            Error::NotPython => write!(f, "not a Python process"),
-            Error::Sample(msg) => write!(f, "sampling failed: {msg}"),
+            Error::Attach(msg) => write!(f, "failed to attach to target process: {msg}"),
+            Error::NotPython => write!(f, "target process is not a supported Python runtime"),
+            Error::Sample { message, .. } => write!(f, "failed to collect sample: {message}"),
             Error::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             Error::Internal(e) => write!(f, "{e}"),
         }
@@ -66,10 +94,13 @@ impl From<chronon_unwind::Error> for Error {
     }
 }
 
-/// Map a low-level unwind error to an API error, routing permission-denied
-/// errors to `Error::PermissionDenied` and everything else to `fallback`.
+/// Map a low-level unwind error to an API error, routing well-known error
+/// classes to their dedicated variants and everything else to `fallback`.
 #[inline]
 fn map_unwind_error(err: chronon_unwind::Error, fallback: fn(String) -> Error) -> Error {
+    if err.is_not_python() {
+        return Error::NotPython;
+    }
     if err.is_permission_denied() {
         return Error::PermissionDenied(err.to_string());
     }
@@ -83,7 +114,20 @@ fn map_attach_error(err: chronon_unwind::Error) -> Error {
 
 #[inline]
 fn map_sample_error(err: chronon_unwind::Error) -> Error {
-    map_unwind_error(err, Error::Sample)
+    if err.is_permission_denied() {
+        return Error::PermissionDenied(err.to_string());
+    }
+
+    let kind = if err.is_native_python_merge_alignment_failed() {
+        Some(SampleFailureKind::NativePythonMergeAlignment)
+    } else {
+        None
+    };
+
+    Error::Sample {
+        message: err.to_string(),
+        kind,
+    }
 }
 
 /// Result type for sampling operations.
@@ -966,6 +1010,17 @@ mod tests {
     }
 
     #[test]
+    fn test_map_attach_error_preserves_not_python() {
+        let err = chronon_unwind::Error::NotPython(
+            "Failed to find PyRuntime section in process 1234".to_string(),
+        );
+        match map_attach_error(err) {
+            Error::NotPython => {}
+            other => panic!("expected NotPython, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_map_sample_error_preserves_permission_denied() {
         let err = chronon_unwind::Error::PermissionDenied("ptrace denied".to_string());
         match map_sample_error(err) {
@@ -978,8 +1033,39 @@ mod tests {
     fn test_map_sample_error_non_permission_stays_sample() {
         let err = chronon_unwind::Error::RuntimeError("something broke".to_string());
         match map_sample_error(err) {
-            Error::Sample(msg) => assert!(msg.contains("something broke")),
+            Error::Sample { message, kind } => {
+                assert!(message.contains("something broke"));
+                assert!(kind.is_none());
+            }
             other => panic!("expected Sample, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_map_sample_error_preserves_merge_alignment_kind() {
+        let err = chronon_unwind::Error::NativePythonMergeAlignmentFailed;
+        match map_sample_error(err) {
+            Error::Sample { message, kind } => {
+                assert_eq!(message, "Native/Python stack merge alignment failed");
+                assert_eq!(kind, Some(SampleFailureKind::NativePythonMergeAlignment));
+            }
+            other => panic!("expected Sample, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_not_python_display_uses_user_facing_message() {
+        let rendered = format!("{}", Error::NotPython);
+        assert!(rendered.contains("not a supported Python runtime"));
+    }
+
+    #[test]
+    fn test_permission_denied_display_includes_guidance() {
+        let rendered = format!(
+            "{}",
+            Error::PermissionDenied("ptrace seize failed: Operation not permitted".to_string())
+        );
+        assert!(rendered.contains("permission denied"));
+        assert!(rendered.contains("ptrace seize failed"));
     }
 }

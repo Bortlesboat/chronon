@@ -16,9 +16,12 @@ use crate::cli::commands::dump_locals::format_frame_locals;
 use crate::cli::formatter::FrameFormatter;
 #[cfg(all(feature = "native", target_os = "linux"))]
 use crate::cli::native_unwinder::CoreNativeOnlyUnwinder;
+#[cfg(not(feature = "native"))]
+use crate::cli::output::native_feature_required_diagnostic;
 use crate::cli::output::{
-    fatal, fatal_error, print_incomplete_warning, print_interpreter_header, print_no_frames,
-    print_thread_header, symbols, warn,
+    ensure_process_exists, fatal_with, pid_program_name, print_incomplete_warning,
+    print_interpreter_header, print_no_frames, print_thread_header, symbols,
+    target_error_diagnostic, target_pid_diagnostic, warn_with, CliDiagnostic,
 };
 use crate::cli::source::SourceProvider;
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, UninitUnwinder};
@@ -30,11 +33,24 @@ const DUMP_MAX_ITERATIONS: u32 = 1024;
 
 #[cfg(feature = "native")]
 fn create_native_unwinder(pid: i32) -> impl InitUnwinder {
-    let unwinder = AnyUnwinder::create_native_only(pid, ProfilingMode::All)
-        .unwrap_or_else(|e| fatal_error("Failed to create native unwinder", e));
+    let unwinder = AnyUnwinder::create_native_only(pid, ProfilingMode::All).unwrap_or_else(|err| {
+        fatal_with(target_error_diagnostic(
+            format!("Chronon couldn't attach to process {pid} for native-only dumping."),
+            &err,
+        ))
+    });
     unwinder
         .init(ThreadSelection::AllThreads)
-        .unwrap_or_else(|e| fatal_error("Failed to initialize native unwinder", e))
+        .unwrap_or_else(|err| {
+            fatal_with(
+                target_error_diagnostic(
+                    format!(
+                        "Chronon attached to process {pid}, but native-only dumping could not be initialized."
+                    ),
+                    &err,
+                ),
+            )
+        })
 }
 
 #[cfg(feature = "native")]
@@ -46,9 +62,7 @@ fn run_live_native_only_dump(pid: i32, opts: &DumpOptions) {
 
 #[cfg(not(feature = "native"))]
 fn fatal_native_feature_required() {
-    fatal(
-        "--native-only requires the `native` feature. Rebuild with default features or --features native.",
-    );
+    fatal_with(native_feature_required_diagnostic());
 }
 
 #[cfg(target_os = "linux")]
@@ -68,8 +82,16 @@ fn create_core_native_unwinder(
     core_path: &Path,
     lib_method: chronon::LibDiscoveryMethod,
 ) -> CoreNativeOnlyUnwinder {
-    CoreNativeOnlyUnwinder::from_core_file(core_path, lib_method)
-        .unwrap_or_else(|e| fatal_error("Failed to open core file", e))
+    CoreNativeOnlyUnwinder::from_core_file(core_path, lib_method).unwrap_or_else(|e| {
+        fatal_with(
+            CliDiagnostic::error(format!(
+                "Chronon couldn't open core file `{}` for native-only analysis.",
+                core_path.display()
+            ))
+            .cause(e.to_string())
+            .fix("Check that the core-file path is correct and readable, and that any companion binaries are still available."),
+        )
+    })
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]
@@ -89,9 +111,12 @@ fn run_core_native_only_dump(
         }
         Err(err) => {
             if !err.is_not_python() {
-                warn(&format!(
-                    "Python-aware core unwinding failed: {err}. Falling back to pure native core unwinding."
-                ));
+                warn_with(
+                    CliDiagnostic::warning(
+                        "Python-aware core unwinding failed, so Chronon will fall back to pure native core unwinding.",
+                    )
+                    .cause(err.to_string()),
+                );
             }
 
             let mut unwinder = create_core_native_unwinder(core_path, lib_method);
@@ -162,9 +187,12 @@ where
             }
             Err(e) => {
                 if attempt == DUMP_MAX_ITERATIONS - 1 {
-                    fatal_error(
-                        &format!("Getting stack trace after {DUMP_MAX_ITERATIONS} attempts"),
-                        e,
+                    fatal_with(
+                        CliDiagnostic::error(format!(
+                            "Chronon could not obtain a stable stack trace after {DUMP_MAX_ITERATIONS} attempts."
+                        ))
+                        .cause(e.to_string())
+                        .fix("Retry with `--blocking` for more stable snapshots, or target a less transient moment in the process."),
                     );
                 }
             }
@@ -172,9 +200,12 @@ where
     }
 
     if !found_complete {
-        warn(&format!(
-            "No complete stack trace found after {DUMP_MAX_ITERATIONS} attempts"
-        ));
+        warn_with(
+            CliDiagnostic::warning(format!(
+                "Chronon did not find a fully stable stack trace after {DUMP_MAX_ITERATIONS} attempts."
+            ))
+            .fix("The dump will still be shown, but `--blocking` may produce more consistent frames."),
+        );
     }
 
     result.expect("dump retry loop should return a successful result or exit on the last error")
@@ -216,6 +247,9 @@ pub fn run(
     };
 
     if let (Some(p), None) = (pid, core.as_ref()) {
+        ensure_process_exists(p);
+        let program = pid_program_name(p);
+
         if opts.profiling.native_only {
             #[cfg(feature = "native")]
             {
@@ -230,26 +264,43 @@ pub fn run(
         }
 
         if !chronon::is_python_process(p) {
+            let non_python_summary = program.as_ref().map_or_else(
+                || format!("Process {p} is not running Python."),
+                |program| format!("Process {p} is running `{program}`, not Python."),
+            );
+
             #[cfg(feature = "native")]
             if opts.profiling.native {
-                warn(&format!(
-                    "Process {p} was not identified as Python. Falling back to native-only dump."
-                ));
-
                 run_live_native_only_dump(p, opts);
                 return;
             }
 
-            fatal(format!(
-                "Process {p} does not appear to be a Python process"
-            ));
+            fatal_with(
+                CliDiagnostic::error(non_python_summary)
+                    .detail("Chronon's default dump mode reads Python frames. This target only exposes native stacks.")
+                    .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely."),
+            );
         }
 
-        let unwinder = AnyUnwinder::create(p, opts.profiling.native, config)
-            .unwrap_or_else(|e| fatal_error("Failed to create unwinder", e));
+        let unwinder =
+            AnyUnwinder::create(p, opts.profiling.native, config).unwrap_or_else(|err| {
+                fatal_with(target_pid_diagnostic(
+                    format!("Chronon couldn't attach to process {p} for dumping."),
+                    &err,
+                    p,
+                ))
+            });
         let mut unwinder = unwinder
             .init(ThreadSelection::AllThreads)
-            .unwrap_or_else(|e| fatal_error("Failed to initialize unwinder", e));
+            .unwrap_or_else(|err| {
+                fatal_with(target_pid_diagnostic(
+                    format!(
+                        "Chronon attached to process {p}, but dumping could not be initialized."
+                    ),
+                    &err,
+                    p,
+                ))
+            });
         let source_desc = format!("PID {p}");
         run_dump(&mut unwinder, &source_desc, opts);
         return;
@@ -291,26 +342,60 @@ pub fn run(
                 if opts.profiling.native {
                     let mut unwinder =
                         try_create_python_aware_core_native_unwinder(&core_path, method, config)
-                            .unwrap_or_else(|e| fatal_error("Failed to open core file", e));
+                            .unwrap_or_else(|e| {
+                                fatal_with(
+                                    CliDiagnostic::error(format!(
+                                        "Chronon couldn't open core file `{}` for hybrid analysis.",
+                                        core_path.display()
+                                    ))
+                                    .cause(e.to_string())
+                                    .fix("Check that the core file and matching binaries are present and readable."),
+                                )
+                            });
                     run_dump(&mut unwinder, &source_desc, opts);
                 } else {
                     let mut unwinder = RemoteUnwinder::from_core_file(&core_path, method)
-                        .unwrap_or_else(|e| fatal_error("Failed to open core file", e));
+                        .unwrap_or_else(|e| {
+                            fatal_with(
+                                CliDiagnostic::error(format!(
+                                    "Chronon couldn't open core file `{}`.",
+                                    core_path.display()
+                                ))
+                                .cause(e.to_string())
+                                .fix("Check that the core-file path is correct and readable."),
+                            )
+                        });
                     unwinder.apply_config(config);
                     let mut unwinder = unwinder
                         .init(ThreadSelection::AllThreads)
-                        .unwrap_or_else(|e| fatal_error("Failed to initialize unwinder", e));
+                        .unwrap_or_else(|e| {
+                            fatal_with(
+                                CliDiagnostic::error(format!(
+                                    "Chronon opened core file `{}`, but analysis could not be initialized.",
+                                    core_path.display()
+                                ))
+                                .cause(e.to_string())
+                                .fix("Make sure the core file matches the target binaries and Python runtime."),
+                            )
+                        });
                     run_dump(&mut unwinder, &source_desc, opts);
                 }
             }
 
             #[cfg(not(target_os = "linux"))]
             {
-                fatal("Core file analysis is only supported on Linux");
+                fatal_with(
+                    CliDiagnostic::error("Core-file analysis is only supported on Linux.")
+                        .fix("Use `chronon dump --pid <PID>` on this platform, or analyze the core file on Linux."),
+                );
             }
         }
         (None, None) => {
-            fatal("Either --pid or --core must be specified");
+            fatal_with(
+                CliDiagnostic::error("`chronon dump` needs a target to inspect.")
+                    .detail("You did not provide `--pid <PID>` or `--core <PATH>`.")
+                    .fix("Pass `--pid <PID>` for a live process, or `--core <PATH>` for a Linux core file."),
+            );
         }
         (Some(_), Some(_)) => {
             unreachable!("--pid and --core are mutually exclusive")

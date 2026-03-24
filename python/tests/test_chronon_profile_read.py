@@ -98,7 +98,7 @@ while True:
         # GIVEN
         # WHEN/THEN
 
-        with pytest.raises(RuntimeError, match="attach failed|Failed to attach to process"):
+        with pytest.raises(RuntimeError, match="failed to attach to target process"):
             profile_process_blocking(999999999, "/tmp/test.bin", duration_secs=0.1)
 
         with pytest.raises(

@@ -6,6 +6,7 @@ mod control;
 mod subprocess_tracker;
 
 use clap::Parser;
+use cli::output::CliDiagnostic;
 use cli::{commands, Cli, Commands};
 use tracing_error::ErrorLayer;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter, Registry};
@@ -215,14 +216,26 @@ fn main() {
     let _chrome_guard = match init_tracing(&cli) {
         Ok(guard) => guard,
         Err(err) => {
-            eprintln!("Error: {err}");
+            eprintln!(
+                "{}",
+                CliDiagnostic::error("Chronon couldn't initialize its tracing/logging pipeline.")
+                    .cause(err)
+                    .fix("Check the `RUST_LOG` filter and any `--self-trace` output path, then retry.")
+                    .render()
+            );
             std::process::exit(2);
         }
     };
 
     #[cfg(not(feature = "self-trace"))]
     if let Err(err) = init_tracing() {
-        eprintln!("Error: {err}");
+        eprintln!(
+            "{}",
+            CliDiagnostic::error("Chronon couldn't initialize its tracing/logging pipeline.")
+                .cause(err)
+                .fix("Check the `RUST_LOG` filter and retry.")
+                .render()
+        );
         std::process::exit(2);
     }
 

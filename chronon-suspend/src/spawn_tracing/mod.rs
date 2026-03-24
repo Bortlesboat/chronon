@@ -72,10 +72,44 @@ impl std::error::Error for SpawnTraceError {}
 pub enum SpawnTraceEvent {
     /// The child called `exec`, replacing its process image.
     Exec,
-    /// The child exited or was killed; the string describes what happened.
-    ProcessGone(String),
+    /// The child exited or was killed before startup probing completed.
+    ProcessGone(ProcessExit),
     /// No interesting event occurred since the last poll.
     Idle,
+}
+
+/// How a traced child terminated during startup probing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessExit {
+    /// The process exited normally with a numeric status code.
+    Exited(i32),
+    /// The process was terminated by a signal (raw signal number).
+    Signaled(i32),
+    /// The process disappeared before we could recover a concrete exit status.
+    Disappeared,
+}
+
+impl ProcessExit {
+    /// Whether the process finished successfully.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        matches!(self, Self::Exited(0))
+    }
+}
+
+impl fmt::Display for ProcessExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exited(code) => write!(f, "exited with code {code}"),
+            Self::Signaled(signum) => {
+                let name = nix::sys::signal::Signal::try_from(*signum)
+                    .map(|sig| format!("{sig:?}"))
+                    .unwrap_or_else(|_| format!("signal {signum}"));
+                write!(f, "was terminated by {name}")
+            }
+            Self::Disappeared => write!(f, "disappeared while startup tracing was active"),
+        }
+    }
 }
 
 /// Check whether a detach errno is benign (process already gone).

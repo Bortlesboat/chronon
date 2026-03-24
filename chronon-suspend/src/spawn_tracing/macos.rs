@@ -4,7 +4,9 @@
 //! exec transitions. The kqueue provides reliable exec notification while
 //! ptrace handles the stop/resume lifecycle.
 
-use super::{is_benign_detach_error, Result, SpawnTraceConfig, SpawnTraceError, SpawnTraceEvent};
+use super::{
+    is_benign_detach_error, ProcessExit, Result, SpawnTraceConfig, SpawnTraceError, SpawnTraceEvent,
+};
 use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
@@ -102,22 +104,17 @@ impl SpawnTraceSessionImpl {
                     code,
                     "macos startup observed process exit"
                 );
-                return Ok(SpawnTraceEvent::ProcessGone(format!(
-                    "Process exited during startup with code {code}"
-                )));
+                return Ok(SpawnTraceEvent::ProcessGone(ProcessExit::Exited(code)));
             }
             Ok(WaitStatus::Signaled(_, sig, _)) => {
                 tracing::debug!(pid = self.pid.as_raw(), signal = ?sig, "macos startup observed signal exit");
-                return Ok(SpawnTraceEvent::ProcessGone(format!(
-                    "Process exited during startup with signal {:?}",
-                    sig
+                return Ok(SpawnTraceEvent::ProcessGone(ProcessExit::Signaled(
+                    sig as i32,
                 )));
             }
             Err(nix::errno::Errno::ECHILD) => {
                 tracing::debug!(pid = self.pid.as_raw(), "macos startup tracee disappeared");
-                return Ok(SpawnTraceEvent::ProcessGone(
-                    "tracee disappeared during macOS startup tracing".to_string(),
-                ));
+                return Ok(SpawnTraceEvent::ProcessGone(ProcessExit::Disappeared));
             }
             Ok(WaitStatus::StillAlive)
             | Ok(WaitStatus::Continued(_))

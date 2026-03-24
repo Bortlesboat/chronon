@@ -5,14 +5,22 @@
 //! startup probe: it polls for exec transitions and periodically attempts
 //! unwinder creation, timing out to a native-only fallback when appropriate.
 use super::RunOptions;
-use crate::cli::unwinder::AnyUnwinder;
-use chronon::UnwinderConfig;
-use chronon_suspend::spawn_tracing::{
-    SpawnTraceConfig, SpawnTraceError, SpawnTraceEvent, SpawnTraceSession,
+use crate::cli::output::{
+    detected_unsupported_python_runtime, unsupported_python_runtime_message, warn_with,
+    CliDiagnostic, UnsupportedPythonRuntimeMessage,
 };
-use colored::Colorize;
+use crate::cli::unwinder::AnyUnwinder;
+use chronon::error_messages::program_display_name;
+use chronon::UnwinderConfig;
+use chronon_python_engine::runtime::detect_python_version_from_executable;
+use chronon_suspend::spawn_tracing::{
+    ProcessExit, SpawnTraceConfig, SpawnTraceError, SpawnTraceEvent, SpawnTraceSession,
+};
 use std::fmt;
-use std::process::Child;
+use std::io::ErrorKind;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// Default startup attach/probe timeout in milliseconds.
@@ -50,9 +58,15 @@ pub(super) enum StartupError {
     /// A specific startup step failed.
     Operation { step: &'static str, detail: String },
     /// The target process exited before profiling could start.
-    ProcessGone(String),
+    ProcessGone(ProcessExit),
     /// A deadline expired while waiting for a startup event.
     TimedOut { waiting_for: &'static str },
+    /// A direct user-facing diagnostic with a clear summary/fix.
+    Direct {
+        summary: String,
+        detail: String,
+        fix: String,
+    },
     /// The original startup error, plus a secondary error from child cleanup.
     Cleanup {
         startup: Box<StartupError>,
@@ -75,13 +89,35 @@ impl StartupError {
     }
 
     /// Create a [`ProcessGone`](Self::ProcessGone) error.
-    pub(super) fn process_gone(message: impl Into<String>) -> Self {
-        Self::ProcessGone(message.into())
+    pub(super) fn process_gone(exit: ProcessExit) -> Self {
+        Self::ProcessGone(exit)
     }
 
     /// Create a [`TimedOut`](Self::TimedOut) error.
     pub(super) fn timed_out(waiting_for: &'static str) -> Self {
         Self::TimedOut { waiting_for }
+    }
+
+    /// Create a direct user-facing startup error.
+    pub(super) fn direct(
+        summary: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        Self::Direct {
+            summary: summary.into(),
+            detail: detail.into(),
+            fix: fix.into(),
+        }
+    }
+
+    /// Create an unsupported-Python startup error.
+    pub(super) fn unsupported_python(message: UnsupportedPythonRuntimeMessage) -> Self {
+        Self::Direct {
+            summary: message.summary,
+            detail: message.cause,
+            fix: message.fix.into(),
+        }
     }
 
     /// Wrap this error with an additional cleanup-failure message.
@@ -96,9 +132,11 @@ impl StartupError {
 impl fmt::Display for StartupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Message(message) | Self::ProcessGone(message) => f.write_str(message),
+            Self::Message(message) => f.write_str(message),
+            Self::ProcessGone(exit) => write!(f, "process {exit} during startup"),
             Self::Operation { step, detail } => write!(f, "{step} failed: {detail}"),
             Self::TimedOut { waiting_for } => write!(f, "timed out waiting for {waiting_for}"),
+            Self::Direct { detail, .. } => f.write_str(detail),
             Self::Cleanup { startup, cleanup } => {
                 write!(f, "{startup}; cleanup failed: {cleanup}")
             }
@@ -107,6 +145,142 @@ impl fmt::Display for StartupError {
 }
 
 impl std::error::Error for StartupError {}
+
+impl StartupError {
+    pub(super) fn into_diagnostic(self, command: &str, executable: &str) -> CliDiagnostic {
+        match self {
+            Self::ProcessGone(exit) => process_gone_diagnostic(command, executable, exit),
+            Self::Cleanup { startup, cleanup } => startup
+                .into_diagnostic(command, executable)
+                .note(format!(
+                    "Cleanup after the failed startup also reported: {cleanup}"
+                )),
+            Self::TimedOut { waiting_for } => CliDiagnostic::error(
+                "Chronon couldn't make the spawned process ready for profiling in time.",
+            )
+            .cause(format!("Startup probing timed out while waiting for {waiting_for}."))
+            .fix("If the command is short-lived, use a longer-running workload or attach to an existing process with `--pid`."),
+            Self::Direct {
+                summary,
+                detail,
+                fix,
+            } => CliDiagnostic::error(summary).cause(detail).fix(fix),
+            Self::Operation { step, detail } => CliDiagnostic::error(
+                "Chronon hit an operating-system error while preparing the spawned process for profiling.",
+            )
+            .cause(format!("{step} failed: {detail}"))
+            .fix("Retry the command. If this keeps happening, capture the full diagnostic and report it."),
+            Self::Message(message) => CliDiagnostic::error(
+                "Chronon couldn't make the spawned process ready for profiling.",
+            )
+            .cause(message)
+            .fix("If the command is not Python, retry with `--native` or `--native-only`. If it exits quickly, run a longer-lived target or attach with `--pid`."),
+        }
+    }
+}
+
+fn process_gone_diagnostic(command: &str, executable: &str, exit: ProcessExit) -> CliDiagnostic {
+    match exit {
+        ProcessExit::Exited(0) => {
+            let mut diagnostic = CliDiagnostic::error(
+                "The target command finished before Chronon could collect its first sample.",
+            )
+            .detail(format!(
+                "`{command}` exited successfully while Chronon was still attaching and probing startup state."
+            ))
+            .fix("Retry with a longer-lived workload, or start the target first and attach to it with `--pid`.");
+
+            if let Some(message) = detect_unsupported_python_runtime_from_executable(executable) {
+                diagnostic = diagnostic
+                    .note(format!(
+                        "{} Python stack collection would still have failed even if the process had stayed alive longer.",
+                        message.cause
+                    ))
+                    .fix("Retry with a longer-lived workload, or start the target first and attach with `--pid`. If you need Python stacks, use upstream CPython 3.13+ or a Chronon-patched 3.12 runtime; for native-only data, use `--native-only`.");
+            }
+
+            diagnostic
+        }
+        ProcessExit::Exited(code) => CliDiagnostic::error(
+            "The target command exited before Chronon could begin sampling.",
+        )
+        .cause(format!("`{command}` exited during startup with code {code}."))
+        .fix("Inspect the command's own output above, then retry once it stays alive long enough to sample."),
+        ref exit @ ProcessExit::Signaled(_) => CliDiagnostic::error(
+            "The target command was terminated before Chronon could begin sampling.",
+        )
+        .cause(format!("`{command}` {exit} during startup."))
+        .fix("Inspect the command's own output above and any external supervisor limits, then retry."),
+        ProcessExit::Disappeared => CliDiagnostic::error(
+            "The target command disappeared before Chronon could begin sampling.",
+        )
+        .detail(format!(
+            "Chronon lost the spawned process `{command}` before startup probing completed."
+        ))
+        .fix("Retry with a longer-lived workload, or attach to an existing process with `--pid`."),
+    }
+}
+
+fn detect_unsupported_python_runtime_from_executable(
+    executable: &str,
+) -> Option<UnsupportedPythonRuntimeMessage> {
+    let version = detect_python_version_from_executable(executable)?;
+    Some(unsupported_python_runtime_message(&version))
+}
+
+/// Build a warning diagnostic explaining why Chronon falls back to native-only mode.
+#[cfg(feature = "native")]
+fn native_fallback_warning(
+    executable: &str,
+    timeout: Duration,
+    unsupported: Option<UnsupportedPythonRuntimeMessage>,
+    python_hint: bool,
+    last_python_err: Option<&str>,
+) -> CliDiagnostic {
+    if let Some(message) = unsupported {
+        return CliDiagnostic::warning(
+            "Python stack collection is unavailable for this interpreter. Chronon will continue in native-only mode.",
+        )
+        .detail(message.cause);
+    }
+
+    let program = program_display_name(executable);
+
+    if python_hint {
+        let mut diagnostic = CliDiagnostic::warning(format!(
+            "Chronon will continue in native-only mode because `{program}` did not become ready for Python stack collection within {} ms.",
+            timeout.as_millis()
+        ))
+        .detail(
+            "The process looked like Python, but the runtime never exposed the debug-offset data Chronon needs before the startup timeout expired.",
+        );
+        if let Some(err) = last_python_err {
+            diagnostic = diagnostic.note(format!("Last Python startup probe result: {err}"));
+        }
+        return diagnostic;
+    }
+
+    CliDiagnostic::warning(format!(
+        "The spawned program `{program}` is not a Python interpreter. Chronon will continue in native-only mode."
+    ))
+    .detail(format!(
+        "During Chronon's {} ms startup probe, `{program}` never loaded a Python runtime. It stayed a native process, so there were no Python frames to inspect.",
+        timeout.as_millis(),
+    ))
+}
+
+fn exit_status_to_process_exit(status: ExitStatus) -> ProcessExit {
+    if let Some(code) = status.code() {
+        return ProcessExit::Exited(code);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(signal) = status.signal() {
+        return ProcessExit::Signaled(signal);
+    }
+
+    ProcessExit::Disappeared
+}
 
 /// Configuration snapshot passed into the startup probe loop.
 ///
@@ -141,6 +315,9 @@ impl<'a> StartupProbeContext<'a> {
             startup_timeout,
         }
     }
+    pub(super) fn startup_timeout(self) -> Duration {
+        self.startup_timeout
+    }
     /// Attempt to create a Python-aware unwinder for `pid`.
     ///
     /// # Errors
@@ -163,61 +340,88 @@ impl<'a> StartupProbeContext<'a> {
         pid: i32,
         last_python_err: Option<String>,
     ) -> StartupResult<AnyUnwinder> {
+        // Probe once and reuse across all branches.
+        let unsupported = detected_unsupported_python_runtime(pid);
+
         if self.opts.mode.requires_python() {
+            if let Some(message) = unsupported {
+                return Err(StartupError::unsupported_python(message));
+            }
             if let Some(e) = last_python_err {
                 if self.python_hint {
-                    return Err(StartupError::message(format!(
-                        "Command '{}' does not appear to start a Python process for required mode {}: {}",
+                    return Err(StartupError::direct(
+                        format!(
+                            "The spawned command never became the Python runtime required by `--mode {}`.",
+                            self.opts.mode.name()
+                        ),
+                        format!(
+                            "Chronon started `{}`, but startup probing never found a Python runtime suitable for `--mode {}`. {e}",
+                            self.executable,
+                            self.opts.mode.name(),
+                        ),
+                        "Retry with a Python process that stays alive long enough to sample, or use `--mode wall` / `--mode cpu` with `--native` for non-Python targets.",
+                    ));
+                }
+                return Err(StartupError::direct(
+                    format!(
+                        "The spawned command is not a Python process, so `--mode {}` cannot work.",
+                        self.opts.mode.name()
+                    ),
+                    format!(
+                        "`{}` did not expose a Python runtime for `--mode {}`. {e}",
                         self.executable,
                         self.opts.mode.name(),
-                        e
-                    )));
-                }
-                return Err(StartupError::message(format!(
-                    "Command '{}' is not a Python process for required mode {}: {}",
-                    self.executable,
-                    self.opts.mode.name(),
-                    e
-                )));
+                    ),
+                    "Use `--mode wall` or `--mode cpu` with `--native`, or point Chronon at a Python process.",
+                ));
             }
-            return Err(StartupError::message(format!(
-                "Command '{}' does not appear to start a Python process for required mode {}",
-                self.executable,
-                self.opts.mode.name()
-            )));
+            return Err(StartupError::direct(
+                format!(
+                    "The spawned command never became the Python runtime required by `--mode {}`.",
+                    self.opts.mode.name()
+                ),
+                format!(
+                    "Chronon started `{}`, but startup probing never found a Python runtime suitable for `--mode {}`.",
+                    self.executable,
+                    self.opts.mode.name()
+                ),
+                "Retry with a Python process that stays alive long enough to sample, or use `--mode wall` / `--mode cpu` with `--native` for non-Python targets.",
+            ));
         }
         if !self.opts.profiling.native {
-            return Err(StartupError::message(if self.python_hint {
-                format!(
-                    "Command '{}' did not expose Python runtime debug offsets. \
-                     Use --native to profile native processes, or --native-only to skip Python probing.",
-                    self.executable
+            if let Some(message) = unsupported {
+                return Err(StartupError::unsupported_python(message));
+            }
+            return Err(if self.python_hint {
+                StartupError::direct(
+                    "The spawned command did not expose a supported Python runtime.",
+                    format!(
+                        "`{}` never exposed the Python runtime debug offsets Chronon needs for Python stack collection.",
+                        self.executable
+                    ),
+                    "If the command is really non-Python, retry with `--native` or `--native-only`. If it is Python, use a supported runtime or attach to a longer-lived target with `--pid`.",
                 )
             } else {
-                format!(
-                    "Command '{}' is not a Python process. \
-                     Use --native to profile native processes, or --native-only to skip Python detection entirely.",
-                    self.executable
+                let program = program_display_name(self.executable);
+                StartupError::direct(
+                    format!("The spawned program `{program}` is not a Python interpreter."),
+                    format!(
+                        "During Chronon's {} ms startup probe, `{program}` never loaded a Python runtime. It stayed a native process, so there were no Python frames to inspect.",
+                        self.startup_timeout().as_millis(),
+                    ),
+                    "Retry with `--native` to collect native stacks too, or `--native-only` to skip Python detection entirely.",
                 )
-            }));
+            });
         }
         #[cfg(feature = "native")]
         {
-            let timeout_ms = self.startup_timeout.as_millis();
-            if self.python_hint {
-                eprintln!(
-                    "{} Python runtime was not discovered within {timeout_ms}ms. \
-                     Falling back to native-only profiling. \
-                     Try increasing --startup-timeout if profiling a slow-starting Python process.",
-                    "Warning:".yellow().bold()
-                );
-            } else {
-                eprintln!(
-                    "{} Target does not appear to be Python (probed for {timeout_ms}ms). \
-                     Falling back to native-only profiling.",
-                    "Warning:".yellow().bold()
-                );
-            }
+            warn_with(native_fallback_warning(
+                self.executable,
+                self.startup_timeout(),
+                unsupported,
+                self.python_hint,
+                last_python_err.as_deref(),
+            ));
             AnyUnwinder::create_native_only(pid, self.mode).map_err(|e| {
                 StartupError::message(format!("Failed to create native unwinder: {e}"))
             })
@@ -285,6 +489,32 @@ trait StartupEventSource {
     fn resume(&self) -> StartupResult<()>;
 }
 
+struct UntracedStartupAdapter<'a> {
+    child: &'a mut Child,
+    pid: i32,
+}
+
+impl StartupEventSource for UntracedStartupAdapter<'_> {
+    fn pid_raw(&self) -> i32 {
+        self.pid
+    }
+
+    fn poll_event(&mut self) -> StartupResult<StartupEvent> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Ok(StartupEvent::ProcessGone(StartupError::process_gone(
+                exit_status_to_process_exit(status),
+            ))),
+            Ok(None) => Ok(StartupEvent::Idle),
+            Err(err) => Err(StartupError::message(format!(
+                "Failed checking child status during startup: {err}"
+            ))),
+        }
+    }
+
+    fn resume(&self) -> StartupResult<()> {
+        Ok(())
+    }
+}
 struct TracedStartupAdapter {
     session: SpawnTraceSession,
 }
@@ -297,9 +527,9 @@ impl StartupEventSource for TracedStartupAdapter {
     fn poll_event(&mut self) -> StartupResult<StartupEvent> {
         match self.session.poll_event().map_err(map_spawn_trace_error)? {
             SpawnTraceEvent::Exec => Ok(StartupEvent::Exec),
-            SpawnTraceEvent::ProcessGone(message) => Ok(StartupEvent::ProcessGone(
-                StartupError::process_gone(message),
-            )),
+            SpawnTraceEvent::ProcessGone(exit) => {
+                Ok(StartupEvent::ProcessGone(StartupError::process_gone(exit)))
+            }
             SpawnTraceEvent::Idle => Ok(StartupEvent::Idle),
         }
     }
@@ -528,7 +758,7 @@ fn process_has_loaded_libpython(pid: i32) -> bool {
 pub(super) fn run_spawn_startup(
     child: &mut Child,
     context: StartupProbeContext<'_>,
-) -> Result<AnyUnwinder, String> {
+) -> StartupResult<AnyUnwinder> {
     let pid = child.id() as i32;
     tracing::debug!(
         pid,
@@ -570,9 +800,23 @@ pub(super) fn run_spawn_startup(
     }
 }
 
-/// Check if an I/O error indicates the child process is already gone (ECHILD/ESRCH).
-fn is_already_reaped(err: &std::io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(libc::ECHILD | libc::ESRCH))
+/// Run untraced startup probing: poll for Python readiness without ptrace,
+/// relying only on `try_wait` for liveness.
+///
+/// Used when traced startup is disabled (e.g. `--native` on non-Python binaries).
+///
+/// # Errors
+///
+/// Returns an error message if the child exits or the probe times out
+/// without a viable fallback.
+pub(super) fn run_untraced_spawn_startup(
+    child: &mut Child,
+    context: StartupProbeContext<'_>,
+) -> StartupResult<AnyUnwinder> {
+    let pid = child.id() as i32;
+    let deadlines = StartupProbeDeadline::from_deadline(Instant::now() + context.startup_timeout());
+    let mut adapter = UntracedStartupAdapter { child, pid };
+    run_startup_loop(&mut adapter, context, &deadlines)
 }
 
 fn cleanup_failed_spawn_child_with_retries(
@@ -594,7 +838,7 @@ fn cleanup_failed_spawn_child_with_retries(
         }
         // ECHILD: the child was already reaped (e.g. by SpawnTraceSession::poll_event
         // calling waitpid). This is not an error.
-        Err(ref err) if is_already_reaped(err) => {
+        Err(ref err) if is_benign_child_cleanup_error(err) => {
             tracing::debug!(pid, "startup child already reaped before cleanup");
             return Ok(());
         }
@@ -604,7 +848,7 @@ fn cleanup_failed_spawn_child_with_retries(
     let mut cleanup_error = match child.kill() {
         Ok(()) => None,
         // ESRCH: process is already gone, not an error.
-        Err(ref err) if is_already_reaped(err) => {
+        Err(ref err) if is_benign_child_cleanup_error(err) => {
             tracing::debug!(pid, "startup child already gone when attempting kill");
             return Ok(());
         }
@@ -615,6 +859,7 @@ fn cleanup_failed_spawn_child_with_retries(
         match child.try_wait() {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => std::thread::sleep(retry_interval),
+            Err(err) if is_benign_child_cleanup_error(&err) => return Ok(()),
             Err(err) => {
                 let wait_err = format!("failed waiting for killed child: {err}");
                 cleanup_error = Some(match cleanup_error {
@@ -662,7 +907,15 @@ fn cleanup_failed_spawn_startup_child(
     child: &mut Child,
     pid: i32,
     err: StartupError,
-) -> Result<AnyUnwinder, String> {
+) -> StartupResult<AnyUnwinder> {
+    if matches!(err, StartupError::ProcessGone(_)) {
+        tracing::debug!(
+            pid,
+            "spawn startup already observed target exit; skipping redundant child cleanup"
+        );
+        return Err(err);
+    }
+
     tracing::debug!(pid, error = %err, "spawn startup probing failed; cleaning up child");
     match cleanup_failed_spawn_child_with_retries(
         child,
@@ -671,13 +924,18 @@ fn cleanup_failed_spawn_startup_child(
     ) {
         Ok(()) => {
             tracing::debug!(pid, "failed startup child cleanup completed");
-            Err(err.to_string())
+            Err(err)
         }
         Err(cleanup_err) => {
             tracing::debug!(pid, cleanup_error = %cleanup_err, "failed startup child cleanup also failed");
-            Err(err.with_cleanup(cleanup_err).to_string())
+            Err(err.with_cleanup(cleanup_err))
         }
     }
+}
+
+fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound)
+        || matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ECHILD))
 }
 
 #[cfg(test)]
@@ -688,7 +946,7 @@ mod tests {
     /// Mock event for test scenarios. Converted to `StartupEvent` on dequeue.
     enum MockEvent {
         Exec,
-        ProcessGone(&'static str),
+        ProcessGone(ProcessExit),
     }
 
     /// Mock event source driven by scheduled events at specific time offsets.
@@ -714,9 +972,9 @@ mod tests {
         }
 
         /// Schedule a process-gone event at a specific time offset.
-        fn with_exit_at(mut self, offset: Duration, msg: &'static str) -> Self {
+        fn with_exit_at(mut self, offset: Duration, exit: ProcessExit) -> Self {
             self.scheduled
-                .push_back((offset, MockEvent::ProcessGone(msg)));
+                .push_back((offset, MockEvent::ProcessGone(exit)));
             self
         }
     }
@@ -735,8 +993,8 @@ mod tests {
                     let (_, event) = self.scheduled.pop_front().unwrap();
                     return match event {
                         MockEvent::Exec => Ok(StartupEvent::Exec),
-                        MockEvent::ProcessGone(msg) => {
-                            Ok(StartupEvent::ProcessGone(StartupError::process_gone(msg)))
+                        MockEvent::ProcessGone(exit) => {
+                            Ok(StartupEvent::ProcessGone(StartupError::process_gone(exit)))
                         }
                     };
                 }
@@ -748,6 +1006,44 @@ mod tests {
         fn resume(&self) -> StartupResult<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn benign_child_cleanup_errors_are_suppressed() {
+        assert!(is_benign_child_cleanup_error(
+            &std::io::Error::from_raw_os_error(libc::ESRCH,)
+        ));
+        assert!(is_benign_child_cleanup_error(
+            &std::io::Error::from_raw_os_error(libc::ECHILD,)
+        ));
+        assert!(is_benign_child_cleanup_error(&std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "child already exited",
+        )));
+    }
+
+    #[test]
+    fn unrelated_child_cleanup_errors_are_kept() {
+        assert!(!is_benign_child_cleanup_error(&std::io::Error::other(
+            "unexpected cleanup failure",
+        )));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn non_python_native_fallback_warning_mentions_probe_result() {
+        let rendered = native_fallback_warning(
+            "/usr/bin/sleep",
+            Duration::from_millis(500),
+            None,
+            false,
+            None,
+        )
+        .render();
+
+        assert!(rendered.contains("The spawned program `sleep` is not a Python interpreter."));
+        assert!(rendered.contains("500 ms startup probe"));
+        assert!(rendered.contains("never loaded a Python runtime"));
     }
 
     #[test]
@@ -785,15 +1081,27 @@ mod tests {
     #[test]
     fn process_exits_returns_error() {
         let mut source =
-            MockEventSource::empty().with_exit_at(Duration::from_millis(10), "exited 0");
+            MockEventSource::empty().with_exit_at(Duration::from_millis(10), ProcessExit::Exited(0));
         let deadlines = StartupProbeDeadline::new(Duration::from_millis(500));
 
         let result =
             run_startup_loop_core(&mut source, Duration::from_millis(1), &deadlines, |_pid| {
                 false
             });
+        assert_eq!(
+            result.unwrap_err(),
+            StartupError::process_gone(ProcessExit::Exited(0))
+        );
+    }
 
-        assert_eq!(result.unwrap_err(), StartupError::process_gone("exited 0"));
+    #[test]
+    fn success_exit_produces_fast_finish_diagnostic() {
+        let rendered = StartupError::process_gone(ProcessExit::Exited(0))
+            .into_diagnostic("python -m test test_tokenize", "python")
+            .render();
+
+        assert!(rendered.contains("finished before Chronon could collect its first sample"));
+        assert!(rendered.contains("exited successfully"));
     }
 
     #[test]

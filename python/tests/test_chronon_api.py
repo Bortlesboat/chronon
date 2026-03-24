@@ -239,7 +239,9 @@ class TestProfiler:
         if sys.platform != "linux":
             pytest.skip("Linux-specific ptrace permission test")
 
-        with pytest.raises(PermissionError, match="cannot ptrace own process"):
+        with pytest.raises(
+            PermissionError, match="blocked ptrace on the process's own PID"
+        ):
             Profiler(os.getpid(), native=True)
 
     def test_profiler_invalid_pid(self) -> None:
@@ -247,7 +249,7 @@ class TestProfiler:
         # GIVEN
         # WHEN/THEN
 
-        with pytest.raises(RuntimeError, match="Failed to attach to process"):
+        with pytest.raises(RuntimeError, match="failed to attach to target process"):
             Profiler(999999999)
 
     def test_profiler_non_python_pid(self) -> None:

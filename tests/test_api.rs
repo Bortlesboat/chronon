@@ -521,7 +521,10 @@ mod error_api {
         let not_python_err = SamplerError::NotPython;
         let permission_err = SamplerError::PermissionDenied("test permission".to_string());
         let attach_err = SamplerError::Attach("test attach".to_string());
-        let sample_err = SamplerError::Sample("test sample".to_string());
+        let sample_err = SamplerError::Sample {
+            message: "test sample".to_string(),
+            kind: None,
+        };
 
         // WHEN
         let not_python_display = format!("{not_python_err}");

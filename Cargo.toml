@@ -36,6 +36,7 @@ path = "src/main.rs"
 [dependencies]
 # Workspace crates
 chronon-process = { path = "chronon-process" }
+chronon-python-engine = { path = "chronon-python-engine" }
 chronon-suspend = { path = "chronon-suspend" }
 chronon-unwind = { path = "chronon-unwind" }
 chronon-formats = { path = "chronon-formats" }
@@ -58,6 +59,7 @@ ctrlc = "3.4"
 bytemuck = { version = "1.14", features = ["derive"] }
 rustc-hash = "2.1"
 memchr = "2.7"
+miette = { version = "7", default-features = false, features = ["fancy-no-backtrace"] }
 
 # Binary format compression
 zstd = { version = "0.13", optional = true }

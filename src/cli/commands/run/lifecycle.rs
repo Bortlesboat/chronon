@@ -10,13 +10,12 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use colored::Colorize;
-
 use chronon_process::state::{
     process_exists, process_image_changed, process_image_identity, ProcessImageIdentity,
 };
+use colored::Colorize;
 
-use crate::cli::output::symbols;
+use crate::cli::output::{fatal_with, symbols, warn_with, CliDiagnostic};
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::cli::ProfileMode;
 use crate::subprocess_tracker;
@@ -53,9 +52,9 @@ impl Drop for TrackerGuard {
         match handle.join() {
             Ok(children) => subprocess_tracker::wait_for_children(children),
             Err(_) => {
-                eprintln!(
-                    "{} Subprocess tracker thread panicked",
-                    "Warning:".yellow().bold()
+                warn_with(
+                    CliDiagnostic::warning("The subprocess tracker thread panicked.")
+                        .fix("Child processes may have continued running without being profiled."),
                 );
             }
         }
@@ -103,10 +102,10 @@ pub(super) fn start_subprocess_tracker(
     match subprocess_tracker::spawn_tracker(pid, running, shutdown_rx, sub_config) {
         Ok(handle) => Some(TrackerGuard::new(handle, shutdown_tx)),
         Err(err) => {
-            eprintln!(
-                "{} Failed to start subprocess tracker thread: {}",
-                "Warning:".yellow().bold(),
-                err
+            warn_with(
+                CliDiagnostic::warning("Chronon could not start subprocess tracking.")
+                    .cause(err.to_string())
+                    .fix("Profiling will continue for the main process only."),
             );
             None
         }
@@ -131,12 +130,17 @@ pub(super) fn check_early_exit(child: &mut Child, context: &str) {
 
     let status = child.try_wait().ok().flatten();
     reap_child(child);
-    match status {
-        Some(status) => {
-            crate::cli::output::fatal(format!("Process exited {context} with status: {status}"))
-        }
-        None => crate::cli::output::fatal(format!("Process exited {context}")),
-    }
+    let cause = match status {
+        Some(status) => format!("The process exited {context} with status {status}."),
+        None => format!("The process exited {context}."),
+    };
+    fatal_with(
+        CliDiagnostic::error("The spawned process exited before profiling could start.")
+            .cause(cause)
+            .fix(
+                "Run a longer-lived command, or attach to an already-running process with `--pid`.",
+            ),
+    )
 }
 
 /// Verify that the unwinder supports exception detection when the profiling
@@ -149,11 +153,13 @@ pub(super) fn check_early_exit(child: &mut Child, context: &str) {
 pub(super) fn ensure_exception_detection_supported(
     mode: &ProfileMode,
     unwinder: &InitializedAnyUnwinder,
-) -> Result<(), String> {
+) -> Result<(), CliDiagnostic> {
     if mode.requires_exception_detection() && !unwinder.supports_exception_detection() {
-        return Err("Exception profiling mode requires Python 3.15 or later.\n\
-             The target process does not support exception detection."
-            .to_string());
+        return Err(
+            CliDiagnostic::error("Exception profiling requires Python 3.15 or later.")
+                .detail("The target process does not expose the runtime support Chronon needs to detect active exceptions.")
+                .fix("Use `--mode wall`, `--mode cpu`, or `--mode gil`, or profile a Python 3.15+ process."),
+        );
     }
 
     Ok(())

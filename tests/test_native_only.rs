@@ -898,7 +898,9 @@ mod mode_rejection {
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
         assert!(
-            stderr.contains("not a python") || stderr.contains("requires a python"),
+            stderr.contains("not a python")
+                || stderr.contains("not python")
+                || stderr.contains("requires a python"),
             "Should explain that gil mode requires Python, got: {stderr}"
         );
     }
@@ -923,7 +925,9 @@ mod mode_rejection {
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
         assert!(
-            stderr.contains("not a python") || stderr.contains("requires a python"),
+            stderr.contains("not a python")
+                || stderr.contains("not python")
+                || stderr.contains("requires a python"),
             "Should explain that exception mode requires Python, got: {stderr}"
         );
     }

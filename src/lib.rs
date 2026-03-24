@@ -267,6 +267,7 @@
 //! }
 //! ```
 pub mod api;
+pub mod error_messages;
 pub use chronon_process::children;
 
 pub use api::{

@@ -13,7 +13,7 @@ use colored::Colorize;
 
 use chronon_formats::collectors::Collector;
 
-use crate::cli::output::symbols;
+use crate::cli::output::{symbols, warn_with, CliDiagnostic};
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::control::{self, ControlChannel, ControlCommand};
 
@@ -200,12 +200,18 @@ fn handle_control_command(
                 snap_path
             );
             if let Err(err) = collector.snapshot(&snap_path) {
-                eprintln!("{} Snapshot failed: {err}", "Warning:".yellow().bold());
+                warn_with(
+                    CliDiagnostic::warning("Chronon couldn't write the requested snapshot.")
+                        .cause(err.to_string())
+                        .fix("Check the snapshot output path and ensure Chronon can write to it."),
+                );
                 ctl.respond_err(cmd, &err.to_string());
             } else if !std::path::Path::new(&snap_path).exists() {
-                eprintln!(
-                    "{} Snapshot skipped: no samples collected yet",
-                    "Warning:".yellow().bold()
+                warn_with(
+                    CliDiagnostic::warning(
+                        "Chronon skipped the snapshot because no samples have been collected yet.",
+                    )
+                    .fix("Wait for the profiler to gather data, then request another snapshot."),
                 );
                 *snapshot_seq -= 1;
                 ctl.respond_err(cmd, "no samples collected yet");

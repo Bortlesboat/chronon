@@ -89,7 +89,7 @@ class TestEdgeCases:
 
                 # THEN
 
-                with pytest.raises(RuntimeError, match="Failed to attach to process"):
+                with pytest.raises(RuntimeError, match="failed to attach to target process"):
                     Profiler(proc.pid)
 
             finally:

@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 const LIVE_SAMPLE_RETRIES: u32 = 3;
 const LIVE_SAMPLE_RETRY_DELAY: Duration = Duration::from_millis(2);
-const NATIVE_MERGE_ALIGNMENT_ERROR: &str = "Native/Python stack merge alignment failed";
 
 #[inline]
 fn parse_duration(value: f64, allow_zero: bool, error_message: &'static str) -> PyResult<Duration> {
@@ -77,10 +76,7 @@ fn validate_pid(pid: i32) -> PyResult<()> {
 
 #[inline]
 fn is_retryable_live_sample_error(err: &chronon::api::Error) -> bool {
-    matches!(
-        err,
-        chronon::api::Error::Sample(msg) if msg.contains(NATIVE_MERGE_ALIGNMENT_ERROR)
-    )
+    err.is_retryable_live_sample_failure()
 }
 
 #[pymethods]
@@ -172,14 +168,19 @@ mod tests {
 
     #[test]
     fn native_merge_alignment_failures_are_retryable() {
-        let err =
-            chronon::api::Error::Sample("Native/Python stack merge alignment failed".to_string());
+        let err = chronon::api::Error::Sample {
+            message: "Native/Python stack merge alignment failed".to_string(),
+            kind: Some(chronon::api::SampleFailureKind::NativePythonMergeAlignment),
+        };
         assert!(is_retryable_live_sample_error(&err));
     }
 
     #[test]
     fn unrelated_sample_failures_are_not_retryable() {
-        let err = chronon::api::Error::Sample("thread list corrupted".to_string());
+        let err = chronon::api::Error::Sample {
+            message: "thread list corrupted".to_string(),
+            kind: None,
+        };
         assert!(!is_retryable_live_sample_error(&err));
     }
 

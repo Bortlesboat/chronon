@@ -3,7 +3,9 @@
 //! Uses ptrace to observe exec events in a spawned child during startup.
 //! The session detaches cleanly on drop, forcing a stop first when needed.
 
-use super::{is_benign_detach_error, Result, SpawnTraceConfig, SpawnTraceError, SpawnTraceEvent};
+use super::{
+    is_benign_detach_error, ProcessExit, Result, SpawnTraceConfig, SpawnTraceError, SpawnTraceEvent,
+};
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
@@ -84,15 +86,12 @@ impl SpawnTraceSessionImpl {
                     code,
                     "linux startup observed process exit"
                 );
-                Ok(SpawnTraceEvent::ProcessGone(format!(
-                    "Process exited during startup with code {code}"
-                )))
+                Ok(SpawnTraceEvent::ProcessGone(ProcessExit::Exited(code)))
             }
             Ok(WaitStatus::Signaled(_, sig, _)) => {
                 tracing::debug!(pid = self.pid.as_raw(), signal = ?sig, "linux startup observed signal exit");
-                Ok(SpawnTraceEvent::ProcessGone(format!(
-                    "Process exited during startup with signal {:?}",
-                    sig
+                Ok(SpawnTraceEvent::ProcessGone(ProcessExit::Signaled(
+                    sig as i32,
                 )))
             }
             Ok(WaitStatus::Stopped(_, signal)) => {

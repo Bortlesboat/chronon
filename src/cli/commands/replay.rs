@@ -9,13 +9,15 @@ use std::time::Instant;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader, StatusFlags};
+use chronon_formats::collectors::binary_format::{
+    Error as BinaryProfileError, LendingIterator, ProfileReader, StatusFlags,
+};
 use chronon_formats::collectors::Collector;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, LocationInfo};
 
 use crate::cli::collector_factory;
-use crate::cli::output::{fatal, fatal_error, symbols, warn};
+use crate::cli::output::{fatal_with, symbols, warn_with, CliDiagnostic};
 use crate::cli::ReplayOutputFormat;
 
 pub fn run(
@@ -29,7 +31,7 @@ pub fn run(
         .as_output_format();
 
     let reader = ProfileReader::open(&input)
-        .unwrap_or_else(|e| fatal_error("Failed to open binary profile", e));
+        .unwrap_or_else(|e| fatal_with(replay_open_diagnostic(&input, e)));
 
     print_metadata(&input, &reader);
 
@@ -45,7 +47,7 @@ pub fn run(
     let python_version = reader.python_version().into();
     let opcode_plan = collector_factory::plan_opcode_labels(format, python_version, opcodes);
     if let Some(message) = opcode_plan.warning.as_deref() {
-        warn(message);
+        warn_with(CliDiagnostic::warning(message));
     }
 
     let mut collector = match collector_factory::build_replay_collector(
@@ -56,14 +58,25 @@ pub fn run(
         opcode_plan.labels,
     ) {
         Ok(collector) => collector,
-        Err(err) => fatal(err),
+        Err(err) => fatal_with(
+            CliDiagnostic::error("Chronon couldn't create the requested replay output collector.")
+                .cause(err)
+                .fix("Check the requested format and output path, then retry."),
+        ),
     };
 
     let frame_table = build_frame_table(&reader);
 
     let start = Instant::now();
-    replay_with_collector(&reader, &frame_table, collector.as_mut())
-        .unwrap_or_else(|e| fatal(format!("Replay failed: {e}")));
+    replay_with_collector(&reader, &frame_table, collector.as_mut()).unwrap_or_else(|e| {
+        fatal_with(
+            CliDiagnostic::error(
+                "Chronon couldn't replay the profile into the requested output format.",
+            )
+            .cause(e)
+            .fix("The profile may be truncated or incompatible with the selected output format."),
+        )
+    });
 
     let spinner = ProgressBar::with_draw_target(None, ProgressDrawTarget::stdout());
     spinner.set_style(
@@ -76,7 +89,13 @@ pub fn run(
 
     collector
         .finish(output)
-        .unwrap_or_else(|e| fatal_error("Failed to write replay output", e));
+        .unwrap_or_else(|e| {
+            fatal_with(
+                CliDiagnostic::error("Chronon couldn't write the replay output.")
+                    .cause(e.to_string())
+                    .fix("Check the destination path and make sure Chronon can create or overwrite the file."),
+            )
+        });
 
     spinner.finish_and_clear();
 
@@ -191,6 +210,41 @@ fn sample_to_frame_list(frame_table: &[FrameInfo], frame_indices: &[u32]) -> Fra
         })
         .collect();
     FrameList::owned(frames)
+}
+
+fn replay_open_diagnostic(input: &str, err: BinaryProfileError) -> CliDiagnostic {
+    match err {
+        BinaryProfileError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+            CliDiagnostic::error("Chronon couldn't open the binary profile for replay.")
+                .cause(io_err.to_string())
+                .fix("Check that the input path exists and points to a valid `.bin` or `.chronon` profile.")
+        }
+        BinaryProfileError::Io(ref io_err)
+            if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+        {
+            CliDiagnostic::error("The replay input is truncated or is not a Chronon binary profile.")
+                .detail(format!("`{input}` ended before Chronon could read a complete profile."))
+                .fix("Retry with a complete `.bin` or `.chronon` file produced by Chronon.")
+        }
+        BinaryProfileError::UnexpectedEof => {
+            CliDiagnostic::error("The replay input is truncated or is not a Chronon binary profile.")
+                .detail(format!("`{input}` ended before Chronon could read a complete profile."))
+                .fix("Retry with a complete `.bin` or `.chronon` file produced by Chronon.")
+        }
+        err @ BinaryProfileError::InvalidMagic { .. } => {
+            CliDiagnostic::error("The replay input is not a Chronon binary profile.")
+                .cause(err.to_string())
+                .fix("Retry with a `.bin` or `.chronon` file produced by Chronon.")
+        }
+        err @ BinaryProfileError::UnsupportedVersion { .. } => {
+            CliDiagnostic::error("The replay input uses a profile format this build of Chronon cannot read.")
+                .cause(err.to_string())
+                .fix("Use a newer Chronon build, or replay the file with the Chronon version that created it.")
+        }
+        other => CliDiagnostic::error("Chronon couldn't read the binary profile for replay.")
+            .cause(other.to_string())
+            .fix("The file may be truncated, corrupted, or incompatible with this Chronon build."),
+    }
 }
 
 fn statusflags_to_threadstatus(flags: StatusFlags) -> ThreadStatus {

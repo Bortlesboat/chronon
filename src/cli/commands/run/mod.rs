@@ -7,9 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use colored::Colorize;
-
-use crate::cli::output::fatal;
+use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
 use crate::cli::{OutputFormat, ProfileMode};
 
 mod attach;
@@ -32,27 +30,44 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
     if matches!(config.format, OutputFormat::Gecko)
         && !matches!(config.opts.mode, ProfileMode::Wall)
     {
-        fatal(
-            "--format gecko is incompatible with --mode. \
-             Gecko output currently captures with --mode all; \
-             remove --mode or use a different format."
-                .to_string(),
+        fatal_with(
+            CliDiagnostic::error(
+                "`--format gecko` is incompatible with an explicit non-wall `--mode`.",
+            )
+            .detail(
+                "Gecko output needs full thread-state data, so Chronon captures it internally with `--mode all`.",
+            )
+            .fix("Remove `--mode`, or choose a different output format if you need CPU/GIL/exception filtering."),
         );
     }
 
     let target_rate = match config::parse_rate(&config.rate_str) {
         Ok(rate) => rate,
-        Err(err) => fatal(err),
+        Err(err) => {
+            fatal_with(
+                CliDiagnostic::error("Chronon couldn't parse the requested sample rate.")
+                    .cause(err)
+                    .fix("Use values like `100`, `1000`, `10k`, `100khz`, or `max`."),
+            );
+        }
     };
 
     config::warn_high_overhead_config(target_rate, &config.opts);
 
     if pid.is_none() && command.is_empty() {
-        fatal("Either --pid or a command to run must be specified".to_string());
+        fatal_with(
+            CliDiagnostic::error("`chronon run` needs exactly one target to profile.")
+                .detail("You did not provide `--pid <PID>` or a command after `--`.")
+                .fix("Pass `--pid <PID>` to attach to a running process, or `chronon run -- <command>` to launch one."),
+        );
     }
 
     if pid.is_some() && !command.is_empty() {
-        fatal("Cannot specify both --pid and a command".to_string());
+        fatal_with(
+            CliDiagnostic::error("`chronon run` cannot take both `--pid` and a command.")
+                .detail("Attach mode and spawn mode are mutually exclusive.")
+                .fix("Choose one target style: either `--pid <PID>` or a command after `--`."),
+        );
     }
 
     let running = Arc::new(AtomicBool::new(true));
@@ -60,10 +75,10 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
         let running = running.clone();
         move || running.store(false, Ordering::SeqCst)
     }) {
-        eprintln!(
-            "{} Failed to set Ctrl-C handler: {}",
-            "Warning:".yellow().bold(),
-            err
+        warn_with(
+            CliDiagnostic::warning("Chronon could not install its Ctrl-C handler.")
+                .cause(err.to_string())
+                .fix("You can still stop profiling by terminating the process directly."),
         );
     }
 

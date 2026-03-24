@@ -2,8 +2,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use colored::Colorize;
-
+use crate::cli::output::{warn_with, CliDiagnostic};
 use crate::cli::{OutputFormat, ProfileMode};
 use chronon::UnwinderConfig;
 
@@ -108,28 +107,27 @@ pub(super) fn warn_high_overhead_config(target_rate: u64, opts: &RunOptions) {
         format_rate(target_rate)
     };
 
-    if opts.profiling.native && opts.profiling.blocking {
-        eprintln!(
-            "{} Using --native --blocking at {} sample rate may cause ~75% slowdown on target process.",
-            "Warning:".yellow().bold(),
-            rate_desc
-        );
-        eprintln!("         Consider using -r 50k or lower to reduce overhead.\n");
+    let (flags, overhead_pct, safe_rate) = if opts.profiling.native && opts.profiling.blocking {
+        ("`--native --blocking`", 75, "50k")
     } else if opts.profiling.blocking {
-        eprintln!(
-            "{} Using --blocking at {} sample rate may cause ~90% slowdown on target process.",
-            "Warning:".yellow().bold(),
-            rate_desc
-        );
-        eprintln!("         Consider using -r 100k or lower to reduce overhead.\n");
+        ("`--blocking`", 90, "100k")
     } else if opts.profiling.native {
-        eprintln!(
-            "{} Using --native at {} sample rate may cause ~75% slowdown on target process.",
-            "Warning:".yellow().bold(),
-            rate_desc
-        );
-        eprintln!("         Consider using -r 100k or lower to reduce overhead.\n");
-    }
+        ("`--native`", 75, "100k")
+    } else {
+        return;
+    };
+
+    warn_with(
+        CliDiagnostic::warning(
+            "This profiling configuration may cause substantial slowdown in the target process.",
+        )
+        .detail(format!(
+            "{flags} at {rate_desc} can impose roughly {overhead_pct}% overhead."
+        ))
+        .fix(format!(
+            "Reduce the rate to `-r {safe_rate}` or lower if you need less disruption."
+        )),
+    );
 }
 
 /// Resolve a command name to its full path using `$PATH`.

@@ -1,5 +1,6 @@
+use crate::error::{classify_sampler_err, SamplerErrorKind};
 use crate::thread_flags::{py_bool, ThreadFlags};
-use pyo3::exceptions::{PyPermissionError, PyRuntimeError};
+use pyo3::exceptions::{PyPermissionError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::fmt;
 use std::path::PathBuf;
@@ -14,21 +15,24 @@ use std::thread::JoinHandle;
 #[derive(Debug, Clone)]
 pub(crate) enum SamplingError {
     PermissionDenied(String),
+    NotPython(String),
     Other(String),
 }
 
 impl SamplingError {
     pub(crate) fn from_api(err: chronon::api::Error) -> Self {
-        if err.is_permission_denied() {
-            SamplingError::PermissionDenied(err.to_string())
-        } else {
-            SamplingError::Other(err.to_string())
+        let (kind, message) = classify_sampler_err(&err);
+        match kind {
+            SamplerErrorKind::PermissionDenied => SamplingError::PermissionDenied(message),
+            SamplerErrorKind::NotPython => SamplingError::NotPython(message),
+            SamplerErrorKind::Runtime => SamplingError::Other(message),
         }
     }
 
     pub(crate) fn into_pyerr(self) -> PyErr {
         match self {
             SamplingError::PermissionDenied(msg) => PyPermissionError::new_err(msg),
+            SamplingError::NotPython(msg) => PyValueError::new_err(msg),
             SamplingError::Other(msg) => PyRuntimeError::new_err(msg),
         }
     }
@@ -37,7 +41,26 @@ impl SamplingError {
 impl fmt::Display for SamplingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SamplingError::PermissionDenied(msg) | SamplingError::Other(msg) => f.write_str(msg),
+            SamplingError::PermissionDenied(msg)
+            | SamplingError::NotPython(msg)
+            | SamplingError::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SamplingError;
+
+    #[test]
+    fn from_api_preserves_not_python_as_distinct_variant() {
+        let err = SamplingError::from_api(chronon::api::Error::NotPython);
+
+        match err {
+            SamplingError::NotPython(message) => {
+                assert!(message.contains("not a Python interpreter"));
+            }
+            other => panic!("expected NotPython, got {other:?}"),
         }
     }
 }

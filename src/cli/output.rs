@@ -1,7 +1,17 @@
 //! Output helpers for CLI commands.
 
-use chronon::{NativeThreadId, ThreadStatus};
+use chronon::error_messages::{
+    permission_guidance, program_display_name, summarize_permission_detail,
+};
+use chronon::{Error as ChrononError, NativeThreadId, ThreadStatus};
+use chronon_process::state::{process_exists, process_image_identity};
+use chronon_python_engine::runtime::{detect_live_python_version, DetectedPythonVersion};
 use colored::Colorize;
+use miette::{Diagnostic, GraphicalReportHandler, GraphicalTheme, Severity};
+use std::error::Error;
+use std::fmt;
+use std::io::IsTerminal;
+use std::io::Write;
 use std::process;
 
 pub mod symbols {
@@ -13,23 +23,404 @@ pub mod symbols {
     pub const WARNING: &str = "⚠";
 }
 
-pub fn fatal_error(message: &str, error: impl std::fmt::Display) -> ! {
-    eprintln!(
-        "{} {}: {}",
-        "Error:".red().bold(),
-        message,
-        error.to_string().yellow()
-    );
+/// Contributor rule for user-facing diagnostics:
+/// lead with the concrete problem, then include only the most useful cause,
+/// note, and fix lines. Avoid stacking vague wrappers like "failed to fail".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliDiagnostic {
+    severity: Severity,
+    summary: String,
+    related: Vec<RelatedDiagnostic>,
+    help: Option<String>,
+}
+
+impl CliDiagnostic {
+    fn new(severity: Severity, summary: impl Into<String>) -> Self {
+        Self {
+            severity,
+            summary: summary.into(),
+            related: Vec::new(),
+            help: None,
+        }
+    }
+
+    pub fn error(summary: impl Into<String>) -> Self {
+        Self::new(Severity::Error, summary)
+    }
+
+    pub fn warning(summary: impl Into<String>) -> Self {
+        Self::new(Severity::Warning, summary)
+    }
+
+    fn related(mut self, severity: Severity, message: impl Into<String>) -> Self {
+        push_related_if_present(&mut self.related, message.into(), severity);
+        self
+    }
+
+    pub fn cause(self, cause: impl Into<String>) -> Self {
+        self.related(Severity::Advice, cause)
+    }
+
+    pub fn detail(self, detail: impl Into<String>) -> Self {
+        self.related(Severity::Advice, detail)
+    }
+
+    pub fn note(self, note: impl Into<String>) -> Self {
+        self.related(Severity::Advice, note)
+    }
+
+    pub fn fix(mut self, fix: impl Into<String>) -> Self {
+        set_if_present(&mut self.help, fix.into());
+        self
+    }
+
+    pub fn render(&self) -> String {
+        let mut rendered = String::new();
+        report_handler()
+            .render_report(&mut rendered, self)
+            .expect("rendering diagnostic should succeed");
+        let trimmed_len = rendered.trim_end().len();
+        rendered.truncate(trimmed_len);
+        rendered
+    }
+}
+
+impl fmt::Display for CliDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+
+impl Error for CliDiagnostic {}
+
+impl Diagnostic for CliDiagnostic {
+    fn severity(&self) -> Option<Severity> {
+        Some(self.severity)
+    }
+
+    fn help<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
+        self.help
+            .as_ref()
+            .map(|h| Box::new(h) as Box<dyn fmt::Display>)
+    }
+
+    fn related<'a>(&'a self) -> Option<Box<dyn Iterator<Item = &'a dyn Diagnostic> + 'a>> {
+        if self.related.is_empty() {
+            None
+        } else {
+            Some(Box::new(
+                self.related.iter().map(|item| item as &dyn Diagnostic),
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RelatedDiagnostic {
+    severity: Severity,
+    message: String,
+}
+
+impl fmt::Display for RelatedDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for RelatedDiagnostic {}
+
+impl Diagnostic for RelatedDiagnostic {
+    fn severity(&self) -> Option<Severity> {
+        Some(self.severity)
+    }
+}
+
+fn report_handler() -> &'static GraphicalReportHandler {
+    use std::sync::OnceLock;
+    static HANDLER: OnceLock<GraphicalReportHandler> = OnceLock::new();
+    HANDLER.get_or_init(|| {
+        let width = std::env::var("COLUMNS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .map(|value| value.clamp(72, 110))
+            .unwrap_or(92);
+
+        let mut theme = if std::io::stderr().is_terminal() {
+            GraphicalTheme::unicode()
+        } else {
+            GraphicalTheme::unicode_nocolor()
+        };
+        theme.characters.advice = "•".to_string();
+
+        GraphicalReportHandler::new_themed(theme)
+            .with_width(width)
+            .without_cause_chain()
+            .with_show_related_as_nested(true)
+    })
+}
+
+fn push_related_if_present(lines: &mut Vec<RelatedDiagnostic>, value: String, severity: Severity) {
+    let trimmed = value.trim();
+    if !trimmed.is_empty()
+        && !lines
+            .iter()
+            .any(|line| line.severity == severity && line.message == trimmed)
+    {
+        lines.push(RelatedDiagnostic {
+            severity,
+            message: trimmed.to_string(),
+        });
+    }
+}
+
+fn set_if_present(slot: &mut Option<String>, value: String) {
+    let trimmed = value.trim();
+    if !trimmed.is_empty() {
+        *slot = Some(trimmed.to_string());
+    }
+}
+
+fn emit_diagnostic(message: &CliDiagnostic) {
+    let _ = std::io::stdout().flush();
+    eprintln!("{}", message.render());
+}
+
+pub fn fatal_with(message: CliDiagnostic) -> ! {
+    emit_diagnostic(&message);
     process::exit(1);
 }
 
-pub fn fatal(message: impl std::fmt::Display) -> ! {
-    eprintln!("{} {}", "Error:".red().bold(), message.to_string().yellow());
-    process::exit(1);
+pub fn warn_with(message: CliDiagnostic) {
+    emit_diagnostic(&message);
 }
 
-pub fn warn(message: &str) {
-    eprintln!("{} {}", "Warning:".yellow().bold(), message);
+pub fn ensure_process_exists(pid: i32) {
+    if !process_exists(pid) {
+        fatal_with(
+            CliDiagnostic::error(format!("Process {pid} does not exist."))
+                .detail("Chronon could not find a live process with that PID.")
+                .fix("Check the PID and retry while the target is still running."),
+        );
+    }
+}
+
+#[cfg(not(feature = "native"))]
+pub fn native_feature_required_diagnostic() -> CliDiagnostic {
+    CliDiagnostic::error("`--native-only` is not available in this build of Chronon.")
+        .detail("The binary was compiled without the `native` feature.")
+        .fix("Rebuild Chronon with default features or `--features native`.")
+}
+
+pub fn add_permission_guidance(mut message: CliDiagnostic) -> CliDiagnostic {
+    let guidance = permission_guidance();
+    message = message.detail(guidance.context);
+    for detail in guidance.details {
+        message = message.note(*detail);
+    }
+    message.fix(guidance.help)
+}
+
+/// Walk the error chain once, collecting both the permission detail string
+/// and any `WithContext` breadcrumbs in a single pass.
+struct PermissionChainInfo {
+    detail: String,
+    contexts: Vec<String>,
+}
+
+fn walk_permission_chain(err: &ChrononError) -> PermissionChainInfo {
+    // Pre-compute the OS error detail if available; the chain walk below
+    // still collects contexts regardless.
+    let os_detail = err.os_error_code().map(|code| {
+        let os_error = std::io::Error::from_raw_os_error(code);
+        format!("The kernel rejected Chronon's attempt to read the target process ({os_error}).")
+    });
+
+    // Single walk: collect contexts and (when needed) look for PermissionDenied.
+    let mut contexts = Vec::new();
+    let mut permission_detail: Option<String> = None;
+    let mut current: Option<&(dyn Error + 'static)> = Some(err);
+
+    while let Some(source) = current {
+        if let Some(chronon_err) = source.downcast_ref::<ChrononError>() {
+            match chronon_err {
+                ChrononError::WithContext { context, .. } => {
+                    let trimmed = context.trim().trim_end_matches('.');
+                    if !trimmed.is_empty() {
+                        contexts.push(trimmed.to_string());
+                    }
+                }
+                ChrononError::PermissionDenied(detail)
+                    if os_detail.is_none() && permission_detail.is_none() =>
+                {
+                    let detail = summarize_permission_detail(detail);
+                    if !detail.is_empty() {
+                        permission_detail = Some(format!(
+                            "The operating system denied Chronon's request to inspect the target process ({detail})."
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        current = source.source();
+    }
+
+    let detail = os_detail.or(permission_detail).unwrap_or_else(|| {
+        format!(
+            "Underlying error: {}.",
+            summarize_permission_detail(&err.to_string()).trim_end_matches('.')
+        )
+    });
+
+    PermissionChainInfo { detail, contexts }
+}
+
+fn format_permission_context_line(context: &str, is_last: bool) -> String {
+    let prefix = if is_last {
+        "Immediate failure point"
+    } else {
+        "Operation stage"
+    };
+    format!("{prefix}: {context}.")
+}
+
+#[cfg(target_os = "linux")]
+fn yama_ptrace_scope_note() -> Option<String> {
+    let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()?
+        .trim()
+        .parse::<u8>()
+        .ok()?;
+
+    match scope {
+        1 => Some(
+            "This machine has `/proc/sys/kernel/yama/ptrace_scope = 1`, so same-user attaches are limited to child processes unless Chronon runs with elevated privileges."
+                .to_string(),
+        ),
+        2 => Some(
+            "This machine has `/proc/sys/kernel/yama/ptrace_scope = 2`, so only privileged processes may trace other processes."
+                .to_string(),
+        ),
+        3 => Some(
+            "This machine has `/proc/sys/kernel/yama/ptrace_scope = 3`, which disables ptrace attaches until the setting is lowered."
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+pub fn permission_error_diagnostic(message: CliDiagnostic, err: &ChrononError) -> CliDiagnostic {
+    let mut diagnostic = add_permission_guidance(message);
+
+    let chain_info = walk_permission_chain(err);
+    for (index, context) in chain_info.contexts.iter().enumerate() {
+        diagnostic = diagnostic.note(format_permission_context_line(
+            context,
+            index + 1 == chain_info.contexts.len(),
+        ));
+    }
+
+    diagnostic = diagnostic.cause(chain_info.detail);
+
+    #[cfg(target_os = "linux")]
+    if matches!(err.os_error_code(), Some(libc::EPERM | libc::EACCES)) {
+        if let Some(note) = yama_ptrace_scope_note() {
+            diagnostic = diagnostic.note(note);
+        }
+    }
+
+    diagnostic
+}
+
+pub fn target_error_diagnostic(summary: impl Into<String>, err: &ChrononError) -> CliDiagnostic {
+    if err.is_permission_denied() {
+        permission_error_diagnostic(CliDiagnostic::error(summary), err)
+    } else {
+        CliDiagnostic::error(summary).cause(err.to_string())
+    }
+}
+
+pub fn pid_program_name(pid: i32) -> Option<String> {
+    let identity = process_image_identity(pid)?;
+    Some(program_display_name(identity.executable_path()))
+}
+
+/// Structured wording for a detected-but-unsupported Python runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedPythonRuntimeMessage {
+    pub summary: String,
+    pub cause: String,
+    pub fix: &'static str,
+}
+
+/// Build user-facing copy for a detected Python runtime Chronon cannot profile.
+#[must_use]
+pub fn unsupported_python_runtime_message(
+    version: &DetectedPythonVersion,
+) -> UnsupportedPythonRuntimeMessage {
+    if version.is_upstream_312() {
+        return UnsupportedPythonRuntimeMessage {
+            summary: format!("Chronon can't profile Python stacks from upstream CPython {version}."),
+            cause: format!(
+                "Detected upstream CPython {version}. Upstream CPython 3.12 does not publish the debug-offset table Chronon uses to walk Python frames. Chronon supports upstream CPython 3.13+ and Chronon's patched 3.12 runtime."
+            ),
+            fix: "Retry with Python 3.13+ or a Chronon-patched 3.12 build. If you only need native frames, use `--native-only`.",
+        };
+    }
+
+    if version.is_supported_upstream_runtime() {
+        return UnsupportedPythonRuntimeMessage {
+            summary: format!(
+                "Chronon found CPython {version}, but this build does not expose a supported runtime layout."
+            ),
+            cause: format!(
+                "Detected CPython {version}, but this process does not expose the upstream runtime layout Chronon expects. This usually means the interpreter is a custom build or its debug-offset data differs from upstream CPython."
+            ),
+            fix: "Retry with an upstream CPython build that exposes debug offsets, or use `--native-only` if you only need native frames.",
+        };
+    }
+
+    UnsupportedPythonRuntimeMessage {
+        summary: format!("Chronon can't profile Python stacks from CPython {version}."),
+        cause: format!(
+            "Detected CPython {version}. Chronon supports upstream CPython 3.13+ and Chronon's patched 3.12 runtime for Python stack collection. CPython 3.11 and older do not publish the debug-offset data this unwinder relies on."
+        ),
+        fix: "Retry with Python 3.13+ or use `--native-only` if you only need native frames.",
+    }
+}
+
+impl From<UnsupportedPythonRuntimeMessage> for CliDiagnostic {
+    fn from(message: UnsupportedPythonRuntimeMessage) -> Self {
+        Self::error(message.summary)
+            .cause(message.cause)
+            .fix(message.fix)
+    }
+}
+
+pub fn detected_unsupported_python_runtime(pid: i32) -> Option<UnsupportedPythonRuntimeMessage> {
+    let process = chronon_process::attach(pid).ok()?;
+    let version = detect_live_python_version(pid, &process)?;
+    Some(unsupported_python_runtime_message(&version))
+}
+
+pub fn target_pid_diagnostic(
+    summary: impl Into<String>,
+    err: &ChrononError,
+    pid: i32,
+) -> CliDiagnostic {
+    if err.is_not_python() {
+        if let Some(message) = detected_unsupported_python_runtime(pid) {
+            return message.into();
+        }
+
+        if let Some(program) = pid_program_name(pid) {
+            return CliDiagnostic::error(format!("Process {pid} is running `{program}`, not Python."))
+                .cause("Chronon's default mode can only collect Python frames once a Python interpreter is running.")
+                .fix("Retry with `--native` to capture native stacks, or use `--native-only` to skip Python stack collection entirely.");
+        }
+    }
+
+    target_error_diagnostic(summary, err)
 }
 
 pub fn format_thread_status(status: ThreadStatus) -> String {
@@ -91,4 +482,104 @@ pub fn print_incomplete_warning(reason: &str) {
         symbols::WARNING.yellow(),
         format!("Warning: incomplete stack trace - {reason}").yellow()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CliDiagnostic;
+    use chronon::Error as ChrononError;
+
+    #[test]
+    fn skips_empty_sections() {
+        let rendered = CliDiagnostic::warning("Switching to native-only profiling.")
+            .detail("  ")
+            .cause("")
+            .note("\n")
+            .render();
+
+        assert!(rendered.contains("Switching to native-only profiling."));
+    }
+
+    #[test]
+    fn permission_diagnostic_adds_guidance() {
+        let err = ChrononError::PermissionDenied(
+            "ptrace seize failed: Operation not permitted".to_string(),
+        );
+        let rendered =
+            super::target_error_diagnostic("Chronon couldn't attach to process 1234.", &err)
+                .render();
+
+        assert!(rendered.contains("Chronon couldn't attach to process 1234."));
+        assert!(rendered.contains(
+            "The operating system denied Chronon's request to inspect the target process"
+        ));
+        assert!(rendered.contains("ptrace seize failed: Operation not permitted"));
+        assert!(!rendered.contains("Underlying error:"));
+    }
+
+    #[test]
+    fn non_permission_diagnostic_has_no_guidance() {
+        let err = ChrononError::ProcessNotFound("pid 1234".to_string());
+        let rendered =
+            super::target_error_diagnostic("Chronon couldn't attach to process 1234.", &err)
+                .render();
+
+        assert!(rendered.contains("Chronon couldn't attach to process 1234."));
+        assert!(rendered.contains("Process not found: pid 1234"));
+        assert!(!rendered.contains("sudo"));
+    }
+
+    #[test]
+    fn permission_error_diagnostic_uses_underlying_os_reason() {
+        let err =
+            ChrononError::memory_read(0x1234, 16, std::io::Error::from_raw_os_error(libc::EPERM));
+        let rendered =
+            super::target_error_diagnostic("Chronon couldn't attach to process 1234.", &err)
+                .render();
+
+        assert!(rendered.contains("Chronon couldn't attach to process 1234."));
+        assert!(
+            rendered.contains("The kernel rejected Chronon's attempt to read the target process")
+        );
+        assert!(rendered.contains("os error 1"));
+        assert!(!rendered.contains("Underlying error: failed to read 16 bytes at address 0x1234."));
+    }
+
+    #[test]
+    fn formats_old_python_runtime_message() {
+        use chronon_python_engine::runtime::{DetectedPythonVersion, VersionSource};
+        let message = super::unsupported_python_runtime_message(&DetectedPythonVersion {
+            major: 3,
+            minor: 11,
+            patch: Some(9),
+            release_flags: None,
+            build_suffix: None,
+            source: VersionSource::MemoryString,
+        });
+
+        assert!(message.summary.contains("CPython 3.11.9"));
+        assert!(message.cause.contains("CPython 3.11.9"));
+        assert!(message.cause.contains("3.13+"));
+    }
+
+    #[test]
+    fn permission_error_diagnostic_shows_context_chain_without_memory_read_wrapper() {
+        let err =
+            ChrononError::memory_read(0x1234, 16, std::io::Error::from_raw_os_error(libc::EPERM))
+                .with_context(
+                    "while reading the Python debug-offset header from PyRuntime at 0x1234",
+                )
+                .with_context("while discovering Python runtime layout information");
+        let rendered =
+            super::target_error_diagnostic("Chronon couldn't attach to process 1234.", &err)
+                .render();
+
+        assert!(rendered
+            .contains("Operation stage: while discovering Python runtime layout information."));
+        assert!(rendered
+            .contains("Immediate failure point: while reading the Python debug-offset header"));
+        assert!(rendered.contains("PyRuntime"));
+        assert!(rendered.contains("0x1234"));
+        assert!(!rendered.contains("failed to read 16 bytes at address 0x1234"));
+    }
 }

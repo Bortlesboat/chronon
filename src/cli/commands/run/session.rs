@@ -14,7 +14,7 @@ use chronon::stats::ErrorStatsFormatter;
 use chronon_formats::collectors::Collector;
 
 use crate::cli::collector_factory;
-use crate::cli::output::{fatal, symbols, warn};
+use crate::cli::output::{fatal_with, symbols, warn_with, CliDiagnostic};
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::control::{self, ControlCommand};
 
@@ -128,7 +128,7 @@ pub(super) fn run_profiling_loop(
         session.config.opts.opcodes,
     );
     if let Some(message) = opcode_plan.warning.as_deref() {
-        warn(message);
+        warn_with(CliDiagnostic::warning(message));
     }
 
     let collector_ctx = collector_factory::CollectorContext {
@@ -144,7 +144,13 @@ pub(super) fn run_profiling_loop(
         &session.config.opts,
         opcode_plan.labels,
     )
-    .unwrap_or_else(|err| fatal(err));
+    .unwrap_or_else(|err| {
+        fatal_with(
+            CliDiagnostic::error("Chronon couldn't create the requested output collector.")
+                .cause(err)
+                .fix("Check the requested format and output path, then retry."),
+        )
+    });
 
     let end_duration = if session.config.duration > 0 {
         Some(Duration::from_secs(session.config.duration))
@@ -159,8 +165,13 @@ pub(super) fn run_profiling_loop(
         sample_interval: calculate_sample_interval(session.target_rate),
     };
     let mut control_channel = session.config.control.as_ref().map(|spec| {
-        let channel = control::parse_control_spec(spec)
-            .unwrap_or_else(|err| fatal(format!("Failed to create control channel: {err}")));
+        let channel = control::parse_control_spec(spec).unwrap_or_else(|err| {
+            fatal_with(
+                CliDiagnostic::error("Chronon couldn't create the control channel.")
+                    .cause(err.to_string())
+                    .fix("Check the control-channel path/spec and make sure the directory exists."),
+            )
+        });
         eprintln!(
             "{} Control channel listening on {}",
             symbols::BULLET.cyan(),
@@ -236,7 +247,10 @@ fn finalize_output(
     }
 
     if sample_count == 0 {
-        eprintln!("{} No stack samples collected!", "Warning:".yellow().bold());
+        warn_with(
+            CliDiagnostic::warning("Chronon did not collect any stack samples.")
+                .fix("Check that the target stayed alive long enough and try a longer duration or a lower sample rate."),
+        );
         return Ok(());
     }
 

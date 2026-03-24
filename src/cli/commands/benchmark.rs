@@ -8,7 +8,7 @@ use colored::{Color, Colorize};
 use chronon::stats::ErrorStatsFormatter;
 use chronon::{ThreadSelection, UnwinderConfig};
 
-use crate::cli::output::fatal_error;
+use crate::cli::output::{fatal_with, target_pid_diagnostic};
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 use crate::cli::ThreadMode;
 
@@ -110,11 +110,24 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
         },
     };
 
-    let unwinder = AnyUnwinder::create(pid, opts.profiling.native, config)
-        .unwrap_or_else(|e| fatal_error("Failed to create unwinder", e));
+    let unwinder = AnyUnwinder::create(pid, opts.profiling.native, config).unwrap_or_else(|err| {
+        fatal_with(target_pid_diagnostic(
+            format!("Chronon couldn't attach to process {pid} for benchmarking."),
+            &err,
+            pid,
+        ))
+    });
     let mut unwinder = unwinder
         .init(ThreadSelection::AllThreads)
-        .unwrap_or_else(|e| fatal_error("Failed to initialize unwinder", e));
+        .unwrap_or_else(|err| {
+            fatal_with(target_pid_diagnostic(
+                format!(
+                    "Chronon attached to process {pid}, but benchmarking could not be initialized."
+                ),
+                &err,
+                pid,
+            ))
+        });
 
     println!("{}", "Unwinder initialized successfully".green());
 

@@ -9,11 +9,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chronon::ThreadSelection;
 use colored::Colorize;
 
-use chronon::ThreadSelection;
-
-use crate::cli::output::{fatal, fatal_error, symbols};
+#[cfg(not(feature = "native"))]
+use crate::cli::output::native_feature_required_diagnostic;
+use crate::cli::output::{fatal_with, symbols, target_error_diagnostic, CliDiagnostic};
 use crate::cli::unwinder::{AnyUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 
 use super::config::{
@@ -81,7 +82,11 @@ pub(super) fn run_spawn(
     config: &RunConfig,
 ) {
     if let Err(err) = validate_native_only_mode(&config.opts) {
-        fatal(err);
+        fatal_with(
+            CliDiagnostic::error("`--native-only` cannot be combined with the requested profiling mode.")
+                .cause(err)
+                .fix("Use `--mode wall` or `--mode cpu` with `--native-only`, or point Chronon at a Python process."),
+        );
     }
 
     let request = SpawnRequest::new(command, config);
@@ -106,7 +111,11 @@ pub(super) fn run_spawn(
     drop(tracker_handle);
 
     if let Err(err) = result {
-        fatal(format!("Profiling failed: {err}"));
+        fatal_with(
+            CliDiagnostic::error("Profiling stopped before Chronon could finish cleanly.")
+                .cause(err)
+                .fix("Check the diagnostic above, then retry with a lower rate or a simpler output format if needed."),
+        );
     }
 }
 
@@ -143,9 +152,15 @@ fn bootstrap_spawn_target(
         chronon_suspend::spawn_tracing::prepare_command_for_traced_startup(&mut cmd);
     }
 
-    let mut child = cmd
-        .spawn()
-        .unwrap_or_else(|err| fatal(format!("Failed to spawn '{}': {err}", request.executable)));
+    let mut child = cmd.spawn().unwrap_or_else(|err| {
+        fatal_with(
+            CliDiagnostic::error(format!("Chronon couldn't start `{}`.", request.executable))
+                .cause(err.to_string())
+                .fix(
+                    "Check the command path, executable permissions, and any required environment.",
+                ),
+        )
+    });
     let pid = child.id() as i32;
     tracing::debug!(
         pid,
@@ -174,7 +189,14 @@ fn bootstrap_spawn_target(
                 Ok(unwinder) => unwinder,
                 Err(err) => {
                     kill_child(&mut child);
-                    fatal_error("Failed to create native unwinder", err);
+                    fatal_with(
+                        target_error_diagnostic(
+                            format!(
+                                "Chronon started process {pid}, but couldn't attach for native profiling."
+                            ),
+                            &err,
+                        ),
+                    );
                 }
             }
         }
@@ -182,11 +204,7 @@ fn bootstrap_spawn_target(
         #[cfg(not(feature = "native"))]
         {
             kill_child(&mut child);
-            fatal(
-                "--native-only requires the `native` feature. \
-                 Rebuild with the `native` feature enabled."
-                    .to_string(),
-            );
+            fatal_with(native_feature_required_diagnostic());
         }
     } else {
         let startup_timeout = Duration::from_millis(config.startup_timeout_ms);
@@ -198,8 +216,17 @@ fn bootstrap_spawn_target(
             unwinder_config,
             startup_timeout,
         );
-        tracing::debug!(pid, "handoff to traced spawn startup sequence");
-        startup::run_spawn_startup(&mut child, startup_context).unwrap_or_else(|err| fatal(err))
+        if request.use_traced_startup {
+            tracing::debug!(pid, "handoff to traced spawn startup sequence");
+            startup::run_spawn_startup(&mut child, startup_context).unwrap_or_else(|err| {
+                fatal_with(err.into_diagnostic(&request.display_cmd(), &request.executable))
+            })
+        } else {
+            tracing::debug!(pid, "handoff to untraced spawn startup sequence");
+            startup::run_untraced_spawn_startup(&mut child, startup_context).unwrap_or_else(|err| {
+                fatal_with(err.into_diagnostic(&request.display_cmd(), &request.executable))
+            })
+        }
     };
     tracing::debug!(pid, "spawn startup returned an unwinder");
 
@@ -211,13 +238,22 @@ fn bootstrap_spawn_target(
         Err(err) => match child.try_wait() {
             Ok(Some(status)) => {
                 kill_child(&mut child);
-                fatal(format!(
-                    "Process exited before profiling could start (status: {status})"
-                ));
+                fatal_with(
+                    CliDiagnostic::error("The spawned process exited before profiling could start.")
+                        .cause(format!("The process exited with status {status}."))
+                        .fix("Run a longer-lived command, or attach to an already-running process with `--pid`."),
+                );
             }
             _ => {
                 kill_child(&mut child);
-                fatal_error("Failed to initialize unwinder", err);
+                fatal_with(
+                    target_error_diagnostic(
+                        format!(
+                            "Chronon attached to process {pid}, but profiling could not be initialized."
+                        ),
+                        &err,
+                    ),
+                );
             }
         },
     };
@@ -228,7 +264,7 @@ fn bootstrap_spawn_target(
             "spawn startup unwinder does not support requested exception mode"
         );
         kill_child(&mut child);
-        fatal(err);
+        fatal_with(err);
     }
     tracing::debug!(pid, "spawn startup complete; entering profiling loop");
 

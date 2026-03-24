@@ -3,7 +3,7 @@
 use crate::cache::{CodeObjectCache, FrameCache, FrameCacheConfig, TLBCCache};
 use crate::{Process, ProcessMemory};
 use chronon_process::capture::ThreadCapture;
-use chronon_process::{Error, RemoteAddress, Result};
+use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
 use chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE;
 use chronon_python_engine::offsets::PyDebugOffsets;
 use chronon_python_engine::ProfilingMode;
@@ -260,7 +260,8 @@ impl UnwinderBuilder {
         let process = crate::attach(pid)?;
         tracing::trace!(pid = pid, "Process attached, discovering debug offsets");
 
-        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)?;
+        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)
+            .context("while discovering Python runtime layout information")?;
         tracing::trace!(
             major = debug_offsets.major_version(),
             minor = debug_offsets.minor_version(),
@@ -307,14 +308,28 @@ fn discover_debug_offsets<P: crate::ProcessMemory>(
 
     // Try standard location (offset 0)
     let header_size = std::mem::size_of::<PyDebugOffsetsHeader>();
-    let header_data = process.read_memory(runtime_start_address, header_size)?;
+    let header_data = process
+        .read_memory(runtime_start_address, header_size)
+        .with_context(|| {
+            format!(
+                "while reading the Python debug-offset header from PyRuntime at 0x{:x}",
+                runtime_start_address.as_usize()
+            )
+        })?;
     let header: &PyDebugOffsetsHeader = bytemuck::from_bytes(&header_data);
 
     if header.validate_cookie() {
         // Standard Python 3.13+
         let minor = header.minor_version();
         let full_size = chronon_python_engine::offsets::debug_offsets_size_for_version(minor);
-        let data = process.read_memory(runtime_start_address, full_size)?;
+        let data = process
+            .read_memory(runtime_start_address, full_size)
+            .with_context(|| {
+                format!(
+                    "while reading the full CPython 3.{minor} debug-offset table from PyRuntime at 0x{:x}",
+                    runtime_start_address.as_usize()
+                )
+            })?;
         let offsets =
             chronon_python_engine::offsets::parse_debug_offsets(&data).ok_or_else(|| {
                 Error::NotPython(format!(
@@ -330,7 +345,14 @@ fn discover_debug_offsets<P: crate::ProcessMemory>(
 
     // Try patched 3.12 fork (debug_offsets at offset 72)
     let adjusted_address = runtime_start_address + PY312_DEBUG_OFFSETS_OFFSET;
-    let data = process.read_memory(adjusted_address, std::mem::size_of::<PyDebugOffsets312>())?;
+    let data = process
+        .read_memory(adjusted_address, std::mem::size_of::<PyDebugOffsets312>())
+        .with_context(|| {
+            format!(
+                "while checking for Chronon's patched CPython 3.12 debug-offset table at 0x{:x}",
+                adjusted_address.as_usize()
+            )
+        })?;
 
     let offsets =
         chronon_python_engine::offsets::parse_debug_offsets_312(&data).ok_or_else(|| {
@@ -387,7 +409,8 @@ impl RemoteUnwinder<Process, NoNativeCapture, Uninitialized, NativeDisabled> {
 
         let process = Process::CoreFile(core);
 
-        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)?;
+        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)
+            .context("while discovering Python runtime layout information in the core file")?;
 
         // CPython offset values fit in usize on 64-bit platforms
         let interpreter_addr_raw = process.read_ptr(
@@ -464,7 +487,8 @@ impl CoreFileUnwinder {
 
         let process = Process::CoreFile(core);
 
-        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)?;
+        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)
+            .context("while discovering Python runtime layout information in the core file")?;
 
         // CPython offset values fit in usize on 64-bit platforms
         let interpreter_addr_raw = process.read_ptr(

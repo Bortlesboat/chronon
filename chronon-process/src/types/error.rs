@@ -32,6 +32,9 @@ pub enum Error {
     /// Runtime error (corresponds to `PyExc_RuntimeError`)
     RuntimeError(String),
 
+    /// Native/Python stack merge alignment failed during sampling.
+    NativePythonMergeAlignmentFailed,
+
     /// Invalid data read from remote process
     InvalidData(String),
 
@@ -86,6 +89,9 @@ impl fmt::Display for Error {
             Error::PermissionDenied(msg) => write!(f, "Permission denied: {msg}")?,
             Error::OsError(msg) => write!(f, "OS error: {msg}")?,
             Error::RuntimeError(msg) => write!(f, "Runtime error: {msg}")?,
+            Error::NativePythonMergeAlignmentFailed => {
+                write!(f, "Native/Python stack merge alignment failed")?
+            }
             Error::InvalidData(msg) => write!(f, "Invalid data: {msg}")?,
             Error::NotPython(msg) => write!(f, "Not a Python process: {msg}")?,
             Error::ProcessNotFound(msg) => write!(f, "Process not found: {msg}")?,
@@ -294,6 +300,15 @@ impl Error {
         self.find_value_in_chain(Error::extract_os_error, std::io::Error::raw_os_error)
     }
 
+    /// Check if this error indicates a retryable native/Python merge alignment failure.
+    #[must_use]
+    pub fn is_native_python_merge_alignment_failed(&self) -> bool {
+        self.find_in_chain(
+            |e| matches!(e, Error::NativePythonMergeAlignmentFailed),
+            |_| false,
+        )
+    }
+
     /// Extract the underlying `io::Error` from this error variant (if any).
     /// This consolidates the match logic used by `has_os_error`, `has_permission_error`, etc.
     fn io_error(&self) -> Option<&io::Error> {
@@ -494,6 +509,19 @@ mod tests {
         }
         .with_context("wrapped");
         assert_eq!(err.os_error_code(), Some(libc::EPERM)); // Should traverse chain
+    }
+
+    #[test]
+    fn test_is_native_python_merge_alignment_failed() {
+        let err = Error::NativePythonMergeAlignmentFailed;
+        assert!(err.is_native_python_merge_alignment_failed());
+
+        let wrapped = Error::NativePythonMergeAlignmentFailed
+            .with_context("while merging native and Python frames");
+        assert!(wrapped.is_native_python_merge_alignment_failed());
+
+        let other = Error::RuntimeError("other".to_string());
+        assert!(!other.is_native_python_merge_alignment_failed());
     }
 
     #[test]

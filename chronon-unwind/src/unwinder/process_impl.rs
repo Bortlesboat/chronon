@@ -783,9 +783,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 Ok(())
             }
             NativeMergeResult::PythonOnly(_) => Ok(()),
-            NativeMergeResult::MergeFailed => Err(Error::RuntimeError(
-                "Native/Python stack merge alignment failed".to_string(),
-            )),
+            NativeMergeResult::MergeFailed => Err(Error::NativePythonMergeAlignmentFailed),
         }
     }
 
@@ -1037,9 +1035,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         match self.merge_with_native(python_frames, native_stack) {
             NativeMergeResult::Hybrid(hybrid) => Ok(FrameList::from_hybrid(hybrid)),
             NativeMergeResult::PythonOnly(frames) => Ok(FrameList::owned(frames)),
-            NativeMergeResult::MergeFailed => Err(Error::RuntimeError(
-                "Native/Python stack merge alignment failed".to_string(),
-            )),
+            NativeMergeResult::MergeFailed => Err(Error::NativePythonMergeAlignmentFailed),
         }
     }
 
