@@ -14,7 +14,9 @@ use chronon::stats::ErrorStatsFormatter;
 use chronon_formats::collectors::Collector;
 
 use crate::cli::collector_factory;
-use crate::cli::output::{fatal_with, symbols, warn_with, CliDiagnostic};
+use crate::cli::output::{
+    fatal_with, output_write_error_diagnostic, symbols, warn_with, CliDiagnostic,
+};
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::control::{self, ControlCommand};
 
@@ -84,7 +86,7 @@ pub(super) fn print_profiling_banner(duration: u64, target_rate: u64) {
 pub(super) fn run_profiling_session(
     unwinder: &mut InitializedAnyUnwinder,
     session: &ProfilingSession<'_>,
-) -> Result<(), String> {
+) -> Result<(), CliDiagnostic> {
     let tracker_handle = if session.config.subprocesses {
         start_subprocess_tracker(session.pid, session.running.clone(), session.config)
     } else {
@@ -107,7 +109,7 @@ pub(super) fn run_profiling_session(
 pub(super) fn run_profiling_loop(
     unwinder: &mut InitializedAnyUnwinder,
     session: &ProfilingSession<'_>,
-) -> Result<(), String> {
+) -> Result<(), CliDiagnostic> {
     let start_time = Instant::now();
     let start_timestamp_us = u64::try_from(
         SystemTime::now()
@@ -190,7 +192,12 @@ pub(super) fn run_profiling_loop(
             control: control_channel.as_mut(),
             output_base: &session.config.output,
         },
-    )?;
+    )
+    .map_err(|err| {
+        CliDiagnostic::error("Profiling stopped before Chronon could finish cleanly.")
+            .cause(err)
+            .fix("Check the diagnostic above, then retry with a lower rate or a simpler output format if needed.")
+    })?;
     let sample_count = collector.sample_count();
 
     let finalize_result = finalize_output(
@@ -204,7 +211,10 @@ pub(super) fn run_profiling_loop(
         if let Some(ctl) = control_channel.as_mut() {
             match &finalize_result {
                 Ok(()) => ctl.respond_ok(ControlCommand::Stop, None),
-                Err(err) => ctl.respond_err(ControlCommand::Stop, err),
+                Err(err) => {
+                    let err_message = err.to_string();
+                    ctl.respond_err(ControlCommand::Stop, &err_message);
+                }
             }
         }
     }
@@ -224,7 +234,7 @@ fn finalize_output(
     elapsed_secs: f64,
     output: &str,
     show_stats: bool,
-) -> Result<(), String> {
+) -> Result<(), CliDiagnostic> {
     let sample_count = collector.sample_count();
     println!();
     if show_stats {
@@ -262,7 +272,7 @@ fn finalize_output(
 
     collector
         .finish(output)
-        .map_err(|err| format!("Failed to write output: {err}"))?;
+        .map_err(|err| output_write_error_diagnostic(output, &err))?;
 
     println!(
         "{} {} written successfully!",

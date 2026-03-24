@@ -154,11 +154,7 @@ fn run_attached_session(
     print_profiling_banner(config.duration, target_rate);
     let session = ProfilingSession::new(pid, target_rate, running, config);
     if let Err(err) = run_profiling_session(unwinder, &session) {
-        fatal_with(
-            CliDiagnostic::error("Profiling stopped before Chronon could finish cleanly.")
-                .cause(err)
-                .fix("Check the diagnostic above, then retry with a lower rate or a simpler output format if needed."),
-        );
+        fatal_with(err);
     }
 }
 

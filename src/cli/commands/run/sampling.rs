@@ -13,7 +13,7 @@ use colored::Colorize;
 
 use chronon_formats::collectors::Collector;
 
-use crate::cli::output::{symbols, warn_with, CliDiagnostic};
+use crate::cli::output::{snapshot_write_error_diagnostic, symbols, warn_with, CliDiagnostic};
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::control::{self, ControlChannel, ControlCommand};
 
@@ -200,11 +200,7 @@ fn handle_control_command(
                 snap_path
             );
             if let Err(err) = collector.snapshot(&snap_path) {
-                warn_with(
-                    CliDiagnostic::warning("Chronon couldn't write the requested snapshot.")
-                        .cause(err.to_string())
-                        .fix("Check the snapshot output path and ensure Chronon can write to it."),
-                );
+                warn_with(snapshot_write_error_diagnostic(&snap_path, &err));
                 ctl.respond_err(cmd, &err.to_string());
             } else if !std::path::Path::new(&snap_path).exists() {
                 warn_with(

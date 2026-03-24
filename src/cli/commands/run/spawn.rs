@@ -111,11 +111,7 @@ pub(super) fn run_spawn(
     drop(tracker_handle);
 
     if let Err(err) = result {
-        fatal_with(
-            CliDiagnostic::error("Profiling stopped before Chronon could finish cleanly.")
-                .cause(err)
-                .fix("Check the diagnostic above, then retry with a lower rate or a simpler output format if needed."),
-        );
+        fatal_with(err);
     }
 }
 

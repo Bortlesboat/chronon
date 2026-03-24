@@ -10,6 +10,7 @@ use colored::Colorize;
 use miette::{Diagnostic, GraphicalReportHandler, GraphicalTheme, Severity};
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
 use std::process;
@@ -220,6 +221,44 @@ pub fn add_permission_guidance(mut message: CliDiagnostic) -> CliDiagnostic {
     message.fix(guidance.help)
 }
 
+fn path_write_error_diagnostic(
+    severity: Severity,
+    summary: String,
+    path: &str,
+    err: &io::Error,
+    generic_fix: &str,
+) -> CliDiagnostic {
+    if matches!(err.kind(), io::ErrorKind::PermissionDenied) {
+        return CliDiagnostic::new(severity, summary)
+            .cause(format!(
+                "The operating system denied access while creating or updating `{path}` ({err})."
+            ))
+            .fix("Choose an output path in a writable directory, or update the file/directory permissions and retry.");
+    }
+
+    if matches!(err.kind(), io::ErrorKind::NotFound) {
+        return CliDiagnostic::new(severity, summary)
+            .cause(format!(
+                "The parent directory for `{path}` does not exist, or part of the path could not be resolved ({err})."
+            ))
+            .fix("Create the destination directory first, or retry with `-o` pointing at an existing path.");
+    }
+
+    if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+        return CliDiagnostic::new(severity, summary)
+            .cause(format!(
+                "The filesystem ran out of space while Chronon was writing `{path}` ({err})."
+            ))
+            .fix("Free disk space or quota, then retry the profile export.");
+    }
+
+    CliDiagnostic::new(severity, summary)
+        .cause(format!(
+            "Chronon finished profiling, but finalizing `{path}` failed: {err}"
+        ))
+        .fix(generic_fix)
+}
+
 /// Walk the error chain once, collecting both the permission detail string
 /// and any `WithContext` breadcrumbs in a single pass.
 struct PermissionChainInfo {
@@ -338,6 +377,26 @@ pub fn target_error_diagnostic(summary: impl Into<String>, err: &ChrononError) -
     } else {
         CliDiagnostic::error(summary).cause(err.to_string())
     }
+}
+
+pub fn output_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnostic {
+    path_write_error_diagnostic(
+        Severity::Error,
+        format!("Chronon collected samples, but couldn't write `{path}`."),
+        path,
+        err,
+        "Check the output path and retry. If this keeps happening, try a simpler output format such as `--format binary` or `--format stackcollapse`.",
+    )
+}
+
+pub fn snapshot_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnostic {
+    path_write_error_diagnostic(
+        Severity::Warning,
+        format!("Chronon couldn't write snapshot `{path}`."),
+        path,
+        err,
+        "Check the snapshot output path and ensure Chronon can write there, then request another snapshot.",
+    )
 }
 
 pub fn pid_program_name(pid: i32) -> Option<String> {
@@ -581,5 +640,25 @@ mod tests {
         assert!(rendered.contains("PyRuntime"));
         assert!(rendered.contains("0x1234"));
         assert!(!rendered.contains("failed to read 16 bytes at address 0x1234"));
+    }
+
+    #[test]
+    fn output_write_diagnostic_mentions_writable_path_for_permission_denied() {
+        let err = std::io::Error::from_raw_os_error(libc::EACCES);
+        let rendered = super::output_write_error_diagnostic("profile.svg", &err).render();
+
+        assert!(rendered.contains("couldn't write `profile.svg`"));
+        assert!(rendered.contains("denied access while creating or updating `profile.svg`"));
+        assert!(rendered.contains("writable directory"));
+    }
+
+    #[test]
+    fn output_write_diagnostic_mentions_missing_parent_directory() {
+        let err = std::io::Error::from_raw_os_error(libc::ENOENT);
+        let rendered = super::output_write_error_diagnostic("tmp/out/profile.svg", &err).render();
+
+        assert!(rendered.contains("couldn't write `tmp/out/profile.svg`"));
+        assert!(rendered.contains("parent directory"));
+        assert!(rendered.contains("Create the destination directory first"));
     }
 }
