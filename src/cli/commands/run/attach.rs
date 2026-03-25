@@ -33,6 +33,7 @@ use super::RunConfig;
 /// duration elapses.
 pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
     let mode = get_profiling_mode(&config.format, &config.opts);
+    let unwinder_config = create_unwinder_config(mode, &config.opts);
     ensure_process_exists(pid);
 
     if config.opts.capture.native_only {
@@ -43,6 +44,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
             let mut unwinder = attach_native_unwinder(
                 pid,
                 mode,
+                unwinder_config.native,
                 "native-only mode",
                 "Successfully attached (native-only mode)!",
             );
@@ -83,6 +85,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
             let mut unwinder = attach_native_unwinder(
                 pid,
                 mode,
+                unwinder_config.native,
                 "native-only mode",
                 "Successfully attached (native-only mode)!",
             );
@@ -104,7 +107,6 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
         pid.to_string().yellow().bold()
     );
 
-    let unwinder_config = create_unwinder_config(mode, &config.opts);
     let unwinder = AnyUnwinder::create(pid, unwinder_config).unwrap_or_else(|err| {
         fatal_with(target_pid_diagnostic(
             format!("Chronon couldn't attach to process {pid}."),
@@ -155,6 +157,7 @@ fn run_attached_session(
 fn attach_native_unwinder(
     pid: i32,
     mode: ProfilingMode,
+    native_config: chronon::NativeUnwindConfig,
     attach_mode: &str,
     success_message: &str,
 ) -> InitializedAnyUnwinder {
@@ -164,7 +167,8 @@ fn attach_native_unwinder(
         pid.to_string().yellow().bold()
     );
 
-    let unwinder = AnyUnwinder::create_native_only(pid, mode).unwrap_or_else(|err| {
+    let unwinder = AnyUnwinder::create_native_only(pid, mode, native_config).unwrap_or_else(
+        |err| {
         fatal_with(target_error_diagnostic(
             format!("Chronon couldn't attach to process {pid} for native profiling."),
             &err,

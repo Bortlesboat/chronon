@@ -44,6 +44,7 @@ mod tests {
 
     #[test]
     fn test_unwinder_config_partial_update() {
+        let native_defaults = crate::native::NativeConfig::default();
         let config = UnwinderConfig {
             python: PythonUnwindConfig {
                 gc: true,
@@ -65,8 +66,10 @@ mod tests {
             },
             native: NativeUnwindConfig {
                 enabled: false,
-                stack_size: DEFAULT_NATIVE_STACK_SIZE,
-                symbolize: true,
+                stack_size: native_defaults.stack_size as usize,
+                symbolize: native_defaults.symbolize,
+                inline_frames: native_defaults.inline_frames,
+                max_frames: native_defaults.max_frames,
                 include_native_threads: false,
             },
             python: PythonUnwindConfig {

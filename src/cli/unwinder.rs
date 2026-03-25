@@ -80,8 +80,16 @@ impl AnyUnwinder {
     /// # Errors
     /// Returns an error if attaching or creating the native unwinder fails.
     #[cfg(feature = "native")]
-    pub fn create_native_only(pid: i32, mode: ProfilingMode) -> Result<Self> {
-        Ok(AnyUnwinder::NativeOnly(NativeOnlyUnwinder::new(pid, mode)?))
+    pub fn create_native_only(
+        pid: i32,
+        mode: ProfilingMode,
+        native_config: chronon::NativeUnwindConfig,
+    ) -> Result<Self> {
+        Ok(AnyUnwinder::NativeOnly(NativeOnlyUnwinder::new(
+            pid,
+            mode,
+            native_config,
+        )?))
     }
 }
 

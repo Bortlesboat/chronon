@@ -82,12 +82,16 @@ pub struct NativeUnwinderCore {
 }
 
 impl NativeUnwinderCore {
+    fn make_symbolizer(pid: i32, include_inlines: bool) -> SymbolizerWrapper {
+        let mut sym = SymbolizerWrapper::new(pid as u32);
+        sym.set_include_inlines(include_inlines);
+        sym
+    }
+
     #[must_use]
     pub fn new(pid: i32, config: NativeConfig) -> Self {
         let symbolizer = if config.symbolize {
-            let mut sym = SymbolizerWrapper::new(pid as u32);
-            sym.set_include_inlines(config.inline_frames);
-            Some(sym)
+            Some(Self::make_symbolizer(pid, config.inline_frames))
         } else {
             None
         };
@@ -123,6 +127,21 @@ impl NativeUnwinderCore {
     #[must_use]
     pub fn pid(&self) -> i32 {
         self.pid
+    }
+
+    pub fn set_config(&mut self, config: NativeConfig) {
+        if config.symbolize {
+            match self.symbolizer.as_mut() {
+                Some(symbolizer) => symbolizer.set_include_inlines(config.inline_frames),
+                None => {
+                    self.symbolizer = Some(Self::make_symbolizer(self.pid, config.inline_frames));
+                }
+            }
+        } else {
+            self.symbolizer = None;
+        }
+
+        self.config = config;
     }
 
     pub fn set_symbol_modules(&mut self, sym_modules: Vec<SymModule>) {

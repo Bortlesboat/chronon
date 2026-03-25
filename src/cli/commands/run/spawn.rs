@@ -186,7 +186,7 @@ fn bootstrap_spawn_target(
             check_early_exit(&mut child, "immediately");
             tracing::debug!(pid, "creating native-only unwinder for spawned process");
 
-            match AnyUnwinder::create_native_only(pid, mode) {
+            match AnyUnwinder::create_native_only(pid, mode, unwinder_config.native) {
                 Ok(unwinder) => unwinder,
                 Err(err) => {
                     kill_child(&mut child);

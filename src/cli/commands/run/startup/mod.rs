@@ -531,9 +531,11 @@ impl<'a> StartupProbeContext<'a> {
                 executable_kind,
                 last_python_err,
             ));
-            AnyUnwinder::create_native_only(pid, self.mode).map_err(|e| {
+            AnyUnwinder::create_native_only(pid, self.mode, self.unwinder_config.native).map_err(
+                |e| {
                 StartupError::message(format!("Failed to create native unwinder: {e}"))
-            })
+            },
+            )
         }
         #[cfg(not(feature = "native"))]
         {

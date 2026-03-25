@@ -8,7 +8,7 @@ use std::path::Path;
 use chronon::python::stack::ThreadStatus;
 use chronon::types::FrameList;
 use chronon::{
-    CapturedWhileStopped, HybridFrame, HybridStack, LiveNativeCapture, NativeConfig,
+    CapturedWhileStopped, HybridFrame, HybridStack, LiveNativeCapture, NativeUnwindConfig,
     NativeUnwinder, ProfilingMode, Result, UnwinderStats,
 };
 use chronon_process::state::CpuState;
@@ -102,10 +102,10 @@ pub struct NativeOnlyUnwinder {
 
 #[cfg(target_os = "linux")]
 impl NativeOnlyUnwinder {
-    pub fn new(pid: i32, mode: ProfilingMode) -> Result<Self> {
-        let config = NativeConfig::default();
+    pub fn new(pid: i32, mode: ProfilingMode, native_config: NativeUnwindConfig) -> Result<Self> {
+        let config = native_config.native_engine_config();
         let native_unwinder = NativeUnwinder::new(pid, config)?;
-        let capture = LinuxLiveCapture::new(pid, chronon::DEFAULT_NATIVE_STACK_SIZE);
+        let capture = LinuxLiveCapture::new(pid, native_config.capture_stack_size());
         let controller = ProcessController::new(pid);
 
         Ok(Self {
@@ -272,7 +272,11 @@ impl NativeOnlyUnwinder {
 
 #[cfg(target_os = "linux")]
 impl CoreNativeOnlyUnwinder {
-    pub fn from_core_file(path: &Path, lib_method: LibDiscoveryMethod) -> Result<Self> {
+    pub fn from_core_file(
+        path: &Path,
+        lib_method: LibDiscoveryMethod,
+        native_config: NativeUnwindConfig,
+    ) -> Result<Self> {
         let core = CoreFileProcess::open(path, lib_method)?;
         let thread_states = core.parse_thread_states().map_err(|e| {
             chronon::Error::RuntimeError(format!(
@@ -286,8 +290,10 @@ impl CoreNativeOnlyUnwinder {
             ));
         }
 
-        let native_unwinder =
-            NativeUnwinder::for_core_file(core.shared_libs(), NativeConfig::default())?;
+        let native_unwinder = NativeUnwinder::for_core_file(
+            core.shared_libs(),
+            native_config.native_engine_config(),
+        )?;
         let capture = CoreFileCapture::new(thread_states, core);
 
         Ok(Self {
@@ -346,16 +352,16 @@ impl CoreNativeOnlyUnwinder {
 
 #[cfg(target_os = "macos")]
 impl NativeOnlyUnwinder {
-    pub fn new(pid: i32, mode: ProfilingMode) -> Result<Self> {
+    pub fn new(pid: i32, mode: ProfilingMode, native_config: NativeUnwindConfig) -> Result<Self> {
         let process = chronon::attach(pid)?;
         let task_port = process
             .task_port()
             .expect("attach() returns a real process")
             .clone();
         let task = task_port.raw();
-        let config = NativeConfig::default();
+        let config = native_config.native_engine_config();
         let native_unwinder = NativeUnwinder::new(pid, task, config)?;
-        let capture = MacOSLiveCapture::new(task, chronon::DEFAULT_NATIVE_STACK_SIZE);
+        let capture = MacOSLiveCapture::new(task, native_config.capture_stack_size());
         let controller = ProcessController::new(pid, task);
 
         Ok(Self {

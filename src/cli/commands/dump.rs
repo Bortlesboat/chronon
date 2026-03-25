@@ -36,13 +36,17 @@ use std::fmt::Display;
 const DUMP_MAX_ITERATIONS: u32 = 1024;
 
 #[cfg(feature = "native")]
-fn create_native_unwinder(pid: i32) -> impl InitUnwinder {
-    let unwinder = AnyUnwinder::create_native_only(pid, ProfilingMode::All).unwrap_or_else(|err| {
-        fatal_with(target_error_diagnostic(
-            format!("Chronon couldn't attach to process {pid} for native-only dumping."),
-            &err,
-        ))
-    });
+fn create_native_unwinder(
+    pid: i32,
+    native_config: chronon::NativeUnwindConfig,
+) -> impl InitUnwinder {
+    let unwinder = AnyUnwinder::create_native_only(pid, ProfilingMode::All, native_config)
+        .unwrap_or_else(|err| {
+            fatal_with(target_error_diagnostic(
+                format!("Chronon couldn't attach to process {pid} for native-only dumping."),
+                &err,
+            ))
+        });
     unwinder
         .init(ThreadSelection::AllThreads)
         .unwrap_or_else(|err| {
@@ -58,8 +62,12 @@ fn create_native_unwinder(pid: i32) -> impl InitUnwinder {
 }
 
 #[cfg(feature = "native")]
-fn run_live_native_only_dump(pid: i32, opts: &DumpOptions) {
-    let mut unwinder = create_native_unwinder(pid);
+fn run_live_native_only_dump(
+    pid: i32,
+    native_config: chronon::NativeUnwindConfig,
+    opts: &DumpOptions,
+) {
+    let mut unwinder = create_native_unwinder(pid, native_config);
     let source_desc = format!("PID {pid}");
     run_dump_native_only(&mut unwinder, &source_desc, opts);
 }
@@ -85,17 +93,20 @@ fn try_create_python_aware_core_native_unwinder(
 fn create_core_native_unwinder(
     core_path: &Path,
     lib_method: chronon::LibDiscoveryMethod,
+    native_config: chronon::NativeUnwindConfig,
 ) -> CoreNativeOnlyUnwinder {
-    CoreNativeOnlyUnwinder::from_core_file(core_path, lib_method).unwrap_or_else(|e| {
-        fatal_with(
-            CliDiagnostic::error(format!(
-                "Chronon couldn't open core file `{}` for native-only analysis.",
-                core_path.display()
-            ))
-            .cause(e.to_string())
-            .fix("Check that the core-file path is correct and readable, and that any companion binaries are still available."),
-        )
-    })
+    CoreNativeOnlyUnwinder::from_core_file(core_path, lib_method, native_config).unwrap_or_else(
+        |e| {
+            fatal_with(
+                CliDiagnostic::error(format!(
+                    "Chronon couldn't open core file `{}` for native-only analysis.",
+                    core_path.display()
+                ))
+                .cause(e.to_string())
+                .fix("Check that the core-file path is correct and readable, and that any companion binaries are still available."),
+            )
+        },
+    )
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]
@@ -123,7 +134,7 @@ fn run_core_native_only_dump(
                 );
             }
 
-            let mut unwinder = create_core_native_unwinder(core_path, lib_method);
+            let mut unwinder = create_core_native_unwinder(core_path, lib_method, config.native);
             run_dump_native_only(&mut unwinder, source_desc, opts);
         }
     }
@@ -238,7 +249,7 @@ pub fn run(
         if opts.capture.native_only {
             #[cfg(feature = "native")]
             {
-                run_live_native_only_dump(p, opts);
+                run_live_native_only_dump(p, config.native, opts);
                 return;
             }
 
@@ -251,7 +262,7 @@ pub fn run(
         if !chronon::is_python_process(p) {
             #[cfg(feature = "native")]
             if opts.capture.native {
-                run_live_native_only_dump(p, opts);
+                run_live_native_only_dump(p, config.native, opts);
                 return;
             }
 

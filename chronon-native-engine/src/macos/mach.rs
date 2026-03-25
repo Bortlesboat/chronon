@@ -70,8 +70,21 @@ impl MachCapture {
     /// Set the stack capture size.
     #[must_use]
     pub fn with_stack_size(mut self, size: usize) -> Self {
-        self.stack_size = size;
+        self.set_stack_size(size);
         self
+    }
+
+    #[must_use]
+    pub fn stack_size(&self) -> usize {
+        self.stack_size
+    }
+
+    pub fn set_stack_size(&mut self, size: usize) {
+        self.stack_size = if size == 0 {
+            DEFAULT_NATIVE_STACK_SIZE
+        } else {
+            size
+        };
     }
 
     /// Get the Mach task port.

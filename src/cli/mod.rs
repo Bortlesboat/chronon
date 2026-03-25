@@ -34,6 +34,30 @@ fn cli_styles() -> Styles {
         .error(AnsiColor::Red.on_default() | Effects::BOLD)
 }
 
+fn parse_positive_usize(value: &str) -> Result<usize, String> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid positive integer: {value}"))?;
+    if parsed == 0 {
+        return Err("value must be at least 1".to_string());
+    }
+    Ok(parsed)
+}
+
+/// 16 MiB upper bound for `--native-stack-size`.
+const MAX_NATIVE_STACK_SIZE: usize = 16 * 1024 * 1024;
+
+fn parse_stack_size(value: &str) -> Result<usize, String> {
+    let parsed = parse_positive_usize(value)?;
+    if parsed > MAX_NATIVE_STACK_SIZE {
+        return Err(format!(
+            "value must be at most {} (16 MiB)",
+            MAX_NATIVE_STACK_SIZE
+        ));
+    }
+    Ok(parsed)
+}
+
 #[derive(Parser)]
 #[command(name = "chronon")]
 #[command(
@@ -61,7 +85,7 @@ pub struct Cli {
 #[derive(Args, Clone, Copy, Debug, Default)]
 pub(crate) struct BaseProfileArgs {
     /// Enable native stack unwinding (hybrid Python + C stacks)
-    #[arg(long, help_heading = "Stack Unwinding")]
+    #[arg(long, group = "native_mode", help_heading = "Stack Unwinding")]
     pub native: bool,
 
     /// Suspend target during sampling (more accurate, higher overhead)
@@ -72,7 +96,12 @@ pub(crate) struct BaseProfileArgs {
 #[derive(Args, Clone, Copy, Debug, Default)]
 pub(crate) struct PythonAwareArgs {
     /// Profile as native-only (skip Python detection entirely)
-    #[arg(long, conflicts_with = "native", help_heading = "Stack Unwinding")]
+    #[arg(
+        long,
+        conflicts_with = "native",
+        group = "native_mode",
+        help_heading = "Stack Unwinding"
+    )]
     pub native_only: bool,
 
     /// Show Python runtime frames (libpython internals) in native mode
@@ -85,12 +114,38 @@ pub(crate) struct PythonAwareArgs {
 }
 
 #[derive(Args, Clone, Copy, Debug, Default)]
+pub(crate) struct NativeTuningArgs {
+    /// Maximum native stack capture size in bytes (requires --native or --native-only)
+    #[arg(
+        long,
+        requires = "native_mode",
+        value_name = "BYTES",
+        value_parser = parse_stack_size,
+        help_heading = "Stack Unwinding"
+    )]
+    pub native_stack_size: Option<usize>,
+
+    /// Maximum number of native frames to unwind before truncating (requires --native or --native-only)
+    #[arg(
+        long,
+        requires = "native_mode",
+        value_name = "FRAMES",
+        value_parser = parse_positive_usize,
+        help_heading = "Stack Unwinding"
+    )]
+    pub native_max_frames: Option<usize>,
+}
+
+#[derive(Args, Clone, Copy, Debug, Default)]
 pub(crate) struct RunCaptureArgs {
     #[command(flatten)]
     pub base: BaseProfileArgs,
 
     #[command(flatten)]
     pub python: PythonAwareArgs,
+
+    #[command(flatten)]
+    pub tuning: NativeTuningArgs,
 
     /// Sample all OS threads, not just Python ones (requires --native)
     #[arg(long, requires = "native", help_heading = "Stack Unwinding")]
@@ -231,6 +286,9 @@ pub(crate) struct DumpArgs {
 
     #[command(flatten)]
     python: PythonAwareArgs,
+
+    #[command(flatten)]
+    tuning: NativeTuningArgs,
 }
 
 #[derive(Args)]
@@ -492,6 +550,8 @@ pub struct CaptureOptions {
     pub mode: ProfileMode,
     pub native: bool,
     pub native_only: bool,
+    pub native_stack_size: Option<usize>,
+    pub native_max_frames: Option<usize>,
     pub show_python_runtime: bool,
     pub no_gc: bool,
     pub blocking: bool,
@@ -508,6 +568,8 @@ impl Default for CaptureOptions {
             mode: ProfileMode::Wall,
             native: false,
             native_only: false,
+            native_stack_size: None,
+            native_max_frames: None,
             show_python_runtime: false,
             no_gc: false,
             blocking: false,
@@ -532,6 +594,8 @@ impl CaptureOptions {
             mode,
             native: args.base.native,
             native_only: args.python.native_only,
+            native_stack_size: args.tuning.native_stack_size,
+            native_max_frames: args.tuning.native_max_frames,
             show_python_runtime: args.python.show_python_runtime,
             no_gc: args.python.no_gc,
             blocking: args.base.blocking,
@@ -544,11 +608,18 @@ impl CaptureOptions {
     }
 
     #[must_use]
-    pub(crate) fn for_dump(base: BaseProfileArgs, python: PythonAwareArgs, locals: bool) -> Self {
+    pub(crate) fn for_dump(
+        base: BaseProfileArgs,
+        python: PythonAwareArgs,
+        tuning: NativeTuningArgs,
+        locals: bool,
+    ) -> Self {
         Self {
             mode: ProfileMode::All,
             native: base.native,
             native_only: python.native_only,
+            native_stack_size: tuning.native_stack_size,
+            native_max_frames: tuning.native_max_frames,
             show_python_runtime: python.show_python_runtime,
             no_gc: python.no_gc,
             blocking: base.blocking,
@@ -592,6 +663,18 @@ impl CaptureOptions {
     ) -> chronon::UnwinderConfig {
         use chronon::{DebugConfig, NativeUnwindConfig, ProfilingConfig, PythonUnwindConfig};
 
+        let mut native = NativeUnwindConfig {
+            enabled: self.native_enabled(),
+            include_native_threads: self.native_all_threads,
+            ..Default::default()
+        };
+        if let Some(stack_size) = self.native_stack_size {
+            native.stack_size = stack_size;
+        }
+        if let Some(max_frames) = self.native_max_frames {
+            native.max_frames = max_frames;
+        }
+
         chronon::UnwinderConfig {
             profiling: ProfilingConfig {
                 mode,
@@ -599,11 +682,7 @@ impl CaptureOptions {
                 skip_non_matching_threads: !matches!(mode, chronon::ProfilingMode::All),
                 ..Default::default()
             },
-            native: NativeUnwindConfig {
-                enabled: self.native_enabled(),
-                include_native_threads: self.native_all_threads,
-                ..Default::default()
-            },
+            native,
             python: PythonUnwindConfig {
                 gc: !self.no_gc,
                 opcodes: self.opcodes,
@@ -653,6 +732,12 @@ impl CaptureOptions {
         }
         if self.blocking {
             cmd.arg("--blocking");
+        }
+        if let Some(stack_size) = self.native_stack_size {
+            cmd.arg("--native-stack-size").arg(stack_size.to_string());
+        }
+        if let Some(max_frames) = self.native_max_frames {
+            cmd.arg("--native-max-frames").arg(max_frames.to_string());
         }
         if self.opcodes {
             cmd.arg("--opcodes");
@@ -742,7 +827,7 @@ impl DumpArgs {
                 no_source: self.no_source,
                 locals: self.locals,
             },
-            capture: CaptureOptions::for_dump(self.base, self.python, self.locals),
+            capture: CaptureOptions::for_dump(self.base, self.python, self.tuning, self.locals),
         };
         (self.pid, self.core, self.lib_method, opts)
     }
@@ -773,7 +858,9 @@ impl BenchmarkArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{CaptureOptions, ProfileMode};
+    use clap::{error::ErrorKind, Parser};
+
+    use super::{CaptureOptions, Cli, Commands, ProfileMode};
 
     #[test]
     fn native_only_marks_native_unwinding_enabled() {
@@ -785,5 +872,202 @@ mod tests {
         .to_unwinder_config(chronon::ProfilingMode::Wall);
 
         assert!(config.native.enabled);
+    }
+
+    #[test]
+    fn native_tuning_maps_to_native_unwind_config() {
+        let config = CaptureOptions {
+            mode: ProfileMode::Wall,
+            native: true,
+            native_stack_size: Some(65_536),
+            native_max_frames: Some(2_048),
+            ..Default::default()
+        }
+        .to_unwinder_config(chronon::ProfilingMode::Wall);
+
+        assert_eq!(config.native.stack_size, 65_536);
+        assert_eq!(config.native.max_frames, 2_048);
+    }
+
+    #[test]
+    fn append_run_flags_propagates_native_tuning() {
+        let capture = CaptureOptions {
+            mode: ProfileMode::Wall,
+            native: true,
+            native_stack_size: Some(32_768),
+            native_max_frames: Some(4_096),
+            ..Default::default()
+        };
+        let mut cmd = std::process::Command::new("chronon");
+
+        capture.append_run_flags(&mut cmd);
+
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--native-stack-size", "32768"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--native-max-frames", "4096"]));
+    }
+
+    #[test]
+    fn run_cli_accepts_native_tuning_with_native_mode() {
+        let cli = Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--native-only",
+            "--native-stack-size",
+            "65536",
+            "--native-max-frames",
+            "4096",
+        ])
+        .expect("run CLI should accept native tuning in native mode");
+
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        let (_, _, config) = args.into_parts();
+
+        assert_eq!(config.opts.capture.native_stack_size, Some(65_536));
+        assert_eq!(config.opts.capture.native_max_frames, Some(4_096));
+        assert!(config.opts.capture.native_only);
+    }
+
+    #[test]
+    fn dump_cli_accepts_native_tuning_with_native_mode() {
+        let cli = Cli::try_parse_from([
+            "chronon",
+            "dump",
+            "--pid",
+            "1234",
+            "--native",
+            "--native-stack-size",
+            "131072",
+            "--native-max-frames",
+            "2048",
+        ])
+        .expect("dump CLI should accept native tuning in native mode");
+
+        let Commands::Dump(args) = cli.command else {
+            panic!("expected dump command");
+        };
+        let (_, _, _, opts) = args.into_parts();
+
+        assert_eq!(opts.capture.native_stack_size, Some(131_072));
+        assert_eq!(opts.capture.native_max_frames, Some(2_048));
+        assert!(opts.capture.native);
+    }
+
+    #[test]
+    fn run_cli_rejects_native_tuning_without_native_mode() {
+        let err = match Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--native-stack-size",
+            "65536",
+        ]) {
+            Ok(_) => panic!("run CLI should reject native tuning without native mode"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn dump_cli_rejects_native_tuning_without_native_mode() {
+        let err = match Cli::try_parse_from([
+            "chronon",
+            "dump",
+            "--pid",
+            "1234",
+            "--native-max-frames",
+            "4096",
+        ]) {
+            Ok(_) => panic!("dump CLI should reject native tuning without native mode"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn run_cli_rejects_zero_native_stack_size() {
+        let err = match Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--native",
+            "--native-stack-size",
+            "0",
+        ]) {
+            Ok(_) => panic!("run CLI should reject zero native stack size"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("value must be at least 1"));
+    }
+
+    #[test]
+    fn run_cli_rejects_native_stack_size_above_16_mib() {
+        let err = match Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--native",
+            "--native-stack-size",
+            "16777217", // 16 MiB + 1
+        ]) {
+            Ok(_) => panic!("run CLI should reject stack size above 16 MiB"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("16 MiB"));
+    }
+
+    #[test]
+    fn run_cli_accepts_exact_16_mib_stack_size() {
+        // 16 MiB exactly should be accepted
+        let result = Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--native",
+            "--native-stack-size",
+            "16777216", // exactly 16 MiB
+        ]);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn dump_cli_rejects_zero_native_max_frames() {
+        let err = match Cli::try_parse_from([
+            "chronon",
+            "dump",
+            "--pid",
+            "1234",
+            "--native-only",
+            "--native-max-frames",
+            "0",
+        ]) {
+            Ok(_) => panic!("dump CLI should reject zero native max frames"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("value must be at least 1"));
     }
 }

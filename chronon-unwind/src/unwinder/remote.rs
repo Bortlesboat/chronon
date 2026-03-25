@@ -4,7 +4,6 @@ use crate::cache::{CodeObjectCache, FrameCache, FrameCacheConfig, TLBCCache};
 use crate::{Process, ProcessMemory};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
-use chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE;
 use chronon_python_engine::offsets::PyDebugOffsets;
 use chronon_python_engine::ProfilingMode;
 use chronon_python_engine::PythonRuntime;
@@ -133,6 +132,29 @@ pub(crate) struct UnwinderBuilder {
     runtime: PythonRuntime,
     mode: ProfilingMode,
 }
+
+pub trait NativeCaptureConfigExt {
+    fn apply_native_config(&mut self, _config: super::config::NativeUnwindConfig) {}
+}
+
+impl NativeCaptureConfigExt for super::NoNativeCapture {}
+
+#[cfg(target_os = "linux")]
+impl NativeCaptureConfigExt for crate::native::LinuxLiveCapture {
+    fn apply_native_config(&mut self, config: super::config::NativeUnwindConfig) {
+        self.set_stack_size(config.capture_stack_size());
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl NativeCaptureConfigExt for crate::native::MacOSLiveCapture {
+    fn apply_native_config(&mut self, config: super::config::NativeUnwindConfig) {
+        self.set_stack_size(config.capture_stack_size());
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<P: ProcessMemory + Clone + Send> NativeCaptureConfigExt for crate::native::CoreFileCapture<P> {}
 
 /// Number of early samples during which macOS eagerly refreshes modules
 /// (unconditional refresh) before switching to dyld timestamp polling.
@@ -576,12 +598,7 @@ impl CoreFileUnwinder {
             _ => return Err(Error::RuntimeError("Not a core file process".to_string())),
         };
 
-        let native_config = crate::native::NativeConfig {
-            stack_size: u32::try_from(self.native_config.stack_size).unwrap_or(u32::MAX),
-            symbolize: self.native_config.symbolize,
-            inline_frames: true,
-            max_frames: 1024,
-        };
+        let native_config = self.native_config.native_engine_config();
         let native_unwinder = NativeUnwinder::for_core_file(shared_libs, native_config)?;
 
         Ok(RemoteUnwinder {
@@ -660,13 +677,16 @@ impl HybridUnwinder {
     /// Returns an error if the process cannot be attached to or the Python runtime cannot be found.
     #[cfg(target_os = "linux")]
     pub fn attach(pid: libc::pid_t) -> Result<Self> {
-        use crate::native::{LinuxLiveCapture, NativeUnwinder};
-
-        let builder = UnwinderBuilder::from_pid(pid)?;
-        let capture = LinuxLiveCapture::new(pid, DEFAULT_NATIVE_STACK_SIZE);
-        let mut native_unwinder = NativeUnwinder::new(pid, crate::native::NativeConfig::default())?;
-        let _ = native_unwinder.refresh_modules();
-        Ok(builder.build_with_native(capture, native_unwinder))
+        Self::attach_with_config(
+            pid,
+            UnwinderConfig {
+                native: super::config::NativeUnwindConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
     }
 
     /// Attach to a process for unwinding with native frame support.
@@ -675,15 +695,16 @@ impl HybridUnwinder {
     /// Returns an error if the process cannot be attached to or the Python runtime cannot be found.
     #[cfg(target_os = "macos")]
     pub fn attach(pid: libc::pid_t) -> Result<Self> {
-        use crate::native::{MacOSLiveCapture, NativeUnwinder};
-
-        let builder = UnwinderBuilder::from_pid(pid)?;
-        let task = builder.handle.task();
-        let capture = MacOSLiveCapture::new(task, DEFAULT_NATIVE_STACK_SIZE);
-        let mut native_unwinder =
-            NativeUnwinder::new(pid, task, crate::native::NativeConfig::default())?;
-        let _ = native_unwinder.refresh_modules();
-        Ok(builder.build_with_native(capture, native_unwinder))
+        Self::attach_with_config(
+            pid,
+            UnwinderConfig {
+                native: super::config::NativeUnwindConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
     }
 
     /// Attach to a process with configuration.
@@ -691,7 +712,31 @@ impl HybridUnwinder {
     /// # Errors
     /// Returns an error if the process cannot be attached to or the Python runtime cannot be found.
     pub fn attach_with_config(pid: libc::pid_t, config: UnwinderConfig) -> Result<Self> {
-        let mut unwinder = Self::attach(pid)?;
+        use crate::native::NativeUnwinder;
+
+        let builder = UnwinderBuilder::from_pid(pid)?;
+
+        #[cfg(target_os = "linux")]
+        let capture = crate::native::LinuxLiveCapture::new(pid, config.native.capture_stack_size());
+
+        #[cfg(target_os = "macos")]
+        let capture = crate::native::MacOSLiveCapture::new(
+            builder.handle.task(),
+            config.native.capture_stack_size(),
+        );
+
+        #[cfg(target_os = "linux")]
+        let mut native_unwinder = NativeUnwinder::new(pid, config.native.native_engine_config())?;
+
+        #[cfg(target_os = "macos")]
+        let mut native_unwinder = NativeUnwinder::new(
+            pid,
+            builder.handle.task(),
+            config.native.native_engine_config(),
+        )?;
+
+        let _ = native_unwinder.refresh_modules();
+        let mut unwinder = builder.build_with_native(capture, native_unwinder);
         unwinder.apply_config(config);
         Ok(unwinder)
     }
@@ -717,11 +762,26 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     }
 
     /// Apply a new configuration to the unwinder.
-    pub fn apply_config(&mut self, config: UnwinderConfig) {
+    ///
+    /// Requires `C: NativeCaptureConfigExt` so that native capture backends
+    /// can receive updated config (e.g. stack size). Implementations that
+    /// do not capture native stacks can use the default no-op impl.
+    pub fn apply_config(&mut self, config: UnwinderConfig)
+    where
+        C: NativeCaptureConfigExt,
+    {
         self.profiling_config = config.profiling;
         self.native_config = config.native;
         self.python_config = config.python;
         self.debug_config = config.debug;
+
+        if let Some(capture) = self.native_capture.as_mut() {
+            capture.apply_native_config(config.native);
+        }
+
+        if let Some(native_unwinder) = N::as_mut(&mut self.native_unwinder) {
+            native_unwinder.set_config(config.native.native_engine_config());
+        }
 
         // Warn if native mode is enabled but no capture mechanism is available.
         // This typically means the user should use HybridUnwinder instead of RemoteUnwinder.

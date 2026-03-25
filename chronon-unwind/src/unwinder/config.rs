@@ -1,7 +1,7 @@
 //! Unwinder configuration and statistics types.
 
+use crate::native::NativeConfig;
 use crate::stats::SampleErrorStats;
-use chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE;
 use chronon_python_engine::ProfilingMode;
 
 /// Profiling behavior configuration.
@@ -31,9 +31,17 @@ pub struct NativeUnwindConfig {
     /// Enable native stack unwinding.
     pub enabled: bool,
     /// Maximum native stack size in bytes.
+    ///
+    /// The native engine internally stores this as `u32`, so values above
+    /// `u32::MAX` (~4 GiB) will be clamped. The CLI enforces a 16 MiB ceiling,
+    /// but programmatic callers should stay within that range.
     pub stack_size: usize,
     /// Enable symbol resolution for native frames.
     pub symbolize: bool,
+    /// Expand inline call sites during native symbolization.
+    pub inline_frames: bool,
+    /// Maximum number of native frames to unwind before truncating.
+    pub max_frames: usize,
     /// Include pure native threads (not registered with Python) in sampling.
     ///
     /// When enabled, threads created via `pthread_create`, `std::thread`, etc.
@@ -44,11 +52,36 @@ pub struct NativeUnwindConfig {
 
 impl Default for NativeUnwindConfig {
     fn default() -> Self {
+        let native = NativeConfig::default();
         Self {
             enabled: false,
-            stack_size: DEFAULT_NATIVE_STACK_SIZE,
-            symbolize: true,
+            stack_size: native.stack_size as usize,
+            symbolize: native.symbolize,
+            inline_frames: native.inline_frames,
+            max_frames: native.max_frames,
             include_native_threads: false,
+        }
+    }
+}
+
+impl NativeUnwindConfig {
+    #[must_use]
+    pub fn capture_stack_size(self) -> usize {
+        self.stack_size
+    }
+
+    #[must_use]
+    pub fn native_engine_config(self) -> NativeConfig {
+        debug_assert!(
+            self.stack_size <= u32::MAX as usize,
+            "stack_size {} exceeds u32::MAX; the CLI caps this at 16 MiB",
+            self.stack_size
+        );
+        NativeConfig {
+            stack_size: u32::try_from(self.stack_size).unwrap_or(u32::MAX),
+            symbolize: self.symbolize,
+            inline_frames: self.inline_frames,
+            max_frames: self.max_frames,
         }
     }
 }
@@ -154,4 +187,55 @@ pub struct UnwinderStats {
     pub tlbc_lookup_failures: u64,
     /// Detailed error statistics by error type.
     pub error_stats: SampleErrorStats,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NativeUnwindConfig;
+
+    #[test]
+    fn native_unwind_default_tracks_native_engine_default() {
+        let high_level = NativeUnwindConfig::default();
+        let native = crate::native::NativeConfig::default();
+
+        assert_eq!(high_level.stack_size, native.stack_size as usize);
+        assert_eq!(high_level.symbolize, native.symbolize);
+        assert_eq!(high_level.inline_frames, native.inline_frames);
+        assert_eq!(high_level.max_frames, native.max_frames);
+        assert!(!high_level.enabled);
+        assert!(!high_level.include_native_threads);
+    }
+
+    // On 64-bit platforms, verify that oversized stack_size triggers a
+    // debug_assert in native_engine_config(). In release builds this would
+    // clamp to u32::MAX instead.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[should_panic(expected = "exceeds u32::MAX")]
+    fn native_engine_config_panics_on_oversized_stack_in_debug() {
+        let config = NativeUnwindConfig {
+            stack_size: u32::MAX as usize + 1,
+            ..Default::default()
+        };
+        let _ = config.native_engine_config();
+    }
+
+    #[test]
+    fn native_unwind_config_materializes_native_engine_config() {
+        let config = NativeUnwindConfig {
+            enabled: true,
+            stack_size: 4096,
+            symbolize: false,
+            inline_frames: false,
+            max_frames: 2048,
+            include_native_threads: true,
+        };
+
+        let native = config.native_engine_config();
+
+        assert_eq!(native.stack_size, 4096);
+        assert!(!native.symbolize);
+        assert!(!native.inline_frames);
+        assert_eq!(native.max_frames, 2048);
+    }
 }

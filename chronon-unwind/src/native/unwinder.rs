@@ -128,6 +128,36 @@ impl NativeUnwinder {
         self.core.stats()
     }
 
+    pub fn set_config(&mut self, config: NativeConfig) {
+        let symbolize = config.symbolize;
+        self.core.set_config(config);
+
+        if !symbolize {
+            return;
+        }
+
+        #[cfg(target_os = "linux")]
+        let sym_modules: Vec<SymModule> = if let Some(loader) = &self.core_module_loader {
+            loader.modules().iter().map(SymModule::from).collect()
+        } else {
+            self.module_manager
+                .modules()
+                .iter()
+                .map(SymModule::from)
+                .collect()
+        };
+
+        #[cfg(target_os = "macos")]
+        let sym_modules: Vec<SymModule> = self
+            .module_manager
+            .modules()
+            .iter()
+            .map(SymModule::from)
+            .collect();
+
+        self.core.set_symbol_modules(sym_modules);
+    }
+
     #[tracing::instrument(name = "Refresh loaded modules", level = "debug", skip(self))]
     /// Refresh module mappings and rebuild internal unwind/symbol maps if changed.
     ///
@@ -338,12 +368,12 @@ mod tests {
     #[test]
     fn test_native_config_default() {
         let config = NativeConfig::default();
-        let expected = NativeConfig {
-            stack_size: chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE as u32,
-            symbolize: true,
-            inline_frames: true,
-            max_frames: 1024,
-        };
-        assert_eq!(config, expected);
+        assert_eq!(
+            config.stack_size,
+            chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE as u32
+        );
+        assert!(config.symbolize);
+        assert!(config.inline_frames);
+        assert_eq!(config.max_frames, 1024);
     }
 }
