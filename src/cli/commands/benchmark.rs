@@ -109,7 +109,7 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
         },
     };
 
-    let unwinder = AnyUnwinder::create(pid, opts.capture.native, config).unwrap_or_else(|err| {
+    let unwinder = AnyUnwinder::create(pid, config).unwrap_or_else(|err| {
         fatal_with(target_pid_diagnostic(
             format!("Chronon couldn't attach to process {pid} for benchmarking."),
             &err,

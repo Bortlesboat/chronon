@@ -105,14 +105,13 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
     );
 
     let unwinder_config = create_unwinder_config(mode, &config.opts);
-    let unwinder = AnyUnwinder::create(pid, config.opts.capture.native, unwinder_config)
-        .unwrap_or_else(|err| {
-            fatal_with(target_pid_diagnostic(
-                format!("Chronon couldn't attach to process {pid}."),
-                &err,
-                pid,
-            ))
-        });
+    let unwinder = AnyUnwinder::create(pid, unwinder_config).unwrap_or_else(|err| {
+        fatal_with(target_pid_diagnostic(
+            format!("Chronon couldn't attach to process {pid}."),
+            &err,
+            pid,
+        ))
+    });
     let mut unwinder = unwinder
         .init(ThreadSelection::AllThreads)
         .unwrap_or_else(|err| {

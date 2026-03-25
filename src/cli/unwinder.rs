@@ -63,8 +63,8 @@ pub enum InitializedAnyUnwinder {
 }
 
 impl AnyUnwinder {
-    pub fn create(pid: i32, native: bool, config: UnwinderConfig) -> Result<Self> {
-        if native {
+    pub fn create(pid: i32, config: UnwinderConfig) -> Result<Self> {
+        if config.native_enabled() {
             Ok(AnyUnwinder::Hybrid(HybridUnwinder::attach_with_config(
                 pid, config,
             )?))

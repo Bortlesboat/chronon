@@ -151,7 +151,7 @@ struct RenderedThread {
 }
 
 fn should_filter_runtime(opts: &DumpOptions) -> bool {
-    !opts.capture.show_python_runtime && opts.capture.native
+    !opts.capture.show_python_runtime && opts.capture.native_enabled()
 }
 
 fn build_frame_formatter<'a>(
@@ -262,7 +262,7 @@ pub fn run(
             );
         }
 
-        let unwinder = AnyUnwinder::create(p, opts.capture.native, config).unwrap_or_else(|err| {
+        let unwinder = AnyUnwinder::create(p, config).unwrap_or_else(|err| {
             fatal_with(target_pid_diagnostic(
                 format!("Chronon couldn't attach to process {p} for dumping."),
                 &err,
@@ -557,4 +557,50 @@ fn print_native_only_results(threads: &[RenderedThread], source_desc: &str) {
     }
 
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_filter_runtime, DumpDisplayOptions, DumpOptions};
+    use crate::cli::CaptureOptions;
+
+    #[test]
+    fn runtime_filter_applies_in_native_mode() {
+        let opts = DumpOptions {
+            display: DumpDisplayOptions::default(),
+            capture: CaptureOptions {
+                native: true,
+                ..Default::default()
+            },
+        };
+
+        assert!(should_filter_runtime(&opts));
+    }
+
+    #[test]
+    fn runtime_filter_applies_in_native_only_mode() {
+        let opts = DumpOptions {
+            display: DumpDisplayOptions::default(),
+            capture: CaptureOptions {
+                native_only: true,
+                ..Default::default()
+            },
+        };
+
+        assert!(should_filter_runtime(&opts));
+    }
+
+    #[test]
+    fn runtime_filter_is_disabled_when_runtime_frames_are_requested() {
+        let opts = DumpOptions {
+            display: DumpDisplayOptions::default(),
+            capture: CaptureOptions {
+                native_only: true,
+                show_python_runtime: true,
+                ..Default::default()
+            },
+        };
+
+        assert!(!should_filter_runtime(&opts));
+    }
 }

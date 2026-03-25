@@ -716,6 +716,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         N::as_ref(&self.native_unwinder).map(crate::native::NativeUnwinder::loaded_module_names)
     }
 
+    /// Apply a new configuration to the unwinder.
     pub fn apply_config(&mut self, config: UnwinderConfig) {
         self.profiling_config = config.profiling;
         self.native_config = config.native;

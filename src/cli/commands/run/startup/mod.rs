@@ -372,7 +372,7 @@ impl<'a> StartupProbeContext<'a> {
     /// Returns an error if the process is not Python or the runtime is not
     /// yet initialized.
     pub(super) fn create_unwinder(self, pid: i32) -> chronon::Result<AnyUnwinder> {
-        AnyUnwinder::create(pid, self.opts.capture.native, self.unwinder_config)
+        AnyUnwinder::create(pid, self.unwinder_config)
     }
 
     fn effective_executable_kind(self, pid: i32) -> ExecutableKind {

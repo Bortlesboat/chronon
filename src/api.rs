@@ -9,7 +9,8 @@ use std::rc::Rc;
 use chronon_formats::collectors::binary_format::StatusFlags;
 
 use crate::{
-    HybridUnwinder, InitializedHybridUnwinder, ProfilingMode, ThreadSelection, UnwinderConfig,
+    HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder, ProfilingMode,
+    PythonUnwinder, ThreadSelection, UnwinderConfig,
 };
 
 /// Errors that can occur during sampling.
@@ -681,6 +682,36 @@ impl Default for SamplerBuilder {
 }
 
 impl SamplerBuilder {
+    #[inline]
+    fn thread_selection(self) -> ThreadSelection {
+        self.mode.thread_selection()
+    }
+
+    fn unwinder_config(self) -> UnwinderConfig {
+        use crate::{DebugConfig, NativeUnwindConfig, ProfilingConfig, PythonUnwindConfig};
+
+        let should_filter = !matches!(self.mode, SamplingMode::All);
+
+        UnwinderConfig {
+            profiling: ProfilingConfig {
+                mode: self.mode.into(),
+                blocking: self.features.blocking,
+                skip_non_matching_threads: should_filter,
+                ..Default::default()
+            },
+            native: NativeUnwindConfig {
+                enabled: self.features.native,
+                ..Default::default()
+            },
+            python: PythonUnwindConfig {
+                cache_frames: self.cache,
+                opcodes: self.features.opcodes,
+                ..Default::default()
+            },
+            debug: DebugConfig::default(),
+        }
+    }
+
     /// Enable native (C/C++/Rust) stack unwinding.
     #[must_use]
     pub fn native(mut self) -> Self {
@@ -762,12 +793,41 @@ impl SamplerBuilder {
     }
 }
 
+enum SamplerUnwinder {
+    Python(InitializedPythonUnwinder),
+    Hybrid(InitializedHybridUnwinder),
+}
+
+impl SamplerUnwinder {
+    fn get_stack_trace(
+        &mut self,
+    ) -> std::result::Result<Vec<crate::InterpreterResult>, chronon_unwind::Error> {
+        match self {
+            Self::Python(unwinder) => unwinder.get_stack_trace(),
+            Self::Hybrid(unwinder) => unwinder.get_stack_trace(),
+        }
+    }
+
+    fn python_version(&self) -> (u8, u8, u8) {
+        let offsets = match self {
+            Self::Python(unwinder) => unwinder.debug_offsets(),
+            Self::Hybrid(unwinder) => unwinder.debug_offsets(),
+        };
+
+        (
+            offsets.major_version() as u8,
+            offsets.minor_version() as u8,
+            offsets.micro_version() as u8,
+        )
+    }
+}
+
 /// Main entry point for stack sampling.
 ///
 /// Owns all buffers and reuses them across samples for zero allocation.
 pub struct Sampler {
-    /// Internal unwinder (uses `InitializedHybridUnwinder` for native stack support).
-    unwinder: InitializedHybridUnwinder,
+    /// Internal unwinder selected from the builder's native mode.
+    unwinder: SamplerUnwinder,
     /// Pre-allocated result buffer.
     result: StackTrace,
 }
@@ -792,12 +852,8 @@ impl Sampler {
 
     /// Attach with custom configuration.
     fn attach_with_config(pid: i32, config: SamplerBuilder) -> Result<Self> {
-        use crate::{DebugConfig, NativeUnwindConfig, ProfilingConfig, PythonUnwindConfig};
-
-        let features = config.features;
-
         // --native and --blocking are mutually exclusive
-        if features.native && features.blocking {
+        if config.features.native && config.features.blocking {
             return Err(Error::Attach(
                 "--native and --blocking cannot be used together. \
                  Native mode already includes thread suspension."
@@ -805,36 +861,18 @@ impl Sampler {
             ));
         }
 
-        // Enable thread filtering for all modes except All (wall-clock).
-        // This filters threads based on their status flags (HAS_GIL, ON_CPU, HAS_EXCEPTION).
-        // For Wall mode, should_skip() returns false so no filtering occurs even with this enabled.
-        let should_filter = !matches!(config.mode, SamplingMode::All);
+        let unwinder_config = config.unwinder_config();
+        let thread_selection = config.thread_selection();
 
-        let unwinder_config = UnwinderConfig {
-            profiling: ProfilingConfig {
-                mode: config.mode.into(),
-                blocking: features.blocking,
-                skip_non_matching_threads: should_filter,
-                ..Default::default()
-            },
-            native: NativeUnwindConfig {
-                enabled: features.native,
-                ..Default::default()
-            },
-            python: PythonUnwindConfig {
-                cache_frames: config.cache,
-                opcodes: features.opcodes,
-                ..Default::default()
-            },
-            debug: DebugConfig::default(),
+        let unwinder = if unwinder_config.native_enabled() {
+            let unwinder = HybridUnwinder::attach_with_config(pid, unwinder_config)
+                .map_err(map_attach_error)?;
+            SamplerUnwinder::Hybrid(unwinder.init(thread_selection).map_err(Error::from)?)
+        } else {
+            let unwinder =
+                PythonUnwinder::with_config(pid, unwinder_config).map_err(map_attach_error)?;
+            SamplerUnwinder::Python(unwinder.init(thread_selection).map_err(Error::from)?)
         };
-
-        let unwinder =
-            HybridUnwinder::attach_with_config(pid, unwinder_config).map_err(map_attach_error)?;
-
-        let unwinder = unwinder
-            .init(config.mode.thread_selection())
-            .map_err(Error::from)?;
 
         Ok(Self {
             unwinder,
@@ -877,12 +915,7 @@ impl Sampler {
     /// Returns (major, minor, micro) version tuple.
     #[inline]
     pub fn python_version(&self) -> (u8, u8, u8) {
-        let offsets = self.unwinder.debug_offsets();
-        (
-            offsets.major_version() as u8,
-            offsets.minor_version() as u8,
-            offsets.micro_version() as u8,
-        )
+        self.unwinder.python_version()
     }
 
     /// Sample into user-provided buffer.
@@ -966,6 +999,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampler_builder_defaults_to_python_only_config() {
+        let config = SamplerBuilder::default().unwinder_config();
+
+        assert!(!config.native.enabled);
+        assert!(config.python.cache_frames);
+        assert!(!config.profiling.skip_non_matching_threads);
+    }
+
+    #[test]
+    fn sampler_builder_native_and_cpu_mode_map_into_unwinder_config() {
+        let config = SamplerBuilder::default()
+            .native()
+            .mode(SamplingMode::CpuOnly)
+            .opcodes()
+            .no_cache()
+            .unwinder_config();
+
+        assert!(config.native.enabled);
+        assert!(config.profiling.skip_non_matching_threads);
+        assert_eq!(config.profiling.mode, ProfilingMode::Cpu);
+        assert!(config.python.opcodes);
+        assert!(!config.python.cache_frames);
+    }
 
     #[test]
     fn test_thread_status_display() {

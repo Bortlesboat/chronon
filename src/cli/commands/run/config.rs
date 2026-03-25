@@ -65,25 +65,7 @@ pub(super) fn create_unwinder_config(
 
 /// Warn users about high overhead configurations
 pub(super) fn warn_high_overhead_config(target_rate: u64, opts: &RunOptions) {
-    let is_high_rate = target_rate == 0 || target_rate > HIGH_RATE_THRESHOLD;
-
-    if !is_high_rate {
-        return;
-    }
-
-    let rate_desc = if target_rate == 0 {
-        "maximum".to_string()
-    } else {
-        format_rate(target_rate)
-    };
-
-    let (flags, overhead_pct, safe_rate) = if opts.capture.native && opts.capture.blocking {
-        ("`--native --blocking`", 75, "50k")
-    } else if opts.capture.blocking {
-        ("`--blocking`", 90, "100k")
-    } else if opts.capture.native {
-        ("`--native`", 75, "100k")
-    } else {
+    let Some((flags, overhead_pct, safe_rate)) = high_overhead_warning(target_rate, opts) else {
         return;
     };
 
@@ -92,12 +74,47 @@ pub(super) fn warn_high_overhead_config(target_rate: u64, opts: &RunOptions) {
             "This profiling configuration may cause substantial slowdown in the target process.",
         )
         .detail(format!(
-            "{flags} at {rate_desc} can impose roughly {overhead_pct}% overhead."
+            "{flags} at {} can impose roughly {overhead_pct}% overhead.",
+            if target_rate == 0 {
+                "maximum".to_string()
+            } else {
+                format_rate(target_rate)
+            }
         ))
         .fix(format!(
             "Reduce the rate to `-r {safe_rate}` or lower if you need less disruption."
         )),
     );
+}
+
+fn high_overhead_warning(
+    target_rate: u64,
+    opts: &RunOptions,
+) -> Option<(String, u32, &'static str)> {
+    let is_high_rate = target_rate == 0 || target_rate > HIGH_RATE_THRESHOLD;
+
+    if !is_high_rate {
+        return None;
+    }
+
+    let native_flag = if opts.capture.native_only {
+        "--native-only"
+    } else {
+        "--native"
+    };
+    let native_enabled = opts.capture.native_enabled();
+
+    let (flags, overhead_pct, safe_rate) = if native_enabled && opts.capture.blocking {
+        (format!("`{native_flag} --blocking`"), 75, "50k")
+    } else if opts.capture.blocking {
+        ("`--blocking`".to_string(), 90, "100k")
+    } else if native_enabled {
+        (format!("`{native_flag}`"), 75, "100k")
+    } else {
+        return None;
+    };
+
+    Some((flags, overhead_pct, safe_rate))
 }
 
 /// Resolve a command name to its full path using `$PATH`.
@@ -247,7 +264,7 @@ pub(super) fn format_rate(rate: u64) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{parse_rate, should_use_traced_spawn_startup, RunOptions};
+    use super::{high_overhead_warning, parse_rate, should_use_traced_spawn_startup, RunOptions};
     use crate::cli::CaptureOptions;
 
     fn run_options() -> RunOptions {
@@ -301,5 +318,17 @@ mod tests {
         let mut opts = run_options();
         opts.capture.native_only = true;
         assert!(!should_use_traced_spawn_startup(&opts));
+    }
+
+    #[test]
+    fn native_only_uses_native_overhead_warning_bucket() {
+        let mut opts = run_options();
+        opts.capture.native_only = true;
+
+        let warning = high_overhead_warning(200_000, &opts).expect("expected warning");
+
+        assert_eq!(warning.0, "`--native-only`");
+        assert_eq!(warning.1, 75);
+        assert_eq!(warning.2, "100k");
     }
 }

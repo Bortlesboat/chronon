@@ -522,6 +522,11 @@ impl Default for CaptureOptions {
 
 impl CaptureOptions {
     #[must_use]
+    pub(crate) fn native_enabled(self) -> bool {
+        self.native || self.native_only
+    }
+
+    #[must_use]
     pub(crate) fn for_run(mode: ProfileMode, args: RunCaptureArgs) -> Self {
         Self {
             mode,
@@ -595,7 +600,7 @@ impl CaptureOptions {
                 ..Default::default()
             },
             native: NativeUnwindConfig {
-                enabled: self.native,
+                enabled: self.native_enabled(),
                 include_native_threads: self.native_all_threads,
                 ..Default::default()
             },
@@ -763,5 +768,22 @@ impl BenchmarkArgs {
             show_stats: self.show_stats,
         };
         (self.pid, self.duration, self.threads, opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CaptureOptions, ProfileMode};
+
+    #[test]
+    fn native_only_marks_native_unwinding_enabled() {
+        let config = CaptureOptions {
+            mode: ProfileMode::Wall,
+            native_only: true,
+            ..Default::default()
+        }
+        .to_unwinder_config(chronon::ProfilingMode::Wall);
+
+        assert!(config.native.enabled);
     }
 }
