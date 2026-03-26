@@ -77,7 +77,7 @@ impl CliDiagnostic {
 
     pub fn render(&self) -> String {
         let mut rendered = String::new();
-        report_handler()
+        render_handler()
             .render_report(&mut rendered, self)
             .expect("rendering diagnostic should succeed");
         let trimmed_len = rendered.trim_end().len();
@@ -136,28 +136,43 @@ impl Diagnostic for RelatedDiagnostic {
     }
 }
 
+fn diagnostic_width() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|value| value.clamp(72, 110))
+        .unwrap_or(92)
+}
+
+fn make_handler(theme: GraphicalTheme) -> GraphicalReportHandler {
+    let mut theme = theme;
+    theme.characters.advice = "•".to_string();
+    GraphicalReportHandler::new_themed(theme)
+        .with_width(diagnostic_width())
+        .without_cause_chain()
+        .with_show_related_as_nested(true)
+}
+
+/// Handler for terminal output (colored when stderr is a tty).
 fn report_handler() -> &'static GraphicalReportHandler {
     use std::sync::OnceLock;
     static HANDLER: OnceLock<GraphicalReportHandler> = OnceLock::new();
     HANDLER.get_or_init(|| {
-        let width = std::env::var("COLUMNS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .map(|value| value.clamp(72, 110))
-            .unwrap_or(92);
-
-        let mut theme = if std::io::stderr().is_terminal() {
+        let theme = if std::io::stderr().is_terminal() {
             GraphicalTheme::unicode()
         } else {
             GraphicalTheme::unicode_nocolor()
         };
-        theme.characters.advice = "•".to_string();
-
-        GraphicalReportHandler::new_themed(theme)
-            .with_width(width)
-            .without_cause_chain()
-            .with_show_related_as_nested(true)
+        make_handler(theme)
     })
+}
+
+/// Handler for rendering to a String (never colored, so `.contains()`
+/// checks work regardless of terminal state).
+fn render_handler() -> &'static GraphicalReportHandler {
+    use std::sync::OnceLock;
+    static HANDLER: OnceLock<GraphicalReportHandler> = OnceLock::new();
+    HANDLER.get_or_init(|| make_handler(GraphicalTheme::unicode_nocolor()))
 }
 
 fn push_related_if_present(lines: &mut Vec<RelatedDiagnostic>, value: String, severity: Severity) {
@@ -183,7 +198,12 @@ fn set_if_present(slot: &mut Option<String>, value: String) {
 
 fn emit_diagnostic(message: &CliDiagnostic) {
     let _ = std::io::stdout().flush();
-    eprintln!("{}", message.render());
+    let mut rendered = String::new();
+    report_handler()
+        .render_report(&mut rendered, message)
+        .expect("rendering diagnostic should succeed");
+    eprint!("{}", rendered.trim_end());
+    eprintln!();
 }
 
 pub fn fatal_with(message: CliDiagnostic) -> ! {

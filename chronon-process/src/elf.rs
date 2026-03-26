@@ -260,14 +260,16 @@ mod tests {
     #[test]
     fn test_c_pie_uniform_bias() {
         let segs = c_pie_segments();
+        // These segments come from a real Linux C binary with 4 KiB pages.
+        let find = |off| find_load_segment_for_file_offset_pagesz(&segs, off, 0x1000);
 
-        let matched = find_load_segment_for_file_offset(&segs, 0x0).unwrap();
+        let matched = find(0x0).unwrap();
         assert_eq!(matched.p_offset, 0x0);
 
-        let matched = find_load_segment_for_file_offset(&segs, 0x1000).unwrap();
+        let matched = find(0x1000).unwrap();
         assert_eq!(matched.p_offset, 0x1000);
 
-        let matched = find_load_segment_for_file_offset(&segs, 0x2000).unwrap();
+        let matched = find(0x2000).unwrap();
         assert!(
             matched.p_offset == 0x2000 || matched.p_offset == 0x2e00,
             "ambiguous case: either segment is acceptable"
@@ -288,30 +290,22 @@ mod tests {
     #[test]
     fn test_single_segment() {
         let segs = vec![seg(0x0, 0x5000, 0x5000, 0x0)];
+        let find = |off| find_load_segment_for_file_offset_pagesz(&segs, off, 0x1000);
 
-        assert_eq!(
-            find_load_segment_for_file_offset(&segs, 0x0)
-                .unwrap()
-                .p_offset,
-            0x0
-        );
-        assert_eq!(
-            find_load_segment_for_file_offset(&segs, 0x4000)
-                .unwrap()
-                .p_offset,
-            0x0
-        );
-        assert!(find_load_segment_for_file_offset(&segs, 0x5000).is_none());
+        assert_eq!(find(0x0).unwrap().p_offset, 0x0);
+        assert_eq!(find(0x4000).unwrap().p_offset, 0x0);
+        assert!(find(0x5000).is_none());
     }
 
     #[test]
     fn test_bss_memsz_extends_range() {
         let segs = vec![seg(0x1000, 0x100, 0x2000, 0x1000)];
+        let find = |off| find_load_segment_for_file_offset_pagesz(&segs, off, 0x1000);
 
-        let matched = find_load_segment_for_file_offset(&segs, 0x2000);
+        let matched = find(0x2000);
         assert!(matched.is_some(), "BSS region must be covered by memsz");
 
-        assert!(find_load_segment_for_file_offset(&segs, 0x3000).is_none());
+        assert!(find(0x3000).is_none());
     }
 
     #[test]

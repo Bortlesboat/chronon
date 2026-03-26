@@ -1253,6 +1253,7 @@ mod tests {
         assert!(!is_eval_frame("some_function.llvm.123"));
     }
 
+    #[cfg(target_os = "linux")]
     fn test_sym_module(path: &str) -> SymModule {
         SymModule {
             path: PathBuf::from(path),
