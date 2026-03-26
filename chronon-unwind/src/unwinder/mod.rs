@@ -5,8 +5,8 @@ mod process_impl;
 mod remote;
 
 pub use config::{
-    DebugConfig, NativeUnwindConfig, ProfilingConfig, PythonUnwindConfig, UnwinderConfig,
-    UnwinderStats,
+    DebugConfig, NativeUnwindConfig, PhaseTimingStats, ProfilingConfig, PythonUnwindConfig,
+    UnwinderConfig, UnwinderStats,
 };
 pub use remote::{
     ControllerState, Initialized, NativeDisabled, NativeEnabled, NativeState, RemoteUnwinder,

@@ -1102,6 +1102,24 @@ mod benchmark_command {
             ],
             "show-stats should display unwinder/error statistics sections",
         );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .to_lowercase();
+        assert!(
+            combined.contains("target stopped % of runtime"),
+            "benchmark stats should include target stopped percentage.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("profiler work breakdown"),
+            "benchmark stats should include the profiler work breakdown.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("python unwind"),
+            "benchmark stats should include the python unwind phase.\nGot: {combined}"
+        );
     }
 
     #[test]
@@ -1147,6 +1165,26 @@ mod benchmark_command {
         assert!(
             combined.contains("average call time"),
             "run --show-stats should include average call time.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("target stopped % of runtime"),
+            "run --show-stats should include target stopped percentage.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("estimated stop-induced slowdown"),
+            "run --show-stats should include slowdown estimate.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("profiler work breakdown"),
+            "run --show-stats should include the profiler work breakdown.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("python unwind"),
+            "run --show-stats should include the python unwind phase.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("other"),
+            "run --show-stats should include the residual other bucket.\nGot: {combined}"
         );
         assert!(
             combined.contains("unwinder statistics"),

@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use colored::Colorize;
 
-use chronon::{ThreadSelection, UnwinderConfig};
+use chronon::ThreadSelection;
 
 use crate::cli::output::{fatal_with, target_pid_diagnostic};
 use crate::cli::stats_output::{
     print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
-    success_rate_color, SamplingStatsSummary,
+    success_rate_color, ImpactMetrics, SamplingCounts, SamplingStatsSummary,
 };
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 use crate::cli::ThreadMode;
@@ -23,6 +23,7 @@ struct BenchmarkResults {
     sample_count: u64,
     fail_count: u64,
     total_work_time: f64,
+    impact: ImpactMetrics,
 }
 
 pub struct BenchmarkOptions {
@@ -31,8 +32,6 @@ pub struct BenchmarkOptions {
 }
 
 pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions) {
-    use chronon::{DebugConfig, NativeUnwindConfig, ProfilingConfig, PythonUnwindConfig};
-
     println!("{}", "Chronon Benchmark Tool".magenta().bold());
     println!("{}", "=".repeat(22).magenta().bold());
     println!();
@@ -89,25 +88,10 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
 
     println!("\n{}", "Initializing unwinder...".blue());
 
-    let config = UnwinderConfig {
-        profiling: ProfilingConfig {
-            only_active_thread,
-            blocking: opts.capture.blocking,
-            ..Default::default()
-        },
-        native: NativeUnwindConfig {
-            enabled: opts.capture.native,
-            ..Default::default()
-        },
-        python: PythonUnwindConfig {
-            cache_frames: opts.capture.cache_frames,
-            ..Default::default()
-        },
-        debug: DebugConfig {
-            collect_stats: true,
-            ..Default::default()
-        },
-    };
+    let mut config = opts
+        .capture
+        .to_unwinder_config(chronon::ProfilingMode::Wall);
+    config.profiling.only_active_thread = only_active_thread;
 
     let unwinder = AnyUnwinder::create(pid, config).unwrap_or_else(|err| {
         fatal_with(target_pid_diagnostic(
@@ -130,11 +114,16 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
 
     println!("{}", "Unwinder initialized successfully".green());
 
-    let results = run_benchmark(&mut unwinder, duration);
-    print_benchmark_results(&results);
-    print_unwinder_stats(&unwinder, opts.show_stats, results.sample_count);
+    let results = run_benchmark(&mut unwinder, duration, opts.show_stats);
+    let sample_count = results.sample_count;
+    print_benchmark_results(results);
+    print_unwinder_stats(&unwinder, opts.show_stats, sample_count);
 }
-fn run_benchmark(unwinder: &mut InitializedAnyUnwinder, duration_seconds: u64) -> BenchmarkResults {
+fn run_benchmark(
+    unwinder: &mut InitializedAnyUnwinder,
+    duration_seconds: u64,
+    show_stats: bool,
+) -> BenchmarkResults {
     let mut sample_count: u64 = 0;
     let mut fail_count: u64 = 0;
     let mut total_work_time: f64 = 0.0;
@@ -206,17 +195,21 @@ fn run_benchmark(unwinder: &mut InitializedAnyUnwinder, duration_seconds: u64) -
         sample_count,
         fail_count,
         total_work_time,
+        impact: ImpactMetrics::from_stats(unwinder.get_stats(), show_stats),
     }
 }
 
-fn print_benchmark_results(results: &BenchmarkResults) {
+fn print_benchmark_results(results: BenchmarkResults) {
     let summary = SamplingStatsSummary::benchmark(
         "get_stack_trace() Benchmark Results",
         results.wall_time,
-        results.total_attempts,
-        results.sample_count,
-        results.fail_count,
+        SamplingCounts {
+            total_attempts: results.total_attempts,
+            successful_count: results.sample_count,
+            failed_count: results.fail_count,
+        },
         results.total_work_time,
+        results.impact,
     );
     print_sampling_stats_summary(&summary);
 }

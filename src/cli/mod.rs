@@ -589,7 +589,7 @@ impl CaptureOptions {
     }
 
     #[must_use]
-    pub(crate) fn for_run(mode: ProfileMode, args: RunCaptureArgs) -> Self {
+    pub(crate) fn for_run(mode: ProfileMode, args: RunCaptureArgs, collect_stats: bool) -> Self {
         Self {
             mode,
             native: args.base.native,
@@ -603,7 +603,7 @@ impl CaptureOptions {
             opcodes: args.opcodes,
             cache_frames: true,
             locals: false,
-            collect_stats: true,
+            collect_stats,
         }
     }
 
@@ -632,13 +632,17 @@ impl CaptureOptions {
     }
 
     #[must_use]
-    pub(crate) fn for_benchmark(base: BaseProfileArgs, cache_frames: bool) -> Self {
+    pub(crate) fn for_benchmark(
+        base: BaseProfileArgs,
+        cache_frames: bool,
+        collect_stats: bool,
+    ) -> Self {
         Self {
             mode: ProfileMode::Wall,
             native: base.native,
             blocking: base.blocking,
             cache_frames,
-            collect_stats: true,
+            collect_stats,
             ..Self::default()
         }
     }
@@ -792,7 +796,7 @@ impl RunArgs {
         let output = self
             .output
             .unwrap_or_else(|| self.format.default_filename().to_string());
-        let capture = CaptureOptions::for_run(self.mode, self.capture);
+        let capture = CaptureOptions::for_run(self.mode, self.capture, self.show_stats);
         let config = commands::run::RunConfig {
             output,
             format: self.format,
@@ -849,7 +853,7 @@ impl BenchmarkArgs {
         self,
     ) -> (i32, u64, ThreadMode, commands::benchmark::BenchmarkOptions) {
         let opts = commands::benchmark::BenchmarkOptions {
-            capture: CaptureOptions::for_benchmark(self.base, !self.no_cache),
+            capture: CaptureOptions::for_benchmark(self.base, !self.no_cache, self.show_stats),
             show_stats: self.show_stats,
         };
         (self.pid, self.duration, self.threads, opts)

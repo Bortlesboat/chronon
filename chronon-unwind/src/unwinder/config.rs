@@ -1,5 +1,7 @@
 //! Unwinder configuration and statistics types.
 
+use std::time::Duration;
+
 use crate::native::NativeConfig;
 use crate::stats::SampleErrorStats;
 use chronon_python_engine::ProfilingMode;
@@ -171,6 +173,84 @@ impl UnwinderConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhaseTimingStats {
+    /// Time spent issuing stop/resume control operations.
+    pub suspend_control: Duration,
+    /// Time spent capturing native registers/stack snapshots.
+    pub native_capture: Duration,
+    /// Time spent unwinding Python frames.
+    pub python_unwind: Duration,
+    /// Time spent producing raw native stacks.
+    pub native_unwind: Duration,
+    /// Time spent resolving native symbols for raw stacks.
+    pub symbolization: Duration,
+    /// Time spent merging Python and native stacks.
+    pub merge: Duration,
+}
+
+impl PhaseTimingStats {
+    /// All phases as labeled durations. The exhaustive destructure ensures a
+    /// compile error when a new field is added but not listed here.
+    pub fn phases(&self) -> [(&'static str, Duration); 6] {
+        let Self {
+            suspend_control,
+            native_capture,
+            python_unwind,
+            native_unwind,
+            symbolization,
+            merge,
+        } = *self;
+        [
+            ("Suspend control", suspend_control),
+            ("Native capture", native_capture),
+            ("Python unwind", python_unwind),
+            ("Native unwind", native_unwind),
+            ("Symbolization", symbolization),
+            ("Merge", merge),
+        ]
+    }
+}
+
+/// Accumulate elapsed time of `$body` into `$slot` when `$enabled` is true.
+/// Returns the value produced by `$body` regardless of the flag.
+///
+/// Callers usually point `$slot` at `self.stats.phase_timing.<field>` while
+/// `$body` pokes at the rest of `self`, since Rust gets very principled about
+/// split borrows the moment you actually need one.
+///
+/// `$body` is evaluated inside an internal closure so `?` and `return` remain
+/// local to the timed expression and the elapsed time is still accumulated.
+/// `break` and `continue` are not supported inside the timed body. Apparently
+/// some luxuries are still out of scope.
+#[macro_export]
+macro_rules! time_phase {
+    ($enabled:expr, $slot:expr, $body:expr) => {{
+        fn __chronon_time_phase_call<T, F: FnOnce() -> T>(f: F) -> T {
+            f()
+        }
+
+        if $enabled {
+            let started_at = std::time::Instant::now();
+            let result = __chronon_time_phase_call(|| $body);
+            $slot += started_at.elapsed();
+            result
+        } else {
+            __chronon_time_phase_call(|| $body)
+        }
+    }};
+}
+
+/// Execute `$body` only when `$enabled` is true.
+#[macro_export]
+macro_rules! stats_do {
+    ($enabled:expr, $body:block) => {{
+        if $enabled {
+            $body
+        }
+    }};
+}
+
 /// Statistics collected during unwinding operations.
 #[derive(Debug, Clone, Default)]
 pub struct UnwinderStats {
@@ -183,6 +263,16 @@ pub struct UnwinderStats {
     pub frames_read_from_memory: u64,
     pub memory_reads: u64,
     pub memory_bytes_read: u64,
+    /// Cumulative time target threads spent stopped during sampling.
+    ///
+    /// Measured from *after* the stop syscall returns (thread confirmed stopped)
+    /// to *after* the resume syscall returns. Does not include the stop syscall
+    /// latency itself, which is accounted for in `phase_timing.suspend_control`.
+    /// Because this accumulates per-thread durations, it can exceed wall time
+    /// when multiple threads are stopped sequentially.
+    pub target_stop_time: Duration,
+    /// Non-overlapping phase timings that break down profiler work.
+    pub phase_timing: PhaseTimingStats,
     /// Number of TLBC lookups that failed (free-threaded Python only).
     pub tlbc_lookup_failures: u64,
     /// Detailed error statistics by error type.

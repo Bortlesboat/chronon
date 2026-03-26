@@ -84,11 +84,13 @@ impl AnyUnwinder {
         pid: i32,
         mode: ProfilingMode,
         native_config: chronon::NativeUnwindConfig,
+        collect_stats: bool,
     ) -> Result<Self> {
         Ok(AnyUnwinder::NativeOnly(NativeOnlyUnwinder::new(
             pid,
             mode,
             native_config,
+            collect_stats,
         )?))
     }
 }
@@ -351,7 +353,7 @@ impl InitUnwinder for NativeOnlyUnwinder {
     }
 
     fn get_stats(&self) -> Result<&UnwinderStats> {
-        Ok(&self.stats)
+        NativeOnlyUnwinder::get_stats(self)
     }
 
     fn python_version(&self) -> (u8, u8, u8) {
@@ -385,7 +387,7 @@ impl InitUnwinder for CoreNativeOnlyUnwinder {
     }
 
     fn get_stats(&self) -> Result<&UnwinderStats> {
-        Ok(&self.stats)
+        CoreNativeOnlyUnwinder::get_stats(self)
     }
 
     fn python_version(&self) -> (u8, u8, u8) {

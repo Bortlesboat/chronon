@@ -9,6 +9,7 @@ use super::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 const STATS_HEADER_WIDTH: usize = 60;
 const SUCCESS_RATE_HIGH_THRESHOLD: f64 = 95.0;
 const SUCCESS_RATE_MEDIUM_THRESHOLD: f64 = 80.0;
+const BREAKDOWN_BAR_WIDTH: usize = 20;
 
 pub(crate) fn success_rate_color(rate: f64) -> Color {
     if rate >= SUCCESS_RATE_HIGH_THRESHOLD {
@@ -25,13 +26,110 @@ enum SamplingStatsKind {
     ProfilingRun { collected_samples: u64 },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SamplingCounts {
+    pub total_attempts: u64,
+    pub successful_count: u64,
+    pub failed_count: u64,
+}
+
+/// Phase timings converted to `f64` seconds for display.
+///
+/// Built from [`chronon::PhaseTimingStats::phases()`], which uses an exhaustive
+/// destructure to guarantee a compile error when a new phase is added.
+#[derive(Clone, Default)]
+pub(crate) struct PhaseTimingSummary {
+    phases: Vec<(&'static str, f64)>,
+}
+
+impl From<&chronon::PhaseTimingStats> for PhaseTimingSummary {
+    fn from(stats: &chronon::PhaseTimingStats) -> Self {
+        Self {
+            phases: stats
+                .phases()
+                .into_iter()
+                .map(|(label, dur)| (label, dur.as_secs_f64()))
+                .collect(),
+        }
+    }
+}
+
+fn pct_of_work(secs: f64, total_work_secs: f64) -> f64 {
+    if total_work_secs > 0.0 {
+        secs / total_work_secs * 100.0
+    } else {
+        0.0
+    }
+}
+
+impl PhaseTimingSummary {
+    fn tracked_secs(&self) -> f64 {
+        self.phases.iter().map(|(_, secs)| secs).sum()
+    }
+
+    fn other_secs(&self, total_work_secs: f64) -> f64 {
+        (total_work_secs - self.tracked_secs()).max(0.0)
+    }
+
+    fn phase_rows(&self, total_work_secs: f64) -> Vec<(&'static str, f64, f64)> {
+        let mut rows: Vec<_> = self
+            .phases
+            .iter()
+            .filter(|(_, secs)| *secs > 0.0)
+            .map(|(label, secs)| (*label, *secs, pct_of_work(*secs, total_work_secs)))
+            .collect();
+
+        let other_secs = self.other_secs(total_work_secs);
+        if other_secs > 0.0 {
+            rows.push((
+                "Other",
+                other_secs,
+                pct_of_work(other_secs, total_work_secs),
+            ));
+        }
+        rows
+    }
+}
+
+/// Profiler impact metrics grouped for named-field construction.
+#[derive(Clone, Default)]
+pub(crate) struct ImpactMetrics {
+    pub target_stop_time_secs: f64,
+    pub phase_timing: PhaseTimingSummary,
+    pub show: bool,
+}
+
+impl ImpactMetrics {
+    /// Build impact metrics from unwinder stats, showing the impact section
+    /// only when `show_stats` is requested and profiler work was recorded
+    /// (non-zero stop time or phase timing).
+    pub(crate) fn from_stats(
+        stats: Result<&chronon::UnwinderStats, chronon::Error>,
+        show_stats: bool,
+    ) -> Self {
+        let (target_stop_time_secs, phase_timing) = stats
+            .map(|s| {
+                (
+                    s.target_stop_time.as_secs_f64(),
+                    PhaseTimingSummary::from(&s.phase_timing),
+                )
+            })
+            .unwrap_or((0.0, PhaseTimingSummary::default()));
+        let show = show_stats && (target_stop_time_secs > 0.0 || phase_timing.tracked_secs() > 0.0);
+        Self {
+            target_stop_time_secs,
+            phase_timing,
+            show,
+        }
+    }
+}
+
 pub(crate) struct SamplingStatsSummary {
     title: &'static str,
     wall_time_secs: f64,
-    total_attempts: u64,
-    successful_count: u64,
-    failed_count: u64,
+    counts: SamplingCounts,
     total_work_time_secs: f64,
+    impact: ImpactMetrics,
     kind: SamplingStatsKind,
 }
 
@@ -39,18 +137,16 @@ impl SamplingStatsSummary {
     pub(crate) fn benchmark(
         title: &'static str,
         wall_time_secs: f64,
-        total_attempts: u64,
-        successful_samples: u64,
-        failed_samples: u64,
+        counts: SamplingCounts,
         total_work_time_secs: f64,
+        impact: ImpactMetrics,
     ) -> Self {
         Self {
             title,
             wall_time_secs,
-            total_attempts,
-            successful_count: successful_samples,
-            failed_count: failed_samples,
+            counts,
             total_work_time_secs,
+            impact,
             kind: SamplingStatsKind::Benchmark,
         }
     }
@@ -58,19 +154,17 @@ impl SamplingStatsSummary {
     pub(crate) fn profiling_run(
         title: &'static str,
         wall_time_secs: f64,
-        total_attempts: u64,
-        successful_attempts: u64,
-        failed_attempts: u64,
+        counts: SamplingCounts,
         collected_samples: u64,
         total_work_time_secs: f64,
+        impact: ImpactMetrics,
     ) -> Self {
         Self {
             title,
             wall_time_secs,
-            total_attempts,
-            successful_count: successful_attempts,
-            failed_count: failed_attempts,
+            counts,
             total_work_time_secs,
+            impact,
             kind: SamplingStatsKind::ProfilingRun { collected_samples },
         }
     }
@@ -100,22 +194,22 @@ impl SamplingStatsSummary {
 
     fn sample_count_for_rate(&self) -> u64 {
         match self.kind {
-            SamplingStatsKind::Benchmark => self.successful_count,
+            SamplingStatsKind::Benchmark => self.counts.successful_count,
             SamplingStatsKind::ProfilingRun { collected_samples } => collected_samples,
         }
     }
 
     fn success_rate(&self) -> f64 {
-        if self.total_attempts > 0 {
-            self.successful_count as f64 / self.total_attempts as f64 * 100.0
+        if self.counts.total_attempts > 0 {
+            self.counts.successful_count as f64 / self.counts.total_attempts as f64 * 100.0
         } else {
             0.0
         }
     }
 
     fn average_call_time_us(&self) -> f64 {
-        if self.total_attempts > 0 {
-            self.total_work_time_secs / self.total_attempts as f64 * 1e6
+        if self.counts.total_attempts > 0 {
+            self.total_work_time_secs / self.counts.total_attempts as f64 * 1e6
         } else {
             0.0
         }
@@ -123,7 +217,7 @@ impl SamplingStatsSummary {
 
     fn work_rate_hz(&self) -> f64 {
         if self.total_work_time_secs > 0.0 {
-            self.total_attempts as f64 / self.total_work_time_secs
+            self.counts.total_attempts as f64 / self.total_work_time_secs
         } else {
             0.0
         }
@@ -144,6 +238,50 @@ impl SamplingStatsSummary {
             0.0
         }
     }
+
+    /// Effective target stop time, clamped to wall time.
+    ///
+    /// `target_stop_time_secs` accumulates per-thread stop durations, so it can
+    /// exceed wall time when multiple threads are stopped sequentially. Clamping
+    /// prevents impossible percentages and misleading slowdown estimates.
+    fn clamped_stop_time(&self) -> f64 {
+        self.impact.target_stop_time_secs.min(self.wall_time_secs)
+    }
+
+    fn target_stopped_pct(&self) -> f64 {
+        if self.wall_time_secs > 0.0 {
+            self.clamped_stop_time() / self.wall_time_secs * 100.0
+        } else {
+            0.0
+        }
+    }
+
+    fn estimated_slowdown_multiplier(&self) -> Option<f64> {
+        let uninterrupted_runtime_secs = self.wall_time_secs - self.clamped_stop_time();
+        // Require at least 1 ms of uninterrupted time to produce a meaningful
+        // multiplier. Without this floor, near-zero denominators yield
+        // astronomically large (and misleading) slowdown figures.
+        if uninterrupted_runtime_secs > 0.001 {
+            Some(self.wall_time_secs / uninterrupted_runtime_secs)
+        } else {
+            None
+        }
+    }
+
+    fn estimated_slowdown_pct(&self) -> Option<f64> {
+        self.estimated_slowdown_multiplier()
+            .map(|multiplier| (multiplier - 1.0) * 100.0)
+    }
+
+    fn estimated_slowdown_display(&self) -> String {
+        match (
+            self.estimated_slowdown_pct(),
+            self.estimated_slowdown_multiplier(),
+        ) {
+            (Some(pct), Some(multiplier)) => format!("{pct:.1}% slower ({multiplier:.2}x)"),
+            _ => "N/A (cumulative thread stop time equals wall time)".to_string(),
+        }
+    }
 }
 
 fn print_section_header(title: &str, color: Color) {
@@ -157,6 +295,54 @@ fn print_stat(label: &str, value: &str, color: Color) {
     println!("  {} {}", label.cyan(), value.color(color));
 }
 
+fn percentage_bar_color(pct: f64) -> Color {
+    if pct > 50.0 {
+        Color::Red
+    } else if pct > 10.0 {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+fn percentage_bar(pct: f64) -> String {
+    let filled = ((pct.clamp(0.0, 100.0) / 100.0) * BREAKDOWN_BAR_WIDTH as f64).round() as usize;
+    format!(
+        "{}{}",
+        "\u{2588}".repeat(filled),
+        "\u{2591}".repeat(BREAKDOWN_BAR_WIDTH.saturating_sub(filled))
+    )
+}
+
+fn print_phase_breakdown_stat(
+    label: &str,
+    secs: f64,
+    pct: f64,
+    label_width: usize,
+    detail_width: usize,
+) {
+    let pct_color = percentage_bar_color(pct);
+    let bar = percentage_bar(pct);
+    let label_text = format!("{label}:");
+    let detail_text = format!("{secs:.3} seconds ({pct:.1}% of work)");
+
+    print!(
+        "  {} {} {}",
+        "\u{25cf}".cyan(),
+        format!("{label_text:<label_width$}").cyan(),
+        format!("{detail_text:<detail_width$}").yellow(),
+    );
+
+    for c in bar.chars() {
+        if c == '\u{2588}' {
+            print!("{}", format!("{c}").color(pct_color));
+        } else {
+            print!("{}", format!("{c}").bright_black());
+        }
+    }
+    println!();
+}
+
 pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     print_section_header(stats.title, Color::Green);
 
@@ -168,17 +354,17 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     );
     print_stat(
         "Total attempts:",
-        &format!("{}", stats.total_attempts),
+        &format!("{}", stats.counts.total_attempts),
         Color::Magenta,
     );
     print_stat(
         stats.success_label(),
-        &format!("{}", stats.successful_count),
+        &format!("{}", stats.counts.successful_count),
         Color::Green,
     );
     print_stat(
         stats.failure_label(),
-        &format!("{}", stats.failed_count),
+        &format!("{}", stats.counts.failed_count),
         Color::Red,
     );
     if let Some((label, value)) = stats.extra_basic_stat() {
@@ -232,6 +418,38 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
         &format!("{work_efficiency:.1}%"),
         efficiency_color,
     );
+
+    if stats.impact.show {
+        print_stat(
+            "Target stopped % of runtime:",
+            &format!("{:.1}%", stats.target_stopped_pct()),
+            Color::Yellow,
+        );
+        print_stat(
+            "Estimated stop-induced slowdown:",
+            &stats.estimated_slowdown_display(),
+            Color::Yellow,
+        );
+
+        println!("\n{}", "Profiler Work Breakdown:".cyan().bold());
+        let phase_rows = stats
+            .impact
+            .phase_timing
+            .phase_rows(stats.total_work_time_secs);
+        let label_width = phase_rows
+            .iter()
+            .map(|(label, _, _)| label.len() + 1)
+            .max()
+            .unwrap_or_default();
+        let detail_width = phase_rows
+            .iter()
+            .map(|(_, secs, pct)| format!("{secs:.3} seconds ({pct:.1}% of work)").len())
+            .max()
+            .unwrap_or_default();
+        for (label, secs, pct) in phase_rows {
+            print_phase_breakdown_stat(label, secs, pct, label_width, detail_width);
+        }
+    }
 }
 
 pub(crate) fn print_unwinder_stats_summary(unwinder: &InitializedAnyUnwinder) {
@@ -344,12 +562,11 @@ fn parse_percentage_color(text: &str) -> Color {
     let Some(pct_end) = text.find('%') else {
         return Color::Yellow;
     };
-    match text[pct_start + 1..pct_end].trim().parse::<f64>() {
-        Ok(pct) if pct > 50.0 => Color::Red,
-        Ok(pct) if pct > 10.0 => Color::Yellow,
-        Ok(_) => Color::Green,
-        Err(_) => Color::Yellow,
-    }
+    text[pct_start + 1..pct_end]
+        .trim()
+        .parse::<f64>()
+        .map(percentage_bar_color)
+        .unwrap_or(Color::Yellow)
 }
 
 fn print_error_entry(line: &str) {
@@ -379,12 +596,50 @@ fn print_error_entry(line: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::SamplingStatsSummary;
+    use super::{
+        percentage_bar, ImpactMetrics, PhaseTimingSummary, SamplingCounts, SamplingStatsSummary,
+        BREAKDOWN_BAR_WIDTH,
+    };
+
+    fn impact(stop: f64) -> ImpactMetrics {
+        ImpactMetrics {
+            target_stop_time_secs: stop,
+            phase_timing: PhaseTimingSummary::default(),
+            show: true,
+        }
+    }
+
+    fn sample_phase_timing() -> PhaseTimingSummary {
+        PhaseTimingSummary {
+            phases: vec![
+                ("Suspend control", 0.5),
+                ("Native capture", 0.25),
+                ("Python unwind", 1.0),
+                ("Native unwind", 0.75),
+                ("Symbolization", 0.4),
+                ("Merge", 0.1),
+            ],
+        }
+    }
+
+    fn counts(total_attempts: u64, successful_count: u64, failed_count: u64) -> SamplingCounts {
+        SamplingCounts {
+            total_attempts,
+            successful_count,
+            failed_count,
+        }
+    }
 
     #[test]
     fn profiling_run_uses_attempt_success_rate() {
-        let summary =
-            SamplingStatsSummary::profiling_run("Profiling Statistics", 10.0, 10, 7, 3, 20, 5.0);
+        let summary = SamplingStatsSummary::profiling_run(
+            "Profiling Statistics",
+            10.0,
+            counts(10, 7, 3),
+            20,
+            5.0,
+            impact(0.5),
+        );
 
         assert_eq!(summary.success_label(), "Successful attempts:");
         assert_eq!(summary.failure_label(), "Failed attempts:");
@@ -395,7 +650,8 @@ mod tests {
 
     #[test]
     fn benchmark_uses_collected_samples_for_rate() {
-        let summary = SamplingStatsSummary::benchmark("Benchmark", 10.0, 10, 8, 2, 5.0);
+        let summary =
+            SamplingStatsSummary::benchmark("Benchmark", 10.0, counts(10, 8, 2), 5.0, impact(1.0));
 
         assert_eq!(summary.success_label(), "Successful samples:");
         assert_eq!(summary.failure_label(), "Failed samples:");
@@ -409,11 +665,10 @@ mod tests {
         let summary = SamplingStatsSummary::profiling_run(
             "Profiling Statistics",
             2.0,
-            200,
-            180,
-            20,
+            counts(200, 180, 20),
             3600,
             0.5,
+            impact(0.1),
         );
 
         assert_eq!(summary.sample_rate_hz(), 1800.0);
@@ -424,16 +679,129 @@ mod tests {
         let summary = SamplingStatsSummary::profiling_run(
             "Profiling Statistics",
             2.0,
-            200,
-            180,
-            20,
+            counts(200, 180, 20),
             3600,
             0.5,
+            impact(0.1),
         );
 
         assert_eq!(
             summary.extra_basic_stat(),
             Some(("Collected samples:", 3600))
         );
+    }
+
+    #[test]
+    fn target_stopped_pct_is_based_on_wall_time() {
+        let summary =
+            SamplingStatsSummary::benchmark("Benchmark", 4.0, counts(10, 8, 2), 1.0, impact(0.5));
+
+        assert_eq!(summary.target_stopped_pct(), 12.5);
+    }
+
+    #[test]
+    fn target_stopped_pct_is_zero_when_wall_time_is_zero() {
+        let summary =
+            SamplingStatsSummary::benchmark("Benchmark", 0.0, counts(10, 8, 2), 1.0, impact(0.5));
+
+        assert_eq!(summary.target_stopped_pct(), 0.0);
+    }
+
+    #[test]
+    fn estimated_slowdown_uses_unstopped_runtime_baseline() {
+        let summary =
+            SamplingStatsSummary::benchmark("Benchmark", 4.0, counts(10, 8, 2), 1.0, impact(1.0));
+
+        assert_eq!(summary.estimated_slowdown_multiplier(), Some(4.0 / 3.0));
+        assert_eq!(
+            summary.estimated_slowdown_pct().map(|pct| pct.round()),
+            Some(33.0)
+        );
+    }
+
+    #[test]
+    fn estimated_slowdown_display_includes_pct_and_multiplier() {
+        let summary =
+            SamplingStatsSummary::benchmark("Benchmark", 10.0, counts(10, 8, 2), 1.0, impact(1.0));
+
+        assert_eq!(summary.estimated_slowdown_display(), "11.1% slower (1.11x)");
+    }
+
+    #[test]
+    fn estimated_slowdown_display_when_stop_exceeds_wall_time() {
+        let summary =
+            SamplingStatsSummary::benchmark("Benchmark", 5.0, counts(10, 8, 2), 1.0, impact(5.0));
+        assert_eq!(
+            summary.estimated_slowdown_display(),
+            "N/A (cumulative thread stop time equals wall time)"
+        );
+
+        let summary =
+            SamplingStatsSummary::benchmark("Benchmark", 5.0, counts(10, 8, 2), 1.0, impact(8.0));
+        assert_eq!(
+            summary.estimated_slowdown_display(),
+            "N/A (cumulative thread stop time equals wall time)"
+        );
+        assert_eq!(summary.target_stopped_pct(), 100.0);
+    }
+
+    #[test]
+    fn percentage_bar_boundary_inputs() {
+        let bar_0 = percentage_bar(0.0);
+        assert_eq!(bar_0.chars().filter(|c| *c == '\u{2588}').count(), 0);
+        assert_eq!(
+            bar_0.chars().filter(|c| *c == '\u{2591}').count(),
+            BREAKDOWN_BAR_WIDTH
+        );
+
+        let bar_100 = percentage_bar(100.0);
+        assert_eq!(
+            bar_100.chars().filter(|c| *c == '\u{2588}').count(),
+            BREAKDOWN_BAR_WIDTH
+        );
+        assert_eq!(bar_100.chars().filter(|c| *c == '\u{2591}').count(), 0);
+
+        assert_eq!(percentage_bar(-10.0), percentage_bar(0.0));
+        assert_eq!(percentage_bar(200.0), percentage_bar(100.0));
+
+        let bar_50 = percentage_bar(50.0);
+        assert_eq!(
+            bar_50.chars().filter(|c| *c == '\u{2588}').count(),
+            BREAKDOWN_BAR_WIDTH / 2
+        );
+    }
+
+    #[test]
+    fn phase_rows_with_zero_total_work_yields_no_nan() {
+        let timing = sample_phase_timing();
+        let rows = timing.phase_rows(0.0);
+        for (_, _, pct) in &rows {
+            assert!(pct.is_finite(), "expected finite percentage, got {pct}");
+            assert_eq!(*pct, 0.0);
+        }
+    }
+
+    #[test]
+    fn phase_rows_default_is_empty() {
+        let rows = PhaseTimingSummary::default().phase_rows(0.0);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn phase_breakdown_percentages_use_total_work_time() {
+        let rows = sample_phase_timing().phase_rows(5.0);
+        let python_unwind = rows
+            .iter()
+            .find(|(label, _, _)| *label == "Python unwind")
+            .expect("python unwind row");
+        let other = rows
+            .iter()
+            .find(|(label, _, _)| *label == "Other")
+            .expect("other row");
+
+        assert_eq!(python_unwind.1, 1.0);
+        assert_eq!(python_unwind.2, 20.0);
+        assert_eq!(other.1, 2.0);
+        assert_eq!(other.2, 40.0);
     }
 }

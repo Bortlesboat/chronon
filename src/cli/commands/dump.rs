@@ -40,7 +40,7 @@ fn create_native_unwinder(
     pid: i32,
     native_config: chronon::NativeUnwindConfig,
 ) -> impl InitUnwinder {
-    let unwinder = AnyUnwinder::create_native_only(pid, ProfilingMode::All, native_config)
+    let unwinder = AnyUnwinder::create_native_only(pid, ProfilingMode::All, native_config, false)
         .unwrap_or_else(|err| {
             fatal_with(target_error_diagnostic(
                 format!("Chronon couldn't attach to process {pid} for native-only dumping."),
@@ -95,8 +95,8 @@ fn create_core_native_unwinder(
     lib_method: chronon::LibDiscoveryMethod,
     native_config: chronon::NativeUnwindConfig,
 ) -> CoreNativeOnlyUnwinder {
-    CoreNativeOnlyUnwinder::from_core_file(core_path, lib_method, native_config).unwrap_or_else(
-        |e| {
+    CoreNativeOnlyUnwinder::from_core_file(core_path, lib_method, native_config, false)
+        .unwrap_or_else(|e| {
             fatal_with(
                 CliDiagnostic::error(format!(
                     "Chronon couldn't open core file `{}` for native-only analysis.",
@@ -105,8 +105,7 @@ fn create_core_native_unwinder(
                 .cause(e.to_string())
                 .fix("Check that the core-file path is correct and readable, and that any companion binaries are still available."),
             )
-        },
-    )
+        })
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]

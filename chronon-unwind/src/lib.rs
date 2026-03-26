@@ -302,8 +302,8 @@ pub use types::frame::{
 };
 pub use unwinder::{
     DebugConfig, Initialized, InitializedPythonUnwinder, NativeUnwindConfig, NoNativeCapture,
-    ProfilingConfig, PythonUnwindConfig, PythonUnwinder, RemoteUnwinder, UnwinderConfig,
-    UnwinderStats,
+    PhaseTimingStats, ProfilingConfig, PythonUnwindConfig, PythonUnwinder, RemoteUnwinder,
+    UnwinderConfig, UnwinderStats,
 };
 
 #[cfg(target_os = "linux")]

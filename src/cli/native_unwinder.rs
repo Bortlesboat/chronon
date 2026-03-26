@@ -4,6 +4,7 @@
 //! library load notification.
 #[cfg(target_os = "linux")]
 use std::path::Path;
+use std::time::Instant;
 
 use chronon::python::stack::ThreadStatus;
 use chronon::types::FrameList;
@@ -37,6 +38,30 @@ fn native_frames_to_frame_list(frames: Vec<chronon::NativeFrame>) -> FrameList {
     let hybrid_stack = HybridStack::with_frames(hybrid_frames);
     FrameList::from_hybrid(hybrid_stack)
 }
+
+#[inline]
+fn record_stop_time(stats: &mut UnwinderStats, stopped_at: Option<Instant>) {
+    if let Some(stopped_at) = stopped_at {
+        stats.target_stop_time += stopped_at.elapsed();
+    }
+}
+
+use chronon_unwind::{stats_do, time_phase};
+
+/// Return a reference to the stats when collection is enabled, or an error
+/// indicating that stats were not requested. Shared by all NativeOnlyUnwinder
+/// platform implementations.
+#[inline]
+fn get_stats_gated(collect_stats: bool, stats: &UnwinderStats) -> Result<&UnwinderStats> {
+    if collect_stats {
+        Ok(stats)
+    } else {
+        Err(chronon::Error::RuntimeError(
+            "Statistics collection was not enabled.".to_string(),
+        ))
+    }
+}
+
 #[inline]
 fn should_capture_thread(
     mode: ProfilingMode,
@@ -68,6 +93,7 @@ pub struct NativeOnlyUnwinder {
     skip_non_matching_threads: bool,
     capture: LinuxLiveCapture,
     controller: ProcessController,
+    collect_stats: bool,
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     r_debug_reader: Option<
@@ -82,6 +108,7 @@ pub struct CoreNativeOnlyUnwinder {
     native_unwinder: NativeUnwinder,
     /// Unwinder statistics.
     pub stats: UnwinderStats,
+    collect_stats: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -96,13 +123,19 @@ pub struct NativeOnlyUnwinder {
     skip_non_matching_threads: bool,
     capture: MacOSLiveCapture,
     controller: ProcessController,
+    collect_stats: bool,
     /// Keep the Mach task port alive for the lifetime of the unwinder.
     _task_port: std::sync::Arc<chronon_process::process::macos::OwnedMachPort>,
 }
 
 #[cfg(target_os = "linux")]
 impl NativeOnlyUnwinder {
-    pub fn new(pid: i32, mode: ProfilingMode, native_config: NativeUnwindConfig) -> Result<Self> {
+    pub fn new(
+        pid: i32,
+        mode: ProfilingMode,
+        native_config: NativeUnwindConfig,
+        collect_stats: bool,
+    ) -> Result<Self> {
         let config = native_config.native_engine_config();
         let native_unwinder = NativeUnwinder::new(pid, config)?;
         let capture = LinuxLiveCapture::new(pid, native_config.capture_stack_size());
@@ -117,9 +150,14 @@ impl NativeOnlyUnwinder {
             skip_non_matching_threads: !matches!(mode, ProfilingMode::All),
             capture,
             controller,
+            collect_stats,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             r_debug_reader: None,
         })
+    }
+
+    pub fn get_stats(&self) -> Result<&UnwinderStats> {
+        get_stats_gated(self.collect_stats, &self.stats)
     }
 
     pub fn init(&mut self) -> Result<()> {
@@ -204,7 +242,9 @@ impl NativeOnlyUnwinder {
         self.maybe_refresh_modules();
 
         self.sample_count += 1;
-        self.stats.total_samples += 1;
+        stats_do!(self.collect_stats, {
+            self.stats.total_samples += 1;
+        });
 
         let thread_ids = self.enumerate_threads();
 
@@ -223,18 +263,48 @@ impl NativeOnlyUnwinder {
             }
 
             // Stop thread using ProcessController (PTRACE_INTERRUPT)
-            let Ok(stopped) = self.controller.stop_thread(tid) else {
+            let stop_result = time_phase!(
+                self.collect_stats,
+                self.stats.phase_timing.suspend_control,
+                self.controller.stop_thread(tid)
+            );
+            let Ok(stopped) = stop_result else {
                 continue;
             };
+            let stopped_at = self.collect_stats.then(Instant::now);
 
             // Capture while stopped
-            if let Some(captured) = self.capture_thread(stopped) {
-                match self.controller.continue_thread(stopped, None) {
-                    Ok(resumed) => captures.push((tid, captured, resumed, cpu_status)),
-                    Err(e) => tracing::warn!("Failed to resume thread {}: {:?}", tid, e),
+            let captured = time_phase!(
+                self.collect_stats,
+                self.stats.phase_timing.native_capture,
+                self.capture_thread(stopped)
+            );
+            if let Some(captured) = captured {
+                let resume_result = time_phase!(
+                    self.collect_stats,
+                    self.stats.phase_timing.suspend_control,
+                    self.controller.continue_thread(stopped, None)
+                );
+                match resume_result {
+                    Ok(resumed) => {
+                        record_stop_time(&mut self.stats, stopped_at);
+                        captures.push((tid, captured, resumed, cpu_status));
+                    }
+                    Err(e) => {
+                        record_stop_time(&mut self.stats, stopped_at);
+                        tracing::warn!("Failed to resume thread {}: {:?}", tid, e);
+                    }
                 }
-            } else if let Err(e) = self.controller.continue_thread(stopped, None) {
-                tracing::warn!(tid, error = %e, "failed to resume thread after capture failure");
+            } else {
+                let resume_result = time_phase!(
+                    self.collect_stats,
+                    self.stats.phase_timing.suspend_control,
+                    self.controller.continue_thread(stopped, None)
+                );
+                record_stop_time(&mut self.stats, stopped_at);
+                if let Err(e) = resume_result {
+                    tracing::warn!(tid, error = %e, "failed to resume thread after capture failure");
+                }
             }
         }
 
@@ -247,13 +317,22 @@ impl NativeOnlyUnwinder {
                 );
                 continue;
             };
-            let native_stack = match self.native_unwinder.unwind_live(&mut captured) {
+            let raw_stack = match time_phase!(
+                self.collect_stats,
+                self.stats.phase_timing.native_unwind,
+                self.native_unwinder.unwind_live_raw(&mut captured)
+            ) {
                 Ok(stack) => stack,
                 Err(e) => {
                     tracing::trace!("Unwind failed for {}: {}", tid, e);
                     continue;
                 }
             };
+            let native_stack = time_phase!(
+                self.collect_stats,
+                self.stats.phase_timing.symbolization,
+                self.native_unwinder.symbolize_stack(raw_stack)
+            );
 
             if native_stack.is_empty() {
                 continue;
@@ -276,6 +355,7 @@ impl CoreNativeOnlyUnwinder {
         path: &Path,
         lib_method: LibDiscoveryMethod,
         native_config: NativeUnwindConfig,
+        collect_stats: bool,
     ) -> Result<Self> {
         let core = CoreFileProcess::open(path, lib_method)?;
         let thread_states = core.parse_thread_states().map_err(|e| {
@@ -300,7 +380,12 @@ impl CoreNativeOnlyUnwinder {
             capture,
             native_unwinder,
             stats: UnwinderStats::default(),
+            collect_stats,
         })
+    }
+
+    pub fn get_stats(&self) -> Result<&UnwinderStats> {
+        get_stats_gated(self.collect_stats, &self.stats)
     }
 
     /// Sample all threads in the core file and invoke the callback for each native stack.
@@ -308,7 +393,9 @@ impl CoreNativeOnlyUnwinder {
     where
         F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
     {
-        self.stats.total_samples += 1;
+        stats_do!(self.collect_stats, {
+            self.stats.total_samples += 1;
+        });
 
         let thread_ids: Vec<u64> = self
             .capture
@@ -324,10 +411,12 @@ impl CoreNativeOnlyUnwinder {
 
             let regs = captured.regs;
             let mut read_fn = captured.stack.as_read_fn();
-            let native_stack = match self
-                .native_unwinder
-                .unwind_with_memory_reader(&regs, &mut read_fn)
-            {
+            let native_stack = match time_phase!(
+                self.collect_stats,
+                self.stats.phase_timing.native_unwind,
+                self.native_unwinder
+                    .unwind_with_memory_reader(&regs, &mut read_fn)
+            ) {
                 Ok(stack) => stack,
                 Err(e) => {
                     tracing::trace!("Core native unwind failed for {}: {}", tid, e);
@@ -352,7 +441,12 @@ impl CoreNativeOnlyUnwinder {
 
 #[cfg(target_os = "macos")]
 impl NativeOnlyUnwinder {
-    pub fn new(pid: i32, mode: ProfilingMode, native_config: NativeUnwindConfig) -> Result<Self> {
+    pub fn new(
+        pid: i32,
+        mode: ProfilingMode,
+        native_config: NativeUnwindConfig,
+        collect_stats: bool,
+    ) -> Result<Self> {
         let process = chronon::attach(pid)?;
         let task_port = process
             .task_port()
@@ -373,8 +467,13 @@ impl NativeOnlyUnwinder {
             skip_non_matching_threads: !matches!(mode, ProfilingMode::All),
             capture,
             controller,
+            collect_stats,
             _task_port: task_port,
         })
+    }
+
+    pub fn get_stats(&self) -> Result<&UnwinderStats> {
+        get_stats_gated(self.collect_stats, &self.stats)
     }
 
     pub fn init(&mut self) -> Result<()> {
@@ -431,18 +530,24 @@ impl NativeOnlyUnwinder {
     }
 
     fn stop_thread_act(&mut self, thread_act: u32) -> Result<chronon_suspend::ThreadStopped> {
-        self.controller
-            .stop_thread(thread_act)
-            .map_err(|e| chronon::Error::RuntimeError(format!("stop_thread failed: {e}")))
+        time_phase!(
+            self.collect_stats,
+            self.stats.phase_timing.suspend_control,
+            self.controller.stop_thread(thread_act)
+        )
+        .map_err(|e| chronon::Error::RuntimeError(format!("stop_thread failed: {e}")))
     }
 
     fn continue_thread_act(
         &mut self,
         stopped: chronon_suspend::ThreadStopped,
     ) -> Result<chronon_suspend::ThreadResumed> {
-        self.controller
-            .continue_thread(stopped, None)
-            .map_err(|e| chronon::Error::RuntimeError(format!("continue_thread failed: {e}")))
+        time_phase!(
+            self.collect_stats,
+            self.stats.phase_timing.suspend_control,
+            self.controller.continue_thread(stopped, None)
+        )
+        .map_err(|e| chronon::Error::RuntimeError(format!("continue_thread failed: {e}")))
     }
 
     fn capture_thread(
@@ -469,7 +574,11 @@ impl NativeOnlyUnwinder {
             }
         };
 
-        Some(self.native_unwinder.symbolize_stack(raw_stack))
+        Some(time_phase!(
+            self.collect_stats,
+            self.stats.phase_timing.symbolization,
+            self.native_unwinder.symbolize_stack(raw_stack)
+        ))
     }
 
     /// Sample all threads and invoke the callback for each thread's stack.
@@ -482,7 +591,9 @@ impl NativeOnlyUnwinder {
         self.maybe_refresh_modules();
 
         self.sample_count += 1;
-        self.stats.total_samples += 1;
+        stats_do!(self.collect_stats, {
+            self.stats.total_samples += 1;
+        });
 
         // Get threads with their thread_act and thread_id
         let threads = self.enumerate_threads_with_acts();
@@ -500,18 +611,31 @@ impl NativeOnlyUnwinder {
                     continue;
                 }
             };
+            let stopped_at = self.collect_stats.then(Instant::now);
 
             // Capture while stopped
-            let Some(mut captured) = self.capture_thread(tid, stopped) else {
-                if let Err(e) = self.continue_thread_act(stopped) {
+            let Some(mut captured) = time_phase!(
+                self.collect_stats,
+                self.stats.phase_timing.native_capture,
+                self.capture_thread(tid, stopped)
+            ) else {
+                let resume_result = self.continue_thread_act(stopped);
+                record_stop_time(&mut self.stats, stopped_at);
+                if let Err(e) = resume_result {
                     tracing::warn!("Failed to resume thread {}: {:?}", tid, e);
                 }
                 continue;
             };
 
-            let raw_result = self.native_unwinder.unwind_while_stopped(&mut captured);
+            let raw_result = time_phase!(
+                self.collect_stats,
+                self.stats.phase_timing.native_unwind,
+                self.native_unwinder.unwind_while_stopped(&mut captured)
+            );
 
-            match self.continue_thread_act(stopped) {
+            let resume_result = self.continue_thread_act(stopped);
+            record_stop_time(&mut self.stats, stopped_at);
+            match resume_result {
                 Ok(_resumed) => {}
                 Err(e) => {
                     tracing::warn!("Failed to resume thread {}: {:?}", tid, e);

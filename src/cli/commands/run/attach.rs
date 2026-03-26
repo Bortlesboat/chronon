@@ -45,6 +45,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
                 pid,
                 mode,
                 unwinder_config.native,
+                unwinder_config.collect_stats(),
                 "native-only mode",
                 "Successfully attached (native-only mode)!",
             );
@@ -86,6 +87,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
                 pid,
                 mode,
                 unwinder_config.native,
+                unwinder_config.collect_stats(),
                 "native-only mode",
                 "Successfully attached (native-only mode)!",
             );
@@ -158,6 +160,7 @@ fn attach_native_unwinder(
     pid: i32,
     mode: ProfilingMode,
     native_config: chronon::NativeUnwindConfig,
+    collect_stats: bool,
     attach_mode: &str,
     success_message: &str,
 ) -> InitializedAnyUnwinder {
@@ -167,13 +170,13 @@ fn attach_native_unwinder(
         pid.to_string().yellow().bold()
     );
 
-    let unwinder = AnyUnwinder::create_native_only(pid, mode, native_config).unwrap_or_else(
-        |err| {
-        fatal_with(target_error_diagnostic(
-            format!("Chronon couldn't attach to process {pid} for native profiling."),
-            &err,
-        ))
-    });
+    let unwinder = AnyUnwinder::create_native_only(pid, mode, native_config, collect_stats)
+        .unwrap_or_else(|err| {
+            fatal_with(target_error_diagnostic(
+                format!("Chronon couldn't attach to process {pid} for native profiling."),
+                &err,
+            ))
+        });
     let unwinder = unwinder
         .init(ThreadSelection::AllThreads)
         .unwrap_or_else(|err| {

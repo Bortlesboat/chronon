@@ -3,6 +3,8 @@
 //! This module contains the implementation of `RemoteUnwinder` for the `Process` type,
 //! providing methods like `init()` and `get_stack_trace()`.
 
+use std::time::Instant;
+
 use super::remote::{ControllerState, Initialized, NativeState, RemoteUnwinder};
 use crate::native::{
     CapturedWhileStopped, LiveNativeCapture, NativeFramehopErrorKind, ReadyToUnwind,
@@ -47,6 +49,7 @@ enum ReadyNativeState {
 struct StoppedThreadState {
     stopped: Option<chronon_suspend::ThreadStopped>,
     native_state: Option<CapturedNativeState>,
+    stopped_at: Option<Instant>,
 }
 
 /// Result of attempting to merge native and Python stacks.
@@ -64,6 +67,8 @@ enum ProcessedNativeUnwind {
     FatalTruncation,
     ReadError,
 }
+
+use crate::{stats_do, time_phase};
 
 #[inline]
 fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
@@ -286,7 +291,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     /// Returns an error if reading interpreter or thread state from remote memory fails.
     #[tracing::instrument(name = "Collect all stack traces", level = "debug", skip(self))]
     pub fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
-        self.stats.total_samples += 1;
+        stats_do!(self.debug_config.collect_stats, {
+            self.stats.total_samples += 1;
+        });
 
         #[cfg(target_os = "linux")]
         if let Some(controller) = self.process_controller_mut() {
@@ -448,7 +455,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         ctx: threads::ThreadSampleContext,
     ) -> Result<threads::ThreadUnwindResult> {
         if !self.needs_thread_suspension() {
-            return threads::unwind_stack_for_thread(self, ctx, None);
+            return time_phase!(
+                self.debug_config.collect_stats,
+                self.stats.phase_timing.python_unwind,
+                threads::unwind_stack_for_thread(self, ctx, None)
+            );
         }
 
         let cpu_state = self.precompute_cpu_state(ctx.tstate_addr);
@@ -459,7 +470,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         #[cfg(target_os = "macos")]
         let mut state = state;
-        let unwind_result = threads::unwind_stack_for_thread(self, ctx, cpu_state);
+        let unwind_result = time_phase!(
+            self.debug_config.collect_stats,
+            self.stats.phase_timing.python_unwind,
+            threads::unwind_stack_for_thread(self, ctx, cpu_state)
+        );
         #[cfg(target_os = "macos")]
         self.unwind_native_while_stopped(&mut state);
         let native_state = self.finish_thread_unwind(state);
@@ -504,8 +519,13 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
             let tid_i32 = tid.as_u64() as i32;
 
-            if let Some(controller) = self.process_controller_mut() {
-                match controller.stop_thread(tid_i32) {
+            if let Some(controller) = self.process_controller.as_mut() {
+                let result = time_phase!(
+                    self.debug_config.collect_stats,
+                    self.stats.phase_timing.suspend_control,
+                    controller.stop_thread(tid_i32)
+                );
+                match result {
                     Ok(token) => return Some(token),
                     Err(Error::ProcessNotFound(_)) => {
                         // Thread exited between enumeration and stop —
@@ -534,6 +554,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         #[cfg(target_os = "macos")]
         {
+            let collect_stats = self.debug_config.collect_stats;
+
             // Find thread_act for this thread_id
             let Some(controller) = self.process_controller_mut() else {
                 if self.native_config.enabled || self.profiling_config.blocking {
@@ -548,7 +570,12 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             let thread_acts = controller.enumerate_threads();
             let thread_act = crate::native::mach::find_thread_act(&thread_acts, tid.as_u64())?;
 
-            match controller.stop_thread(thread_act) {
+            let result = time_phase!(
+                collect_stats,
+                self.stats.phase_timing.suspend_control,
+                controller.stop_thread(thread_act)
+            );
+            match result {
                 Ok(token) => Some(token),
                 Err(e) => {
                     tracing::warn!(tid = %tid, "failed to stop thread for native unwinding: {e}");
@@ -570,8 +597,13 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         &mut self,
         stopped: chronon_suspend::ThreadStopped,
     ) -> Option<chronon_suspend::ThreadResumed> {
-        if let Some(controller) = self.process_controller_mut() {
-            match controller.continue_thread(stopped, None) {
+        if let Some(controller) = self.process_controller.as_mut() {
+            let result = time_phase!(
+                self.debug_config.collect_stats,
+                self.stats.phase_timing.suspend_control,
+                controller.continue_thread(stopped, None)
+            );
+            match result {
                 Ok(token) => return Some(token),
                 Err(e) => tracing::warn!(tid = stopped.tid(), "failed to resume thread: {e}"),
             }
@@ -585,9 +617,15 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         &mut self,
         stopped: chronon_suspend::ThreadStopped,
     ) -> Option<chronon_suspend::ThreadResumed> {
+        let collect_stats = self.debug_config.collect_stats;
         let controller = self.process_controller_mut()?;
+        let result = time_phase!(
+            collect_stats,
+            self.stats.phase_timing.suspend_control,
+            controller.continue_thread(stopped, None)
+        );
 
-        match controller.continue_thread(stopped, None) {
+        match result {
             Ok(token) => Some(token),
             Err(e) => {
                 tracing::warn!(tid = stopped.tid(), "failed to resume thread: {e}");
@@ -639,14 +677,20 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ) -> Result<StoppedThreadState> {
         let tid = self.get_thread_id_for_tstate(tstate_addr)?;
         let stopped = self.stop_thread(tid);
+        let stopped_at = self.debug_config.collect_stats.then(Instant::now);
         let native_state = if self.native_config.enabled {
-            self.capture_native_state(tid, stopped)
+            time_phase!(
+                self.debug_config.collect_stats,
+                self.stats.phase_timing.native_capture,
+                self.capture_native_state(tid, stopped)
+            )
         } else {
             None
         };
         Ok(StoppedThreadState {
             stopped,
             native_state,
+            stopped_at,
         })
     }
 
@@ -656,12 +700,18 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             return;
         };
 
-        let unwind_result = match self.native_unwinder_opt_mut() {
-            Some(unwinder) => unwinder.unwind_while_stopped(&mut capture),
-            None => Err(Error::RuntimeError(
-                "native unwinder unavailable during macOS native unwind".to_string(),
-            )),
-        };
+        let unwind_result = time_phase!(
+            self.debug_config.collect_stats,
+            self.stats.phase_timing.native_unwind,
+            {
+                match self.native_unwinder_opt_mut() {
+                    Some(unwinder) => unwinder.unwind_while_stopped(&mut capture),
+                    None => Err(Error::RuntimeError(
+                        "native unwinder unavailable during macOS native unwind".to_string(),
+                    )),
+                }
+            }
+        );
 
         state.native_state = Some(CapturedNativeState::RawUnwind(unwind_result));
     }
@@ -669,10 +719,19 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     /// Resume a thread after unwinding. Must be called even if unwinding failed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn finish_thread_unwind(&mut self, state: StoppedThreadState) -> Option<ReadyNativeState> {
-        if let Some(stopped) = state.stopped {
+        let StoppedThreadState {
+            stopped,
+            native_state,
+            stopped_at,
+        } = state;
+
+        if let Some(stopped) = stopped {
             let resumed = self.resume_thread(stopped);
+            if let Some(stopped_at) = stopped_at {
+                self.stats.target_stop_time += stopped_at.elapsed();
+            }
             let resumed = resumed?;
-            return match state.native_state {
+            return match native_state {
                 Some(CapturedNativeState::Live(capture)) => capture
                     .after_resume(resumed)
                     .ok()
@@ -686,7 +745,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 None => None,
             };
         }
-        state.native_state.map(|capture| match capture {
+        native_state.map(|capture| match capture {
             CapturedNativeState::Live(_) => unreachable!("live native capture requires stop token"),
             #[cfg(target_os = "macos")]
             CapturedNativeState::RawUnwind(unwind_result) => {
@@ -700,7 +759,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     /// Resume a thread after unwinding (no-op on unsupported platforms).
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn finish_thread_unwind(&mut self, state: StoppedThreadState) -> Option<ReadyNativeState> {
-        let _ = state;
+        let StoppedThreadState { native_state, .. } = state;
+        let _ = native_state;
         None
     }
 
@@ -711,13 +771,22 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
     /// Finalize native frames after resume.
     fn unwind_native_stack(&mut self, captured: ReadyNativeState) -> Option<NativeUnwindResult> {
+        let collect_stats = self.debug_config.collect_stats;
+
         #[cfg(target_os = "macos")]
         {
-            let unwinder = self.native_unwinder_opt_mut()?;
             match captured {
-                ReadyNativeState::Live(mut capture) => Some(unwinder.unwind_live(&mut capture)),
+                ReadyNativeState::Live(mut capture) => {
+                    let unwinder = self.native_unwinder_opt_mut()?;
+                    let raw_result = time_phase!(
+                        collect_stats,
+                        self.stats.phase_timing.native_unwind,
+                        unwinder.unwind_live_raw(&mut capture)
+                    );
+                    Some(raw_result.map(|raw_stack| self.symbolize_native_stack(raw_stack)))
+                }
                 ReadyNativeState::RawUnwind(unwind_result) => {
-                    Some(unwind_result.map(|raw_stack| unwinder.symbolize_stack(raw_stack)))
+                    Some(unwind_result.map(|raw_stack| self.symbolize_native_stack(raw_stack)))
                 }
                 #[cfg(target_os = "linux")]
                 ReadyNativeState::Core(_) => {
@@ -728,16 +797,45 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         #[cfg(not(target_os = "macos"))]
         {
-            self.native_unwinder_opt_mut().map(|nu| match captured {
-                ReadyNativeState::Live(mut capture) => nu.unwind_live(&mut capture),
+            match captured {
+                ReadyNativeState::Live(mut capture) => {
+                    let unwinder = self.native_unwinder_opt_mut()?;
+                    let raw_result = time_phase!(
+                        collect_stats,
+                        self.stats.phase_timing.native_unwind,
+                        unwinder.unwind_live_raw(&mut capture)
+                    );
+                    Some(raw_result.map(|raw_stack| self.symbolize_native_stack(raw_stack)))
+                }
                 #[cfg(target_os = "linux")]
                 ReadyNativeState::Core(mut capture) => {
                     let regs = capture.regs;
                     let mut read_fn = capture.stack.as_read_fn();
-                    nu.unwind_with_memory_reader(&regs, &mut read_fn)
+                    let unwinder = self.native_unwinder_opt_mut()?;
+                    let unwind_result = time_phase!(
+                        collect_stats,
+                        self.stats.phase_timing.native_unwind,
+                        unwinder.unwind_with_memory_reader(&regs, &mut read_fn)
+                    );
+                    Some(unwind_result)
                 }
-            })
+            }
         }
+    }
+
+    fn symbolize_native_stack(
+        &mut self,
+        stack: crate::native::NativeStack,
+    ) -> crate::native::NativeStack {
+        let collect_stats = self.debug_config.collect_stats;
+        let Some(unwinder) = self.native_unwinder_opt_mut() else {
+            return stack;
+        };
+        time_phase!(
+            collect_stats,
+            self.stats.phase_timing.symbolization,
+            unwinder.symbolize_stack(stack)
+        )
     }
 
     fn process_native_unwind_result(
@@ -785,11 +883,18 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             ProcessedNativeUnwind::Stack(native_stack) => {
                 let framehop_error_kind = native_stack.framehop_error_kind();
                 let mut hybrid_buf = std::mem::take(&mut self.hybrid_buf);
-                match crate::native::hybrid::merge_stacks_into(
-                    python_frames,
-                    native_stack,
-                    &mut hybrid_buf,
-                ) {
+                let merge_result = time_phase!(
+                    self.debug_config.collect_stats,
+                    self.stats.phase_timing.merge,
+                    {
+                        crate::native::hybrid::merge_stacks_into(
+                            python_frames,
+                            native_stack,
+                            &mut hybrid_buf,
+                        )
+                    }
+                );
+                match merge_result {
                     Ok(()) => NativeMergeResult::Hybrid(crate::native::HybridStack::with_frames(
                         hybrid_buf,
                     )),
@@ -911,7 +1016,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     where
         F: FnMut(u64, &FrameList, threads::ThreadStatus) -> Result<()>,
     {
-        self.stats.total_samples += 1;
+        stats_do!(self.debug_config.collect_stats, {
+            self.stats.total_samples += 1;
+        });
 
         #[cfg(target_os = "linux")]
         if let Some(controller) = self.process_controller_mut() {
@@ -1008,7 +1115,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         ctx: threads::ThreadSampleContext,
     ) -> Result<(FrameList, ThreadStateAddr, u64, threads::ThreadStatus)> {
         if !self.needs_thread_suspension() {
-            return threads::unwind_frames_only(self, ctx, None);
+            return time_phase!(
+                self.debug_config.collect_stats,
+                self.stats.phase_timing.python_unwind,
+                threads::unwind_frames_only(self, ctx, None)
+            );
         }
 
         let cpu_state = self.precompute_cpu_state(ctx.tstate_addr);
@@ -1019,7 +1130,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         #[cfg(target_os = "macos")]
         let mut state = state;
-        let unwind_result = threads::unwind_frames_only(self, ctx, cpu_state);
+        let unwind_result = time_phase!(
+            self.debug_config.collect_stats,
+            self.stats.phase_timing.python_unwind,
+            threads::unwind_frames_only(self, ctx, cpu_state)
+        );
         #[cfg(target_os = "macos")]
         self.unwind_native_while_stopped(&mut state);
         let native_state = self.finish_thread_unwind(state);
@@ -1089,16 +1204,23 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     /// Unwind a native-only thread (no Python frames).
     fn unwind_native_only_thread(&mut self, tid: NativeThreadId) -> Option<FrameList> {
         let stopped = self.stop_thread(tid)?;
-        let native_state = self.capture_native_state(tid, Some(stopped));
+        let stopped_at = self.debug_config.collect_stats.then(Instant::now);
+        let native_state = time_phase!(
+            self.debug_config.collect_stats,
+            self.stats.phase_timing.native_capture,
+            self.capture_native_state(tid, Some(stopped))
+        );
         #[cfg(target_os = "macos")]
         let mut state = StoppedThreadState {
             stopped: Some(stopped),
             native_state,
+            stopped_at,
         };
         #[cfg(not(target_os = "macos"))]
         let state = StoppedThreadState {
             stopped: Some(stopped),
             native_state,
+            stopped_at,
         };
 
         #[cfg(target_os = "macos")]

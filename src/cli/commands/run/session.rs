@@ -18,7 +18,7 @@ use crate::cli::output::{
 };
 use crate::cli::stats_output::{
     print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
-    SamplingStatsSummary,
+    ImpactMetrics, SamplingCounts, SamplingStatsSummary,
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::control::{self, ControlCommand};
@@ -300,11 +300,14 @@ fn print_stats(
     let summary = SamplingStatsSummary::profiling_run(
         "Profiling Statistics",
         elapsed_secs,
-        loop_result.total_attempts,
-        loop_result.successful_attempts,
-        loop_result.error_count,
+        SamplingCounts {
+            total_attempts: loop_result.total_attempts,
+            successful_count: loop_result.successful_attempts,
+            failed_count: loop_result.error_count,
+        },
         sample_count,
         loop_result.total_work_time_secs,
+        ImpactMetrics::from_stats(unwinder.get_stats(), true),
     );
     print_sampling_stats_summary(&summary);
 
