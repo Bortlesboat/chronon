@@ -289,6 +289,10 @@ pub(crate) struct DumpArgs {
 
     #[command(flatten)]
     tuning: NativeTuningArgs,
+
+    /// Sample all OS threads, not just Python ones (requires --native or --native-only)
+    #[arg(long, requires = "native_mode", help_heading = "Stack Unwinding")]
+    native_all_threads: bool,
 }
 
 #[derive(Args)]
@@ -370,6 +374,8 @@ Examples:
   chronon dump --pid 1234                 Dump all threads
   chronon dump --pid 1234 --locals        Dump stack frames with local variables
   chronon dump --native --pid 1234        Include native frames
+  chronon dump --native --native-all-threads --pid 1234
+                                         Include native-only OS threads too
   chronon dump --native-only --pid 1234   Native-only stack dump (samply-style)
   chronon dump --core core.1234           Analyze a core dump
   chronon dump --core core --no-source    Frames only, no source"
@@ -612,6 +618,7 @@ impl CaptureOptions {
         base: BaseProfileArgs,
         python: PythonAwareArgs,
         tuning: NativeTuningArgs,
+        native_all_threads: bool,
         locals: bool,
     ) -> Self {
         Self {
@@ -623,7 +630,7 @@ impl CaptureOptions {
             show_python_runtime: python.show_python_runtime,
             no_gc: python.no_gc,
             blocking: base.blocking,
-            native_all_threads: false,
+            native_all_threads,
             opcodes: true,
             cache_frames: true,
             locals,
@@ -831,7 +838,13 @@ impl DumpArgs {
                 no_source: self.no_source,
                 locals: self.locals,
             },
-            capture: CaptureOptions::for_dump(self.base, self.python, self.tuning, self.locals),
+            capture: CaptureOptions::for_dump(
+                self.base,
+                self.python,
+                self.tuning,
+                self.native_all_threads,
+                self.locals,
+            ),
         };
         (self.pid, self.core, self.lib_method, opts)
     }
@@ -970,6 +983,48 @@ mod tests {
     }
 
     #[test]
+    fn dump_cli_accepts_native_all_threads_with_native_mode() {
+        let cli = Cli::try_parse_from([
+            "chronon",
+            "dump",
+            "--pid",
+            "1234",
+            "--native",
+            "--native-all-threads",
+        ])
+        .expect("dump CLI should accept --native-all-threads in native mode");
+
+        let Commands::Dump(args) = cli.command else {
+            panic!("expected dump command");
+        };
+        let (_, _, _, opts) = args.into_parts();
+
+        assert!(opts.capture.native);
+        assert!(opts.capture.native_all_threads);
+    }
+
+    #[test]
+    fn dump_cli_accepts_native_all_threads_with_native_only_mode() {
+        let cli = Cli::try_parse_from([
+            "chronon",
+            "dump",
+            "--pid",
+            "1234",
+            "--native-only",
+            "--native-all-threads",
+        ])
+        .expect("dump CLI should accept --native-all-threads in native-only mode");
+
+        let Commands::Dump(args) = cli.command else {
+            panic!("expected dump command");
+        };
+        let (_, _, _, opts) = args.into_parts();
+
+        assert!(opts.capture.native_only);
+        assert!(opts.capture.native_all_threads);
+    }
+
+    #[test]
     fn run_cli_rejects_native_tuning_without_native_mode() {
         let err = match Cli::try_parse_from([
             "chronon",
@@ -999,6 +1054,18 @@ mod tests {
             Ok(_) => panic!("dump CLI should reject native tuning without native mode"),
             Err(err) => err,
         };
+
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn dump_cli_rejects_native_all_threads_without_native_mode() {
+        let err =
+            match Cli::try_parse_from(["chronon", "dump", "--pid", "1234", "--native-all-threads"])
+            {
+                Ok(_) => panic!("dump CLI should reject --native-all-threads without native mode"),
+                Err(err) => err,
+            };
 
         assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
     }

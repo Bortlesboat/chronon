@@ -152,6 +152,12 @@ pub fn accept_with_timeout(listener: &TcpListener) -> Result<TcpStream, String> 
 /// # Errors
 /// Returns an error if the expected signal is not received within the timeout.
 pub fn wait_for_signal(stream: &mut TcpStream, expected: &[u8]) -> Result<Vec<u8>, String> {
+    wait_for_signals(stream, &[expected])
+}
+
+/// # Errors
+/// Returns an error if not all expected signals are received within the timeout.
+pub fn wait_for_signals(stream: &mut TcpStream, expected: &[&[u8]]) -> Result<Vec<u8>, String> {
     stream
         .set_read_timeout(Some(SHORT_TIMEOUT))
         .map_err(|e| format!("Failed to set timeout: {e}"))?;
@@ -160,16 +166,22 @@ pub fn wait_for_signal(stream: &mut TcpStream, expected: &[u8]) -> Result<Vec<u8
     let mut chunk = [0u8; 4096];
 
     loop {
-        if buffer.windows(expected.len()).any(|w| w == expected) {
+        if expected
+            .iter()
+            .all(|signal| buffer.windows(signal.len()).any(|window| window == *signal))
+        {
             return Ok(buffer);
         }
 
         match stream.read(&mut chunk) {
             Ok(0) => {
                 return Err(format!(
-                    "Connection closed before receiving expected signal. Expected: {:?}, Got: {:?}",
-                    String::from_utf8_lossy(expected),
-                    String::from_utf8_lossy(&buffer[buffer.len().saturating_sub(200)..])
+                    "Connection closed before receiving all signals. Expected: {:?}, Got: {:?}",
+                    expected
+                        .iter()
+                        .map(|s| String::from_utf8_lossy(s))
+                        .collect::<Vec<_>>(),
+                    String::from_utf8_lossy(&buffer[buffer.len().saturating_sub(200)..]),
                 ));
             }
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),
@@ -180,9 +192,12 @@ pub fn wait_for_signal(stream: &mut TcpStream, expected: &[u8]) -> Result<Vec<u8
                 ) =>
             {
                 return Err(format!(
-                    "Timeout waiting for signal. Expected: {:?}, Got: {:?}",
-                    String::from_utf8_lossy(expected),
-                    String::from_utf8_lossy(&buffer[buffer.len().saturating_sub(200)..])
+                    "Timeout waiting for signals. Expected: {:?}, Got: {:?}",
+                    expected
+                        .iter()
+                        .map(|s| String::from_utf8_lossy(s))
+                        .collect::<Vec<_>>(),
+                    String::from_utf8_lossy(&buffer[buffer.len().saturating_sub(200)..]),
                 ));
             }
             Err(e) => return Err(format!("Read error: {e}")),
@@ -218,7 +233,8 @@ pub fn setup_python_with_socket(sleep_secs: u64) -> (PythonFixture, TcpStream) {
 pub struct PythonFixture {
     child: Child,
     pid: i32,
-    _temp_dir: Option<tempfile::TempDir>,
+    _temp_dir: tempfile::TempDir,
+    pub(crate) script_path: std::path::PathBuf,
 }
 
 impl PythonFixture {
@@ -226,8 +242,15 @@ impl PythonFixture {
     /// # Panics
     /// Panics if the Python process cannot be spawned.
     pub fn spawn_script(script: &str) -> Self {
+        Self::spawn_script_named(script, "test_script.py")
+    }
+
+    #[must_use]
+    /// # Panics
+    /// Panics if the Python process cannot be spawned.
+    pub fn spawn_script_named(script: &str, file_name: &str) -> Self {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp directory");
-        let script_path = temp_dir.path().join("test_script.py");
+        let script_path = temp_dir.path().join(file_name);
         std::fs::write(&script_path, script).expect("Failed to write script");
 
         let python = python_path();
@@ -242,14 +265,29 @@ impl PythonFixture {
 
         std::thread::sleep(Duration::from_millis(50));
 
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!("Python process exited immediately with status: {status}");
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = child
+                    .wait_with_output()
+                    .expect("Failed to collect Python fixture output");
+                panic!(
+                    "Python process {} exited immediately with status: {status}\nstdout:\n{}\nstderr:\n{}",
+                    script_path.display(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                panic!("Failed to check process status: {e}");
+            }
         }
 
         Self {
             child,
             pid,
-            _temp_dir: Some(temp_dir),
+            _temp_dir: temp_dir,
+            script_path,
         }
     }
 
@@ -270,15 +308,17 @@ impl PythonFixture {
 
         if !out.is_empty() {
             eprintln!(
-                "Python fixture stdout (pid {}):\n{}",
+                "Python fixture stdout (pid {}, script {}):\n{}",
                 self.pid,
+                self.script_path.display(),
                 String::from_utf8_lossy(&out)
             );
         }
         if !err.is_empty() {
             eprintln!(
-                "Python fixture stderr (pid {}):\n{}",
+                "Python fixture stderr (pid {}, script {}):\n{}",
                 self.pid,
+                self.script_path.display(),
                 String::from_utf8_lossy(&err)
             );
         }

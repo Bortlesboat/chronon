@@ -2,21 +2,24 @@
 
 pub mod common;
 
-use std::time::Duration;
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+use std::path::Path;
 
 use chronon::ApiThreadStatus;
 use chronon::{is_prerelease_version, is_python_process};
 use chronon::{sample, Frame, ProfilingMode, Sampler, SamplerError, SamplingMode};
 
+use std::time::Duration;
+
 pub use common::{
-    accept_with_timeout, create_server_socket_ephemeral, wait_for_signal, PythonFixture,
+    accept_with_timeout, create_server_socket_ephemeral, wait_for_signal, wait_for_signals,
+    PythonFixture,
 };
 
 const MAX_TRIES: usize = 10;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
-/// Retry a fallible operation with exponential backoff.
 fn retry_with_backoff<T, E, F>(max_tries: usize, mut f: F) -> Result<T, E>
 where
     F: FnMut() -> Result<T, E>,
@@ -25,7 +28,7 @@ where
     for attempt in 0..max_tries {
         match f() {
             Ok(val) => return Ok(val),
-            Err(e) if attempt == max_tries - 1 => return Err(e),
+            Err(e) if attempt + 1 == max_tries => return Err(e),
             Err(_) => {
                 std::thread::sleep(delay);
                 delay = std::cmp::min(delay * 2, MAX_BACKOFF);
@@ -33,6 +36,66 @@ where
         }
     }
     unreachable!()
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[path = "common/rust_hybrid_fixture.rs"]
+mod rust_hybrid_fixture;
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+use rust_hybrid_fixture::CompiledRustHybridFixture;
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+use rust_hybrid_fixture::{LineRange, RustHybridScenario, SourceLineMarkers};
+
+// NOTE: This struct is duplicated in tests/integration/support.rs because the two
+// test binaries use different `PythonFixture` types with incompatible module structures.
+// Keep both copies in sync when modifying fields or method signatures.
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+struct PythonRustHybridFixture {
+    python: PythonFixture,
+    compiled: CompiledRustHybridFixture,
+    py_callback_line: u32,
+    module_line: Option<u32>,
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+impl PythonRustHybridFixture {
+    fn spawn(port: u16, scenario: RustHybridScenario) -> Self {
+        let compiled = CompiledRustHybridFixture::build();
+        let rendered = compiled.render_script(port, scenario);
+        let python = PythonFixture::spawn_script_named(&rendered.script, "rust_hybrid_fixture.py");
+
+        Self {
+            python,
+            compiled,
+            py_callback_line: rendered.py_callback_line,
+            module_line: rendered.module_line,
+        }
+    }
+
+    fn pid(&self) -> i32 {
+        self.python.pid()
+    }
+
+    fn library_file_name(&self) -> &str {
+        self.compiled.library_file_name()
+    }
+
+    fn script_path(&self) -> &Path {
+        self.python.script_path.as_path()
+    }
+
+    fn py_callback_line(&self) -> u32 {
+        self.py_callback_line
+    }
+
+    fn module_line(&self) -> Option<u32> {
+        self.module_line
+    }
+
+    fn source_markers(&self) -> SourceLineMarkers {
+        self.compiled.source_markers()
+    }
 }
 
 mod sampler_api {
@@ -668,6 +731,296 @@ time.sleep(10)
 mod native_mode {
     use super::*;
 
+    #[derive(Clone, Copy)]
+    struct ExpectedFrame {
+        function: &'static str,
+        is_native: bool,
+    }
+
+    const EXPECTED_SINGLE_THREAD_HYBRID_STACK: &[ExpectedFrame] = &[
+        ExpectedFrame {
+            function: "rust_leaf",
+            is_native: true,
+        },
+        ExpectedFrame {
+            function: "py_callback",
+            is_native: false,
+        },
+        ExpectedFrame {
+            function: "rust_middle",
+            is_native: true,
+        },
+        ExpectedFrame {
+            function: "rust_entry",
+            is_native: true,
+        },
+        ExpectedFrame {
+            function: "<module>",
+            is_native: false,
+        },
+    ];
+
+    const EXPECTED_MIXED_THREAD_HYBRID_STACK: &[ExpectedFrame] = &[
+        ExpectedFrame {
+            function: "rust_leaf",
+            is_native: true,
+        },
+        ExpectedFrame {
+            function: "py_callback",
+            is_native: false,
+        },
+        ExpectedFrame {
+            function: "rust_middle",
+            is_native: true,
+        },
+        ExpectedFrame {
+            function: "rust_entry",
+            is_native: true,
+        },
+    ];
+
+    /// Line expectation for frame metadata assertions.
+    /// Currently only `Range` is used; `Exact(u32)` will be added once
+    /// line-number stability permits exact matching.
+    enum LineExpectation {
+        Range(LineRange),
+    }
+
+    // These assertion helpers mirror tests/integration/native.rs but operate
+    // on the public `Frame` API. See also: python/tests/test_integration_recording.py.
+
+    fn extract_expected_subsequence(
+        frames: &[Frame],
+        expected: &[ExpectedFrame],
+    ) -> Option<Vec<Frame>> {
+        let mut matched = Vec::with_capacity(expected.len());
+        let mut next = 0;
+
+        for frame in frames {
+            let expected_frame = expected.get(next)?;
+            if frame.func_name() == expected_frame.function
+                && frame.is_native() == expected_frame.is_native
+            {
+                matched.push(frame.clone());
+                next += 1;
+                if next == expected.len() {
+                    return Some(matched);
+                }
+            }
+        }
+
+        None
+    }
+
+    fn assert_native_frame_metadata(
+        frame: &Frame,
+        library_file_name: &str,
+        line_expectation: LineExpectation,
+    ) {
+        assert!(frame.is_native(), "Expected native frame, got {:?}", frame);
+        assert_eq!(
+            frame.file_name(),
+            frame.file_name().trim(),
+            "Native module path should not contain surrounding whitespace",
+        );
+        assert!(
+            !frame.file_name().is_empty() && !frame.file_name().contains("<unknown>"),
+            "Expected native module path, got {}",
+            frame.file_name(),
+        );
+        assert!(
+            frame.file_name().ends_with(library_file_name),
+            "Expected native module path to end with {}, got {}",
+            library_file_name,
+            frame.file_name(),
+        );
+
+        let line = frame.line().unwrap_or_else(|| {
+            panic!(
+                "Expected native frame {} to have a line number",
+                frame.func_name()
+            )
+        }) as u32;
+        match line_expectation {
+            LineExpectation::Range(range) => {
+                assert!(
+                    range.contains(line),
+                    "Expected native frame {} line {} to be within {}..={}",
+                    frame.func_name(),
+                    line,
+                    range.start,
+                    range.end,
+                );
+            }
+        }
+    }
+
+    fn assert_python_frame_metadata(frame: &Frame, function: &str, script_path: &Path, line: u32) {
+        assert!(frame.is_python(), "Expected Python frame, got {:?}", frame);
+        assert_eq!(frame.func_name(), function);
+        assert_eq!(
+            frame.file_name(),
+            script_path.to_string_lossy(),
+            "Expected Python frame {} to resolve to script {}",
+            function,
+            script_path.display(),
+        );
+        assert_eq!(
+            frame.line(),
+            Some(line as i32),
+            "Expected Python frame {} to resolve to line {}",
+            function,
+            line,
+        );
+    }
+
+    fn assert_single_thread_hybrid_frames(fixture: &PythonRustHybridFixture, frames: &[Frame]) {
+        let markers = fixture.source_markers();
+        assert_eq!(frames.len(), EXPECTED_SINGLE_THREAD_HYBRID_STACK.len());
+        assert_eq!(
+            frames.iter().map(Frame::func_name).collect::<Vec<_>>(),
+            EXPECTED_SINGLE_THREAD_HYBRID_STACK
+                .iter()
+                .map(|frame| frame.function)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            frames.iter().map(Frame::is_native).collect::<Vec<_>>(),
+            EXPECTED_SINGLE_THREAD_HYBRID_STACK
+                .iter()
+                .map(|frame| frame.is_native)
+                .collect::<Vec<_>>()
+        );
+
+        assert_native_frame_metadata(
+            &frames[0],
+            fixture.library_file_name(),
+            LineExpectation::Range(markers.rust_leaf_line_range),
+        );
+        assert_python_frame_metadata(
+            &frames[1],
+            "py_callback",
+            fixture.script_path(),
+            fixture.py_callback_line(),
+        );
+        assert_native_frame_metadata(
+            &frames[2],
+            fixture.library_file_name(),
+            LineExpectation::Range(LineRange {
+                start: markers.rust_middle_line.saturating_sub(1),
+                end: markers.rust_middle_line,
+            }),
+        );
+        assert_native_frame_metadata(
+            &frames[3],
+            fixture.library_file_name(),
+            LineExpectation::Range(LineRange {
+                start: markers.rust_entry_line.saturating_sub(1),
+                end: markers.rust_entry_line,
+            }),
+        );
+        assert_python_frame_metadata(
+            &frames[4],
+            "<module>",
+            fixture.script_path(),
+            fixture
+                .module_line()
+                .expect("single-thread fixture should have module line"),
+        );
+    }
+
+    fn assert_mixed_thread_hybrid_frames(fixture: &PythonRustHybridFixture, frames: &[Frame]) {
+        let markers = fixture.source_markers();
+        assert_eq!(frames.len(), EXPECTED_MIXED_THREAD_HYBRID_STACK.len());
+        assert_eq!(
+            frames.iter().map(Frame::func_name).collect::<Vec<_>>(),
+            EXPECTED_MIXED_THREAD_HYBRID_STACK
+                .iter()
+                .map(|frame| frame.function)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            frames.iter().map(Frame::is_native).collect::<Vec<_>>(),
+            EXPECTED_MIXED_THREAD_HYBRID_STACK
+                .iter()
+                .map(|frame| frame.is_native)
+                .collect::<Vec<_>>()
+        );
+
+        assert_native_frame_metadata(
+            &frames[0],
+            fixture.library_file_name(),
+            LineExpectation::Range(markers.rust_leaf_line_range),
+        );
+        assert_python_frame_metadata(
+            &frames[1],
+            "py_callback",
+            fixture.script_path(),
+            fixture.py_callback_line(),
+        );
+        assert_native_frame_metadata(
+            &frames[2],
+            fixture.library_file_name(),
+            LineExpectation::Range(LineRange {
+                start: markers.rust_middle_line.saturating_sub(1),
+                end: markers.rust_middle_line,
+            }),
+        );
+        assert_native_frame_metadata(
+            &frames[3],
+            fixture.library_file_name(),
+            LineExpectation::Range(LineRange {
+                start: markers.rust_entry_line.saturating_sub(1),
+                end: markers.rust_entry_line,
+            }),
+        );
+    }
+
+    fn assert_mixed_main_thread(fixture: &PythonRustHybridFixture, frames: &[Frame]) {
+        let module_line = fixture
+            .module_line()
+            .expect("mixed-thread fixture should have module line");
+        let module_frame = frames
+            .iter()
+            .find(|frame| {
+                frame.is_python()
+                    && frame.func_name() == "<module>"
+                    && frame.line() == Some(module_line as i32)
+            })
+            .expect("Expected mixed-thread main thread to include <module>");
+
+        assert_python_frame_metadata(module_frame, "<module>", fixture.script_path(), module_line);
+        assert!(
+            frames.iter().all(|frame| {
+                !matches!(
+                    frame.func_name(),
+                    "rust_leaf" | "rust_middle" | "rust_entry" | "py_callback"
+                )
+            }),
+            "Main Python thread should not contain Rust hybrid worker anchors: {:?}",
+            frames.iter().map(Frame::func_name).collect::<Vec<_>>(),
+        );
+    }
+
+    fn assert_mixed_native_only_thread(fixture: &PythonRustHybridFixture, frames: &[Frame]) {
+        let markers = fixture.source_markers();
+        let leaf = frames
+            .iter()
+            .find(|frame| frame.is_native() && frame.func_name() == "rust_native_leaf")
+            .expect("Expected native-only Rust worker thread to include rust_native_leaf");
+
+        assert_native_frame_metadata(
+            leaf,
+            fixture.library_file_name(),
+            LineExpectation::Range(markers.rust_native_leaf_line_range),
+        );
+        assert!(
+            frames.iter().all(Frame::is_native),
+            "Native-only worker should not contain Python frames: {:?}",
+            frames.iter().map(Frame::func_name).collect::<Vec<_>>(),
+        );
+    }
+
     #[test]
     fn test_native_mode_sampling() {
         // GIVEN
@@ -687,6 +1040,7 @@ time.sleep(10)
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
             Sampler::builder()
                 .native()
+                .include_native_threads()
                 .attach(fixture.pid())
                 .map_err(|e| e.to_string())
         })
@@ -700,5 +1054,115 @@ time.sleep(10)
         // THEN
         assert!(!trace.is_empty(), "Should have at least one thread");
         assert!(!frames.is_empty(), "Should have frames in native mode");
+    }
+
+    #[test]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+    fn test_native_mode_sampling_python_rust_interleaving() {
+        // GIVEN
+        let (listener, port) = create_server_socket_ephemeral();
+        let fixture = PythonRustHybridFixture::spawn(port, RustHybridScenario::SingleThread);
+        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+
+        let mut sampler = retry_with_backoff(MAX_TRIES, || {
+            Sampler::builder()
+                .native()
+                .include_native_threads()
+                .attach(fixture.pid())
+                .map_err(|e| e.to_string())
+        })
+        .expect("Failed to attach with native mode");
+
+        // WHEN
+        let matched_frames = retry_with_backoff(MAX_TRIES, || {
+            let trace = sampler.sample().map_err(|e| e.to_string())?;
+            trace
+                .threads()
+                .iter()
+                .find_map(|thread| {
+                    extract_expected_subsequence(
+                        thread.frames(),
+                        EXPECTED_SINGLE_THREAD_HYBRID_STACK,
+                    )
+                })
+                .ok_or_else(|| "Expected Python/Rust hybrid frame order not found".to_string())
+        })
+        .expect("Failed to sample expected Python/Rust hybrid stack");
+
+        // THEN
+        assert_single_thread_hybrid_frames(&fixture, &matched_frames);
+    }
+
+    #[test]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+    fn test_native_mode_sampling_python_rust_mixed_threads() {
+        // GIVEN
+        let (listener, port) = create_server_socket_ephemeral();
+        let fixture = PythonRustHybridFixture::spawn(port, RustHybridScenario::MixedThreads);
+        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+        wait_for_signals(&mut stream, &[b"hybrid_ready", b"native_ready"]).expect("Signals failed");
+
+        let mut sampler = retry_with_backoff(MAX_TRIES, || {
+            Sampler::builder()
+                .native()
+                .include_native_threads()
+                .attach(fixture.pid())
+                .map_err(|e| e.to_string())
+        })
+        .expect("Failed to attach with native mode");
+
+        // WHEN
+        let module_line = fixture
+            .module_line()
+            .expect("mixed-thread fixture should have module line");
+        let (hybrid_frames, main_thread_frames, native_only_thread_frames) =
+            retry_with_backoff(MAX_TRIES, || {
+                let trace = sampler.sample().map_err(|e| e.to_string())?;
+                let hybrid_frames = trace.threads().iter().find_map(|thread| {
+                    extract_expected_subsequence(
+                        thread.frames(),
+                        EXPECTED_MIXED_THREAD_HYBRID_STACK,
+                    )
+                });
+                let main_thread_frames = trace.threads().iter().find_map(|thread| {
+                    let frames = thread.frames();
+                    frames
+                        .iter()
+                        .any(|frame| {
+                            frame.is_python()
+                                && frame.func_name() == "<module>"
+                                && frame.file_name() == fixture.script_path().to_string_lossy()
+                                && frame.line() == Some(module_line as i32)
+                        })
+                        .then(|| frames.to_vec())
+                });
+                let native_only_thread_frames = trace.threads().iter().find_map(|thread| {
+                    let frames = thread.frames();
+                    let has_anchor = frames
+                        .iter()
+                        .any(|frame| frame.is_native() && frame.func_name() == "rust_native_leaf");
+                    let has_python = frames.iter().any(Frame::is_python);
+                    (has_anchor && !has_python).then(|| frames.to_vec())
+                });
+
+                hybrid_frames
+                    .zip(main_thread_frames)
+                    .zip(native_only_thread_frames)
+                    .map(
+                        |((hybrid_frames, main_thread_frames), native_only_thread_frames)| {
+                            (hybrid_frames, main_thread_frames, native_only_thread_frames)
+                        },
+                    )
+                    .ok_or_else(|| {
+                        "Expected mixed hybrid/main/native-only thread shapes not found".to_string()
+                    })
+            })
+            .expect("Failed to sample expected mixed-thread Python/Rust hybrid stacks");
+
+        // THEN
+        assert_mixed_thread_hybrid_frames(&fixture, &hybrid_frames);
+        assert_mixed_main_thread(&fixture, &main_thread_frames);
+        assert_mixed_native_only_thread(&fixture, &native_only_thread_frames);
     }
 }

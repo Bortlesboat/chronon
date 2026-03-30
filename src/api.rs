@@ -657,6 +657,8 @@ impl fmt::Display for StackTrace {
 pub struct SamplerFeatures {
     /// Enable native (C/C++/Rust) stack unwinding.
     pub native: bool,
+    /// Include pure native threads when native unwinding is enabled.
+    pub include_native_threads: bool,
     /// Enable blocking mode: suspend all threads during sampling.
     pub blocking: bool,
     /// Enable bytecode opcode collection.
@@ -701,6 +703,7 @@ impl SamplerBuilder {
             },
             native: NativeUnwindConfig {
                 enabled: self.features.native,
+                include_native_threads: self.features.include_native_threads,
                 ..Default::default()
             },
             python: PythonUnwindConfig {
@@ -716,6 +719,17 @@ impl SamplerBuilder {
     #[must_use]
     pub fn native(mut self) -> Self {
         self.features.native = true;
+        self
+    }
+
+    /// Include pure native threads when native unwinding is enabled.
+    ///
+    /// This extends sampling to threads created outside Python that never
+    /// registered a Python thread state, such as `std::thread` workers parked
+    /// in Rust or C/C++ code.
+    #[must_use]
+    pub fn include_native_threads(mut self) -> Self {
+        self.features.include_native_threads = true;
         self
     }
 
