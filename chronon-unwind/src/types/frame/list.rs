@@ -327,6 +327,15 @@ impl FrameList {
         }
     }
 
+    /// Extract the underlying hybrid stack, if present.
+    #[inline]
+    pub(crate) fn into_hybrid(self) -> Option<HybridStack> {
+        match self.inner {
+            FrameListInner::Hybrid(h) => Some(h),
+            FrameListInner::Owned(_) | FrameListInner::Cached { .. } => None,
+        }
+    }
+
     /// Get the cached Rc if this is a pure cache hit.
     ///
     /// Returns `Some(&Rc<Vec<FrameInfo>>)` if:

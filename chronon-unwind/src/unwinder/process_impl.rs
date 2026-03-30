@@ -58,8 +58,8 @@ enum NativeMergeResult {
     Hybrid(crate::native::HybridStack),
     /// Merge failed or no native unwinder available - original Python frames returned.
     PythonOnly(Vec<crate::types::frame::FrameInfo>),
-    /// Native/Python stack merge alignment failed.
-    MergeFailed,
+    /// Native/Python stack merge alignment failed — original Python frames returned.
+    MergeFailed(Vec<crate::types::frame::FrameInfo>),
 }
 
 enum ProcessedNativeUnwind {
@@ -205,6 +205,10 @@ impl ParsedInterpreterState {
 
 /// Methods that require optional controller state (can initialize controller).
 impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Process, C, S, N> {
+    fn is_core_file(&self) -> bool {
+        matches!(self.handle, Process::CoreFile(_))
+    }
+
     /// Initialize the unwinder with the given thread selection.
     ///
     /// Consumes self and returns an initialized unwinder that can perform
@@ -228,6 +232,12 @@ impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Proces
         self.interpreter_addr = interpreter_addr;
         self.tstate_addr = tstate_addr;
 
+        if self.is_core_file() {
+            // Core files are immutable, so the frame cache cannot safely write
+            // `last_profiled_frame` markers back into thread state.
+            self.disable_frame_cache();
+        }
+
         if self.is_frame_cache_enabled() {
             let _ = crate::python::stack::frames::clear_last_profiled_frames(&mut self);
         }
@@ -237,10 +247,7 @@ impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Proces
         let needs_controller = self.profiling_config.blocking || self.native_config.enabled;
 
         #[cfg(target_os = "linux")]
-        if needs_controller
-            && !matches!(self.handle, Process::CoreFile(_))
-            && self.process_controller_mut().is_none()
-        {
+        if needs_controller && !self.is_core_file() && self.process_controller_mut().is_none() {
             let pid = self.handle.pid();
             self.init_process_controller(pid).with_context(|| {
                 format!("failed to initialize process controller for pid {pid}")
@@ -326,6 +333,31 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 break;
             }
             current_interpreter = next_interp;
+        }
+
+        if self.native_config.enabled && self.native_config.include_native_threads {
+            let mut native_only_threads = Vec::new();
+            self.sample_native_only_threads(&mut |thread_id, frame_list, status| {
+                native_only_threads.push(ThreadInfo {
+                    thread_id: NativeThreadId::new(thread_id),
+                    status,
+                    stack: crate::stack::Stack::from_frame_list(frame_list),
+                    incomplete_reason: None,
+                    python_frame_locals: None,
+                });
+                Ok(())
+            })?;
+
+            if !native_only_threads.is_empty() {
+                if let Some(first_result) = results.first_mut() {
+                    first_result.threads.extend(native_only_threads);
+                } else {
+                    results.push(InterpreterResult {
+                        interpreter_id: -1,
+                        threads: native_only_threads,
+                    });
+                }
+            }
         }
 
         self.maybe_invalidate_frame_cache();
@@ -513,7 +545,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         #[cfg(target_os = "linux")]
         {
             // Core file threads are already frozen — no suspension needed.
-            if matches!(self.handle, Process::CoreFile(_)) {
+            if self.is_core_file() {
                 return None;
             }
 
@@ -643,7 +675,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ) -> Option<CapturedNativeState> {
         let capture = self.native_capture.as_ref()?;
         #[cfg(target_os = "linux")]
-        let result = if matches!(self.handle, Process::CoreFile(_)) {
+        let result = if self.is_core_file() {
             capture.capture_inner(tid).map(CapturedNativeState::Core)
         } else {
             stopped
@@ -879,7 +911,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ) -> NativeMergeResult {
         match self.process_native_unwind_result(unwind_result) {
             ProcessedNativeUnwind::ReadError => NativeMergeResult::PythonOnly(python_frames),
-            ProcessedNativeUnwind::FatalTruncation => NativeMergeResult::MergeFailed,
+            ProcessedNativeUnwind::FatalTruncation => NativeMergeResult::MergeFailed(python_frames),
             ProcessedNativeUnwind::Stack(native_stack) => {
                 let framehop_error_kind = native_stack.framehop_error_kind();
                 let mut hybrid_buf = std::mem::take(&mut self.hybrid_buf);
@@ -913,8 +945,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                             };
                             self.stats.error_stats.record(merge_kind);
                         }
-                        drop(python_frames);
-                        NativeMergeResult::MergeFailed
+                        NativeMergeResult::MergeFailed(python_frames)
                     }
                 }
             }
@@ -932,14 +963,14 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             .iter()
             .filter_map(|f| f.as_python().cloned())
             .collect();
-
         match self.merge_with_native(python_frames, native_stack) {
             NativeMergeResult::Hybrid(hybrid_stack) => {
                 thread_info.stack = crate::stack::Stack::from(hybrid_stack);
                 Ok(())
             }
             NativeMergeResult::PythonOnly(_) => Ok(()),
-            NativeMergeResult::MergeFailed => Err(Error::NativePythonMergeAlignmentFailed),
+            NativeMergeResult::MergeFailed(_) if self.is_core_file() => Ok(()),
+            NativeMergeResult::MergeFailed(_) => Err(Error::NativePythonMergeAlignmentFailed),
         }
     }
 
@@ -1095,7 +1126,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         // Sample pure native threads (not registered with Python) if enabled
         if self.native_config.enabled && self.native_config.include_native_threads {
-            self.sample_native_only_threads(&mut callback)?;
+            self.sample_native_only_threads(&mut |thread_id, frame_list, status| {
+                callback(thread_id, &frame_list, status)
+            })?;
         }
 
         self.maybe_invalidate_frame_cache();
@@ -1197,28 +1230,31 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         match self.merge_with_native(python_frames, native_stack) {
             NativeMergeResult::Hybrid(hybrid) => Ok(FrameList::from_hybrid(hybrid)),
             NativeMergeResult::PythonOnly(frames) => Ok(FrameList::owned(frames)),
-            NativeMergeResult::MergeFailed => Err(Error::NativePythonMergeAlignmentFailed),
+            NativeMergeResult::MergeFailed(frames) if self.is_core_file() => {
+                Ok(FrameList::owned(frames))
+            }
+            NativeMergeResult::MergeFailed(_) => Err(Error::NativePythonMergeAlignmentFailed),
         }
     }
 
     /// Unwind a native-only thread (no Python frames).
     fn unwind_native_only_thread(&mut self, tid: NativeThreadId) -> Option<FrameList> {
-        let stopped = self.stop_thread(tid)?;
+        let stopped = self.stop_thread(tid);
         let stopped_at = self.debug_config.collect_stats.then(Instant::now);
         let native_state = time_phase!(
             self.debug_config.collect_stats,
             self.stats.phase_timing.native_capture,
-            self.capture_native_state(tid, Some(stopped))
+            self.capture_native_state(tid, stopped)
         );
         #[cfg(target_os = "macos")]
         let mut state = StoppedThreadState {
-            stopped: Some(stopped),
+            stopped,
             native_state,
             stopped_at,
         };
         #[cfg(not(target_os = "macos"))]
         let state = StoppedThreadState {
-            stopped: Some(stopped),
+            stopped,
             native_state,
             stopped_at,
         };
@@ -1258,7 +1294,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     )]
     fn sample_native_only_threads<F>(&mut self, callback: &mut F) -> Result<()>
     where
-        F: FnMut(u64, &FrameList, threads::ThreadStatus) -> Result<()>,
+        F: FnMut(u64, FrameList, threads::ThreadStatus) -> Result<()>,
     {
         let all_tids = self.enumerate_os_threads();
         if all_tids.is_empty() {
@@ -1313,7 +1349,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             if let Some(frame_list) = self.unwind_native_only_thread(NativeThreadId::new(tid)) {
                 if !frame_list.is_empty() {
                     self.seen_thread_ids.insert(tid);
-                    callback(tid, &frame_list, status)?;
+                    callback(tid, frame_list, status)?;
                 }
             }
         }
@@ -1322,8 +1358,17 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     }
 
     /// Enumerate all OS-level threads for the target process.
+    // Priority: core-file backends enumerate threads from ELF core notes;
+    // live backends return empty and fall through to process controller or /proc.
     #[cfg(target_os = "linux")]
     fn enumerate_os_threads(&mut self) -> Vec<u64> {
+        if let Some(capture) = self.native_capture.as_ref() {
+            let tids = capture.thread_ids();
+            if !tids.is_empty() {
+                return tids.into_iter().map(|tid| tid.as_u64()).collect();
+            }
+        }
+
         if let Some(controller) = self.process_controller_mut() {
             controller
                 .enumerate_threads()

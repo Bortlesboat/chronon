@@ -225,6 +225,13 @@ impl Stack {
     #[inline]
     #[must_use]
     pub fn from_frame_list(frame_list: FrameList) -> Self {
+        if frame_list.is_hybrid() {
+            return Self::from(
+                frame_list
+                    .into_hybrid()
+                    .expect("hybrid frame list should yield a hybrid stack"),
+            );
+        }
         if let Some(cached_rc) = frame_list.as_cached_rc() {
             return Self {
                 repr: StackRepr::CachedPython(cached_rc.clone()),
@@ -910,5 +917,35 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert!(frames[0].is_python());
         assert_eq!(frames[0].func_name(), "baz");
+    }
+
+    #[test]
+    fn test_stack_from_frame_list_preserves_native_only_hybrid_frames() {
+        let native = crate::native::NativeFrame {
+            pc: 0x1234,
+            sp: 0,
+            symbol: Some(crate::native::NativeSymbol::new(
+                "rust_native_leaf",
+                Some("fixture.rs"),
+                Some(42),
+                "libfixture.so",
+                0,
+                false,
+                false,
+            )),
+            is_python_runtime: false,
+        };
+        let frame_list = FrameList::from_hybrid(crate::native::HybridStack::with_frames(vec![
+            crate::native::HybridFrame::Native(native),
+        ]));
+
+        let stack = Stack::from_frame_list(frame_list);
+
+        assert_eq!(stack.len(), 1);
+        assert!(stack.has_native_frames());
+        let frames = stack.to_stack_frames();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].is_native());
+        assert_eq!(frames[0].func_name(), "rust_native_leaf");
     }
 }

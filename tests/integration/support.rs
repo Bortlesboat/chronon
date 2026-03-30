@@ -1,13 +1,19 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use chronon::{
     InitializedPythonUnwinder, InterpreterResult, PythonUnwinder, StackFrame, ThreadInfo,
     ThreadStatus, UnwinderConfig,
+};
+
+#[path = "../common/rust_hybrid_fixture.rs"]
+mod rust_hybrid_fixture;
+pub use rust_hybrid_fixture::{
+    CompiledRustHybridFixture, LineRange, RustHybridScenario, SourceLineMarkers,
 };
 
 pub const MAX_TRIES: usize = 10;
@@ -71,7 +77,7 @@ where
     for attempt in 0..max_tries {
         match f() {
             Ok(val) => return Ok(val),
-            Err(e) if attempt == max_tries - 1 => return Err(e),
+            Err(e) if attempt + 1 == max_tries => return Err(e),
             Err(_) => {
                 std::thread::sleep(delay);
                 delay = std::cmp::min(delay * 2, MAX_BACKOFF);
@@ -79,6 +85,28 @@ where
         }
     }
     unreachable!()
+}
+
+/// Poll a condition with exponential backoff until it returns `Some(T)`.
+///
+/// The closure should return `Some(value)` when the desired condition is met,
+/// or `None` to continue polling.
+pub fn poll_with_backoff<T, F>(max_tries: usize, mut f: F) -> Option<T>
+where
+    F: FnMut() -> Option<T>,
+{
+    let mut delay = INITIAL_BACKOFF;
+    for attempt in 0..max_tries {
+        if let Some(val) = f() {
+            return Some(val);
+        }
+        if attempt + 1 == max_tries {
+            return None;
+        }
+        std::thread::sleep(delay);
+        delay = std::cmp::min(delay * 2, MAX_BACKOFF);
+    }
+    None
 }
 
 /// Get the Python interpreter path from environment variable (required)
@@ -271,15 +299,20 @@ pub fn spawn_ready_python_fixture(
 pub struct PythonFixture {
     child: Child,
     pid: i32,
-    _temp_dir: Option<tempfile::TempDir>,
-    _script_path: Option<PathBuf>,
+    _temp_dir: tempfile::TempDir,
+    script_path: PathBuf,
 }
 
 impl PythonFixture {
     /// Spawn a Python subprocess running the given script (written to temp file)
     pub fn spawn_script(script: &str) -> Self {
+        Self::spawn_script_named(script, "test_script.py")
+    }
+
+    /// Spawn a Python subprocess running the given script at a deterministic path.
+    pub fn spawn_script_named(script: &str, file_name: &str) -> Self {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp directory");
-        let script_path = temp_dir.path().join("test_script.py");
+        let script_path = temp_dir.path().join(file_name);
         std::fs::write(&script_path, script).expect("Failed to write script to temp file");
 
         let python = python_path();
@@ -301,7 +334,14 @@ impl PythonFixture {
         // Check if process is still alive
         match child.try_wait() {
             Ok(Some(status)) => {
-                panic!("Python process exited immediately with status: {status}");
+                let output = child
+                    .wait_with_output()
+                    .expect("Failed to collect Python fixture output");
+                panic!(
+                    "Python process exited immediately with status: {status}\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
             }
             Ok(None) => {}
             Err(e) => {
@@ -312,8 +352,8 @@ impl PythonFixture {
         Self {
             child,
             pid,
-            _temp_dir: Some(temp_dir),
-            _script_path: Some(script_path),
+            _temp_dir: temp_dir,
+            script_path,
         }
     }
 
@@ -346,6 +386,55 @@ impl PythonFixture {
                 String::from_utf8_lossy(&err)
             );
         }
+    }
+}
+
+// NOTE: This struct is duplicated in tests/test_api.rs because the two
+// test binaries use different `PythonFixture` types with incompatible module structures.
+// Keep both copies in sync when modifying fields or method signatures.
+pub struct PythonRustHybridFixture {
+    python: PythonFixture,
+    compiled: CompiledRustHybridFixture,
+    py_callback_line: u32,
+    module_line: Option<u32>,
+}
+
+impl PythonRustHybridFixture {
+    pub fn spawn(port: u16, scenario: RustHybridScenario) -> Self {
+        let compiled = CompiledRustHybridFixture::build();
+        let rendered = compiled.render_script(port, scenario);
+        let python = PythonFixture::spawn_script_named(&rendered.script, "rust_hybrid_fixture.py");
+
+        Self {
+            python,
+            compiled,
+            py_callback_line: rendered.py_callback_line,
+            module_line: rendered.module_line,
+        }
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.python.pid()
+    }
+
+    pub fn library_file_name(&self) -> &str {
+        self.compiled.library_file_name()
+    }
+
+    pub fn script_path(&self) -> &Path {
+        self.python.script_path.as_path()
+    }
+
+    pub fn py_callback_line(&self) -> u32 {
+        self.py_callback_line
+    }
+
+    pub fn module_line(&self) -> Option<u32> {
+        self.module_line
+    }
+
+    pub fn source_markers(&self) -> SourceLineMarkers {
+        self.compiled.source_markers()
     }
 }
 
@@ -397,22 +486,18 @@ pub fn create_unwinder_with_config_and_retry(
 
 /// Get stack trace with retry logic (no caching - tests the raw stack reading path)
 pub fn get_stack_trace_with_retry(pid: i32) -> Result<Vec<InterpreterResult>, String> {
-    for _ in 0..MAX_TRIES {
-        if let Ok(unwinder) = create_unwinder_with_retry(pid) {
-            let Ok(mut unwinder) = unwinder.init(chronon::ThreadSelection::AllThreads) else {
-                std::thread::sleep(RETRY_DELAY);
-                continue;
-            };
-            if let Ok(trace) = unwinder.get_stack_trace() {
-                let total_threads: usize = trace.iter().map(|i| i.threads.len()).sum();
-                if !trace.is_empty() && total_threads > 0 {
-                    return Ok(trace);
-                }
-            }
+    poll_with_backoff(MAX_TRIES, || {
+        let unwinder = create_unwinder_with_retry(pid).ok()?;
+        let mut unwinder = unwinder.init(chronon::ThreadSelection::AllThreads).ok()?;
+        let trace = unwinder.get_stack_trace().ok()?;
+        let total_threads: usize = trace.iter().map(|i| i.threads.len()).sum();
+        if !trace.is_empty() && total_threads > 0 {
+            Some(trace)
+        } else {
+            None
         }
-        std::thread::sleep(RETRY_DELAY);
-    }
-    Err("Failed to get stack trace after retries".to_string())
+    })
+    .ok_or_else(|| "Failed to get stack trace after retries".to_string())
 }
 
 /// Find a frame matching a predicate in the stack trace
@@ -491,24 +576,22 @@ pub fn get_frames_with_retry(
     unwinder: &mut InitializedPythonUnwinder,
     required_funcs: &[&str],
 ) -> Option<Vec<StackFrame>> {
-    for _ in 0..MAX_TRIES {
-        if let Ok(traces) = unwinder.get_stack_trace() {
-            for interp in &traces {
-                for thread in &interp.threads {
-                    let funcs: std::collections::HashSet<String> = thread
-                        .stack
-                        .frames()
-                        .map(|f| f.func_name().to_string())
-                        .collect();
-                    if required_funcs.iter().all(|f| funcs.iter().any(|s| s == *f)) {
-                        return Some(thread.stack.to_stack_frames());
-                    }
+    poll_with_backoff(MAX_TRIES, || {
+        let traces = unwinder.get_stack_trace().ok()?;
+        for interp in &traces {
+            for thread in &interp.threads {
+                let funcs: std::collections::HashSet<String> = thread
+                    .stack
+                    .frames()
+                    .map(|f| f.func_name().to_string())
+                    .collect();
+                if required_funcs.iter().all(|f| funcs.iter().any(|s| s == *f)) {
+                    return Some(thread.stack.to_stack_frames());
                 }
             }
         }
-        std::thread::sleep(RETRY_DELAY);
-    }
-    None
+        None
+    })
 }
 
 /// Sample frames: wait for signal, get frames, send ack

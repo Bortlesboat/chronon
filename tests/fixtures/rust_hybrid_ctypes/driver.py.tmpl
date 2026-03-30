@@ -1,0 +1,29 @@
+import socket
+import sys
+import time
+
+sys.path.insert(0, __MODULE_DIR_LITERAL__)
+
+import chronon_rust_hybrid_fixture as fixture
+
+SCENARIO = "__SCENARIO_LITERAL__"
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(("localhost", __PORT__))
+
+
+def py_callback():
+    fixture.rust_leaf(sock.fileno())  # line_marker:py_callback
+
+
+if SCENARIO == "single_thread":
+    fixture.rust_entry(py_callback)  # line_marker:single_thread_module
+    raise RuntimeError("rust_entry unexpectedly returned")
+
+if SCENARIO == "mixed_threads":
+    fixture.rust_spawn_native_thread(sock.fileno())
+    fixture.rust_spawn_hybrid_thread(py_callback)
+    while True:
+        time.sleep(1000)  # line_marker:mixed_threads_module
+
+raise RuntimeError(f"unknown Rust hybrid scenario: {SCENARIO}")

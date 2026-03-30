@@ -398,6 +398,13 @@ mod core_file {
                 stack: StackAccess::Reader(reader),
             })
         }
+
+        fn thread_ids(&self) -> Vec<NativeThreadId> {
+            self.thread_states
+                .iter()
+                .map(|state| NativeThreadId::new(state.tid as u64))
+                .collect()
+        }
     }
 }
 

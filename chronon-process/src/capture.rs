@@ -11,6 +11,15 @@ use crate::{CapturedRegs, NativeThreadId};
 pub trait ThreadCapture: Send {
     /// Capture thread state for a stopped thread.
     fn capture_inner(&self, tid: NativeThreadId) -> Option<CapturedState>;
+
+    /// Enumerate thread IDs known to this capture backend.
+    ///
+    /// Live backends can usually return an empty list and rely on the process
+    /// controller or `/proc` instead. Core-file backends should return the
+    /// threads captured in the core notes.
+    fn thread_ids(&self) -> Vec<NativeThreadId> {
+        Vec::new()
+    }
 }
 
 /// Captured state that works for both live processes and core files.
