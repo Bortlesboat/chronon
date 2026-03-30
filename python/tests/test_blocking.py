@@ -8,11 +8,9 @@ in the correct caller/callee relationship.
 import textwrap
 from pathlib import Path
 
-import pytest
-
 from chronon import read_profile
 
-from .helpers import assert_frame_matches, profile_process_blocking, spawn_test_subprocess
+from .helpers import profile_process_blocking, spawn_test_subprocess
 
 
 PROFILING_DURATION_SEC = 1.0

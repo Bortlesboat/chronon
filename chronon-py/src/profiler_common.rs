@@ -12,7 +12,7 @@ pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 128;
 /// Attach to a running Python process and sample its stack traces.
 ///
 /// Note: This class is not thread-safe and cannot be shared between threads.
-#[pyclass(unsendable)]
+#[pyclass(module = "chronon.types", unsendable)]
 pub struct Profiler {
     pub(crate) sampler: chronon::Sampler,
     pub(crate) sample_interners: StreamInterners,

@@ -3,32 +3,24 @@
 Uses socket-based synchronization for deterministic sampling.
 """
 
-import os
 import sys
-import time
-from pathlib import Path
 
 import pytest
 
-from chronon import Profiler, SamplingMode, is_python_process, read_profile
+from chronon import is_python_process
+from chronon.types import Profiler
 
 from .helpers import (
-    SHORT_TIMEOUT,
     ScriptFactory,
     ServerSocketFixture,
     managed_subprocess,
-    spawn_test_subprocess,
     _wait_for_signal,
-    _wait_for_signals,
     retry_sample,
     find_thread_with_function,
-    find_thread_with_frame,
-    find_frame,
-    get_function_names,
     count_threads_at,
     assert_frame_matches,
-    profile_process_blocking,
 )
+
 
 class TestEdgeCases:
     """Tests for edge cases and error handling."""
@@ -89,7 +81,9 @@ class TestEdgeCases:
 
                 # THEN
 
-                with pytest.raises(RuntimeError, match="failed to attach to target process"):
+                with pytest.raises(
+                    RuntimeError, match="failed to attach to target process"
+                ):
                     Profiler(proc.pid)
 
             finally:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
 from types import SimpleNamespace
 
 import pytest
@@ -9,10 +10,10 @@ import pytest
 from chronon import jupyter
 
 
-def _profile_magic() -> object:
+def _profile_magic() -> Any:
     if not jupyter.HAS_IPYTHON:
         pytest.skip("IPython is not available in this environment")
-    return jupyter.ProfileMagic(shell=SimpleNamespace(user_ns={}))
+    return cast(Any, jupyter.ProfileMagic)(shell=SimpleNamespace(user_ns={}))
 
 
 class _FakeJob:
@@ -43,9 +44,11 @@ def test_sampling_mode_maps_known_values_and_fallback() -> None:
     assert magic._sampling_mode("unknown") == jupyter.SamplingMode.All
 
 
-def test_start_profile_job_uses_unbounded_default_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_start_profile_job_uses_unbounded_default_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     magic = _profile_magic()
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
     def _fake_profile_process(**kwargs: object) -> object:
         captured.update(kwargs)
@@ -70,9 +73,11 @@ def test_start_profile_job_uses_unbounded_default_duration(monkeypatch: pytest.M
     assert captured["duration_secs"] == magic._DEFAULT_DURATION_SECS
 
 
-def test_start_profile_job_respects_explicit_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_start_profile_job_respects_explicit_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     magic = _profile_magic()
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
     def _fake_profile_process(**kwargs: object) -> object:
         captured.update(kwargs)
@@ -129,7 +134,9 @@ def test_stop_job_ignores_completed_job() -> None:
     assert job.wait_calls == 0
 
 
-def test_render_profile_safe_reports_oserror(capsys: pytest.CaptureFixture[str]) -> None:
+def test_render_profile_safe_reports_oserror(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     magic = _profile_magic()
 
     def _fail(*_args: object, **_kwargs: object) -> None:

@@ -4,8 +4,21 @@
 # `make test` instead of remembering the flags.  Cargo is still
 # the source of truth; nothing here does anything cargo can't.
 
-CARGO       ?= cargo
-CLIPPY_ARGS ?= --all-targets --all-features -- -D warnings
+CARGO               ?= cargo
+CARGO_LLVM_COV      ?= $(CARGO) llvm-cov
+RUSTUP              ?= rustup
+UV                  ?= uv
+UV_PYTHON           ?= python3
+UV_VENV_DIR         ?= .venv
+CLIPPY_ARGS         ?= --all-targets --all-features -- -D warnings
+PYTHON_PATHS        ?= python/chronon python/tests
+PYTEST_ARGS         ?= --import-mode=importlib python/tests -q
+PY_COVERAGE_DIR     ?= target/llvm-cov
+PY_COVERAGE_OUTPUT  ?= $(PY_COVERAGE_DIR)/python-tests.lcov
+PY_COVERAGE_HTML_DIR ?= $(PY_COVERAGE_DIR)/python-tests-html
+UV_VENV_ABS         := $(abspath $(UV_VENV_DIR))
+UV_ENV              = VIRTUAL_ENV="$(UV_VENV_ABS)" PATH="$(UV_VENV_ABS)/bin:$$PATH"
+UV_RUN              = $(UV_ENV) $(UV) run --active --no-sync
 
 # Detect platform once
 UNAME_S := $(shell uname -s)
@@ -33,7 +46,7 @@ install: build-release          ## Install chronon to ~/.cargo/bin
 #  Quality
 # ---------------------------------------------------------------
 
-.PHONY: check fmt lint test test-unit bench
+.PHONY: check fmt lint py py-env py-lint py-typecheck py-format py-fix py-check py-test py-coverage py-coverage-html py-coverage-open test test-unit bench
 
 check:                          ## Type-check without codegen
 	$(CARGO) check --all-targets --all-features
@@ -43,6 +56,102 @@ fmt:                            ## Format all code (rustfmt)
 
 lint:                           ## Clippy with warnings as errors
 	$(CARGO) clippy $(CLIPPY_ARGS)
+
+py: py-check                    ## Run default Python quality checks
+
+py-env:                         ## Create/update the project .venv with uv
+	@if [ ! -x "$(UV_VENV_DIR)/bin/python" ] || ! "$(UV_VENV_DIR)/bin/python" -c "import sys" >/dev/null 2>&1; then \
+		echo "-> Recreating $(UV_VENV_DIR) with uv"; \
+		rm -rf "$(UV_VENV_DIR)"; \
+		$(UV) venv --python "$(UV_PYTHON)" "$(UV_VENV_DIR)"; \
+	fi
+	@$(UV_ENV) $(UV) sync --active --extra dev
+
+py-lint: py-env
+	@$(UV_RUN) ruff check $(PYTHON_PATHS)
+
+py-typecheck: py-env
+	@$(UV_RUN) ty check $(PYTHON_PATHS)
+
+py-format: py-env
+	@$(UV_RUN) ruff format $(PYTHON_PATHS)
+
+py-fix: py-env
+	@$(UV_RUN) ruff check --fix $(PYTHON_PATHS)
+	@$(UV_RUN) ruff format $(PYTHON_PATHS)
+
+py-check: py-lint py-typecheck
+
+py-test: py-env                 ## Run Python tests with uv
+	@$(UV_RUN) pytest $(PYTEST_ARGS)
+
+py-coverage: py-env             ## Measure Rust/PyO3 coverage exercised by Python tests
+	@$(CARGO_LLVM_COV) --version >/dev/null 2>&1 || { \
+		echo "cargo-llvm-cov is required; install with:"; \
+		echo "  rustup component add llvm-tools-preview"; \
+		echo "  cargo install cargo-llvm-cov"; \
+		exit 1; \
+	}
+	@toolchain="$$($(RUSTUP) show active-toolchain 2>/dev/null | awk '{print $$1}')"; \
+		if [ -z "$$toolchain" ] || ! $(RUSTUP) component list --installed --toolchain "$$toolchain" | grep -Eq '^llvm-tools(-preview)?'; then \
+			echo "llvm-tools-preview is required for Rust coverage; install with:"; \
+			echo "  rustup component add llvm-tools-preview$${toolchain:+ --toolchain $$toolchain}"; \
+			exit 1; \
+		fi
+	@set -eu; \
+		mkdir -p "$(PY_COVERAGE_DIR)"; \
+		echo "-> Exporting cargo-llvm-cov environment"; \
+		eval "$$($(CARGO_LLVM_COV) show-env --sh)"; \
+		if [ -n "$${CARGO_LLVM_COV_TARGET_DIR:-}" ]; then \
+			export CARGO_TARGET_DIR="$$CARGO_LLVM_COV_TARGET_DIR"; \
+		fi; \
+		echo "-> Cleaning previous Rust coverage artifacts"; \
+		$(CARGO_LLVM_COV) clean --workspace; \
+		echo "-> Building instrumented extension with maturin"; \
+		$(UV_RUN) maturin develop --uv -v; \
+		echo "-> Running Python tests"; \
+		$(UV_RUN) pytest $(PYTEST_ARGS); \
+		echo "-> Coverage summary"; \
+		$(CARGO_LLVM_COV) report; \
+		echo "-> Writing LCOV report to $(PY_COVERAGE_OUTPUT)"; \
+		$(CARGO_LLVM_COV) report --lcov --output-path "$(PY_COVERAGE_OUTPUT)"; \
+		echo "-> Rust/PyO3 coverage saved to $(PY_COVERAGE_OUTPUT)"; \
+		echo "-> Open interactive HTML with: make py-coverage-html"
+
+py-coverage-html: py-env        ## Build and open an HTML Rust/PyO3 coverage report from Python tests
+	@$(CARGO_LLVM_COV) --version >/dev/null 2>&1 || { \
+		echo "cargo-llvm-cov is required; install with:"; \
+		echo "  rustup component add llvm-tools-preview"; \
+		echo "  cargo install cargo-llvm-cov"; \
+		exit 1; \
+	}
+	@toolchain="$$($(RUSTUP) show active-toolchain 2>/dev/null | awk '{print $$1}')"; \
+		if [ -z "$$toolchain" ] || ! $(RUSTUP) component list --installed --toolchain "$$toolchain" | grep -Eq '^llvm-tools(-preview)?'; then \
+			echo "llvm-tools-preview is required for Rust coverage; install with:"; \
+			echo "  rustup component add llvm-tools-preview$${toolchain:+ --toolchain $$toolchain}"; \
+			exit 1; \
+		fi
+	@set -eu; \
+		mkdir -p "$(PY_COVERAGE_DIR)"; \
+		echo "-> Exporting cargo-llvm-cov environment"; \
+		eval "$$($(CARGO_LLVM_COV) show-env --sh)"; \
+		if [ -n "$${CARGO_LLVM_COV_TARGET_DIR:-}" ]; then \
+			export CARGO_TARGET_DIR="$$CARGO_LLVM_COV_TARGET_DIR"; \
+		fi; \
+		echo "-> Cleaning previous Rust coverage artifacts"; \
+		$(CARGO_LLVM_COV) clean --workspace; \
+		echo "-> Building instrumented extension with maturin"; \
+		$(UV_RUN) maturin develop --uv -v; \
+		echo "-> Running Python tests"; \
+		$(UV_RUN) pytest $(PYTEST_ARGS); \
+		echo "-> Generating HTML report in $(PY_COVERAGE_HTML_DIR)"; \
+		$(CARGO_LLVM_COV) report --html --output-dir "$(PY_COVERAGE_HTML_DIR)"; \
+		echo "-> Opening $(PY_COVERAGE_HTML_DIR)/index.html"; \
+		open "$(PY_COVERAGE_HTML_DIR)/index.html" 2>/dev/null || \
+		xdg-open "$(PY_COVERAGE_HTML_DIR)/index.html" 2>/dev/null || \
+		echo "  (open it manually)"
+
+py-coverage-open: py-coverage-html
 
 test:                           ## Run all tests (sudo on macOS for task_for_pid)
 ifeq ($(UNAME_S),Darwin)
@@ -89,9 +198,9 @@ clean:                          ## Remove build artifacts
 
 .PHONY: ci all
 
-ci: lint test                   ## What CI runs (lint + test)
+ci: lint py-check py-test test  ## What CI runs (Rust lint + Python checks + tests)
 
-all: fmt lint test              ## Format, lint, and full test suite
+all: fmt py-fix lint py-check py-test test ## Format, lint, and full test suite
 
 # ---------------------------------------------------------------
 #  Help

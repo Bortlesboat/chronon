@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING, Iterable, TypeAlias, TypedDict, cast
 
 if TYPE_CHECKING:
-    from chronon._native import CollapsedStack, Profile
+    from chronon.types import CollapsedStack, Profile
 
 OpcodeNames: TypeAlias = dict[int, str]
 OpcodeDeopt: TypeAlias = dict[int, int]
@@ -237,7 +237,9 @@ def render_heatmap_html(
     has_opcodes = profile.has_opcodes()
 
     # Calculate totals (guard against zero to avoid division errors)
-    cumulative_total = sum(cumulative_file_times.values()) if cumulative_file_times else 0
+    cumulative_total = (
+        sum(cumulative_file_times.values()) if cumulative_file_times else 0
+    )
     self_total = sum(self_file_times.values()) if self_file_times else 0
 
     # Get opcode mapping for specialization detection (needed for inline highlights)

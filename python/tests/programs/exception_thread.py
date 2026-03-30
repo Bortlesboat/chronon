@@ -27,7 +27,7 @@ def exception_worker():
 def normal_worker():
     threads_ready.wait()
     while True:
-        result = sum(range(1000))
+        sum(range(1000))
 
 
 def main():

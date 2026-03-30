@@ -25,13 +25,8 @@ from typing import (
 
 import pytest
 
-from chronon import (
-    FrameSnapshot,
-    Profiler,
-    SamplingMode,
-    ThreadSnapshot,
-    profile_process,
-)
+from chronon import profile_process
+from chronon.types import FrameSnapshot, Profiler, SamplingMode, ThreadSnapshot
 
 SHORT_TIMEOUT = 10.0
 FIFO_TIMEOUT = SHORT_TIMEOUT
@@ -50,6 +45,15 @@ PopenArgs: TypeAlias = list[str]
 
 class SupportsSample(Protocol):
     def sample(self) -> ThreadSample: ...
+
+
+def _is_permission_like_attach_error(message: str) -> bool:
+    lowered = message.lower()
+    return (
+        "permission denied" in lowered
+        or "does not have permission" in lowered
+        or "blocked ptrace" in lowered
+    )
 
 
 def _probe_attach_permission(
@@ -78,7 +82,9 @@ def _probe_attach_permission(
                 return None
             except PermissionError as exc:
                 return str(exc)
-            except (RuntimeError, ValueError):
+            except (RuntimeError, ValueError) as exc:
+                if _is_permission_like_attach_error(str(exc)):
+                    return str(exc)
                 time.sleep(0.05)
         return None
     finally:
@@ -95,15 +101,19 @@ def require_child_attach_permissions() -> None:
     """Skip tests when ptrace attach to child processes is unavailable."""
     error = _child_attach_permission_error()
     if error is not None:
-        pytest.skip(f"Cannot ptrace-attach to child processes in this environment: {error}")
+        pytest.skip(
+            f"Cannot ptrace-attach to child processes in this environment: {error}"
+        )
 
 
 @functools.lru_cache(maxsize=1)
 def _native_attach_permission_error() -> str | None:
     """Probe whether native (ptrace-based) profiling works on a child process."""
+
     def _try_native_sample(pid: int) -> None:
         profiler = Profiler(pid, native=True)
         profiler.sample()
+
     return _probe_attach_permission(_try_native_sample)
 
 
@@ -111,7 +121,9 @@ def require_native_attach_permissions() -> None:
     """Skip tests when native (ptrace) profiling of child processes is unavailable."""
     error = _native_attach_permission_error()
     if error is not None:
-        pytest.skip(f"Cannot ptrace-attach with native mode in this environment: {error}")
+        pytest.skip(
+            f"Cannot ptrace-attach with native mode in this environment: {error}"
+        )
 
 
 def profile_process_blocking(
@@ -151,7 +163,9 @@ def profile_process_blocking(
                 raise
             last_error = exc
             time.sleep(0.1)
-    raise last_error  # type: ignore[misc]
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("sampling failed without raising a retryable RuntimeError")
 
 
 class SubprocessInfo(NamedTuple):
@@ -757,11 +771,12 @@ def fifo_script(tmp_path: Path) -> ScriptFactory:
     return _make_script
 
 
-def count_threads_at(
-    sample: ThreadSample, funcname: str, lineno: int
-) -> int:
+def count_threads_at(sample: ThreadSample, funcname: str, lineno: int) -> int:
     """Count threads where *funcname* is executing at *lineno*."""
-    pred: FramePredicate = lambda f: f.function == funcname and f.line == lineno
+
+    def pred(frame: FrameSnapshot) -> bool:
+        return frame.function == funcname and frame.line == lineno
+
     return sum(find_frame(t, pred) is not None for t in sample)
 
 
@@ -818,6 +833,7 @@ def build_rust_hybrid_fixture(
     rustc = shutil.which("rustc")
     if rustc is None:
         pytest.skip("rustc is required for hybrid Python/Rust integration tests")
+    assert rustc is not None
 
     fixture_dir = REPO_ROOT / "tests" / "fixtures" / "rust_hybrid_ctypes"
     source_path = fixture_dir / "lib.rs"
@@ -866,6 +882,7 @@ def build_rust_hybrid_fixture(
     cc = shutil.which("cc")
     if cc is None:
         pytest.skip("cc is required for hybrid Python/Rust integration tests")
+    assert cc is not None
 
     compile_module_cmd = [
         cc,

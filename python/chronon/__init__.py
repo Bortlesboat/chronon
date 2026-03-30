@@ -8,39 +8,11 @@ import warnings
 from os import PathLike
 from typing import Any
 
-from chronon._native import (
-    CollapsedStack,
-    Frame,
-    FrameIter,
-    FrameSnapshot,
-    HeatmapData,
-    JobState,
-    LineOpcodeStat,
-    OpcodePosition,
-    ProcessRecordStream,
-    Profile,
-    ProfileRunResult,
-    ProfileProcessJob,
-    Profiler,
-    Sample,
-    SampleIter,
-    SampleRecord,
-    SamplingMode,
-    ThreadSnapshot,
-    RuntimeStats,
-    is_python_process,
-    profile_process,
-    read_profile,
-    stream_process,
-)
-
-# Backward-compatible aliases: StreamFrameSnapshot and StreamThreadSnapshot
-# were merged into FrameSnapshot and ThreadSnapshot.
-StreamFrameSnapshot = FrameSnapshot
-StreamThreadSnapshot = ThreadSnapshot
+from . import types
+from ._native import is_python_process, profile_process, read_profile, stream_process
 
 
-def open(path: str | PathLike[str]) -> Profile:
+def open(path: str | PathLike[str]) -> types.Profile:
     return read_profile(path)
 
 
@@ -50,7 +22,7 @@ class _ProfileSelfContext:
         output: str | PathLike[str],
         *,
         interval_us: int = 1000,
-        mode: SamplingMode = SamplingMode.All,
+        mode: types.SamplingMode = types.SamplingMode.All,
         native: bool = False,
         blocking: bool = False,
         opcodes: bool = False,
@@ -61,9 +33,9 @@ class _ProfileSelfContext:
         self._native = native
         self._blocking = blocking
         self._opcodes = opcodes
-        self._job: ProfileProcessJob | None = None
+        self._job: types.ProfileProcessJob | None = None
 
-    def __enter__(self) -> ProfileProcessJob:
+    def __enter__(self) -> types.ProfileProcessJob:
         # Use a very long duration and stop explicitly on __exit__.
         self._job = profile_process(
             os.getpid(),
@@ -97,7 +69,7 @@ def profile_self(
     output: str | PathLike[str],
     *,
     interval_us: int = 1000,
-    mode: SamplingMode = SamplingMode.All,
+    mode: types.SamplingMode = types.SamplingMode.All,
     native: bool = False,
     blocking: bool = False,
     opcodes: bool = False,
@@ -115,12 +87,12 @@ def profile_self(
 def stream_self(
     *,
     interval_us: int = 1000,
-    mode: SamplingMode = SamplingMode.All,
+    mode: types.SamplingMode = types.SamplingMode.All,
     native: bool = False,
     blocking: bool = False,
     opcodes: bool = False,
     duration_secs: float | None = None,
-) -> ProcessRecordStream:
+) -> types.ProcessRecordStream:
     return stream_process(
         os.getpid(),
         sample_interval_us=interval_us,
@@ -133,32 +105,12 @@ def stream_self(
 
 
 __all__ = [
-    "Profiler",
-    "SamplingMode",
-    "JobState",
-    "ProfileProcessJob",
-    "ProfileRunResult",
-    "ProcessRecordStream",
-    "SampleRecord",
-    "StreamFrameSnapshot",
-    "StreamThreadSnapshot",
+    "types",
     "profile_process",
     "profile_self",
     "stream_process",
     "stream_self",
     "is_python_process",
-    "Profile",
-    "HeatmapData",
-    "RuntimeStats",
-    "CollapsedStack",
-    "LineOpcodeStat",
-    "OpcodePosition",
-    "Sample",
-    "SampleIter",
-    "Frame",
-    "FrameIter",
-    "FrameSnapshot",
-    "ThreadSnapshot",
     "read_profile",
     "open",
 ]

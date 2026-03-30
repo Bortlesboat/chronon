@@ -5,19 +5,16 @@ Uses socket-based synchronization for deterministic sampling.
 
 import os
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
-from chronon import Profiler, SamplingMode, is_python_process, read_profile
+from chronon.types import Profiler, SamplingMode
 
 from .helpers import (
-    SHORT_TIMEOUT,
     ScriptFactory,
     ServerSocketFixture,
     managed_subprocess,
-    spawn_test_subprocess,
     _wait_for_signal,
     _wait_for_signals,
     retry_sample,
@@ -26,8 +23,8 @@ from .helpers import (
     find_frame,
     get_function_names,
     assert_frame_matches,
-    profile_process_blocking,
 )
+
 
 class TestRemoteStackTrace:
     """Tests for basic remote stack trace functionality."""
@@ -106,8 +103,11 @@ class TestRemoteStackTrace:
                 assert_frame_matches(baz_frame, funcname="baz", lineno=13)
                 assert_frame_matches(bar_frame, funcname="bar", lineno=10)
 
-                assert foo_frame.file == baz_frame.file == bar_frame.file == str(
-                    script.resolve()
+                assert (
+                    foo_frame.file
+                    == baz_frame.file
+                    == bar_frame.file
+                    == str(script.resolve())
                 )
 
             finally:
@@ -342,7 +342,9 @@ class TestSamplingModes:
                 # THEN
 
                 assert type(sample) is list
-                assert len(sample) >= 1, f"Expected at least one thread for mode {expected_name}"
+                assert len(sample) >= 1, (
+                    f"Expected at least one thread for mode {expected_name}"
+                )
 
             finally:
                 client.close()

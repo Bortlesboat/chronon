@@ -7,6 +7,10 @@ import threading
 import time
 from typing import Any, Callable, TypeAlias, cast
 
+from ._native import profile_process, read_profile
+from .types import SamplingMode
+from .visualization import render_heatmap_html
+
 MagicCallable: TypeAlias = Callable[..., Any]
 MagicDecorator: TypeAlias = Callable[[MagicCallable], MagicCallable]
 
@@ -54,10 +58,6 @@ except ImportError:
         )()
 
 
-from chronon._native import SamplingMode, profile_process, read_profile
-from chronon.visualization import render_heatmap_html
-
-
 _MagicsBase = cast(type[Any], Magics)
 
 
@@ -87,12 +87,16 @@ if HAS_IPYTHON:
             return mode_map.get(mode, SamplingMode.All)
 
         def _create_temp_source(self, cell: str) -> str:
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as code_file:
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".py", delete=False
+            ) as code_file:
                 code_file.write(cell)
                 return code_file.name
 
         def _create_temp_profile(self) -> str:
-            with tempfile.NamedTemporaryFile(suffix=".chronon", delete=False) as profile_file:
+            with tempfile.NamedTemporaryFile(
+                suffix=".chronon", delete=False
+            ) as profile_file:
                 return profile_file.name
 
         def _start_profile_job(self, args: Any, profile_path: str) -> Any:
@@ -111,7 +115,9 @@ if HAS_IPYTHON:
             code_obj = compile(cell, code_path, "exec")
             exec(code_obj, self.shell.user_ns, self.shell.user_ns)
 
-        def _copy_output_if_requested(self, profile_path: str, output: str | None) -> None:
+        def _copy_output_if_requested(
+            self, profile_path: str, output: str | None
+        ) -> None:
             if output is None:
                 return
             shutil.copy(profile_path, output)
@@ -212,7 +218,9 @@ if HAS_IPYTHON:
 
                 result = self._finish_profile_job(job, args)
                 if result.sample_count <= 0 or not os.path.exists(profile_path):
-                    print("No samples collected (workload may have finished too quickly)")
+                    print(
+                        "No samples collected (workload may have finished too quickly)"
+                    )
                     return
 
                 self._copy_output_if_requested(profile_path, args.output)

@@ -2,33 +2,22 @@
 
 import os
 import sys
-import time
 from pathlib import Path
 from typing import Generator
 
 import pytest
 
-import chronon
 from chronon import (
-    Frame,
-    Profile,
-    Profiler,
-    Sample,
-    SamplingMode,
-    open,
-    profile_process,
-    profile_self,
-    stream_process,
-    stream_self,
-    is_python_process,
     read_profile,
 )
+from chronon.types import Frame, Profile, Sample, SamplingMode
 
 from .helpers import (
     AnyPopen,
     profile_process_blocking,
     spawn_test_subprocess,
 )
+
 
 class TestProfilePidAndReadProfile:
     """Integration tests for profile_process and read_profile."""
@@ -49,7 +38,9 @@ while True:
         with spawn_test_subprocess(script, wait_for_working=True) as subproc:
             yield subproc.process
 
-    def test_profile_process_basic(self, target_process: AnyPopen, tmp_path: Path) -> None:
+    def test_profile_process_basic(
+        self, target_process: AnyPopen, tmp_path: Path
+    ) -> None:
         """Test profiling a subprocess."""
         # GIVEN
 
@@ -106,8 +97,12 @@ while True:
         ):
             profile_process_blocking(os.getpid(), "/tmp/test.bin", duration_secs=-1)
 
-        with pytest.raises(ValueError, match="sample_interval_us must be greater than zero"):
-            profile_process_blocking(os.getpid(), "/tmp/test.bin", duration_secs=0.1, sample_interval_us=0)
+        with pytest.raises(
+            ValueError, match="sample_interval_us must be greater than zero"
+        ):
+            profile_process_blocking(
+                os.getpid(), "/tmp/test.bin", duration_secs=0.1, sample_interval_us=0
+            )
 
     def test_read_profile(self, target_process: AnyPopen, tmp_path: Path) -> None:
         """Test reading a profile file."""
@@ -272,7 +267,9 @@ while True:
         if frame.end_column is not None:
             assert frame.end_column >= 0
 
-    def test_profile_heatmap_data(self, target_process: AnyPopen, tmp_path: Path) -> None:
+    def test_profile_heatmap_data(
+        self, target_process: AnyPopen, tmp_path: Path
+    ) -> None:
         """Test single-pass heatmap payload API."""
         output_path = tmp_path / "profile.bin"
         profile_process_blocking(
@@ -312,8 +309,7 @@ while True:
 
         major, minor, micro = profile.python_version
         assert (
-            repr_str
-            == f"Profile(python={major}.{minor}.{micro}, "
+            repr_str == f"Profile(python={major}.{minor}.{micro}, "
             f"samples={profile.sample_count}, interval={profile.sample_interval_us}us)"
         )
 

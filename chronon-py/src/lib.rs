@@ -84,30 +84,32 @@ mod thread_flags;
 /// Python module for chronon profiler.
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<profiler_common::Profiler>()?;
-    m.add_class::<profiler_types::SamplingMode>()?;
-    m.add_class::<profiler_types::JobState>()?;
-    m.add_class::<profiler_types::ProfileRunResult>()?;
-    m.add_class::<profiler_types::ProfileProcessJob>()?;
-    m.add_class::<profiler_types::SampleRecord>()?;
-    m.add_class::<profiler_types::ProcessRecordStream>()?;
-    m.add_class::<profiler_types::FrameSnapshot>()?;
-    m.add_class::<profiler_types::ThreadSnapshot>()?;
     m.add_function(wrap_pyfunction!(profiler::profile_process, m)?)?;
     m.add_function(wrap_pyfunction!(profiler::stream_process, m)?)?;
     m.add_function(wrap_pyfunction!(profiler::is_python_process, m)?)?;
-
-    m.add_class::<reader::Profile>()?;
-    m.add_class::<reader::Sample>()?;
-    m.add_class::<reader::SampleIter>()?;
-    m.add_class::<reader::Frame>()?;
-    m.add_class::<reader::FrameIter>()?;
-    m.add_class::<reader::CollapsedStack>()?;
-    m.add_class::<reader::OpcodePosition>()?;
-    m.add_class::<reader::LineOpcodeStat>()?;
-    m.add_class::<reader::RuntimeStats>()?;
-    m.add_class::<reader::HeatmapData>()?;
     m.add_function(wrap_pyfunction!(reader::read_profile, m)?)?;
+
+    let types = PyModule::new(m.py(), "types")?;
+    types.add_class::<profiler_common::Profiler>()?;
+    types.add_class::<profiler_types::SamplingMode>()?;
+    types.add_class::<profiler_types::JobState>()?;
+    types.add_class::<profiler_types::ProfileRunResult>()?;
+    types.add_class::<profiler_types::ProfileProcessJob>()?;
+    types.add_class::<profiler_types::SampleRecord>()?;
+    types.add_class::<profiler_types::ProcessRecordStream>()?;
+    types.add_class::<profiler_types::FrameSnapshot>()?;
+    types.add_class::<profiler_types::ThreadSnapshot>()?;
+    types.add_class::<reader::Profile>()?;
+    types.add_class::<reader::Sample>()?;
+    types.add_class::<reader::SampleIter>()?;
+    types.add_class::<reader::Frame>()?;
+    types.add_class::<reader::FrameIter>()?;
+    types.add_class::<reader::CollapsedStack>()?;
+    types.add_class::<reader::OpcodePosition>()?;
+    types.add_class::<reader::LineOpcodeStat>()?;
+    types.add_class::<reader::RuntimeStats>()?;
+    types.add_class::<reader::HeatmapData>()?;
+    m.add_submodule(&types)?;
 
     Ok(())
 }

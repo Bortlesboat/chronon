@@ -27,7 +27,7 @@ fn make_sample_iter(shared: Arc<SharedProfileData>) -> SampleIter {
 mod heatmap;
 use heatmap::compute_heatmap_payload;
 
-#[pyclass(frozen)]
+#[pyclass(module = "chronon.types", frozen)]
 pub struct Profile {
     shared: Arc<SharedProfileData>,
 }

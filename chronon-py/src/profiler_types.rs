@@ -72,7 +72,7 @@ pub(crate) struct SnapshotRequest {
 }
 
 /// Sampling mode enumeration.
-#[pyclass(eq, eq_int)]
+#[pyclass(module = "chronon.types", eq, eq_int)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamplingMode {
     /// Sample all threads (wall-clock profiling).
@@ -144,7 +144,7 @@ impl CaptureConfig {
     }
 }
 
-#[pyclass(frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct FrameSnapshot {
     pub(super) function: Arc<str>,
@@ -155,7 +155,7 @@ pub struct FrameSnapshot {
     pub is_native: bool,
 }
 
-#[pyclass(frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ThreadSnapshot {
     #[pyo3(get)]
@@ -250,7 +250,7 @@ impl ThreadSnapshot {
     }
 }
 
-#[pyclass(eq, eq_int)]
+#[pyclass(module = "chronon.types", eq, eq_int)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobState {
     Pending = 0,
@@ -266,7 +266,7 @@ impl JobState {
     }
 }
 
-#[pyclass(frozen, eq)]
+#[pyclass(module = "chronon.types", frozen, eq)]
 #[derive(Clone, PartialEq)]
 pub struct ProfileRunResult {
     #[pyo3(get)]
@@ -309,7 +309,7 @@ impl Default for JobData {
     }
 }
 
-#[pyclass(unsendable)]
+#[pyclass(module = "chronon.types", unsendable)]
 pub struct ProfileProcessJob {
     pub(super) pid: i32,
     pub(super) output_path: PathBuf,
@@ -367,7 +367,7 @@ impl Drop for ProfileProcessJob {
     }
 }
 
-#[pyclass(frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SampleRecord {
     #[pyo3(get)]
@@ -387,7 +387,7 @@ impl SampleRecord {
     }
 }
 
-#[pyclass(unsendable)]
+#[pyclass(module = "chronon.types", unsendable)]
 pub struct ProcessRecordStream {
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) receiver: Option<Receiver<Result<SampleRecord, SamplingError>>>,

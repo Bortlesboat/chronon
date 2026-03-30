@@ -3,33 +3,25 @@
 Uses socket-based synchronization for deterministic sampling.
 """
 
-import os
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
-from chronon import FrameSnapshot, Profiler, SamplingMode, ThreadSnapshot, is_python_process, read_profile
+from chronon import read_profile
+from chronon.types import FrameSnapshot, Profiler, ThreadSnapshot
 
 from .helpers import (
-    SHORT_TIMEOUT,
     ScriptFactory,
     RustHybridFixturePaths,
     ServerSocketFixture,
     build_rust_hybrid_fixture,
     managed_subprocess,
-    spawn_test_subprocess,
     _wait_for_signal,
     _wait_for_signals,
     retry_sample,
-    find_thread_with_function,
-    find_thread_with_frame,
-    find_frame,
-    get_function_names,
     assert_frame_matches,
     profile_process_blocking,
-    require_child_attach_permissions,
     require_native_attach_permissions,
 )
 
@@ -83,7 +75,9 @@ def _find_mixed_threads_main_thread(
     return None
 
 
-def _assert_python_frame_metadata(frame: FrameSnapshot, function: str, script_path: Path, line: int) -> None:
+def _assert_python_frame_metadata(
+    frame: FrameSnapshot, function: str, script_path: Path, line: int
+) -> None:
     assert_frame_matches(
         frame,
         funcname=function,
@@ -109,6 +103,18 @@ def _assert_native_frame_metadata(
     )
     assert frame.file != ""
     assert "<unknown>" not in frame.file
+
+
+def _retry_native_sample_or_skip(
+    profiler: Profiler,
+    predicate,
+) -> list[ThreadSnapshot]:
+    try:
+        return retry_sample(profiler, predicate)
+    except RuntimeError as exc:
+        if "does not have permission to access the target process" in str(exc):
+            pytest.skip(str(exc))
+        raise
 
 
 class TestProfileRecording:
@@ -448,29 +454,37 @@ class TestNativeStack:
                 _wait_for_signal(client, b"ready")
 
                 profiler = Profiler(proc.pid, native=True)
-                sample = retry_sample(
+                sample = _retry_native_sample_or_skip(
                     profiler,
-                    lambda s: _find_expected_rust_hybrid_frames(
-                        s, EXPECTED_SINGLE_THREAD_HYBRID_STACK
-                    )
-                    is not None,
+                    lambda s: (
+                        _find_expected_rust_hybrid_frames(
+                            s, EXPECTED_SINGLE_THREAD_HYBRID_STACK
+                        )
+                        is not None
+                    ),
                 )
 
                 matched = _find_expected_rust_hybrid_frames(
                     sample, EXPECTED_SINGLE_THREAD_HYBRID_STACK
                 )
-                assert matched is not None, "Expected Python/Rust hybrid frame order not found"
+                assert matched is not None, (
+                    "Expected Python/Rust hybrid frame order not found"
+                )
                 _thread, frames = matched
                 module_line = fixture.module_line
-                assert module_line is not None, "single-thread fixture missing module line"
+                assert module_line is not None, (
+                    "single-thread fixture missing module line"
+                )
 
                 # THEN
 
                 assert [frame.function for frame in frames] == [
-                    function for function, _is_native in EXPECTED_SINGLE_THREAD_HYBRID_STACK
+                    function
+                    for function, _is_native in EXPECTED_SINGLE_THREAD_HYBRID_STACK
                 ]
                 assert [frame.is_native for frame in frames] == [
-                    is_native for _function, is_native in EXPECTED_SINGLE_THREAD_HYBRID_STACK
+                    is_native
+                    for _function, is_native in EXPECTED_SINGLE_THREAD_HYBRID_STACK
                 ]
 
                 _assert_native_frame_metadata(
@@ -500,7 +514,9 @@ class TestNativeStack:
                     fixture.script,
                     module_line,
                 )
-                assert fixture.source_path.as_posix().endswith(RUST_HYBRID_SOURCE_SUFFIX)
+                assert fixture.source_path.as_posix().endswith(
+                    RUST_HYBRID_SOURCE_SUFFIX
+                )
 
             finally:
                 client.close()
@@ -527,14 +543,21 @@ class TestNativeStack:
 
                 profiler = Profiler(proc.pid, native=True)
                 module_line = fixture.module_line
-                assert module_line is not None, "mixed-thread fixture missing module line"
-                sample = retry_sample(
+                assert module_line is not None, (
+                    "mixed-thread fixture missing module line"
+                )
+                sample = _retry_native_sample_or_skip(
                     profiler,
-                    lambda s: _find_expected_rust_hybrid_frames(
-                        s, EXPECTED_MIXED_THREAD_HYBRID_STACK
-                    )
-                    is not None
-                    and _find_mixed_threads_main_thread(s, fixture.script, module_line) is not None,
+                    lambda s: (
+                        _find_expected_rust_hybrid_frames(
+                            s, EXPECTED_MIXED_THREAD_HYBRID_STACK
+                        )
+                        is not None
+                        and _find_mixed_threads_main_thread(
+                            s, fixture.script, module_line
+                        )
+                        is not None
+                    ),
                 )
 
                 matched = _find_expected_rust_hybrid_frames(
@@ -543,17 +566,23 @@ class TestNativeStack:
                 main_thread = _find_mixed_threads_main_thread(
                     sample, fixture.script, module_line
                 )
-                assert matched is not None, "Expected Python/Rust hybrid worker thread not found"
-                assert main_thread is not None, "Expected mixed-thread Python main thread not found"
+                assert matched is not None, (
+                    "Expected Python/Rust hybrid worker thread not found"
+                )
+                assert main_thread is not None, (
+                    "Expected mixed-thread Python main thread not found"
+                )
                 _thread, hybrid_frames = matched
 
                 # THEN
 
                 assert [frame.function for frame in hybrid_frames] == [
-                    function for function, _is_native in EXPECTED_MIXED_THREAD_HYBRID_STACK
+                    function
+                    for function, _is_native in EXPECTED_MIXED_THREAD_HYBRID_STACK
                 ]
                 assert [frame.is_native for frame in hybrid_frames] == [
-                    is_native for _function, is_native in EXPECTED_MIXED_THREAD_HYBRID_STACK
+                    is_native
+                    for _function, is_native in EXPECTED_MIXED_THREAD_HYBRID_STACK
                 ]
 
                 _assert_native_frame_metadata(
@@ -563,7 +592,10 @@ class TestNativeStack:
                     line_range=fixture.rust_leaf_line_range,
                 )
                 _assert_python_frame_metadata(
-                    hybrid_frames[1], "py_callback", fixture.script, fixture.py_callback_line
+                    hybrid_frames[1],
+                    "py_callback",
+                    fixture.script,
+                    fixture.py_callback_line,
                 )
                 _assert_native_frame_metadata(
                     hybrid_frames[2],
@@ -589,12 +621,15 @@ class TestNativeStack:
                     ),
                     None,
                 )
-                assert module_frame is not None, "Expected <module> frame in main thread"
+                assert module_frame is not None, (
+                    "Expected <module> frame in main thread"
+                )
                 _assert_python_frame_metadata(
                     module_frame, "<module>", fixture.script, module_line
                 )
                 assert all(
-                    frame.function not in {"rust_leaf", "rust_middle", "rust_entry", "py_callback"}
+                    frame.function
+                    not in {"rust_leaf", "rust_middle", "rust_entry", "py_callback"}
                     for frame in main_thread.frames
                 )
 

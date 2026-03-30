@@ -1,37 +1,24 @@
 """Tests for the chronon profiler extension."""
 
 import os
-import subprocess
-import sys
 import time
 from pathlib import Path
-from typing import Generator
 
 import pytest
 
-import chronon
 from chronon import (
-    Frame,
-    JobState,
-    Profile,
-    Profiler,
-    Sample,
-    SamplingMode,
-    open,
     profile_process,
+    read_profile,
     profile_self,
     stream_process,
-    stream_self,
-    is_python_process,
-    read_profile,
 )
+from chronon.types import FrameSnapshot, JobState
 
 from .helpers import (
-    AnyPopen,
-    SHORT_TIMEOUT,
     profile_process_blocking,
     spawn_test_subprocess,
 )
+
 
 class TestProcessCaptureAPI:
     """Test non-blocking process capture and stream APIs."""
@@ -133,7 +120,7 @@ class TestProcessCaptureAPI:
         assert Path(result.output_path).exists()
 
     def test_stream_process_records(self, tmp_path: Path) -> None:
-        first_frame: Frame | None = None
+        first_frame: FrameSnapshot | None = None
         with spawn_test_subprocess(
             '_test_sock.sendall(b"working")\nwhile True:\n    pass\n',
             wait_for_working=True,
@@ -238,7 +225,7 @@ class TestProcessCaptureAPI:
             )
         assert sample_count > 0
 
-        profile = open(str(output_path))
+        profile = read_profile(str(output_path))
         payload = profile._heatmap_data(__file__)
         assert payload.runtime_stats.total_samples == sample_count
         assert isinstance(payload.collapsed_stacks, list)

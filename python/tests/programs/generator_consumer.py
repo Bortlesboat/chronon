@@ -24,7 +24,7 @@ def consume_generator():
         temp1 = value + 1
         temp2 = value * 2
         temp3 = value - 1
-        result = temp1 + temp2 + temp3
+        _ = temp1 + temp2 + temp3
 
 
 def main():

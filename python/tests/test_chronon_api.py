@@ -1,37 +1,21 @@
 """Tests for the chronon profiler extension."""
 
 import os
-import subprocess
 import sys
-import time
 from importlib.metadata import version as pkg_version
-from pathlib import Path
-from typing import Generator
 
 import pytest
 
 import chronon
 from chronon import (
-    Frame,
-    Profile,
-    Profiler,
-    Sample,
-    SamplingMode,
-    open,
-    profile_process,
-    profile_self,
-    stream_process,
-    stream_self,
     is_python_process,
-    read_profile,
 )
+from chronon.types import Profiler, SamplingMode
 
 from .helpers import (
-    AnyPopen,
-    SHORT_TIMEOUT,
     managed_subprocess,
-    profile_process_blocking,
 )
+
 
 class TestImports:
     """Test that all public API is importable."""
@@ -50,24 +34,30 @@ class TestImports:
         # GIVEN
 
         expected_api = [
-            "Profiler",
-            "SamplingMode",
             "profile_process",
             "profile_self",
             "stream_process",
             "stream_self",
             "is_python_process",
-            "Profile",
-            "Sample",
-            "Frame",
             "read_profile",
             "open",
+            "types",
         ]
 
         # WHEN/THEN
 
         for api_name in expected_api:
             assert hasattr(chronon, api_name)
+
+        for moved_name in ["Profiler", "SamplingMode", "Profile", "Sample", "Frame"]:
+            assert not hasattr(chronon, moved_name)
+
+    def test_public_types_namespace(self) -> None:
+        """Test that public types live under chronon.types."""
+        assert chronon.types.Profiler is Profiler
+        assert chronon.types.SamplingMode is SamplingMode
+        assert chronon.types.Profiler.__module__ == "chronon.types"
+        assert chronon.types.Profile.__module__ == "chronon.types"
 
 
 class TestSamplingMode:

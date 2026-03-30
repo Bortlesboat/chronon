@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-#[pyclass(frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone)]
 pub struct Frame {
     pub(super) shared: Arc<SharedProfileData>,
@@ -109,7 +109,7 @@ impl Frame {
     }
 }
 
-#[pyclass(frozen, eq)]
+#[pyclass(module = "chronon.types", frozen, eq)]
 #[derive(Clone)]
 pub struct Sample {
     pub(super) shared: Arc<SharedProfileData>,
@@ -186,7 +186,7 @@ impl Sample {
     }
 }
 
-#[pyclass]
+#[pyclass(module = "chronon.types")]
 #[derive(Clone)]
 pub struct FrameIter {
     pub(super) sample: Sample,
@@ -214,7 +214,7 @@ impl FrameIter {
     }
 }
 
-#[pyclass(frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct CollapsedStack {
     #[pyo3(get)]
@@ -223,7 +223,7 @@ pub struct CollapsedStack {
     pub count: u64,
 }
 
-#[pyclass(frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct OpcodePosition {
     #[pyo3(get)]
@@ -234,7 +234,7 @@ pub struct OpcodePosition {
     pub count: u64,
 }
 
-#[pyclass(frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct LineOpcodeStat {
     #[pyo3(get)]
@@ -247,7 +247,7 @@ pub struct LineOpcodeStat {
     pub positions: Vec<OpcodePosition>,
 }
 
-#[pyclass(frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct RuntimeStats {
     #[pyo3(get)]
@@ -315,7 +315,7 @@ impl RuntimeStats {
     }
 }
 
-#[pyclass(frozen, eq)]
+#[pyclass(module = "chronon.types", frozen, eq)]
 #[derive(Clone, PartialEq, Eq)]
 pub struct HeatmapData {
     #[pyo3(get)]
@@ -344,7 +344,7 @@ impl HeatmapData {
     }
 }
 
-#[pyclass(unsendable)]
+#[pyclass(module = "chronon.types", unsendable)]
 pub struct SampleIter {
     pub(super) shared: Arc<SharedProfileData>,
     pub(super) stream: SampleCursor,

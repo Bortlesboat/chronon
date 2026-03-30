@@ -1,36 +1,13 @@
 """Tests for the chronon profiler extension."""
 
-import os
-import subprocess
-import sys
-import time
 from pathlib import Path
-from typing import Generator
 
-import pytest
 
-import chronon
-from chronon import (
-    Frame,
-    Profile,
-    Profiler,
-    Sample,
-    SamplingMode,
-    open,
-    profile_process,
-    profile_self,
-    stream_process,
-    stream_self,
-    is_python_process,
-    read_profile,
-)
+from chronon import read_profile
+from chronon.types import Frame
 
-from .helpers import (
-    AnyPopen,
-    SHORT_TIMEOUT,
-    profile_process_blocking,
-    spawn_test_subprocess,
-)
+from .helpers import profile_process_blocking, spawn_test_subprocess
+
 
 class TestFrameRepr:
     """Test Frame string representations."""
@@ -68,7 +45,10 @@ while True:
 
                     assert repr_str.startswith("Frame(")
                     assert str_str == f"{frame.function} ({frame.file}:{frame.line})"
-                    assert repr_str == f"Frame({frame.function} at {frame.file}:{frame.line})"
+                    assert (
+                        repr_str
+                        == f"Frame({frame.function} at {frame.file}:{frame.line})"
+                    )
                     sampled_frame = frame
                     break
                 if sampled_frame is not None:
@@ -103,8 +83,7 @@ class TestSampleRepr:
             assert len(profile) == profile.sample_count
             assert len(profile) > 0
             assert (
-                repr_str
-                == "Sample("
+                repr_str == "Sample("
                 f"thread={sample.thread_id}, "
                 f"frames={len(sample)}, "
                 f"has_gil={sample.has_gil}, "
