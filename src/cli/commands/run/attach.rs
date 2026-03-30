@@ -117,7 +117,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
         ))
     });
     let mut unwinder = unwinder
-        .init(ThreadSelection::AllThreads)
+        .init(config.opts.capture.thread_selection())
         .unwrap_or_else(|err| {
             fatal_with(target_pid_diagnostic(
                 format!(

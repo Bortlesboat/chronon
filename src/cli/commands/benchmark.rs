@@ -5,8 +5,6 @@ use std::time::{Duration, Instant};
 
 use colored::Colorize;
 
-use chronon::ThreadSelection;
-
 use crate::cli::output::{fatal_with, target_pid_diagnostic};
 use crate::cli::stats_output::{
     print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
@@ -36,12 +34,6 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
     println!("{}", "=".repeat(22).magenta().bold());
     println!();
 
-    let (all_threads, only_active_thread) = match threads {
-        ThreadMode::All => (true, false),
-        ThreadMode::Main => (false, false),
-        ThreadMode::Active => (true, true),
-    };
-
     println!("{} {}", "Target PID:".cyan(), format!("{pid}").bold());
     println!(
         "{} {} seconds",
@@ -50,13 +42,13 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
     );
     println!(
         "{} {}",
-        "All threads:".cyan(),
-        if all_threads { "yes" } else { "no" }
-    );
-    println!(
-        "{} {}",
-        "Only active:".cyan(),
-        if only_active_thread { "yes" } else { "no" }
+        "Thread mode:".cyan(),
+        match threads {
+            ThreadMode::All => "all",
+            ThreadMode::Main => "main only",
+            ThreadMode::Active => "active only",
+        }
+        .yellow()
     );
     println!(
         "{} {}",
@@ -88,10 +80,10 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
 
     println!("\n{}", "Initializing unwinder...".blue());
 
-    let mut config = opts
+    let config = opts
         .capture
         .to_unwinder_config(chronon::ProfilingMode::Wall);
-    config.profiling.only_active_thread = only_active_thread;
+    let thread_selection = threads.thread_selection();
 
     let unwinder = AnyUnwinder::create(pid, config).unwrap_or_else(|err| {
         fatal_with(target_pid_diagnostic(
@@ -100,17 +92,15 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
             pid,
         ))
     });
-    let mut unwinder = unwinder
-        .init(ThreadSelection::AllThreads)
-        .unwrap_or_else(|err| {
-            fatal_with(target_pid_diagnostic(
-                format!(
-                    "Chronon attached to process {pid}, but benchmarking could not be initialized."
-                ),
-                &err,
-                pid,
-            ))
-        });
+    let mut unwinder = unwinder.init(thread_selection).unwrap_or_else(|err| {
+        fatal_with(target_pid_diagnostic(
+            format!(
+                "Chronon attached to process {pid}, but benchmarking could not be initialized."
+            ),
+            &err,
+            pid,
+        ))
+    });
 
     println!("{}", "Unwinder initialized successfully".green());
 

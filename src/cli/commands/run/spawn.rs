@@ -9,7 +9,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chronon::ThreadSelection;
 use chronon_process::startup::ExecutableKind;
 use colored::Colorize;
 
@@ -237,9 +236,10 @@ fn bootstrap_spawn_target(
     };
     tracing::debug!(pid, "spawn startup returned an unwinder");
 
-    let unwinder = match uninit_unwinder.init(ThreadSelection::AllThreads) {
+    let thread_selection = config.opts.capture.thread_selection();
+    let unwinder = match uninit_unwinder.init(thread_selection) {
         Ok(unwinder) => {
-            tracing::debug!(pid, "spawn startup unwinder initialized for all threads");
+            tracing::debug!(pid, ?thread_selection, "spawn startup unwinder initialized");
             unwinder
         }
         Err(err) => match child.try_wait() {

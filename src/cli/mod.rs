@@ -414,8 +414,19 @@ pub enum ThreadMode {
     All,
     /// Profile only the main thread
     Main,
-    /// Profile only active (on-CPU) threads
+    /// Profile only the active Python thread (GIL holder)
     Active,
+}
+
+impl ThreadMode {
+    #[must_use]
+    pub fn thread_selection(self) -> chronon::ThreadSelection {
+        match self {
+            ThreadMode::All => chronon::ThreadSelection::AllThreads,
+            ThreadMode::Main => chronon::ThreadSelection::MainThread,
+            ThreadMode::Active => chronon::ThreadSelection::OnlyActive,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -660,6 +671,11 @@ impl CaptureOptions {
     }
 
     #[must_use]
+    pub(crate) fn thread_selection(self) -> chronon::ThreadSelection {
+        self.mode.thread_selection()
+    }
+
+    #[must_use]
     pub(crate) fn profiling_mode_for_output(self, format: OutputFormat) -> chronon::ProfilingMode {
         match format {
             OutputFormat::Gecko => chronon::ProfilingMode::All,
@@ -764,6 +780,16 @@ impl ProfileMode {
             ProfileMode::Gil => chronon::ProfilingMode::Gil,
             ProfileMode::All => chronon::ProfilingMode::All,
             ProfileMode::Exception => chronon::ProfilingMode::Exception,
+        }
+    }
+
+    #[must_use]
+    pub fn thread_selection(self) -> chronon::ThreadSelection {
+        match self {
+            ProfileMode::Gil => chronon::ThreadSelection::OnlyActive,
+            ProfileMode::Wall | ProfileMode::Cpu | ProfileMode::All | ProfileMode::Exception => {
+                chronon::ThreadSelection::AllThreads
+            }
         }
     }
 
@@ -875,6 +901,7 @@ impl BenchmarkArgs {
 
 #[cfg(test)]
 mod tests {
+    use chronon::ThreadSelection;
     use clap::{error::ErrorKind, Parser};
 
     use super::{CaptureOptions, Cli, Commands, ProfileMode};
@@ -904,6 +931,30 @@ mod tests {
 
         assert_eq!(config.native.stack_size, 65_536);
         assert_eq!(config.native.max_frames, 2_048);
+    }
+
+    #[test]
+    fn gil_mode_uses_only_active_thread_selection() {
+        assert_eq!(
+            ProfileMode::Gil.thread_selection(),
+            ThreadSelection::OnlyActive
+        );
+        assert_eq!(
+            ProfileMode::Wall.thread_selection(),
+            ThreadSelection::AllThreads
+        );
+        assert_eq!(
+            ProfileMode::Cpu.thread_selection(),
+            ThreadSelection::AllThreads
+        );
+        assert_eq!(
+            ProfileMode::All.thread_selection(),
+            ThreadSelection::AllThreads
+        );
+        assert_eq!(
+            ProfileMode::Exception.thread_selection(),
+            ThreadSelection::AllThreads
+        );
     }
 
     #[test]
