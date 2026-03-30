@@ -3,9 +3,11 @@
 import contextlib
 import functools
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import sysconfig
 import textwrap
 import time
 from pathlib import Path
@@ -14,6 +16,7 @@ from typing import (
     Callable,
     Generator,
     Iterator,
+    Literal,
     NamedTuple,
     NewType,
     Protocol,
@@ -32,6 +35,7 @@ from chronon import (
 
 SHORT_TIMEOUT = 10.0
 FIFO_TIMEOUT = SHORT_TIMEOUT
+REPO_ROOT = Path(__file__).resolve().parents[2]
 ThreadId = NewType("ThreadId", int)
 ThreadSample: TypeAlias = list[ThreadSnapshot]
 FramePredicate: TypeAlias = Callable[[FrameSnapshot], bool]
@@ -156,6 +160,20 @@ class SubprocessInfo(NamedTuple):
     process: AnyPopen
     sock: socket.socket | None = None
     fifo: Path | None = None
+
+
+class RustHybridFixturePaths(NamedTuple):
+    """Paths for the shared Python/Rust hybrid test fixture."""
+
+    script: Path
+    lib_path: Path
+    source_path: Path
+    py_callback_line: int
+    module_line: int | None
+    rust_entry_line: int
+    rust_middle_line: int
+    rust_leaf_line_range: tuple[int, int]
+    rust_native_leaf_line_range: tuple[int, int]
 
 
 def find_thread_with_function(
@@ -782,3 +800,129 @@ def retry_sample(
     if last_sample:
         msg += f". Last sample had {len(last_sample)} threads"
     raise RuntimeError(msg)
+
+
+def _marker_line(text: str, marker: str) -> int:
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if marker in line:
+            return lineno
+    raise AssertionError(f"Expected marker {marker!r} not found in fixture text")
+
+
+def build_rust_hybrid_fixture(
+    tmp_path: Path,
+    port: int,
+    scenario: Literal["single_thread", "mixed_threads"] = "single_thread",
+) -> RustHybridFixturePaths:
+    """Compile the shared Rust hybrid fixture and render a Python driver script."""
+    rustc = shutil.which("rustc")
+    if rustc is None:
+        pytest.skip("rustc is required for hybrid Python/Rust integration tests")
+
+    fixture_dir = REPO_ROOT / "tests" / "fixtures" / "rust_hybrid_ctypes"
+    source_path = fixture_dir / "lib.rs"
+    module_source_path = fixture_dir / "module.c"
+    driver_template_path = fixture_dir / "driver.py.tmpl"
+
+    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    lib_path = tmp_path / f"libchronon_rust_hybrid_fixture{suffix}"
+    compile_result = subprocess.run(
+        [
+            rustc,
+            "--crate-type",
+            "cdylib",
+            "--edition",
+            "2021",
+            "-g",
+            "-C",
+            "opt-level=0",
+            "-o",
+            str(lib_path),
+            str(source_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if compile_result.returncode != 0:
+        raise AssertionError(
+            "Rust hybrid fixture compilation failed:\n"
+            f"stdout: {compile_result.stdout}\n"
+            f"stderr: {compile_result.stderr}"
+        )
+
+    extension_suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    include_dirs = []
+    for include_dir in (
+        sysconfig.get_paths()["include"],
+        sysconfig.get_paths().get("platinclude"),
+    ):
+        if include_dir and include_dir not in include_dirs:
+            include_dirs.append(include_dir)
+    if not extension_suffix:
+        raise AssertionError("Failed to determine Python extension suffix")
+
+    module_path = tmp_path / f"chronon_rust_hybrid_fixture{extension_suffix}"
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("cc is required for hybrid Python/Rust integration tests")
+
+    compile_module_cmd = [
+        cc,
+        str(module_source_path),
+        str(lib_path),
+        f"-Wl,-rpath,{tmp_path}",
+        "-o",
+        str(module_path),
+    ]
+    for include_dir in reversed(include_dirs):
+        compile_module_cmd.insert(1, f"-I{include_dir}")
+    if sys.platform == "darwin":
+        compile_module_cmd[1:1] = ["-bundle"]
+        compile_module_cmd.extend(["-undefined", "dynamic_lookup"])
+    else:
+        compile_module_cmd[1:1] = ["-shared", "-fPIC"]
+
+    compile_module_result = subprocess.run(
+        compile_module_cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if compile_module_result.returncode != 0:
+        raise AssertionError(
+            "Rust hybrid Python module compilation failed:\n"
+            f"stdout: {compile_module_result.stdout}\n"
+            f"stderr: {compile_module_result.stderr}"
+        )
+
+    script_path = tmp_path / "rust_hybrid_fixture.py"
+    script = driver_template_path.read_text()
+    script = script.replace("__MODULE_DIR_LITERAL__", repr(str(tmp_path)))
+    script = script.replace("__PORT__", str(port))
+    script = script.replace("__SCENARIO_LITERAL__", scenario)
+    script_path.write_text(script)
+
+    source_text = source_path.read_text()
+
+    return RustHybridFixturePaths(
+        script=script_path,
+        lib_path=lib_path,
+        source_path=source_path,
+        py_callback_line=_marker_line(script, "line_marker:py_callback"),
+        module_line=(
+            _marker_line(script, "line_marker:single_thread_module")
+            if scenario == "single_thread"
+            else _marker_line(script, "line_marker:mixed_threads_module")
+        ),
+        rust_entry_line=_marker_line(source_text, "line_marker:rust_entry"),
+        rust_middle_line=_marker_line(source_text, "line_marker:rust_middle"),
+        rust_leaf_line_range=(
+            _marker_line(source_text, "line_marker:rust_leaf_loop_start"),
+            _marker_line(source_text, "line_marker:rust_leaf_loop_end"),
+        ),
+        rust_native_leaf_line_range=(
+            _marker_line(source_text, "line_marker:rust_native_leaf_loop_start"),
+            _marker_line(source_text, "line_marker:rust_native_leaf_loop_end"),
+        ),
+    )

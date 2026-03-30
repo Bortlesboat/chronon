@@ -489,7 +489,7 @@ fn assert_rust_mixed_main_thread(fixture: &PythonRustHybridFixture, frames: &[St
     );
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
 fn assert_rust_mixed_native_only_thread(fixture: &PythonRustHybridFixture, frames: &[StackFrame]) {
     let native_leaf = frames
         .iter()

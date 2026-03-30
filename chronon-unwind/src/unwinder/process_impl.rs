@@ -206,7 +206,15 @@ impl ParsedInterpreterState {
 /// Methods that require optional controller state (can initialize controller).
 impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Process, C, S, N> {
     fn is_core_file(&self) -> bool {
-        matches!(self.handle, Process::CoreFile(_))
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self.handle, Process::CoreFile(_))
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     /// Initialize the unwinder with the given thread selection.
