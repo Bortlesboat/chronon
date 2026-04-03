@@ -1,6 +1,9 @@
 //! Integration tests for `SpeedscopeCollector`.
 
+use std::path::Path;
+
 use chronon::python::stack::ThreadStatus;
+use chronon_formats::collectors::utils::sidecar_path;
 use chronon_formats::collectors::{Collector, SpeedscopeCollector};
 
 mod collector_common;
@@ -265,6 +268,45 @@ mod speedscope_collector {
     }
 
     #[test]
+    fn test_speedscope_multiple_threads_keep_runs_separate() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+        let frames1 = vec![make_frame("thread1_func", "t1.py", 1)];
+        let frames2 = vec![make_frame("thread2_func", "t2.py", 2)];
+        let list1 = make_frame_list(&frames1);
+        let list2 = make_frame_list(&frames2);
+
+        // WHEN
+        for i in 0..2u64 {
+            collector
+                .collect(100, 1_000_000 + i * 1000, &list1, ThreadStatus::empty())
+                .unwrap();
+        }
+        for i in 0..3u64 {
+            collector
+                .collect(200, 1_000_000 + i * 1000, &list2, ThreadStatus::empty())
+                .unwrap();
+        }
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let profiles = json["profiles"].as_array().expect("profiles array");
+        assert_eq!(profiles.len(), 2);
+
+        assert_eq!(profiles[0]["name"].as_str(), Some("Thread-100"));
+        assert_eq!(profiles[0]["weights"][0].as_u64(), Some(2_000));
+        assert_eq!(profiles[0]["endValue"].as_u64(), Some(2_000));
+
+        assert_eq!(profiles[1]["name"].as_str(), Some("Thread-200"));
+        assert_eq!(profiles[1]["weights"][0].as_u64(), Some(3_000));
+        assert_eq!(profiles[1]["endValue"].as_u64(), Some(3_000));
+    }
+
+    #[test]
     fn test_speedscope_chain_frame_list() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
@@ -314,6 +356,38 @@ mod speedscope_collector {
         assert!(
             result.is_ok(),
             "Empty collector should complete without error"
+        );
+    }
+
+    #[test]
+    fn test_speedscope_finish_cleans_spool_dir() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let spool_dir = sidecar_path(Path::new(&output_path), "spool.d");
+        let mut collector = new_speedscope_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+
+        // WHEN
+        collector
+            .collect(
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        assert!(
+            spool_dir.exists(),
+            "spool dir should exist during collection"
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        assert!(
+            !spool_dir.exists(),
+            "finish should remove per-thread spool files"
         );
     }
 }

@@ -2,7 +2,7 @@
 
 use rustc_hash::FxHashMap;
 
-use super::{CATEGORY_NATIVE, CATEGORY_PYTHON, RESOURCE_TYPE_LIBRARY};
+use super::{FrameData, CATEGORY_NATIVE, CATEGORY_PYTHON, RESOURCE_TYPE_LIBRARY};
 
 #[derive(Clone)]
 pub enum MarkerData {
@@ -48,6 +48,9 @@ pub struct ThreadData {
     frame_cache: FxHashMap<(u32, Option<i32>, Option<i32>), u32>,
     func_cache: FxHashMap<(u32, u32), u32>,
     resource_cache: FxHashMap<u32, u32>,
+    last_stack_idx: Option<u32>,
+    last_stack_hash: u64,
+    last_frame_data: Vec<FrameData>,
 }
 
 impl ThreadData {
@@ -82,7 +85,33 @@ impl ThreadData {
             frame_cache: FxHashMap::default(),
             func_cache: FxHashMap::default(),
             resource_cache: FxHashMap::default(),
+            last_stack_idx: None,
+            last_stack_hash: 0,
+            last_frame_data: Vec::with_capacity(32),
         }
+    }
+
+    #[inline]
+    pub(super) fn matches_last_stack(&self, frame_data: &[FrameData], stack_hash: u64) -> bool {
+        self.last_stack_hash == stack_hash && self.last_frame_data == frame_data
+    }
+
+    #[inline]
+    pub(super) fn last_stack_idx(&self) -> Option<u32> {
+        self.last_stack_idx
+    }
+
+    #[inline]
+    pub(super) fn update_last_stack_cache(
+        &mut self,
+        frame_data: &[FrameData],
+        stack_hash: u64,
+        stack_idx: Option<u32>,
+    ) {
+        self.last_stack_hash = stack_hash;
+        self.last_stack_idx = stack_idx;
+        self.last_frame_data.clear();
+        self.last_frame_data.extend_from_slice(frame_data);
     }
 
     pub fn add_marker(
@@ -169,5 +198,50 @@ impl ThreadData {
             self.stack_cache.insert(stack_key, idx);
             idx
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_stack_cache_requires_exact_match() {
+        let mut thread = ThreadData::new(7, false);
+        let frame_data = [
+            FrameData::Python {
+                name_idx: 1,
+                file_idx: 2,
+                lineno: 10,
+                column: 0,
+                is_python: true,
+            },
+            FrameData::Native {
+                name_idx: 3,
+                file_idx: 4,
+                line: Some(20),
+            },
+        ];
+
+        assert!(!thread.matches_last_stack(&frame_data, 123));
+
+        thread.update_last_stack_cache(&frame_data, 123, Some(9));
+
+        assert!(thread.matches_last_stack(&frame_data, 123));
+        assert_eq!(thread.last_stack_idx(), Some(9));
+        assert!(!thread.matches_last_stack(&frame_data, 124));
+
+        let changed = [FrameData::Python {
+            name_idx: 1,
+            file_idx: 2,
+            lineno: 11,
+            column: 0,
+            is_python: true,
+        }];
+        thread.update_last_stack_cache(&changed, 123, Some(11));
+
+        assert!(!thread.matches_last_stack(&frame_data, 123));
+        assert!(thread.matches_last_stack(&changed, 123));
+        assert_eq!(thread.last_stack_idx(), Some(11));
     }
 }

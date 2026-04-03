@@ -122,6 +122,86 @@ mod gecko_collector {
     }
 
     #[test]
+    fn test_gecko_samples_use_time_deltas_shape() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        collector
+            .collect(1, 1_001_500, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let samples = &json["threads"][0]["samples"];
+        assert!(
+            samples.get("timeDeltas").is_some(),
+            "Should have timeDeltas"
+        );
+        assert!(
+            samples.get("time").is_none(),
+            "Should not have absolute time"
+        );
+        assert!(
+            samples.get("eventDelay").is_none(),
+            "Should not materialize eventDelay"
+        );
+        assert_eq!(samples["length"].as_u64(), Some(2));
+        assert_eq!(
+            samples["timeDeltas"].as_array().map(Vec::len),
+            Some(2),
+            "Should emit one time delta per logical sample"
+        );
+        assert!(
+            samples["weight"].is_null(),
+            "Unmerged samples keep weight null"
+        );
+    }
+
+    #[test]
+    fn test_gecko_idle_samples_coalesce_into_weight() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(1, 1_001_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(1, 1_002_500, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let samples = &json["threads"][0]["samples"];
+        assert_eq!(
+            samples["length"].as_u64(),
+            Some(1),
+            "Repeated idle samples should coalesce into one logical record"
+        );
+        assert_eq!(samples["weight"][0].as_u64(), Some(3));
+        assert_eq!(samples["timeDeltas"][0].as_f64(), Some(2.5));
+    }
+
+    #[test]
     fn test_gecko_string_deduplication() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
