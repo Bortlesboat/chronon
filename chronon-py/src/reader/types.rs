@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 #[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone)]
+/// A single frame from a stored sample.
 pub struct Frame {
     pub(super) shared: Arc<SharedProfileData>,
     pub(super) file_idx: u32,
@@ -111,6 +112,7 @@ impl Frame {
 
 #[pyclass(module = "chronon.types", frozen, eq)]
 #[derive(Clone)]
+/// A single stored thread sample from a binary profile.
 pub struct Sample {
     pub(super) shared: Arc<SharedProfileData>,
     pub(super) sample: ProfileSample,
@@ -188,6 +190,7 @@ impl Sample {
 
 #[pyclass(module = "chronon.types")]
 #[derive(Clone)]
+/// Iterator over the frames in a stored sample.
 pub struct FrameIter {
     pub(super) sample: Sample,
     pub(super) index: usize,
@@ -216,6 +219,7 @@ impl FrameIter {
 
 #[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
+/// Collapsed stack plus aggregated sample count.
 pub struct CollapsedStack {
     #[pyo3(get)]
     pub stack: String,
@@ -225,6 +229,7 @@ pub struct CollapsedStack {
 
 #[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
+/// Column-range sample counts for one opcode occurrence.
 pub struct OpcodePosition {
     #[pyo3(get)]
     pub column: i32,
@@ -236,6 +241,7 @@ pub struct OpcodePosition {
 
 #[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
+/// Aggregated opcode counts for a single source line.
 pub struct LineOpcodeStat {
     #[pyo3(get)]
     pub line: i32,
@@ -249,6 +255,7 @@ pub struct LineOpcodeStat {
 
 #[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
+/// Counts of runtime state flags across the selected samples.
 pub struct RuntimeStats {
     #[pyo3(get)]
     pub total_samples: u64,
@@ -317,6 +324,7 @@ impl RuntimeStats {
 
 #[pyclass(module = "chronon.types", frozen, eq)]
 #[derive(Clone, PartialEq, Eq)]
+/// Heatmap-ready aggregates for a source file.
 pub struct HeatmapData {
     #[pyo3(get)]
     pub cumulative_line_times: HashMap<i32, u64>,
@@ -345,6 +353,7 @@ impl HeatmapData {
 }
 
 #[pyclass(module = "chronon.types", unsendable)]
+/// Iterator over stored samples in a binary profile.
 pub struct SampleIter {
     pub(super) shared: Arc<SharedProfileData>,
     pub(super) stream: SampleCursor,

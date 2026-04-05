@@ -1,4 +1,4 @@
-//! Chrome Trace Event collector - streams Perfetto-compatible JSON.
+//! Collector for Chrome Trace Event JSON output.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -382,6 +382,7 @@ struct ThreadState {
     has_sample: bool,
 }
 
+/// Collector that streams stack samples to Chrome Trace Event JSON.
 pub struct ChrometraceCollector {
     output_path: PathBuf,
     sample_interval_us: u64,

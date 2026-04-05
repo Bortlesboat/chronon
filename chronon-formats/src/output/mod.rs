@@ -1,7 +1,7 @@
-//! Output generation and formatting.
+//! Output helpers for flamegraph rendering and snapshot file naming.
 //!
-//! This module provides utilities for generating profiling output
-//! including flamegraph SVG and collapsed format formatting.
+//! The [`formatting`] submodule contains the low-level collapsed-stack
+//! formatters used by the collectors.
 
 pub mod formatting;
 
@@ -50,6 +50,7 @@ pub fn write_flamegraph_svg<S: BuildHasher>(
 ///
 /// Given `profile.svg` and sequence number 1, returns `profile.001.svg`.
 /// Given `profile.bin` and sequence number 2, returns `profile.002.bin`.
+/// Given `run.chronon` and sequence number 3, returns `run.003.chronon`.
 #[must_use]
 pub fn snapshot_filename(base: &str, sequence: u32) -> String {
     let path = Path::new(base);

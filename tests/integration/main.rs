@@ -1,4 +1,4 @@
-//! Integration tests for chronon-rs
+//! Integration tests for chronon.
 //!
 //! These tests are ported from `CPython`'s `Lib/test/test_external_inspection.py`
 //! and use socket-based synchronization for deterministic sampling.

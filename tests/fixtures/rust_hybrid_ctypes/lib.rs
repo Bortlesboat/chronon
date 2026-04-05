@@ -1,3 +1,5 @@
+//! Rust side of the hybrid C/Rust fixture used by integration tests.
+
 use std::ffi::c_void;
 use std::hint::black_box;
 use std::os::raw::c_int;

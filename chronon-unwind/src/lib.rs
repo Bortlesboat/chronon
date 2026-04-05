@@ -1,10 +1,10 @@
 //! Unified Python + native + hybrid stack unwinding.
 //!
-//! It ties together the madness of process memory access, thread suspension,
-//! Python frame walking, and DWARF-based native unwinding into a single
-//! `get_stack_trace()` call. You only need the lower-level crates
-//! (`chronon-native-engine`, `chronon-python-engine`, etc.) when building
-//! custom tooling.
+//! This crate combines process-memory access, thread suspension, Python frame
+//! walking, and DWARF-based native unwinding behind a single unwinder API.
+//! Reach for the lower-level crates (`chronon-native-engine`,
+//! `chronon-python-engine`, and friends) only when you need custom capture,
+//! memory-access, or symbolization flows.
 //!
 //! # Which unwinder do I need?
 //!
@@ -19,11 +19,12 @@
 //! registers and stack memory, and interleaves Python and C/Rust frames
 //! into a single hybrid stack.
 //!
-//! **Core dump, Python frames only** -- Use [`RemoteUnwinder`]. Reads
-//! from a core file, no live process needed.
+//! **Linux core file, Python frames only** -- Use [`RemoteUnwinder`].
+//! Reads from a core file, no live process needed.
 //!
-//! **Core dump, Python + native frames** -- Use [`CoreFileUnwinder`],
-//! then call `.into_native()?` to enable hybrid mode before initializing.
+//! **Linux core file, Python + native frames** -- Use
+//! [`CoreFileUnwinder`], then call `.into_native()?` to enable hybrid mode
+//! before initializing.
 //!
 //! All variants follow the same protocol: create the unwinder (which
 //! discovers the Python runtime and parses debug offsets), initialize it
@@ -82,8 +83,8 @@
 //! `Wall` (default) gives you all threads -- use this for latency
 //! analysis. `Cpu` filters to threads actually running on a core -- use
 //! this for CPU-bound workloads. `Gil` gives you only the GIL holder --
-//! use this to find the bottleneck in GIL-contented applications.
-//! `Exception` gives you threads with a live exception.
+//! use this to find the bottleneck in GIL-contended applications.
+//! `Exception` gives you threads with a live exception (Python 3.15+ only).
 //!
 //! [`ThreadSelection`] controls scope: `AllThreads` samples everything,
 //! `OnlyActive` skips idle threads to reduce noise.
@@ -164,8 +165,8 @@
 //!
 //! # Post-mortem: Python stacks from a Linux core file
 //!
-//! Recover Python-level call stacks from a core dump after the process has
-//! already exited:
+//! Recover Python-level call stacks from a Linux core file after the
+//! process has already exited:
 //!
 //! ```rust,no_run
 //! # #[cfg(target_os = "linux")]
@@ -193,8 +194,8 @@
 //!
 //! # Post-mortem: hybrid stacks from a Linux core file
 //!
-//! Get both Python and native frames from a core dump by first creating a
-//! core-file unwinder and then enabling native mode:
+//! Get both Python and native frames from a Linux core file by first
+//! creating a core-file unwinder and then enabling native mode:
 //!
 //! ```rust,no_run
 //! # #[cfg(target_os = "linux")]

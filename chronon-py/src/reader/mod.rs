@@ -1,4 +1,6 @@
-//! Python bindings for binary profile format reader.
+//! Python bindings for reading Chronon binary profiles (`.chronon` or `.bin`),
+//! iterating samples, and deriving views such as collapsed stacks and
+//! heatmap payloads.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -28,6 +30,7 @@ mod heatmap;
 use heatmap::compute_heatmap_payload;
 
 #[pyclass(module = "chronon.types", frozen)]
+/// Opened Chronon binary profile.
 pub struct Profile {
     shared: Arc<SharedProfileData>,
 }
@@ -105,6 +108,7 @@ impl Profile {
 }
 
 #[pyfunction]
+/// Open a Chronon binary profile (`.chronon` or `.bin`) for analysis.
 pub fn read_profile(py: Python<'_>, path: PathBuf) -> PyResult<Profile> {
     py.detach(move || {
         let shared = open_shared_profile(path)?;

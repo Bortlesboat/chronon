@@ -146,6 +146,7 @@ impl CaptureConfig {
 
 #[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
+/// A frame from a live in-memory sample.
 pub struct FrameSnapshot {
     pub(super) function: Arc<str>,
     pub(super) file: Arc<str>,
@@ -157,6 +158,7 @@ pub struct FrameSnapshot {
 
 #[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
+/// A thread snapshot returned by live sampling.
 pub struct ThreadSnapshot {
     #[pyo3(get)]
     pub id: u64,
@@ -268,6 +270,7 @@ impl JobState {
 
 #[pyclass(module = "chronon.types", frozen, eq)]
 #[derive(Clone, PartialEq)]
+/// Result metadata for a completed background profiling job.
 pub struct ProfileRunResult {
     #[pyo3(get)]
     pub pid: i32,
@@ -310,6 +313,7 @@ impl Default for JobData {
 }
 
 #[pyclass(module = "chronon.types", unsendable)]
+/// Handle for a background profiling job writing to a file.
 pub struct ProfileProcessJob {
     pub(super) pid: i32,
     pub(super) output_path: PathBuf,
@@ -369,6 +373,7 @@ impl Drop for ProfileProcessJob {
 
 #[pyclass(module = "chronon.types", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
+/// One streamed sample containing per-thread snapshots.
 pub struct SampleRecord {
     #[pyo3(get)]
     pub timestamp_us: u64,
@@ -388,6 +393,7 @@ impl SampleRecord {
 }
 
 #[pyclass(module = "chronon.types", unsendable)]
+/// Iterator/context manager that yields live `SampleRecord` values.
 pub struct ProcessRecordStream {
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) receiver: Option<Receiver<Result<SampleRecord, SamplingError>>>,

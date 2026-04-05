@@ -1,6 +1,6 @@
 //! Python 3.12 (patched fork) specific structures.
 //!
-//! The patched 3.12 fork has `debug_offsets` at non-zer ooffset and uses a
+//! The patched 3.12 fork has `debug_offsets` at a non-zero offset and uses a
 //! 9-byte cookie. It backports some 3.15 features (`holds_gil`, `base_frame`, etc.)
 //! but lacks 3.14+ features (TLBC, `code_object_generation`, etc.)
 

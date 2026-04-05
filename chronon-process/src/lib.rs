@@ -1,10 +1,10 @@
-//! Process memory, register types, and thread capture contracts.
+//! Process memory, register types, and thread-capture contracts.
 //!
 //! This is the foundation crate for chronon. It provides:
 //!
 //! - **[`ProcessMemory`]** -- Trait for reading/writing another process's
 //!   memory, with platform backends (ptrace on Linux, Mach VM on macOS,
-//!   core dumps, and mocks for testing).
+//!   Linux core files, and mocks for testing).
 //!
 //! - **Address types** -- [`RemoteAddress`], [`StructOffset`], and
 //!   [`NativeThreadId`] prevent accidentally mixing target-process
@@ -20,7 +20,7 @@
 //!
 //! # Reading memory from a live process
 //!
-//! ```rust,ignore
+//! ```rust,no_run
 //! use chronon_process::{attach, ProcessMemory, RemoteAddress, StructOffset};
 //!
 //! let handle = attach(12345)?;
@@ -58,9 +58,9 @@
 //! assert_eq!(tag, 0xCAFE);
 //! ```
 //!
-//! # Reading memory from a core dump
+//! # Reading memory from a Linux core file
 //!
-//! ```rust,ignore
+//! ```rust,no_run
 //! #[cfg(target_os = "linux")]
 //! {
 //!     use chronon_process::{CoreFileProcess, LibDiscoveryMethod, ProcessMemory, RemoteAddress};
@@ -75,7 +75,12 @@
 //!     }
 //!
 //!     for lib in core.shared_libs() {
-//!         println!("{}: base=0x{:x} size=0x{:x}", lib.name, lib.address, lib.size);
+//!         println!(
+//!             "{}: base=0x{:x} size=0x{:x}",
+//!             lib.path.display(),
+//!             lib.avma_start,
+//!             lib.avma_end - lib.avma_start,
+//!         );
 //!     }
 //!
 //!     let val: u64 = core.read_u64(RemoteAddress::new(0x7f00_0000))?;
@@ -88,7 +93,7 @@
 //! Implement [`capture::ThreadCapture`] to provide thread state (registers
 //! + stack memory) for DWARF-based native unwinding:
 //!
-//! ```rust,ignore
+//! ```rust,no_run
 //! use chronon_process::capture::{CapturedState, StackAccess, ThreadCapture};
 //! use chronon_process::{CapturedRegs, NativeThreadId, X86_64Regs};
 //!

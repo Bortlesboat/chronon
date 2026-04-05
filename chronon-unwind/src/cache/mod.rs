@@ -1,15 +1,10 @@
-//! Cache module - optimizations for repeated remote memory reads.
+//! Caches that reduce repeated remote-memory work during unwinding.
 //!
-//! Reading remote process memory is expensive (~1μs per syscall). Without caching,
-//! collecting a 50-frame stack trace would require ~250 memory reads taking ~250μs,
-//! limiting us to ~4000 samples/sec. With caching, we can achieve 10,000+ samples/sec.
-//!
-//! The frame cache (`frame.rs`) caches entire stack traces per thread, using Python's
-//! `last_profiled_frame` field to detect unchanged stacks. The code object cache
-//! (`code_object.rs`) caches parsed code object metadata since code objects are
-//! immutable in Python. The TLBC cache (`tlbc.rs`) handles free-threaded Python
-//! (3.13+ nogil) where each thread has its own bytecode copy. The buffer pool
-//! (`pool.rs`) pre-allocates byte buffers for zero-allocation operation.
+//! Repeated sampling revisits the same code objects and often the same Python
+//! frame chains. This module keeps the caches that make that fast:
+//! `frame.rs` reuses previously seen stacks, `code_object.rs` memoizes parsed
+//! code-object metadata, and `tlbc.rs` caches thread-local bytecode copies for
+//! free-threaded Python runtimes.
 
 pub mod code_object;
 pub mod frame;

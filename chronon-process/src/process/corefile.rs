@@ -1,4 +1,5 @@
-//! Core file memory reader for analyzing Python core dumps.
+//! Core-file memory reader for reconstructing Python process state from Linux
+//! core files.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

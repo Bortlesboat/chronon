@@ -1,4 +1,4 @@
-//! Binary collector - streams samples to binary profile format.
+//! Binary collector for Chronon's binary sample format (`.chronon` or `.bin`).
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -9,7 +9,7 @@ use chronon_unwind::types::{FrameList, FrameRef};
 
 use super::Collector;
 
-/// Binary collector - writes samples directly to binary format file.
+/// Binary collector that writes stack samples to the binary format.
 pub struct BinaryCollector {
     writer: ProfileWriter<BufWriter<File>>,
     frame_indices: Vec<u32>,

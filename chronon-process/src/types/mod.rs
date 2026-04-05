@@ -1,4 +1,4 @@
-//! Type definitions for the chronon profiler.
+//! Shared address, register, and error types used by process-access APIs.
 
 pub mod address;
 pub mod error;

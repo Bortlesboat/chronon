@@ -1,7 +1,7 @@
 //! Module loading for core file native unwinding.
 //!
 //! This module provides module loading from core file shared libraries,
-//! similar to `ModuleManager` but for offline analysis of core dumps.
+//! similar to `ModuleManager` but for offline analysis of Linux core files.
 //!
 //! Creates one framehop module per memory mapping (not per library) with
 //! mapping-specific ranges and image-wide bases.

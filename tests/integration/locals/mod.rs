@@ -1,3 +1,5 @@
+//! Integration tests for local-value rendering and traversal.
+
 mod bool_type;
 mod bytes_type;
 mod dict_type;

@@ -1,7 +1,8 @@
-//! Python Runtime Structure Parsing
+//! Python runtime readers and stack walkers for `chronon-unwind`.
 //!
-//! This module provides functionality for parsing `CPython` runtime structures
-//! from remote processes and core files.
+//! This module re-exports the low-level CPython readers from
+//! `chronon-python-engine` and layers on thread iteration, frame walking, and
+//! locals extraction for live processes and core files.
 
 pub mod buffer {
     pub use chronon_python_engine::buffer::*;

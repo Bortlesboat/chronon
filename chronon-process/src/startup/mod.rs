@@ -1,3 +1,9 @@
+//! Startup-time executable classification and Python runtime naming helpers.
+//!
+//! These helpers are shared by the platform-specific startup probes: they
+//! classify target executables as Python/native/unknown and recognize the
+//! canonical `python` / `libpython` image names used during runtime discovery.
+//!
 #[cfg(target_os = "linux")]
 pub mod linux;
 

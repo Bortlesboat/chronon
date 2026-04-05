@@ -1,4 +1,4 @@
-//! Collectors and binary profile format.
+//! Sample collectors plus shared binary-format support.
 
 mod binary;
 mod chrometrace;
@@ -21,7 +21,7 @@ pub use stackcollapse::StackCollapseCollector;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::FrameList;
 
-/// Trait for collecting profiling samples and producing output.
+/// Trait for collecting profiling samples and producing output files.
 ///
 /// Each collector implements `collect()` directly.  Collectors that support
 /// `--opcodes` use `OpcodeLabels::expand_stack()` / `expand_flamegraph()`

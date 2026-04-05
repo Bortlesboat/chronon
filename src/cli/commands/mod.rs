@@ -1,4 +1,4 @@
-//! CLI commands module.
+//! Top-level CLI subcommand implementations.
 
 pub mod benchmark;
 pub mod dump;

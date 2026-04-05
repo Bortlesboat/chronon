@@ -10,16 +10,17 @@
 //!
 //! Pick a collector for your desired output format, feed it samples from
 //! `chronon-unwind`, and call `finish()` to write the file. All collectors
-//! implement the [`Collector`](collectors::Collector) trait with three
-//! methods: `collect()` to record a sample, `sample_count()` to query
-//! progress, and `finish()` to write the output.
+//! implement the [`Collector`](collectors::Collector) trait with four key
+//! methods: `collect()` to record a sample, `snapshot()` to emit an
+//! incremental profile, `sample_count()` to query progress, and `finish()`
+//! to write the final output.
 //!
 //! Here is the typical pipeline -- create an unwinder, create a collector,
 //! and wire them together in a sampling loop:
 //!
-//! ```rust,ignore
+//! ```rust,no_run
 //! use chronon_formats::collectors::{Collector, FlamegraphCollector};
-//! use chronon_unwind::{PythonUnwinder, ThreadSelection};
+//! use chronon_unwind::{Error, PythonUnwinder, ThreadSelection};
 //!
 //! // Set up the unwinder (see chronon-unwind docs for variants).
 //! let mut unwinder = PythonUnwinder::new(12345)?
@@ -28,21 +29,19 @@
 //! // Pick your output format.
 //! let mut collector = FlamegraphCollector::new(12345);
 //!
-//! // Sample loop: get_stack_trace() → collect each thread → repeat.
+//! // Sample loop: iterate each thread stack → collect it → repeat.
 //! for _ in 0..100 {
 //!     let timestamp_us = std::time::SystemTime::now()
 //!         .duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
 //!
-//!     for interp in unwinder.get_stack_trace()? {
-//!         for thread in &interp.threads {
-//!             collector.collect(
-//!                 thread.thread_id as u64,
-//!                 timestamp_us,
-//!                 &thread.stack,
-//!                 thread.status,
-//!             )?;
+//!     unwinder.for_each_thread_stack(|thread_id, frame_list, status| {
+//!         if !frame_list.is_empty() {
+//!             collector
+//!                 .collect(thread_id, timestamp_us, frame_list, status)
+//!                 .map_err(|e| Error::RuntimeError(format!("collector write failed: {e}")))?;
 //!         }
-//!     }
+//!         Ok(())
+//!     })?;
 //!     std::thread::sleep(std::time::Duration::from_millis(10));
 //! }
 //!
@@ -60,15 +59,16 @@
 //! interactive timeline exploration.
 //! [`GeckoCollector`](collectors::GeckoCollector) writes JSON for Firefox
 //! Profiler -- good if you already use Firefox dev tools.
-//! [`BinaryCollector`](collectors::BinaryCollector) writes chronon's own
-//! `.chronon` binary format, which you can read back programmatically with
+//! [`BinaryCollector`](collectors::BinaryCollector) writes Chronon's binary
+//! profile format (`.chronon` by convention; `.bin` remains supported),
+//! which you can read back programmatically with
 //! `chronon_formats::binary_format`. Use this for archiving or building
 //! custom analysis tools.
 //!
 //! Each collector's constructor takes different arguments (PID,
 //! timestamps, sample interval) depending on the format's needs:
 //!
-//! ```rust,ignore
+//! ```rust,no_run
 //! use chronon_formats::collectors::*;
 //!
 //! // Flamegraph: just needs the PID for the title.
@@ -88,15 +88,18 @@
 //!     1_700_000_000_000_000,
 //!     1_000,
 //! )?;
+//!
+//! # let _ = (fg, ss, gecko);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! # Chronon binary format
 //!
 //! Write a profile and read it back:
 //!
-//! ```rust,ignore
+//! ```rust,no_run
 //! use chronon_formats::binary_format::{
-//!     ProfileReader, ProfileWriter, StatusFlags, WriteOptions,
+//!     LendingIterator, ProfileReader, ProfileWriter, StatusFlags, WriteOptions,
 //! };
 //!
 //! let mut writer = ProfileWriter::create("run.chronon", WriteOptions::no_compression())?;
@@ -149,7 +152,7 @@
 //! [`ProfileCollector`](profiling::ProfileCollector) accumulates samples with
 //! string interning and stack deduplication:
 //!
-//! ```rust,ignore
+//! ```rust,no_run
 //! use chronon_formats::profiling::{self, StoredFrame};
 //! use chronon_unwind::FrameInfo;
 //!
@@ -176,6 +179,7 @@
 //!         }
 //!     }
 //! }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 pub mod collectors;
 pub mod output;

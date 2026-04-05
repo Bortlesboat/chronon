@@ -1,3 +1,8 @@
+//! Collector construction for live profiling and replay.
+//!
+//! Centralizes output-format selection so `run` and `replay` build collectors
+//! with the same opcode-label and runtime-frame-filter behavior.
+
 use chronon_formats::collectors::{
     BinaryCollector, ChrometraceCollector, Collector, FlamegraphCollector, GeckoCollector,
     GeckoOptions, OpcodeLabels, OpcodeNameTable, SpeedscopeCollector, StackCollapseCollector,

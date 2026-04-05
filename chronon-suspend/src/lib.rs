@@ -2,7 +2,7 @@
 //!
 //! You need this crate when you want to stop threads in another process so
 //! you can read their CPU registers and stack memory without the thread
-//! moving underneath you. You can use this crate directyl when you need fine-grained
+//! moving underneath you. You can use this crate directly when you need fine-grained
 //! control: for example, holding threads stopped across multiple capture
 //! operations, building a custom sampling loop, or combining suspension
 //! with your own capture backend.

@@ -1,4 +1,5 @@
-//! Unwinder types and configuration.
+//! Unwinder type aliases, configuration, and typestate wrappers for live and
+//! core-file sampling.
 
 mod config;
 mod process_impl;

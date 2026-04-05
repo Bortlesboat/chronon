@@ -1,7 +1,9 @@
-//! Public API for stack sampling.
+//! Public API for low-allocation stack sampling.
 //!
-//! This module provides a simple, ergonomic API for sampling Python processes.
-//! After warmup, `sample()` performs the minimum amount of allocations.
+//! This module provides a simple, ergonomic API for sampling live Python
+//! processes, optionally with native C/C++/Rust frames.
+//! After warmup, repeated `sample()` calls reuse internal buffers and avoid
+//! repeated allocations.
 
 use std::fmt;
 use std::rc::Rc;

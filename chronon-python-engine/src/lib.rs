@@ -1,5 +1,5 @@
 //! CPython runtime introspection: discovery, version detection, and remote
-//! object reading.
+//! object reading for live processes and Linux core files.
 //!
 //! This crate knows how to find and interpret CPython's internal data
 //! structures inside a target process's memory.
@@ -9,25 +9,26 @@
 //! The most common starting point: check whether a PID is a Python process,
 //! and if so, which version:
 //!
-//! ```rust,ignore
+//! ```rust,no_run
 //! use chronon_python_engine::{is_python_process, runtime, offsets};
 //! use chronon_process::{attach, ProcessMemory, RemoteAddress};
 //!
 //! let pid = 12345;
 //!
-//! // Quick check: does this PID have a _PyRuntime symbol?
+//! // Quick check: does this PID expose CPython's runtime marker?
 //! if !is_python_process(pid) {
 //!     println!("not a Python process");
 //!     return Ok(());
 //! }
 //!
-//! // Find _PyRuntime in the target's address space.
+//! // Locate the mapped CPython runtime data in the target's address space.
 //! let runtime_addr = runtime::search::get_py_runtime_address(pid)?;
 //! println!("_PyRuntime is at 0x{runtime_addr:x}");
 //!
 //! // Read and parse the debug offsets table to get the Python version.
-//! // This table (embedded in CPython 3.12+) also tells us the byte offset
-//! // of every internal field we need for frame walking.
+//! // This table (available in upstream CPython 3.13+ and Chronon's patched
+//! // 3.12 runtime) also tells us the byte offset of every internal field we
+//! // need for frame walking.
 //! let handle = attach(pid)?;
 //! let size = offsets::debug_offsets_size_for_version(13);
 //! let raw = handle.read_memory(RemoteAddress::new(runtime_addr), size)?;
@@ -46,16 +47,18 @@
 //! and what its pieces do. When `chronon-unwind` walks a Python call stack,
 //! it uses this crate to perform these five steps:
 //!
-//! 1. **Find `_PyRuntime`** -- Scan the process's symbol table (via
-//!    `/proc/<pid>/maps` on Linux) for the `_PyRuntime` global. This is the
-//!    entry point into CPython's internal state.
+//! 1. **Find `_PyRuntime`** -- Scan the target's loaded Python images
+//!    (`/proc/<pid>/maps` on Linux, Mach VM regions on macOS) for the mapped
+//!    CPython runtime data. This is the entry point into CPython's internal
+//!    state.
 //!
 //! 2. **Parse debug offsets** -- Read the `_Py_DebugOffsets` table at a
-//!    known offset from `_PyRuntime`. This table (CPython 3.12+) lists the
-//!    byte offset of every internal field: where to find the interpreter
-//!    state list, where thread states live, where each frame's code object
-//!    pointer is, etc. This is how chronon supports multiple Python
-//!    versions with a single binary.
+//!    known offset from `_PyRuntime`. This table (present in upstream
+//!    CPython 3.13+ and in Chronon's patched 3.12 runtime) lists the byte
+//!    offset of every internal field: where to find the interpreter state
+//!    list, where thread states live, where each frame's code object pointer
+//!    is, etc. This is how chronon supports multiple Python versions with a
+//!    single binary.
 //!
 //! 3. **Walk the interpreter chain** -- `_PyRuntime` points to a linked
 //!    list of `PyInterpreterState` structs (one per sub-interpreter,
@@ -74,7 +77,7 @@
 //! typed readers in [`objects`] ([`RemoteInterpreterFrame`],
 //! [`RemoteThreadState`], [`RemoteCodeObject`]) handle steps 3-5. All
 //! memory reads go through `chronon-process`'s `ProcessMemory` trait, so
-//! the same code works against live processes and core dumps.
+//! the same code works against live processes and Linux core files.
 //!
 //! # Building custom CPython tooling
 //!

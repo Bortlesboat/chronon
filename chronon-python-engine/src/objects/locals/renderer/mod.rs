@@ -1,3 +1,8 @@
+//! Internal local-value rendering for frame locals.
+//!
+//! This module classifies remote Python objects, plans bounded traversals for
+//! container values, and renders repr-like summaries for `read_frame_locals()`.
+//!
 mod bool;
 mod bytes;
 mod dict;

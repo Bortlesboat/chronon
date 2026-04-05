@@ -1,4 +1,4 @@
-//! Speedscope collector - produces speedscope.app compatible JSON.
+//! Collector for Speedscope JSON output.
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
@@ -98,7 +98,7 @@ impl ProfileData {
     }
 }
 
-/// Speedscope collector - produces speedscope.app compatible JSON.
+/// Collector that writes Speedscope JSON output.
 pub struct SpeedscopeCollector {
     // We stream run records straight to disk while collecting, then assemble final JSON in
     // `finish()`. This keeps RAM bounded to frame interning + one pending run per thread.

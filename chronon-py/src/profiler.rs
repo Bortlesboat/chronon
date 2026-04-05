@@ -87,7 +87,7 @@ impl Profiler {
     /// Args:
     ///     pid: Process ID to attach to.
     ///     native: Enable native (C/C++/Rust) stack unwinding.
-    ///     mode: Sampling mode (`All`, `CpuOnly`, or `GilOnly`).
+    ///     mode: Sampling mode (`All`, `CpuOnly`, `GilOnly`, or `Exception`).
     ///     blocking: Enable blocking mode for atomic sampling.
     ///
     /// Returns:
@@ -114,8 +114,7 @@ impl Profiler {
         })
     }
 
-    /// Take a single sample, returning stack trace as typed thread objects.
-    ///
+    /// Take a single sample, returning typed thread snapshots.
     fn sample(&mut self) -> PyResult<Vec<ThreadSnapshot>> {
         for attempt in 0..=LIVE_SAMPLE_RETRIES {
             match self.sampler.sample() {
@@ -226,10 +225,12 @@ impl ProfileProcessJob {
         Ok(self.state()?.is_terminal())
     }
 
+    /// Return the current job state without blocking.
     fn poll(&self) -> PyResult<JobState> {
         self.state()
     }
 
+    /// Request cooperative cancellation of the background profiling job.
     fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -242,7 +243,8 @@ impl ProfileProcessJob {
     /// Args:
     ///     output: Path to write the snapshot to. If ``None``, an
     ///         auto-generated sequential filename is used (e.g.
-    ///         ``output.001.bin``, ``output.002.bin``).
+    ///         ``output.001.bin`` or ``output.001.chronon``, matching the
+    ///         profiling job's configured output path).
     ///
     /// Returns:
     ///     The path the snapshot was written to.
@@ -286,6 +288,18 @@ impl ProfileProcessJob {
         .map_err(PyRuntimeError::new_err)
     }
 
+    /// Wait for the background profiling job to finish.
+    ///
+    /// Args:
+    ///     timeout: Optional timeout in seconds. If omitted, wait indefinitely.
+    ///
+    /// Returns:
+    ///     A `ProfileRunResult` when the job completes successfully.
+    ///
+    /// Raises:
+    ///     `TimeoutError`: If the timeout elapses before completion.
+    ///     `RuntimeError`, `PermissionError`, or `ValueError`: If the profiling
+    ///         job fails.
     fn wait(&mut self, py: Python<'_>, timeout: Option<f64>) -> PyResult<ProfileRunResult> {
         let timeout = parse_optional_duration(timeout, parse_timeout_duration)?;
         let shared = Arc::clone(&self.shared);
@@ -368,6 +382,7 @@ impl ProcessRecordStream {
         }
     }
 
+    /// Stop the stream and wait for the background sampling thread to exit.
     fn close(&mut self, py: Python<'_>) {
         if let Some(handle) = self.close_without_join() {
             py.detach(move || {
@@ -406,6 +421,21 @@ impl Drop for ProcessRecordStream {
 #[pyfunction]
 #[pyo3(signature = (pid, output_path, duration_secs=5.0, sample_interval_us=1000, mode=SamplingMode::All, native=false, blocking=false, opcodes=false))]
 #[allow(clippy::too_many_arguments)]
+/// Start background profiling and write the captured profile to `output_path`.
+///
+/// Args:
+///     pid: Process ID to attach to.
+///     output_path: Destination path for the final profile.
+///     duration_secs: How long to profile before finishing.
+///     sample_interval_us: Sampling interval in microseconds.
+///     mode: Sampling mode (`All`, `CpuOnly`, `GilOnly`, or `Exception`).
+///     native: Enable native (C/C++/Rust) stack unwinding.
+///     blocking: Enable blocking mode for atomic sampling.
+///     opcodes: Record Python bytecode opcodes when available.
+///
+/// Returns:
+///     A `ProfileProcessJob` handle that can be polled, cancelled, snapshotted,
+///     or waited to completion.
 pub fn profile_process(
     pid: i32,
     output_path: PathBuf,
@@ -532,6 +562,20 @@ pub fn profile_process(
 
 #[pyfunction]
 #[pyo3(signature = (pid, sample_interval_us=1000, mode=SamplingMode::All, native=false, blocking=false, opcodes=false, duration_secs=None))]
+/// Stream live samples from a process as `SampleRecord` values.
+///
+/// Args:
+///     pid: Process ID to attach to.
+///     sample_interval_us: Sampling interval in microseconds.
+///     mode: Sampling mode (`All`, `CpuOnly`, `GilOnly`, or `Exception`).
+///     native: Enable native (C/C++/Rust) stack unwinding.
+///     blocking: Enable blocking mode for atomic sampling.
+///     opcodes: Record Python bytecode opcodes when available.
+///     duration_secs: Optional capture duration. If omitted, the stream runs
+///         until closed or until the target exits.
+///
+/// Returns:
+///     A `ProcessRecordStream` iterator/context manager.
 pub fn stream_process(
     pid: i32,
     sample_interval_us: u64,

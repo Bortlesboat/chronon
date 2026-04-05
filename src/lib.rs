@@ -1,9 +1,10 @@
 #![deny(unsafe_code)]
-//! High-level API for profiling live Python processes and core dumps.
+//! High-level API for profiling live Python processes and Linux core files.
 //!
 //! Chronon captures Python stack traces (and optionally native C/C++/Rust frames)
-//! from a running process or a core file. It supports CPython 3.12 through 3.15+
-//! on Linux and macOS (x86-64 and AArch64).
+//! from a running process or, on Linux, a core file. It supports upstream
+//! CPython 3.13+ plus Chronon's patched 3.12 runtime on Linux and macOS
+//! (x86-64 and AArch64).
 //!
 //! # One-shot sampling
 //!
@@ -75,7 +76,7 @@
 //! [`SamplingMode`] controls which threads appear in the result -- `All` for
 //! wall-clock profiling, `CpuOnly` to skip sleeping threads, `GilOnly` to
 //! focus on the GIL holder, or `Exception` to catch only threads with a
-//! live exception.
+//! live exception (Python 3.15+ only).
 //!
 //! ```rust,no_run
 //! use chronon::{Sampler, SamplingMode};
@@ -213,9 +214,9 @@
 //! # Ok::<(), chronon::Error>(())
 //! ```
 //!
-//! # Post-mortem analysis from a core dump
+//! # Post-mortem analysis from a Linux core file
 //!
-//! Python-only or hybrid stacks from a core file:
+//! Python-only or hybrid stacks from a Linux core file:
 //!
 //! ```rust,no_run
 //! # #[cfg(target_os = "linux")]

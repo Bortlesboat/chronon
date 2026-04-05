@@ -1,3 +1,5 @@
+//! Shared configuration helpers for `chronon run`.
+
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -11,7 +13,7 @@ use crate::cli::{CaptureOptions, OutputFormat};
 pub struct RunOptions {
     /// Shared capture options (mode, native, blocking, opcode capture, etc.).
     pub capture: CaptureOptions,
-    /// Enable binary (gzip) compression for output files.
+    /// Enable binary zstd compression for output files.
     pub binary_compression: bool,
     /// Skip idle threads in Gecko output.
     pub gecko_skip_idle: bool,
@@ -21,7 +23,7 @@ pub struct RunOptions {
 pub struct RunConfig {
     /// Output file path (e.g. `profile.json`).
     pub output: String,
-    /// Output format (Gecko JSON, Speedscope, raw, etc.).
+    /// Output format (flamegraph, binary, gecko, speedscope, chrometrace, etc.).
     pub format: OutputFormat,
     /// Maximum profiling duration in seconds (0 = unlimited).
     pub duration: u64,

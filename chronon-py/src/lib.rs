@@ -3,7 +3,8 @@
 //!
 //! The main entry points are `profile_process()` for process capture and the
 //! `Profiler` class for repeated live sampling. After capture, load a saved
-//! `.chronon` file with `read_profile()` to get a `Profile` you can query.
+//! binary profile (`.chronon` or `.bin`) with `read_profile()` to get a
+//! `Profile` you can query.
 //!
 //! # Quick start
 //!

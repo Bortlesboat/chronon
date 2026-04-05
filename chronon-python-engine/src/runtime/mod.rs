@@ -1,4 +1,4 @@
-//! Python runtime detection, search, and version dispatch.
+//! Python runtime discovery, version probing, and dispatch helpers.
 
 pub mod search;
 pub mod version;

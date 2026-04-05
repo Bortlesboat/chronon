@@ -1,4 +1,4 @@
-//! Gecko collector - produces Firefox Profiler compatible JSON.
+//! Collector for Firefox Profiler JSON output.
 
 mod state;
 mod strings;
