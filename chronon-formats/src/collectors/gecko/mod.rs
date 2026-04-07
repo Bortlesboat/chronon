@@ -25,8 +25,8 @@ pub use state::{PendingMarker, StateTracker};
 pub use strings::StringTable;
 pub use thread::{MarkerData, ThreadData};
 use write::{
-    write_bool_array, write_f64_array, write_null_array, write_option_i32_array,
-    write_option_u32_array, write_repeated_i32, write_repeated_u32, write_u32_array,
+    write_bool_array, write_f64_array, write_i32_array, write_null_array, write_option_i32_array,
+    write_option_u32_array, write_repeated_u32, write_u32_array,
 };
 
 const GECKO_FORMAT_VERSION: u32 = 32;
@@ -457,13 +457,44 @@ impl GeckoCollector {
                     is_python,
                 } => {
                     let col = (*column >= 0).then_some(*column);
-                    thread.add_frame(*name_idx, *file_idx, Some(*lineno), col, *is_python, prefix)
+                    thread.add_frame(
+                        thread::GeckoFrameArgs {
+                            name_idx: *name_idx,
+                            file_idx: *file_idx,
+                            resource_name_idx: *file_idx,
+                            line: Some(*lineno),
+                            column: col,
+                            func_line: Some(*lineno),
+                            func_column: None,
+                            address: -1,
+                            is_python: *is_python,
+                        },
+                        prefix,
+                    )
                 }
                 FrameData::Native {
                     name_idx,
                     file_idx,
+                    resource_idx,
                     line,
-                } => thread.add_frame(*name_idx, *file_idx, *line, None, false, prefix),
+                    column,
+                    function_start_line,
+                    function_start_column,
+                    address,
+                } => thread.add_frame(
+                    thread::GeckoFrameArgs {
+                        name_idx: *name_idx,
+                        file_idx: *file_idx,
+                        resource_name_idx: *resource_idx,
+                        line: *line,
+                        column: *column,
+                        func_line: *function_start_line,
+                        func_column: *function_start_column,
+                        address: *address,
+                        is_python: false,
+                    },
+                    prefix,
+                ),
             });
         }
         // Cache the last exact stack seen on this thread so repeated samples
@@ -523,6 +554,7 @@ impl GeckoCollector {
                 name_idx,
                 file_idx,
                 line,
+                ..
             } => {
                 Self::hash_u64(hash, 1);
                 Self::hash_u64(hash, u64::from(name_idx));
@@ -577,25 +609,58 @@ impl GeckoCollector {
     }
 
     fn native_frame_data(&mut self, frame: &NativeFrame) -> FrameData {
-        let (name_idx, file_idx, line) = if let Some(ref sym) = frame.symbol {
+        let (
+            name_idx,
+            file_idx,
+            resource_idx,
+            line,
+            column,
+            function_start_line,
+            function_start_column,
+            address,
+        ) = if let Some(ref sym) = frame.symbol {
             let name_idx = self.strings.intern_str(&sym.name);
-            let basename_start = super::utils::basename_start_index(&sym.module);
-            let basename = &sym.module[basename_start..];
-            let file_idx = self.strings.intern_str(basename);
+            let module_basename_start = super::utils::basename_start_index(&sym.module);
+            let module_basename = &sym.module[module_basename_start..];
+            let resource_idx = self.strings.intern_str(module_basename);
+            let file_idx = if let Some(ref file) = sym.file {
+                let source_basename_start = super::utils::basename_start_index(file);
+                self.strings.intern_str(&file[source_basename_start..])
+            } else {
+                resource_idx
+            };
             // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX
             let line = sym.line.map(|l| l as i32);
-            (name_idx, file_idx, line)
+            let column = sym.column.map(|c| c as i32);
+            let function_start_line = sym.function_start_line.map(|l| l as i32);
+            let function_start_column = sym.function_start_column.map(|c| c as i32);
+            let address = i32::try_from(sym.offset).unwrap_or(-1);
+            (
+                name_idx,
+                file_idx,
+                resource_idx,
+                line,
+                column,
+                function_start_line,
+                function_start_column,
+                address,
+            )
         } else {
             let name = format!("<0x{:x}>", frame.pc);
             let name_idx = self.strings.intern_str(&name);
             let file_idx = self.strings.intern_str("<unknown>");
-            (name_idx, file_idx, None)
+            (name_idx, file_idx, file_idx, None, None, None, None, -1)
         };
 
         FrameData::Native {
             name_idx,
             file_idx,
+            resource_idx,
             line,
+            column,
+            function_start_line,
+            function_start_column,
+            address,
         }
     }
 
@@ -840,7 +905,7 @@ impl GeckoCollector {
     fn write_frame_table(writer: &mut impl Write, thread: &ThreadData) -> std::io::Result<()> {
         let frame_count = thread.frame_funcs.len();
         write!(writer, r#""frameTable":{{"address":["#)?;
-        write_repeated_i32(writer, -1, frame_count)?;
+        write_i32_array(writer, &thread.frame_addresses)?;
         write!(writer, r#"],"inlineDepth":["#)?;
         write_repeated_u32(writer, 0, frame_count)?;
         write!(writer, r#"],"category":["#)?;
@@ -880,7 +945,7 @@ impl GeckoCollector {
         write!(writer, r#"],"lineNumber":["#)?;
         write_option_i32_array(writer, &thread.func_line_numbers)?;
         write!(writer, r#"],"columnNumber":["#)?;
-        write_null_array(writer, func_count)?;
+        write_option_i32_array(writer, &thread.func_column_numbers)?;
         write!(writer, r#"],"length":{func_count}}},"#)?;
         Ok(())
     }
@@ -950,7 +1015,12 @@ enum FrameData {
     Native {
         name_idx: u32,
         file_idx: u32,
+        resource_idx: u32,
         line: Option<i32>,
+        column: Option<i32>,
+        function_start_line: Option<i32>,
+        function_start_column: Option<i32>,
+        address: i32,
     },
 }
 

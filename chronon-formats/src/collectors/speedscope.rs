@@ -28,8 +28,10 @@ const IO_BUF_CAPACITY: usize = 256 * 1024;
 struct SpeedscopeFrame {
     name: Rc<str>,
     file: Option<Rc<str>>,
+    module: Option<Rc<str>>,
     line: Option<i32>,
     col: Option<i32>,
+    offset: Option<u64>,
 }
 
 /// Pending per-thread run state.
@@ -108,7 +110,7 @@ pub struct SpeedscopeCollector {
     spool_dir: PathBuf,
 
     frames: Vec<SpeedscopeFrame>,
-    frame_cache: FxHashMap<(usize, usize, i32), u32>,
+    frame_cache: FxHashMap<(usize, usize, usize, i32, i32, u64), u32>,
     profiles: FxHashMap<u64, ProfileData>,
 
     sample_interval_us: u64,
@@ -199,8 +201,11 @@ impl SpeedscopeCollector {
     fn get_or_create_python_frame(&mut self, frame: &FrameInfo) -> u32 {
         let key = (
             frame.func_name.as_ptr() as usize,
+            0usize,
             frame.file_name.as_ptr() as usize,
             frame.location.lineno,
+            frame.location.column,
+            u64::MAX,
         );
 
         if let Some(&idx) = self.frame_cache.get(&key) {
@@ -219,12 +224,14 @@ impl SpeedscopeCollector {
         self.frames.push(SpeedscopeFrame {
             name: frame.func_name.clone(),
             file,
+            module: None,
             line: Some(frame.location.lineno),
             col: if frame.location.column >= 0 {
                 Some(frame.location.column)
             } else {
                 None
             },
+            offset: None,
         });
 
         self.frame_cache.insert(key, idx);
@@ -238,8 +245,11 @@ impl SpeedscopeCollector {
             let key = (
                 sym.name.as_ptr() as usize,
                 sym.module.as_ptr() as usize,
+                sym.file.as_ref().map_or(0, |file| file.as_ptr() as usize),
                 // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX
                 sym.line.map_or(-1, |l| l as i32),
+                sym.column.map_or(-1, |c| c as i32),
+                sym.offset,
             );
 
             if let Some(&idx) = self.frame_cache.get(&key) {
@@ -250,21 +260,29 @@ impl SpeedscopeCollector {
             let idx = self.frames.len() as u32;
 
             let basename_start = super::utils::basename_start_index(&sym.module);
-            let basename = &sym.module[basename_start..];
+            let module_basename = &sym.module[basename_start..];
+            let file = if let Some(ref file) = sym.file {
+                let file_basename_start = super::utils::basename_start_index(file);
+                Rc::from(&file[file_basename_start..])
+            } else {
+                Rc::from(module_basename)
+            };
 
             self.frames.push(SpeedscopeFrame {
                 name: sym.name.clone(),
-                file: Some(Rc::from(basename)),
+                file: Some(file),
+                module: Some(Rc::from(module_basename)),
                 // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX
                 line: sym.line.map(|l| l as i32),
-                col: None,
+                col: sym.column.map(|c| c as i32),
+                offset: Some(sym.offset),
             });
 
             self.frame_cache.insert(key, idx);
             idx
         } else {
             // 64-bit platform: u64 fits in usize
-            let key = (frame.pc as usize, 0usize, -1i32);
+            let key = (frame.pc as usize, 0usize, 0usize, -1i32, -1i32, 0);
 
             if let Some(&idx) = self.frame_cache.get(&key) {
                 return idx;
@@ -277,8 +295,10 @@ impl SpeedscopeCollector {
             self.frames.push(SpeedscopeFrame {
                 name: Rc::from(name.as_str()),
                 file: None,
+                module: None,
                 line: None,
                 col: None,
+                offset: None,
             });
 
             self.frame_cache.insert(key, idx);
@@ -351,11 +371,17 @@ impl SpeedscopeCollector {
             if let Some(ref file) = frame.file {
                 write!(writer, r#","file":"{}""#, escape_json_string(file))?;
             }
+            if let Some(ref module) = frame.module {
+                write!(writer, r#","module":"{}""#, escape_json_string(module))?;
+            }
             if let Some(line) = frame.line {
                 write!(writer, r#","line":{line}"#)?;
             }
             if let Some(col) = frame.col {
                 write!(writer, r#","col":{col}"#)?;
+            }
+            if let Some(offset) = frame.offset {
+                write!(writer, r#","offset":{offset}"#)?;
             }
             write!(writer, "}}")?;
         }

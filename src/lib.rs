@@ -315,7 +315,7 @@ pub use chronon_process::CapturedRegs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use chronon_unwind::{
     CapturedWhileStopped, HybridFrame, HybridStack, LiveNativeCapture, NativeConfig, NativeFrame,
-    NativeStack, NativeSymbol, NativeUnwinder, NativeUnwinderStats, ReadyToUnwind,
+    NativeStack, NativeSymbol, NativeUnwinder, NativeUnwinderStats, ReadyToUnwind, SourceLocation,
     SymbolizerWrapper,
 };
 

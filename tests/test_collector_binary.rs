@@ -862,6 +862,46 @@ mod binary_collector {
         }
 
         #[test]
+        fn test_binary_hybrid_native_source_file_and_column_are_preserved() {
+            let (_temp, output_path) = temp_output_path();
+            let mut collector = new_binary_collector(&output_path);
+
+            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_details(
+                NativeFrameDetails {
+                    name: "native_func",
+                    module: "/usr/lib/libnative.so",
+                    file: Some("/work/src/native.c"),
+                    line: Some(42),
+                    column: Some(7),
+                    function_start_line: Some(40),
+                    function_start_column: Some(3),
+                    offset: 0x123,
+                    pc: 0x7fff_1234,
+                },
+            )]);
+            let frame_list = FrameList::from_hybrid(hybrid);
+
+            collector
+                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .unwrap();
+            Box::new(collector)
+                .finish(&output_path)
+                .expect("Failed to finish");
+
+            let reader = ProfileReader::open(&output_path).expect("Failed to open");
+            let mut cursor = reader.samples();
+            let sample = cursor.next().unwrap().unwrap();
+            let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+            let filename = reader
+                .get_string(frame.file_name_idx)
+                .expect("Invalid string");
+
+            assert_eq!(filename, "/work/src/native.c");
+            assert_eq!(frame.lineno, 42);
+            assert_eq!(frame.column, 7);
+        }
+
+        #[test]
         fn test_binary_hybrid_unsymbolized_format() {
             // GIVEN
             let (_temp, output_path) = temp_output_path();

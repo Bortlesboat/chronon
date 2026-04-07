@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::BufWriter;
 
-use super::binary_format::{ProfileWriter, StatusFlags, WriteOptions};
+use super::binary_format::{FramePosition, ProfileWriter, StatusFlags, WriteOptions};
 use chronon_unwind::types::{FrameList, FrameRef};
 
 use super::Collector;
@@ -97,11 +97,17 @@ impl BinaryCollector {
                 ),
                 FrameRef::Native(nf) => {
                     if let Some(ref sym) = nf.symbol {
-                        self.writer.intern_frame(
-                            sym.module.as_ref(),
+                        self.writer.intern_frame_with_position(
+                            sym.file.as_deref().unwrap_or(sym.module.as_ref()),
                             sym.name.as_ref(),
-                            // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX.
-                            sym.line.map_or(-1, |l| l as i32),
+                            FramePosition {
+                                // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX.
+                                lineno: sym.line.map_or(-1, |l| l as i32),
+                                end_lineno: -1,
+                                column: sym.column.map_or(-1, |c| c as i32),
+                                end_column: -1,
+                                opcode: None,
+                            },
                         )
                     } else {
                         self.unknown_pc_scratch.clear();

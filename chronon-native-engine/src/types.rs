@@ -29,11 +29,24 @@ impl NativeFrame {
     }
 }
 
+/// Bundles source-location fields to reduce function argument counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceLocation {
+    pub file: Option<Rc<str>>,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub function_start_line: Option<u32>,
+    pub function_start_column: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeSymbol {
     pub name: Rc<str>,
     pub file: Option<Rc<str>>,
     pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub function_start_line: Option<u32>,
+    pub function_start_column: Option<u32>,
     pub module: Rc<str>,
     pub offset: u64,
     pub is_eval_frame: bool,
@@ -43,8 +56,7 @@ pub struct NativeSymbol {
 impl NativeSymbol {
     pub fn new(
         name: impl Into<Rc<str>>,
-        file: Option<impl Into<Rc<str>>>,
-        line: Option<u32>,
+        source: SourceLocation,
         module: impl Into<Rc<str>>,
         offset: u64,
         is_eval_frame: bool,
@@ -52,8 +64,11 @@ impl NativeSymbol {
     ) -> Self {
         Self {
             name: name.into(),
-            file: file.map(std::convert::Into::into),
-            line,
+            file: source.file,
+            line: source.line,
+            column: source.column,
+            function_start_line: source.function_start_line,
+            function_start_column: source.function_start_column,
             module: module.into(),
             offset,
             is_eval_frame,

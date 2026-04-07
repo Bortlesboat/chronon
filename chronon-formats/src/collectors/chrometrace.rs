@@ -22,11 +22,16 @@ enum FrameKey {
     Python {
         func_ptr: usize,
         file_ptr: usize,
+        line: i32,
+        col: i32,
     },
     NativeSymbol {
         name_ptr: usize,
         module_ptr: usize,
+        file_ptr: usize,
         line: i32,
+        col: i32,
+        offset: u64,
     },
     NativeAddress {
         pc: u64,
@@ -43,8 +48,10 @@ enum FrameKind {
 struct FrameMeta {
     name: Rc<str>,
     file: Option<Rc<str>>,
+    module: Option<Rc<str>>,
     line: Option<i32>,
     col: Option<i32>,
+    offset: Option<u64>,
     kind: FrameKind,
 }
 
@@ -75,6 +82,8 @@ impl FrameInterner {
         let key = FrameKey::Python {
             func_ptr: frame.func_name.as_ptr() as usize,
             file_ptr: frame.file_name.as_ptr() as usize,
+            line: frame.location.lineno,
+            col: frame.location.column,
         };
 
         if let Some(&idx) = self.cache.get(&key) {
@@ -85,8 +94,10 @@ impl FrameInterner {
         self.frames.push(FrameMeta {
             name: frame.func_name.clone(),
             file: Some(frame.file_name.clone()),
+            module: None,
             line: Some(frame.location.lineno),
             col: (frame.location.column >= 0).then_some(frame.location.column),
+            offset: None,
             kind: FrameKind::Python,
         });
         self.cache.insert(key, idx);
@@ -99,23 +110,39 @@ impl FrameInterner {
             let key = FrameKey::NativeSymbol {
                 name_ptr: sym.name.as_ptr() as usize,
                 module_ptr: sym.module.as_ptr() as usize,
+                file_ptr: sym.file.as_ref().map_or(0, |file| file.as_ptr() as usize),
                 line: sym.line.map_or(-1, |line| line as i32),
+                col: sym.column.map_or(-1, |col| col as i32),
+                offset: sym.offset,
             };
             if let Some(&idx) = self.cache.get(&key) {
                 return idx;
             }
 
             let idx = u32::try_from(self.frames.len()).expect("frame interner overflow");
-            let basename_start = basename_start_index(&sym.module);
+            let module_basename_start = basename_start_index(&sym.module);
+            let module = if module_basename_start == 0 {
+                sym.module.clone()
+            } else {
+                Rc::from(&sym.module[module_basename_start..])
+            };
+            let file = if let Some(ref file) = sym.file {
+                let file_basename_start = basename_start_index(file);
+                Some(if file_basename_start == 0 {
+                    file.clone()
+                } else {
+                    Rc::from(&file[file_basename_start..])
+                })
+            } else {
+                Some(Rc::clone(&module))
+            };
             self.frames.push(FrameMeta {
                 name: sym.name.clone(),
-                file: Some(if basename_start == 0 {
-                    sym.module.clone()
-                } else {
-                    Rc::from(&sym.module[basename_start..])
-                }),
+                file,
+                module: Some(module),
                 line: sym.line.map(|line| line as i32),
-                col: None,
+                col: sym.column.map(|col| col as i32),
+                offset: Some(sym.offset),
                 kind: FrameKind::Native,
             });
             self.cache.insert(key, idx);
@@ -130,8 +157,10 @@ impl FrameInterner {
             self.frames.push(FrameMeta {
                 name: Rc::from(format!("<0x{:x}>", frame.pc)),
                 file: None,
+                module: None,
                 line: None,
                 col: None,
+                offset: None,
                 kind: FrameKind::Native,
             });
             self.cache.insert(key, idx);
@@ -148,8 +177,10 @@ impl FrameInterner {
             self.frames.push(FrameMeta {
                 name: Rc::from("<HAS GIL>"),
                 file: None,
+                module: None,
                 line: None,
                 col: None,
+                offset: None,
                 kind: FrameKind::State,
             });
             self.has_gil_frame_idx = Some(idx);
@@ -162,8 +193,10 @@ impl FrameInterner {
             self.frames.push(FrameMeta {
                 name: Rc::from("<WAITING FOR GIL>"),
                 file: None,
+                module: None,
                 line: None,
                 col: None,
+                offset: None,
                 kind: FrameKind::State,
             });
             self.waiting_gil_frame_idx = Some(idx);
@@ -319,6 +352,24 @@ impl TraceWriter {
                 self.writer.write_all(b",")?;
             }
             write!(self.writer, r#""col":{col}"#)?;
+            wrote_arg = true;
+        }
+
+        if let Some(module) = &frame.module {
+            if wrote_arg {
+                self.writer.write_all(b",")?;
+            }
+            write!(self.writer, r#""module":""#)?;
+            write_escaped_json(&mut self.writer, module)?;
+            write!(self.writer, r#"""#)?;
+            wrote_arg = true;
+        }
+
+        if let Some(offset) = frame.offset {
+            if wrote_arg {
+                self.writer.write_all(b",")?;
+            }
+            write!(self.writer, r#""offset":{offset}"#)?;
             wrote_arg = true;
         }
 

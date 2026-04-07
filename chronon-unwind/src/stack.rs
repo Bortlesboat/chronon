@@ -42,8 +42,20 @@ pub struct NativeFrameInfo {
     /// Line number in source file (if debug info available)
     pub line: Option<u32>,
 
+    /// Column number in source file (if debug info available)
+    pub column: Option<u32>,
+
+    /// Line where the containing function starts (if debug info available)
+    pub function_start_line: Option<u32>,
+
+    /// Column where the containing function starts (if debug info available)
+    pub function_start_column: Option<u32>,
+
     /// Module/library name (e.g., "libc.so.6", "libpython3.12.so")
     pub module: Rc<str>,
+
+    /// Module-relative offset of the sampled PC.
+    pub offset: Option<u64>,
 
     /// Program counter address (for unsymbolized frames)
     pub pc: u64,
@@ -59,7 +71,11 @@ impl NativeFrameInfo {
             func_name: func_name.into(),
             file: None,
             line: None,
+            column: None,
+            function_start_line: None,
+            function_start_column: None,
             module: module.into(),
+            offset: None,
             pc,
             should_ignore: false,
         }
@@ -572,10 +588,17 @@ impl From<crate::native::HybridStack> for Stack {
                             .map_or_else(|| format!("<0x{:x}>", nf.pc).into(), |s| s.name.clone()),
                         file: nf.symbol.as_ref().and_then(|s| s.file.clone()),
                         line: nf.symbol.as_ref().and_then(|s| s.line),
+                        column: nf.symbol.as_ref().and_then(|s| s.column),
+                        function_start_line: nf.symbol.as_ref().and_then(|s| s.function_start_line),
+                        function_start_column: nf
+                            .symbol
+                            .as_ref()
+                            .and_then(|s| s.function_start_column),
                         module: nf
                             .symbol
                             .as_ref()
                             .map_or_else(|| "<unknown>".into(), |s| s.module.clone()),
+                        offset: nf.symbol.as_ref().map(|s| s.offset),
                         pc: nf.pc,
                         should_ignore: matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore),
                     };
@@ -926,8 +949,11 @@ mod tests {
             sp: 0,
             symbol: Some(crate::native::NativeSymbol::new(
                 "rust_native_leaf",
-                Some("fixture.rs"),
-                Some(42),
+                crate::native::SourceLocation {
+                    file: Some("fixture.rs".into()),
+                    line: Some(42),
+                    ..Default::default()
+                },
                 "libfixture.so",
                 0,
                 false,

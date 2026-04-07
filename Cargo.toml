@@ -99,6 +99,9 @@ harness = false
 all = { level = "warn", priority = -1 }
 cognitive_complexity = "warn"
 
+[patch.crates-io]
+samply-symbols = { git = "https://github.com/mstange/samply", rev = "d8d3d5e1968c27714ea9671921d86d1e20547a1c" }
+wholesym = { git = "https://github.com/mstange/samply", rev = "d8d3d5e1968c27714ea9671921d86d1e20547a1c" }
 
 [profile.release]
 opt-level = 3

@@ -3,7 +3,7 @@
 //! This module provides address-to-symbol resolution for native stack frames.
 //! It handles caching and batch symbolization.
 
-use crate::{ModuleImageBase, NativeSymbol};
+use crate::{ModuleImageBase, NativeSymbol, SourceLocation};
 
 #[cfg(target_os = "linux")]
 use crate::linux::ModuleInfo as LinuxModuleInfo;
@@ -242,7 +242,7 @@ fn build_symbol_manager_config(
             config = config.redirect_path_for_testing(source.clone(), dest.clone());
         }
         for dir in debug_dirs {
-            config = config.extra_symbols_directory(dir.clone());
+            config = config.extra_symbol_directory(dir.clone());
         }
         #[cfg(feature = "debuginfod")]
         if std::env::var_os("DEBUGINFOD_URLS").is_some() {
@@ -564,8 +564,7 @@ fn module_name_rc(path: &Path) -> Rc<str> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn build_native_symbol(
     name: String,
-    file: Option<Rc<str>>,
-    line: Option<u32>,
+    source: SourceLocation,
     module: &Rc<str>,
     offset: u64,
     is_python_runtime: bool,
@@ -574,8 +573,11 @@ fn build_native_symbol(
     NativeSymbol {
         is_eval_frame: is_eval_frame(&name_str),
         name: name_str,
-        file,
-        line,
+        file: source.file,
+        line: source.line,
+        column: source.column,
+        function_start_line: source.function_start_line,
+        function_start_column: source.function_start_column,
         module: Rc::clone(module),
         offset,
         should_ignore: is_python_runtime,
@@ -585,17 +587,19 @@ fn build_native_symbol(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn build_native_symbols_from_wholesym(
     addr_info: AddressInfo,
+    symbol_map: &WholeSymbolMap,
     module: &Rc<str>,
     module_offset: u64,
     is_python_runtime: bool,
     include_inlines: bool,
 ) -> Vec<NativeSymbol> {
-    let fallback_name = addr_info.symbol.name.clone();
-    let fallback_symbol = move |file: Option<Rc<str>>, line: Option<u32>| {
+    let fallback_name = symbol_map
+        .resolve_symbol_name(addr_info.symbol.name)
+        .into_owned();
+    let fallback_symbol = move |source: SourceLocation| {
         build_native_symbol(
             fallback_name.clone(),
-            file,
-            line,
+            source,
             module,
             module_offset,
             is_python_runtime,
@@ -613,17 +617,24 @@ fn build_native_symbols_from_wholesym(
     let mut push_frame_symbol = |frame: wholesym::FrameDebugInfo| {
         let file = frame
             .file_path
-            .map(|path| Rc::<str>::from(path.display_path()));
+            .map(|path| symbol_map.resolve_source_file_path(path))
+            .map(|path| Rc::<str>::from(path.display_path().into_owned()));
+        let source = SourceLocation {
+            file,
+            line: frame.line_number,
+            column: frame.column_number,
+            function_start_line: frame.function_start_line,
+            function_start_column: frame.function_start_column,
+        };
         let symbol = match frame.function {
             Some(function) => build_native_symbol(
-                function,
-                file,
-                frame.line_number,
+                symbol_map.resolve_function_name(function).into_owned(),
+                source,
                 module,
                 module_offset,
                 is_python_runtime,
             ),
-            None => fallback_symbol(file, frame.line_number),
+            None => fallback_symbol(source),
         };
         symbols.push(symbol);
     };
@@ -640,7 +651,7 @@ fn build_native_symbols_from_wholesym(
     }
 
     if symbols.is_empty() {
-        symbols.push(fallback_symbol(None, None));
+        symbols.push(fallback_symbol(SourceLocation::default()));
     }
     symbols
 }
@@ -878,6 +889,9 @@ impl SymbolizerWrapper {
                         name: name.into(),
                         file: None,
                         line: None,
+                        column: None,
+                        function_start_line: None,
+                        function_start_column: None,
                         module: Rc::clone(&module_rc),
                         offset: relative_addr,
                         is_eval_frame: is_eval,
@@ -908,6 +922,7 @@ impl SymbolizerWrapper {
         let addr_info = self.runtime.block_on(symbol_map.lookup(lookup_address))?;
         Some(build_native_symbols_from_wholesym(
             addr_info,
+            symbol_map,
             module_rc,
             module_offset,
             is_python_runtime,
@@ -1381,8 +1396,7 @@ mod tests {
             0x1234,
             Rc::new(vec![build_native_symbol(
                 "cached".to_string(),
-                None,
-                None,
+                SourceLocation::default(),
                 &module_name_rc(&keep),
                 0,
                 false,

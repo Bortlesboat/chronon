@@ -15,6 +15,17 @@ use super::output::symbols;
 use super::source::SourceProvider;
 use super::PythonVersion;
 
+struct NativeFrameDisplay<'a> {
+    func_name: &'a str,
+    file: Option<&'a str>,
+    module: &'a str,
+    line: Option<u32>,
+    column: Option<u32>,
+    function_start_line: Option<u32>,
+    function_start_column: Option<u32>,
+    offset: Option<u64>,
+}
+
 pub fn format_func_name(name: &str, is_native: bool) -> String {
     if name == "<module>" {
         name.bright_black().italic().to_string()
@@ -224,11 +235,16 @@ impl<'a> FrameFormatter<'a> {
     ) -> String {
         Self::format_native_parts(
             index,
-            frame.func_name.as_ref(),
-            frame.file.as_deref(),
-            frame.module.as_ref(),
-            frame.line,
-            None,
+            NativeFrameDisplay {
+                func_name: frame.func_name.as_ref(),
+                file: frame.file.as_deref(),
+                module: frame.module.as_ref(),
+                line: frame.line,
+                column: frame.column,
+                function_start_line: frame.function_start_line,
+                function_start_column: frame.function_start_column,
+                offset: frame.offset,
+            },
             is_last,
         )
     }
@@ -239,45 +255,66 @@ impl<'a> FrameFormatter<'a> {
             || Cow::Owned(format!("<0x{:x}>", frame.pc)),
             |sym| Cow::Borrowed(sym.name.as_ref()),
         );
-        let module = frame
-            .symbol
-            .as_ref()
-            .map_or("<unknown>", |sym| sym.module.as_ref());
-        let file = frame.symbol.as_ref().and_then(|sym| sym.file.as_deref());
-        let line = frame.symbol.as_ref().and_then(|sym| sym.line);
-        let offset = frame.symbol.as_ref().map(|sym| sym.offset);
 
         Self::format_native_parts(
             index,
-            func_name.as_ref(),
-            file,
-            module,
-            line,
-            offset,
+            NativeFrameDisplay {
+                func_name: func_name.as_ref(),
+                file: frame.symbol.as_ref().and_then(|sym| sym.file.as_deref()),
+                module: frame
+                    .symbol
+                    .as_ref()
+                    .map_or("<unknown>", |sym| sym.module.as_ref()),
+                line: frame.symbol.as_ref().and_then(|sym| sym.line),
+                column: frame.symbol.as_ref().and_then(|sym| sym.column),
+                function_start_line: frame
+                    .symbol
+                    .as_ref()
+                    .and_then(|sym| sym.function_start_line),
+                function_start_column: frame
+                    .symbol
+                    .as_ref()
+                    .and_then(|sym| sym.function_start_column),
+                offset: frame.symbol.as_ref().map(|sym| sym.offset),
+            },
             is_last,
         )
     }
 
-    fn format_native_parts(
-        index: usize,
-        func_name: &str,
-        file: Option<&str>,
-        module: &str,
-        line: Option<u32>,
-        offset: Option<u64>,
-        is_last: bool,
-    ) -> String {
+    fn format_native_parts(index: usize, parts: NativeFrameDisplay<'_>, is_last: bool) -> String {
+        let NativeFrameDisplay {
+            func_name,
+            file,
+            module,
+            line,
+            column,
+            function_start_line,
+            function_start_column,
+            offset,
+        } = parts;
         let connector = frame_connector(is_last);
         let index_display = format!("{index:>3}").bright_black();
         let func_display = format_func_name(func_name, true);
         let source_display = if let Some(file) = file {
             let file_display = format_file_path(file, false);
-            match line {
-                Some(line) => format!(" ({file_display}:{})", line.to_string().green()),
-                None => format!(" ({file_display})"),
+            match (line, column) {
+                (Some(line), Some(column)) => format!(
+                    " ({file_display}:{}:{})",
+                    line.to_string().green(),
+                    column.to_string().bright_black()
+                ),
+                (Some(line), None) => format!(" ({file_display}:{})", line.to_string().green()),
+                (None, _) => format!(" ({file_display})"),
             }
         } else {
             String::new()
+        };
+        let function_start_display = match (function_start_line, function_start_column) {
+            (Some(line), Some(column)) => format!(" [start {line}:{column}]")
+                .bright_black()
+                .to_string(),
+            (Some(line), None) => format!(" [start {line}]").bright_black().to_string(),
+            _ => String::new(),
         };
         let module_display = match offset {
             Some(offset) => format!(" [{module} +0x{offset:x}]")
@@ -287,11 +324,12 @@ impl<'a> FrameFormatter<'a> {
         };
 
         format!(
-            "      {} {} {}{}{}",
+            "      {} {} {}{}{}{}",
             connector.bright_black(),
             index_display,
             func_display,
             source_display,
+            function_start_display,
             module_display
         )
     }
@@ -306,7 +344,7 @@ impl Default for FrameFormatter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon::{LocationInfo, NativeSymbol};
+    use chronon::{LocationInfo, NativeSymbol, SourceLocation};
 
     fn make_native_frame(is_python_runtime: bool, should_ignore: Option<bool>) -> NativeFrame {
         NativeFrame {
@@ -315,8 +353,10 @@ mod tests {
             symbol: should_ignore.map(|should_ignore| {
                 NativeSymbol::new(
                     "test_symbol",
-                    Option::<&str>::None,
-                    Some(42),
+                    SourceLocation {
+                        line: Some(42),
+                        ..Default::default()
+                    },
                     "libtest.dylib",
                     0x10,
                     false,
@@ -377,5 +417,34 @@ mod tests {
             &FrameRef::Python(&python),
             false,
         ));
+    }
+
+    #[test]
+    fn formats_native_frame_ref_with_column_start_and_offset() {
+        colored::control::set_override(false);
+
+        let frame = NativeFrame {
+            pc: 0x1234,
+            sp: 0,
+            symbol: Some(NativeSymbol {
+                name: "native_func".into(),
+                file: Some("src/native.c".into()),
+                line: Some(42),
+                column: Some(7),
+                function_start_line: Some(40),
+                function_start_column: Some(3),
+                module: "libnative.so".into(),
+                offset: 0x123,
+                is_eval_frame: false,
+                should_ignore: false,
+            }),
+            is_python_runtime: false,
+        };
+
+        let rendered = FrameFormatter::new().format_frame_ref(0, &FrameRef::Native(&frame), true);
+
+        assert!(rendered.contains("src/native.c:42:7"));
+        assert!(rendered.contains("[start 40:3]"));
+        assert!(rendered.contains("[libnative.so +0x123]"));
     }
 }

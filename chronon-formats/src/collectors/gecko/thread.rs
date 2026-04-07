@@ -4,6 +4,20 @@ use rustc_hash::FxHashMap;
 
 use super::{FrameData, CATEGORY_NATIVE, CATEGORY_PYTHON, RESOURCE_TYPE_LIBRARY};
 
+type FuncCacheKey = (u32, u32, u32, Option<i32>, Option<i32>, bool);
+
+pub struct GeckoFrameArgs {
+    pub name_idx: u32,
+    pub file_idx: u32,
+    pub resource_name_idx: u32,
+    pub line: Option<i32>,
+    pub column: Option<i32>,
+    pub func_line: Option<i32>,
+    pub func_column: Option<i32>,
+    pub address: i32,
+    pub is_python: bool,
+}
+
 #[derive(Clone)]
 pub enum MarkerData {
     StateTransition {
@@ -24,6 +38,7 @@ pub struct ThreadData {
     pub stack_categories: Vec<u32>,
 
     pub frame_funcs: Vec<u32>,
+    pub frame_addresses: Vec<i32>,
     pub frame_lines: Vec<Option<i32>>,
     pub frame_columns: Vec<Option<i32>>,
     pub frame_categories: Vec<u32>,
@@ -33,6 +48,7 @@ pub struct ThreadData {
     pub func_resources: Vec<Option<u32>>,
     pub func_filenames: Vec<Option<u32>>,
     pub func_line_numbers: Vec<Option<i32>>,
+    pub func_column_numbers: Vec<Option<i32>>,
 
     pub resource_names: Vec<u32>,
     pub resource_types: Vec<u32>,
@@ -45,8 +61,8 @@ pub struct ThreadData {
     pub marker_data: Vec<MarkerData>,
 
     stack_cache: FxHashMap<(u32, Option<u32>), u32>,
-    frame_cache: FxHashMap<(u32, Option<i32>, Option<i32>), u32>,
-    func_cache: FxHashMap<(u32, u32), u32>,
+    frame_cache: FxHashMap<(u32, i32, Option<i32>, Option<i32>), u32>,
+    func_cache: FxHashMap<FuncCacheKey, u32>,
     resource_cache: FxHashMap<u32, u32>,
     last_stack_idx: Option<u32>,
     last_stack_hash: u64,
@@ -65,6 +81,7 @@ impl ThreadData {
             stack_prefixes: Vec::with_capacity(256),
             stack_categories: Vec::with_capacity(256),
             frame_funcs: Vec::with_capacity(128),
+            frame_addresses: Vec::with_capacity(128),
             frame_lines: Vec::with_capacity(128),
             frame_columns: Vec::with_capacity(128),
             frame_categories: Vec::with_capacity(128),
@@ -73,6 +90,7 @@ impl ThreadData {
             func_resources: Vec::with_capacity(64),
             func_filenames: Vec::with_capacity(64),
             func_line_numbers: Vec::with_capacity(64),
+            func_column_numbers: Vec::with_capacity(64),
             resource_names: Vec::with_capacity(32),
             resource_types: Vec::with_capacity(32),
             marker_names: Vec::with_capacity(64),
@@ -130,22 +148,32 @@ impl ThreadData {
         self.marker_data.push(data);
     }
 
-    pub fn add_frame(
-        &mut self,
-        name_idx: u32,
-        file_idx: u32,
-        line: Option<i32>,
-        column: Option<i32>,
-        is_python: bool,
-        prefix: Option<u32>,
-    ) -> u32 {
+    pub fn add_frame(&mut self, args: GeckoFrameArgs, prefix: Option<u32>) -> u32 {
+        let GeckoFrameArgs {
+            name_idx,
+            file_idx,
+            resource_name_idx,
+            line,
+            column,
+            func_line,
+            func_column,
+            address,
+            is_python,
+        } = args;
         let category = if is_python {
             CATEGORY_PYTHON
         } else {
             CATEGORY_NATIVE
         };
 
-        let func_key = (name_idx, file_idx);
+        let func_key = (
+            name_idx,
+            file_idx,
+            resource_name_idx,
+            func_line,
+            func_column,
+            is_python,
+        );
         let func_idx = if let Some(&idx) = self.func_cache.get(&func_key) {
             idx
         } else {
@@ -154,16 +182,17 @@ impl ThreadData {
             self.func_names.push(name_idx);
             self.func_is_js.push(is_python);
             self.func_filenames.push(Some(file_idx));
-            self.func_line_numbers.push(line);
+            self.func_line_numbers.push(func_line);
+            self.func_column_numbers.push(func_column);
 
-            let resource_idx = if let Some(&res_idx) = self.resource_cache.get(&file_idx) {
+            let resource_idx = if let Some(&res_idx) = self.resource_cache.get(&resource_name_idx) {
                 res_idx
             } else {
                 // Array index won't exceed u32::MAX
                 let res_idx = self.resource_names.len() as u32;
-                self.resource_names.push(file_idx);
+                self.resource_names.push(resource_name_idx);
                 self.resource_types.push(RESOURCE_TYPE_LIBRARY);
-                self.resource_cache.insert(file_idx, res_idx);
+                self.resource_cache.insert(resource_name_idx, res_idx);
                 res_idx
             };
             self.func_resources.push(Some(resource_idx));
@@ -172,13 +201,14 @@ impl ThreadData {
             idx
         };
 
-        let frame_key = (func_idx, line, column);
+        let frame_key = (func_idx, address, line, column);
         let frame_idx = if let Some(&idx) = self.frame_cache.get(&frame_key) {
             idx
         } else {
             // Array index won't exceed u32::MAX
             let idx = self.frame_funcs.len() as u32;
             self.frame_funcs.push(func_idx);
+            self.frame_addresses.push(address);
             self.frame_lines.push(line);
             self.frame_columns.push(column);
             self.frame_categories.push(category);
@@ -219,7 +249,12 @@ mod tests {
             FrameData::Native {
                 name_idx: 3,
                 file_idx: 4,
+                resource_idx: 0,
                 line: Some(20),
+                column: None,
+                function_start_line: None,
+                function_start_column: None,
+                address: 0,
             },
         ];
 

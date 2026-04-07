@@ -76,7 +76,44 @@ pub fn make_hybrid_native_frame_with_symbol(
             module: Rc::from(module),
             file: None,
             line,
+            column: None,
+            function_start_line: None,
+            function_start_column: None,
             offset: 0,
+            is_eval_frame: false,
+            should_ignore: false,
+        }),
+        is_python_runtime: false,
+    })
+}
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub struct NativeFrameDetails<'a> {
+    pub name: &'a str,
+    pub module: &'a str,
+    pub file: Option<&'a str>,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub function_start_line: Option<u32>,
+    pub function_start_column: Option<u32>,
+    pub offset: u64,
+    pub pc: u64,
+}
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub fn make_hybrid_native_frame_with_details(details: NativeFrameDetails<'_>) -> HybridFrame {
+    HybridFrame::Native(NativeFrame {
+        pc: details.pc,
+        sp: 0,
+        symbol: Some(NativeSymbol {
+            name: Rc::from(details.name),
+            module: Rc::from(details.module),
+            file: details.file.map(Rc::from),
+            line: details.line,
+            column: details.column,
+            function_start_line: details.function_start_line,
+            function_start_column: details.function_start_column,
+            offset: details.offset,
             is_eval_frame: false,
             should_ignore: false,
         }),

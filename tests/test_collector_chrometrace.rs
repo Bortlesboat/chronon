@@ -488,6 +488,9 @@ mod chrometrace_collector {
                     module: Rc::from("libpython.so"),
                     file: None,
                     line: Some(100),
+                    column: None,
+                    function_start_line: None,
+                    function_start_column: None,
                     offset: 0,
                     is_eval_frame: false,
                     should_ignore: true,
@@ -524,5 +527,48 @@ mod chrometrace_collector {
 
         assert!(has_python, "Should include the Python frame");
         assert!(!has_runtime, "Should filter out the runtime native frame");
+    }
+
+    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn test_chrometrace_native_metadata_includes_source_column_module_and_offset() {
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_details(
+            NativeFrameDetails {
+                name: "native_func",
+                module: "/usr/lib/libnative.so",
+                file: Some("/work/src/native.c"),
+                line: Some(42),
+                column: Some(7),
+                function_start_line: Some(40),
+                function_start_column: Some(3),
+                offset: 0x123,
+                pc: 0x7fff_1234,
+            },
+        )]);
+        let frame_list = FrameList::from_hybrid(hybrid);
+
+        collector
+            .collect(1, 1_000_000, &frame_list, ThreadStatus::ON_CPU)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+        let event = events
+            .iter()
+            .find(|event| {
+                event["ph"].as_str() == Some("B") && event["name"].as_str() == Some("native_func")
+            })
+            .expect("native begin event");
+
+        assert_eq!(event["args"]["file"].as_str(), Some("native.c"));
+        assert_eq!(event["args"]["line"].as_i64(), Some(42));
+        assert_eq!(event["args"]["col"].as_i64(), Some(7));
+        assert_eq!(event["args"]["module"].as_str(), Some("libnative.so"));
+        assert_eq!(event["args"]["offset"].as_u64(), Some(0x123));
     }
 }
