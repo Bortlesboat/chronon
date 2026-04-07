@@ -62,6 +62,21 @@ pub enum InitializedAnyUnwinder {
     NativeOnly(NativeOnlyUnwinder),
 }
 
+impl InitializedAnyUnwinder {
+    #[must_use]
+    pub(crate) fn allows_exec_transitions(&self) -> bool {
+        #[cfg(feature = "native")]
+        {
+            matches!(self, InitializedAnyUnwinder::NativeOnly(_))
+        }
+
+        #[cfg(not(feature = "native"))]
+        {
+            false
+        }
+    }
+}
+
 impl AnyUnwinder {
     pub fn create(pid: i32, config: UnwinderConfig) -> Result<Self> {
         if config.native_enabled() {

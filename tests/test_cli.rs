@@ -111,6 +111,18 @@ fn assert_svg_has_python_frames(path: &str) {
     );
 }
 
+fn assert_file_contains(path: impl AsRef<std::path::Path>, expected: &str, context: &str) {
+    let path = path.as_ref();
+    let content = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("Failed to read '{}': {e}", path.display()));
+    assert!(
+        content.contains(expected),
+        "{context}: expected '{expected}' in '{}'. Preview: {}",
+        path.display(),
+        &content[..content.len().min(500)]
+    );
+}
+
 fn socket_ready_profiled_sleep_script(port: u16, sleep_secs: u64) -> String {
     format!(
         r"
@@ -623,7 +635,7 @@ mod run_error_cases {
 
     #[test]
     #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
-    fn test_run_non_python_pid_falls_back_to_native() {
+    fn test_run_non_python_pid_with_native_requires_python_process() {
         let (child, _temp_dir) = spawn_native_sleeper();
         let pid = child.id();
         let _guard = scopeguard::guard(child, |mut c| {
@@ -645,11 +657,14 @@ mod run_error_cases {
             &output_path,
         ]);
 
-        assert_chronon_success(&output, "Native fallback for non-Python process");
+        assert!(
+            !output.status.success(),
+            "Hybrid native attach should fail for a non-Python process"
+        );
         assert_output_contains_any(
             &output,
-            &["native", "not a python", "falling back"],
-            "Should warn about native fallback",
+            &["--native-only", "python process", "native-only"],
+            "Should explain that --native-only is required for a native process",
         );
     }
 
@@ -1452,6 +1467,27 @@ mod run_spawn_process {
         stream
     }
 
+    fn parse_ready_pid(response: &[u8]) -> i32 {
+        let response = String::from_utf8_lossy(response);
+        response
+            .lines()
+            .find(|line| line.starts_with("ready:"))
+            .and_then(|line| line.strip_prefix("ready:"))
+            .map(str::trim)
+            .and_then(|pid| pid.parse::<i32>().ok())
+            .unwrap_or_else(|| panic!("Failed to parse ready pid from response: {response:?}"))
+    }
+
+    fn wait_for_ready_pid_or_panic(
+        listener: &TcpListener,
+        connect_context: &str,
+        ready_context: &str,
+    ) -> i32 {
+        let mut stream = accept_with_timeout(listener).expect(connect_context);
+        let response = wait_for_signal(&mut stream, b"\n").expect(ready_context);
+        parse_ready_pid(&response)
+    }
+
     #[cfg(unix)]
     fn wait_for_snapshot_with_function(
         stream: &mut std::os::unix::net::UnixStream,
@@ -1736,6 +1772,94 @@ mod run_spawn_process {
         );
     }
 
+    fn assert_subprocess_wrapper_exec_chain_with_delay(delay_secs: &str, context: &str) {
+        let Some(shell) = require_executable("sh", context) else {
+            return;
+        };
+
+        let python = common::python_path();
+        let python_escaped = escape_single_quoted_literal(&python);
+        let shell_escaped = escape_single_quoted_literal(&shell.to_string_lossy());
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let output_path = temp_dir.path().join("profile.svg");
+        let wrapper_path = temp_dir.path().join("wrapper.sh");
+        let root_script_path = temp_dir.path().join("root_script.py");
+        let child_script_path = temp_dir.path().join("child_script.py");
+        let wrapper_escaped = escape_single_quoted_literal(&wrapper_path.to_string_lossy());
+        let child_script_escaped =
+            escape_single_quoted_literal(&child_script_path.to_string_lossy());
+
+        std::fs::write(
+            &child_script_path,
+            r"
+import time
+
+def profiled_sleep():
+    time.sleep(30)
+
+profiled_sleep()
+",
+        )
+        .expect("Failed to write subprocess child script");
+
+        let wrapper = format!(
+            "#!/bin/sh\n\
+             PYTHON_BIN=\"$1\"\n\
+             SCRIPT_PATH=\"$2\"\n\
+             sleep {delay_secs}\n\
+             exec \"$PYTHON_BIN\" \"$SCRIPT_PATH\"\n",
+        );
+        write_script(&wrapper_path, &wrapper);
+
+        let root_script = format!(
+            "import socket, subprocess, time\n\
+             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
+             sock.connect(('127.0.0.1', {port}))\n\
+             child = subprocess.Popen(\n\
+                 ['{shell_escaped}', '{wrapper_escaped}', '{python_escaped}', '{child_script_escaped}'],\n\
+                 stdout=subprocess.DEVNULL,\n\
+                 stderr=subprocess.DEVNULL,\n\
+             )\n\
+             sock.sendall(f'ready:{{child.pid}}\\n'.encode())\n\
+             time.sleep(30)\n"
+        );
+        std::fs::write(&root_script_path, root_script).expect("Failed to write root script");
+
+        let output_path_str = output_path.to_string_lossy().to_string();
+        let start = std::time::Instant::now();
+        let child = spawn_chronon_run_with_options(
+            &["--subprocesses"],
+            &output_path_str,
+            "3",
+            &[&python, root_script_path.to_str().unwrap()],
+        );
+        let wrapper_pid = wait_for_ready_pid_or_panic(
+            &listener,
+            "Wrapper parent process did not connect",
+            "Wrapper parent process did not send ready pid",
+        );
+
+        let output = child
+            .wait_with_output()
+            .expect("Failed to wait for chronon");
+        let elapsed = start.elapsed();
+
+        assert_chronon_success(&output, context);
+        assert_profile_elapsed(&output, elapsed, context);
+        assert_svg_output(&output_path_str);
+
+        let subprocess_output =
+            chronon::children::subprocess_output_path(&output_path_str, wrapper_pid);
+        assert_svg_output(&subprocess_output);
+        assert_svg_has_python_frames(&subprocess_output);
+        super::assert_file_contains(
+            &subprocess_output,
+            PROFILED_FUNC_NAME,
+            "subprocess profile should contain Python child function",
+        );
+    }
+
     #[test]
     fn test_run_spawn_python_script() {
         // GIVEN
@@ -1811,6 +1935,14 @@ mod run_spawn_process {
         assert_spawn_trampoline_exec_chain_with_options(
             &["-f", "binary", "--native"],
             "Spawn Python via native trampoline exec chain",
+        );
+    }
+
+    #[test]
+    fn test_run_subprocesses_tracks_shell_wrapper_exec_chain_within_grace() {
+        assert_subprocess_wrapper_exec_chain_with_delay(
+            "0.8",
+            "Track shell wrapper subprocess that execs Python within grace window",
         );
     }
 

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use colored::Colorize;
 
@@ -20,6 +20,84 @@ use chronon::children::{self, ChildProcessMonitor};
 
 const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CHILD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const PYTHON_GRACE_WINDOW_MULTIPLIER: u64 = 3;
+const PYTHON_GRACE_WINDOW_FLOOR_MS: u64 = 1_500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingPythonSubprocess {
+    pid: i32,
+    first_seen_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct PendingPythonSubprocesses {
+    subprocesses: Vec<PendingPythonSubprocess>,
+}
+
+impl PendingPythonSubprocesses {
+    fn observe(&mut self, pid: i32, now: Instant) {
+        if self.subprocesses.iter().any(|pending| pending.pid == pid) {
+            return;
+        }
+
+        self.subprocesses.push(PendingPythonSubprocess {
+            pid,
+            first_seen_at: now,
+        });
+    }
+
+    fn take_ready(
+        &mut self,
+        now: Instant,
+        grace_timeout: Duration,
+        mut pid_exists: impl FnMut(i32) -> bool,
+        mut is_python_process: impl FnMut(i32) -> bool,
+    ) -> Vec<i32> {
+        let mut ready = Vec::new();
+
+        self.subprocesses.retain(|pending| {
+            if !pid_exists(pending.pid) {
+                tracing::debug!(
+                    target: "chronon::subprocess",
+                    child_pid = pending.pid,
+                    "dropping disappeared subprocess before Python readiness"
+                );
+                return false;
+            }
+
+            if is_python_process(pending.pid) {
+                tracing::debug!(
+                    target: "chronon::subprocess",
+                    child_pid = pending.pid,
+                    elapsed_ms = now.saturating_duration_since(pending.first_seen_at).as_millis(),
+                    "subprocess became Python within grace window"
+                );
+                ready.push(pending.pid);
+                return false;
+            }
+
+            if now.saturating_duration_since(pending.first_seen_at) >= grace_timeout {
+                tracing::debug!(
+                    target: "chronon::subprocess",
+                    child_pid = pending.pid,
+                    grace_ms = grace_timeout.as_millis(),
+                    "skipping subprocess that never became Python within grace window"
+                );
+                return false;
+            }
+
+            true
+        });
+
+        ready
+    }
+}
+
+fn python_readiness_grace_window_ms(startup_timeout_ms: u64) -> u64 {
+    startup_timeout_ms
+        .saturating_mul(PYTHON_GRACE_WINDOW_MULTIPLIER)
+        .max(PYTHON_GRACE_WINDOW_FLOOR_MS)
+}
 
 /// Configuration for subprocess tracking, mirroring the parent's CLI flags.
 pub struct SubprocessConfig {
@@ -46,6 +124,12 @@ pub struct SubprocessConfig {
 /// Spawn a `chronon run --pid <child_pid> --subprocesses …` process.
 fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Option<Child> {
     let output = children::subprocess_output_path(&config.output, child_pid);
+    tracing::debug!(
+        target: "chronon::subprocess",
+        child_pid,
+        output = %output,
+        "starting subprocess profiler"
+    );
     eprintln!(
         "{} Tracking subprocess {} {} {}",
         symbols::BULLET.magenta(),
@@ -122,25 +206,42 @@ pub fn spawn_tracker(
     config: SubprocessConfig,
 ) -> std::io::Result<JoinHandle<Vec<(i32, Child)>>> {
     let poll_interval = Duration::from_millis(config.poll_interval_ms);
+    let subprocess_startup_timeout =
+        Duration::from_millis(python_readiness_grace_window_ms(config.startup_timeout_ms));
     let mut monitor = ChildProcessMonitor::new(root_pid, poll_interval);
 
     std::thread::Builder::new()
         .name(format!("subprocess-tracker-{root_pid}"))
         .spawn(move || {
             let mut chronon_children: Vec<(i32, Child)> = Vec::new();
+            let mut pending_python = PendingPythonSubprocesses::default();
 
             while running.load(Ordering::SeqCst) {
+                let now = Instant::now();
                 let new_pids = monitor.poll();
                 for child_pid in new_pids {
-                    if !config.capture.native_only && !chronon::is_python_process(child_pid) {
-                        tracing::debug!(
-                            "Skipping non-Python subprocess {} of {}",
-                            child_pid,
-                            root_pid
-                        );
+                    if config.capture.native_only {
+                        if let Some(child) = spawn_profiler(child_pid, &config) {
+                            chronon_children.push((child_pid, child));
+                        }
                         continue;
                     }
 
+                    tracing::debug!(
+                        target: "chronon::subprocess",
+                        child_pid,
+                        root_pid,
+                        "tracking subprocess for Python readiness"
+                    );
+                    pending_python.observe(child_pid, now);
+                }
+
+                for child_pid in pending_python.take_ready(
+                    now,
+                    subprocess_startup_timeout,
+                    chronon_process::state::process_exists,
+                    chronon::is_python_process,
+                ) {
                     if let Some(child) = spawn_profiler(child_pid, &config) {
                         chronon_children.push((child_pid, child));
                     }
@@ -181,6 +282,7 @@ pub fn wait_for_children(children: Vec<(i32, Child)>) {
     fn send_sigint(child: &Child, target_pid: i32) {
         let Some(chronon_pid) = child_pid_i32(child) else {
             tracing::debug!(
+                target: "chronon::subprocess",
                 "Skipping SIGINT for profiler of target pid {}: child pid out of range",
                 target_pid
             );
@@ -189,6 +291,7 @@ pub fn wait_for_children(children: Vec<(i32, Child)>) {
 
         if let Err(err) = chronon_process::state::interrupt_process(chronon_pid) {
             tracing::debug!(
+                target: "chronon::subprocess",
                 "Failed to send SIGINT to subprocess profiler {} for target pid {}: {}",
                 chronon_pid,
                 target_pid,
@@ -211,6 +314,7 @@ pub fn wait_for_children(children: Vec<(i32, Child)>) {
         pending.retain_mut(|profiler| match profiler.child.try_wait() {
             Ok(Some(status)) => {
                 tracing::debug!(
+                    target: "chronon::subprocess",
                     "Subprocess profiler for pid {} exited with {}",
                     profiler.target_pid,
                     status
@@ -220,6 +324,7 @@ pub fn wait_for_children(children: Vec<(i32, Child)>) {
             Ok(None) => true,
             Err(error) => {
                 tracing::debug!(
+                    target: "chronon::subprocess",
                     "Error waiting for subprocess profiler (pid {}): {}",
                     profiler.target_pid,
                     error
@@ -241,5 +346,80 @@ pub fn wait_for_children(children: Vec<(i32, Child)>) {
         );
         let _ = profiler.child.kill();
         let _ = profiler.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_python_subprocess_becomes_ready_once() {
+        let now = Instant::now();
+        let mut pending = PendingPythonSubprocesses::default();
+        pending.observe(42, now);
+
+        let ready = pending.take_ready(
+            now + Duration::from_millis(500),
+            Duration::from_millis(1_500),
+            |_pid| true,
+            |pid| pid == 42,
+        );
+        assert_eq!(ready, vec![42]);
+
+        let second = pending.take_ready(
+            now + Duration::from_millis(600),
+            Duration::from_millis(1_500),
+            |_pid| true,
+            |_pid| true,
+        );
+        assert!(
+            second.is_empty(),
+            "ready subprocess should not be returned twice"
+        );
+    }
+
+    #[test]
+    fn pending_python_subprocess_drops_when_process_exits() {
+        let now = Instant::now();
+        let mut pending = PendingPythonSubprocesses::default();
+        pending.observe(7, now);
+
+        let ready = pending.take_ready(
+            now + Duration::from_millis(250),
+            Duration::from_millis(1_500),
+            |_pid| false,
+            |_pid| false,
+        );
+
+        assert!(ready.is_empty());
+        assert!(pending.subprocesses.is_empty());
+    }
+
+    #[test]
+    fn pending_python_subprocess_times_out_after_grace_window() {
+        let now = Instant::now();
+        let mut pending = PendingPythonSubprocesses::default();
+        pending.observe(9, now);
+
+        let ready = pending.take_ready(
+            now + Duration::from_millis(1_500),
+            Duration::from_millis(1_500),
+            |_pid| true,
+            |_pid| false,
+        );
+
+        assert!(ready.is_empty());
+        assert!(pending.subprocesses.is_empty());
+    }
+
+    #[test]
+    fn python_readiness_grace_window_respects_floor() {
+        assert_eq!(
+            python_readiness_grace_window_ms(500),
+            PYTHON_GRACE_WINDOW_FLOOR_MS
+        );
+        assert_eq!(python_readiness_grace_window_ms(1_000), 3_000);
+        assert_eq!(python_readiness_grace_window_ms(2_500), 7_500);
     }
 }

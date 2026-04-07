@@ -130,11 +130,16 @@ pub(super) fn shutdown_profiled_child(child: &mut Child) {
     }
 
     if let Err(err) = child.kill() {
-        tracing::debug!(error = %err, "failed to kill profiled child");
+        tracing::debug!(
+            target: "chronon::session",
+            error = %err,
+            "failed to kill profiled child"
+        );
     }
     if !wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT) {
         let pid = child.id() as i32;
         tracing::warn!(
+            target: "chronon::session",
             pid,
             "profiled child did not exit promptly after forced kill"
         );
@@ -196,6 +201,7 @@ pub(super) fn ensure_exception_detection_supported(
 /// a process-existence syscall on every iteration.
 pub(super) struct ProcessWatch {
     pid: i32,
+    allow_exec_transitions: bool,
     last_exit_probe: Option<Instant>,
     last_exec_probe: Option<Instant>,
     initial_process_image: Option<ProcessImageIdentity>,
@@ -204,9 +210,10 @@ pub(super) struct ProcessWatch {
 
 impl ProcessWatch {
     /// Create a new watcher, capturing the process's current image identity.
-    pub(super) fn new(pid: i32) -> Self {
+    pub(super) fn new(pid: i32, allow_exec_transitions: bool) -> Self {
         Self {
             pid,
+            allow_exec_transitions,
             last_exit_probe: None,
             last_exec_probe: None,
             initial_process_image: process_image_identity(pid),
@@ -228,6 +235,17 @@ impl ProcessWatch {
         if let Some(current) = process_image_identity(self.pid) {
             if let Some(initial) = self.initial_process_image.as_ref() {
                 if process_image_changed(initial, &current) {
+                    if self.allow_exec_transitions {
+                        tracing::debug!(
+                            target: "chronon::session",
+                            pid = self.pid,
+                            previous_image = %initial,
+                            current_image = %current,
+                            "continuing after exec transition in native-only profiling session"
+                        );
+                        self.initial_process_image = Some(current);
+                        return Ok(());
+                    }
                     return Err(format!(
                         "Target process {} changed process image during profiling (exec): '{}' -> '{}'",
                         self.pid, initial, current
@@ -244,8 +262,13 @@ impl ProcessWatch {
             return Ok(());
         }
 
+        if !process_exists(self.pid) {
+            return Ok(());
+        }
+
         if !self.logged_process_image_unavailable {
             tracing::debug!(
+                target: "chronon::session",
                 "exec detection unavailable for pid {} (process image unreadable); continuing without exec transition checks",
                 self.pid
             );
@@ -269,6 +292,7 @@ impl ProcessWatch {
             let looks_like_exit = error_needs_exit_confirmation(error);
             if looks_like_exit && self.confirm_process_exit() {
                 tracing::debug!(
+                    target: "chronon::session",
                     "sample_loop exit: confirmed process gone after sampler error (pid={}): {}",
                     self.pid,
                     error
@@ -287,6 +311,7 @@ impl ProcessWatch {
             *error_count += 1;
         } else if thread_count == 0 && self.confirm_process_exit() {
             tracing::debug!(
+                target: "chronon::session",
                 "sample_loop exit: confirmed process gone after empty iteration (pid={})",
                 self.pid
             );
@@ -295,6 +320,7 @@ impl ProcessWatch {
 
         if self.confirm_process_exit() {
             tracing::debug!(
+                target: "chronon::session",
                 "sample_loop exit: periodic probe confirmed process gone (pid={})",
                 self.pid
             );
@@ -336,7 +362,11 @@ fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
             }
             Ok(None) => return false,
             Err(err) => {
-                tracing::debug!(error = %err, "child try_wait failed during shutdown");
+                tracing::debug!(
+                    target: "chronon::session",
+                    error = %err,
+                    "child try_wait failed during shutdown"
+                );
                 return false;
             }
         }
@@ -352,7 +382,11 @@ fn reap_child(child: &mut Child) {
     {
         let pid = child.id() as i32;
         if !chronon_suspend::reap_process(pid, Duration::from_secs(5)) {
-            tracing::warn!(pid, "timed out or failed while reaping profiled child");
+            tracing::warn!(
+                target: "chronon::session",
+                pid,
+                "timed out or failed while reaping profiled child"
+            );
         }
     }
 

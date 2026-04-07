@@ -124,6 +124,7 @@ fn bootstrap_spawn_target(
     config: &RunConfig,
 ) -> BootstrappedTarget {
     tracing::debug!(
+        target: "chronon::startup::spawn",
         executable = request.executable,
         args = ?request.args,
         target_rate,
@@ -163,6 +164,7 @@ fn bootstrap_spawn_target(
     });
     let pid = child.id() as i32;
     tracing::debug!(
+        target: "chronon::startup::spawn",
         pid,
         executable = request.executable,
         "spawned target process"
@@ -176,14 +178,23 @@ fn bootstrap_spawn_target(
 
     let mode = get_profiling_mode(&config.format, &config.opts);
     let unwinder_config = create_unwinder_config(mode, &config.opts);
-    tracing::debug!(pid, mode = ?mode, "spawn profiling mode resolved");
+    tracing::debug!(
+        target: "chronon::startup::spawn",
+        pid,
+        mode = ?mode,
+        "spawn profiling mode resolved"
+    );
 
     let uninit_unwinder = if config.opts.capture.native_only {
         #[cfg(feature = "native")]
         {
             std::thread::sleep(Duration::from_millis(50));
             check_early_exit(&mut child, "immediately");
-            tracing::debug!(pid, "creating native-only unwinder for spawned process");
+            tracing::debug!(
+                target: "chronon::startup::spawn",
+                pid,
+                "creating native-only unwinder for spawned process"
+            );
 
             match AnyUnwinder::create_native_only(
                 pid,
@@ -217,29 +228,44 @@ fn bootstrap_spawn_target(
             &request.executable,
             request.launch_kind,
             request.direct_binary_launch,
-            mode,
             &config.opts,
             unwinder_config,
             startup_timeout,
         );
         if request.use_traced_startup {
-            tracing::debug!(pid, "handoff to traced spawn startup sequence");
+            tracing::debug!(
+                target: "chronon::startup::spawn",
+                pid,
+                "handoff to traced spawn startup sequence"
+            );
             startup::run_spawn_startup(&mut child, startup_context).unwrap_or_else(|err| {
                 fatal_with(err.into_diagnostic(&request.display_cmd(), &request.executable))
             })
         } else {
-            tracing::debug!(pid, "handoff to untraced spawn startup sequence");
+            tracing::debug!(
+                target: "chronon::startup::spawn",
+                pid,
+                "handoff to untraced spawn startup sequence"
+            );
             startup::run_untraced_spawn_startup(&mut child, startup_context).unwrap_or_else(|err| {
                 fatal_with(err.into_diagnostic(&request.display_cmd(), &request.executable))
             })
         }
     };
-    tracing::debug!(pid, "spawn startup returned an unwinder");
-
+    tracing::debug!(
+        target: "chronon::startup::spawn",
+        pid,
+        "spawn startup returned an unwinder"
+    );
     let thread_selection = config.opts.capture.thread_selection();
     let unwinder = match uninit_unwinder.init(thread_selection) {
         Ok(unwinder) => {
-            tracing::debug!(pid, ?thread_selection, "spawn startup unwinder initialized");
+            tracing::debug!(
+                target: "chronon::startup::spawn",
+                pid,
+                ?thread_selection,
+                "spawn startup unwinder initialized"
+            );
             unwinder
         }
         Err(err) => match child.try_wait() {
@@ -267,14 +293,18 @@ fn bootstrap_spawn_target(
 
     if let Err(err) = ensure_exception_detection_supported(&config.opts.capture.mode, &unwinder) {
         tracing::debug!(
+            target: "chronon::startup::spawn",
             pid,
             "spawn startup unwinder does not support requested exception mode"
         );
         kill_child(&mut child);
         fatal_with(err);
     }
-    tracing::debug!(pid, "spawn startup complete; entering profiling loop");
-
+    tracing::debug!(
+        target: "chronon::startup::spawn",
+        pid,
+        "spawn startup complete; entering profiling loop"
+    );
     BootstrappedTarget {
         pid,
         unwinder,

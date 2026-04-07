@@ -5,18 +5,17 @@
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chronon::ThreadSelection;
+use chronon_process::startup::ExecutableKind;
 use colored::Colorize;
 
 #[cfg(not(feature = "native"))]
 use crate::cli::output::native_feature_required_diagnostic;
 #[cfg(feature = "native")]
 use crate::cli::output::target_error_diagnostic;
-use crate::cli::output::{
-    ensure_process_exists, fatal_with, non_python_summary, symbols, target_pid_diagnostic,
-    CliDiagnostic,
-};
+use crate::cli::output::{ensure_process_exists, fatal_with, symbols, target_pid_diagnostic};
 use crate::cli::unwinder::{AnyUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 #[cfg(feature = "native")]
 use chronon::ProfilingMode;
@@ -24,13 +23,13 @@ use chronon::ProfilingMode;
 use super::config::{create_unwinder_config, ensure_native_only_mode_valid, get_profiling_mode};
 use super::lifecycle::ensure_exception_detection_supported;
 use super::session::{print_profiling_banner, run_profiling_session, ProfilingSession};
+use super::startup;
 use super::RunConfig;
 
 /// Attach to a running process and profile it.
 ///
-/// Detects whether the target is Python, falls back to native-only when
-/// appropriate, and runs the profiling session until interrupted or the
-/// duration elapses.
+/// Probes the target until it becomes ready for the requested profiling mode,
+/// then runs the profiling session until interrupted or the duration elapses.
 pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
     let mode = get_profiling_mode(&config.format, &config.opts);
     let unwinder_config = create_unwinder_config(mode, &config.opts);
@@ -57,65 +56,24 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
         fatal_with(native_feature_required_diagnostic());
     }
 
-    let is_python = chronon::is_python_process(pid);
-
-    if !is_python {
-        let summary = non_python_summary(pid);
-
-        if config.opts.capture.mode.requires_python() {
-            fatal_with(
-                CliDiagnostic::error(format!(
-                    "{summary} `--mode {}` cannot work here.",
-                    config.opts.capture.mode.name(),
-                ))
-                .detail("GIL and exception-oriented sampling modes only work once a live Python interpreter is present.")
-                .fix("Use `--mode wall` or `--mode cpu` with `--native`, or attach to a Python process."),
-            );
-        }
-
-        if !config.opts.capture.native {
-            fatal_with(
-                CliDiagnostic::error(summary.clone())
-                    .detail("Chronon's default attach path reads Python frames. This target only exposes native stacks.")
-                    .fix("Retry with `--native` to capture native stacks, or `--native-only` to skip Python probing entirely."),
-            );
-        }
-
-        #[cfg(feature = "native")]
-        {
-            let mut unwinder = attach_native_unwinder(
-                pid,
-                mode,
-                unwinder_config.native,
-                unwinder_config.collect_stats(),
-                "native-only mode",
-                "Successfully attached (native-only mode)!",
-            );
-
-            return run_attached_session(pid, target_rate, running, config, &mut unwinder);
-        }
-
-        #[cfg(not(feature = "native"))]
-        fatal_with(
-            CliDiagnostic::error(non_python_summary(pid))
-                .detail("This Chronon build cannot fall back to native profiling because the `native` feature is disabled.")
-                .fix("Rebuild Chronon with the `native` feature, or attach to a Python process."),
-        );
-    }
-
     println!(
         "{} Attaching to process {}...",
         symbols::BULLET.cyan(),
         pid.to_string().yellow().bold()
     );
 
-    let unwinder = AnyUnwinder::create(pid, unwinder_config).unwrap_or_else(|err| {
-        fatal_with(target_pid_diagnostic(
-            format!("Chronon couldn't attach to process {pid}."),
-            &err,
-            pid,
-        ))
-    });
+    let executable = startup::attached_pid_executable(pid);
+    let startup_context = startup::StartupProbeContext::new(
+        &executable,
+        ExecutableKind::Unknown,
+        false,
+        &config.opts,
+        unwinder_config,
+        Duration::from_millis(config.startup_timeout_ms),
+    );
+
+    let unwinder = startup::run_attached_pid_startup(pid, startup_context)
+        .unwrap_or_else(|err| fatal_with(err));
     let mut unwinder = unwinder
         .init(config.opts.capture.thread_selection())
         .unwrap_or_else(|err| {

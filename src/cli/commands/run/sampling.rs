@@ -238,7 +238,7 @@ fn handle_control_command(
             false
         }
         ControlCommand::Stop => {
-            tracing::debug!("sample_loop exit: stop via control channel");
+            tracing::debug!(target: "chronon::control", "sample_loop exit: stop via control channel");
             eprintln!("\n{} Stopped via control channel", symbols::BULLET.cyan());
             true
         }
@@ -318,7 +318,7 @@ pub(super) fn sample_loop(
     let mut collection_enabled = true;
     let mut stop_via_control = false;
     let interactive = std::io::stdout().is_terminal();
-    let mut process_watch = ProcessWatch::new(unwinder.pid());
+    let mut process_watch = ProcessWatch::new(unwinder.pid(), unwinder.allows_exec_transitions());
     // Keep a fixed cadence so sleep overshoot does not permanently lower the achieved rate.
     let mut next_sample_deadline = ctx
         .timing
@@ -328,13 +328,13 @@ pub(super) fn sample_loop(
     loop {
         if let Some(max_dur) = ctx.timing.end_duration {
             if ctx.timing.start_time.elapsed() >= max_dur {
-                tracing::debug!("sample_loop exit: duration limit reached");
+                tracing::debug!(target: "chronon::session", "sample_loop exit: duration limit reached");
                 break;
             }
         }
 
         if !ctx.running.load(Ordering::SeqCst) {
-            tracing::debug!("sample_loop exit: user interrupted");
+            tracing::debug!(target: "chronon::session", "sample_loop exit: user interrupted");
             println!("\n{} Interrupted by user", symbols::BULLET.yellow());
             break;
         }
@@ -372,8 +372,6 @@ pub(super) fn sample_loop(
             u64::try_from(ctx.timing.start_time.elapsed().as_micros()).unwrap_or(u64::MAX);
         let current_timestamp_us = ctx.timing.start_timestamp_us.saturating_add(elapsed_us);
 
-        let sample_count_before = collector.sample_count();
-        let _span = tracing::debug_span!("sample", n = sample_count_before).entered();
         let work_start = Instant::now();
         let (result, thread_count) =
             collect_sample_iteration(unwinder, collector, current_timestamp_us);

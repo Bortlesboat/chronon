@@ -1097,16 +1097,35 @@ mod native_only_flag {
     }
 
     #[test]
-    fn test_spawn_native_flag_on_non_python() {
+    fn test_spawn_native_flag_on_non_python_requires_python_process() {
         // GIVEN
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let bin_path = compile_c_fixture(temp_dir.path(), "spawn_native", C_SINGLE_THREAD);
 
         // WHEN
-        let (frames, _samples, logical_samples) = spawn_and_profile(&bin_path, false);
+        let output = run_chronon(&[
+            "run",
+            "--native",
+            "-f",
+            "speedscope",
+            "-o",
+            temp_dir
+                .path()
+                .join("out.speedscope.json")
+                .to_str()
+                .unwrap(),
+            "-d",
+            "3",
+            "--",
+            bin_path.to_str().unwrap(),
+        ]);
 
         // THEN
-        assert_symbols_resolved(&frames, &["main", "compute", "inner_loop"]);
-        assert_minimum_samples(logical_samples, 1);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        assert!(
+            stderr.contains("requires a python process") && stderr.contains("--native-only"),
+            "Should explain that --native now requires Python and suggest --native-only, got: {stderr}"
+        );
     }
 }
