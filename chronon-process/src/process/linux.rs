@@ -212,12 +212,6 @@ impl LinuxProcess {
 
 impl ProcessMemory for LinuxProcess {
     fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()> {
-        let _span = tracing::trace_span!(
-            "Read remote memory",
-            addr = %format_args!("0x{:x}", addr.as_usize()),
-            size = buf.len(),
-        )
-        .entered();
         let addr = addr.as_usize();
         if *self.use_fallback.borrow() {
             return self.read_via_proc_mem(addr, buf);
@@ -237,12 +231,6 @@ impl ProcessMemory for LinuxProcess {
     }
 
     fn write(&self, addr: RemoteAddress, data: &[u8]) -> Result<()> {
-        let _span = tracing::trace_span!(
-            "Write remote memory",
-            addr = %format_args!("0x{:x}", addr.as_usize()),
-            size = data.len(),
-        )
-        .entered();
         let addr = addr.as_usize();
         if *self.use_fallback.borrow() {
             return self.write_via_proc_mem(addr, data);

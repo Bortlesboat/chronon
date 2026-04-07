@@ -12,14 +12,9 @@ use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::utils::{
     escape_json_string, read_and_validate_magic, read_u32, read_u64_opt, remove_file_quiet,
-    sidecar_path,
+    sidecar_path, FNV_OFFSET_BASIS, FNV_PRIME,
 };
 use super::{Collector, OpcodeLabels};
-
-// 64-bit FNV-1a prime for stack fingerprinting.
-const FNV_PRIME: u64 = 0x0100_0000_01b3;
-// 64-bit FNV-1a offset basis to avoid trivial leading-zero collisions.
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const THREAD_SPOOL_MAGIC: &[u8] = b"CHSSTSPL2";
 const IO_BUF_CAPACITY: usize = 256 * 1024;
 
@@ -196,6 +191,11 @@ impl SpeedscopeCollector {
         Ok(())
     }
 
+    fn cleanup_spool(&mut self) {
+        self.profiles.clear();
+        let _ = std::fs::remove_dir_all(&self.spool_dir);
+    }
+
     /// Get or create a frame index for a Python frame.
     #[inline]
     fn get_or_create_python_frame(&mut self, frame: &FrameInfo) -> u32 {
@@ -332,10 +332,7 @@ impl SpeedscopeCollector {
         hash
     }
 
-    fn for_each_spool_run<F>(spool_path: &Path, mut f: F) -> io::Result<()>
-    where
-        F: FnMut(u64, &[u32]) -> io::Result<()>,
-    {
+    fn read_spool_runs(spool_path: &Path) -> io::Result<Vec<(u64, Box<[u32]>)>> {
         let file = File::open(spool_path)?;
         let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
 
@@ -345,6 +342,7 @@ impl SpeedscopeCollector {
             "invalid speedscope thread spool header",
         )?;
 
+        let mut runs = Vec::new();
         let mut frames = Vec::with_capacity(128);
         while let Some(weight_us) = read_u64_opt(&mut reader, "truncated spool record (u64)")? {
             let depth = read_u32(&mut reader)? as usize;
@@ -355,10 +353,10 @@ impl SpeedscopeCollector {
                 frames.push(read_u32(&mut reader)?);
             }
 
-            f(weight_us, &frames)?;
+            runs.push((weight_us, Box::from(frames.as_slice())));
         }
 
-        Ok(())
+        Ok(runs)
     }
 
     fn write_frames_json(frames: &[SpeedscopeFrame], writer: &mut impl Write) -> io::Result<()> {
@@ -414,33 +412,31 @@ impl SpeedscopeCollector {
             write!(writer, r#""startValue":0,"#)?;
             write!(writer, r#""endValue":{},"#, profile.end_value_us)?;
 
+            let runs = Self::read_spool_runs(&profile.spool_path)?;
+
             write!(writer, r#""samples":["#)?;
-            let mut first_sample = true;
-            Self::for_each_spool_run(&profile.spool_path, |_weight_us, stack| {
-                if !first_sample {
+            for (i, (_weight_us, stack)) in runs.iter().enumerate() {
+                if i > 0 {
                     write!(writer, ",")?;
                 }
-                first_sample = false;
                 write!(writer, "[")?;
-                for (i, frame_idx) in stack.iter().enumerate() {
-                    if i > 0 {
+                for (j, frame_idx) in stack.iter().enumerate() {
+                    if j > 0 {
                         write!(writer, ",")?;
                     }
                     write!(writer, "{frame_idx}")?;
                 }
-                write!(writer, "]")
-            })?;
+                write!(writer, "]")?;
+            }
             write!(writer, "],")?;
 
             write!(writer, r#""weights":["#)?;
-            let mut first_weight = true;
-            Self::for_each_spool_run(&profile.spool_path, |weight_us, _stack| {
-                if !first_weight {
+            for (i, (weight_us, _stack)) in runs.iter().enumerate() {
+                if i > 0 {
                     write!(writer, ",")?;
                 }
-                first_weight = false;
-                write!(writer, "{weight_us}")
-            })?;
+                write!(writer, "{weight_us}")?;
+            }
             write!(writer, "]}}")?;
         }
         write!(writer, "]")?;
@@ -494,8 +490,10 @@ impl Collector for SpeedscopeCollector {
         let sample_buf = std::mem::take(&mut self.sample_buf);
         let result = {
             let sample_interval_us = self.sample_interval_us;
-            let profile = self.get_or_create_profile(thread_id)?;
-            profile.push_sample(&sample_buf, stack_hash, sample_interval_us)
+            match self.get_or_create_profile(thread_id) {
+                Ok(profile) => profile.push_sample(&sample_buf, stack_hash, sample_interval_us),
+                Err(e) => Err(e),
+            }
         };
         self.sample_buf = sample_buf;
         result?;
@@ -531,8 +529,7 @@ impl Collector for SpeedscopeCollector {
 
         if this.sample_count == 0 {
             remove_file_quiet(&this.output_path);
-            this.profiles.clear();
-            let _ = std::fs::remove_dir_all(&this.spool_dir);
+            this.cleanup_spool();
             return Ok(());
         }
 
@@ -546,8 +543,7 @@ impl Collector for SpeedscopeCollector {
         drop(final_writer);
 
         std::fs::rename(&final_path, &this.output_path)?;
-        this.profiles.clear();
-        let _ = std::fs::remove_dir_all(&this.spool_dir);
+        this.cleanup_spool();
 
         eprintln!("Speedscope profile written to {output}");
         eprintln!("Open at: https://www.speedscope.app/");

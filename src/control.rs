@@ -158,14 +158,22 @@ impl ControlChannel {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             if let Err(e) = stream.set_nonblocking(true) {
-                                tracing::warn!(error = %e, "failed to set control socket to non-blocking; dropping connection to avoid blocking the profiling loop");
+                                tracing::warn!(
+                                    target: "chronon::control",
+                                    error = %e,
+                                    "failed to set control socket to non-blocking; dropping connection to avoid blocking the profiling loop"
+                                );
                             } else {
                                 *reader = Some(BufReader::new(stream));
                             }
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
                         Err(e) => {
-                            tracing::debug!(error = %e, "control socket accept failed");
+                            tracing::debug!(
+                                target: "chronon::control",
+                                error = %e,
+                                "control socket accept failed"
+                            );
                         }
                     }
                 }
@@ -200,13 +208,17 @@ impl ControlChannel {
                     Ok(PollRead::Line(line)) => match line.parse() {
                         Ok(cmd) => Some(cmd),
                         Err(_) => {
-                            tracing::debug!(line = %line, "invalid control command on FIFO; ignoring");
+                            tracing::debug!(
+                                target: "chronon::control",
+                                line = %line,
+                                "invalid control command on FIFO; ignoring"
+                            );
                             None
                         }
                     },
                     Ok(PollRead::WouldBlock | PollRead::Eof) => None,
                     Err(e) => {
-                        tracing::debug!(error = %e, "FIFO read error");
+                        tracing::debug!(target: "chronon::control", error = %e, "FIFO read error");
                         None
                     }
                 }

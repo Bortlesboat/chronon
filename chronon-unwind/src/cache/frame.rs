@@ -319,7 +319,6 @@ impl FrameCache {
     ///
     /// Uses `last_profiled_frame` (written to `CPython`'s thread state during last sample)
     /// to detect unchanged stacks without reading remote memory.
-    #[tracing::instrument(name = "Frame cache: lookup", level = "trace", skip(self))]
     pub fn lookup(
         &mut self,
         thread_id: u64,
@@ -394,11 +393,6 @@ impl FrameCache {
     /// above it in the stack) are frozen and can be trusted.
     ///
     /// Returns `Some(n)` with the number of frames extended on cache hit, or `None` on cache miss.
-    #[tracing::instrument(
-        name = "Frame cache: extend from cached",
-        level = "trace",
-        skip(self, frame_info, frame_addrs)
-    )]
     pub fn lookup_and_extend(
         &self,
         thread_id: u64,
@@ -445,11 +439,6 @@ impl FrameCache {
     ///
     /// Note: Validation that the frame walk reached `base_frame` should happen BEFORE
     /// calling `store()`, by checking `FrameChainTermination::is_incomplete()`.
-    #[tracing::instrument(
-        name = "Frame cache: store new entry",
-        level = "trace",
-        skip(self, frames, addrs)
-    )]
     pub fn store(
         &mut self,
         thread_id: u64,
@@ -487,11 +476,6 @@ impl FrameCache {
         rc
     }
 
-    #[tracing::instrument(
-        name = "Frame cache: invalidate stale",
-        level = "trace",
-        skip(self, seen_thread_ids)
-    )]
     pub fn invalidate_stale(&mut self, seen_thread_ids: &FxHashSet<u64>) {
         let to_remove: Vec<u64> = self
             .entries

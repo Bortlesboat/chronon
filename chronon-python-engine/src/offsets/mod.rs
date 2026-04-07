@@ -154,7 +154,7 @@ pub fn validate_buffer_sizes(offsets: &PyDebugOffsets) -> Result<(), BufferSizeE
         }
     }
 
-    tracing::debug!(
+    tracing::trace!(
         name: "Debug offsets parsed",
         "Buffer size validation passed for Python {}.{}",
         offsets.major_version(),

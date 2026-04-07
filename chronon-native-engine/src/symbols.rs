@@ -151,7 +151,7 @@ fn parse_debug_dirs() -> Vec<PathBuf> {
     };
 
     if !dirs.is_empty() {
-        tracing::info!(name: "Local debug dirs", "Using {} local debug directories", dirs.len());
+        tracing::trace!(name: "Local debug dirs", "Using {} local debug directories", dirs.len());
     }
     dirs
 }
@@ -164,7 +164,7 @@ fn parse_debug_dirs() -> Vec<PathBuf> {
 fn lookup_local_debug_file(build_id: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     let expected_relative_path = standard_build_id_debug_path(build_id)?;
 
-    tracing::debug!(
+    tracing::trace!(
         name: "Debug file search",
         "Looking up build-id {} in {} local directories",
         build_id,
@@ -181,11 +181,11 @@ fn lookup_local_debug_file(build_id: &str, search_dirs: &[PathBuf]) -> Option<Pa
 
         match std::fs::metadata(&path) {
             Ok(meta) if meta.is_file() && meta.len() > 0 => {
-                tracing::debug!(name: "Local debug found", "Found local debug file: {}", path.display());
+                tracing::trace!(name: "Local debug found", "Found local debug file: {}", path.display());
                 return Some(path);
             }
             Ok(meta) if meta.len() == 0 => {
-                tracing::debug!(
+                tracing::trace!(
                     name: "Local debug empty",
                     "Skipping empty debug file: {} (likely stale cache entry)",
                     path.display()
@@ -194,7 +194,7 @@ fn lookup_local_debug_file(build_id: &str, search_dirs: &[PathBuf]) -> Option<Pa
             _ => {}
         }
     }
-    tracing::debug!(name: "Local debug not found", "No local debug file found for build-id {}", build_id);
+    tracing::trace!(name: "Local debug not found", "No local debug file found for build-id {}", build_id);
     None
 }
 
@@ -777,7 +777,6 @@ impl SymbolizerWrapper {
 
     /// Resolve a batch of instruction addresses to symbol information.
     #[cfg(target_os = "linux")]
-    #[tracing::instrument(name = "Batch symbolize addresses", level = "debug", skip(self, addrs), fields(addr_count = addrs.len()))]
     pub fn symbolize_batch(&mut self, addrs: &[u64]) -> Vec<SymbolsRc> {
         if addrs.is_empty() {
             return Vec::new();
@@ -829,7 +828,6 @@ impl SymbolizerWrapper {
 
     /// Resolve a batch of instruction addresses to symbol information.
     #[cfg(target_os = "macos")]
-    #[tracing::instrument(name = "Batch symbolize addresses", level = "debug", skip(self, addrs), fields(addr_count = addrs.len()))]
     pub fn symbolize_batch(&mut self, addrs: &[u64]) -> Vec<SymbolsRc> {
         if addrs.is_empty() {
             return Vec::new();

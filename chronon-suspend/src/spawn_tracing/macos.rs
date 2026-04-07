@@ -38,11 +38,13 @@ impl SpawnTraceSessionImpl {
     pub(super) fn attach_traceme_child(pid: i32, config: SpawnTraceConfig) -> Result<Self> {
         let pid = Pid::from_raw(pid);
         tracing::debug!(
+            target: "chronon::ptrace::startup",
             pid = pid.as_raw(),
             "macos startup waiting for initial trace stop"
         );
         wait_for_startup_stop(pid, Instant::now() + config.initial_attach_timeout)?;
         tracing::debug!(
+            target: "chronon::ptrace::startup",
             pid = pid.as_raw(),
             "macos startup initial trace stop observed"
         );
@@ -90,6 +92,7 @@ impl SpawnTraceSessionImpl {
                     other => Some(other),
                 };
                 tracing::trace!(
+                    target: "chronon::ptrace::startup",
                     pid = self.pid.as_raw(),
                     signal = ?signal,
                     forward_signal = ?resume_signal,
@@ -101,6 +104,7 @@ impl SpawnTraceSessionImpl {
             }
             Ok(WaitStatus::Exited(_, code)) => {
                 tracing::debug!(
+                    target: "chronon::ptrace::startup",
                     pid = self.pid.as_raw(),
                     code,
                     "macos startup observed process exit"
@@ -108,13 +112,22 @@ impl SpawnTraceSessionImpl {
                 return Ok(SpawnTraceEvent::ProcessGone(ProcessExit::Exited(code)));
             }
             Ok(WaitStatus::Signaled(_, sig, _)) => {
-                tracing::debug!(pid = self.pid.as_raw(), signal = ?sig, "macos startup observed signal exit");
+                tracing::debug!(
+                    target: "chronon::ptrace::startup",
+                    pid = self.pid.as_raw(),
+                    signal = ?sig,
+                    "macos startup observed signal exit"
+                );
                 return Ok(SpawnTraceEvent::ProcessGone(ProcessExit::Signaled(
                     sig as i32,
                 )));
             }
             Err(nix::errno::Errno::ECHILD) => {
-                tracing::debug!(pid = self.pid.as_raw(), "macos startup tracee disappeared");
+                tracing::debug!(
+                    target: "chronon::ptrace::startup",
+                    pid = self.pid.as_raw(),
+                    "macos startup tracee disappeared"
+                );
                 return Ok(SpawnTraceEvent::ProcessGone(ProcessExit::Disappeared));
             }
             Ok(WaitStatus::StillAlive)
@@ -130,6 +143,7 @@ impl SpawnTraceSessionImpl {
 
         if saw_exec {
             tracing::debug!(
+                target: "chronon::ptrace::startup",
                 pid = self.pid.as_raw(),
                 "macos startup observed kqueue exec event"
             );
@@ -145,7 +159,11 @@ impl SpawnTraceSessionImpl {
     ///
     /// Returns an error if the ptrace continue call fails.
     pub(super) fn resume(&self) -> Result<()> {
-        tracing::trace!(pid = self.pid.as_raw(), "macos startup resuming tracee");
+        tracing::trace!(
+            target: "chronon::ptrace::startup",
+            pid = self.pid.as_raw(),
+            "macos startup resuming tracee"
+        );
         ptrace::cont(self.pid, None)
             .map_err(|err| SpawnTraceError::operation("ptrace continue during startup", err))
     }
@@ -195,6 +213,7 @@ impl ProcessEventWaiter {
         // `kevent(2)` contract:
         // https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kevent.2.html
         tracing::debug!(
+            target: "chronon::ptrace::startup",
             pid = pid.as_raw(),
             "macos startup registering kqueue process watcher"
         );
@@ -234,7 +253,11 @@ impl ProcessEventWaiter {
         if count == 0 {
             return Ok(false);
         }
-        tracing::trace!(event_count = count, "macos startup polled kqueue events");
+        tracing::trace!(
+            target: "chronon::ptrace::startup",
+            event_count = count,
+            "macos startup polled kqueue events"
+        );
         let mut saw_exec = false;
         for event in events.iter().take(count) {
             if event
@@ -250,22 +273,41 @@ impl ProcessEventWaiter {
 }
 
 fn detach_tracee_best_effort(pid: Pid, detach_stop_timeout: Duration) {
-    tracing::trace!(pid = pid.as_raw(), "macos startup detaching ptrace guard");
+    tracing::trace!(
+        target: "chronon::ptrace::startup",
+        pid = pid.as_raw(),
+        "macos startup detaching ptrace guard"
+    );
     match ptrace::detach(pid, None) {
         Ok(()) => {
-            tracing::trace!(pid = pid.as_raw(), "macos startup detach succeeded");
+            tracing::trace!(
+                target: "chronon::ptrace::startup",
+                pid = pid.as_raw(),
+                "macos startup detach succeeded"
+            );
             return;
         }
         Err(err) if is_benign_detach_error(err) => {
-            tracing::trace!(pid = pid.as_raw(), error = %err, "macos startup detach skipped due to benign error");
+            tracing::trace!(
+                target: "chronon::ptrace::startup",
+                pid = pid.as_raw(),
+                error = %err,
+                "macos startup detach skipped due to benign error"
+            );
             return;
         }
         Err(err) => {
-            tracing::trace!(pid = pid.as_raw(), error = %err, "macos startup initial detach failed; retrying after stop");
+            tracing::trace!(
+                target: "chronon::ptrace::startup",
+                pid = pid.as_raw(),
+                error = %err,
+                "macos startup initial detach failed; retrying after stop"
+            );
         }
     }
     if let Err(err) = stop_tracee_for_cleanup(pid, detach_stop_timeout) {
         tracing::warn!(
+            target: "chronon::ptrace::startup",
             "startup detach cleanup stop failed for pid {}: {}",
             pid,
             err
@@ -273,7 +315,12 @@ fn detach_tracee_best_effort(pid: Pid, detach_stop_timeout: Duration) {
     }
     if let Err(err) = ptrace::detach(pid, None) {
         if !is_benign_detach_error(err) {
-            tracing::warn!("startup detach fallback failed for pid {}: {}", pid, err);
+            tracing::warn!(
+                target: "chronon::ptrace::startup",
+                "startup detach fallback failed for pid {}: {}",
+                pid,
+                err
+            );
         }
     }
 }
@@ -282,12 +329,17 @@ fn wait_for_startup_stop(pid: Pid, deadline: Instant) -> Result<()> {
     loop {
         match waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::WUNTRACED)) {
             Ok(WaitStatus::Stopped(_, _)) => {
-                tracing::trace!(pid = pid.as_raw(), "macos startup stop reached");
+                tracing::trace!(
+                    target: "chronon::ptrace::startup",
+                    pid = pid.as_raw(),
+                    "macos startup stop reached"
+                );
                 return Ok(());
             }
             Ok(WaitStatus::StillAlive) | Ok(WaitStatus::Continued(_)) => {}
             Ok(WaitStatus::Exited(_, code)) => {
                 tracing::debug!(
+                    target: "chronon::ptrace::startup",
                     pid = pid.as_raw(),
                     code,
                     "macos startup tracee exited before initial stop"
@@ -298,7 +350,12 @@ fn wait_for_startup_stop(pid: Pid, deadline: Instant) -> Result<()> {
                 ));
             }
             Ok(WaitStatus::Signaled(_, sig, _)) => {
-                tracing::debug!(pid = pid.as_raw(), signal = ?sig, "macos startup tracee signaled before initial stop");
+                tracing::debug!(
+                    target: "chronon::ptrace::startup",
+                    pid = pid.as_raw(),
+                    signal = ?sig,
+                    "macos startup tracee signaled before initial stop"
+                );
                 return Err(SpawnTraceError::operation(
                     "wait for initial trace stop",
                     format!("process signaled before startup tracing with {:?}", sig),
@@ -320,6 +377,7 @@ fn wait_for_startup_stop(pid: Pid, deadline: Instant) -> Result<()> {
         }
         if Instant::now() >= deadline {
             tracing::debug!(
+                target: "chronon::ptrace::startup",
                 pid = pid.as_raw(),
                 "macos startup timed out waiting for initial stop"
             );
@@ -333,6 +391,7 @@ fn stop_tracee_for_cleanup(pid: Pid, timeout: Duration) -> Result<()> {
     match waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::WUNTRACED)) {
         Ok(WaitStatus::Stopped(_, _)) => {
             tracing::trace!(
+                target: "chronon::ptrace::startup",
                 pid = pid.as_raw(),
                 "macos startup cleanup found tracee already stopped"
             );
@@ -355,6 +414,7 @@ fn stop_tracee_for_cleanup(pid: Pid, timeout: Duration) -> Result<()> {
     // SAFETY: `pid` is the traced child managed by this session. We only send
     // SIGSTOP to force a trace-stop before detach cleanup.
     tracing::trace!(
+        target: "chronon::ptrace::startup",
         pid = pid.as_raw(),
         "macos startup forcing tracee stop for cleanup"
     );

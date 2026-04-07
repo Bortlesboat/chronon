@@ -35,6 +35,7 @@ pub const DEFAULT_LOCATION_CACHE_CAPACITY: usize = 1024;
 pub struct CachedCodeMetadata {
     pub func_name: Rc<str>,
     pub file_name: Rc<str>,
+    pub basename_start: u16,
     pub first_lineno: i32,
     pub linetable: Rc<[u8]>,
     pub addr_code_adaptive: RemoteAddress,
@@ -117,7 +118,6 @@ impl CodeObjectCache {
     }
 
     /// Clears cache if generation changed to prevent using stale code object pointers.
-    #[tracing::instrument(name = "Code cache: check generation", level = "trace", skip(self))]
     pub fn check_generation(&mut self, new_generation: u64) -> bool {
         if new_generation == self.generation {
             false
@@ -130,14 +130,16 @@ impl CodeObjectCache {
         }
     }
 
-    #[tracing::instrument(name = "Code cache: lookup", level = "trace", skip(self))]
     pub fn get(&mut self, address: usize) -> Option<&CachedCodeMetadata> {
-        if self.entries.contains_key(&address) {
-            self.stats.hits += 1;
-            self.entries.get(&address)
-        } else {
-            self.stats.misses += 1;
-            None
+        match self.entries.get(&address) {
+            Some(entry) => {
+                self.stats.hits += 1;
+                Some(entry)
+            }
+            None => {
+                self.stats.misses += 1;
+                None
+            }
         }
     }
 
@@ -146,7 +148,6 @@ impl CodeObjectCache {
         self.entries.get(&address)
     }
 
-    #[tracing::instrument(name = "Code cache: store", level = "trace", skip(self, metadata))]
     pub fn insert(&mut self, address: usize, metadata: CachedCodeMetadata) {
         self.entries.insert(address, metadata);
     }
@@ -186,6 +187,7 @@ mod tests {
         CachedCodeMetadata {
             func_name: name.into(),
             file_name: "test.py".into(),
+            basename_start: 0,
             first_lineno: 1,
             linetable: Rc::from([]),
             addr_code_adaptive: RemoteAddress::NULL,

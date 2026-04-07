@@ -97,7 +97,6 @@ impl MachCapture {
     ///
     /// # Errors
     /// Returns an error if the Mach `task_threads` call fails.
-    #[tracing::instrument(name = "Mach: get thread list", level = "trace", skip(self))]
     pub fn get_thread_list(&self) -> Result<Vec<thread_act_t>> {
         let mut thread_list: ThreadActPortArrayT = std::ptr::null_mut();
         let mut thread_count: mach_msg_type_number_t = 0;
@@ -135,11 +134,6 @@ impl MachCapture {
     ///
     /// Reusing the same `ForeignMemory` across samples avoids remapping the
     /// same stack pages every time we capture a thread.
-    #[tracing::instrument(
-        name = "Mach: capture registers+stack (cached memory)",
-        level = "trace",
-        skip(self, memory)
-    )]
     pub(crate) fn capture_stopped_thread_with_memory(
         &self,
         thread_act: thread_act_t,
@@ -176,7 +170,6 @@ impl MachCapture {
 
     /// Get registers from a suspended thread via thread_get_state.
     #[cfg(target_arch = "x86_64")]
-    #[tracing::instrument(name = "Mach: read registers", level = "trace")]
     fn get_registers(thread_act: thread_act_t) -> Result<CapturedRegs> {
         // SAFETY: x86_thread_state64_t is a repr(C) struct of primitive types.
         // Zero-initialization is valid, and thread_get_state will overwrite it.
@@ -207,7 +200,6 @@ impl MachCapture {
 
     /// Get registers from a suspended thread via `thread_get_state`.
     #[cfg(target_arch = "aarch64")]
-    #[tracing::instrument(name = "Mach: read registers", level = "trace")]
     fn get_registers(thread_act: thread_act_t) -> Result<CapturedRegs> {
         // SAFETY: arm_thread_state64_t is a repr(C) struct of primitive types.
         // Zero-initialization is valid, and thread_get_state will overwrite it.
@@ -278,7 +270,6 @@ pub struct ThreadIdentifierInfo {
 ///
 /// # Errors
 /// Returns an error if the Mach `thread_info` call fails.
-#[tracing::instrument(name = "Mach: get thread identifier", level = "trace")]
 pub fn get_thread_identifier(thread_act: thread_act_t) -> Result<ThreadIdentifierInfo> {
     #[repr(C)]
     #[derive(Default)]
@@ -331,7 +322,6 @@ pub fn get_thread_identifier(thread_act: thread_act_t) -> Result<ThreadIdentifie
 ///
 /// # Errors
 /// Returns an error if the Mach `thread_info` call fails.
-#[tracing::instrument(name = "Mach: get thread ID", level = "trace")]
 pub fn get_thread_id(thread_act: thread_act_t) -> Result<u64> {
     Ok(get_thread_identifier(thread_act)?.thread_id)
 }

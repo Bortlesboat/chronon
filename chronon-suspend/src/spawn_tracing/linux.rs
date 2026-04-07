@@ -35,11 +35,13 @@ impl SpawnTraceSessionImpl {
     pub(super) fn attach_traceme_child(pid: i32, config: SpawnTraceConfig) -> Result<Self> {
         let pid = Pid::from_raw(pid);
         tracing::debug!(
+            target: "chronon::ptrace::startup",
             pid = pid.as_raw(),
             "linux startup waiting for initial ptrace stop"
         );
         wait_for_startup_stop(pid, Instant::now() + config.initial_attach_timeout)?;
         tracing::debug!(
+            target: "chronon::ptrace::startup",
             pid = pid.as_raw(),
             "linux startup initial ptrace stop observed"
         );
@@ -53,6 +55,7 @@ impl SpawnTraceSessionImpl {
             return Err(err);
         }
         tracing::debug!(
+            target: "chronon::ptrace::startup",
             pid = pid.as_raw(),
             "linux startup enabled PTRACE_O_TRACEEXEC"
         );
@@ -75,6 +78,7 @@ impl SpawnTraceSessionImpl {
                 if event == libc::PTRACE_EVENT_EXEC =>
             {
                 tracing::debug!(
+                    target: "chronon::ptrace::startup",
                     pid = self.pid.as_raw(),
                     "linux startup observed ptrace exec event"
                 );
@@ -83,6 +87,7 @@ impl SpawnTraceSessionImpl {
             }
             Ok(WaitStatus::Exited(_, code)) => {
                 tracing::debug!(
+                    target: "chronon::ptrace::startup",
                     pid = self.pid.as_raw(),
                     code,
                     "linux startup observed process exit"
@@ -90,7 +95,12 @@ impl SpawnTraceSessionImpl {
                 Ok(SpawnTraceEvent::ProcessGone(ProcessExit::Exited(code)))
             }
             Ok(WaitStatus::Signaled(_, sig, _)) => {
-                tracing::debug!(pid = self.pid.as_raw(), signal = ?sig, "linux startup observed signal exit");
+                tracing::debug!(
+                    target: "chronon::ptrace::startup",
+                    pid = self.pid.as_raw(),
+                    signal = ?sig,
+                    "linux startup observed signal exit"
+                );
                 Ok(SpawnTraceEvent::ProcessGone(ProcessExit::Signaled(
                     sig as i32,
                 )))
@@ -106,6 +116,7 @@ impl SpawnTraceSessionImpl {
                     other => Some(other),
                 };
                 tracing::trace!(
+                    target: "chronon::ptrace::startup",
                     pid = self.pid.as_raw(),
                     signal = ?signal,
                     forward_signal = ?forward,
@@ -118,6 +129,7 @@ impl SpawnTraceSessionImpl {
             }
             Ok(WaitStatus::PtraceEvent(_, _, _)) | Ok(WaitStatus::PtraceSyscall(_)) => {
                 tracing::trace!(
+                    target: "chronon::ptrace::startup",
                     pid = self.pid.as_raw(),
                     "linux startup observed non-exec ptrace event; resuming"
                 );
@@ -178,14 +190,27 @@ fn continue_traced(pid: Pid) -> Result<()> {
 }
 
 fn detach_tracee_best_effort(pid: Pid, detach_stop_timeout: Duration) {
-    tracing::trace!(pid = pid.as_raw(), "linux startup detaching ptrace guard");
+    tracing::trace!(
+        target: "chronon::ptrace::startup",
+        pid = pid.as_raw(),
+        "linux startup detaching ptrace guard"
+    );
     match ptrace::detach(pid, Some(Signal::SIGCONT)) {
         Ok(()) => {
-            tracing::trace!(pid = pid.as_raw(), "linux startup detach succeeded");
+            tracing::trace!(
+                target: "chronon::ptrace::startup",
+                pid = pid.as_raw(),
+                "linux startup detach succeeded"
+            );
             return;
         }
         Err(err @ nix::errno::Errno::ECHILD) => {
-            tracing::trace!(pid = pid.as_raw(), error = %err, "linux startup detach skipped due to benign error");
+            tracing::trace!(
+                target: "chronon::ptrace::startup",
+                pid = pid.as_raw(),
+                error = %err,
+                "linux startup detach skipped due to benign error"
+            );
             return;
         }
         Err(nix::errno::Errno::ESRCH) => {
@@ -194,18 +219,25 @@ fn detach_tracee_best_effort(pid: Pid, detach_stop_timeout: Duration) {
             // ptrace-stop. Force a stop and retry the detach so we do not
             // leave the startup tracing relationship active.
             tracing::trace!(
+                target: "chronon::ptrace::startup",
                 pid = pid.as_raw(),
                 "linux startup initial detach returned ESRCH; retrying after forcing a stop"
             );
         }
         Err(err) => {
-            tracing::trace!(pid = pid.as_raw(), error = %err, "linux startup initial detach failed; retrying after stop");
+            tracing::trace!(
+                target: "chronon::ptrace::startup",
+                pid = pid.as_raw(),
+                error = %err,
+                "linux startup initial detach failed; retrying after stop"
+            );
         }
     }
     if let Err(err) = stop_tracee_for_cleanup(pid, Instant::now() + detach_stop_timeout) {
         // This is often benign: the process may have exited between the
         // initial detach attempt and the forced stop.
         tracing::trace!(
+            target: "chronon::ptrace::startup",
             pid = pid.as_raw(),
             error = %err,
             "linux startup detach cleanup stop failed (may be benign if process exited)"
@@ -215,7 +247,12 @@ fn detach_tracee_best_effort(pid: Pid, detach_stop_timeout: Duration) {
         if !is_benign_detach_error(err) {
             // Log at trace level since the preceding stop already failed,
             // making this second detach failure expected and noisy at warn.
-            tracing::trace!("startup detach fallback failed for pid {}: {}", pid, err);
+            tracing::trace!(
+                target: "chronon::ptrace::startup",
+                "startup detach fallback failed for pid {}: {}",
+                pid,
+                err
+            );
         }
     }
 }
@@ -231,12 +268,17 @@ fn wait_for_startup_stop(pid: Pid, deadline: Instant) -> Result<()> {
             Ok(WaitStatus::Stopped(_, _))
             | Ok(WaitStatus::PtraceEvent(_, _, _))
             | Ok(WaitStatus::PtraceSyscall(_)) => {
-                tracing::trace!(pid = pid.as_raw(), "linux startup stop reached");
+                tracing::trace!(
+                    target: "chronon::ptrace::startup",
+                    pid = pid.as_raw(),
+                    "linux startup stop reached"
+                );
                 return Ok(());
             }
             Ok(WaitStatus::StillAlive) | Ok(WaitStatus::Continued(_)) => {}
             Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => {
                 tracing::debug!(
+                    target: "chronon::ptrace::startup",
                     pid = pid.as_raw(),
                     "linux startup tracee exited before initial stop"
                 );
@@ -248,6 +290,7 @@ fn wait_for_startup_stop(pid: Pid, deadline: Instant) -> Result<()> {
             Err(nix::errno::Errno::EINTR) => {}
             Err(nix::errno::Errno::ECHILD) => {
                 tracing::debug!(
+                    target: "chronon::ptrace::startup",
                     pid = pid.as_raw(),
                     "linux startup tracee disappeared before initial stop"
                 );
@@ -265,6 +308,7 @@ fn wait_for_startup_stop(pid: Pid, deadline: Instant) -> Result<()> {
         }
         if Instant::now() >= deadline {
             tracing::debug!(
+                target: "chronon::ptrace::startup",
                 pid = pid.as_raw(),
                 "linux startup timed out waiting for initial ptrace stop"
             );
@@ -282,6 +326,7 @@ fn stop_tracee_for_cleanup(pid: Pid, deadline: Instant) -> Result<()> {
         | Ok(WaitStatus::PtraceEvent(_, _, _))
         | Ok(WaitStatus::PtraceSyscall(_)) => {
             tracing::trace!(
+                target: "chronon::ptrace::startup",
                 pid = pid.as_raw(),
                 "linux startup cleanup found tracee already stopped"
             );
@@ -304,6 +349,7 @@ fn stop_tracee_for_cleanup(pid: Pid, deadline: Instant) -> Result<()> {
     // SAFETY: `pid` is the traced child managed by this session. We only send
     // SIGSTOP to force a ptrace-stop before detach cleanup.
     tracing::trace!(
+        target: "chronon::ptrace::startup",
         pid = pid.as_raw(),
         "linux startup forcing tracee stop for cleanup"
     );

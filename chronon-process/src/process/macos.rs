@@ -319,12 +319,6 @@ impl MacOSProcess {
 
 impl ProcessMemory for MacOSProcess {
     fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()> {
-        let _span = tracing::trace_span!(
-            "Read remote memory",
-            addr = %format_args!("0x{:x}", addr.as_usize()),
-            size = buf.len(),
-        )
-        .entered();
         let addr_usize = addr.as_usize();
         let mut size: mach_vm_size_t = 0;
 
@@ -370,12 +364,6 @@ impl ProcessMemory for MacOSProcess {
     }
 
     fn write(&self, addr: RemoteAddress, data: &[u8]) -> Result<()> {
-        let _span = tracing::trace_span!(
-            "Write remote memory",
-            addr = %format_args!("0x{:x}", addr.as_usize()),
-            size = data.len(),
-        )
-        .entered();
         self.write_direct(addr.as_usize(), data)
     }
 

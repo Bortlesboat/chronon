@@ -45,7 +45,6 @@ impl CoreModuleLoader {
     /// # Errors
     /// This function always succeeds but returns `Result` for API consistency.
     /// Individual module loading failures are logged and skipped.
-    #[tracing::instrument(name = "Load modules from core file", level = "debug", skip(libs), fields(lib_count = libs.len()))]
     pub fn from_shared_libs(libs: &[SharedLibrary]) -> Result<Self> {
         let mut loader = Self {
             modules: Vec::with_capacity(libs.len()),
@@ -200,11 +199,6 @@ impl CoreModuleLoader {
     }
 
     /// Build framehop modules from loaded executable module mappings.
-    #[tracing::instrument(
-        name = "Build framehop modules (core file)",
-        level = "debug",
-        skip(self)
-    )]
     pub fn build_framehop_modules(&self) -> Vec<framehop::Module<FramehopSectionData>> {
         self.modules
             .iter()

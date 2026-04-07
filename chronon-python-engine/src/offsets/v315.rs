@@ -89,6 +89,8 @@ pub struct GCOffsets315 {
     pub size: u64,
     pub collecting: u64,
     pub frame: u64,
+    pub generation_stats_size: u64,
+    pub generation_stats: u64,
 }
 
 #[repr(C)]
@@ -201,6 +203,8 @@ pub fn convert_to_canonical(src: &PyDebugOffsets315) -> PyDebugOffsets {
             size: src.gc.size,
             collecting: src.gc.collecting,
             frame: src.gc.frame,
+            generation_stats_size: src.gc.generation_stats_size,
+            generation_stats: src.gc.generation_stats,
         },
         gen_object: src.gen_object,
         llist_node: src.llist_node,

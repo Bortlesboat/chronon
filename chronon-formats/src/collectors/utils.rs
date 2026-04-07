@@ -4,6 +4,11 @@ use std::fmt::Write as FmtWrite;
 use std::io::{self, Read, Write as IoWrite};
 use std::path::{Path, PathBuf};
 
+/// 64-bit FNV-1a prime for stack fingerprinting.
+pub const FNV_PRIME: u64 = 0x0100_0000_01b3;
+/// 64-bit FNV-1a offset basis.
+pub const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
 #[inline]
 #[must_use]
 pub fn basename_start_index(path: &str) -> usize {

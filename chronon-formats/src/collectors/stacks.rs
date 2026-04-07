@@ -12,9 +12,9 @@ use chronon_unwind::native::NativeFrame;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::opcode_labels::OpcodeLabels;
+use super::utils::FNV_PRIME;
 
 const FRAME_BUF_CAPACITY: usize = 32;
-const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
 #[derive(Clone)]
 pub(crate) enum FrameData {

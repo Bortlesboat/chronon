@@ -6,7 +6,6 @@
 use std::fs::File;
 use std::path::Path;
 
-use crate::debug_log;
 use chronon_process::{Error, Result};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use memmap2::Mmap;
@@ -41,10 +40,10 @@ fn map_file_readonly(path: &Path, file_kind: &str) -> Result<Mmap> {
 /// # Errors
 /// Returns an error if the Python runtime section cannot be located in the process.
 pub fn get_py_runtime_address(pid: i32) -> Result<usize> {
-    debug_log!(
-        "PyRuntime search start",
-        "get_py_runtime_address: Searching for PyRuntime section for PID {}",
-        pid
+    tracing::trace!(
+        target: "chronon::runtime::search",
+        pid,
+        "searching for PyRuntime section"
     );
 
     #[cfg(target_os = "linux")]
@@ -58,18 +57,20 @@ pub fn get_py_runtime_address(pid: i32) -> Result<usize> {
         let candidates = ["libpython", "python", "Python"];
 
         for candidate in &candidates {
-            debug_log!(
-                "PyRuntime candidate",
-                "get_py_runtime_address: Trying candidate '{}'",
-                candidate
+            tracing::trace!(
+                target: "chronon::runtime::search",
+                pid,
+                candidate,
+                "trying macOS runtime search candidate"
             );
             let address = search_process_maps_macos(pid, &task, "PyRuntime", candidate)?;
             if address != 0 {
-                debug_log!(
-                    "PyRuntime found",
-                    "get_py_runtime_address: Found PyRuntime at address 0x{:x} in '{}'",
-                    address,
-                    candidate
+                tracing::trace!(
+                    target: "chronon::runtime::search",
+                    pid,
+                    runtime_addr = %format!("0x{address:x}"),
+                    candidate,
+                    "found PyRuntime section"
                 );
                 return Ok(address);
             }
@@ -239,11 +240,12 @@ fn map_proc_maps_read_error(pid: i32, maps_file_path: &str, err: std::io::Error)
 
 #[cfg(target_os = "linux")]
 fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
-    debug_log!(
-        "Section search start",
-        "search_process_maps: Searching for section '{}' in mappings containing '{}'",
-        secname,
-        substr
+    tracing::trace!(
+        target: "chronon::runtime::search",
+        pid,
+        section = secname,
+        filename_hint = substr,
+        "searching process maps for runtime section"
     );
 
     let maps_file_path = format!("/proc/{pid}/maps");
@@ -260,10 +262,13 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
         if filename.contains(substr) {
             let result = search_elf_file(secname, entry.start_addr, Path::new(&entry.path))?;
             if result != 0 {
-                debug_log!(
-                    "Section found",
-                    "search_process_maps: Found section at 0x{:x}",
-                    result
+                tracing::trace!(
+                    target: "chronon::runtime::search",
+                    pid,
+                    section = secname,
+                    runtime_addr = %format!("0x{result:x}"),
+                    path = entry.path,
+                    "found runtime section in mapped image"
                 );
                 return Ok(result);
             }

@@ -285,7 +285,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ///
     /// This removes stale cache entries for threads that were not seen in the current sample.
     /// Called after each sampling pass to clean up dead thread entries.
-    #[tracing::instrument(name = "Invalidate frame cache", level = "debug", skip(self))]
     fn maybe_invalidate_frame_cache(&mut self) {
         let should_invalidate = self
             .frame_cache_mut()
@@ -304,7 +303,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ///
     /// # Errors
     /// Returns an error if reading interpreter or thread state from remote memory fails.
-    #[tracing::instrument(name = "Collect all stack traces", level = "debug", skip(self))]
     pub fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
         stats_do!(self.debug_config.collect_stats, {
             self.stats.total_samples += 1;
@@ -313,7 +311,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         #[cfg(target_os = "linux")]
         if let Some(controller) = self.process_controller_mut() {
             if let Err(e) = controller.drain_events() {
-                tracing::debug!("drain_events failed during sampling: {e}");
+                tracing::trace!(
+                    target: "chronon::ptrace::drain",
+                    error = %e,
+                    "drain_events failed during sampling"
+                );
             }
         }
 
@@ -375,12 +377,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
     /// Process a single interpreter: read state, update caches, collect threads.
     /// Returns (Option<InterpreterResult>, `next_interpreter_addr`, `should_break`).
-    #[tracing::instrument(
-        name = "Process interpreter",
-        level = "debug",
-        skip(self),
-        fields(interp_addr = %format!("0x{:x}", interp_addr.as_usize()))
-    )]
     fn process_single_interpreter(
         &mut self,
         interp_addr: InterpreterStateAddr,
@@ -410,7 +406,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     }
 
     /// Read interpreter state buffer from remote process.
-    #[tracing::instrument(name = "Read interpreter state", level = "trace", skip(self), fields(addr = %format!("0x{:x}", addr.as_usize())))]
     fn read_interpreter_buffer(&self, addr: InterpreterStateAddr) -> Result<Vec<u8>> {
         self.handle
             .read_memory(addr.as_remote(), INTERP_STATE_BUFFER_SIZE)
@@ -424,7 +419,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
     /// Update code object and TLBC caches based on generation counters.
     // CPython offset values fit in usize on 64-bit platforms
-    #[tracing::instrument(name = "Check cache generations", level = "trace", skip(self, buffer))]
     fn update_caches_from_interpreter(&mut self, buffer: &[u8]) {
         let code_gen = get_member_u64(
             buffer,
@@ -444,12 +438,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         }
     }
 
-    #[tracing::instrument(
-        name = "Walk thread list",
-        level = "debug",
-        skip(self, parsed),
-        fields(starting_tstate = %format!("0x{:x}", starting_tstate.as_usize()))
-    )]
     fn collect_threads_for_interpreter(
         &mut self,
         parsed: &ParsedInterpreterState,
@@ -484,12 +472,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ///
     /// - `--blocking`: suspend -> unwind Python -> resume
     /// - `--native`: suspend -> capture native -> unwind Python + raw native -> resume -> merge
-    #[tracing::instrument(
-        name = "Unwind thread (full)",
-        level = "debug",
-        skip(self),
-        fields(tstate = %format!("0x{:x}", ctx.tstate_addr.as_usize()))
-    )]
     fn unwind_thread_complete(
         &mut self,
         ctx: threads::ThreadSampleContext,
@@ -504,9 +486,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         let cpu_state = self.precompute_cpu_state(ctx.tstate_addr);
         let state = self.prepare_thread_for_unwind(ctx.tstate_addr)?;
-        let _span = state
-            .stopped
-            .map(|stopped| tracing::debug_span!("Thread stopped", tid = stopped.tid()).entered());
 
         #[cfg(target_os = "macos")]
         let mut state = state;
@@ -533,7 +512,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     }
 
     /// Get native thread ID from thread state address.
-    #[tracing::instrument(name = "Read native thread ID", level = "trace", skip(self), fields(tstate = %format!("0x{:x}", tstate_addr.as_usize())))]
     fn get_thread_id_for_tstate(&self, tstate_addr: ThreadStateAddr) -> Result<NativeThreadId> {
         let ts = chronon_python_engine::RemoteThreadState::read(
             &self.handle,
@@ -548,7 +526,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     /// Returns a stop token if the thread was successfully stopped.
     /// For core files, threads are already frozen so this returns `None`.
     /// Caller must call `resume_thread` when done.
-    #[tracing::instrument(name = "Stop thread", level = "debug", skip(self), fields(tid = %tid))]
     fn stop_thread(&mut self, tid: NativeThreadId) -> Option<chronon_suspend::ThreadStopped> {
         #[cfg(target_os = "linux")]
         {
@@ -570,11 +547,16 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                     Err(Error::ProcessNotFound(_)) => {
                         // Thread exited between enumeration and stop —
                         // normal race condition, not actionable by the user.
-                        tracing::debug!(tid = tid_i32, "thread exited before native unwinding");
+                        tracing::trace!(
+                            target: "chronon::ptrace::thread",
+                            tid = tid_i32,
+                            "thread exited before native unwinding"
+                        );
                         return None;
                     }
                     Err(e) => {
                         tracing::warn!(
+                            target: "chronon::ptrace::thread",
                             tid = tid_i32,
                             "failed to stop thread for native unwinding: {e}"
                         );
@@ -585,6 +567,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
             if self.native_config.enabled || self.profiling_config.blocking {
                 tracing::warn!(
+                    target: "chronon::unwinder::native",
                     "native/blocking profiling requires process controller but it was not initialized"
                 );
             }
@@ -600,6 +583,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             let Some(controller) = self.process_controller_mut() else {
                 if self.native_config.enabled || self.profiling_config.blocking {
                     tracing::warn!(
+                        target: "chronon::unwinder::native",
                         "native/blocking profiling requires process controller but it was not initialized"
                     );
                 }
@@ -618,7 +602,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             match result {
                 Ok(token) => Some(token),
                 Err(e) => {
-                    tracing::warn!(tid = %tid, "failed to stop thread for native unwinding: {e}");
+                    tracing::warn!(
+                        target: "chronon::mach::thread",
+                        tid = %tid,
+                        "failed to stop thread for native unwinding: {e}"
+                    );
                     None
                 }
             }
@@ -645,7 +633,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             );
             match result {
                 Ok(token) => return Some(token),
-                Err(e) => tracing::warn!(tid = stopped.tid(), "failed to resume thread: {e}"),
+                Err(e) => tracing::warn!(
+                    target: "chronon::ptrace::thread",
+                    tid = stopped.tid(),
+                    "failed to resume thread: {e}"
+                ),
             }
         }
         None
@@ -668,14 +660,17 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         match result {
             Ok(token) => Some(token),
             Err(e) => {
-                tracing::warn!(tid = stopped.tid(), "failed to resume thread: {e}");
+                tracing::warn!(
+                    target: "chronon::mach::thread",
+                    tid = stopped.tid(),
+                    "failed to resume thread: {e}"
+                );
                 None
             }
         }
     }
 
     /// Capture native state for a thread (assumes thread is already suspended).
-    #[tracing::instrument(name = "Capture native registers+stack", level = "debug", skip(self, stopped), fields(tid = %tid))]
     fn capture_native_state(
         &self,
         tid: NativeThreadId,
@@ -907,11 +902,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     /// Common implementation for merging native stack with Python frames.
     ///
     /// Handles native unwinding, error recording, and debug output.
-    #[tracing::instrument(
-        name = "Merge native into Python stack",
-        level = "debug",
-        skip(self, python_frames, unwind_result)
-    )]
     fn merge_with_native(
         &mut self,
         python_frames: Vec<crate::types::frame::FrameInfo>,
@@ -939,7 +929,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                         hybrid_buf,
                     )),
                     Err((err, python_frames)) => {
-                        tracing::debug!(name: "Stack merge failed", "{}", err);
+                        tracing::trace!(
+                            target: "chronon::unwinder::native",
+                            error = %err,
+                            "stack merge failed"
+                        );
                         self.hybrid_buf = hybrid_buf;
                         // Record merge error only when no framehop error explains the failure
                         if framehop_error_kind.is_none() {
@@ -1046,11 +1040,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ///
     /// # Errors
     /// Returns an error if reading thread/frame state fails or the callback returns an error.
-    #[tracing::instrument(
-        name = "Enumerate thread stacks",
-        level = "debug",
-        skip(self, callback)
-    )]
     pub fn for_each_thread_stack<F>(&mut self, mut callback: F) -> Result<()>
     where
         F: FnMut(u64, &FrameList, threads::ThreadStatus) -> Result<()>,
@@ -1062,7 +1051,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         #[cfg(target_os = "linux")]
         if let Some(controller) = self.process_controller_mut() {
             if let Err(e) = controller.drain_events() {
-                tracing::debug!("drain_events failed during sampling: {e}");
+                tracing::trace!(
+                    target: "chronon::ptrace::drain",
+                    error = %e,
+                    "drain_events failed during sampling"
+                );
             }
         }
 
@@ -1145,12 +1138,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     }
 
     /// Unwind a thread and return just the `FrameList` (no `ThreadInfo` allocation).
-    #[tracing::instrument(
-        name = "Unwind thread (frames only)",
-        level = "debug",
-        skip(self),
-        fields(tstate = %format!("0x{:x}", ctx.tstate_addr.as_usize()))
-    )]
     fn unwind_thread_frames_only(
         &mut self,
         ctx: threads::ThreadSampleContext,
@@ -1165,9 +1152,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         let cpu_state = self.precompute_cpu_state(ctx.tstate_addr);
         let state = self.prepare_thread_for_unwind(ctx.tstate_addr)?;
-        let _span = state
-            .stopped
-            .map(|stopped| tracing::debug_span!("Thread stopped", tid = stopped.tid()).entered());
 
         #[cfg(target_os = "macos")]
         let mut state = state;
@@ -1295,11 +1279,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ///
     /// These are threads created via `pthread_create`, `std::thread`, etc. that
     /// don't have a Python thread state.
-    #[tracing::instrument(
-        name = "Sample native-only threads",
-        level = "debug",
-        skip(self, callback)
-    )]
     fn sample_native_only_threads<F>(&mut self, callback: &mut F) -> Result<()>
     where
         F: FnMut(u64, FrameList, threads::ThreadStatus) -> Result<()>,
@@ -1320,6 +1299,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         }
 
         tracing::debug!(
+            target: "chronon::unwinder::native",
             "Sampling {} native-only threads (out of {} total, {} Python)",
             native_only_count,
             total_threads,

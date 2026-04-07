@@ -135,7 +135,6 @@ impl<'a> ElfImageLayout<'a> {
 ///
 /// This is the core extraction logic shared between `ModuleManager` and
 /// `CoreModuleLoader`.
-#[tracing::instrument(name = "Extract ELF DWARF sections", level = "trace", skip(elf, mmap))]
 pub(crate) fn extract_elf_sections(elf: &Elf, mmap: &Mmap) -> ElfSectionInfo {
     let base_svma = calculate_base_svma(elf);
     let eh_frame = find_section_by_name(".eh_frame", elf, mmap);
@@ -162,7 +161,6 @@ pub(crate) fn extract_elf_sections(elf: &Elf, mmap: &Mmap) -> ElfSectionInfo {
 ///
 /// Opens the file, memory maps it, parses the ELF, and extracts sections.
 /// This is a convenience wrapper around `extract_elf_sections`.
-#[tracing::instrument(name = "Load ELF sections from file", level = "debug", skip(), fields(path = %path.display()))]
 pub(crate) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo> {
     use std::fs::File;
 
@@ -266,7 +264,6 @@ fn calculate_memory_range(elf: &Elf) -> (u64, u64) {
 ///
 /// This is the shared conversion logic used by both `ModuleManager`
 /// and `CoreModuleLoader`.
-#[tracing::instrument(name = "Convert ELF module to framehop", level = "trace", skip(module), fields(name = %module.name))]
 pub(crate) fn module_to_framehop(
     module: &ModuleInfo,
 ) -> Option<framehop::Module<FramehopSectionData>> {

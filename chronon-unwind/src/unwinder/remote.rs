@@ -267,12 +267,12 @@ impl UnwinderBuilder {
         }
     }
 
-    #[tracing::instrument(name = "attach_process", level = "info", fields(pid = %pid))]
     pub fn from_pid(pid: libc::pid_t) -> Result<Self> {
         use crate::python::runtime::search::get_py_runtime_address;
 
         let runtime_start_address_raw = get_py_runtime_address(pid)?;
-        tracing::trace!(
+        tracing::debug!(
+            target: "chronon::unwinder::attach",
             pid = pid,
             runtime_addr = %format!("0x{:x}", runtime_start_address_raw),
             "PyRuntime address found"
@@ -285,11 +285,16 @@ impl UnwinderBuilder {
         let runtime_start_address = RemoteAddress::new(runtime_start_address_raw);
 
         let process = crate::attach(pid)?;
-        tracing::trace!(pid = pid, "Process attached, discovering debug offsets");
+        tracing::debug!(
+            target: "chronon::unwinder::attach",
+            pid = pid,
+            "Process attached, discovering debug offsets"
+        );
 
         let debug_offsets = discover_debug_offsets(&process, runtime_start_address)
             .context("while discovering Python runtime layout information")?;
-        tracing::trace!(
+        tracing::debug!(
+            target: "chronon::unwinder::attach",
             major = debug_offsets.major_version(),
             minor = debug_offsets.minor_version(),
             "Debug offsets discovered successfully"
@@ -323,7 +328,6 @@ impl UnwinderBuilder {
 /// Try to discover debug offsets from a process.
 /// First tries offset 0 (standard 3.13+), then offset 72 (patched 3.12 fork).
 /// Validates that buffer sizes are sufficient after parsing.
-#[tracing::instrument(name = "Discover Python debug offsets", level = "debug", skip(process), fields(runtime_addr = %format!("0x{:x}", runtime_start_address.as_usize())))]
 fn discover_debug_offsets<P: crate::ProcessMemory>(
     process: &P,
     runtime_start_address: RemoteAddress,
@@ -827,7 +831,10 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         {
             if let Some(unwinder) = N::as_mut(&mut self.native_unwinder) {
                 if unwinder.check_and_refresh_modules(self.r_debug_reader.as_ref()) {
-                    tracing::debug!("Library change detected via r_debug polling");
+                    tracing::debug!(
+                        target: "chronon::unwinder::native",
+                        "Library change detected via r_debug polling"
+                    );
                 }
             }
         }
@@ -839,13 +846,17 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             if self.native_sample_count <= MACOS_EAGER_MODULE_REFRESH_SAMPLES {
                 if let Err(e) = unwinder.refresh_modules() {
                     tracing::trace!(
+                        target: "chronon::unwinder::native",
                         sample = self.native_sample_count,
                         error = %e,
                         "eager macOS native module refresh failed"
                     );
                 }
             } else if unwinder.check_and_refresh_modules() {
-                tracing::debug!("Library change detected via dyld timestamp polling");
+                tracing::debug!(
+                    target: "chronon::unwinder::native",
+                    "Library change detected via dyld timestamp polling"
+                );
             }
         }
     }
@@ -864,6 +875,11 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     pub(super) fn init_process_controller(&mut self, pid: i32) -> chronon_process::Result<()> {
         use chronon_suspend::ProcessController;
 
+        tracing::debug!(
+            target: "chronon::ptrace::attach",
+            pid,
+            "initializing ptrace process controller"
+        );
         let mut controller = ProcessController::new(pid);
 
         controller.seize_all_threads()?;
@@ -874,12 +890,20 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             if let Ok(process) = chronon_process::process::linux::LinuxProcess::new(pid) {
                 self.r_debug_reader = crate::native::r_debug::RDebugReader::new(pid, process);
                 if self.r_debug_reader.is_some() {
-                    tracing::debug!("r_debug reader initialized for library change detection");
+                    tracing::debug!(
+                        target: "chronon::unwinder::native",
+                        "r_debug reader initialized for library change detection"
+                    );
                 }
             }
         }
 
         self.process_controller = Some(controller);
+        tracing::debug!(
+            target: "chronon::ptrace::attach",
+            pid,
+            "ptrace process controller initialized"
+        );
         Ok(())
     }
 
@@ -893,11 +917,21 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         pid: i32,
         task: mach2::port::mach_port_t,
     ) -> chronon_process::Result<()> {
+        tracing::debug!(
+            target: "chronon::unwinder::attach",
+            pid,
+            "initializing process controller"
+        );
         let mut controller = chronon_suspend::ProcessController::new(pid, task);
 
         controller.seize_all_threads()?;
 
         self.process_controller = Some(controller);
+        tracing::debug!(
+            target: "chronon::unwinder::attach",
+            pid,
+            "process controller initialized"
+        );
         Ok(())
     }
 

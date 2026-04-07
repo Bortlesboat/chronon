@@ -10,9 +10,7 @@ use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
 use chronon_process::{ErrorContext, RemoteAddress, Result};
-pub use chronon_python_engine::objects::code::{
-    make_frame_info, make_location_info, parse_linetable,
-};
+pub use chronon_python_engine::objects::code::{make_location_info, parse_linetable};
 use chronon_python_engine::objects::reading::{read_py_bytes, read_py_str};
 use chronon_python_engine::objects::remote::RemoteCodeObject;
 use chronon_python_engine::{CodeObjectAddr, FrameInfo, LocationInfo, TLBCIndex};
@@ -34,11 +32,6 @@ enum TlbcError {
 
 /// Get the TLBC bytecode address for a given code object and `tlbc_index`.
 /// Handles the TLBC cache lookup and population for free-threaded builds.
-#[tracing::instrument(
-    name = "Resolve TLBC bytecode address",
-    level = "trace",
-    skip(unwinder)
-)]
 fn get_tlbc_bytecode_addr<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -113,7 +106,6 @@ fn get_tlbc_bytecode_addr<
 
 /// Read the TLBC array for a code object from remote memory.
 /// Returns (array of bytecode addresses, array size).
-#[tracing::instrument(name = "Read TLBC array from remote", level = "trace", skip(unwinder), fields(code_addr = %format!("0x{:x}", code_addr.as_usize())))]
 fn read_tlbc_array<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &RemoteUnwinder<P, C, S, N>,
     code_addr: CodeObjectAddr,
@@ -184,7 +176,6 @@ fn read_tlbc_array<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: Na
 /// metadata (function name, filename, linetable, etc.). If the metadata is
 /// already cached, it returns the cached version. Otherwise, it reads from
 /// remote memory, caches the result, and returns it.
-#[tracing::instrument(name = "Get/read code object metadata", level = "trace", skip(unwinder), fields(code_addr = %format!("0x{:x}", cache_key)))]
 fn get_or_read_code_metadata<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -252,10 +243,12 @@ fn get_or_read_code_metadata<
 
     let first_lineno = code_object.firstlineno();
     let addr_code_adaptive = code_object.addr_code_adaptive();
+    let basename_start = memchr::memrchr(b'/', file.as_bytes()).map_or(0, |i| (i + 1) as u16);
 
     let new_meta = CachedCodeMetadata {
         func_name: func.into(),
         file_name: file.into(),
+        basename_start,
         first_lineno,
         linetable: linetable.into(),
         addr_code_adaptive,
@@ -272,7 +265,6 @@ fn get_or_read_code_metadata<
 ///
 /// For free-threaded builds with thread-local bytecode, this function looks up
 /// the TLBC bytecode address. Otherwise, it uses the main code adaptive address.
-#[tracing::instrument(name = "Calculate bytecode offset", level = "trace", skip(unwinder))]
 fn calculate_bytecode_offset<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -313,15 +305,6 @@ fn calculate_bytecode_offset<
 ///
 /// # Errors
 /// Returns an error if reading the code object or its fields from remote memory fails.
-#[tracing::instrument(
-    name = "Parse code object fields",
-    level = "trace",
-    skip(unwinder),
-    fields(
-        code_addr = %format!("0x{:x}", address),
-        instr_ptr = %format!("0x{:x}", instruction_pointer)
-    )
-)]
 pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     address: CodeObjectAddr,
@@ -415,13 +398,14 @@ pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
         None
     };
 
-    let tuple = make_frame_info(
-        meta.file_name.clone(),
+    let tuple = FrameInfo {
+        file_name: meta.file_name.clone(),
         location,
-        meta.func_name.clone(),
-        opcode_obj,
+        func_name: meta.func_name.clone(),
+        opcode: opcode_obj,
         is_entry,
-    );
+        basename_start: meta.basename_start,
+    };
 
     debug_log!(
         "Code object parsed",

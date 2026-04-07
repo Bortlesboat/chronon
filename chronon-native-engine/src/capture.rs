@@ -231,7 +231,6 @@ mod linux_live {
     }
 
     impl ThreadCapture for LinuxLiveCapture {
-        #[tracing::instrument(name = "Capture thread state (Linux)", level = "trace", skip(self))]
         fn capture_inner(&self, tid: NativeThreadId) -> Option<CapturedState> {
             let tid_i32 = tid.as_u64() as i32;
 

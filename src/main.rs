@@ -5,75 +5,102 @@ mod cli;
 mod control;
 mod subprocess_tracker;
 
+use std::env;
+use std::fmt as stdfmt;
+
 use clap::Parser;
 use cli::output::CliDiagnostic;
 use cli::{commands, Cli, Commands};
+use tracing::{Event, Level, Metadata, Subscriber};
 use tracing_error::ErrorLayer;
-use tracing_subscriber::{fmt, prelude::*, EnvFilter, Registry};
+use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
+use tracing_subscriber::fmt::{self as tracing_fmt, FmtContext};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::{prelude::*, EnvFilter, Registry};
 
-#[cfg(feature = "self-trace")]
-fn extract_self_trace_path(cli: &Cli) -> Option<&str> {
-    match &cli.command {
-        Commands::Run(args) => args.self_trace_path(),
-        Commands::Benchmark(args) => args.self_trace_path(),
-        Commands::Dump(_) | Commands::Replay(_) => None,
+#[derive(Debug, Clone, Copy, Default)]
+struct ChrononLogFormatter;
+
+impl<S, N> FormatEvent<S, N> for ChrononLogFormatter
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+    N: for<'writer> FormatFields<'writer> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> stdfmt::Result {
+        let meta = event.metadata();
+        let ansi = writer.has_ansi_escapes();
+        write_prefix(&mut writer, meta, ansi)?;
+        ctx.format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
+
+fn write_prefix(writer: &mut Writer<'_>, meta: &Metadata<'_>, ansi: bool) -> stdfmt::Result {
+    write_styled(
+        writer,
+        meta.level().as_str(),
+        level_style(meta.level()),
+        ansi,
+    )?;
+    if let Some(category) = explicit_category(meta) {
+        write_styled(writer, "/", "2", ansi)?;
+        write_styled(writer, category, "1;36", ansi)?;
+    }
+    writer.write_char(' ')?;
+    Ok(())
+}
+
+fn explicit_category<'a>(meta: &'a Metadata<'a>) -> Option<&'a str> {
+    meta.target().strip_prefix("chronon::")
+}
+
+fn level_style(level: &Level) -> &'static str {
+    match *level {
+        Level::TRACE => "2",
+        Level::DEBUG => "1;34",
+        Level::INFO => "1;32",
+        Level::WARN => "1;33",
+        Level::ERROR => "1;31",
+    }
+}
+
+fn write_styled(writer: &mut Writer<'_>, text: &str, style: &str, ansi: bool) -> stdfmt::Result {
+    if ansi {
+        write!(writer, "\x1b[{style}m{text}\x1b[0m")
+    } else {
+        writer.write_str(text)
+    }
+}
+
+const DEFAULT_LOG_FILTER: &str = "warn";
+fn load_log_filter() -> EnvFilter {
+    match env::var("RUST_LOG") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                EnvFilter::new(DEFAULT_LOG_FILTER)
+            } else {
+                EnvFilter::try_new(trimmed).unwrap_or_else(|e| {
+                    eprintln!("Warning: invalid RUST_LOG filter ({e}), falling back to '{DEFAULT_LOG_FILTER}'");
+                    EnvFilter::new(DEFAULT_LOG_FILTER)
+                })
+            }
+        }
+        Err(_) => EnvFilter::new(DEFAULT_LOG_FILTER),
     }
 }
 
 /// Initialize the tracing/logging subscriber.
-///
-/// When the `self-trace` feature is enabled and a trace path is configured,
-/// a Chrome-format trace layer is added. Returns a flush guard that must be
-/// held alive for the duration of the program.
-#[cfg(feature = "self-trace")]
-fn init_tracing(cli: &Cli) -> Result<Option<tracing_chrome::FlushGuard>, String> {
-    let fmt_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-
-    let fmt_layer = fmt::layer()
-        .with_span_events(fmt::format::FmtSpan::CLOSE)
-        .with_thread_ids(true)
-        .with_file(true)
-        .with_line_number(true)
-        .with_filter(fmt_filter);
-
-    if let Some(path) = extract_self_trace_path(cli) {
-        let file = std::fs::File::create(path)
-            .map_err(|e| format!("Failed to create self-trace output file '{path}': {e}"))?;
-        let chrome_filter = EnvFilter::new(
-            "chronon_unwind=trace,chronon=trace,chronon_suspend=trace,chronon_process=trace,warn",
-        );
-        let (chrome_layer, guard) = tracing_chrome::ChromeLayerBuilder::new()
-            .writer(std::io::BufWriter::new(file))
-            .include_args(true)
-            .build();
-
-        let subscriber = Registry::default()
-            .with(fmt_layer)
-            .with(ErrorLayer::default())
-            .with(chrome_layer.with_filter(chrome_filter));
-        tracing::subscriber::set_global_default(subscriber)
-            .map_err(|e| format!("Failed to set global tracing subscriber: {e}"))?;
-        Ok(Some(guard))
-    } else {
-        let subscriber = Registry::default()
-            .with(fmt_layer)
-            .with(ErrorLayer::default());
-        tracing::subscriber::set_global_default(subscriber)
-            .map_err(|e| format!("Failed to set global tracing subscriber: {e}"))?;
-        Ok(None)
-    }
-}
-
-/// Initialize the tracing/logging subscriber (no self-trace support).
-#[cfg(not(feature = "self-trace"))]
 fn init_tracing() -> Result<(), String> {
-    let fmt_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let fmt_filter = load_log_filter();
 
-    let fmt_layer = fmt::layer()
-        .with_span_events(fmt::format::FmtSpan::CLOSE)
-        .with_thread_ids(true)
-        .with_file(true)
-        .with_line_number(true)
+    let fmt_layer = tracing_fmt::layer()
+        .event_format(ChrononLogFormatter)
         .with_filter(fmt_filter);
 
     let subscriber = Registry::default()
@@ -107,23 +134,6 @@ fn dispatch_command(command: Commands) {
 
 fn main() {
     let cli = Cli::parse();
-
-    #[cfg(feature = "self-trace")]
-    let _chrome_guard = match init_tracing(&cli) {
-        Ok(guard) => guard,
-        Err(err) => {
-            eprintln!(
-                "{}",
-                CliDiagnostic::error("Chronon couldn't initialize its tracing/logging pipeline.")
-                    .cause(err)
-                    .fix("Check the `RUST_LOG` filter and any `--self-trace` output path, then retry.")
-                    .render()
-            );
-            std::process::exit(2);
-        }
-    };
-
-    #[cfg(not(feature = "self-trace"))]
     if let Err(err) = init_tracing() {
         eprintln!(
             "{}",

@@ -1,10 +1,8 @@
 //! Per-thread data structures for Gecko format.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::{FrameData, CATEGORY_NATIVE, CATEGORY_PYTHON, RESOURCE_TYPE_LIBRARY};
-
-type FuncCacheKey = (u32, u32, u32, Option<i32>, Option<i32>, bool);
 
 pub struct GeckoFrameArgs {
     pub name_idx: u32,
@@ -60,13 +58,20 @@ pub struct ThreadData {
     pub marker_categories: Vec<u32>,
     pub marker_data: Vec<MarkerData>,
 
-    stack_cache: FxHashMap<(u32, Option<u32>), u32>,
-    frame_cache: FxHashMap<(u32, i32, Option<i32>, Option<i32>), u32>,
-    func_cache: FxHashMap<FuncCacheKey, u32>,
+    stack_cache: FxHashMap<u128, u32>,
+    frame_cache: FxHashMap<u128, u32>,
+    func_cache: FxHashMap<u64, u32>,
     resource_cache: FxHashMap<u32, u32>,
+    stack_lookup_cache: FxHashMap<u64, Vec<StackLookupEntry>>,
     last_stack_idx: Option<u32>,
     last_stack_hash: u64,
     last_frame_data: Vec<FrameData>,
+    last_stack_match: Option<(u64, usize)>,
+}
+
+struct StackLookupEntry {
+    frame_data: Vec<FrameData>,
+    stack_idx: Option<u32>,
 }
 
 impl ThreadData {
@@ -99,37 +104,109 @@ impl ThreadData {
             marker_phases: Vec::with_capacity(64),
             marker_categories: Vec::with_capacity(64),
             marker_data: Vec::with_capacity(64),
-            stack_cache: FxHashMap::default(),
-            frame_cache: FxHashMap::default(),
-            func_cache: FxHashMap::default(),
-            resource_cache: FxHashMap::default(),
+            stack_cache: FxHashMap::with_capacity_and_hasher(256, FxBuildHasher),
+            frame_cache: FxHashMap::with_capacity_and_hasher(128, FxBuildHasher),
+            func_cache: FxHashMap::with_capacity_and_hasher(64, FxBuildHasher),
+            resource_cache: FxHashMap::with_capacity_and_hasher(32, FxBuildHasher),
+            stack_lookup_cache: FxHashMap::with_capacity_and_hasher(256, FxBuildHasher),
             last_stack_idx: None,
             last_stack_hash: 0,
             last_frame_data: Vec::with_capacity(32),
+            last_stack_match: None,
         }
     }
 
     #[inline]
-    pub(super) fn matches_last_stack(&self, frame_data: &[FrameData], stack_hash: u64) -> bool {
-        self.last_stack_hash == stack_hash && self.last_frame_data == frame_data
+    fn encode_func_key(name_idx: u32, file_idx: u32) -> u64 {
+        (u64::from(name_idx) << 32) | u64::from(file_idx)
     }
 
     #[inline]
-    pub(super) fn last_stack_idx(&self) -> Option<u32> {
-        self.last_stack_idx
+    fn encode_option_u32(value: Option<u32>) -> u64 {
+        value.map_or(0, |v| u64::from(v) + 1)
     }
 
     #[inline]
-    pub(super) fn update_last_stack_cache(
+    fn encode_option_i32(value: Option<i32>) -> u64 {
+        value.map_or(0, |v| (u64::from(v as u32) << 1) | 1)
+    }
+
+    #[inline]
+    fn encode_stack_key(frame_idx: u32, prefix: Option<u32>) -> u128 {
+        u128::from(frame_idx) | (u128::from(Self::encode_option_u32(prefix)) << 32)
+    }
+
+    #[inline]
+    fn encode_frame_key(func_idx: u32, line: Option<i32>, column: Option<i32>) -> u128 {
+        u128::from(func_idx)
+            | (u128::from(Self::encode_option_i32(line)) << 32)
+            | (u128::from(Self::encode_option_i32(column)) << 65)
+    }
+
+    #[inline]
+    pub(super) fn cached_stack_idx(
+        &mut self,
+        frame_data: &[FrameData],
+        stack_hash: u64,
+    ) -> Option<Option<u32>> {
+        if self.last_stack_hash == stack_hash && self.last_frame_data == frame_data {
+            return Some(self.last_stack_idx);
+        }
+
+        if let Some((last_hash, last_slot)) = self.last_stack_match {
+            if last_hash == stack_hash {
+                let last_match = self
+                    .stack_lookup_cache
+                    .get(&stack_hash)
+                    .and_then(|entries| entries.get(last_slot))
+                    .filter(|entry| entry.frame_data == frame_data)
+                    .map(|entry| entry.stack_idx);
+                if last_match.is_some() {
+                    return last_match;
+                }
+            }
+        }
+
+        let matched = self
+            .stack_lookup_cache
+            .get(&stack_hash)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .find(|(_, entry)| entry.frame_data == frame_data)
+                    .map(|(slot, entry)| (slot, entry.stack_idx))
+            });
+
+        if let Some((slot, stack_idx)) = matched {
+            self.last_stack_match = Some((stack_hash, slot));
+            Some(stack_idx)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn cache_stack_idx(
         &mut self,
         frame_data: &[FrameData],
         stack_hash: u64,
         stack_idx: Option<u32>,
     ) {
+        let entries = self
+            .stack_lookup_cache
+            .entry(stack_hash)
+            .or_insert_with(|| Vec::with_capacity(1));
+        let slot = entries.len();
+        entries.push(StackLookupEntry {
+            frame_data: frame_data.to_vec(),
+            stack_idx,
+        });
         self.last_stack_hash = stack_hash;
         self.last_stack_idx = stack_idx;
         self.last_frame_data.clear();
         self.last_frame_data.extend_from_slice(frame_data);
+        self.last_stack_match = Some((stack_hash, slot));
     }
 
     pub fn add_marker(
@@ -166,14 +243,7 @@ impl ThreadData {
             CATEGORY_NATIVE
         };
 
-        let func_key = (
-            name_idx,
-            file_idx,
-            resource_name_idx,
-            func_line,
-            func_column,
-            is_python,
-        );
+        let func_key = Self::encode_func_key(name_idx, file_idx);
         let func_idx = if let Some(&idx) = self.func_cache.get(&func_key) {
             idx
         } else {
@@ -201,7 +271,7 @@ impl ThreadData {
             idx
         };
 
-        let frame_key = (func_idx, address, line, column);
+        let frame_key = Self::encode_frame_key(func_idx, line, column);
         let frame_idx = if let Some(&idx) = self.frame_cache.get(&frame_key) {
             idx
         } else {
@@ -216,7 +286,7 @@ impl ThreadData {
             idx
         };
 
-        let stack_key = (frame_idx, prefix);
+        let stack_key = Self::encode_stack_key(frame_idx, prefix);
         if let Some(&idx) = self.stack_cache.get(&stack_key) {
             idx
         } else {
@@ -236,7 +306,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn last_stack_cache_requires_exact_match() {
+    fn stack_cache_requires_exact_match() {
         let mut thread = ThreadData::new(7, false);
         let frame_data = [
             FrameData::Python {
@@ -258,13 +328,12 @@ mod tests {
             },
         ];
 
-        assert!(!thread.matches_last_stack(&frame_data, 123));
+        assert_eq!(thread.cached_stack_idx(&frame_data, 123), None);
 
-        thread.update_last_stack_cache(&frame_data, 123, Some(9));
+        thread.cache_stack_idx(&frame_data, 123, Some(9));
 
-        assert!(thread.matches_last_stack(&frame_data, 123));
-        assert_eq!(thread.last_stack_idx(), Some(9));
-        assert!(!thread.matches_last_stack(&frame_data, 124));
+        assert_eq!(thread.cached_stack_idx(&frame_data, 123), Some(Some(9)));
+        assert_eq!(thread.cached_stack_idx(&frame_data, 124), None);
 
         let changed = [FrameData::Python {
             name_idx: 1,
@@ -273,10 +342,9 @@ mod tests {
             column: 0,
             is_python: true,
         }];
-        thread.update_last_stack_cache(&changed, 123, Some(11));
+        thread.cache_stack_idx(&changed, 123, Some(11));
 
-        assert!(!thread.matches_last_stack(&frame_data, 123));
-        assert!(thread.matches_last_stack(&changed, 123));
-        assert_eq!(thread.last_stack_idx(), Some(11));
+        assert_eq!(thread.cached_stack_idx(&frame_data, 123), Some(Some(9)));
+        assert_eq!(thread.cached_stack_idx(&changed, 123), Some(Some(11)));
     }
 }

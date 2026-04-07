@@ -385,7 +385,6 @@ impl DyldModuleManager {
     ///
     /// # Errors
     /// Returns an error if reading dyld image information from the target process fails.
-    #[tracing::instrument(name = "Refresh dyld modules", level = "debug", skip(self))]
     pub fn refresh(&mut self) -> Result<bool> {
         let (_, image_infos) = self.read_current_image_infos()?;
         let new_modules = self.read_image_info_array(&image_infos)?;
@@ -602,11 +601,6 @@ impl DyldModuleManager {
     }
 
     /// Build framehop modules from loaded module information.
-    #[tracing::instrument(
-        name = "Build framehop module list (macOS)",
-        level = "debug",
-        skip(self)
-    )]
     pub fn build_framehop_modules(&mut self) -> Vec<framehop::Module<FramehopSectionData>> {
         self.ensure_section_info_loaded();
         self.modules.iter().filter_map(module_to_framehop).collect()
@@ -630,7 +624,6 @@ impl ModuleSource for DyldModuleManager {
 /// # Errors
 /// Returns an error if the file cannot be opened or parsed as a Mach-O binary.
 // 64-bit platform: Mach-O u64 offsets/sizes fit in usize
-#[tracing::instrument(name = "Load Mach-O unwind sections", level = "debug", skip(), fields(path = %path.display()))]
 pub fn load_macho_sections_from_path(path: &Path) -> Result<MachoSectionInfo> {
     let mmap = map_file_readonly(path)?;
     let data = match FileKind::parse(mmap.as_ref()) {
@@ -994,7 +987,6 @@ fn extract_macho_sections_from_slice(macho: &MachO, data: &[u8]) -> MachoSection
 }
 
 /// Convert a `ModuleInfo` to a framehop Module.
-#[tracing::instrument(name = "Convert Mach-O module to framehop", level = "trace", skip(module), fields(name = %module.name))]
 pub fn module_to_framehop(module: &ModuleInfo) -> Option<framehop::Module<FramehopSectionData>> {
     let section_info = module.section_info.as_ref()?;
 

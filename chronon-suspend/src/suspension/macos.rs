@@ -106,7 +106,7 @@ impl ProcessController {
 
         for thread_port in threads {
             if let std::collections::btree_map::Entry::Vacant(e) = self.threads.entry(thread_port) {
-                trace!(target: "mach::thread", thread_port, "thread seized/tracked");
+                trace!(target: "chronon::mach::thread", thread_port, "thread seized/tracked");
                 e.insert(ThreadInfo {
                     port: thread_port,
                     state: ThreadState::Running,
@@ -124,7 +124,7 @@ impl ProcessController {
     pub fn stop_thread(&mut self, tid: u32) -> Result<ThreadStopped> {
         if let Some(info) = self.threads.get(&tid) {
             if let ThreadState::Stopped(reason) = info.state {
-                trace!(target: "mach::thread", tid, ?reason, "thread already stopped");
+                trace!(target: "chronon::mach::thread", tid, ?reason, "thread already stopped");
                 return Ok(ThreadStopped::new(tid, info.generation, reason));
             }
         }
@@ -135,7 +135,7 @@ impl ProcessController {
             .map(|info| info.port)
             .ok_or_else(|| Error::RuntimeError(format!("Unknown thread {tid}")))?;
 
-        trace!(target: "mach::thread", tid, "suspending thread");
+        trace!(target: "chronon::mach::thread", tid, "suspending thread");
         let kr = unsafe { thread_suspend(thread_port) };
         if kr != KERN_SUCCESS {
             return Err(Error::RuntimeError(format!(
@@ -170,7 +170,7 @@ impl ProcessController {
                 state: ThreadState::Stopped(_),
                 generation: current_generation,
             }) if current_generation == generation => {
-                trace!(target: "mach::thread", tid, "resuming thread");
+                trace!(target: "chronon::mach::thread", tid, "resuming thread");
                 let kr = unsafe { thread_resume(port) };
                 if kr != KERN_SUCCESS {
                     // Thread may have exited - deallocate our send right
@@ -213,7 +213,7 @@ impl ProcessController {
 
         for tid in dead_threads {
             if let Some(info) = self.threads.remove(&tid) {
-                debug!(target: "mach::thread", tid, "thread exited, removing from tracking");
+                debug!(target: "chronon::mach::thread", tid, "thread exited, removing from tracking");
                 self.record_event(Some(tid), EventKind::ThreadDetached);
                 unsafe { mach_port_deallocate(mach_task_self(), info.port) };
             }
@@ -222,7 +222,7 @@ impl ProcessController {
         let mut new_count = 0;
         for thread_port in current_threads {
             if !self.threads.contains_key(&thread_port) {
-                debug!(target: "mach::thread", thread_port, "new thread discovered");
+                debug!(target: "chronon::mach::thread", thread_port, "new thread discovered");
                 self.record_event(
                     Some(thread_port),
                     EventKind::ThreadCreated { parent_tid: None },
@@ -247,7 +247,7 @@ impl ProcessController {
 
     pub fn detach_all(&mut self) {
         for (&tid, info) in &self.threads {
-            trace!(target: "mach::thread", tid, "detaching thread");
+            trace!(target: "chronon::mach::thread", tid, "detaching thread");
             self.record_event(Some(tid), EventKind::ThreadDetached);
             unsafe { mach_port_deallocate(mach_task_self(), info.port) };
         }

@@ -2,11 +2,20 @@
 //!
 //! All functions read from procfs and never require ptrace attachment.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::File;
 use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 
 use crate::{LinuxProcess, NativeThreadId, ProcessImageIdentity, ProcessMemory, RemoteAddress};
 
 use super::CpuState;
+
+thread_local! {
+    static THREAD_STAT_FILES: RefCell<HashMap<(i32, u64), File>> = RefCell::new(HashMap::new());
+}
 
 /// Check whether `pid` is alive by inspecting `/proc/<pid>/task`.
 ///
@@ -87,26 +96,43 @@ pub(super) fn process_image_identity(pid: i32) -> Option<ProcessImageIdentity> {
 /// The single-character thread state comes from `proc_pid_stat(5)`:
 /// https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html
 pub(super) fn thread_cpu_state(pid: i32, tid: NativeThreadId) -> CpuState {
-    let stat_path = format!("/proc/{pid}/task/{}/stat", tid.as_u64());
-    let Ok(mut file) = std::fs::File::open(&stat_path) else {
-        return CpuState::Unknown;
-    };
+    let key = (pid, tid.as_u64());
+    THREAD_STAT_FILES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let file = match cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let stat_path = format!("/proc/{pid}/task/{}/stat", tid.as_u64());
+                let Ok(file) = File::open(&stat_path) else {
+                    return CpuState::Unknown;
+                };
+                entry.insert(file)
+            }
+        };
 
-    let mut buffer = [0u8; 2048];
-    let Ok(bytes_read) = file.read(&mut buffer[..2047]) else {
-        return CpuState::Unknown;
-    };
-    if bytes_read == 0 {
-        return CpuState::Unknown;
-    }
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            cache.remove(&key);
+            return CpuState::Unknown;
+        }
 
-    parse_thread_cpu_state(&buffer[..bytes_read])
+        let mut buffer = [0u8; 2048];
+        let Ok(bytes_read) = file.read(&mut buffer[..2047]) else {
+            cache.remove(&key);
+            return CpuState::Unknown;
+        };
+        if bytes_read == 0 {
+            cache.remove(&key);
+            return CpuState::Unknown;
+        }
+
+        parse_thread_cpu_state(&buffer[..bytes_read])
+    })
 }
 
 fn parse_thread_cpu_state(bytes: &[u8]) -> CpuState {
     // Use rposition to find the *last* `)` because the comm field can
     // contain arbitrary characters including parens (e.g. `foo)bar`).
-    let Some(p) = bytes.iter().rposition(|&byte| byte == b')') else {
+    let Some(p) = memchr::memrchr(b')', bytes) else {
         return CpuState::Unknown;
     };
 

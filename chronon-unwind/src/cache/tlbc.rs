@@ -97,7 +97,6 @@ impl TLBCCache {
     }
 
     /// Clears cache if generation changed to prevent using stale thread indices.
-    #[tracing::instrument(name = "TLBC cache: check generation", level = "trace", skip(self))]
     pub fn check_generation(&mut self, new_generation: u32) -> bool {
         if new_generation == self.generation {
             false
@@ -110,7 +109,6 @@ impl TLBCCache {
     }
 
     /// Looks up cached TLBC array, removing stale entries (generation mismatch).
-    #[tracing::instrument(name = "TLBC cache: lookup", level = "trace", skip(self))]
     pub fn get(
         &mut self,
         code_addr: CodeObjectAddr,
@@ -135,7 +133,6 @@ impl TLBCCache {
     }
 
     /// Inserts pre-read TLBC entry (avoids borrow conflicts when reading during lookup).
-    #[tracing::instrument(name = "TLBC cache: store", level = "trace", skip(self, entry))]
     pub fn insert(&mut self, code_addr: CodeObjectAddr, entry: TLBCCacheEntry) {
         self.entries.insert(code_addr, entry);
     }

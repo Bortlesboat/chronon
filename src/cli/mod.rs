@@ -253,11 +253,6 @@ pub(crate) struct RunArgs {
           value_parser = clap::value_parser!(u64).range(1..),
           help_heading = "Advanced", value_name = "MS")]
     startup_timeout: u64,
-
-    /// Write a Perfetto-compatible self-trace to PATH
-    #[arg(long, value_name = "PATH", help_heading = "Advanced", value_hint = ValueHint::FilePath)]
-    #[cfg(feature = "self-trace")]
-    self_trace: Option<String>,
 }
 
 #[derive(Args)]
@@ -337,11 +332,6 @@ pub(crate) struct BenchmarkArgs {
     /// Print detailed error statistics after benchmarking
     #[arg(long, help_heading = "Debug")]
     show_stats: bool,
-
-    /// Write a Perfetto-compatible self-trace to PATH
-    #[arg(long, value_name = "PATH", help_heading = "Debug", value_hint = ValueHint::FilePath)]
-    #[cfg(feature = "self-trace")]
-    self_trace: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -822,11 +812,6 @@ impl ProfileMode {
 }
 
 impl RunArgs {
-    #[cfg(feature = "self-trace")]
-    pub(crate) fn self_trace_path(&self) -> Option<&str> {
-        self.self_trace.as_deref()
-    }
-
     pub(crate) fn into_parts(self) -> (Option<i32>, Vec<String>, commands::run::RunConfig) {
         let output = self
             .output
@@ -885,11 +870,6 @@ impl ReplayArgs {
 }
 
 impl BenchmarkArgs {
-    #[cfg(feature = "self-trace")]
-    pub(crate) fn self_trace_path(&self) -> Option<&str> {
-        self.self_trace.as_deref()
-    }
-
     pub(crate) fn into_parts(
         self,
     ) -> (i32, u64, ThreadMode, commands::benchmark::BenchmarkOptions) {

@@ -63,7 +63,6 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     ///
     /// # Errors
     /// Returns an error if reading frame data from remote memory fails.
-    #[tracing::instrument(name = "Collect frames", level = "debug", skip(self))]
     pub fn collect(self) -> Result<FrameList> {
         if self.unwinder.is_frame_cache_enabled() {
             self.collect_with_cache()
@@ -76,7 +75,6 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     ///
     /// # Errors
     /// Returns an error if reading frame data from remote memory fails.
-    #[tracing::instrument(name = "Collect frames (uncached)", level = "debug", skip(self))]
     pub fn collect_uncached(self) -> Result<FrameList> {
         let (frames, _) = self.collect_uncached_with_status()?;
         Ok(frames)
@@ -130,11 +128,6 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
 /// This prevents OOM if we read a corrupted/garbage size value.
 const MAX_STACK_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
-#[tracing::instrument(
-    level = "trace",
-    skip(unwinder),
-    fields(chunk_addr = %format!("0x{:x}", chunk_addr.as_usize()))
-)]
 fn process_single_stack_chunk<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -220,12 +213,6 @@ fn process_single_stack_chunk<
 ///
 /// # Errors
 /// Returns an error if reading stack chunk data from the remote process fails.
-#[tracing::instrument(
-    name = "Copy stack chunks from remote",
-    level = "trace",
-    skip(unwinder),
-    fields(tstate_addr = %format!("0x{:x}", tstate_addr.as_usize()))
-)]
 pub fn copy_stack_chunks<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     tstate_addr: ThreadStateAddr,
@@ -306,7 +293,6 @@ pub fn copy_stack_chunks<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
     Ok(chunks)
 }
 
-#[tracing::instrument(name = "Find frame in local chunks", level = "trace", skip(chunks), fields(frame = %format!("0x{:x}", remote_ptr.as_usize())))]
 pub fn find_frame_in_chunks(chunks: &StackChunkList, remote_ptr: FrameAddr) -> Option<&[u8]> {
     let remote_ptr = remote_ptr.as_usize();
     debug_log!(
@@ -393,7 +379,6 @@ pub enum FrameValidation {
 }
 
 /// Validate whether a frame object is valid for unwinding.
-#[tracing::instrument(name = "Validate frame object", level = "trace", skip(frame), fields(code_addr = %format!("0x{:x}", code_object_addr.as_usize())))]
 pub fn validate_frame(
     frame: &RemoteInterpreterFrame,
     code_object_addr: CodeObjectAddr,
@@ -448,12 +433,6 @@ pub fn validate_frame(
 ///
 /// # Errors
 /// Returns an error if reading the frame from remote memory fails.
-#[tracing::instrument(
-    name = "Parse frame from remote memory",
-    level = "trace",
-    skip(unwinder),
-    fields(addr = %format!("0x{:x}", address.as_usize()))
-)]
 pub fn parse_frame_object<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -482,12 +461,6 @@ pub fn parse_frame_object<
 ///
 /// # Errors
 /// Returns an error if the frame is not found in chunks or if parsing fails.
-#[tracing::instrument(
-    name = "Parse frame from local chunks",
-    level = "trace",
-    skip(unwinder, chunks),
-    fields(addr = %format!("0x{:x}", address.as_usize()))
-)]
 pub fn parse_frame_from_chunks<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -515,7 +488,6 @@ pub fn parse_frame_from_chunks<
 /// Process an interpreter frame and extract frame info.
 ///
 /// Common logic shared by `parse_frame_object` and `parse_frame_from_chunks`.
-#[tracing::instrument(name = "Decode single frame", level = "trace", skip(unwinder, frame))]
 fn process_interpreter_frame<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -797,15 +769,6 @@ fn determine_chain_termination<
 }
 
 /// Implementation used by `FrameWalker`. Use `FrameWalker` for the idiomatic API.
-#[tracing::instrument(
-    name = "Walk frame chain",
-    level = "trace",
-    skip(unwinder, chunks, ctx, frame_info, frame_addrs),
-    fields(
-        initial_frame = %format!("0x{:x}", ctx.initial_frame.as_usize()),
-        base_frame = %format!("0x{:x}", ctx.base_frame.as_usize())
-    )
-)]
 fn process_frame_chain_impl<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -914,11 +877,6 @@ fn process_frame_chain_impl<
 ///
 /// # Errors
 /// Returns an error if writing to remote memory fails or the interpreter/thread list is corrupted.
-#[tracing::instrument(
-    name = "Clear last-profiled-frame pointers",
-    level = "debug",
-    skip(unwinder)
-)]
 // CPython offset values fit in usize on 64-bit platforms
 pub fn clear_last_profiled_frames<
     P: ProcessMemory,
@@ -989,12 +947,6 @@ pub fn clear_last_profiled_frames<
 }
 
 /// Try a full cache hit. Returns Some(Ok(frames)) on hit, Some(Err(())) on error, None on miss.
-#[tracing::instrument(
-    name = "Check frame cache hit",
-    level = "trace",
-    skip(unwinder),
-    fields(frame_addr = %format!("0x{:x}", frame_addr.as_usize()))
-)]
 fn try_full_cache_hit<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     frame_addr: FrameAddr,
@@ -1110,12 +1062,6 @@ fn extend_from_cache_or_walk<
 }
 
 /// Implementation used by `FrameWalker`. Use `FrameWalker` for the idiomatic API.
-#[tracing::instrument(
-    name = "Collect frames (cached)",
-    level = "debug",
-    skip(unwinder, chunks, ctx),
-    fields(frame = %format!("0x{:x}", ctx.initial_frame.as_usize()))
-)]
 fn collect_frames_with_cache_impl<
     P: ProcessMemory,
     C: ThreadCapture,

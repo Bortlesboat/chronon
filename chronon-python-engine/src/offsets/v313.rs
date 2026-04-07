@@ -193,6 +193,8 @@ pub fn convert_to_canonical(src: &PyDebugOffsets313) -> PyDebugOffsets {
             size: src.gc.size,
             collecting: src.gc.collecting,
             frame: 0,
+            generation_stats_size: 0,
+            generation_stats: 0,
         },
         gen_object: GenObjectOffsets::default(),
         llist_node: LlistNodeOffsets::default(),

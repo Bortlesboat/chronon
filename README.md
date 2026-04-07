@@ -40,14 +40,11 @@ Chronon uses Cargo feature flags to control optional functionality. All features
 | `native` | Yes | Native stack unwinding via framehop/wholesym for hybrid Python + C traces |
 | `compression` | Yes | Binary format compression via zstd |
 | `debuginfod` | Yes | Fetch debug symbols from debuginfod servers (Linux only) |
-| `self-trace` | No | Emit Perfetto-compatible self-traces of chronon's sampling phases |
-
 Build with specific features:
 
 ```bash
 cargo build --release                                  # All defaults
 cargo build --release --no-default-features            # Python-only, no native unwinding
-cargo build --release --features self-trace             # Add self-tracing support
 ```
 
 ## Quick Start
@@ -175,7 +172,6 @@ Options:
       --blocking            Suspend threads during sampling
       --gecko-skip-idle     Skip idle threads in Gecko output
       --control <SPEC>      Runtime control channel: fifo:<path> or unix:<path>
-      --self-trace <PATH>   Emit Perfetto-compatible self-trace to PATH (requires self-trace feature)
 ```
 
 Examples:
@@ -235,7 +231,6 @@ Options:
       --native              Include native stack frames
       --blocking            Suspend threads during sampling
       --show-stats          Show detailed error statistics
-      --self-trace <PATH>   Emit Perfetto-compatible self-trace to PATH (requires self-trace feature)
 ```
 
 ## Platform Support

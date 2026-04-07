@@ -8,8 +8,9 @@ mod write;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use chronon_unwind::native::NativeFrame;
 use chronon_unwind::python::stack::ThreadStatus;
@@ -17,7 +18,7 @@ use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::utils::{
     escape_json_string, read_and_validate_magic, read_i32, read_u64, read_u64_opt,
-    remove_file_quiet, sidecar_path,
+    remove_file_quiet, sidecar_path, FNV_OFFSET_BASIS, FNV_PRIME,
 };
 use super::{Collector, OpcodeLabels};
 
@@ -33,18 +34,11 @@ const GECKO_FORMAT_VERSION: u32 = 32;
 const GECKO_PREPROCESSED_VERSION: u32 = 57;
 const GECKO_THREAD_SPOOL_MAGIC: &[u8] = b"CHGTSPL2";
 const SPOOL_BUF_CAPACITY: usize = 256 * 1024;
-const STACK_FNV_PRIME: u64 = 0x0100_0000_01b3;
-const STACK_FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// A single sample record as stored in the gecko spool file.
-struct SpoolRecord {
-    delta_us: u64,
-    stack_idx: Option<u32>,
-    weight: u64,
-}
-
+/// A single sample record, used both as in-flight pending state and as
+/// deserialized spool data.
 #[derive(Clone, Copy, Debug)]
-struct PendingSample {
+struct SampleRecord {
     delta_us: u64,
     stack_idx: Option<u32>,
     weight: u64,
@@ -54,7 +48,8 @@ struct ThreadSampleSpool {
     path: PathBuf,
     writer: BufWriter<File>,
     last_timestamp_us: Option<u64>,
-    pending_sample: Option<PendingSample>,
+    pending_sample: Option<SampleRecord>,
+    pending_can_merge: bool,
     has_non_default_weight: bool,
 }
 
@@ -69,6 +64,7 @@ impl ThreadSampleSpool {
             writer,
             last_timestamp_us: None,
             pending_sample: None,
+            pending_can_merge: false,
             has_non_default_weight: false,
         })
     }
@@ -85,7 +81,7 @@ impl ThreadSampleSpool {
         self.last_timestamp_us = Some(timestamp_us);
 
         if let Some(pending) = self.pending_sample.as_mut() {
-            if can_merge && pending.stack_idx == stack_idx {
+            if can_merge && self.pending_can_merge && pending.stack_idx == stack_idx {
                 pending.delta_us = pending.delta_us.saturating_add(delta_us);
                 pending.weight = pending.weight.saturating_add(1);
                 self.has_non_default_weight = true;
@@ -94,11 +90,12 @@ impl ThreadSampleSpool {
             self.flush_pending()?;
         }
 
-        self.pending_sample = Some(PendingSample {
+        self.pending_sample = Some(SampleRecord {
             delta_us,
             stack_idx,
             weight: 1,
         });
+        self.pending_can_merge = can_merge;
         Ok(true)
     }
 
@@ -146,6 +143,33 @@ const CATEGORY_CODE_TYPE: u32 = 6;
 const CATEGORY_EXCEPTION: u32 = 8;
 const DEFAULT_SUBCATEGORY: u32 = 0;
 const RESOURCE_TYPE_LIBRARY: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PythonFrameCacheKey {
+    func_ptr: *const u8,
+    file_ptr: *const u8,
+    lineno: i32,
+    column: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PythonSymbolCacheKey {
+    func_ptr: *const u8,
+    file_ptr: *const u8,
+}
+
+#[derive(Clone, Copy)]
+struct CachedPythonSymbolValue {
+    name_idx: u32,
+    file_idx: u32,
+    is_python: bool,
+}
+
+struct CachedPythonSymbolData {
+    _func_name: Rc<str>,
+    _file_name: Rc<str>,
+    value: CachedPythonSymbolValue,
+}
 
 const CATEGORIES: &[(&str, &str)] = &[
     ("Other", "grey"),
@@ -208,6 +232,10 @@ pub struct GeckoCollector {
     state_tracker: StateTracker,
     frame_data_buf: Vec<FrameData>,
     marker_buf: Vec<PendingMarker>,
+    python_symbol_cache: FxHashMap<PythonSymbolCacheKey, CachedPythonSymbolData>,
+    python_frame_cache: FxHashMap<PythonFrameCacheKey, FrameData>,
+    last_python_symbol: Option<(PythonSymbolCacheKey, CachedPythonSymbolValue)>,
+    last_python_frame: Option<(PythonFrameCacheKey, FrameData)>,
 
     start_timestamp_us: u64,
     start_time_ms: f64,
@@ -259,6 +287,10 @@ impl GeckoCollector {
             state_tracker: StateTracker::default(),
             frame_data_buf: Vec::with_capacity(32),
             marker_buf: Vec::new(),
+            python_symbol_cache: FxHashMap::with_capacity_and_hasher(256, FxBuildHasher),
+            python_frame_cache: FxHashMap::with_capacity_and_hasher(256, FxBuildHasher),
+            last_python_symbol: None,
+            last_python_frame: None,
             start_timestamp_us,
             // Microsecond timestamps converted to millisecond f64 for Gecko format
             start_time_ms: start_timestamp_us as f64 / 1000.0,
@@ -304,46 +336,46 @@ impl GeckoCollector {
         Ok(())
     }
 
-    fn for_each_thread_spool_sample<F>(
+    fn cleanup_spool(&mut self) {
+        self.thread_spools.clear();
+        let _ = std::fs::remove_dir_all(&self.spool_dir);
+    }
+
+    fn read_thread_spool_records(
         spool: Option<&ThreadSampleSpool>,
-        mut f: F,
-    ) -> io::Result<()>
-    where
-        F: FnMut(&SpoolRecord) -> io::Result<()>,
-    {
-        if let Some(spool) = spool {
-            let file = File::open(&spool.path)?;
-            let mut reader = BufReader::with_capacity(SPOOL_BUF_CAPACITY, file);
+    ) -> io::Result<Vec<SampleRecord>> {
+        let Some(spool) = spool else {
+            return Ok(Vec::new());
+        };
 
-            read_and_validate_magic(
-                &mut reader,
-                GECKO_THREAD_SPOOL_MAGIC,
-                "invalid gecko thread spool header",
-            )?;
+        let file = File::open(&spool.path)?;
+        let mut reader = BufReader::with_capacity(SPOOL_BUF_CAPACITY, file);
 
-            while let Some(delta_us) =
-                read_u64_opt(&mut reader, "truncated gecko thread spool record (u64)")?
-            {
-                let raw_stack = read_i32(&mut reader)?;
-                let weight = read_u64(&mut reader)?;
-                let stack_idx = u32::try_from(raw_stack).ok();
-                f(&SpoolRecord {
-                    delta_us,
-                    stack_idx,
-                    weight,
-                })?;
-            }
+        read_and_validate_magic(
+            &mut reader,
+            GECKO_THREAD_SPOOL_MAGIC,
+            "invalid gecko thread spool header",
+        )?;
 
-            if let Some(pending) = spool.pending_sample {
-                f(&SpoolRecord {
-                    delta_us: pending.delta_us,
-                    stack_idx: pending.stack_idx,
-                    weight: pending.weight,
-                })?;
-            }
+        let mut records = Vec::new();
+        while let Some(delta_us) =
+            read_u64_opt(&mut reader, "truncated gecko thread spool record (u64)")?
+        {
+            let raw_stack = read_i32(&mut reader)?;
+            let weight = read_u64(&mut reader)?;
+            let stack_idx = u32::try_from(raw_stack).ok();
+            records.push(SampleRecord {
+                delta_us,
+                stack_idx,
+                weight,
+            });
         }
 
-        Ok(())
+        if let Some(pending) = spool.pending_sample {
+            records.push(pending);
+        }
+
+        Ok(records)
     }
 
     /// Set whether to filter Python runtime frames.
@@ -442,8 +474,8 @@ impl GeckoCollector {
         frame_data: &[FrameData],
         stack_hash: u64,
     ) -> Option<u32> {
-        if thread.matches_last_stack(frame_data, stack_hash) {
-            return thread.last_stack_idx();
+        if let Some(stack_idx) = thread.cached_stack_idx(frame_data, stack_hash) {
+            return stack_idx;
         }
 
         let mut prefix: Option<u32> = None;
@@ -497,9 +529,9 @@ impl GeckoCollector {
                 ),
             });
         }
-        // Cache the last exact stack seen on this thread so repeated samples
-        // can reuse the final stack index without rebuilding the prefix chain.
-        thread.update_last_stack_cache(frame_data, stack_hash, prefix);
+        // Most samples reuse a small set of full stacks, so memoize the
+        // completed stack index and skip rebuilding the chain on later hits.
+        thread.cache_stack_idx(frame_data, stack_hash, prefix);
         prefix
     }
 
@@ -509,7 +541,7 @@ impl GeckoCollector {
         out: &mut Vec<FrameData>,
     ) -> u64 {
         out.clear();
-        let mut stack_hash = STACK_FNV_OFFSET_BASIS;
+        let mut stack_hash = FNV_OFFSET_BASIS;
 
         for frame_ref in frames {
             match frame_ref {
@@ -583,29 +615,89 @@ impl GeckoCollector {
     #[inline]
     fn hash_u64(hash: &mut u64, value: u64) {
         *hash ^= value;
-        *hash = hash.wrapping_mul(STACK_FNV_PRIME);
+        *hash = hash.wrapping_mul(FNV_PRIME);
     }
 
     fn python_frame_data(&mut self, frame: &FrameInfo) -> FrameData {
+        let key = PythonFrameCacheKey {
+            func_ptr: Rc::as_ptr(&frame.func_name).cast::<u8>(),
+            file_ptr: Rc::as_ptr(&frame.file_name).cast::<u8>(),
+            lineno: frame.location.lineno,
+            column: frame.location.column,
+        };
+        if let Some((last_key, last_frame)) = self.last_python_frame {
+            if last_key == key {
+                return last_frame;
+            }
+        }
+        if let Some(cached) = self.python_frame_cache.get(&key) {
+            self.last_python_frame = Some((key, *cached));
+            return *cached;
+        }
+
+        let symbol_key = PythonSymbolCacheKey {
+            func_ptr: key.func_ptr,
+            file_ptr: key.file_ptr,
+        };
+        let cached_symbol = if self
+            .last_python_symbol
+            .is_some_and(|(k, _)| k == symbol_key)
+        {
+            self.last_python_symbol.unwrap().1
+        } else if let Some(cached) = self.python_symbol_cache.get(&symbol_key) {
+            self.last_python_symbol = Some((symbol_key, cached.value));
+            cached.value
+        } else {
+            self.intern_python_symbol(frame, symbol_key)
+        };
+
+        let frame_data = FrameData::Python {
+            name_idx: cached_symbol.name_idx,
+            file_idx: cached_symbol.file_idx,
+            lineno: frame.location.lineno,
+            column: frame.location.column,
+            is_python: cached_symbol.is_python,
+        };
+        self.python_frame_cache.insert(key, frame_data);
+        self.last_python_frame = Some((key, frame_data));
+        frame_data
+    }
+
+    fn intern_python_symbol(
+        &mut self,
+        frame: &FrameInfo,
+        symbol_key: PythonSymbolCacheKey,
+    ) -> CachedPythonSymbolValue {
         let is_python = !frame.file_name.starts_with('<')
             || frame.file_name.as_ref() == "<stdin>"
             || frame.file_name.as_ref() == "<string>";
 
         let name_idx = self.strings.intern(&frame.func_name);
         let file_idx = if is_python {
-            let basename = &frame.file_name[frame.basename_start as usize..];
-            self.strings.intern_str(basename)
+            if frame.basename_start == 0 {
+                self.strings.intern(&frame.file_name)
+            } else {
+                self.strings.intern_str(frame.basename())
+            }
         } else {
             self.strings.intern(&frame.file_name)
         };
 
-        FrameData::Python {
+        let value = CachedPythonSymbolValue {
             name_idx,
             file_idx,
-            lineno: frame.location.lineno,
-            column: frame.location.column,
             is_python,
-        }
+        };
+        self.python_symbol_cache.insert(
+            symbol_key,
+            CachedPythonSymbolData {
+                _func_name: frame.func_name.clone(),
+                _file_name: frame.file_name.clone(),
+                value,
+            },
+        );
+        self.last_python_symbol = Some((symbol_key, value));
+        value
     }
 
     fn native_frame_data(&mut self, frame: &NativeFrame) -> FrameData {
@@ -828,40 +920,42 @@ impl GeckoCollector {
         sample_len: usize,
         spool: Option<&ThreadSampleSpool>,
     ) -> std::io::Result<()> {
+        let records = Self::read_thread_spool_records(spool)?;
+        debug_assert_eq!(
+            records.len(),
+            sample_len,
+            "spool records vs sample_len mismatch"
+        );
+        // Use actual record count for JSON length to guarantee self-consistent output.
+        let actual_len = records.len();
+
         write!(writer, r#""samples":{{"stack":["#)?;
-        let mut first = true;
-        Self::for_each_thread_spool_sample(spool, |record| {
-            if !first {
+        for (i, record) in records.iter().enumerate() {
+            if i > 0 {
                 write!(writer, ",")?;
             }
-            first = false;
             match record.stack_idx {
                 Some(v) => write!(writer, "{v}")?,
                 None => writer.write_all(b"null")?,
             }
-            Ok(())
-        })?;
+        }
 
         write!(writer, r#"],"timeDeltas":["#)?;
-        let mut first = true;
-        Self::for_each_thread_spool_sample(spool, |record| {
-            if !first {
+        for (i, record) in records.iter().enumerate() {
+            if i > 0 {
                 write!(writer, ",")?;
             }
-            first = false;
-            Self::write_millis_from_us(writer, record.delta_us)
-        })?;
+            Self::write_millis_from_us(writer, record.delta_us)?;
+        }
 
-        if spool.is_some_and(|spool| spool.has_non_default_weight) {
+        if spool.is_some_and(|s| s.has_non_default_weight) {
             write!(writer, r#"],"weight":["#)?;
-            let mut first = true;
-            Self::for_each_thread_spool_sample(spool, |record| {
-                if !first {
+            for (i, record) in records.iter().enumerate() {
+                if i > 0 {
                     write!(writer, ",")?;
                 }
-                first = false;
-                write!(writer, "{}", record.weight)
-            })?;
+                write!(writer, "{}", record.weight)?;
+            }
             write!(writer, "]")?;
         } else {
             write!(writer, r#"],"weight":null"#)?;
@@ -869,7 +963,7 @@ impl GeckoCollector {
 
         write!(
             writer,
-            r#","weightType":"samples","length":{sample_len}}},"#
+            r#","weightType":"samples","length":{actual_len}}},"#
         )?;
         Ok(())
     }
@@ -880,12 +974,12 @@ impl GeckoCollector {
         let frac = micros % 1000;
         if frac == 0 {
             write!(writer, "{whole}")
+        } else if frac.is_multiple_of(100) {
+            write!(writer, "{whole}.{}", frac / 100)
+        } else if frac.is_multiple_of(10) {
+            write!(writer, "{whole}.{:02}", frac / 10)
         } else {
-            let mut frac_buf = format!("{frac:03}");
-            while frac_buf.ends_with('0') {
-                frac_buf.pop();
-            }
-            write!(writer, "{whole}.{frac_buf}")
+            write!(writer, "{whole}.{frac:03}")
         }
     }
 
@@ -1083,8 +1177,7 @@ impl Collector for GeckoCollector {
         let mut this = *self;
         if this.threads.is_empty() {
             remove_file_quiet(&this.output_path);
-            this.thread_spools.clear();
-            let _ = std::fs::remove_dir_all(&this.spool_dir);
+            this.cleanup_spool();
             return Ok(());
         }
 
@@ -1093,8 +1186,7 @@ impl Collector for GeckoCollector {
 
         if this.sample_count == 0 {
             remove_file_quiet(&this.output_path);
-            this.thread_spools.clear();
-            let _ = std::fs::remove_dir_all(&this.spool_dir);
+            this.cleanup_spool();
             return Ok(());
         }
 
@@ -1108,8 +1200,7 @@ impl Collector for GeckoCollector {
         drop(writer);
 
         std::fs::rename(&final_path, &this.output_path)?;
-        this.thread_spools.clear();
-        let _ = std::fs::remove_dir_all(&this.spool_dir);
+        this.cleanup_spool();
 
         eprintln!("Gecko profile written to {output}");
         eprintln!("Open in Firefox Profiler: https://profiler.firefox.com/");

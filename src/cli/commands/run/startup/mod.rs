@@ -476,7 +476,7 @@ impl<'a> StartupProbeContext<'a> {
                 return Err(StartupError::unsupported_python(message));
             }
             return Err(match executable_kind {
-                ExecutableKind::PythonBinary => {
+                ExecutableKind::PythonBinary | ExecutableKind::Unknown => {
                     let summary = format!(
                         "The target process never became the Python runtime required by `--mode {}`.",
                         self.opts.capture.mode.name()
@@ -516,25 +516,6 @@ impl<'a> StartupProbeContext<'a> {
                         detail,
                         FIX_USE_NATIVE_MODE,
                     )
-                }
-                ExecutableKind::Unknown => {
-                    let summary = format!(
-                        "The target process never became the Python runtime required by `--mode {}`.",
-                        self.opts.capture.mode.name()
-                    );
-                    let detail = match last_python_err {
-                        Some(e) => format!(
-                            "Chronon observed `{}`, but startup probing never found a Python runtime suitable for `--mode {}`. {e}",
-                            self.executable,
-                            self.opts.capture.mode.name(),
-                        ),
-                        None => format!(
-                            "Chronon observed `{}`, but startup probing never found a Python runtime suitable for `--mode {}`.",
-                            self.executable,
-                            self.opts.capture.mode.name()
-                        ),
-                    };
-                    StartupError::direct(summary, detail, FIX_RETRY_PYTHON_OR_NATIVE)
                 }
             });
         }

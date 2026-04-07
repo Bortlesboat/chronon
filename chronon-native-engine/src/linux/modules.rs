@@ -132,7 +132,6 @@ impl ModuleManager {
     ///
     /// # Errors
     /// Returns an error if reading /proc/[pid]/maps fails.
-    #[tracing::instrument(name = "Refresh /proc maps modules", level = "debug", skip(self))]
     pub fn refresh(&mut self) -> Result<bool> {
         let maps_path = format!("/proc/{}/maps", self.pid);
         let content = std::fs::read_to_string(&maps_path)?;
@@ -237,7 +236,6 @@ impl ModuleManager {
     }
 
     /// Load ELF sections needed for DWARF unwinding.
-    #[tracing::instrument(name = "Load ELF unwind sections", level = "debug", skip(self))]
     fn load_elf_sections(&mut self, path: &Path) -> Result<ElfSectionInfo> {
         if let Some(cached) = self.elf_cache.get(path) {
             return Ok(cached.clone());
@@ -281,7 +279,6 @@ impl ModuleManager {
     ///
     /// Section data (.eh_frame, etc.) is shared across all mappings of the same
     /// library via Arc-wrapped buffers.
-    #[tracing::instrument(name = "Build framehop module list", level = "debug", skip(self))]
     pub fn build_framehop_modules(&mut self) -> Vec<framehop::Module<FramehopSectionData>> {
         self.ensure_section_info_loaded();
 

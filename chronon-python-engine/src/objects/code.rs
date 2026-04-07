@@ -76,7 +76,6 @@ fn read_byte_as_i32(ptr: &mut &[u8]) -> i32 {
     }
 }
 
-#[tracing::instrument(name = "Parse PEP 626 line table", level = "trace", skip(linetable, info), fields(linetable_len = linetable.len()))]
 pub fn parse_linetable(
     addrq: usize,
     linetable: &[u8],

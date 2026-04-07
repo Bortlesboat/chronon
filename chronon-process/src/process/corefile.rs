@@ -1039,12 +1039,6 @@ impl CoreFileProcess {
 
 impl ProcessMemory for CoreFileProcess {
     fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()> {
-        let _span = tracing::trace_span!(
-            "Read core file memory",
-            addr = %format_args!("0x{:x}", addr.as_usize()),
-            size = buf.len(),
-        )
-        .entered();
         self.read_impl(addr.as_usize() as u64, buf)
     }
 

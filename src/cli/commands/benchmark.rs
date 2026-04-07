@@ -133,8 +133,6 @@ fn run_benchmark(
         total_attempts += 1;
         let work_start = Instant::now();
 
-        let _span = tracing::debug_span!("sample", n = total_attempts).entered();
-
         match unwinder.get_stack_trace() {
             Ok(result) => {
                 if !result.is_empty() {

@@ -12,7 +12,6 @@ use chronon_process::{Error, ErrorContext, ProcessMemory, RemoteAddress, Result}
 ///
 /// # Errors
 /// Returns an error if reading the pointer from the remote process fails.
-#[tracing::instrument(name = "Read remote pointer", level = "trace", skip(handle), fields(addr = %format!("0x{:x}", address.as_usize())))]
 pub fn read_ptr<P: ProcessMemory>(handle: &P, address: RemoteAddress) -> Result<RemoteAddress> {
     handle.read_ptr(address).with_context(|| {
         format!(
@@ -26,7 +25,6 @@ pub fn read_ptr<P: ProcessMemory>(handle: &P, address: RemoteAddress) -> Result<
 ///
 /// # Errors
 /// Returns an error if the string has an invalid length or if reading from remote memory fails.
-#[tracing::instrument(name = "Read Python string object", level = "trace", skip(handle, offsets), fields(addr = %format!("0x{:x}", address.as_usize())))]
 pub fn read_py_str<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
@@ -40,7 +38,6 @@ pub fn read_py_str<P: ProcessMemory>(
 ///
 /// # Errors
 /// Returns an error if the bytes object has an invalid length or if reading from remote memory fails.
-#[tracing::instrument(name = "Read Python bytes object", level = "trace", skip(handle, offsets), fields(addr = %format!("0x{:x}", address.as_usize())))]
 pub fn read_py_bytes<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
@@ -90,7 +87,6 @@ pub fn read_py_bytes<P: ProcessMemory>(
 ///
 /// # Errors
 /// Returns an error if the integer has an invalid digit count or if reading from remote memory fails.
-#[tracing::instrument(name = "Read Python int object", level = "trace", skip(handle, offsets), fields(addr = %format!("0x{:x}", address.as_usize())))]
 pub fn read_py_long<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,

@@ -258,7 +258,6 @@ impl<P: ProcessMemory> RDebugReader<P> {
     /// The first entry is typically the main executable (with empty path).
     /// # Errors
     /// Returns an error if reading the `r_debug` or `link_map` structures fails.
-    #[tracing::instrument(name = "Walk r_debug library list", level = "debug", skip(self))]
     pub fn enumerate_libraries(&self) -> Result<Vec<(u64, String)>> {
         let r_debug = self.read_r_debug()?;
 
@@ -340,7 +339,11 @@ impl<P: ProcessMemory> RDebugReader<P> {
     fn find_rendezvous(&mut self) -> Result<()> {
         // Step 1: Find the main executable base address
         let main_base = self.find_main_executable_base()?;
-        tracing::debug!(name: "Main executable found", "Found main executable at base 0x{:x}", main_base);
+        tracing::debug!(
+            target: "chronon::unwinder::native",
+            "Found main executable at base 0x{:x}",
+            main_base
+        );
 
         // Step 2: Read ELF header to validate and get program header info
         let mut ehdr_buf = [0u8; 64]; // ELF64 header is 64 bytes
@@ -374,7 +377,12 @@ impl<P: ProcessMemory> RDebugReader<P> {
             (e_phoff, e_phentsize as usize, e_phnum as usize)
         };
 
-        tracing::debug!(name: "ELF type detected", "ELF type: {} (PIE={})", e_type, is_pie);
+        tracing::debug!(
+            target: "chronon::unwinder::native",
+            "ELF type: {} (PIE={})",
+            e_type,
+            is_pie
+        );
 
         // Step 3: Find PT_DYNAMIC segment
         let mut dynamic_addr: Option<u64> = None;
@@ -413,11 +421,19 @@ impl<P: ProcessMemory> RDebugReader<P> {
         let dynamic_addr = dynamic_addr
             .ok_or_else(|| Error::InvalidData("PT_DYNAMIC segment not found".to_string()))?;
 
-        tracing::debug!(name: "PT_DYNAMIC found", "Found PT_DYNAMIC at 0x{:x}", dynamic_addr);
+        tracing::debug!(
+            target: "chronon::unwinder::native",
+            "Found PT_DYNAMIC at 0x{:x}",
+            dynamic_addr
+        );
 
         // Step 4: Scan dynamic section for DT_DEBUG
         self.rendezvous_addr = self.find_dt_debug(dynamic_addr)?;
-        tracing::debug!(name: "r_debug found", "Found r_debug at 0x{:x}", self.rendezvous_addr);
+        tracing::debug!(
+            target: "chronon::unwinder::native",
+            "Found r_debug at 0x{:x}",
+            self.rendezvous_addr
+        );
 
         Ok(())
     }

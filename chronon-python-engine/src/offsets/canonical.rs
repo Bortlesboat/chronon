@@ -90,6 +90,8 @@ pub struct GCOffsets {
     pub size: u64,
     pub collecting: u64,
     pub frame: u64,
+    pub generation_stats_size: u64,
+    pub generation_stats: u64,
 }
 
 #[repr(C)]

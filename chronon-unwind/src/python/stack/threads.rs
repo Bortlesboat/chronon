@@ -85,12 +85,6 @@ pub struct ThreadSampleContext {
 ///
 /// # Errors
 /// Returns an error if reading the interpreter or thread state from remote memory fails.
-#[tracing::instrument(
-    name = "Read interpreter+thread state",
-    level = "debug",
-    skip(unwinder),
-    fields(runtime_addr = %format!("0x{:x}", runtime_start_address.as_usize()))
-)]
 pub fn populate_initial_state_data<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -175,7 +169,6 @@ pub fn populate_initial_state_data<
 }
 
 #[cfg(target_os = "linux")]
-#[tracing::instrument(name = "Read thread CPU state", level = "trace", skip(unwinder))]
 pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &RemoteUnwinder<P, C, S, N>,
     tid: u64,
@@ -205,7 +198,6 @@ pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
 }
 
 #[cfg(target_os = "macos")]
-#[tracing::instrument(name = "Read thread CPU state", level = "trace", skip(unwinder))]
 pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     tid: u64,
@@ -298,11 +290,6 @@ pub struct ThreadUnwindResult {
 /// - Whether the thread holds the GIL (or is active in free-threaded builds)
 /// - Whether the thread is currently on CPU
 /// - Whether the thread has an active exception
-#[tracing::instrument(
-    name = "Detect thread CPU/GIL status",
-    level = "trace",
-    skip(unwinder, ts, ctx)
-)]
 fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     ts: &RemoteThreadState,
@@ -489,14 +476,6 @@ fn collect_frames_for_thread<
 ///
 /// # Errors
 /// Returns an error if reading thread or frame state from remote memory fails.
-#[tracing::instrument(
-    name = "Unwind full stack for thread",
-    level = "debug",
-    skip(unwinder, ctx),
-    fields(
-        tstate_addr = %format!("0x{:x}", ctx.tstate_addr.as_usize())
-    )
-)]
 pub fn unwind_stack_for_thread<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -637,12 +616,6 @@ pub fn unwind_stack_for_thread<
 ///
 /// # Errors
 /// Returns an error if reading thread or frame state from remote memory fails.
-#[tracing::instrument(
-    name = "Unwind Python frames",
-    level = "debug",
-    skip(unwinder, ctx),
-    fields(tstate = %format!("0x{:x}", ctx.tstate_addr.as_usize()))
-)]
 pub fn unwind_frames_only<
     P: ProcessMemory,
     C: ThreadCapture,

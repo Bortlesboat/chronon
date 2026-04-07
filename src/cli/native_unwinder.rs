@@ -179,7 +179,12 @@ impl NativeOnlyUnwinder {
                         chronon::native::r_debug::RDebugReader::new(self.pid, process);
                 }
                 Err(e) => {
-                    tracing::debug!(pid = self.pid, error = %e, "r_debug polling unavailable: failed to open process handle");
+                    tracing::debug!(
+                        target: "chronon::unwinder::native",
+                        pid = self.pid,
+                        error = %e,
+                        "r_debug polling unavailable: failed to open process handle"
+                    );
                 }
             }
         }
@@ -193,7 +198,10 @@ impl NativeOnlyUnwinder {
             .native_unwinder
             .check_and_refresh_modules(self.r_debug_reader.as_ref())
         {
-            tracing::debug!("Library change detected via r_debug polling");
+            tracing::debug!(
+                target: "chronon::unwinder::native",
+                "Library change detected via r_debug polling"
+            );
         }
     }
 
@@ -204,7 +212,12 @@ impl NativeOnlyUnwinder {
 
     fn drain_events(&mut self) {
         if let Err(e) = self.controller.drain_events() {
-            tracing::trace!(pid = self.pid, error = %e, "drain_events failed");
+            tracing::trace!(
+                target: "chronon::ptrace::drain",
+                pid = self.pid,
+                error = %e,
+                "drain_events failed"
+            );
         }
     }
 
@@ -212,7 +225,12 @@ impl NativeOnlyUnwinder {
         match self.controller.enumerate_threads() {
             Ok(tids) => tids,
             Err(e) => {
-                tracing::debug!(pid = self.pid, error = %e, "thread enumeration failed");
+                tracing::debug!(
+                    target: "chronon::ptrace::attach",
+                    pid = self.pid,
+                    error = %e,
+                    "thread enumeration failed"
+                );
                 Vec::new()
             }
         }
@@ -292,7 +310,12 @@ impl NativeOnlyUnwinder {
                     }
                     Err(e) => {
                         record_stop_time(&mut self.stats, stopped_at);
-                        tracing::warn!("Failed to resume thread {}: {:?}", tid, e);
+                        tracing::warn!(
+                            target: "chronon::ptrace::thread",
+                            tid,
+                            error = %e,
+                            "failed to resume thread"
+                        );
                     }
                 }
             } else {
@@ -303,7 +326,12 @@ impl NativeOnlyUnwinder {
                 );
                 record_stop_time(&mut self.stats, stopped_at);
                 if let Err(e) = resume_result {
-                    tracing::warn!(tid, error = %e, "failed to resume thread after capture failure");
+                    tracing::warn!(
+                        target: "chronon::ptrace::thread",
+                        tid,
+                        error = %e,
+                        "failed to resume thread after capture failure"
+                    );
                 }
             }
         }
@@ -312,6 +340,7 @@ impl NativeOnlyUnwinder {
         for (tid, captured, resumed, status) in captures {
             let Ok(mut captured) = captured.after_resume(resumed) else {
                 tracing::warn!(
+                    target: "chronon::unwinder::native",
                     "Skipped native unwind for {} due to mismatched resume token",
                     tid
                 );
@@ -324,7 +353,12 @@ impl NativeOnlyUnwinder {
             ) {
                 Ok(stack) => stack,
                 Err(e) => {
-                    tracing::trace!("Unwind failed for {}: {}", tid, e);
+                    tracing::trace!(
+                        target: "chronon::unwinder::native",
+                        tid,
+                        error = %e,
+                        "unwind failed"
+                    );
                     continue;
                 }
             };
@@ -419,7 +453,12 @@ impl CoreNativeOnlyUnwinder {
             ) {
                 Ok(stack) => stack,
                 Err(e) => {
-                    tracing::trace!("Core native unwind failed for {}: {}", tid, e);
+                    tracing::trace!(
+                        target: "chronon::unwinder::native",
+                        tid,
+                        error = %e,
+                        "core native unwind failed"
+                    );
                     continue;
                 }
             };
@@ -494,19 +533,28 @@ impl NativeOnlyUnwinder {
         if self.sample_count <= MACOS_EAGER_MODULE_REFRESH_SAMPLES {
             if let Err(e) = self.native_unwinder.refresh_modules() {
                 tracing::trace!(
+                    target: "chronon::unwinder::native",
                     sample = self.sample_count,
                     error = %e,
                     "eager macOS native module refresh failed"
                 );
             }
         } else if self.native_unwinder.check_and_refresh_modules() {
-            tracing::debug!("Library change detected via dyld timestamp polling");
+            tracing::debug!(
+                target: "chronon::unwinder::native",
+                "Library change detected via dyld timestamp polling"
+            );
         }
     }
 
     fn drain_events(&mut self) {
         if let Err(e) = self.controller.drain_events() {
-            tracing::trace!(pid = self.pid, error = %e, "drain_events failed");
+            tracing::trace!(
+                target: "chronon::mach::thread",
+                pid = self.pid,
+                error = %e,
+                "drain_events failed"
+            );
         }
     }
 
@@ -569,7 +617,11 @@ impl NativeOnlyUnwinder {
         let raw_stack = match raw_result {
             Ok(stack) => stack,
             Err(e) => {
-                tracing::trace!("While-stopped native unwind failed: {}", e);
+                tracing::trace!(
+                    target: "chronon::unwinder::native",
+                    error = %e,
+                    "while-stopped native unwind failed"
+                );
                 return None;
             }
         };
@@ -607,7 +659,12 @@ impl NativeOnlyUnwinder {
             let stopped = match self.stop_thread_act(thread_act) {
                 Ok(stopped) => stopped,
                 Err(e) => {
-                    tracing::debug!("Failed to stop thread {}: {:?}", tid, e);
+                    tracing::debug!(
+                        target: "chronon::mach::thread",
+                        tid,
+                        error = %e,
+                        "failed to stop thread"
+                    );
                     continue;
                 }
             };
@@ -622,7 +679,12 @@ impl NativeOnlyUnwinder {
                 let resume_result = self.continue_thread_act(stopped);
                 record_stop_time(&mut self.stats, stopped_at);
                 if let Err(e) = resume_result {
-                    tracing::warn!("Failed to resume thread {}: {:?}", tid, e);
+                    tracing::warn!(
+                        target: "chronon::mach::thread",
+                        tid,
+                        error = %e,
+                        "failed to resume thread"
+                    );
                 }
                 continue;
             };
@@ -638,7 +700,12 @@ impl NativeOnlyUnwinder {
             match resume_result {
                 Ok(_resumed) => {}
                 Err(e) => {
-                    tracing::warn!("Failed to resume thread {}: {:?}", tid, e);
+                    tracing::warn!(
+                        target: "chronon::mach::thread",
+                        tid,
+                        error = %e,
+                        "failed to resume thread"
+                    );
                     continue;
                 }
             }

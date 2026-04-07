@@ -48,7 +48,8 @@ memmap2 = "0.9"
 goblin = "0.9"
 object = { version = "0.37", default-features = false, features = ["std", "read_core", "elf", "macho", "unaligned"] }
 bitflags = "2.4"
-tracing = { version = "0.1", features = ["release_max_level_warn"] }
+# NOTE: release_max_level_debug compiles debug!() into release builds. Avoid adding debug!() on hot paths.
+tracing = { version = "0.1", features = ["release_max_level_debug"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-error = "0.2"
 colored = "2.1"
@@ -64,24 +65,18 @@ miette = { version = "7", default-features = false, features = ["fancy-no-backtr
 # Binary format compression
 zstd = { version = "0.13", optional = true }
 
-# Self-tracing (Chrome Trace Event JSON for Perfetto UI)
-tracing-chrome = { version = "0.7", optional = true }
-
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
 core-foundation = "0.10"
 
 [features]
 default = ["native", "compression", "debuginfod"]
-# Note: debug_log feature removed - use RUST_LOG=trace for debug logging via the tracing crate
 # Native stack unwinding support (Linux and macOS)
 native = ["chronon-unwind/native"]
 # Binary format compression support (zstd)
 compression = ["zstd"]
 # Debuginfod support for fetching debug symbols (Linux only)
 debuginfod = ["chronon-unwind/debuginfod"]
-# Self-tracing support (emits Chrome Trace Event JSON for Perfetto UI)
-self-trace = ["tracing-chrome", "tracing/max_level_trace"]
 
 [dev-dependencies]
 divan = "0.1"

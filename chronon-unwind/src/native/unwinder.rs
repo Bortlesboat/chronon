@@ -61,11 +61,11 @@ pub struct NativeUnwinder {
     core_module_loader: Option<CoreModuleLoader>,
 
     core: NativeUnwinderCore,
+    stop_refresh_after_exit: bool,
 }
 
 impl NativeUnwinder {
     #[cfg(target_os = "linux")]
-    #[tracing::instrument(name = "Initialize native unwinder", level = "debug", skip(config), fields(pid = %pid))]
     /// Create a native unwinder for a live Linux process.
     ///
     /// # Errors
@@ -75,11 +75,11 @@ impl NativeUnwinder {
             module_manager: ModuleManager::new(pid),
             core_module_loader: None,
             core: NativeUnwinderCore::new(pid, config),
+            stop_refresh_after_exit: false,
         })
     }
 
     #[cfg(target_os = "macos")]
-    #[tracing::instrument(name = "Initialize native unwinder", level = "debug", skip(task, config), fields(pid = %pid))]
     /// Create a native unwinder for a live macOS process.
     ///
     /// # Errors
@@ -88,15 +88,11 @@ impl NativeUnwinder {
         Ok(Self {
             module_manager: DyldModuleManager::new(task, pid),
             core: NativeUnwinderCore::new(pid, config),
+            stop_refresh_after_exit: false,
         })
     }
 
     #[cfg(target_os = "linux")]
-    #[tracing::instrument(
-        name = "Initialize core file unwinder",
-        level = "debug",
-        skip(shared_libs, config)
-    )]
     /// Create a native unwinder for core-file shared library metadata.
     ///
     /// # Errors
@@ -115,6 +111,7 @@ impl NativeUnwinder {
             module_manager: ModuleManager::new(-1),
             core_module_loader: Some(core_loader),
             core,
+            stop_refresh_after_exit: false,
         })
     }
 
@@ -158,7 +155,6 @@ impl NativeUnwinder {
         self.core.set_symbol_modules(sym_modules);
     }
 
-    #[tracing::instrument(name = "Refresh loaded modules", level = "debug", skip(self))]
     /// Refresh module mappings and rebuild internal unwind/symbol maps if changed.
     ///
     /// # Errors
@@ -193,7 +189,6 @@ impl NativeUnwinder {
         Ok(())
     }
 
-    #[tracing::instrument(name = "Unwind native stack", level = "debug", skip(self, captured))]
     /// Unwind native frames from post-resume live captured state.
     ///
     /// # Errors
@@ -310,6 +305,10 @@ impl NativeUnwinder {
         &mut self,
         r_debug_reader: Option<&super::r_debug::RDebugReader<P>>,
     ) -> bool {
+        if self.stop_refresh_after_exit {
+            return false;
+        }
+
         if let Some(reader) = r_debug_reader {
             let adapter = RDebugReaderAdapter(reader);
             if self.module_manager.check_for_changes(Some(&adapter)) {
@@ -320,11 +319,14 @@ impl NativeUnwinder {
                     }
                     Err(err) => {
                         if err.is_process_gone() || err.os_error_code() == Some(libc::ENOENT) {
+                            self.stop_refresh_after_exit = true;
                             tracing::debug!(
+                                target: "chronon::unwinder::native",
                                 "Skipping native module refresh after target exit: {err}"
                             );
                         } else {
                             tracing::warn!(
+                                target: "chronon::unwinder::native",
                                 "Failed to refresh native modules after change detection: {err}"
                             );
                         }
@@ -341,14 +343,23 @@ impl NativeUnwinder {
 
     #[cfg(target_os = "macos")]
     pub fn check_and_refresh_modules(&mut self) -> bool {
+        if self.stop_refresh_after_exit {
+            return false;
+        }
+
         if self.module_manager.check_for_changes() {
             match self.refresh_modules() {
                 Ok(()) => true,
                 Err(err) => {
                     if err.is_process_gone() || err.os_error_code() == Some(libc::ENOENT) {
-                        tracing::debug!("Skipping native module refresh after target exit: {err}");
+                        self.stop_refresh_after_exit = true;
+                        tracing::debug!(
+                            target: "chronon::unwinder::native",
+                            "Skipping native module refresh after target exit: {err}"
+                        );
                     } else {
                         tracing::warn!(
+                            target: "chronon::unwinder::native",
                             "Failed to refresh native modules after change detection: {err}"
                         );
                     }

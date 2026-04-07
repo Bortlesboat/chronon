@@ -148,9 +148,9 @@ pub use process::macos::MacOSProcess;
 #[macro_export]
 macro_rules! debug_log {
     ($name:literal, $fmt:literal) => {
-        tracing::event!(name: $name, tracing::Level::DEBUG, $fmt)
+        tracing::event!(name: $name, tracing::Level::TRACE, $fmt)
     };
     ($name:literal, $fmt:literal, $($arg:tt)*) => {
-        tracing::event!(name: $name, tracing::Level::DEBUG, $fmt, $($arg)*)
+        tracing::event!(name: $name, tracing::Level::TRACE, $fmt, $($arg)*)
     };
 }
