@@ -103,7 +103,7 @@ impl StartupReadinessReason {
             ChrononError::MemoryRead { .. } => Self::MemoryRead,
             ChrononError::MemoryWrite { .. } => Self::MemoryWrite,
             ChrononError::BufferBoundsError { .. } => Self::BufferBounds,
-            ChrononError::NativePythonMergeAlignmentFailed => Self::MergeAlignment,
+            ChrononError::NativePythonMergeAlignmentFailed { .. } => Self::MergeAlignment,
             ChrononError::Io(_) => {
                 if err.is_process_gone() {
                     Self::ProcessGone
