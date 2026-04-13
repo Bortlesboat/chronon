@@ -22,6 +22,8 @@ use crate::cli::collector_factory;
 use crate::cli::output::{fatal_with, symbols, warn_with, CliDiagnostic};
 use crate::cli::ReplayOutputFormat;
 
+const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
+
 pub fn run(
     input: String,
     format: Option<ReplayOutputFormat>,
@@ -229,7 +231,44 @@ fn replay_with_collector_progress(
     process_id: i32,
     pb: Option<&ProgressBar>,
 ) -> Result<(), String> {
-    let mut prepared = Vec::with_capacity(8);
+    replay_with_collector_progress_bounded(
+        reader,
+        frame_table,
+        collector,
+        process_id,
+        pb,
+        REPLAY_PREPARED_BATCH_LIMIT,
+    )
+}
+
+fn flush_prepared_samples(
+    collector: &mut dyn Collector,
+    process_id: i32,
+    thread_id: u64,
+    frame_list: &FrameList,
+    prepared: &mut Vec<ReplaySampleInfo>,
+) -> Result<(), String> {
+    if prepared.is_empty() {
+        return Ok(());
+    }
+
+    collector
+        .replay_collect_prepared(process_id, thread_id, frame_list, prepared)
+        .map_err(|e| format!("Failed to collect replay sample: {e}"))?;
+    prepared.clear();
+    Ok(())
+}
+
+fn replay_with_collector_progress_bounded(
+    reader: &ProfileReader,
+    frame_table: &[ReplayFrame],
+    collector: &mut dyn Collector,
+    process_id: i32,
+    pb: Option<&ProgressBar>,
+    prepared_batch_limit: usize,
+) -> Result<(), String> {
+    let prepared_batch_limit = prepared_batch_limit.max(1);
+    let mut prepared = Vec::with_capacity(prepared_batch_limit.min(8));
     let mut cursor = reader.replay_records();
     while let Some(result) = cursor.next() {
         let record = result.map_err(|e| format!("Failed to read sample: {e}"))?;
@@ -252,14 +291,13 @@ fn replay_with_collector_progress(
                         status,
                     });
                     let frame_list = sample_to_frame_list(frame_table, sample.frames);
-                    collector
-                        .replay_collect_prepared(
-                            effective_pid,
-                            sample.thread_id,
-                            &frame_list,
-                            &prepared,
-                        )
-                        .map_err(|e| format!("Failed to collect replay sample: {e}"))?;
+                    flush_prepared_samples(
+                        collector,
+                        effective_pid,
+                        sample.thread_id,
+                        &frame_list,
+                        &mut prepared,
+                    )?;
                 }
                 if let Some(pb) = pb {
                     pb.inc(1);
@@ -268,6 +306,7 @@ fn replay_with_collector_progress(
             ReplayRecordRef::Repeat(run) => {
                 prepared.clear();
                 let effective_pid = replay_effective_pid(run.process_id, process_id);
+                let mut frame_list = None;
                 for entry in run.entries {
                     let status = statusflags_to_threadstatus(entry.status);
                     if collector
@@ -283,18 +322,28 @@ fn replay_with_collector_progress(
                             timestamp_us: entry.timestamp_us,
                             status,
                         });
+                        if frame_list.is_none() {
+                            frame_list = Some(sample_to_frame_list(frame_table, run.frames));
+                        }
+                        if prepared.len() >= prepared_batch_limit {
+                            flush_prepared_samples(
+                                collector,
+                                effective_pid,
+                                run.thread_id,
+                                frame_list.as_ref().expect("frame list initialized"),
+                                &mut prepared,
+                            )?;
+                        }
                     }
                 }
-                if !prepared.is_empty() {
-                    let frame_list = sample_to_frame_list(frame_table, run.frames);
-                    collector
-                        .replay_collect_prepared(
-                            effective_pid,
-                            run.thread_id,
-                            &frame_list,
-                            &prepared,
-                        )
-                        .map_err(|e| format!("Failed to collect replay sample: {e}"))?;
+                if let Some(frame_list) = frame_list.as_ref() {
+                    flush_prepared_samples(
+                        collector,
+                        effective_pid,
+                        run.thread_id,
+                        frame_list,
+                        &mut prepared,
+                    )?;
                 }
                 if let Some(pb) = pb {
                     pb.inc(run.entries.len() as u64);
@@ -303,6 +352,24 @@ fn replay_with_collector_progress(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn replay_with_collector_hidden_bounded(
+    reader: &ProfileReader,
+    frame_table: &[ReplayFrame],
+    collector: &mut dyn Collector,
+    process_id: i32,
+    prepared_batch_limit: usize,
+) -> Result<(), String> {
+    replay_with_collector_progress_bounded(
+        reader,
+        frame_table,
+        collector,
+        process_id,
+        None,
+        prepared_batch_limit,
+    )
 }
 
 #[inline]
@@ -764,6 +831,49 @@ mod tests {
         assert_eq!(replay_collector.prepare_calls.len(), 3);
         assert_eq!(replay_collector.batch_sizes, vec![1]);
         assert_eq!(replay_collector.collected_timestamps, vec![1_003_000]);
+    }
+
+    #[test]
+    fn replay_chunks_large_repeat_runs_to_bound_memory() {
+        let temp = NamedTempFile::new().expect("temp file");
+        let output = temp.path().to_string_lossy().into_owned();
+
+        let mut collector = BinaryCollector::new(&output, (3, 14, 0), 1_000_000, 1_000, false)
+            .expect("binary collector");
+        let frame_list = simple_frame_list("func");
+
+        for i in 0..8 {
+            collector
+                .collect(
+                    0,
+                    7,
+                    1_001_000 + i * 1_000,
+                    &frame_list,
+                    ThreadStatus::HAS_GIL,
+                )
+                .expect("collect repeated sample");
+        }
+        Box::new(collector).finish(&output).expect("finish binary");
+
+        let reader = ProfileReader::open(&output).expect("open binary");
+        let frame_table = build_frame_table(&reader);
+        let mut replay_collector = ReplayAwareCollector::default();
+
+        replay_with_collector_hidden_bounded(&reader, &frame_table, &mut replay_collector, 0, 3)
+            .expect("replay binary");
+
+        assert_eq!(replay_collector.batch_sizes, vec![1, 3, 3, 1]);
+        assert!(
+            replay_collector.batch_sizes.iter().all(|&size| size <= 3),
+            "repeat-run replay should flush bounded chunks instead of buffering the full run"
+        );
+        assert_eq!(
+            replay_collector.collected_timestamps,
+            vec![
+                1_001_000, 1_002_000, 1_003_000, 1_004_000, 1_005_000, 1_006_000, 1_007_000,
+                1_008_000
+            ]
+        );
     }
 
     #[test]

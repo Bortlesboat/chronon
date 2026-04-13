@@ -9,15 +9,20 @@ use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 
-use super::encoding::{self, DecodedRecordKind, DecodedSample, ThreadDecoderState};
+use super::encoding::{
+    self, DecodedRecordKind, DecodedSample, ThreadDecoderState, MAX_REPEAT_RUN_LEN,
+};
 use super::error::{Error, Result};
 use super::header::{Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, FOOTER_SIZE, HEADER_SIZE};
 use super::tables;
-use super::types::{ProfileFrame, RepeatRunRef, ReplayRecordRef, SampleRef};
-use super::varint::ReadCursor;
+use super::types::{
+    ProfileFrame, RepeatRunRef, ReplayRecordRef, SampleRef, StackEncoding, StatusFlags,
+};
+use super::varint::{self, ReadCursor};
 
 /// Buffer size for reading (512KB, same as C implementation).
 const READ_BUFFER_SIZE: usize = 512 * 1024;
+const MAX_DECODED_REPEAT_CHUNK: usize = MAX_REPEAT_RUN_LEN;
 
 /// Binary profile reader.
 pub struct ProfileReader {
@@ -381,11 +386,19 @@ struct IteratorCore {
     stream_buf: StreamBuffer,
     init_error: Option<Error>,
     thread_states: FxHashMap<(u64, u32), ThreadDecoderState>,
-    /// Reusable decode output buffer.  After a decode call produces
-    /// multiple samples (REPEAT), the vec is reversed in-place so that
-    /// `pop()` yields them in forward order — O(1) per yield, zero
-    /// extra allocation, and the Vec's backing memory is preserved.
+    pending_repeat: Option<PendingRepeatState>,
+    /// Reusable decode output buffer. Repeat records are filled in bounded
+    /// forward-order chunks so both `samples()` and `replay_records()` stay
+    /// memory-bounded even when the underlying record is huge.
     decode_out: Vec<DecodedSample>,
+    decode_out_pos: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingRepeatState {
+    thread_id: u64,
+    process_id: u32,
+    remaining: usize,
 }
 
 impl StreamBuffer {
@@ -447,8 +460,98 @@ impl IteratorCore {
             stream_buf: StreamBuffer::new(stream, READ_BUFFER_SIZE * 2, READ_BUFFER_SIZE),
             init_error,
             thread_states: FxHashMap::default(),
+            pending_repeat: None,
             decode_out: Vec::with_capacity(1),
+            decode_out_pos: 0,
         }
+    }
+
+    fn read_record_prefix(&self, cursor: &mut ReadCursor) -> Result<(u64, u32, StackEncoding)> {
+        cursor.check_remaining(13)?;
+
+        let read_u64 = if self.needs_swap {
+            u64::from_be_bytes
+        } else {
+            u64::from_le_bytes
+        };
+        let read_u32 = if self.needs_swap {
+            u32::from_be_bytes
+        } else {
+            u32::from_le_bytes
+        };
+
+        let thread_id = read_u64(cursor.read_bytes(8)?.try_into().unwrap());
+        let process_id = read_u32(cursor.read_bytes(4)?.try_into().unwrap());
+        let encoding_byte = cursor.read_u8()?;
+        let encoding = StackEncoding::from_byte(encoding_byte).ok_or(Error::InvalidEncoding {
+            byte: encoding_byte,
+        })?;
+        Ok((thread_id, process_id, encoding))
+    }
+
+    fn fill_pending_repeat_chunk(&mut self) -> Option<Result<DecodedRecordKind>> {
+        let mut pending = self.pending_repeat?;
+        let key = (pending.thread_id, pending.process_id);
+        let start_timestamp = self.start_timestamp;
+        let state = self.thread_states.entry(key).or_insert_with(|| {
+            let mut state = ThreadDecoderState::default();
+            state.prev_timestamp = start_timestamp;
+            state.current_stack.reserve(64);
+            state
+        });
+
+        while self.decode_out.len() < MAX_DECODED_REPEAT_CHUNK && pending.remaining > 0 {
+            if !self.stream_buf.has_data() {
+                if self.stream_buf.is_eof() {
+                    return Some(Err(Error::UnexpectedEof));
+                }
+                if let Err(err) = self.stream_buf.fill() {
+                    return Some(Err(err));
+                }
+                continue;
+            }
+
+            let result = {
+                let mut cursor = ReadCursor::from_offset(&self.stream_buf.buf, self.stream_buf.pos);
+                match varint::decode_u64(&mut cursor) {
+                    Ok(delta) => match cursor.read_u8() {
+                        Ok(status) => Ok::<_, Error>((
+                            cursor.pos(),
+                            delta,
+                            StatusFlags::from_bits_truncate(status),
+                        )),
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(err),
+                }
+            };
+
+            match result {
+                Ok((next_pos, delta, status)) => {
+                    self.stream_buf.pos = next_pos;
+                    state.prev_timestamp += delta;
+                    self.decode_out.push(DecodedSample {
+                        thread_id: pending.thread_id,
+                        process_id: pending.process_id,
+                        timestamp_us: state.prev_timestamp,
+                        status,
+                    });
+                    pending.remaining -= 1;
+                }
+                Err(_err) if !self.stream_buf.is_eof() => {
+                    if let Err(fill_err) = self.stream_buf.fill() {
+                        return Some(Err(fill_err));
+                    }
+                }
+                Err(err) => return Some(Err(err)),
+            }
+        }
+
+        self.pending_repeat = (pending.remaining > 0).then_some(pending);
+        if self.decode_out.is_empty() {
+            return None;
+        }
+        Some(Ok(DecodedRecordKind::Repeat))
     }
 
     /// Low-level: decode the next encoded record into `decode_out`.
@@ -457,13 +560,79 @@ impl IteratorCore {
             return Some(Err(err));
         }
 
-        let sb = &mut self.stream_buf;
+        self.decode_out.clear();
+        self.decode_out_pos = 0;
+
         loop {
-            if sb.has_data() {
+            if self.pending_repeat.is_some() {
+                return self.fill_pending_repeat_chunk();
+            }
+
+            if self.stream_buf.has_data() {
+                let prefix = {
+                    let mut cursor =
+                        ReadCursor::from_offset(&self.stream_buf.buf, self.stream_buf.pos);
+                    self.read_record_prefix(&mut cursor)
+                };
+
+                let (thread_id, process_id, encoding) = match prefix {
+                    Ok(prefix) => prefix,
+                    Err(err) if !self.stream_buf.is_eof() => {
+                        if let Err(fill_err) = self.stream_buf.fill() {
+                            return Some(Err(fill_err));
+                        }
+                        if !self.stream_buf.is_eof() {
+                            continue;
+                        }
+                        return Some(Err(err));
+                    }
+                    Err(err) => return Some(Err(err)),
+                };
+
+                if matches!(encoding, StackEncoding::Repeat) {
+                    let header_result = {
+                        let mut cursor =
+                            ReadCursor::from_offset(&self.stream_buf.buf, self.stream_buf.pos);
+                        match self.read_record_prefix(&mut cursor) {
+                            Ok(_) => match varint::decode_u32(&mut cursor) {
+                                Ok(count) => Ok::<_, Error>((cursor.pos(), count as usize)),
+                                Err(err) => Err(err),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    };
+
+                    match header_result {
+                        Ok((next_pos, count)) => {
+                            self.stream_buf.pos = next_pos;
+                            if count == 0 {
+                                continue;
+                            }
+                            self.pending_repeat = Some(PendingRepeatState {
+                                thread_id,
+                                process_id,
+                                remaining: count,
+                            });
+                            continue;
+                        }
+                        Err(err) if !self.stream_buf.is_eof() => {
+                            if let Err(fill_err) = self.stream_buf.fill() {
+                                return Some(Err(fill_err));
+                            }
+                            if !self.stream_buf.is_eof() {
+                                continue;
+                            }
+                            return Some(Err(err));
+                        }
+                        Err(err) => return Some(Err(err)),
+                    }
+                }
+
                 // decode_sample_record_into saves/restores cursor on error, so the
                 // buffer position is never corrupted by a partial decode.
                 let result = {
-                    let mut cursor = ReadCursor::from_offset(&sb.buf, sb.pos);
+                    let mut cursor =
+                        ReadCursor::from_offset(&self.stream_buf.buf, self.stream_buf.pos);
                     let r = encoding::decode_sample_record_into(
                         &mut cursor,
                         self.start_timestamp,
@@ -471,7 +640,7 @@ impl IteratorCore {
                         self.needs_swap,
                         &mut self.decode_out,
                     );
-                    sb.pos = cursor.pos();
+                    self.stream_buf.pos = cursor.pos();
                     r
                 };
                 match result {
@@ -481,13 +650,13 @@ impl IteratorCore {
                         }
                         return Some(Ok(kind));
                     }
-                    Err(err) if !sb.is_eof() => {
+                    Err(err) if !self.stream_buf.is_eof() => {
                         // pos was restored by decode_sample_record_into.
                         // Try to bring in more data; if we get some, retry.
-                        if let Err(fill_err) = sb.fill() {
+                        if let Err(fill_err) = self.stream_buf.fill() {
                             return Some(Err(fill_err));
                         }
-                        if !sb.is_eof() {
+                        if !self.stream_buf.is_eof() {
                             continue;
                         }
                         // No more data — the record is genuinely truncated/corrupt.
@@ -497,10 +666,10 @@ impl IteratorCore {
                 }
             }
 
-            if sb.is_eof() {
+            if self.stream_buf.is_eof() {
                 return None;
             }
-            if let Err(err) = sb.fill() {
+            if let Err(err) = self.stream_buf.fill() {
                 return Some(Err(err));
             }
         }
@@ -512,21 +681,26 @@ impl IteratorCore {
     /// `thread_states[(thread_id, process_id)].current_stack` and
     /// can be borrowed from there without allocation.
     fn next_decoded(&mut self) -> Option<Result<DecodedSample>> {
-        // Yield pending samples from a previous REPEAT decode.
-        // decode_out is stored reversed so pop() yields in forward order.
-        if let Some(decoded) = self.decode_out.pop() {
+        if self.decode_out_pos < self.decode_out.len() {
+            let decoded = self.decode_out[self.decode_out_pos];
+            self.decode_out_pos += 1;
+            if self.decode_out_pos == self.decode_out.len() {
+                self.decode_out.clear();
+                self.decode_out_pos = 0;
+            }
             return Some(Ok(decoded));
         }
 
-        let kind = match self.decode_next_record()? {
+        let _kind = match self.decode_next_record()? {
             Ok(kind) => kind,
             Err(e) => return Some(Err(e)),
         };
-        if matches!(kind, DecodedRecordKind::Repeat) {
-            // Reverse so pop() yields in original (forward) order.
-            self.decode_out.reverse();
+        let first = self.decode_out[self.decode_out_pos];
+        self.decode_out_pos += 1;
+        if self.decode_out_pos == self.decode_out.len() {
+            self.decode_out.clear();
+            self.decode_out_pos = 0;
         }
-        let first = self.decode_out.pop()?;
         Some(Ok(first))
     }
 }
@@ -534,6 +708,9 @@ impl IteratorCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collectors::binary_format::encoding::{
+        encode_sample, flush_rle, ThreadEncoderState,
+    };
     use crate::collectors::binary_format::writer::{ProfileWriter, WriteOptions};
     use crate::collectors::binary_format::StatusFlags;
     use std::io::Cursor;
@@ -755,6 +932,56 @@ mod tests {
     }
 
     #[test]
+    fn test_replay_records_chunk_large_repeat_runs() {
+        let mut buf = Vec::new();
+        let mut state = ThreadEncoderState::default();
+
+        encode_sample(
+            &mut buf,
+            7,
+            0,
+            1_000,
+            StatusFlags::HAS_GIL,
+            &[42],
+            &mut state,
+        );
+        state.pending_rle = vec![(1_000, StatusFlags::HAS_GIL); MAX_REPEAT_RUN_LEN + 3];
+        flush_rle(&mut buf, 7, 0, &mut state);
+
+        let mut cursor = ReplayCursor {
+            core: IteratorCore::new(Ok(Box::new(Cursor::new(buf))), 0, false),
+        };
+
+        match cursor.next().unwrap().unwrap() {
+            ReplayRecordRef::Sample(sample) => {
+                assert_eq!(sample.thread_id, 7);
+                assert_eq!(sample.frames, &[42]);
+            }
+            ReplayRecordRef::Repeat(_) => panic!("expected single sample"),
+        }
+
+        match cursor.next().unwrap().unwrap() {
+            ReplayRecordRef::Repeat(run) => {
+                assert_eq!(run.thread_id, 7);
+                assert_eq!(run.entries.len(), MAX_REPEAT_RUN_LEN);
+            }
+            ReplayRecordRef::Sample(_) => panic!("expected repeat chunk"),
+        }
+
+        match cursor.next().unwrap().unwrap() {
+            ReplayRecordRef::Repeat(run) => {
+                assert_eq!(run.thread_id, 7);
+                assert_eq!(run.entries.len(), 3);
+                assert_eq!(run.entries[0].timestamp_us, 4_098_000);
+                assert_eq!(run.entries[2].timestamp_us, 4_100_000);
+            }
+            ReplayRecordRef::Sample(_) => panic!("expected repeat chunk"),
+        }
+
+        assert!(cursor.next().is_none());
+    }
+
+    #[test]
     fn test_open_nonexistent_file() {
         let result = ProfileReader::open("/nonexistent/path/to/file.bin");
         assert!(result.is_err());
@@ -945,7 +1172,9 @@ mod tests {
                 stream_buf: StreamBuffer::new(Some(Box::new(trickle)), 64, 7),
                 init_error: None,
                 thread_states: FxHashMap::default(),
+                pending_repeat: None,
                 decode_out: Vec::new(),
+                decode_out_pos: 0,
             },
         };
 

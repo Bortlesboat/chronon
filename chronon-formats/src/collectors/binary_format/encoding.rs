@@ -27,6 +27,13 @@ pub enum DecodedRecordKind {
     Repeat,
 }
 
+/// Maximum number of logical samples kept in one in-memory REPEAT batch.
+///
+/// Writer-side RLE flushes at this limit so live profiling never retains an
+/// unbounded identical-stack run, and reader-side replay uses the same bound
+/// when chunking historical oversized REPEAT records.
+pub const MAX_REPEAT_RUN_LEN: usize = 4_096;
+
 /// Per-thread state for delta decoding.
 #[derive(Debug, Default)]
 pub struct ThreadDecoderState {
@@ -433,7 +440,7 @@ pub fn encode_sample(
     let (encoding, pop_count, shared_count) = choose_encoding(&state.prev_stack, frames);
 
     if encoding == StackEncoding::Repeat {
-        if state.pending_rle.len() >= u32::MAX as usize - 1 {
+        if state.pending_rle.len() >= MAX_REPEAT_RUN_LEN {
             flush_rle(buf, thread_id, process_id, state);
         }
         // Buffer for RLE — will be flushed when the stack changes.
@@ -1111,5 +1118,47 @@ mod tests {
         assert_eq!(out[0].timestamp_us, 1100);
         assert_eq!(out[1].timestamp_us, 1300);
         assert_eq!(out[2].timestamp_us, 1600);
+    }
+
+    #[test]
+    fn test_encode_sample_flushes_large_repeat_runs_in_bounded_chunks() {
+        let mut buf = Vec::new();
+        let mut state = ThreadEncoderState::default();
+
+        encode_sample(
+            &mut buf,
+            7,
+            0,
+            1000,
+            StatusFlags::HAS_GIL,
+            &[42],
+            &mut state,
+        );
+        for _ in 0..(MAX_REPEAT_RUN_LEN + 2) {
+            encode_sample(
+                &mut buf,
+                7,
+                0,
+                1000,
+                StatusFlags::HAS_GIL,
+                &[42],
+                &mut state,
+            );
+        }
+        flush_rle(&mut buf, 7, 0, &mut state);
+
+        let mut cursor = ReadCursor::new(&buf);
+        let mut states = FxHashMap::default();
+
+        let first = decode_sample(&mut cursor, 0, &mut states, false).unwrap();
+        assert_eq!(first.len(), 1);
+
+        let second = decode_sample(&mut cursor, 0, &mut states, false).unwrap();
+        assert_eq!(second.len(), MAX_REPEAT_RUN_LEN);
+
+        let third = decode_sample(&mut cursor, 0, &mut states, false).unwrap();
+        assert_eq!(third.len(), 2);
+
+        assert!(cursor.is_empty());
     }
 }

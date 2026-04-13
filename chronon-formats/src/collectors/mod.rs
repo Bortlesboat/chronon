@@ -103,6 +103,9 @@ pub trait Collector {
     /// The default path replays them one by one through [`collect`]. Replay
     /// implementations can override this to reuse work across repeated-stack
     /// runs after calling [`replay_prepare_sample`] for each logical sample.
+    /// The replay driver may split a large repeated-stack run into multiple
+    /// bounded batches, so implementations must not assume they receive the
+    /// full run in one callback.
     fn replay_collect_prepared(
         &mut self,
         process_id: i32,

@@ -294,7 +294,7 @@ pub struct SampleRef<'a> {
     pub frames: &'a [u32],
 }
 
-/// Borrowed view of a decoded REPEAT record.
+/// Borrowed view of a decoded REPEAT record chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RepeatRunRef<'a> {
     /// Thread identifier.
@@ -303,7 +303,7 @@ pub struct RepeatRunRef<'a> {
     pub process_id: u32,
     /// Shared frame indices (innermost first), borrowed from decoder state.
     pub frames: &'a [u32],
-    /// Logical samples contained in the REPEAT run.
+    /// Logical samples contained in this chunk of the REPEAT run.
     pub entries: &'a [DecodedSample],
 }
 
@@ -312,7 +312,7 @@ pub struct RepeatRunRef<'a> {
 pub enum ReplayRecordRef<'a> {
     /// A normal decoded sample record.
     Sample(SampleRef<'a>),
-    /// A decoded REPEAT run that preserves record boundaries.
+    /// A decoded REPEAT chunk that preserves shared-stack grouping.
     Repeat(RepeatRunRef<'a>),
 }
 
