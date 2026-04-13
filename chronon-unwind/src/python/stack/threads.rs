@@ -72,6 +72,11 @@ impl ThreadStatus {
     }
 }
 
+#[inline]
+pub(crate) fn has_usable_native_thread_id(tid: isize) -> bool {
+    tid > 0
+}
+
 /// Context for sampling a thread's stack. All fields public for struct literal construction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ThreadSampleContext {
@@ -514,6 +519,7 @@ pub fn unwind_stack_for_thread<
     };
 
     let tid = ts.native_thread_id();
+    let next_tstate = ts.next();
 
     debug_log!("Thread ID", "unwind_stack_for_thread: tid = {}", tid);
 
@@ -524,6 +530,18 @@ pub fn unwind_stack_for_thread<
         "unwind_stack_for_thread: status = {:?}",
         status
     );
+
+    if !has_usable_native_thread_id(tid) {
+        debug_log!(
+            "Thread skipped",
+            "unwind_stack_for_thread: skipping thread with unusable native tid {}",
+            tid
+        );
+        return Ok(ThreadUnwindResult {
+            thread_info: None,
+            next_tstate,
+        });
+    }
 
     let should_skip = if unwinder.profiling_config.skip_non_matching_threads {
         let skip = status.should_skip(unwinder.profiling_config.mode);
@@ -544,7 +562,7 @@ pub fn unwind_stack_for_thread<
     if should_skip {
         return Ok(ThreadUnwindResult {
             thread_info: None,
-            next_tstate: ts.next(),
+            next_tstate,
         });
     }
 
@@ -584,8 +602,6 @@ pub fn unwind_stack_for_thread<
     } else {
         None
     };
-
-    let next_tstate = ts.next();
 
     debug_log!(
         "Thread frames collected",
@@ -636,6 +652,7 @@ pub fn unwind_frames_only<
                 .record(SampleErrorKind::ThreadStateReadFailure);
         })?;
     let tid = ts.native_thread_id();
+    let next_tstate = ts.next();
 
     // Per-thread gc_frame (3.12 fork) takes priority over per-interpreter gc_frame
     let per_thread_gc_frame = ts.gc_frame();
@@ -646,14 +663,18 @@ pub fn unwind_frames_only<
     };
 
     let status = detect_thread_status(unwinder, &ts, &ctx, tid, cpu_state_override);
+
+    if !has_usable_native_thread_id(tid) {
+        return Ok((crate::types::FrameList::new(), next_tstate, 0, status));
+    }
+
     if unwinder.profiling_config.skip_non_matching_threads
         && status.should_skip(unwinder.profiling_config.mode)
     {
         return Ok((
             crate::types::FrameList::new(),
-            ts.next(),
-            // thread ID from kernel API uses signed type for unsigned value
-            { tid as u64 },
+            next_tstate,
+            tid as u64,
             status,
         ));
     }
@@ -677,7 +698,19 @@ pub fn unwind_frames_only<
         tid,
     )?;
 
-    let next_tstate = ts.next();
     // thread ID from kernel API uses signed type for unsigned value
     Ok((frame_list, next_tstate, tid as u64, status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_usable_native_thread_id;
+
+    #[test]
+    fn test_has_usable_native_thread_id() {
+        assert!(!has_usable_native_thread_id(-1));
+        assert!(!has_usable_native_thread_id(0));
+        assert!(has_usable_native_thread_id(1));
+        assert!(has_usable_native_thread_id(42));
+    }
 }

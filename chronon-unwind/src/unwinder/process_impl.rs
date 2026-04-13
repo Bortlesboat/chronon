@@ -511,14 +511,28 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         Ok(unwind_result)
     }
 
-    /// Get native thread ID from thread state address.
-    fn get_thread_id_for_tstate(&self, tstate_addr: ThreadStateAddr) -> Result<NativeThreadId> {
+    /// Get native thread ID from thread state address if the Python thread state
+    /// is fully initialized and carries a usable native tid.
+    fn get_thread_id_for_tstate(
+        &self,
+        tstate_addr: ThreadStateAddr,
+    ) -> Result<Option<NativeThreadId>> {
         let ts = chronon_python_engine::RemoteThreadState::read(
             &self.handle,
             tstate_addr,
             &self.debug_offsets,
         )?;
-        Ok(NativeThreadId::from(ts.native_thread_id()))
+        let tid = ts.native_thread_id();
+        if !threads::has_usable_native_thread_id(tid) {
+            tracing::trace!(
+                target: "chronon::unwinder::python",
+                tstate = format_args!("{:#x}", tstate_addr.as_usize()),
+                tid,
+                "skipping Python thread state with unusable native tid"
+            );
+            return Ok(None);
+        }
+        Ok(Some(NativeThreadId::from(tid)))
     }
 
     /// Stop a thread using `ProcessController` (Linux) or `ThreadStopper` (macOS).
@@ -710,7 +724,13 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         &mut self,
         tstate_addr: ThreadStateAddr,
     ) -> Result<StoppedThreadState> {
-        let tid = self.get_thread_id_for_tstate(tstate_addr)?;
+        let Some(tid) = self.get_thread_id_for_tstate(tstate_addr)? else {
+            return Ok(StoppedThreadState {
+                stopped: None,
+                native_state: None,
+                stopped_at: None,
+            });
+        };
         let stopped = self.stop_thread(tid);
         let stopped_at = self.debug_config.collect_stats.then(Instant::now);
         let native_state = if self.native_config.enabled {
@@ -1092,7 +1112,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
                 // Track every Python thread we traversed, even if filtered out or frame-less,
                 // so native-only sampling doesn't re-emit it as a pure native thread.
-                self.seen_thread_ids.insert(thread_id);
+                if thread_id != 0 {
+                    self.seen_thread_ids.insert(thread_id);
+                }
 
                 // Defensive invariant: never emit a thread that doesn't match mode.
                 if self.profiling_config.skip_non_matching_threads

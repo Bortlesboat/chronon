@@ -320,6 +320,15 @@ impl ProcessController {
     }
 
     fn seize_one_thread(&mut self, tid: i32) -> Result<()> {
+        if tid <= 0 {
+            debug!(
+                target: "chronon::ptrace::thread",
+                tid,
+                "ignoring non-positive tid for ptrace seize"
+            );
+            return Err(Error::ProcessNotFound(format!("invalid tid {tid}")));
+        }
+
         let nix_tid = Pid::from_raw(tid);
 
         // Enable clone and exit ptrace events for the whole traced thread group.
@@ -372,6 +381,10 @@ impl ProcessController {
         Ok(())
     }
     pub fn stop_thread(&mut self, tid: i32) -> Result<ThreadStopped> {
+        if tid <= 0 {
+            return Err(Error::ProcessNotFound(format!("invalid tid {tid}")));
+        }
+
         if let Some(ThreadState::Stopped { reason, generation }) = self.threads.get(&tid) {
             trace!(target: "chronon::ptrace::thread", tid, ?reason, "thread already stopped");
             return Ok(ThreadStopped::new(tid, *generation, *reason));
