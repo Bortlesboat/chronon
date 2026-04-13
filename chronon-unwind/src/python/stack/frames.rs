@@ -686,10 +686,16 @@ fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
 
     if let Err(ref skip_reason) = parsed.frame_result {
         if output.info.is_empty() {
-            // Interpreter-owned initial frames are not errors — the thread simply has no
-            // user Python code on the stack. Skip and continue; there may be user frames
-            // deeper in the chain.
-            if *skip_reason != FrameSkipReason::InterpreterOwned {
+            // CPython's RETURN_VALUE clears f_executable on a dying frame AFTER
+            // updating tstate->current_frame.  The chunk snapshot can therefore
+            // capture a frame whose f_executable has been zeroed (NullCodeObject)
+            // while our stale current_frame pointer still references it.
+            // InterpreterOwned frames similarly carry no user code.
+            // In both cases, skip the frame and continue — the `previous` pointer
+            // leads to older, stable frames deeper in the chain.
+            if *skip_reason != FrameSkipReason::InterpreterOwned
+                && *skip_reason != FrameSkipReason::NullCodeObject
+            {
                 let error_kind = SampleErrorKind::from(*skip_reason);
                 unwinder.stats.error_stats.record(error_kind);
                 return Err(Error::RuntimeError(
