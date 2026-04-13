@@ -312,9 +312,19 @@ impl NativeUnwinder {
         if let Some(reader) = r_debug_reader {
             let adapter = RDebugReaderAdapter(reader);
             if self.module_manager.check_for_changes(Some(&adapter)) {
+                let generation_before = self.module_manager.generation();
                 match self.refresh_modules() {
                     Ok(()) => {
                         self.module_manager.update_link_map_tail(Some(&adapter));
+                        let generation_after = self.module_manager.generation();
+                        tracing::debug!(
+                            target: "chronon::unwinder::native",
+                            generation_before,
+                            generation_after,
+                            modules_changed = generation_after != generation_before,
+                            num_modules = self.module_manager.modules().len(),
+                            "Library change detected via r_debug polling"
+                        );
                         true
                     }
                     Err(err) => {

@@ -29,6 +29,10 @@ pub struct ModuleManager {
     /// When a new library is loaded, glibc appends it after this entry,
     /// so its `l_next` becomes non-NULL — that's how we detect changes.
     last_link_map_tail: u64,
+
+    /// Whether we've detected a change that still needs a successful
+    /// `/proc/<pid>/maps` refresh before we can safely clear the signal.
+    refresh_pending: bool,
 }
 
 /// Minimal reader interface for Linux linker map polling.
@@ -50,6 +54,7 @@ impl ModuleManager {
             generation: 0,
             elf_cache: HashMap::new(),
             last_link_map_tail: 0,
+            refresh_pending: false,
         }
     }
 
@@ -63,6 +68,7 @@ impl ModuleManager {
             generation: 1,
             elf_cache: HashMap::new(),
             last_link_map_tail: 0,
+            refresh_pending: false,
         }
     }
 
@@ -82,7 +88,15 @@ impl ModuleManager {
 
         // Don't refresh if linker is in the middle of loading/unloading
         if !reader.is_consistent() {
+            tracing::trace!(
+                target: "chronon::native::modules",
+                "linker state inconsistent or unreadable; skipping module refresh"
+            );
             return false;
+        }
+
+        if self.refresh_pending {
+            return true;
         }
 
         if self.last_link_map_tail == 0 {
@@ -94,18 +108,29 @@ impl ModuleManager {
         }
 
         // Check if the old tail's l_next is no longer NULL.
-        // If the old tail cannot be read anymore, force a refresh:
-        // this commonly happens when the previous tail was unloaded.
+        // If the old tail can no longer be read, try to re-anchor using a
+        // fresh walk from the head. If the whole chain is unreadable, reset
+        // the baseline but force one refresh so the unwinder drops any stale
+        // /proc/<pid>/maps snapshot immediately. Detected changes stay pending
+        // until `update_link_map_tail()` runs after a successful refresh.
         match reader.read_link_map_next(self.last_link_map_tail) {
             Some(0) => false,
             Some(_) => {
-                // New library appended — update tail to the new end
-                if let Some(new_tail) = reader.link_map_tail() {
-                    self.last_link_map_tail = new_tail;
-                }
+                self.refresh_pending = true;
                 true
             }
-            None => true,
+            None => match reader.link_map_tail() {
+                Some(new_tail) if new_tail != self.last_link_map_tail => {
+                    self.refresh_pending = true;
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    self.last_link_map_tail = 0;
+                    self.refresh_pending = true;
+                    true
+                }
+            },
         }
     }
 
@@ -113,10 +138,15 @@ impl ModuleManager {
     ///
     /// Call this after `refresh()` to update the change detection baseline.
     pub fn update_link_map_tail<R: LinkMapReader>(&mut self, r_debug_reader: Option<&R>) {
+        self.refresh_pending = false;
         if let Some(reader) = r_debug_reader {
             if let Some(tail) = reader.link_map_tail() {
                 self.last_link_map_tail = tail;
+            } else {
+                self.last_link_map_tail = 0;
             }
+        } else {
+            self.last_link_map_tail = 0;
         }
     }
 
@@ -776,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn test_check_for_changes_forces_refresh_when_old_tail_unreadable() {
+    fn test_check_for_changes_reanchors_when_old_tail_unreadable() {
         let mut mgr = ModuleManager::new(123);
 
         // First call seeds the initial tail baseline.
@@ -797,6 +827,67 @@ mod tests {
             next_read_succeeds: false,
         };
         assert!(mgr.check_for_changes(Some(&unreadable_tail_reader)));
+        mgr.update_link_map_tail(Some(&unreadable_tail_reader));
+
+        // Once re-anchored, the same tail should stop reporting changes.
+        let stabilized_reader = MockLinkMapReader {
+            consistent: true,
+            tail: Some(0x2000),
+            next_for_tail: Some(0),
+            next_read_succeeds: true,
+        };
+        assert!(!mgr.check_for_changes(Some(&stabilized_reader)));
+    }
+
+    #[test]
+    fn test_check_for_changes_ignores_unreadable_tail_when_chain_unchanged() {
+        let mut mgr = ModuleManager::new(123);
+        let seed_reader = MockLinkMapReader {
+            consistent: true,
+            tail: Some(0x1000),
+            next_for_tail: Some(0),
+            next_read_succeeds: true,
+        };
+        assert!(!mgr.check_for_changes(Some(&seed_reader)));
+
+        let unreadable_tail_reader = MockLinkMapReader {
+            consistent: true,
+            tail: Some(0x1000),
+            next_for_tail: Some(0),
+            next_read_succeeds: false,
+        };
+        assert!(!mgr.check_for_changes(Some(&unreadable_tail_reader)));
+    }
+
+    #[test]
+    fn test_check_for_changes_forces_refresh_when_chain_fully_unreadable() {
+        let mut mgr = ModuleManager::new(123);
+        let seed_reader = MockLinkMapReader {
+            consistent: true,
+            tail: Some(0x1000),
+            next_for_tail: Some(0),
+            next_read_succeeds: true,
+        };
+        assert!(!mgr.check_for_changes(Some(&seed_reader)));
+
+        let unreadable_chain_reader = MockLinkMapReader {
+            consistent: true,
+            tail: None,
+            next_for_tail: Some(0),
+            next_read_succeeds: false,
+        };
+        assert!(mgr.check_for_changes(Some(&unreadable_chain_reader)));
+        mgr.update_link_map_tail(Some(&unreadable_chain_reader));
+
+        // After the forced refresh resets the baseline, the next readable pass
+        // should only re-seed the tail and not claim another module change.
+        let reseed_reader = MockLinkMapReader {
+            consistent: true,
+            tail: Some(0x2000),
+            next_for_tail: Some(0),
+            next_read_succeeds: true,
+        };
+        assert!(!mgr.check_for_changes(Some(&reseed_reader)));
     }
 
     #[test]
@@ -817,5 +908,38 @@ mod tests {
             next_read_succeeds: true,
         };
         assert!(mgr.check_for_changes(Some(&append_reader)));
+    }
+
+    #[test]
+    fn test_check_for_changes_retries_until_successful_refresh_reanchors_tail() {
+        let mut mgr = ModuleManager::new(123);
+        let seed_reader = MockLinkMapReader {
+            consistent: true,
+            tail: Some(0x1000),
+            next_for_tail: Some(0),
+            next_read_succeeds: true,
+        };
+        assert!(!mgr.check_for_changes(Some(&seed_reader)));
+
+        let append_reader = MockLinkMapReader {
+            consistent: true,
+            tail: Some(0x3000),
+            next_for_tail: Some(0x2000),
+            next_read_succeeds: true,
+        };
+        assert!(mgr.check_for_changes(Some(&append_reader)));
+
+        // If refresh fails, the next poll must keep reporting the pending
+        // change until the caller successfully updates the baseline.
+        let stabilized_reader = MockLinkMapReader {
+            consistent: true,
+            tail: Some(0x3000),
+            next_for_tail: Some(0),
+            next_read_succeeds: true,
+        };
+        assert!(mgr.check_for_changes(Some(&stabilized_reader)));
+
+        mgr.update_link_map_tail(Some(&stabilized_reader));
+        assert!(!mgr.check_for_changes(Some(&stabilized_reader)));
     }
 }

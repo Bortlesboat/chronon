@@ -183,7 +183,10 @@ impl<P: ProcessMemory> RDebugReader<P> {
     pub fn is_consistent(&self) -> bool {
         self.linker_state()
             .map(|s| s == LinkerState::Consistent)
-            .unwrap_or(true)
+            // Default to inconsistent when unreadable: prevents the module
+            // manager from repeatedly reporting phantom changes due to stale
+            // link-map pointers.
+            .unwrap_or(false)
     }
 
     /// Read the full `r_debug` structure.

@@ -7,6 +7,8 @@ mod subprocess_tracker;
 
 use std::env;
 use std::fmt as stdfmt;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use clap::Parser;
 use cli::output::CliDiagnostic;
@@ -20,6 +22,8 @@ use tracing_subscriber::{prelude::*, EnvFilter, Registry};
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ChrononLogFormatter;
+
+static LOG_START: OnceLock<Instant> = OnceLock::new();
 
 impl<S, N> FormatEvent<S, N> for ChrononLogFormatter
 where
@@ -41,6 +45,9 @@ where
 }
 
 fn write_prefix(writer: &mut Writer<'_>, meta: &Metadata<'_>, ansi: bool) -> stdfmt::Result {
+    let start = LOG_START.get_or_init(Instant::now);
+    let elapsed_secs = start.elapsed().as_secs_f64();
+    write!(writer, "[{elapsed_secs:>7.3}s] ")?;
     write_styled(
         writer,
         meta.level().as_str(),
@@ -97,6 +104,8 @@ fn load_log_filter() -> EnvFilter {
 
 /// Initialize the tracing/logging subscriber.
 fn init_tracing() -> Result<(), String> {
+    LOG_START.get_or_init(Instant::now);
+
     let fmt_filter = load_log_filter();
 
     let fmt_layer = tracing_fmt::layer()

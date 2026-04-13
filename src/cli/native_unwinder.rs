@@ -194,15 +194,8 @@ impl NativeOnlyUnwinder {
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn maybe_refresh_modules(&mut self) {
-        if self
-            .native_unwinder
-            .check_and_refresh_modules(self.r_debug_reader.as_ref())
-        {
-            tracing::debug!(
-                target: "chronon::unwinder::native",
-                "Library change detected via r_debug polling"
-            );
-        }
+        self.native_unwinder
+            .check_and_refresh_modules(self.r_debug_reader.as_ref());
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

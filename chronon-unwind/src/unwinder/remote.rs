@@ -830,12 +830,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         ))]
         {
             if let Some(unwinder) = N::as_mut(&mut self.native_unwinder) {
-                if unwinder.check_and_refresh_modules(self.r_debug_reader.as_ref()) {
-                    tracing::debug!(
-                        target: "chronon::unwinder::native",
-                        "Library change detected via r_debug polling"
-                    );
-                }
+                unwinder.check_and_refresh_modules(self.r_debug_reader.as_ref());
             }
         }
 
