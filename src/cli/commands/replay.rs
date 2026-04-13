@@ -80,7 +80,7 @@ pub fn run(
         )
     });
 
-    let spinner = ProgressBar::with_draw_target(None, ProgressDrawTarget::stdout());
+    let spinner = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr());
     spinner.set_style(
         ProgressStyle::with_template("  {spinner:.cyan} Writing {msg}...")
             .unwrap()
@@ -200,7 +200,7 @@ pub(crate) fn replay_with_collector(
 }
 
 fn new_replay_progress_bar(total: u64) -> ProgressBar {
-    let pb = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stdout());
+    let pb = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr());
     pb.set_style(
         ProgressStyle::with_template(
             "  {bar:40.cyan/bright.black} {percent:>3}% \u{2502} {human_pos}/{human_len} samples \u{2502} {per_sec:.dim} \u{2502} eta {eta}",
