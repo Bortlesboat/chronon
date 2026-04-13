@@ -35,6 +35,7 @@ mod stackcollapse_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -98,6 +99,7 @@ mod stackcollapse_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames_a),
@@ -106,6 +108,7 @@ mod stackcollapse_collector {
             .unwrap();
         collector
             .collect(
+                0,
                 1,
                 2_000_000,
                 &make_frame_list(&frames_b),
@@ -157,6 +160,7 @@ mod stackcollapse_collector {
         // WHEN -- insert in z, a, m order
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames_z),
@@ -165,6 +169,7 @@ mod stackcollapse_collector {
             .unwrap();
         collector
             .collect(
+                0,
                 1,
                 2_000_000,
                 &make_frame_list(&frames_a),
@@ -173,6 +178,7 @@ mod stackcollapse_collector {
             .unwrap();
         collector
             .collect(
+                0,
                 1,
                 3_000_000,
                 &make_frame_list(&frames_m),
@@ -238,6 +244,7 @@ mod stackcollapse_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -275,7 +282,7 @@ mod stackcollapse_collector {
 
         // WHEN
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -305,6 +312,7 @@ mod stackcollapse_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -332,6 +340,7 @@ mod stackcollapse_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -368,6 +377,7 @@ mod stackcollapse_collector {
         for i in 0..10 {
             collector
                 .collect(
+                    0,
                     1,
                     1_000_000 + i * 2000,
                     &make_frame_list(&frames1),
@@ -376,6 +386,7 @@ mod stackcollapse_collector {
                 .unwrap();
             collector
                 .collect(
+                    0,
                     2,
                     1_000_000 + i * 2000 + 1000,
                     &make_frame_list(&frames2),

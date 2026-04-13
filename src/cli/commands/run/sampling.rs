@@ -250,11 +250,18 @@ fn collect_sample_iteration(
     collector: &mut dyn Collector,
     current_timestamp_us: u64,
 ) -> (Result<(), chronon_process::Error>, u32) {
+    let process_id = unwinder.pid();
     let mut thread_count: u32 = 0;
     let result = unwinder.for_each_thread_stack(|thread_id, frame_list, status| {
         thread_count += 1;
         if !frame_list.is_empty() {
-            collector.collect(thread_id, current_timestamp_us, frame_list, status)?;
+            collector.collect(
+                process_id,
+                thread_id,
+                current_timestamp_us,
+                frame_list,
+                status,
+            )?;
         }
         Ok(())
     });

@@ -14,8 +14,18 @@ pub const MAGIC: u32 = 0x5441_4348;
 pub const MAGIC_SWAPPED: u32 = 0x4843_4154;
 
 /// Current format version.
-/// v2: Added opcode field to frame table.
-pub const VERSION: u32 = 2;
+///
+/// Version history:
+///   v1: Initial format (no longer supported).
+///   v2: Added opcode field to frame table.
+///   v3: Added frame kind byte to frame table so replay preserves Python/native identity.
+///
+/// Versioning policy: bump `VERSION` for any frame-table or sample layout change.
+/// Advance `MIN_SUPPORTED_VERSION` when backward-compatible reading of older
+/// versions becomes unmaintainable or introduces correctness risk.
+pub const VERSION: u32 = 3;
+/// Oldest frame-table version that is still supported for reading.
+pub const MIN_SUPPORTED_VERSION: u32 = 2;
 
 /// Header size in bytes.
 pub const HEADER_SIZE: usize = 64;
@@ -156,7 +166,7 @@ impl Header {
 
         let header = Self::from_bytes(&buf, needs_swap);
 
-        if header.version != VERSION {
+        if !(MIN_SUPPORTED_VERSION..=VERSION).contains(&header.version) {
             return Err(Error::UnsupportedVersion {
                 version: header.version,
             });

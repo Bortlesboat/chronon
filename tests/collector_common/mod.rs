@@ -131,6 +131,27 @@ pub fn make_hybrid_native_frame_no_symbol(pc: u64) -> HybridFrame {
     })
 }
 
+pub fn collect_n_samples_with_pid<C: Collector>(
+    collector: &mut C,
+    n: u64,
+    process_id: i32,
+    thread_id: u64,
+    frame_list: &FrameList,
+    status: ThreadStatus,
+) {
+    for i in 0..n {
+        collector
+            .collect(
+                process_id,
+                thread_id,
+                1_000_000 + i * 1000,
+                frame_list,
+                status,
+            )
+            .unwrap();
+    }
+}
+
 pub fn collect_n_samples<C: Collector>(
     collector: &mut C,
     n: u64,
@@ -138,9 +159,5 @@ pub fn collect_n_samples<C: Collector>(
     frame_list: &FrameList,
     status: ThreadStatus,
 ) {
-    for i in 0..n {
-        collector
-            .collect(thread_id, 1_000_000 + i * 1000, frame_list, status)
-            .unwrap();
-    }
+    collect_n_samples_with_pid(collector, n, 0, thread_id, frame_list, status);
 }

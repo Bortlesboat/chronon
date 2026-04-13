@@ -28,7 +28,11 @@ impl SharedProfileData {
         if state != OPCODE_UNKNOWN {
             return state == OPCODE_YES;
         }
-        let result = self.reader.frames().iter().any(|f| f.opcode.is_some());
+        let result = self
+            .reader
+            .frames()
+            .iter()
+            .any(|f| f.position.opcode.is_some());
         self.has_opcodes.store(
             if result { OPCODE_YES } else { OPCODE_NO },
             Ordering::Release,

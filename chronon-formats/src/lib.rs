@@ -37,7 +37,7 @@
 //!     unwinder.for_each_thread_stack(|thread_id, frame_list, status| {
 //!         if !frame_list.is_empty() {
 //!             collector
-//!                 .collect(thread_id, timestamp_us, frame_list, status)
+//!                 .collect(12345, thread_id, timestamp_us, frame_list, status)
 //!                 .map_err(|e| Error::RuntimeError(format!("collector write failed: {e}")))?;
 //!         }
 //!         Ok(())
@@ -81,10 +81,9 @@
 //!     1_000,
 //! )?;
 //!
-//! // Gecko: needs output path, PID, start timestamp, and sample interval.
+//! // Gecko: needs output path, start timestamp, and sample interval.
 //! let gecko = GeckoCollector::new(
 //!     "profile.gecko.json",
-//!     12345,
 //!     1_700_000_000_000_000,
 //!     1_000,
 //! )?;

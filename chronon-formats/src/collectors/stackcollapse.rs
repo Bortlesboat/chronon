@@ -92,6 +92,7 @@ impl StackCollapseCollector {
 impl Collector for StackCollapseCollector {
     fn collect(
         &mut self,
+        _process_id: i32,
         _thread_id: u64,
         _timestamp_us: u64,
         frame_list: &FrameList,
@@ -112,6 +113,10 @@ impl Collector for StackCollapseCollector {
 
     fn finish(mut self: Box<Self>, output: &str) -> io::Result<()> {
         self.snapshot(output)
+    }
+
+    fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
+        self.opcode_labels = opcode_labels;
     }
 
     fn sample_count(&self) -> u64 {

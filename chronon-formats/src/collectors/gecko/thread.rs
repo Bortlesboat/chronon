@@ -21,12 +21,14 @@ pub enum MarkerData {
     StateTransition {
         marker_type: &'static str,
         duration: f64,
+        /// Raw thread ID (not the composite key) for JSON output.
         tid: u64,
     },
 }
 
 pub struct ThreadData {
     pub name: String,
+    pub pid: i32,
     pub tid: u64,
     pub is_main: bool,
     pub sample_len: usize,
@@ -76,9 +78,10 @@ struct StackLookupEntry {
 
 impl ThreadData {
     #[must_use]
-    pub fn new(tid: u64, is_main: bool) -> Self {
+    pub fn new(pid: i32, tid: u64, is_main: bool) -> Self {
         Self {
             name: format!("Thread-{tid}"),
+            pid,
             tid,
             is_main,
             sample_len: 0,
@@ -307,7 +310,7 @@ mod tests {
 
     #[test]
     fn stack_cache_requires_exact_match() {
-        let mut thread = ThreadData::new(7, false);
+        let mut thread = ThreadData::new(1, 7, false);
         let frame_data = [
             FrameData::Python {
                 name_idx: 1,

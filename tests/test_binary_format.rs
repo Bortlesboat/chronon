@@ -10,7 +10,8 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 
 use chronon_formats::collectors::binary_format::{
-    LendingIterator, ProfileReader, ProfileWriter, StatusFlags, WriteOptions,
+    FrameKind, LendingIterator, ProfileFramePosition, ProfileReader, ProfileWriter, StatusFlags,
+    WriteOptions,
 };
 
 /// Standard test filenames for parameterized tests.
@@ -49,7 +50,7 @@ fn make_frame<'a>(filename: &'a str, funcname: &'a str, lineno: i32) -> (&'a str
 #[derive(Debug, Clone, PartialEq)]
 struct TestSample {
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     status: StatusFlags,
     frames: Vec<(String, String, i32)>, // (filename, funcname, lineno)
 }
@@ -57,13 +58,13 @@ struct TestSample {
 impl TestSample {
     fn new(
         thread_id: u64,
-        interpreter_id: u32,
+        process_id: u32,
         status: StatusFlags,
         frames: Vec<(&str, &str, i32)>,
     ) -> Self {
         Self {
             thread_id,
-            interpreter_id,
+            process_id,
             status,
             frames: frames
                 .into_iter()
@@ -102,7 +103,7 @@ fn roundtrip(
             .collect();
         writer.write_sample(
             sample.thread_id,
-            sample.interpreter_id,
+            sample.process_id,
             timestamp,
             sample.status,
             &frames,
@@ -127,13 +128,17 @@ fn roundtrip(
                 let funcname = reader
                     .get_string(frame.func_name_idx)
                     .expect("Invalid string");
-                (filename.to_string(), funcname.to_string(), frame.lineno)
+                (
+                    filename.to_string(),
+                    funcname.to_string(),
+                    frame.position.lineno,
+                )
             })
             .collect();
 
         read_samples.push(TestSample {
             thread_id: sample.thread_id,
-            interpreter_id: sample.interpreter_id,
+            process_id: sample.process_id,
             status: sample.status,
             frames,
         });
@@ -159,9 +164,9 @@ fn assert_samples_equal(expected: &[TestSample], actual: &[TestSample]) {
             i, exp.thread_id, act.thread_id
         );
         assert_eq!(
-            exp.interpreter_id, act.interpreter_id,
-            "Sample {}: interpreter_id mismatch (expected {}, got {})",
-            i, exp.interpreter_id, act.interpreter_id
+            exp.process_id, act.process_id,
+            "Sample {}: process_id mismatch (expected {}, got {})",
+            i, exp.process_id, act.process_id
         );
         assert_eq!(
             exp.status, act.status,
@@ -318,7 +323,7 @@ fn test_thread_ids_preserved() {
 }
 
 #[test]
-fn test_interpreter_ids_preserved() {
+fn test_process_ids_preserved() {
     // GIVEN
     let interp_ids: Vec<u32> = vec![0, 1, 5, 100];
     let samples: Vec<TestSample> = interp_ids
@@ -457,13 +462,10 @@ fn test_same_thread_id_different_interpreters() {
     // THEN
     assert_samples_equal(&samples, &read_samples);
 
-    // Group by (interpreter_id, thread_id) and verify
+    // Group by (process_id, thread_id) and verify
     let mut by_interp: HashMap<u32, Vec<&TestSample>> = HashMap::new();
     for sample in &read_samples {
-        by_interp
-            .entry(sample.interpreter_id)
-            .or_default()
-            .push(sample);
+        by_interp.entry(sample.process_id).or_default().push(sample);
     }
     assert_eq!(by_interp.get(&0).map(std::vec::Vec::len), Some(10));
     assert_eq!(by_interp.get(&1).map(std::vec::Vec::len), Some(10));
@@ -592,7 +594,7 @@ fn test_sample_interval_preserved() {
         writer.set_sample_interval(interval);
         writer.write_sample(
             samples[0].thread_id,
-            samples[0].interpreter_id,
+            samples[0].process_id,
             1_000_000,
             samples[0].status,
             &[("i.py", "f", 1)],
@@ -1779,4 +1781,108 @@ fn test_boundary_single_frame_zero_depth() {
     // THEN: Single frame is preserved
     assert_eq!(read_samples[0].frames.len(), 1);
     assert_eq!(read_samples[0].frames[0].1, "single");
+}
+
+#[test]
+fn test_native_frame_kind_roundtrips_correctly() {
+    // GIVEN: A profile with both Python and Native frames
+    let temp_file = NamedTempFile::new().expect("create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+
+    let mut writer =
+        ProfileWriter::create(&path, WriteOptions::no_compression()).expect("create writer");
+    writer.set_python_version(3, 12, 0);
+    writer.set_start_timestamp(1_000_000);
+    writer.set_sample_interval(1000);
+
+    // Intern a Python frame and a Native frame
+    let pos = ProfileFramePosition {
+        lineno: 10,
+        end_lineno: 0,
+        column: 0,
+        end_column: 0,
+        opcode: None,
+    };
+    let python_idx = writer.intern_frame_with_position("test.py", "python_func", pos);
+    let native_idx = writer.intern_native_frame_with_position("libfoo.so", "native_func", pos);
+
+    // Write a sample containing both
+    writer.write_sample_raw(
+        1,
+        0,
+        1_000_000,
+        StatusFlags::empty(),
+        &[python_idx, native_idx],
+    );
+    writer.finish().expect("finish writing");
+
+    // WHEN: We read back
+    let reader = ProfileReader::open(&path).expect("open reader");
+    let mut cursor = reader.samples();
+    let sample = cursor.next().unwrap().expect("read sample");
+
+    // THEN: Frame kinds are preserved
+    let python_frame = reader.get_frame(sample.frames[0]).expect("python frame");
+    assert_eq!(
+        python_frame.kind,
+        FrameKind::Python,
+        "First frame should be Python"
+    );
+
+    let native_frame = reader.get_frame(sample.frames[1]).expect("native frame");
+    assert_eq!(
+        native_frame.kind,
+        FrameKind::Native,
+        "Second frame should be Native"
+    );
+}
+
+#[test]
+fn test_same_name_different_kind_interned_separately() {
+    // GIVEN: Two frames with identical file/func/position but different FrameKind
+    let temp_file = NamedTempFile::new().expect("create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+
+    let mut writer =
+        ProfileWriter::create(&path, WriteOptions::no_compression()).expect("create writer");
+    writer.set_python_version(3, 12, 0);
+    writer.set_start_timestamp(1_000_000);
+    writer.set_sample_interval(1000);
+
+    let pos = ProfileFramePosition {
+        lineno: 42,
+        end_lineno: 0,
+        column: 0,
+        end_column: 0,
+        opcode: None,
+    };
+
+    // Intern the same file/func/position as Python and as Native
+    let python_idx = writer.intern_frame_with_position("shared.py", "func", pos);
+    let native_idx = writer.intern_native_frame_with_position("shared.py", "func", pos);
+
+    // THEN: They must produce different intern indices
+    assert_ne!(
+        python_idx, native_idx,
+        "Python and Native frames with same metadata must have different intern indices"
+    );
+
+    // Write both and verify the roundtrip
+    writer.write_sample_raw(
+        1,
+        0,
+        1_000_000,
+        StatusFlags::empty(),
+        &[python_idx, native_idx],
+    );
+    writer.finish().expect("finish writing");
+
+    let reader = ProfileReader::open(&path).expect("open reader");
+    let mut cursor = reader.samples();
+    let sample = cursor.next().unwrap().expect("read sample");
+
+    let f0 = reader.get_frame(sample.frames[0]).expect("frame 0");
+    let f1 = reader.get_frame(sample.frames[1]).expect("frame 1");
+    assert_eq!(f0.kind, FrameKind::Python);
+    assert_eq!(f1.kind, FrameKind::Native);
 }

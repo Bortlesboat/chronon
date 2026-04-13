@@ -148,10 +148,10 @@ fn resolve_sample_frames_into(
         buf.push(ResolvedFrameForHeatmap {
             file_idx: frame.file_name_idx,
             function_idx: frame.func_name_idx,
-            line: frame.lineno,
-            opcode: frame.opcode,
-            column: frame.column,
-            end_column: frame.end_column,
+            line: frame.position.lineno,
+            opcode: frame.position.opcode,
+            column: frame.position.column,
+            end_column: frame.position.end_column,
         });
     }
 }

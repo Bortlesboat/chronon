@@ -7,55 +7,14 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use super::encoding::{self, ThreadEncoderState};
 use super::error::Result;
 use super::header::{Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, HEADER_SIZE};
 use super::sample_sink::SampleSink;
 use super::tables;
-use super::types::{ProfileFrame, StatusFlags};
-
-/// Source position information for a frame.
-///
-/// Groups line, column, and opcode data that describe where in the source
-/// a frame is located.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FramePosition {
-    pub lineno: i32,
-    pub end_lineno: i32,
-    pub column: i32,
-    pub end_column: i32,
-    pub opcode: Option<u8>,
-}
-
-impl FramePosition {
-    /// Position with only a line number (no end line, columns, or opcode).
-    #[inline]
-    #[must_use]
-    pub fn line_only(lineno: i32) -> Self {
-        Self {
-            lineno,
-            end_lineno: -1,
-            column: -1,
-            end_column: -1,
-            opcode: None,
-        }
-    }
-
-    /// Position with a line number and opcode.
-    #[inline]
-    #[must_use]
-    pub fn with_opcode(lineno: i32, opcode: Option<u8>) -> Self {
-        Self {
-            lineno,
-            end_lineno: -1,
-            column: -1,
-            end_column: -1,
-            opcode,
-        }
-    }
-}
+use super::types::{FrameKind, ProfileFrame, ProfileFramePosition, StatusFlags};
 
 /// Buffer size for writing (512KB, same as C implementation).
 const WRITE_BUFFER_SIZE: usize = 512 * 1024;
@@ -132,8 +91,8 @@ pub struct ProfileWriter<W: Write + Seek> {
     string_intern: FxHashMap<String, u32>,
     /// Strings in order of interning.
     strings: Vec<String>,
-    /// Frame interning: (`file_idx`, `func_idx`, position) -> index.
-    frame_intern: FxHashMap<(u32, u32, FramePosition), u32>,
+    /// Frame interning: (`file_idx`, `func_idx`, position, kind) -> index.
+    frame_intern: FxHashMap<(u32, u32, ProfileFramePosition, FrameKind), u32>,
     /// Frames in order of interning.
     frames: Vec<ProfileFrame>,
     /// Encoded bytes for one write tick before spooling to disk.
@@ -146,8 +105,6 @@ pub struct ProfileWriter<W: Write + Seek> {
     frame_indices_scratch: Vec<u32>,
     /// Per-thread encoder state.
     thread_states: FxHashMap<(u64, u32), ThreadEncoderState>,
-    /// Unique thread IDs seen.
-    thread_ids: FxHashSet<u64>,
     /// Sample count.
     sample_count: u32,
     /// Last thread key written to (for RLE ordering).
@@ -191,7 +148,6 @@ impl<W: Write + Seek> ProfileWriter<W> {
             table_scratch: Vec::with_capacity(WRITE_BUFFER_SIZE),
             frame_indices_scratch: Vec::with_capacity(128),
             thread_states: FxHashMap::default(),
-            thread_ids: FxHashSet::default(),
             sample_count: 0,
             last_thread_key: None,
         })
@@ -244,7 +200,11 @@ impl<W: Write + Seek> ProfileWriter<W> {
     /// Automatically interns the file and function names.
     #[inline]
     pub fn intern_frame(&mut self, file_name: &str, func_name: &str, lineno: i32) -> u32 {
-        self.intern_frame_with_position(file_name, func_name, FramePosition::line_only(lineno))
+        self.intern_frame_with_position(
+            file_name,
+            func_name,
+            ProfileFramePosition::line_only(lineno),
+        )
     }
 
     /// Intern a frame with opcode, returning its index.
@@ -261,7 +221,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
         self.intern_frame_with_position(
             file_name,
             func_name,
-            FramePosition::with_opcode(lineno, opcode),
+            ProfileFramePosition::with_opcode(lineno, opcode),
         )
     }
 
@@ -273,26 +233,41 @@ impl<W: Write + Seek> ProfileWriter<W> {
         &mut self,
         file_name: &str,
         func_name: &str,
-        pos: FramePosition,
+        pos: ProfileFramePosition,
+    ) -> u32 {
+        self.intern_frame_with_position_and_kind(file_name, func_name, pos, FrameKind::Python)
+    }
+
+    /// Intern a native frame with full position info, returning its index.
+    #[inline]
+    pub fn intern_native_frame_with_position(
+        &mut self,
+        file_name: &str,
+        func_name: &str,
+        pos: ProfileFramePosition,
+    ) -> u32 {
+        self.intern_frame_with_position_and_kind(file_name, func_name, pos, FrameKind::Native)
+    }
+
+    fn intern_frame_with_position_and_kind(
+        &mut self,
+        file_name: &str,
+        func_name: &str,
+        pos: ProfileFramePosition,
+        kind: FrameKind,
     ) -> u32 {
         let file_idx = self.intern_string(file_name);
         let func_idx = self.intern_string(func_name);
 
-        let key = (file_idx, func_idx, pos);
+        let key = (file_idx, func_idx, pos, kind);
         if let Some(&idx) = self.frame_intern.get(&key) {
             return idx;
         }
 
         // Frame count fits in u32
         let idx = self.frames.len() as u32;
-        self.frames.push(ProfileFrame::with_position(
-            file_idx,
-            func_idx,
-            pos.lineno,
-            pos.end_lineno,
-            pos.column,
-            pos.end_column,
-            pos.opcode,
+        self.frames.push(ProfileFrame::with_position_and_kind(
+            file_idx, func_idx, pos, kind,
         ));
         self.frame_intern.insert(key, idx);
         idx
@@ -304,7 +279,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
     pub fn write_sample_raw(
         &mut self,
         thread_id: u64,
-        interpreter_id: u32,
+        process_id: u32,
         timestamp_us: u64,
         status: StatusFlags,
         frame_indices: &[u32],
@@ -312,8 +287,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
         if self.sample_sink.has_write_error() {
             return;
         }
-        self.thread_ids.insert(thread_id);
-        let key = (thread_id, interpreter_id);
+        let key = (thread_id, process_id);
 
         // Flush RLE of previous thread if switching threads to maintain sample order
         if let Some(prev_key) = self.last_thread_key {
@@ -344,7 +318,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
         encoding::encode_sample(
             &mut self.sample_encode_buffer,
             thread_id,
-            interpreter_id,
+            process_id,
             delta,
             status,
             frame_indices,
@@ -362,7 +336,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
     pub fn write_sample(
         &mut self,
         thread_id: u64,
-        interpreter_id: u32,
+        process_id: u32,
         timestamp_us: u64,
         status: StatusFlags,
         frames: &[(&str, &str, i32)],
@@ -374,13 +348,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
                 .iter()
                 .map(|(file, func, line)| self.intern_frame(file, func, *line)),
         );
-        self.write_sample_raw(
-            thread_id,
-            interpreter_id,
-            timestamp_us,
-            status,
-            &frame_indices,
-        );
+        self.write_sample_raw(thread_id, process_id, timestamp_us, status, &frame_indices);
         self.frame_indices_scratch = frame_indices;
     }
 
@@ -391,7 +359,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
     pub fn write_sample_with_opcodes(
         &mut self,
         thread_id: u64,
-        interpreter_id: u32,
+        process_id: u32,
         timestamp_us: u64,
         status: StatusFlags,
         frames: &[(&str, &str, i32, Option<u8>)],
@@ -399,15 +367,9 @@ impl<W: Write + Seek> ProfileWriter<W> {
         let mut frame_indices = std::mem::take(&mut self.frame_indices_scratch);
         frame_indices.clear();
         frame_indices.extend(frames.iter().map(|(file, func, line, opcode)| {
-            self.intern_frame_with_position(file, func, FramePosition::with_opcode(*line, *opcode))
+            self.intern_frame_with_opcode(file, func, *line, *opcode)
         }));
-        self.write_sample_raw(
-            thread_id,
-            interpreter_id,
-            timestamp_us,
-            status,
-            &frame_indices,
-        );
+        self.write_sample_raw(thread_id, process_id, timestamp_us, status, &frame_indices);
         self.frame_indices_scratch = frame_indices;
     }
 
@@ -418,10 +380,10 @@ impl<W: Write + Seek> ProfileWriter<W> {
     pub fn write_sample_with_positions(
         &mut self,
         thread_id: u64,
-        interpreter_id: u32,
+        process_id: u32,
         timestamp_us: u64,
         status: StatusFlags,
-        frames: &[(&str, &str, FramePosition)],
+        frames: &[(&str, &str, ProfileFramePosition)],
     ) {
         let mut frame_indices = std::mem::take(&mut self.frame_indices_scratch);
         frame_indices.clear();
@@ -430,13 +392,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
                 .iter()
                 .map(|(file, func, pos)| self.intern_frame_with_position(file, func, *pos)),
         );
-        self.write_sample_raw(
-            thread_id,
-            interpreter_id,
-            timestamp_us,
-            status,
-            &frame_indices,
-        );
+        self.write_sample_raw(thread_id, process_id, timestamp_us, status, &frame_indices);
         self.frame_indices_scratch = frame_indices;
     }
 
@@ -455,11 +411,11 @@ impl<W: Write + Seek> ProfileWriter<W> {
         }
 
         // Flush pending RLE for all threads into the sample sink
-        for ((thread_id, interpreter_id), state) in &mut self.thread_states {
+        for ((thread_id, process_id), state) in &mut self.thread_states {
             encoding::flush_rle(
                 &mut self.sample_encode_buffer,
                 *thread_id,
-                *interpreter_id,
+                *process_id,
                 state,
             );
         }
@@ -500,7 +456,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
 
         let mut header = self.header;
         header.sample_count = self.sample_count;
-        header.thread_count = self.thread_ids.len() as u32;
+        header.thread_count = self.thread_states.len() as u32;
         header.string_table_offset = string_table_offset;
         header.frame_table_offset = frame_table_offset;
         header.compression = match self.options.compression {
@@ -529,11 +485,11 @@ impl<W: Write + Seek> ProfileWriter<W> {
         }
 
         // Flush pending RLE for all threads
-        for ((thread_id, interpreter_id), state) in &mut self.thread_states {
+        for ((thread_id, process_id), state) in &mut self.thread_states {
             encoding::flush_rle(
                 &mut self.sample_encode_buffer,
                 *thread_id,
-                *interpreter_id,
+                *process_id,
                 state,
             );
         }
@@ -573,7 +529,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
         // Update header with final values
         self.header.sample_count = self.sample_count;
         // Thread count fits in u32
-        let thread_count = self.thread_ids.len() as u32;
+        let thread_count = self.thread_states.len() as u32;
         self.header.thread_count = thread_count;
         self.header.string_table_offset = string_table_offset;
         self.header.frame_table_offset = frame_table_offset;
@@ -817,7 +773,7 @@ mod tests {
         let idx1 = writer.intern_frame_with_position(
             "test.py",
             "func",
-            FramePosition {
+            ProfileFramePosition {
                 lineno: 10,
                 end_lineno: 15,
                 column: 5,
@@ -828,7 +784,7 @@ mod tests {
         let idx2 = writer.intern_frame_with_position(
             "test.py",
             "func",
-            FramePosition {
+            ProfileFramePosition {
                 lineno: 10,
                 end_lineno: 15,
                 column: 5,
@@ -839,7 +795,7 @@ mod tests {
         let idx3 = writer.intern_frame_with_position(
             "test.py",
             "func",
-            FramePosition {
+            ProfileFramePosition {
                 lineno: 10,
                 end_lineno: 15,
                 column: 5,
@@ -1027,7 +983,7 @@ mod tests {
                 &[(
                     "test.py",
                     "func",
-                    FramePosition {
+                    ProfileFramePosition {
                         lineno: 10,
                         end_lineno: 15,
                         column: 5,

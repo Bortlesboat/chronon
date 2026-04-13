@@ -14,7 +14,7 @@ mod chrometrace_collector {
     use super::*;
 
     fn new_chrometrace_collector(output_path: &str) -> ChrometraceCollector {
-        ChrometraceCollector::new(output_path, 1234, 1_000_000, 1000)
+        ChrometraceCollector::new(output_path, 1_000_000, 1000)
             .expect("create chrometrace collector")
     }
 
@@ -28,6 +28,7 @@ mod chrometrace_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -36,6 +37,7 @@ mod chrometrace_collector {
             .unwrap();
         collector
             .collect(
+                0,
                 1,
                 1_001_000,
                 &make_frame_list(&frames),
@@ -77,10 +79,10 @@ mod chrometrace_collector {
 
         // WHEN
         collector
-            .collect(10, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 10, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         collector
-            .collect(10, 1_002_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 10, 1_002_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -118,13 +120,13 @@ mod chrometrace_collector {
 
         // WHEN
         collector
-            .collect(10, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 10, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         collector
-            .collect(10, 1_001_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 10, 1_001_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         collector
-            .collect(10, 1_002_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 10, 1_002_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -177,16 +179,16 @@ mod chrometrace_collector {
 
         // WHEN
         collector
-            .collect(100, 1_000_000, &list, ThreadStatus::HAS_GIL)
+            .collect(0, 100, 1_000_000, &list, ThreadStatus::HAS_GIL)
             .unwrap();
         collector
-            .collect(200, 1_000_000, &list, ThreadStatus::ON_CPU)
+            .collect(0, 200, 1_000_000, &list, ThreadStatus::ON_CPU)
             .unwrap();
         collector
-            .collect(100, 1_001_000, &list, ThreadStatus::HAS_GIL)
+            .collect(0, 100, 1_001_000, &list, ThreadStatus::HAS_GIL)
             .unwrap();
         collector
-            .collect(200, 1_001_000, &list, ThreadStatus::ON_CPU)
+            .collect(0, 200, 1_001_000, &list, ThreadStatus::ON_CPU)
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -230,10 +232,10 @@ mod chrometrace_collector {
 
         // WHEN
         collector
-            .collect(1, 1_000_000, &make_frame_list(&frames_abc), status)
+            .collect(0, 1, 1_000_000, &make_frame_list(&frames_abc), status)
             .unwrap();
         collector
-            .collect(1, 1_001_000, &make_frame_list(&frames_abd), status)
+            .collect(0, 1, 1_001_000, &make_frame_list(&frames_abd), status)
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -314,13 +316,13 @@ mod chrometrace_collector {
 
         // WHEN — real sample, then empty, then real again.
         collector
-            .collect(1, 1_000_000, &frame_list, status)
+            .collect(0, 1, 1_000_000, &frame_list, status)
             .unwrap();
         collector
-            .collect(1, 1_001_000, &empty_list, status)
+            .collect(0, 1, 1_001_000, &empty_list, status)
             .unwrap();
         collector
-            .collect(1, 1_002_000, &frame_list, status)
+            .collect(0, 1, 1_002_000, &frame_list, status)
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -358,9 +360,9 @@ mod chrometrace_collector {
         let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
 
         // WHEN
-        collector.collect(1, 1_000_000, &list, status).unwrap();
-        collector.collect(1, 1_001_000, &list, status).unwrap();
-        collector.collect(1, 1_002_000, &list, status).unwrap();
+        collector.collect(0, 1, 1_000_000, &list, status).unwrap();
+        collector.collect(0, 1, 1_001_000, &list, status).unwrap();
+        collector.collect(0, 1, 1_002_000, &list, status).unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -415,7 +417,7 @@ mod chrometrace_collector {
         let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
 
         // WHEN — thread appears exactly once (simulates a short-lived thread).
-        collector.collect(99, 1_000_000, &list, status).unwrap();
+        collector.collect(0, 99, 1_000_000, &list, status).unwrap();
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
@@ -503,6 +505,7 @@ mod chrometrace_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &frame_list,
@@ -529,6 +532,173 @@ mod chrometrace_collector {
         assert!(!has_runtime, "Should filter out the runtime native frame");
     }
 
+    #[test]
+    fn test_chrometrace_multi_process_names_and_isolation() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let frames_a = vec![make_frame("main_func", "app.py", 10)];
+        let frames_b = vec![make_frame("worker_func", "worker.py", 20)];
+        let list_a = make_frame_list(&frames_a);
+        let list_b = make_frame_list(&frames_b);
+        let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
+
+        // WHEN — set process names and collect samples from two distinct pids
+        collector.set_process_name(100, "python3.14");
+        collector.set_process_name(200, "worker");
+
+        collector
+            .collect(100, 1, 1_000_000, &list_a, status)
+            .unwrap();
+        collector
+            .collect(100, 1, 1_001_000, &list_a, status)
+            .unwrap();
+        collector
+            .collect(200, 1, 1_000_000, &list_b, status)
+            .unwrap();
+        collector
+            .collect(200, 1, 1_001_000, &list_b, status)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+
+        // Verify distinct pid values appear in events.
+        let pids: std::collections::HashSet<i64> =
+            events.iter().filter_map(|e| e["pid"].as_i64()).collect();
+        assert!(pids.contains(&100), "Should have events for pid 100");
+        assert!(pids.contains(&200), "Should have events for pid 200");
+
+        // Verify process_name metadata events carry the right names.
+        let proc_name_events: Vec<_> = events
+            .iter()
+            .filter(|e| e["ph"].as_str() == Some("M") && e["name"].as_str() == Some("process_name"))
+            .collect();
+        assert_eq!(
+            proc_name_events.len(),
+            2,
+            "Should have exactly 2 process_name metadata events"
+        );
+
+        let pid100_name = proc_name_events
+            .iter()
+            .find(|e| e["pid"].as_i64() == Some(100))
+            .expect("process_name event for pid 100");
+        assert_eq!(
+            pid100_name["args"]["name"].as_str(),
+            Some("python3.14"),
+            "pid 100 should be named python3.14"
+        );
+
+        let pid200_name = proc_name_events
+            .iter()
+            .find(|e| e["pid"].as_i64() == Some(200))
+            .expect("process_name event for pid 200");
+        assert_eq!(
+            pid200_name["args"]["name"].as_str(),
+            Some("worker"),
+            "pid 200 should be named worker"
+        );
+
+        // Verify threads from different processes don't collide:
+        // both use tid=1 but belong to different pids so both should have
+        // their own B events with the correct pid.
+        let b_events_pid100: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e["ph"].as_str() == Some("B")
+                    && e["pid"].as_i64() == Some(100)
+                    && e["tid"].as_u64() == Some(1)
+            })
+            .collect();
+        let b_events_pid200: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e["ph"].as_str() == Some("B")
+                    && e["pid"].as_i64() == Some(200)
+                    && e["tid"].as_u64() == Some(1)
+            })
+            .collect();
+        assert!(
+            !b_events_pid100.is_empty(),
+            "pid 100 tid 1 should have B events"
+        );
+        assert!(
+            !b_events_pid200.is_empty(),
+            "pid 200 tid 1 should have B events"
+        );
+
+        // Verify each process has the right frame names.
+        let has_main_func = b_events_pid100
+            .iter()
+            .any(|e| e["name"].as_str() == Some("main_func"));
+        let has_worker_func = b_events_pid200
+            .iter()
+            .any(|e| e["name"].as_str() == Some("worker_func"));
+        assert!(has_main_func, "pid 100 should contain main_func B event");
+        assert!(
+            has_worker_func,
+            "pid 200 should contain worker_func B event"
+        );
+
+        // B/E balance per process.
+        for pid in [100i64, 200] {
+            let b_count = events
+                .iter()
+                .filter(|e| e["pid"].as_i64() == Some(pid) && e["ph"].as_str() == Some("B"))
+                .count();
+            let e_count = events
+                .iter()
+                .filter(|e| e["pid"].as_i64() == Some(pid) && e["ph"].as_str() == Some("E"))
+                .count();
+            assert_eq!(b_count, e_count, "B/E must be balanced for pid {pid}");
+        }
+    }
+
+    #[test]
+    fn test_chrometrace_process_name_metadata_escapes_json_special_chars() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let frame_list = make_frame_list(&[make_frame("main_func", "app.py", 10)]);
+        let process_name = "python\"worker\\test";
+
+        // WHEN
+        collector.set_process_name(100, process_name);
+        collector
+            .collect(
+                100,
+                1,
+                1_000_000,
+                &frame_list,
+                ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU,
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+        let process_name_event = events
+            .iter()
+            .find(|e| {
+                e["ph"].as_str() == Some("M")
+                    && e["name"].as_str() == Some("process_name")
+                    && e["pid"].as_i64() == Some(100)
+            })
+            .expect("process_name event");
+        assert_eq!(
+            process_name_event["args"]["name"].as_str(),
+            Some(process_name)
+        );
+    }
+
     #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn test_chrometrace_native_metadata_includes_source_column_module_and_offset() {
@@ -550,7 +720,7 @@ mod chrometrace_collector {
         let frame_list = FrameList::from_hybrid(hybrid);
 
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::ON_CPU)
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::ON_CPU)
             .unwrap();
         Box::new(collector)
             .finish(&output_path)

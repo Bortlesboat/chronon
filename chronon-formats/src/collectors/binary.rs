@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::BufWriter;
 
-use super::binary_format::{FramePosition, ProfileWriter, StatusFlags, WriteOptions};
+use super::binary_format::{ProfileFramePosition, ProfileWriter, StatusFlags, WriteOptions};
 use chronon_unwind::types::{FrameList, FrameRef};
 
 use super::Collector;
@@ -72,6 +72,7 @@ impl BinaryCollector {
 
     fn write_frame_list(
         &mut self,
+        process_id: i32,
         thread_id: u64,
         timestamp_us: u64,
         frame_list: &FrameList,
@@ -97,43 +98,57 @@ impl BinaryCollector {
                 ),
                 FrameRef::Native(nf) => {
                     if let Some(ref sym) = nf.symbol {
-                        self.writer.intern_frame_with_position(
+                        self.writer.intern_native_frame_with_position(
                             sym.file.as_deref().unwrap_or(sym.module.as_ref()),
                             sym.name.as_ref(),
-                            FramePosition {
-                                // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX.
-                                lineno: sym.line.map_or(-1, |l| l as i32),
-                                end_lineno: -1,
+                            ProfileFramePosition {
                                 column: sym.column.map_or(-1, |c| c as i32),
-                                end_column: -1,
-                                opcode: None,
+                                ..ProfileFramePosition::line_only(
+                                    // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX.
+                                    sym.line.map_or(-1, |l| l as i32),
+                                )
                             },
                         )
                     } else {
                         self.unknown_pc_scratch.clear();
                         let _ = write!(self.unknown_pc_scratch, "<0x{:x}>", nf.pc);
-                        self.writer
-                            .intern_frame("<unknown>", &self.unknown_pc_scratch, -1)
+                        self.writer.intern_native_frame_with_position(
+                            "<unknown>",
+                            &self.unknown_pc_scratch,
+                            ProfileFramePosition::line_only(-1),
+                        )
                     }
                 }
             };
             self.frame_indices.push(frame_idx);
         }
 
-        self.writer
-            .write_sample_raw(thread_id, 0, timestamp_us, status, &self.frame_indices);
+        self.writer.write_sample_raw(
+            thread_id,
+            process_id as u32,
+            timestamp_us,
+            status,
+            &self.frame_indices,
+        );
     }
 }
 
 impl Collector for BinaryCollector {
     fn collect(
         &mut self,
+        process_id: i32,
         thread_id: u64,
         timestamp_us: u64,
         frame_list: &FrameList,
         status: chronon_unwind::python::stack::ThreadStatus,
     ) -> std::io::Result<()> {
-        self.write_frame_list(thread_id, timestamp_us, frame_list, status.into());
+        self.write_frame_list(
+            process_id,
+            thread_id,
+            timestamp_us,
+            frame_list,
+            status.into(),
+        );
         self.sample_count += 1;
         Ok(())
     }

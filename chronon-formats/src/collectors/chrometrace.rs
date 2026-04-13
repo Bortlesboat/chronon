@@ -1,18 +1,21 @@
 //! Collector for Chrome Trace Event JSON output.
 
+use std::collections::hash_map::Entry;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use chronon_unwind::native::NativeFrame;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
-use super::utils::{basename_start_index, remove_file_quiet, write_escaped_json};
-use super::{Collector, OpcodeLabels};
+use super::utils::{
+    basename_start_index, process_thread_key, remove_file_quiet, write_escaped_json,
+};
+use super::{Collector, OpcodeLabels, DEFAULT_SAMPLE_INTERVAL_US};
 
 const OUTPUT_BUF_CAPACITY: usize = 256 * 1024;
 const THREAD_IDS_SCRATCH_CAPACITY: usize = 64;
@@ -236,18 +239,18 @@ impl FrameInterner {
 
 struct TraceWriter {
     writer: BufWriter<File>,
-    pid: i32,
     wrote_event: bool,
     next_flow_id: u64,
+    seen_processes: FxHashSet<i32>,
 }
 
 impl TraceWriter {
-    fn new(writer: BufWriter<File>, pid: i32) -> Self {
+    fn new(writer: BufWriter<File>) -> Self {
         Self {
             writer,
-            pid,
             wrote_event: false,
             next_flow_id: 1,
+            seen_processes: FxHashSet::default(),
         }
     }
 
@@ -261,32 +264,56 @@ impl TraceWriter {
         Ok(())
     }
 
-    fn write_process_metadata(&mut self) -> io::Result<()> {
+    fn ensure_process_metadata(
+        &mut self,
+        process_id: i32,
+        process_names: &FxHashMap<i32, String>,
+    ) -> io::Result<()> {
+        if !self.seen_processes.insert(process_id) {
+            return Ok(());
+        }
+
         self.begin_event()?;
-        write!(
-            self.writer,
-            r#"{{"name":"process_name","ph":"M","pid":{},"args":{{"name":"Python Process"}}}}"#,
-            self.pid
-        )
+        if let Some(name) = process_names.get(&process_id) {
+            write!(
+                self.writer,
+                r#"{{"name":"process_name","ph":"M","pid":{},"args":{{"name":""#,
+                process_id
+            )?;
+            write_escaped_json(&mut self.writer, name)?;
+            self.writer.write_all(br#""}}"#)
+        } else {
+            write!(
+                self.writer,
+                r#"{{"name":"process_name","ph":"M","pid":{},"args":{{"name":"Process {}"}}}}"#,
+                process_id, process_id
+            )
+        }
     }
 
-    fn write_thread_metadata(&mut self, thread_id: u64) -> io::Result<()> {
+    fn write_thread_metadata(&mut self, process_id: i32, thread_id: u64) -> io::Result<()> {
         self.begin_event()?;
         write!(
             self.writer,
             r#"{{"name":"thread_name","ph":"M","pid":{},"tid":{},"args":{{"name":"Thread-{}"}}}}"#,
-            self.pid, thread_id, thread_id
+            process_id, thread_id, thread_id
         )?;
 
         self.begin_event()?;
         write!(
             self.writer,
             r#"{{"name":"thread_sort_index","ph":"M","pid":{},"tid":{},"args":{{"sort_index":{}}}}}"#,
-            self.pid, thread_id, thread_id
+            process_id, thread_id, thread_id
         )
     }
 
-    fn write_flow_pair(&mut self, thread_id: u64, start_us: u64, end_us: u64) -> io::Result<()> {
+    fn write_flow_pair(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        start_us: u64,
+        end_us: u64,
+    ) -> io::Result<()> {
         let flow_id = self.next_flow_id;
         self.next_flow_id = self.next_flow_id.wrapping_add(1);
 
@@ -294,20 +321,21 @@ impl TraceWriter {
         write!(
             self.writer,
             r#"{{"name":"sample_flow","cat":"chronon.flow","ph":"s","pid":{},"tid":{},"ts":{},"id":{}}}"#,
-            self.pid, thread_id, start_us, flow_id
+            process_id, thread_id, start_us, flow_id
         )?;
 
         self.begin_event()?;
         write!(
             self.writer,
             r#"{{"name":"sample_flow","cat":"chronon.flow","ph":"f","pid":{},"tid":{},"ts":{},"id":{}}}"#,
-            self.pid, thread_id, end_us, flow_id
+            process_id, thread_id, end_us, flow_id
         )
     }
 
     fn write_frame_begin(
         &mut self,
         frames: &[FrameMeta],
+        process_id: i32,
         thread_id: u64,
         ts_us: u64,
         frame_idx: u32,
@@ -325,7 +353,7 @@ impl TraceWriter {
                 FrameKind::Python => "python",
                 FrameKind::State => "thread_state",
             },
-            self.pid,
+            process_id,
             thread_id,
             ts_us
         )?;
@@ -387,24 +415,26 @@ impl TraceWriter {
         self.writer.write_all(b"}}")
     }
 
-    fn write_frame_end(&mut self, thread_id: u64, ts_us: u64) -> io::Result<()> {
+    fn write_frame_end(&mut self, process_id: i32, thread_id: u64, ts_us: u64) -> io::Result<()> {
         self.begin_event()?;
         write!(
             self.writer,
             r#"{{"ph":"E","pid":{},"tid":{},"ts":{}}}"#,
-            self.pid, thread_id, ts_us
+            process_id, thread_id, ts_us
         )
     }
 
     fn write_stack_transition(
         &mut self,
         frames: &[FrameMeta],
-        thread_id: u64,
+        state: &mut ThreadState,
         ts_us: u64,
-        current_stack: &mut Vec<u32>,
         new_stack: &[u32],
         status: ThreadStatus,
     ) -> io::Result<()> {
+        let process_id = state.process_id;
+        let thread_id = state.thread_id;
+        let current_stack = &mut state.current_stack;
         let mut common = 0usize;
         let min_len = current_stack.len().min(new_stack.len());
         while common < min_len && current_stack[common] == new_stack[common] {
@@ -412,12 +442,12 @@ impl TraceWriter {
         }
 
         for _ in (common..current_stack.len()).rev() {
-            self.write_frame_end(thread_id, ts_us)?;
+            self.write_frame_end(process_id, thread_id, ts_us)?;
         }
         current_stack.truncate(common);
 
         for &frame_idx in &new_stack[common..] {
-            self.write_frame_begin(frames, thread_id, ts_us, frame_idx, status)?;
+            self.write_frame_begin(frames, process_id, thread_id, ts_us, frame_idx, status)?;
         }
         current_stack.extend_from_slice(&new_stack[common..]);
 
@@ -425,15 +455,28 @@ impl TraceWriter {
     }
 }
 
-#[derive(Default)]
 struct ThreadState {
-    metadata_written: bool,
+    process_id: i32,
+    thread_id: u64,
     last_sample_ts_us: u64,
     current_stack: Vec<u32>,
-    has_sample: bool,
+}
+
+impl ThreadState {
+    fn new(process_id: i32, thread_id: u64) -> Self {
+        Self {
+            process_id,
+            thread_id,
+            last_sample_ts_us: 0,
+            current_stack: Vec::new(),
+        }
+    }
 }
 
 /// Collector that streams stack samples to Chrome Trace Event JSON.
+///
+/// Invariant: this collector writes directly to the destination file and must
+/// never assemble the full trace JSON in memory.
 pub struct ChrometraceCollector {
     output_path: PathBuf,
     sample_interval_us: u64,
@@ -441,9 +484,10 @@ pub struct ChrometraceCollector {
 
     interner: FrameInterner,
     trace: TraceWriter,
-    threads: FxHashMap<u64, ThreadState>,
-    thread_ids_scratch: Vec<u64>,
+    threads: FxHashMap<u128, ThreadState>,
+    thread_ids_scratch: Vec<u128>,
     opcode_labels: Option<OpcodeLabels>,
+    process_names: FxHashMap<i32, String>,
 }
 
 impl ChrometraceCollector {
@@ -453,7 +497,6 @@ impl ChrometraceCollector {
     /// Returns an I/O error if output file creation fails.
     pub fn new(
         output: impl Into<PathBuf>,
-        pid: i32,
         _start_timestamp_us: u64,
         sample_interval_us: u64,
     ) -> io::Result<Self> {
@@ -463,13 +506,12 @@ impl ChrometraceCollector {
         let mut writer = BufWriter::with_capacity(OUTPUT_BUF_CAPACITY, file);
         writer.write_all(br#"{"traceEvents":["#)?;
 
-        let mut trace = TraceWriter::new(writer, pid);
-        trace.write_process_metadata()?;
+        let trace = TraceWriter::new(writer);
 
         Ok(Self {
             output_path,
             sample_interval_us: if sample_interval_us == 0 {
-                1000
+                DEFAULT_SAMPLE_INTERVAL_US
             } else {
                 sample_interval_us
             },
@@ -479,6 +521,7 @@ impl ChrometraceCollector {
             threads: FxHashMap::default(),
             thread_ids_scratch: Vec::with_capacity(THREAD_IDS_SCRATCH_CAPACITY),
             opcode_labels: None,
+            process_names: FxHashMap::default(),
         })
     }
 
@@ -507,24 +550,20 @@ impl ChrometraceCollector {
     /// Write closing E events for all open stacks, then `]}`.
     fn write_closing_events(&mut self, writer: &mut impl Write) -> io::Result<()> {
         self.collect_sorted_thread_ids();
-        let mut wrote_event = true; // main file already has events
-        for &thread_id in &self.thread_ids_scratch {
-            let state = &self.threads[&thread_id];
-            if !state.has_sample {
+        for &thread_key in &self.thread_ids_scratch {
+            let state = &self.threads[&thread_key];
+            if state.current_stack.is_empty() {
                 continue;
             }
             let end_ts = state
                 .last_sample_ts_us
                 .saturating_add(self.sample_interval_us);
             for _ in (0..state.current_stack.len()).rev() {
-                if wrote_event {
-                    writer.write_all(b",")?;
-                }
-                wrote_event = true;
+                writer.write_all(b",")?;
                 write!(
                     writer,
                     r#"{{"ph":"E","pid":{},"tid":{},"ts":{}}}"#,
-                    self.trace.pid, thread_id, end_ts
+                    state.process_id, state.thread_id, end_ts
                 )?;
             }
         }
@@ -536,6 +575,7 @@ impl ChrometraceCollector {
 impl Collector for ChrometraceCollector {
     fn collect(
         &mut self,
+        process_id: i32,
         thread_id: u64,
         timestamp_us: u64,
         frame_list: &FrameList,
@@ -559,29 +599,35 @@ impl Collector for ChrometraceCollector {
             return Ok(());
         }
 
-        let state = self.threads.entry(thread_id).or_default();
+        let thread_key = process_thread_key(process_id, thread_id);
+        let state = match self.threads.entry(thread_key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                self.trace
+                    .ensure_process_metadata(process_id, &self.process_names)?;
+                self.trace.write_thread_metadata(process_id, thread_id)?;
+                entry.insert(ThreadState::new(process_id, thread_id))
+            }
+        };
 
-        if !state.metadata_written {
-            self.trace.write_thread_metadata(thread_id)?;
-            state.metadata_written = true;
-        }
-
-        if state.has_sample && timestamp_us > state.last_sample_ts_us {
-            self.trace
-                .write_flow_pair(thread_id, state.last_sample_ts_us, timestamp_us)?;
+        if !state.current_stack.is_empty() && timestamp_us > state.last_sample_ts_us {
+            self.trace.write_flow_pair(
+                process_id,
+                thread_id,
+                state.last_sample_ts_us,
+                timestamp_us,
+            )?;
         }
 
         self.trace.write_stack_transition(
             &self.interner.frames,
-            thread_id,
+            state,
             timestamp_us,
-            &mut state.current_stack,
             &self.interner.sample_buf,
             status,
         )?;
 
         state.last_sample_ts_us = timestamp_us;
-        state.has_sample = true;
 
         self.sample_count = self.sample_count.saturating_add(1);
         Ok(())
@@ -610,16 +656,17 @@ impl Collector for ChrometraceCollector {
 
         // Close all open B events with matching E events so Perfetto
         // doesn't show broken unclosed spans.
-        for &thread_id in &self.thread_ids_scratch {
-            let state = &self.threads[&thread_id];
-            if !state.has_sample {
+        for &thread_key in &self.thread_ids_scratch {
+            let state = &self.threads[&thread_key];
+            if state.current_stack.is_empty() {
                 continue;
             }
             let end_ts = state
                 .last_sample_ts_us
                 .saturating_add(self.sample_interval_us);
             for _ in (0..state.current_stack.len()).rev() {
-                self.trace.write_frame_end(thread_id, end_ts)?;
+                self.trace
+                    .write_frame_end(state.process_id, state.thread_id, end_ts)?;
             }
         }
 
@@ -630,6 +677,14 @@ impl Collector for ChrometraceCollector {
         eprintln!("Open at: https://ui.perfetto.dev/");
 
         Ok(())
+    }
+
+    fn set_process_name(&mut self, process_id: i32, process_name: &str) {
+        super::utils::insert_process_name(&mut self.process_names, process_id, process_name);
+    }
+
+    fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
+        self.opcode_labels = opcode_labels;
     }
 
     fn sample_count(&self) -> u64 {

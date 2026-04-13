@@ -17,8 +17,9 @@ use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::utils::{
-    escape_json_string, read_and_validate_magic, read_i32, read_u64, read_u64_opt,
-    remove_file_quiet, sidecar_path, FNV_OFFSET_BASIS, FNV_PRIME,
+    process_thread_key, read_and_validate_magic, read_i32, read_u64, read_u64_opt,
+    remove_file_quiet, sidecar_path, thread_id_from_key, write_escaped_json, FNV_OFFSET_BASIS,
+    FNV_PRIME,
 };
 use super::{Collector, OpcodeLabels};
 
@@ -54,7 +55,7 @@ struct ThreadSampleSpool {
 }
 
 impl ThreadSampleSpool {
-    fn create(spool_dir: &Path, tid: u64) -> io::Result<Self> {
+    fn create(spool_dir: &Path, tid: u128) -> io::Result<Self> {
         let path = spool_dir.join(format!("{tid}.samples"));
         let file = File::create(&path)?;
         let mut writer = BufWriter::with_capacity(SPOOL_BUF_CAPACITY, file);
@@ -221,14 +222,22 @@ pub struct GeckoOptions {
     pub skip_idle: bool,
 }
 
+/// Collector that writes Firefox Profiler JSON output.
+///
+/// Invariant: snapshot/finalize must serialize from spool-backed passes and
+/// must not assemble the full profile JSON or a thread's full sample history
+/// in memory.
 pub struct GeckoCollector {
     output_path: PathBuf,
     spool_dir: PathBuf,
-    thread_spools: FxHashMap<u64, ThreadSampleSpool>,
+    thread_spools: FxHashMap<u128, ThreadSampleSpool>,
 
     strings: StringTable,
 
-    threads: FxHashMap<u64, ThreadData>,
+    threads: FxHashMap<u128, ThreadData>,
+    process_names: FxHashMap<i32, String>,
+    /// Maps process_id -> thread_key of the main thread for that process.
+    main_thread_keys: FxHashMap<i32, u128>,
     state_tracker: StateTracker,
     frame_data_buf: Vec<FrameData>,
     marker_buf: Vec<PendingMarker>,
@@ -242,7 +251,6 @@ pub struct GeckoCollector {
     sample_interval_ms: f64,
     last_sample_time_ms: f64,
     sample_count: u64,
-    pid: i32,
     options: GeckoOptions,
     filter_python_runtime: bool,
     opcode_labels: Option<Box<OpcodeLabels>>,
@@ -251,13 +259,11 @@ pub struct GeckoCollector {
 impl GeckoCollector {
     pub fn new(
         output: impl Into<PathBuf>,
-        pid: i32,
         start_timestamp_us: u64,
         sample_interval_us: u64,
     ) -> io::Result<Self> {
         Self::with_options(
             output,
-            pid,
             start_timestamp_us,
             sample_interval_us,
             GeckoOptions::default(),
@@ -268,7 +274,6 @@ impl GeckoCollector {
     /// Returns an I/O error if the spool output file cannot be created.
     pub fn with_options(
         output: impl Into<PathBuf>,
-        pid: i32,
         start_timestamp_us: u64,
         sample_interval_us: u64,
         options: GeckoOptions,
@@ -284,9 +289,11 @@ impl GeckoCollector {
             thread_spools: FxHashMap::default(),
             strings: StringTable::new(),
             threads: FxHashMap::default(),
+            process_names: FxHashMap::default(),
+            main_thread_keys: FxHashMap::default(),
             state_tracker: StateTracker::default(),
             frame_data_buf: Vec::with_capacity(32),
-            marker_buf: Vec::new(),
+            marker_buf: Vec::with_capacity(8),
             python_symbol_cache: FxHashMap::with_capacity_and_hasher(256, FxBuildHasher),
             python_frame_cache: FxHashMap::with_capacity_and_hasher(256, FxBuildHasher),
             last_python_symbol: None,
@@ -297,30 +304,35 @@ impl GeckoCollector {
             sample_interval_ms: sample_interval_us as f64 / 1000.0,
             last_sample_time_ms: 0.0,
             sample_count: 0,
-            pid,
             options,
             filter_python_runtime: false,
             opcode_labels: None,
         })
     }
 
-    fn get_or_create_thread_spool(&mut self, tid: u64) -> io::Result<&mut ThreadSampleSpool> {
-        match self.thread_spools.entry(tid) {
+    fn get_or_create_thread_spool(
+        &mut self,
+        process_id: i32,
+        tid: u64,
+    ) -> io::Result<&mut ThreadSampleSpool> {
+        let key = process_thread_key(process_id, tid);
+        match self.thread_spools.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                Ok(entry.insert(ThreadSampleSpool::create(&self.spool_dir, tid)?))
+                Ok(entry.insert(ThreadSampleSpool::create(&self.spool_dir, key)?))
             }
         }
     }
 
     fn record_thread_sample(
         &mut self,
+        process_id: i32,
         tid: u64,
         timestamp_us: u64,
         stack_idx: Option<u32>,
         status: ThreadStatus,
     ) -> io::Result<bool> {
-        let spool = self.get_or_create_thread_spool(tid)?;
+        let spool = self.get_or_create_thread_spool(process_id, tid)?;
         spool.push_sample(
             timestamp_us,
             stack_idx,
@@ -341,11 +353,12 @@ impl GeckoCollector {
         let _ = std::fs::remove_dir_all(&self.spool_dir);
     }
 
-    fn read_thread_spool_records(
+    fn for_each_thread_spool_record(
         spool: Option<&ThreadSampleSpool>,
-    ) -> io::Result<Vec<SampleRecord>> {
+        mut f: impl FnMut(SampleRecord) -> io::Result<()>,
+    ) -> io::Result<usize> {
         let Some(spool) = spool else {
-            return Ok(Vec::new());
+            return Ok(0);
         };
 
         let file = File::open(&spool.path)?;
@@ -357,25 +370,27 @@ impl GeckoCollector {
             "invalid gecko thread spool header",
         )?;
 
-        let mut records = Vec::new();
+        let mut count = 0usize;
         while let Some(delta_us) =
             read_u64_opt(&mut reader, "truncated gecko thread spool record (u64)")?
         {
             let raw_stack = read_i32(&mut reader)?;
             let weight = read_u64(&mut reader)?;
             let stack_idx = u32::try_from(raw_stack).ok();
-            records.push(SampleRecord {
+            f(SampleRecord {
                 delta_us,
                 stack_idx,
                 weight,
-            });
+            })?;
+            count += 1;
         }
 
         if let Some(pending) = spool.pending_sample {
-            records.push(pending);
+            f(pending)?;
+            count += 1;
         }
 
-        Ok(records)
+        Ok(count)
     }
 
     /// Set whether to filter Python runtime frames.
@@ -392,38 +407,50 @@ impl GeckoCollector {
         self
     }
 
-    fn track_thread_status(&mut self, tid: u64, status: ThreadStatus, current_time: f64) {
+    fn track_thread_status(
+        &mut self,
+        process_id: i32,
+        tid: u64,
+        status: ThreadStatus,
+        current_time: f64,
+    ) {
+        let thread_key = process_thread_key(process_id, tid);
         let mut markers = std::mem::take(&mut self.marker_buf);
         self.state_tracker
-            .process(tid, status, current_time, &mut markers);
+            .process(thread_key, status, current_time, &mut markers);
         for m in markers.drain(..) {
-            let name_idx = self.strings.intern_str(m.name);
-            if let Some(thread) = self.threads.get_mut(&tid) {
-                thread.add_marker(
-                    name_idx,
-                    m.start,
-                    m.end,
-                    m.category,
-                    MarkerData::StateTransition {
-                        marker_type: m.marker_type,
-                        duration: m.end - m.start,
-                        tid,
-                    },
-                );
-            }
+            self.apply_pending_marker(m);
         }
         self.marker_buf = markers;
     }
 
+    fn apply_pending_marker(&mut self, m: state::PendingMarker) {
+        let name_idx = self.strings.intern_str(m.name);
+        if let Some(thread) = self.threads.get_mut(&m.thread_key) {
+            thread.add_marker(
+                name_idx,
+                m.start,
+                m.end,
+                m.category,
+                MarkerData::StateTransition {
+                    marker_type: m.marker_type,
+                    duration: m.end - m.start,
+                    tid: thread_id_from_key(m.thread_key),
+                },
+            );
+        }
+    }
+
     fn process_and_add_sample<'a>(
         &mut self,
+        process_id: i32,
         tid: u64,
         timestamp_us: u64,
         time_ms: f64,
         frames: impl Iterator<Item = FrameRef<'a>>,
         status: ThreadStatus,
     ) -> io::Result<()> {
-        self.track_thread_status(tid, status, time_ms);
+        self.track_thread_status(process_id, tid, status, time_ms);
 
         if self.should_skip_sample(status) {
             return Ok(());
@@ -432,18 +459,23 @@ impl GeckoCollector {
         let mut frame_data = std::mem::take(&mut self.frame_data_buf);
         let stack_hash = self.collect_frame_data_into(frames, &mut frame_data);
 
-        let is_main = self.threads.is_empty();
+        let thread_key = process_thread_key(process_id, tid);
+        let is_main = self.resolve_main_thread(process_id, tid, thread_key);
         let thread = self
             .threads
-            .entry(tid)
-            .or_insert_with(|| ThreadData::new(tid, is_main));
+            .entry(thread_key)
+            .or_insert_with(|| ThreadData::new(process_id, tid, is_main));
+        if is_main {
+            thread.is_main = true;
+        }
         let stack_idx = Self::build_stack_idx(thread, &frame_data, stack_hash);
 
         self.frame_data_buf = frame_data;
-        let created_sample = self.record_thread_sample(tid, timestamp_us, stack_idx, status)?;
+        let created_sample =
+            self.record_thread_sample(process_id, tid, timestamp_us, stack_idx, status)?;
         if created_sample {
             // The thread was just inserted via entry() above, so this cannot fail.
-            self.threads.get_mut(&tid).unwrap().sample_len += 1;
+            self.threads.get_mut(&thread_key).unwrap().sample_len += 1;
         }
 
         self.sample_count += 1;
@@ -467,6 +499,43 @@ impl GeckoCollector {
                 | ThreadStatus::HAS_EXCEPTION
                 | ThreadStatus::IN_GC,
         )
+    }
+
+    /// Determine whether the given thread is the main thread for its process.
+    ///
+    /// Two-tier heuristic:
+    /// - On Linux, the main thread's TID equals the PID.  If we see
+    ///   `tid == pid` (as unsigned 32-bit), that is authoritative and we
+    ///   update the side-map, demoting any previously-tentative main thread
+    ///   for this process in O(1).
+    /// - Otherwise, the first thread seen for a process is tentatively
+    ///   marked as main (recorded in `main_thread_keys`).
+    fn resolve_main_thread(&mut self, process_id: i32, tid: u64, thread_key: u128) -> bool {
+        let is_linux_main_thread = tid == u64::from(process_id as u32);
+
+        if is_linux_main_thread {
+            // Authoritative: demote the previous tentative main thread (if any)
+            // using the side-map for O(1) lookup.
+            if let Some(old_key) = self.main_thread_keys.insert(process_id, thread_key) {
+                if old_key != thread_key {
+                    if let Some(old_thread) = self.threads.get_mut(&old_key) {
+                        old_thread.is_main = false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        // If we already have a main thread for this process, this one is not main.
+        if self.main_thread_keys.contains_key(&process_id) {
+            return false;
+        }
+
+        // First thread seen for this process: tentatively mark as main.
+        // We know main_thread_keys has no entry for this process (checked above),
+        // so no thread has been designated main yet — mark this one.
+        self.main_thread_keys.insert(process_id, thread_key);
+        true
     }
 
     fn build_stack_idx(
@@ -541,6 +610,8 @@ impl GeckoCollector {
         out: &mut Vec<FrameData>,
     ) -> u64 {
         out.clear();
+        let (lower_bound, _) = frames.size_hint();
+        out.reserve(lower_bound);
         let mut stack_hash = FNV_OFFSET_BASIS;
 
         for frame_ref in frames {
@@ -668,25 +739,19 @@ impl GeckoCollector {
         frame: &FrameInfo,
         symbol_key: PythonSymbolCacheKey,
     ) -> CachedPythonSymbolValue {
-        let is_python = !frame.file_name.starts_with('<')
-            || frame.file_name.as_ref() == "<stdin>"
-            || frame.file_name.as_ref() == "<string>";
-
         let name_idx = self.strings.intern(&frame.func_name);
-        let file_idx = if is_python {
-            if frame.basename_start == 0 {
-                self.strings.intern(&frame.file_name)
-            } else {
-                self.strings.intern_str(frame.basename())
-            }
-        } else {
+        let file_idx = if frame.basename_start == 0 {
             self.strings.intern(&frame.file_name)
+        } else {
+            self.strings.intern_str(frame.basename())
         };
 
         let value = CachedPythonSymbolValue {
             name_idx,
             file_idx,
-            is_python,
+            // Any FrameRef::Python should retain Python categorization in Gecko,
+            // including synthetic filenames like <frozen ...> and <string>.
+            is_python: true,
         };
         self.python_symbol_cache.insert(
             symbol_key,
@@ -759,20 +824,7 @@ impl GeckoCollector {
     fn finalize_markers(&mut self) {
         let pending = self.state_tracker.finalize(self.last_sample_time_ms);
         for m in pending {
-            let name_idx = self.strings.intern_str(m.name);
-            if let Some(thread) = self.threads.get_mut(&m.tid) {
-                thread.add_marker(
-                    name_idx,
-                    m.start,
-                    m.end,
-                    m.category,
-                    MarkerData::StateTransition {
-                        marker_type: m.marker_type,
-                        duration: m.end - m.start,
-                        tid: m.tid,
-                    },
-                );
-            }
+            self.apply_pending_marker(m);
         }
     }
 
@@ -841,7 +893,7 @@ impl GeckoCollector {
     fn write_threads(&self, writer: &mut impl Write) -> std::io::Result<()> {
         write!(writer, r#""threads":["#)?;
         let mut threads: Vec<_> = self.threads.values().collect();
-        threads.sort_unstable_by_key(|thread| (!thread.is_main, thread.tid));
+        threads.sort_unstable_by_key(|thread| (thread.pid, !thread.is_main, thread.tid));
 
         let mut first_thread = true;
         for thread in threads {
@@ -849,7 +901,12 @@ impl GeckoCollector {
                 write!(writer, ",")?;
             }
             first_thread = false;
-            self.write_thread(writer, thread, self.thread_spools.get(&thread.tid))?;
+            self.write_thread(
+                writer,
+                thread,
+                self.thread_spools
+                    .get(&process_thread_key(thread.pid, thread.tid)),
+            )?;
         }
         write!(writer, r"],")?;
         Ok(())
@@ -861,7 +918,9 @@ impl GeckoCollector {
             if i > 0 {
                 write!(writer, ",")?;
             }
-            write!(writer, r#""{}""#, escape_json_string(s))?;
+            writer.write_all(b"\"")?;
+            write_escaped_json(writer, s)?;
+            writer.write_all(b"\"")?;
         }
         write!(writer, r"],")?;
         write!(
@@ -883,21 +942,29 @@ impl GeckoCollector {
         thread: &ThreadData,
         spool: Option<&ThreadSampleSpool>,
     ) -> std::io::Result<()> {
-        write!(
-            writer,
-            r#"{{"name":"{}","#,
-            escape_json_string(&thread.name)
-        )?;
+        let process_name = self
+            .process_names
+            .get(&thread.pid)
+            .map_or("Process", String::as_str);
+        write!(writer, r#"{{"name":""#)?;
+        if thread.is_main {
+            Self::write_process_display_name(writer, process_name, thread.pid)?;
+        } else {
+            write_escaped_json(writer, &thread.name)?;
+        }
+        write!(writer, r#"","#)?;
         write!(writer, r#""isMainThread":{},"#, thread.is_main)?;
         write!(writer, r#""processStartupTime":0,"#)?;
         write!(writer, r#""processShutdownTime":null,"#)?;
         write!(writer, r#""registerTime":0,"#)?;
         write!(writer, r#""unregisterTime":null,"#)?;
         write!(writer, r#""pausedRanges":[],"#)?;
-        write!(writer, r#""pid":"{}","#, self.pid)?;
+        write!(writer, r#""pid":"{}","#, thread.pid)?;
         write!(writer, r#""tid":{},"#, thread.tid)?;
         write!(writer, r#""processType":"default","#)?;
-        write!(writer, r#""processName":"Python Process","#)?;
+        write!(writer, r#""processName":""#)?;
+        Self::write_process_display_name(writer, process_name, thread.pid)?;
+        write!(writer, r#"","#)?;
 
         Self::write_samples_table(writer, thread.sample_len, spool)?;
         Self::write_stack_table(writer, thread)?;
@@ -920,52 +987,74 @@ impl GeckoCollector {
         sample_len: usize,
         spool: Option<&ThreadSampleSpool>,
     ) -> std::io::Result<()> {
-        let records = Self::read_thread_spool_records(spool)?;
-        debug_assert_eq!(
-            records.len(),
-            sample_len,
-            "spool records vs sample_len mismatch"
-        );
-        // Use actual record count for JSON length to guarantee self-consistent output.
-        let actual_len = records.len();
-
         write!(writer, r#""samples":{{"stack":["#)?;
-        for (i, record) in records.iter().enumerate() {
-            if i > 0 {
+        let mut first_stack = true;
+        let actual_len = Self::for_each_thread_spool_record(spool, |record| {
+            if !first_stack {
                 write!(writer, ",")?;
             }
+            first_stack = false;
             match record.stack_idx {
                 Some(v) => write!(writer, "{v}")?,
                 None => writer.write_all(b"null")?,
             }
-        }
+            Ok(())
+        })?;
 
         write!(writer, r#"],"timeDeltas":["#)?;
-        for (i, record) in records.iter().enumerate() {
-            if i > 0 {
+        let mut first_delta = true;
+        let delta_len = Self::for_each_thread_spool_record(spool, |record| {
+            if !first_delta {
                 write!(writer, ",")?;
             }
+            first_delta = false;
             Self::write_millis_from_us(writer, record.delta_us)?;
-        }
+            Ok(())
+        })?;
+        Self::validate_samples_table_pass_len("timeDeltas", actual_len, delta_len)?;
 
         if spool.is_some_and(|s| s.has_non_default_weight) {
             write!(writer, r#"],"weight":["#)?;
-            for (i, record) in records.iter().enumerate() {
-                if i > 0 {
+            let mut first_weight = true;
+            let weight_len = Self::for_each_thread_spool_record(spool, |record| {
+                if !first_weight {
                     write!(writer, ",")?;
                 }
+                first_weight = false;
                 write!(writer, "{}", record.weight)?;
-            }
+                Ok(())
+            })?;
+            Self::validate_samples_table_pass_len("weight", actual_len, weight_len)?;
             write!(writer, "]")?;
         } else {
             write!(writer, r#"],"weight":null"#)?;
         }
 
+        debug_assert_eq!(
+            actual_len, sample_len,
+            "spool records vs sample_len mismatch"
+        );
         write!(
             writer,
             r#","weightType":"samples","length":{actual_len}}},"#
         )?;
         Ok(())
+    }
+
+    #[inline]
+    fn validate_samples_table_pass_len(
+        field: &str,
+        expected: usize,
+        actual: usize,
+    ) -> io::Result<()> {
+        if expected == actual {
+            return Ok(());
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("gecko samples.{field} count mismatch: expected {expected}, got {actual}"),
+        ))
     }
 
     #[inline]
@@ -1095,6 +1184,15 @@ impl GeckoCollector {
         }
         Ok(())
     }
+
+    fn write_process_display_name(
+        writer: &mut impl Write,
+        process_name: &str,
+        pid: i32,
+    ) -> io::Result<()> {
+        write_escaped_json(writer, process_name)?;
+        write!(writer, " ({pid})")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1121,6 +1219,7 @@ enum FrameData {
 impl Collector for GeckoCollector {
     fn collect(
         &mut self,
+        process_id: i32,
         thread_id: u64,
         timestamp_us: u64,
         frame_list: &FrameList,
@@ -1129,10 +1228,11 @@ impl Collector for GeckoCollector {
         let elapsed_us = timestamp_us.saturating_sub(self.start_timestamp_us);
         // Microsecond timestamps converted to millisecond f64 for Gecko metadata and markers.
         let time_ms = elapsed_us as f64 / 1000.0;
-        self.last_sample_time_ms = time_ms;
+        self.last_sample_time_ms = self.last_sample_time_ms.max(time_ms);
         let labels = self.opcode_labels.take();
         let result = if let Some(ref labels) = labels {
             self.process_and_add_sample(
+                process_id,
                 thread_id,
                 elapsed_us,
                 time_ms,
@@ -1141,6 +1241,7 @@ impl Collector for GeckoCollector {
             )
         } else {
             self.process_and_add_sample(
+                process_id,
                 thread_id,
                 elapsed_us,
                 time_ms,
@@ -1206,6 +1307,14 @@ impl Collector for GeckoCollector {
         eprintln!("Open in Firefox Profiler: https://profiler.firefox.com/");
 
         Ok(())
+    }
+
+    fn set_process_name(&mut self, process_id: i32, process_name: &str) {
+        super::utils::insert_process_name(&mut self.process_names, process_id, process_name);
+    }
+
+    fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
+        self.opcode_labels = opcode_labels.map(Box::new);
     }
 
     fn sample_count(&self) -> u64 {

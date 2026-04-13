@@ -174,7 +174,7 @@ fn binary_sample_preview(reader: &ProfileReader, limit: usize) -> String {
                     if wrote_frame {
                         preview.push_str(" <- ");
                     }
-                    let _ = write!(preview, "{file}:{} {func}", frame.lineno);
+                    let _ = write!(preview, "{file}:{} {func}", frame.position.lineno);
                     wrote_frame = true;
                 }
                 preview.push(']');

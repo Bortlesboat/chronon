@@ -81,6 +81,26 @@ pub fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(base)
 }
 
+/// Packs a (process_id, thread_id) pair into a single u128 key for use as
+/// a HashMap key in multi-process merged profiles.
+///
+/// Layout: `[process_id:u32 | thread_id:u64]`
+///
+/// The intermediate `i32 -> u32` cast on process_id prevents sign-extension
+/// that would corrupt the upper 32 bits (where process_id lives).
+#[inline]
+#[must_use]
+pub fn process_thread_key(process_id: i32, thread_id: u64) -> u128 {
+    ((process_id as u32 as u128) << 64) | u128::from(thread_id)
+}
+
+/// Extract the thread ID (lower 64 bits) from a composite process-thread key.
+#[inline]
+#[must_use]
+pub fn thread_id_from_key(key: u128) -> u64 {
+    key as u64
+}
+
 #[inline]
 pub fn remove_file_quiet(path: &Path) {
     let _ = std::fs::remove_file(path);
@@ -154,6 +174,21 @@ pub fn read_and_validate_magic(
     }
 }
 
+/// Insert a process display name into the given map, trimming whitespace
+/// and skipping empty names.
+#[inline]
+pub fn insert_process_name<S: std::hash::BuildHasher>(
+    map: &mut std::collections::HashMap<i32, String, S>,
+    process_id: i32,
+    process_name: &str,
+) {
+    let trimmed = process_name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    map.insert(process_id, trimmed.to_string());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +213,85 @@ mod tests {
         assert_eq!(escape_json_string("line1\nline2"), "line1\\nline2");
         assert_eq!(escape_json_string("col1\tcol2"), "col1\\tcol2");
         assert_eq!(escape_json_string("text\rmore"), "text\\rmore");
+    }
+
+    #[test]
+    fn test_process_thread_key_basic() {
+        // Normal positive values
+        let key = process_thread_key(100, 200);
+        assert_eq!(key >> 64, 100); // upper bits = pid
+        assert_eq!(thread_id_from_key(key), 200);
+    }
+
+    #[test]
+    fn test_process_thread_key_zero() {
+        let key = process_thread_key(0, 0);
+        assert_eq!(key, 0);
+    }
+
+    #[test]
+    fn test_process_thread_key_no_collision() {
+        // Different (pid, tid) pairs must produce different keys
+        let k1 = process_thread_key(1, 2);
+        let k2 = process_thread_key(2, 1);
+        assert_ne!(k1, k2);
+
+        // Same tid, different pid
+        let k3 = process_thread_key(100, 1);
+        let k4 = process_thread_key(200, 1);
+        assert_ne!(k3, k4);
+    }
+
+    #[test]
+    fn test_process_thread_key_negative_pid() {
+        // Negative pid wraps via u32 cast (should not sign-extend)
+        let key = process_thread_key(-1, 1);
+        // -1i32 as u32 = 0xFFFF_FFFF, so upper bits = 0xFFFF_FFFF
+        assert_eq!(key >> 64, 0xFFFF_FFFF);
+        assert_eq!(thread_id_from_key(key), 1);
+    }
+
+    #[test]
+    fn test_process_thread_key_preserves_full_64_bit_thread_id() {
+        let thread_id = 0x1_0000_0001;
+        let key = process_thread_key(123, thread_id);
+        assert_eq!(key >> 64, 123);
+        assert_eq!(thread_id_from_key(key), thread_id);
+    }
+
+    #[test]
+    fn test_insert_process_name_normal() {
+        let mut map = std::collections::HashMap::new();
+        insert_process_name(&mut map, 1, "python3");
+        assert_eq!(map.get(&1).unwrap(), "python3");
+    }
+
+    #[test]
+    fn test_insert_process_name_trims_whitespace() {
+        let mut map = std::collections::HashMap::new();
+        insert_process_name(&mut map, 1, "  python3  \n");
+        assert_eq!(map.get(&1).unwrap(), "python3");
+    }
+
+    #[test]
+    fn test_insert_process_name_skips_empty() {
+        let mut map = std::collections::HashMap::new();
+        insert_process_name(&mut map, 1, "");
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn test_insert_process_name_skips_whitespace_only() {
+        let mut map = std::collections::HashMap::new();
+        insert_process_name(&mut map, 1, "   \t\n  ");
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn test_insert_process_name_overwrites() {
+        let mut map = std::collections::HashMap::new();
+        insert_process_name(&mut map, 1, "old");
+        insert_process_name(&mut map, 1, "new");
+        assert_eq!(map.get(&1).unwrap(), "new");
     }
 }

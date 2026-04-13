@@ -91,7 +91,11 @@ impl ProfileReader {
 
         reader.seek(SeekFrom::Start(header.frame_table_offset))?;
         let mut frame_reader = reader.by_ref().take(frame_table_size);
-        let frames = tables::read_frame_table_from_reader(&mut frame_reader, footer.frame_count)?;
+        let frames = tables::read_frame_table_from_reader_with_version(
+            &mut frame_reader,
+            footer.frame_count,
+            header.version,
+        )?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -302,10 +306,10 @@ impl LendingIterator for SampleCursor {
             Ok(d) => d,
             Err(e) => return Some(Err(e)),
         };
-        let key = (decoded.thread_id, decoded.interpreter_id);
+        let key = (decoded.thread_id, decoded.process_id);
         Some(Ok(SampleRef {
             thread_id: decoded.thread_id,
-            interpreter_id: decoded.interpreter_id,
+            process_id: decoded.process_id,
             timestamp_us: decoded.timestamp_us,
             status: decoded.status,
             frames: &self.core.thread_states[&key].current_stack,
@@ -407,7 +411,7 @@ impl IteratorCore {
     /// Low-level: advance to the next decoded sample metadata.
     ///
     /// Frame indices are *not* included — they live in
-    /// `thread_states[(thread_id, interpreter_id)].current_stack` and
+    /// `thread_states[(thread_id, process_id)].current_stack` and
     /// can be borrowed from there without allocation.
     fn next_decoded(&mut self) -> Option<Result<DecodedSample>> {
         // Yield pending samples from a previous REPEAT decode.
@@ -622,12 +626,12 @@ mod tests {
         let mut cursor = reader.samples();
         let first_sample = cursor.next().unwrap().unwrap();
         assert_eq!(first_sample.thread_id, 123);
-        assert_eq!(first_sample.interpreter_id, 0);
+        assert_eq!(first_sample.process_id, 0);
         assert_eq!(first_sample.frames.len(), 2);
 
         let second_sample = cursor.next().unwrap().unwrap();
         assert_eq!(second_sample.thread_id, 456);
-        assert_eq!(second_sample.interpreter_id, 1);
+        assert_eq!(second_sample.process_id, 1);
         assert_eq!(second_sample.frames.len(), 1);
 
         assert!(cursor.next().is_none());

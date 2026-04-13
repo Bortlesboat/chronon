@@ -11,7 +11,7 @@ mod gecko_collector {
     use super::*;
 
     fn new_gecko_collector(output_path: &str) -> GeckoCollector {
-        GeckoCollector::new(output_path, 1234, 1_000_000, 1000).expect("create gecko collector")
+        GeckoCollector::new(output_path, 1_000_000, 1000).expect("create gecko collector")
     }
 
     #[test]
@@ -24,6 +24,7 @@ mod gecko_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -55,6 +56,7 @@ mod gecko_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -101,6 +103,7 @@ mod gecko_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -124,6 +127,119 @@ mod gecko_collector {
     }
 
     #[test]
+    fn test_gecko_processed_profile_keeps_string_pids_per_thread() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector
+            .collect(111, 1, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        collector
+            .collect(222, 2, 1_001_000, &frame_list, ThreadStatus::ON_CPU)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        assert!(
+            json.get("processes").is_none(),
+            "Processed Gecko output should not invent a top-level processes array"
+        );
+
+        let threads = json["threads"].as_array().expect("threads array");
+        let pids = threads
+            .iter()
+            .map(|thread| thread["pid"].as_str().expect("string pid"))
+            .collect::<Vec<_>>();
+        assert!(pids.contains(&"111"));
+        assert!(pids.contains(&"222"));
+    }
+
+    #[test]
+    fn test_gecko_uses_process_name_for_main_thread_tracks() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        collector.set_process_name(111, "python3.14");
+        collector
+            .collect(111, 111, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        collector
+            .collect(111, 222, 1_001_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let threads = json["threads"].as_array().expect("threads array");
+
+        let main_thread = threads
+            .iter()
+            .find(|thread| thread["pid"] == "111" && thread["isMainThread"] == true)
+            .expect("main thread for pid 111");
+        assert_eq!(main_thread["processName"], "python3.14 (111)");
+        assert_eq!(main_thread["name"], "python3.14 (111)");
+
+        let worker_thread = threads
+            .iter()
+            .find(|thread| thread["pid"] == "111" && thread["tid"] == 222)
+            .expect("worker thread for pid 111");
+        assert_eq!(worker_thread["processName"], "python3.14 (111)");
+        assert_eq!(worker_thread["name"], "Thread-222");
+    }
+
+    #[test]
+    fn test_gecko_prefers_tid_equal_pid_for_main_thread() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame("func", "test.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN: worker thread is observed before the true Linux main thread
+        collector.set_process_name(111, "python3.14");
+        collector
+            .collect(111, 222, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        collector
+            .collect(111, 111, 1_001_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let threads = json["threads"].as_array().expect("threads array");
+
+        let main_thread = threads
+            .iter()
+            .find(|thread| thread["pid"] == "111" && thread["isMainThread"] == true)
+            .expect("main thread for pid 111");
+        assert_eq!(main_thread["tid"], 111);
+        assert_eq!(main_thread["name"], "python3.14 (111)");
+
+        let worker_thread = threads
+            .iter()
+            .find(|thread| thread["pid"] == "111" && thread["tid"] == 222)
+            .expect("worker thread for pid 111");
+        assert_eq!(worker_thread["isMainThread"], false);
+        assert_eq!(worker_thread["name"], "Thread-222");
+    }
+
+    #[test]
     fn test_gecko_samples_use_time_deltas_shape() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
@@ -133,10 +249,10 @@ mod gecko_collector {
 
         // WHEN
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap();
         collector
-            .collect(1, 1_001_500, &frame_list, ThreadStatus::HAS_GIL)
+            .collect(0, 1, 1_001_500, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -179,13 +295,13 @@ mod gecko_collector {
 
         // WHEN
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         collector
-            .collect(1, 1_001_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 1_001_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         collector
-            .collect(1, 1_002_500, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 1_002_500, &frame_list, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -230,6 +346,46 @@ mod gecko_collector {
     }
 
     #[test]
+    fn test_gecko_frozen_python_frames_remain_python_category() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frames = vec![make_frame(
+            "FrozenImporter.exec_module",
+            "<frozen importlib._bootstrap>",
+            1,
+        )];
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let thread = &json["threads"][0];
+        assert_eq!(
+            thread["frameTable"]["category"][0].as_u64(),
+            Some(1),
+            "Frozen Python frames should keep the Python category"
+        );
+        assert_eq!(
+            thread["funcTable"]["isJS"][0].as_bool(),
+            Some(true),
+            "Frozen Python frames should remain marked as Python/JS-like in Gecko"
+        );
+    }
+
+    #[test]
     fn test_gecko_gil_markers() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
@@ -239,13 +395,13 @@ mod gecko_collector {
 
         // WHEN
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap();
         collector
-            .collect(1, 2_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 2_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         collector
-            .collect(1, 3_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .collect(0, 1, 3_000_000, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -269,10 +425,10 @@ mod gecko_collector {
 
         // WHEN
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::ON_CPU)
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::ON_CPU)
             .unwrap();
         collector
-            .collect(1, 2_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 2_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -296,10 +452,10 @@ mod gecko_collector {
 
         // WHEN
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         collector
-            .collect(1, 2_000_000, &frame_list, ThreadStatus::HAS_EXCEPTION)
+            .collect(0, 1, 2_000_000, &frame_list, ThreadStatus::HAS_EXCEPTION)
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -314,12 +470,84 @@ mod gecko_collector {
     }
 
     #[test]
+    fn test_gecko_finalize_uses_monotonic_end_time_across_out_of_order_samples() {
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frame_list = make_frame_list(&[make_frame("func", "test.py", 1)]);
+
+        collector
+            .collect(1, 10, 4_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        collector
+            .collect(2, 20, 2_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        let json = read_json_file(&output_path);
+        let thread = json["threads"]
+            .as_array()
+            .expect("threads array")
+            .iter()
+            .find(|thread| thread["tid"].as_u64() == Some(10))
+            .expect("thread 10");
+        let max_end_time = thread["markers"]["endTime"]
+            .as_array()
+            .expect("marker end times")
+            .iter()
+            .filter_map(|value| value.as_f64())
+            .fold(0.0_f64, f64::max);
+
+        assert!(
+            max_end_time >= 3000.0,
+            "marker end time should reflect the latest sample across merged spools, got {max_end_time}"
+        );
+    }
+
+    #[test]
+    fn test_gecko_preserves_full_64_bit_thread_ids() {
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frame_list = make_frame_list(&[make_frame("func", "test.py", 1)]);
+        let high_tid = 0x1_0000_0001;
+
+        collector
+            .collect(7, 1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(7, high_tid, 1_001_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        let json = read_json_file(&output_path);
+        let tids: Vec<u64> = json["threads"]
+            .as_array()
+            .expect("threads array")
+            .iter()
+            .filter_map(|thread| thread["tid"].as_u64())
+            .collect();
+
+        assert!(tids.contains(&1), "expected low thread id in Gecko output");
+        assert!(
+            tids.contains(&high_tid),
+            "expected high 64-bit thread id in Gecko output"
+        );
+        assert_eq!(
+            tids.iter().filter(|&&tid| tid == 1).count(),
+            1,
+            "low thread id should not collide with the high 64-bit thread id"
+        );
+    }
+
+    #[test]
     fn test_gecko_skip_idle() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
         let mut collector = GeckoCollector::with_options(
             &output_path,
-            1234,
             1_000_000,
             1000,
             GeckoOptions { skip_idle: true },
@@ -330,10 +558,10 @@ mod gecko_collector {
 
         // WHEN
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap(); // Idle
         collector
-            .collect(1, 2_000_000, &frame_list, ThreadStatus::HAS_GIL)
+            .collect(0, 1, 2_000_000, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap(); // Active
         Box::new(collector)
             .finish(&output_path)
@@ -381,7 +609,7 @@ mod gecko_collector {
         let frame_list = FrameList::from_hybrid(hybrid);
 
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)

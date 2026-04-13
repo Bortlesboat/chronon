@@ -25,6 +25,7 @@ mod flamegraph_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -76,6 +77,7 @@ mod flamegraph_collector {
         for i in 0..10 {
             collector
                 .collect(
+                    0,
                     1,
                     1_000_000 + i * 2000,
                     &make_frame_list(&frames1),
@@ -84,6 +86,7 @@ mod flamegraph_collector {
                 .unwrap();
             collector
                 .collect(
+                    0,
                     2,
                     1_000_000 + i * 2000 + 1000,
                     &make_frame_list(&frames2),
@@ -121,7 +124,7 @@ mod flamegraph_collector {
 
         // WHEN
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -150,7 +153,7 @@ mod flamegraph_collector {
 
         // WHEN
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -203,6 +206,7 @@ mod flamegraph_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -231,6 +235,7 @@ mod flamegraph_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -257,6 +262,7 @@ mod flamegraph_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -289,7 +295,7 @@ mod flamegraph_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -320,7 +326,7 @@ mod flamegraph_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -347,7 +353,7 @@ mod flamegraph_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -376,7 +382,7 @@ mod flamegraph_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -410,7 +416,13 @@ mod flamegraph_collector {
             // WHEN
             for i in 0..50 {
                 collector
-                    .collect(1, 1_000_000 + i * 1000, &frame_list, ThreadStatus::empty())
+                    .collect(
+                        0,
+                        1,
+                        1_000_000 + i * 1000,
+                        &frame_list,
+                        ThreadStatus::empty(),
+                    )
                     .unwrap();
             }
             assert_eq!(collector.sample_count(), 50);
@@ -438,7 +450,7 @@ mod flamegraph_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
 
             // THEN
@@ -467,7 +479,7 @@ mod flamegraph_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)

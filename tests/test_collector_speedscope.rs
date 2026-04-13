@@ -27,6 +27,7 @@ mod speedscope_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -60,6 +61,7 @@ mod speedscope_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -155,6 +157,7 @@ mod speedscope_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -195,6 +198,7 @@ mod speedscope_collector {
         for i in 0..2u64 {
             collector
                 .collect(
+                    0,
                     1,
                     1_000_000 + i * sample_interval_us,
                     &list_a,
@@ -205,6 +209,7 @@ mod speedscope_collector {
         for i in 0..3u64 {
             collector
                 .collect(
+                    0,
                     1,
                     1_002_000 + i * sample_interval_us,
                     &list_b,
@@ -213,7 +218,7 @@ mod speedscope_collector {
                 .unwrap();
         }
         collector
-            .collect(1, 1_005_000, &list_a, ThreadStatus::empty())
+            .collect(0, 1, 1_005_000, &list_a, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -244,6 +249,7 @@ mod speedscope_collector {
         for i in 0..5u64 {
             collector
                 .collect(
+                    0,
                     100,
                     1_000_000 + i * 1000,
                     &make_frame_list(&frames1),
@@ -252,6 +258,7 @@ mod speedscope_collector {
                 .unwrap();
             collector
                 .collect(
+                    0,
                     200,
                     1_000_000 + i * 1000,
                     &make_frame_list(&frames2),
@@ -282,12 +289,12 @@ mod speedscope_collector {
         // WHEN
         for i in 0..2u64 {
             collector
-                .collect(100, 1_000_000 + i * 1000, &list1, ThreadStatus::empty())
+                .collect(0, 100, 1_000_000 + i * 1000, &list1, ThreadStatus::empty())
                 .unwrap();
         }
         for i in 0..3u64 {
             collector
-                .collect(200, 1_000_000 + i * 1000, &list2, ThreadStatus::empty())
+                .collect(0, 200, 1_000_000 + i * 1000, &list2, ThreadStatus::empty())
                 .unwrap();
         }
         Box::new(collector)
@@ -299,11 +306,11 @@ mod speedscope_collector {
         let profiles = json["profiles"].as_array().expect("profiles array");
         assert_eq!(profiles.len(), 2);
 
-        assert_eq!(profiles[0]["name"].as_str(), Some("Thread-100"));
+        assert_eq!(profiles[0]["name"].as_str(), Some("PID 0 / Thread-100"));
         assert_eq!(profiles[0]["weights"][0].as_u64(), Some(2_000));
         assert_eq!(profiles[0]["endValue"].as_u64(), Some(2_000));
 
-        assert_eq!(profiles[1]["name"].as_str(), Some("Thread-200"));
+        assert_eq!(profiles[1]["name"].as_str(), Some("PID 0 / Thread-200"));
         assert_eq!(profiles[1]["weights"][0].as_u64(), Some(3_000));
         assert_eq!(profiles[1]["endValue"].as_u64(), Some(3_000));
     }
@@ -322,6 +329,7 @@ mod speedscope_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_chain_frame_list(fresh, cached, 0),
@@ -372,6 +380,7 @@ mod speedscope_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -390,6 +399,83 @@ mod speedscope_collector {
         assert!(
             !spool_dir.exists(),
             "finish should remove per-thread spool files"
+        );
+    }
+
+    #[test]
+    fn test_speedscope_multiple_pids_produce_separate_profiles() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+        let frames = vec![make_frame("shared_func", "shared.py", 1)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN – two different process IDs, same thread ID
+        collect_n_samples_with_pid(
+            &mut collector,
+            3,
+            100,
+            1,
+            &frame_list,
+            ThreadStatus::empty(),
+        );
+        collect_n_samples_with_pid(
+            &mut collector,
+            2,
+            200,
+            1,
+            &frame_list,
+            ThreadStatus::empty(),
+        );
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let profiles = json["profiles"].as_array().expect("profiles array");
+
+        // Two distinct profiles – one per PID
+        assert_eq!(profiles.len(), 2, "Should have one profile per process ID");
+
+        let names: Vec<&str> = profiles.iter().filter_map(|p| p["name"].as_str()).collect();
+        assert!(
+            names.iter().any(|n| n.contains("PID 100")),
+            "Should contain a profile for PID 100, got: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("PID 200")),
+            "Should contain a profile for PID 200, got: {names:?}"
+        );
+
+        // No thread collision: each profile has its own samples
+        for profile in profiles {
+            let samples = profile["samples"].as_array().expect("samples");
+            assert!(
+                !samples.is_empty(),
+                "Each profile should have at least one sample"
+            );
+        }
+
+        // Verify weights correspond to the correct sample counts
+        let pid100_profile = profiles
+            .iter()
+            .find(|p| p["name"].as_str().unwrap_or("").contains("PID 100"))
+            .expect("PID 100 profile");
+        let pid200_profile = profiles
+            .iter()
+            .find(|p| p["name"].as_str().unwrap_or("").contains("PID 200"))
+            .expect("PID 200 profile");
+
+        assert_eq!(
+            pid100_profile["endValue"].as_u64(),
+            Some(3_000),
+            "PID 100 should have 3 samples * 1000us"
+        );
+        assert_eq!(
+            pid200_profile["endValue"].as_u64(),
+            Some(2_000),
+            "PID 200 should have 2 samples * 1000us"
         );
     }
 
@@ -414,7 +500,7 @@ mod speedscope_collector {
         let frame_list = FrameList::from_hybrid(hybrid);
 
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)

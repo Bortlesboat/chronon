@@ -16,7 +16,7 @@ use super::varint::ReadCursor;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedSample {
     pub thread_id: u64,
-    pub interpreter_id: u32,
+    pub process_id: u32,
     pub timestamp_us: u64,
     pub status: StatusFlags,
 }
@@ -70,7 +70,7 @@ fn decode_record<S: BuildHasher>(
     needs_swap: bool,
     out: &mut Vec<DecodedSample>,
 ) -> Result<()> {
-    // Fixed header: thread_id (8) + interpreter_id (4) + encoding (1) = 13 bytes.
+    // Fixed header: thread_id (8) + process_id (4) + encoding (1) = 13 bytes.
     cursor.check_remaining(13)?;
 
     let read_u64 = if needs_swap {
@@ -85,14 +85,14 @@ fn decode_record<S: BuildHasher>(
     };
 
     let thread_id = read_u64(cursor.read_bytes(8)?.try_into().unwrap());
-    let interpreter_id = read_u32(cursor.read_bytes(4)?.try_into().unwrap());
+    let process_id = read_u32(cursor.read_bytes(4)?.try_into().unwrap());
     let encoding_byte = cursor.read_u8()?;
 
     let encoding = StackEncoding::from_byte(encoding_byte).ok_or(Error::InvalidEncoding {
         byte: encoding_byte,
     })?;
 
-    let key = (thread_id, interpreter_id);
+    let key = (thread_id, process_id);
     let state = thread_states
         .entry(key)
         .or_insert_with(|| ThreadDecoderState {
@@ -102,10 +102,10 @@ fn decode_record<S: BuildHasher>(
         });
 
     match encoding {
-        StackEncoding::Repeat => decode_repeat(cursor, thread_id, interpreter_id, state, out),
-        StackEncoding::Full => decode_full(cursor, thread_id, interpreter_id, state, out),
-        StackEncoding::Suffix => decode_suffix(cursor, thread_id, interpreter_id, state, out),
-        StackEncoding::PopPush => decode_pop_push(cursor, thread_id, interpreter_id, state, out),
+        StackEncoding::Repeat => decode_repeat(cursor, thread_id, process_id, state, out),
+        StackEncoding::Full => decode_full(cursor, thread_id, process_id, state, out),
+        StackEncoding::Suffix => decode_suffix(cursor, thread_id, process_id, state, out),
+        StackEncoding::PopPush => decode_pop_push(cursor, thread_id, process_id, state, out),
     }
 }
 
@@ -135,7 +135,7 @@ fn commit_stack_sample(
     state: &mut ThreadDecoderState,
     delta: u64,
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     status: StatusFlags,
     out: &mut Vec<DecodedSample>,
 ) {
@@ -143,7 +143,7 @@ fn commit_stack_sample(
     state.prev_timestamp += delta;
     out.push(DecodedSample {
         thread_id,
-        interpreter_id,
+        process_id,
         timestamp_us: state.prev_timestamp,
         status,
     });
@@ -158,7 +158,7 @@ fn commit_stack_sample(
 fn decode_repeat(
     cursor: &mut ReadCursor,
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     state: &mut ThreadDecoderState,
     out: &mut Vec<DecodedSample>,
 ) -> Result<()> {
@@ -181,7 +181,7 @@ fn decode_repeat(
 
         out.push(DecodedSample {
             thread_id,
-            interpreter_id,
+            process_id,
             timestamp_us: ts,
             status,
         });
@@ -224,7 +224,7 @@ fn read_varint_frames_into(
 fn decode_full(
     cursor: &mut ReadCursor,
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     state: &mut ThreadDecoderState,
     out: &mut Vec<DecodedSample>,
 ) -> Result<()> {
@@ -236,7 +236,7 @@ fn decode_full(
     state.scratch.reserve(depth);
     read_varint_frames_into(cursor, &mut state.scratch, depth)?;
 
-    commit_stack_sample(state, delta, thread_id, interpreter_id, status, out);
+    commit_stack_sample(state, delta, thread_id, process_id, status, out);
     Ok(())
 }
 
@@ -250,7 +250,7 @@ fn decode_full(
 fn decode_suffix(
     cursor: &mut ReadCursor,
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     state: &mut ThreadDecoderState,
     out: &mut Vec<DecodedSample>,
 ) -> Result<()> {
@@ -278,7 +278,7 @@ fn decode_suffix(
         .scratch
         .extend_from_slice(&state.current_stack[shared_start..]);
 
-    commit_stack_sample(state, delta, thread_id, interpreter_id, status, out);
+    commit_stack_sample(state, delta, thread_id, process_id, status, out);
     Ok(())
 }
 
@@ -291,7 +291,7 @@ fn decode_suffix(
 fn decode_pop_push(
     cursor: &mut ReadCursor,
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     state: &mut ThreadDecoderState,
     out: &mut Vec<DecodedSample>,
 ) -> Result<()> {
@@ -315,7 +315,7 @@ fn decode_pop_push(
         .scratch
         .extend_from_slice(&state.current_stack[pop_count..]);
 
-    commit_stack_sample(state, delta, thread_id, interpreter_id, status, out);
+    commit_stack_sample(state, delta, thread_id, process_id, status, out);
     Ok(())
 }
 
@@ -387,12 +387,12 @@ pub fn choose_encoding(prev: &[u32], curr: &[u32]) -> (StackEncoding, usize, usi
 
 /// Encode a sample to bytes.
 ///
-/// The encoder state should be looked up/created by (`thread_id`, `interpreter_id`).
+/// The encoder state should be looked up/created by (`thread_id`, `process_id`).
 /// Caller should flush pending RLE before switching to a different encoding.
 pub fn encode_sample(
     buf: &mut Vec<u8>,
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     timestamp_delta: u64,
     status: StatusFlags,
     frames: &[u32],
@@ -401,6 +401,9 @@ pub fn encode_sample(
     let (encoding, pop_count, shared_count) = choose_encoding(&state.prev_stack, frames);
 
     if encoding == StackEncoding::Repeat {
+        if state.pending_rle.len() >= u32::MAX as usize - 1 {
+            flush_rle(buf, thread_id, process_id, state);
+        }
         // Buffer for RLE — will be flushed when the stack changes.
         state.pending_rle.push((timestamp_delta, status));
         state.prev_timestamp += timestamp_delta;
@@ -408,14 +411,14 @@ pub fn encode_sample(
     }
 
     // Non-repeat: flush any pending RLE first (no-op if empty).
-    flush_rle(buf, thread_id, interpreter_id, state);
+    flush_rle(buf, thread_id, process_id, state);
 
     match encoding {
         StackEncoding::Full => {
             encode_full(
                 buf,
                 thread_id,
-                interpreter_id,
+                process_id,
                 timestamp_delta,
                 status,
                 frames,
@@ -426,7 +429,7 @@ pub fn encode_sample(
             encode_suffix(
                 buf,
                 thread_id,
-                interpreter_id,
+                process_id,
                 timestamp_delta,
                 status,
                 shared_count,
@@ -438,7 +441,7 @@ pub fn encode_sample(
             encode_pop_push(
                 buf,
                 thread_id,
-                interpreter_id,
+                process_id,
                 timestamp_delta,
                 status,
                 pop_count,
@@ -457,7 +460,7 @@ pub fn encode_sample(
 pub fn flush_rle(
     buf: &mut Vec<u8>,
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     state: &mut ThreadEncoderState,
 ) {
     if state.pending_rle.is_empty() {
@@ -465,7 +468,7 @@ pub fn flush_rle(
     }
 
     buf.extend_from_slice(&thread_id.to_le_bytes());
-    buf.extend_from_slice(&interpreter_id.to_le_bytes());
+    buf.extend_from_slice(&process_id.to_le_bytes());
     buf.push(StackEncoding::Repeat.as_byte());
 
     varint::write_u32(
@@ -482,20 +485,20 @@ pub fn flush_rle(
     state.pending_rle.clear();
 }
 
-/// Write common record header (`thread_id`, `interpreter_id`, encoding, delta, status).
+/// Write common record header (`thread_id`, `process_id`, encoding, delta, status).
 ///
 /// This is shared across FULL, SUFFIX, and `POP_PUSH` encoding types.
 #[inline]
 fn write_record_header(
     buf: &mut Vec<u8>,
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     encoding: StackEncoding,
     timestamp_delta: u64,
     status: StatusFlags,
 ) {
     buf.extend_from_slice(&thread_id.to_le_bytes());
-    buf.extend_from_slice(&interpreter_id.to_le_bytes());
+    buf.extend_from_slice(&process_id.to_le_bytes());
     buf.push(encoding.as_byte());
     varint::write_u64(buf, timestamp_delta);
     buf.push(status.bits());
@@ -513,7 +516,7 @@ fn write_varint_frames(buf: &mut Vec<u8>, frames: &[u32]) {
 fn encode_full(
     buf: &mut Vec<u8>,
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     timestamp_delta: u64,
     status: StatusFlags,
     frames: &[u32],
@@ -521,7 +524,7 @@ fn encode_full(
     write_record_header(
         buf,
         thread_id,
-        interpreter_id,
+        process_id,
         StackEncoding::Full,
         timestamp_delta,
         status,
@@ -534,7 +537,7 @@ fn encode_full(
 fn encode_suffix(
     buf: &mut Vec<u8>,
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     timestamp_delta: u64,
     status: StatusFlags,
     shared_count: usize,
@@ -543,7 +546,7 @@ fn encode_suffix(
     write_record_header(
         buf,
         thread_id,
-        interpreter_id,
+        process_id,
         StackEncoding::Suffix,
         timestamp_delta,
         status,
@@ -557,7 +560,7 @@ fn encode_suffix(
 fn encode_pop_push(
     buf: &mut Vec<u8>,
     thread_id: u64,
-    interpreter_id: u32,
+    process_id: u32,
     timestamp_delta: u64,
     status: StatusFlags,
     pop_count: usize,
@@ -566,7 +569,7 @@ fn encode_pop_push(
     write_record_header(
         buf,
         thread_id,
-        interpreter_id,
+        process_id,
         StackEncoding::PopPush,
         timestamp_delta,
         status,
@@ -633,7 +636,7 @@ mod tests {
             samples[0],
             DecodedSample {
                 thread_id: 123,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 1000,
                 status: StatusFlags::HAS_GIL,
             }
@@ -675,7 +678,7 @@ mod tests {
             samples1[0],
             DecodedSample {
                 thread_id: 123,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 1000,
                 status: StatusFlags::HAS_GIL,
             }
@@ -689,7 +692,7 @@ mod tests {
             samples2[0],
             DecodedSample {
                 thread_id: 123,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 1100,
                 status: StatusFlags::ON_CPU,
             }
@@ -698,7 +701,7 @@ mod tests {
             samples2[1],
             DecodedSample {
                 thread_id: 123,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 1200,
                 status: StatusFlags::ON_CPU,
             }
@@ -707,7 +710,7 @@ mod tests {
             samples2[2],
             DecodedSample {
                 thread_id: 123,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 1300,
                 status: StatusFlags::HAS_GIL,
             }
@@ -737,7 +740,7 @@ mod tests {
             s1[0],
             DecodedSample {
                 thread_id: 100,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 1000,
                 status: StatusFlags::empty(),
             }
@@ -750,7 +753,7 @@ mod tests {
             s2[0],
             DecodedSample {
                 thread_id: 100,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 1500,
                 status: StatusFlags::HAS_GIL,
             }
@@ -779,7 +782,7 @@ mod tests {
             s1[0],
             DecodedSample {
                 thread_id: 200,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 2000,
                 status: StatusFlags::empty(),
             }
@@ -792,7 +795,7 @@ mod tests {
             s2[0],
             DecodedSample {
                 thread_id: 200,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 2300,
                 status: StatusFlags::ON_CPU,
             }
@@ -870,7 +873,7 @@ mod tests {
             samples[0],
             DecodedSample {
                 thread_id: 1,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 100,
                 status: StatusFlags::empty(),
             }
@@ -894,7 +897,7 @@ mod tests {
             samples[0],
             DecodedSample {
                 thread_id: 1,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 100,
                 status: StatusFlags::empty(),
             }
@@ -919,7 +922,7 @@ mod tests {
             s1[0],
             DecodedSample {
                 thread_id: 1,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 100,
                 status: StatusFlags::empty(),
             }
@@ -932,7 +935,7 @@ mod tests {
             s2[0],
             DecodedSample {
                 thread_id: 2,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 200,
                 status: StatusFlags::HAS_GIL,
             }
@@ -945,7 +948,7 @@ mod tests {
             s3[0],
             DecodedSample {
                 thread_id: 1,
-                interpreter_id: 0,
+                process_id: 0,
                 timestamp_us: 250,
                 status: StatusFlags::ON_CPU,
             }
@@ -963,7 +966,7 @@ mod tests {
 
         // Manually craft invalid SUFFIX with shared_count=5 (exceeds stack depth of 2)
         buf.extend_from_slice(&1u64.to_le_bytes()); // thread_id
-        buf.extend_from_slice(&0u32.to_le_bytes()); // interpreter_id
+        buf.extend_from_slice(&0u32.to_le_bytes()); // process_id
         buf.push(StackEncoding::Suffix.as_byte());
         super::varint::write_u64(&mut buf, 50); // delta
         buf.push(0); // status
@@ -991,7 +994,7 @@ mod tests {
 
         // Manually craft invalid POP_PUSH with pop_count=5 (exceeds stack depth of 2)
         buf.extend_from_slice(&1u64.to_le_bytes()); // thread_id
-        buf.extend_from_slice(&0u32.to_le_bytes()); // interpreter_id
+        buf.extend_from_slice(&0u32.to_le_bytes()); // process_id
         buf.push(StackEncoding::PopPush.as_byte());
         super::varint::write_u64(&mut buf, 50); // delta
         buf.push(0); // status

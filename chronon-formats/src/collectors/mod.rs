@@ -26,6 +26,13 @@ use chronon_unwind::types::FrameList;
 /// Each collector implements `collect()` directly.  Collectors that support
 /// `--opcodes` use `OpcodeLabels::expand_stack()` / `expand_flamegraph()`
 /// iterator adapters to inline synthetic opcode frames with zero allocation.
+///
+/// Large structured outputs should preserve bounded-memory writing semantics.
+/// In particular, the JSON collectors that can grow with sample count should
+/// not assemble the complete output file in memory before writing it. Gecko
+/// and Speedscope keep sample history on disk and serialize from spool files
+/// during snapshot/finalize, while Chrometrace writes directly to the final
+/// file as events are observed.
 pub trait Collector {
     /// Process a single profiling sample.
     ///
@@ -33,6 +40,7 @@ pub trait Collector {
     /// Returns an I/O error if writing sample data fails.
     fn collect(
         &mut self,
+        process_id: i32,
         thread_id: u64,
         timestamp_us: u64,
         frame_list: &FrameList,
@@ -53,6 +61,18 @@ pub trait Collector {
     /// # Errors
     /// Returns an I/O error if writing the output fails.
     fn finish(self: Box<Self>, output: &str) -> std::io::Result<()>;
+
+    /// Record a human-friendly display name for a process id.
+    ///
+    /// Collectors that distinguish processes from threads can use this to
+    /// label merged subprocess output more clearly during replay/finalization.
+    fn set_process_name(&mut self, _process_id: i32, _process_name: &str) {}
+
+    /// Update opcode labels used to expand synthetic opcode frames.
+    ///
+    /// Merged replay can switch tables between spools when subprocesses come
+    /// from different Python minor versions.
+    fn set_opcode_labels(&mut self, _opcode_labels: Option<OpcodeLabels>) {}
 
     /// Get current sample count.
     fn sample_count(&self) -> u64;

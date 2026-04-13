@@ -27,6 +27,7 @@ mod binary_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -59,6 +60,7 @@ mod binary_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -90,6 +92,7 @@ mod binary_collector {
         // WHEN
         collector
             .collect(
+                0,
                 12345,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -115,6 +118,44 @@ mod binary_collector {
     }
 
     #[test]
+    fn test_binary_nonzero_process_id_roundtrip() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames = vec![make_frame("worker", "worker.py", 7)];
+        let process_id: i32 = 42;
+
+        // WHEN
+        collector
+            .collect(
+                process_id,
+                9999,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).expect("Failed to open");
+        assert_eq!(reader.sample_count(), 1);
+        let mut cursor = reader.samples();
+        let sample = cursor.next().unwrap().unwrap();
+        assert_eq!(sample.thread_id, 9999);
+        // process_id is stored in the process_id field
+        assert_eq!(sample.process_id, process_id as u32);
+        assert_eq!(sample.frames.len(), 1);
+        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+        let funcname = reader
+            .get_string(frame.func_name_idx)
+            .expect("Invalid string");
+        assert_eq!(funcname, "worker");
+    }
+
+    #[test]
     fn test_binary_preserves_python_opcodes() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
@@ -134,7 +175,7 @@ mod binary_collector {
 
         // WHEN
         collector
-            .collect(12345, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 12345, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -145,7 +186,7 @@ mod binary_collector {
         let mut cursor = reader.samples();
         let sample = cursor.next().unwrap().unwrap();
         let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
-        assert_eq!(frame.opcode, Some(124));
+        assert_eq!(frame.position.opcode, Some(124));
     }
 
     #[test]
@@ -160,6 +201,7 @@ mod binary_collector {
         for i in 0..10u64 {
             collector
                 .collect(
+                    0,
                     100,
                     1_000_000 + i * 2000,
                     &make_frame_list(&frames1),
@@ -168,6 +210,7 @@ mod binary_collector {
                 .unwrap();
             collector
                 .collect(
+                    0,
                     200,
                     1_000_000 + i * 2000 + 1000,
                     &make_frame_list(&frames2),
@@ -208,6 +251,7 @@ mod binary_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -252,6 +296,7 @@ mod binary_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_chain_frame_list(fresh, cached, 0),
@@ -318,6 +363,7 @@ mod binary_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -349,6 +395,7 @@ mod binary_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -364,7 +411,7 @@ mod binary_collector {
         let mut cursor = reader.samples();
         let sample = cursor.next().unwrap().unwrap();
         let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
-        assert_eq!(frame.lineno, 0);
+        assert_eq!(frame.position.lineno, 0);
     }
 
     #[test]
@@ -377,6 +424,7 @@ mod binary_collector {
         // WHEN
         collector
             .collect(
+                0,
                 1,
                 1_000_000,
                 &make_frame_list(&frames),
@@ -392,7 +440,7 @@ mod binary_collector {
         let mut cursor = reader.samples();
         let sample = cursor.next().unwrap().unwrap();
         let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
-        assert_eq!(frame.lineno, -1);
+        assert_eq!(frame.position.lineno, -1);
     }
 
     #[test]
@@ -410,7 +458,7 @@ mod binary_collector {
 
         // WHEN
         collector
-            .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
         Box::new(collector)
             .finish(&output_path)
@@ -469,7 +517,7 @@ mod binary_collector {
         // WHEN
         for (i, &status) in statuses.iter().enumerate() {
             collector
-                .collect(1, 1_000_000 + i as u64 * 1000, &frame_list, status)
+                .collect(0, 1, 1_000_000 + i as u64 * 1000, &frame_list, status)
                 .unwrap();
         }
         Box::new(collector)
@@ -524,7 +572,7 @@ mod binary_collector {
             };
             expected_flags.push(status);
             collector
-                .collect(1, 1_000_000 + i * 1000, &frame_list, status)
+                .collect(0, 1, 1_000_000 + i * 1000, &frame_list, status)
                 .unwrap();
         }
         Box::new(collector)
@@ -572,7 +620,7 @@ mod binary_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -619,7 +667,7 @@ mod binary_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -661,7 +709,7 @@ mod binary_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -704,7 +752,7 @@ mod binary_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -744,7 +792,7 @@ mod binary_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -773,7 +821,7 @@ mod binary_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -784,7 +832,7 @@ mod binary_collector {
             let mut cursor = reader.samples();
             let sample = cursor.next().unwrap().unwrap();
             let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
-            assert_eq!(frame.lineno, -1);
+            assert_eq!(frame.position.lineno, -1);
         }
 
         #[test]
@@ -802,7 +850,7 @@ mod binary_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -844,7 +892,7 @@ mod binary_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -882,7 +930,7 @@ mod binary_collector {
             let frame_list = FrameList::from_hybrid(hybrid);
 
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -897,8 +945,8 @@ mod binary_collector {
                 .expect("Invalid string");
 
             assert_eq!(filename, "/work/src/native.c");
-            assert_eq!(frame.lineno, 42);
-            assert_eq!(frame.column, 7);
+            assert_eq!(frame.position.lineno, 42);
+            assert_eq!(frame.position.column, 7);
         }
 
         #[test]
@@ -914,7 +962,7 @@ mod binary_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -933,7 +981,7 @@ mod binary_collector {
                 .expect("Invalid string");
             assert_eq!(funcname, "<0x12345678abcd>");
             assert_eq!(filename, "<unknown>");
-            assert_eq!(frame.lineno, -1);
+            assert_eq!(frame.position.lineno, -1);
         }
 
         #[test]
@@ -952,7 +1000,7 @@ mod binary_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)
@@ -1003,7 +1051,7 @@ mod binary_collector {
 
             // WHEN
             collector
-                .collect(1, 1_000_000, &frame_list, ThreadStatus::empty())
+                .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             Box::new(collector)
                 .finish(&output_path)

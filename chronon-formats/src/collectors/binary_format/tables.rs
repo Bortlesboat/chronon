@@ -6,9 +6,10 @@
 use std::io::{self, Read};
 
 use super::error::{Error, Result};
-use super::types::ProfileFrame;
+use super::types::{FrameKind, ProfileFrame, ProfileFramePosition};
 use super::varint;
 use super::varint::ReadCursor;
+use super::VERSION;
 
 // Varint encoding constants
 const VARINT_DATA_MASK: u8 = 0x7F; // Mask for extracting 7 data bits
@@ -120,18 +121,71 @@ pub fn write_string_table(strings: &[String], buf: &mut Vec<u8>) -> usize {
 
 use super::types::OPCODE_NONE;
 
-/// Read the frame table from a byte slice.
+#[derive(Clone, Copy)]
+struct EncodedFramePosition {
+    lineno: i32,
+    end_lineno_delta: i32,
+    column: i32,
+    end_column_delta: i32,
+    opcode_byte: u8,
+}
+
+impl EncodedFramePosition {
+    #[inline]
+    fn decode(self) -> ProfileFramePosition {
+        let Self {
+            lineno,
+            end_lineno_delta,
+            column,
+            end_column_delta,
+            opcode_byte,
+        } = self;
+
+        ProfileFramePosition {
+            lineno,
+            end_lineno: if lineno < 0 {
+                -1
+            } else {
+                lineno + end_lineno_delta
+            },
+            column,
+            end_column: if column < 0 {
+                -1
+            } else {
+                column + end_column_delta
+            },
+            opcode: (opcode_byte != OPCODE_NONE).then_some(opcode_byte),
+        }
+    }
+}
+
+/// Decode a `FrameKind` byte, returning `FrameKind::Python` for v2 files.
+#[inline]
+fn decode_frame_kind(kind_byte: Option<u8>) -> Result<FrameKind> {
+    match kind_byte {
+        Some(b) => {
+            FrameKind::from_byte(b).ok_or(Error::InvalidLayout("invalid frame kind in frame table"))
+        }
+        None => Ok(FrameKind::Python),
+    }
+}
+
+/// Read the frame table from a byte slice (defaults to current VERSION).
 ///
-/// Each frame is stored as:
-/// [`file_idx`: varint][func_idx: varint][lineno: zigzag][end_lineno_delta: zigzag][column: zigzag][end_column_delta: zigzag][opcode: u8]
-///
-/// Delta encoding: `end_lineno` = lineno + delta, `end_column` = column + delta
-/// This is more efficient since deltas are typically small (0 for single-line, ~5-20 for column width).
-/// Opcode 255 means "no opcode".
-///
-/// # Errors
-/// Returns an error if a varint is invalid or data is truncated.
+/// This wrapper always uses the latest format version. It is only
+/// exposed for unit tests; production code should call
+/// `read_frame_table_with_version` with the version from the file header.
+#[cfg(test)]
 pub fn read_frame_table(data: &[u8], count: u32) -> Result<Vec<ProfileFrame>> {
+    read_frame_table_with_version(data, count, VERSION)
+}
+
+/// Read the frame table for a specific on-disk format version.
+pub fn read_frame_table_with_version(
+    data: &[u8],
+    count: u32,
+    version: u32,
+) -> Result<Vec<ProfileFrame>> {
     let mut frames = Vec::with_capacity(count as usize);
     let mut cursor = ReadCursor::new(data);
 
@@ -142,45 +196,51 @@ pub fn read_frame_table(data: &[u8], count: u32) -> Result<Vec<ProfileFrame>> {
         let end_lineno_delta = varint::decode_i32(&mut cursor)?;
         let column = varint::decode_i32(&mut cursor)?;
         let end_column_delta = varint::decode_i32(&mut cursor)?;
-
-        // Reconstruct absolute values from deltas
-        // For sentinel values (-1), the delta is stored as a special marker
-        let end_lineno = if lineno < 0 {
-            -1
-        } else {
-            lineno + end_lineno_delta
-        };
-        let end_column = if column < 0 {
-            -1
-        } else {
-            column + end_column_delta
-        };
-
         let opcode_byte = cursor.read_u8()?;
-        let opcode = if opcode_byte == OPCODE_NONE {
-            None
-        } else {
-            Some(opcode_byte)
-        };
 
-        frames.push(ProfileFrame::with_position(
+        let kind_byte = if version >= 3 {
+            Some(cursor.read_u8()?)
+        } else {
+            None
+        };
+        let kind = decode_frame_kind(kind_byte)?;
+
+        frames.push(ProfileFrame::with_position_and_kind(
             file_name_idx,
             func_name_idx,
-            lineno,
-            end_lineno,
-            column,
-            end_column,
-            opcode,
+            EncodedFramePosition {
+                lineno,
+                end_lineno_delta,
+                column,
+                end_column_delta,
+                opcode_byte,
+            }
+            .decode(),
+            kind,
         ));
     }
 
     Ok(frames)
 }
 
-/// Read the frame table from a streaming reader.
+/// Read the frame table from a streaming reader (defaults to current VERSION).
+///
+/// This wrapper always uses the latest format version. It is only
+/// exposed for unit tests; production code should call
+/// `read_frame_table_from_reader_with_version` with the version from the file header.
+#[cfg(test)]
 pub fn read_frame_table_from_reader<R: Read>(
     reader: &mut R,
     count: u32,
+) -> Result<Vec<ProfileFrame>> {
+    read_frame_table_from_reader_with_version(reader, count, VERSION)
+}
+
+/// Read the frame table from a streaming reader for a specific version.
+pub fn read_frame_table_from_reader_with_version<R: Read>(
+    reader: &mut R,
+    count: u32,
+    version: u32,
 ) -> Result<Vec<ProfileFrame>> {
     let mut frames = Vec::with_capacity(count as usize);
 
@@ -192,34 +252,31 @@ pub fn read_frame_table_from_reader<R: Read>(
         let column = decode_i32_from_reader(reader)?;
         let end_column_delta = decode_i32_from_reader(reader)?;
 
-        let end_lineno = if lineno < 0 {
-            -1
-        } else {
-            lineno + end_lineno_delta
-        };
-        let end_column = if column < 0 {
-            -1
-        } else {
-            column + end_column_delta
-        };
-
         let mut opcode_buf = [0u8; 1];
         read_exact_or_eof(reader, &mut opcode_buf)?;
         let opcode_byte = opcode_buf[0];
-        let opcode = if opcode_byte == OPCODE_NONE {
-            None
-        } else {
-            Some(opcode_byte)
-        };
 
-        frames.push(ProfileFrame::with_position(
+        let kind_byte = if version >= 3 {
+            let mut kind_buf = [0u8; 1];
+            read_exact_or_eof(reader, &mut kind_buf)?;
+            Some(kind_buf[0])
+        } else {
+            None
+        };
+        let kind = decode_frame_kind(kind_byte)?;
+
+        frames.push(ProfileFrame::with_position_and_kind(
             file_name_idx,
             func_name_idx,
-            lineno,
-            end_lineno,
-            column,
-            end_column,
-            opcode,
+            EncodedFramePosition {
+                lineno,
+                end_lineno_delta,
+                column,
+                end_column_delta,
+                opcode_byte,
+            }
+            .decode(),
+            kind,
         ));
     }
 
@@ -235,33 +292,45 @@ pub fn read_frame_table_from_reader<R: Read>(
 /// This is more efficient since deltas are typically small (0 for single-line, ~5-20 for column width).
 /// Returns the number of bytes written.
 pub fn write_frame_table(frames: &[ProfileFrame], buf: &mut Vec<u8>) -> usize {
+    write_frame_table_with_version(frames, buf, VERSION)
+}
+
+/// Write frames to a buffer for a specific on-disk format version.
+pub fn write_frame_table_with_version(
+    frames: &[ProfileFrame],
+    buf: &mut Vec<u8>,
+    version: u32,
+) -> usize {
     let start = buf.len();
 
     for frame in frames {
         varint::write_u32(buf, frame.file_name_idx);
         varint::write_u32(buf, frame.func_name_idx);
-        varint::write_i32(buf, frame.lineno);
+        varint::write_i32(buf, frame.position.lineno);
 
         // Delta encode end_lineno (0 if lineno is sentinel -1)
-        let end_lineno_delta = if frame.lineno < 0 {
+        let end_lineno_delta = if frame.position.lineno < 0 {
             0
         } else {
-            frame.end_lineno - frame.lineno
+            frame.position.end_lineno - frame.position.lineno
         };
         varint::write_i32(buf, end_lineno_delta);
 
-        varint::write_i32(buf, frame.column);
+        varint::write_i32(buf, frame.position.column);
 
         // Delta encode end_column (0 if column is sentinel -1)
-        let end_column_delta = if frame.column < 0 {
+        let end_column_delta = if frame.position.column < 0 {
             0
         } else {
-            frame.end_column - frame.column
+            frame.position.end_column - frame.position.column
         };
         varint::write_i32(buf, end_column_delta);
 
         // Write opcode byte (255 = None)
-        buf.push(frame.opcode.unwrap_or(OPCODE_NONE));
+        buf.push(frame.position.opcode.unwrap_or(OPCODE_NONE));
+        if version >= 3 {
+            buf.push(frame.kind.as_byte());
+        }
     }
 
     buf.len() - start
@@ -448,8 +517,10 @@ mod tests {
         let mut buf = Vec::new();
         write_frame_table(&frames, &mut buf);
 
-        // Verify that 255 is written
-        assert_eq!(*buf.last().unwrap(), OPCODE_NONE);
+        // Verify that 255 (OPCODE_NONE) is written as the second-to-last byte
+        // (last byte is the FrameKind byte in v3 format)
+        let len = buf.len();
+        assert_eq!(buf[len - 2], OPCODE_NONE);
 
         let decoded = read_frame_table(&buf, 1).unwrap();
         assert_eq!(decoded[0], frame);
@@ -565,6 +636,49 @@ mod tests {
         // Varint decoder returns InvalidVarint when trying to read past data
         let result = read_string_table(&buf, 5);
         assert!(matches!(result, Err(Error::InvalidVarint)));
+    }
+
+    #[test]
+    fn test_v2_frames_default_to_python_kind() {
+        // Write frame table bytes using the v2 format (no FrameKind byte).
+        let frames = vec![
+            ProfileFrame::with_position_and_kind(
+                0,
+                1,
+                ProfileFramePosition::line_only(10),
+                FrameKind::Native,
+            ),
+            ProfileFrame::with_position(2, 3, 20, 25, 4, 10, Some(42)),
+            ProfileFrame::with_position(4, 5, -1, -1, -1, -1, None),
+        ];
+
+        let mut buf = Vec::new();
+        write_frame_table_with_version(&frames, &mut buf, 2);
+
+        // Read back using version 2: all frames must have kind == FrameKind::Python
+        // regardless of what was written, because v2 has no kind field.
+        let decoded = read_frame_table_with_version(&buf, 3, 2).unwrap();
+        for (i, frame) in decoded.iter().enumerate() {
+            assert_eq!(
+                frame.kind,
+                FrameKind::Python,
+                "frame {i} should default to Python kind when read as v2"
+            );
+        }
+
+        // Verify that the position data still round-trips correctly.
+        assert_eq!(decoded[0].file_name_idx, 0);
+        assert_eq!(decoded[0].func_name_idx, 1);
+        assert_eq!(decoded[0].position.lineno, 10);
+
+        assert_eq!(decoded[1].position.lineno, 20);
+        assert_eq!(decoded[1].position.end_lineno, 25);
+        assert_eq!(decoded[1].position.column, 4);
+        assert_eq!(decoded[1].position.end_column, 10);
+        assert_eq!(decoded[1].position.opcode, Some(42));
+
+        assert_eq!(decoded[2].position.lineno, -1);
+        assert_eq!(decoded[2].position.opcode, None);
     }
 
     #[test]

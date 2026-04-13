@@ -138,11 +138,11 @@ impl Sample {
             shared: Arc::clone(&self.shared),
             file_idx: frame.file_name_idx,
             function_idx: frame.func_name_idx,
-            line: frame.lineno,
-            end_line: opt_pos(frame.end_lineno),
-            column: opt_pos(frame.column),
-            end_column: opt_pos(frame.end_column),
-            opcode: frame.opcode,
+            line: frame.position.lineno,
+            end_line: opt_pos(frame.position.end_lineno),
+            column: opt_pos(frame.position.column),
+            end_column: opt_pos(frame.position.end_column),
+            opcode: frame.position.opcode,
         })
     }
 }

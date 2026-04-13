@@ -84,26 +84,85 @@ impl From<chronon_unwind::python::stack::ThreadStatus> for StatusFlags {
 /// Sentinel value for "no opcode" in binary format.
 pub const OPCODE_NONE: u8 = 255;
 
+/// Frame kind stored in the frame table.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrameKind {
+    /// A Python frame with source information.
+    Python = 0,
+    /// A native (C/C++/Rust/system) frame.
+    Native = 1,
+}
+
+impl FrameKind {
+    /// Parse a frame kind from a byte.
+    #[inline]
+    #[must_use]
+    pub fn from_byte(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Python),
+            1 => Some(Self::Native),
+            _ => None,
+        }
+    }
+
+    /// Convert a frame kind to its byte representation.
+    #[inline]
+    #[must_use]
+    pub fn as_byte(self) -> u8 {
+        self as u8
+    }
+}
+
 /// A frame in the profile (stored in frame table).
 ///
 /// Both Python frames and native frames are stored identically.
 /// This ensures readers can process all frames uniformly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProfileFramePosition {
+    pub lineno: i32,
+    pub end_lineno: i32,
+    pub column: i32,
+    pub end_column: i32,
+    pub opcode: Option<u8>,
+}
+
+impl ProfileFramePosition {
+    #[inline]
+    #[must_use]
+    pub fn line_only(lineno: i32) -> Self {
+        Self {
+            lineno,
+            end_lineno: -1,
+            column: -1,
+            end_column: -1,
+            opcode: None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_opcode(lineno: i32, opcode: Option<u8>) -> Self {
+        Self {
+            lineno,
+            end_lineno: -1,
+            column: -1,
+            end_column: -1,
+            opcode,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProfileFrame {
+    /// Whether this frame is Python or native.
+    pub kind: FrameKind,
     /// Index into string table for file name.
     pub file_name_idx: u32,
     /// Index into string table for function name.
     pub func_name_idx: u32,
-    /// Line number (negative values allowed for synthetic frames).
-    pub lineno: i32,
-    /// End line number (-1 if not available).
-    pub end_lineno: i32,
-    /// Column offset in UTF-8 bytes (-1 if not available).
-    pub column: i32,
-    /// End column offset in UTF-8 bytes (-1 if not available).
-    pub end_column: i32,
-    /// Bytecode opcode (0-254), or None if not captured.
-    pub opcode: Option<u8>,
+    /// Position and opcode data.
+    pub position: ProfileFramePosition,
 }
 
 impl ProfileFrame {
@@ -111,15 +170,12 @@ impl ProfileFrame {
     #[inline]
     #[must_use]
     pub fn new(file_name_idx: u32, func_name_idx: u32, lineno: i32) -> Self {
-        Self {
+        Self::with_position_and_kind(
             file_name_idx,
             func_name_idx,
-            lineno,
-            end_lineno: -1,
-            column: -1,
-            end_column: -1,
-            opcode: None,
-        }
+            ProfileFramePosition::line_only(lineno),
+            FrameKind::Python,
+        )
     }
 
     /// Create a new profile frame with opcode.
@@ -131,15 +187,12 @@ impl ProfileFrame {
         lineno: i32,
         opcode: Option<u8>,
     ) -> Self {
-        Self {
+        Self::with_position_and_kind(
             file_name_idx,
             func_name_idx,
-            lineno,
-            end_lineno: -1,
-            column: -1,
-            end_column: -1,
-            opcode,
-        }
+            ProfileFramePosition::with_opcode(lineno, opcode),
+            FrameKind::Python,
+        )
     }
 
     /// Create a new profile frame with full position info.
@@ -154,14 +207,34 @@ impl ProfileFrame {
         end_column: i32,
         opcode: Option<u8>,
     ) -> Self {
-        Self {
+        Self::with_position_and_kind(
             file_name_idx,
             func_name_idx,
-            lineno,
-            end_lineno,
-            column,
-            end_column,
-            opcode,
+            ProfileFramePosition {
+                lineno,
+                end_lineno,
+                column,
+                end_column,
+                opcode,
+            },
+            FrameKind::Python,
+        )
+    }
+
+    /// Create a new profile frame with full position info and an explicit kind.
+    #[inline]
+    #[must_use]
+    pub fn with_position_and_kind(
+        file_name_idx: u32,
+        func_name_idx: u32,
+        position: ProfileFramePosition,
+        kind: FrameKind,
+    ) -> Self {
+        Self {
+            kind,
+            file_name_idx,
+            func_name_idx,
+            position,
         }
     }
 }
@@ -171,8 +244,9 @@ impl ProfileFrame {
 pub struct ProfileSample {
     /// Thread identifier (native thread ID).
     pub thread_id: u64,
-    /// Interpreter ID (for sub-interpreters).
-    pub interpreter_id: u32,
+    /// OS process ID (as u32) for subprocess merging. Zero for single-process
+    /// profiles.
+    pub process_id: u32,
     /// Timestamp in microseconds (absolute, not delta).
     pub timestamp_us: u64,
     /// Thread status flags.
@@ -186,14 +260,14 @@ impl ProfileSample {
     #[must_use]
     pub fn new(
         thread_id: u64,
-        interpreter_id: u32,
+        process_id: u32,
         timestamp_us: u64,
         status: StatusFlags,
         frames: Vec<u32>,
     ) -> Self {
         Self {
             thread_id,
-            interpreter_id,
+            process_id,
             timestamp_us,
             status,
             frames: frames.into(),
@@ -211,8 +285,8 @@ impl ProfileSample {
 pub struct SampleRef<'a> {
     /// Thread identifier.
     pub thread_id: u64,
-    /// Interpreter ID.
-    pub interpreter_id: u32,
+    /// Process identity (OS process ID as u32).
+    pub process_id: u32,
     /// Timestamp in microseconds (absolute).
     pub timestamp_us: u64,
     /// Thread status flags.
@@ -228,7 +302,7 @@ impl SampleRef<'_> {
     pub fn to_owned(&self) -> ProfileSample {
         ProfileSample {
             thread_id: self.thread_id,
-            interpreter_id: self.interpreter_id,
+            process_id: self.process_id,
             timestamp_us: self.timestamp_us,
             status: self.status,
             frames: Arc::from(self.frames),

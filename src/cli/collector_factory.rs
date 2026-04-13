@@ -23,6 +23,12 @@ pub struct CollectorContext<'a> {
     pub sample_interval_us: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ReplayOptions {
+    pub filter_python_runtime: bool,
+    pub gecko_skip_idle: bool,
+}
+
 pub(crate) struct OpcodeLabelPlan {
     pub labels: Option<OpcodeLabels>,
     pub warning: Option<String>,
@@ -86,7 +92,6 @@ pub fn build_run_collector(
         OutputFormat::Gecko => {
             let mut c = GeckoCollector::with_options(
                 ctx.output,
-                ctx.pid,
                 ctx.start_timestamp_us,
                 ctx.sample_interval_us,
                 GeckoOptions {
@@ -116,7 +121,6 @@ pub fn build_run_collector(
         OutputFormat::Chrometrace => {
             let mut c = ChrometraceCollector::new(
                 ctx.output,
-                ctx.pid,
                 ctx.start_timestamp_us,
                 ctx.sample_interval_us,
             )
@@ -144,20 +148,46 @@ pub fn build_replay_collector(
     sample_interval_us: u64,
     opcode_labels: Option<OpcodeLabels>,
 ) -> Result<Box<dyn Collector>, String> {
+    build_replay_collector_with_options(
+        format,
+        output,
+        start_timestamp_us,
+        sample_interval_us,
+        opcode_labels,
+        &ReplayOptions::default(),
+    )
+}
+
+pub fn build_replay_collector_with_options(
+    format: OutputFormat,
+    output: &str,
+    start_timestamp_us: u64,
+    sample_interval_us: u64,
+    opcode_labels: Option<OpcodeLabels>,
+    options: &ReplayOptions,
+) -> Result<Box<dyn Collector>, String> {
     const REPLAY_PID: i32 = 0;
 
     match format {
         OutputFormat::Flamegraph => {
-            let mut c = FlamegraphCollector::new(REPLAY_PID);
+            let mut c = FlamegraphCollector::new(REPLAY_PID)
+                .with_filter_python_runtime(options.filter_python_runtime);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
             Ok(Box::new(c))
         }
         OutputFormat::Gecko => {
-            let mut c =
-                GeckoCollector::new(output, REPLAY_PID, start_timestamp_us, sample_interval_us)
-                    .map_err(|e| format!("Failed to create gecko collector: {e}"))?;
+            let mut c = GeckoCollector::with_options(
+                output,
+                start_timestamp_us,
+                sample_interval_us,
+                GeckoOptions {
+                    skip_idle: options.gecko_skip_idle,
+                },
+            )
+            .map_err(|e| format!("Failed to create gecko collector: {e}"))?
+            .with_filter_python_runtime(options.filter_python_runtime);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
@@ -165,27 +195,25 @@ pub fn build_replay_collector(
         }
         OutputFormat::Speedscope => {
             let mut c = SpeedscopeCollector::new(output, start_timestamp_us, sample_interval_us)
-                .map_err(|e| format!("Failed to create speedscope collector: {e}"))?;
+                .map_err(|e| format!("Failed to create speedscope collector: {e}"))?
+                .with_filter_python_runtime(options.filter_python_runtime);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
             Ok(Box::new(c))
         }
         OutputFormat::Chrometrace => {
-            let mut c = ChrometraceCollector::new(
-                output,
-                REPLAY_PID,
-                start_timestamp_us,
-                sample_interval_us,
-            )
-            .map_err(|e| format!("Failed to create chrometrace collector: {e}"))?;
+            let mut c = ChrometraceCollector::new(output, start_timestamp_us, sample_interval_us)
+                .map_err(|e| format!("Failed to create chrometrace collector: {e}"))?
+                .with_filter_python_runtime(options.filter_python_runtime);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
             Ok(Box::new(c))
         }
         OutputFormat::Stackcollapse => {
-            let mut c = StackCollapseCollector::new();
+            let mut c = StackCollapseCollector::new()
+                .with_filter_python_runtime(options.filter_python_runtime);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
