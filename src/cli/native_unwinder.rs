@@ -93,6 +93,7 @@ pub struct NativeOnlyUnwinder {
     skip_non_matching_threads: bool,
     capture: LinuxLiveCapture,
     controller: ProcessController,
+    exit_watcher: Option<chronon_process::state::ProcessExitWatcher>,
     collect_stats: bool,
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -123,6 +124,7 @@ pub struct NativeOnlyUnwinder {
     skip_non_matching_threads: bool,
     capture: MacOSLiveCapture,
     controller: ProcessController,
+    exit_watcher: Option<chronon_process::state::ProcessExitWatcher>,
     collect_stats: bool,
     /// Keep the Mach task port alive for the lifetime of the unwinder.
     _task_port: std::sync::Arc<chronon_process::process::macos::OwnedMachPort>,
@@ -140,6 +142,7 @@ impl NativeOnlyUnwinder {
         let native_unwinder = NativeUnwinder::new(pid, config)?;
         let capture = LinuxLiveCapture::new(pid, native_config.capture_stack_size());
         let controller = ProcessController::new(pid);
+        let exit_watcher = chronon_process::state::try_new_exit_watcher(pid);
 
         Ok(Self {
             pid,
@@ -150,6 +153,7 @@ impl NativeOnlyUnwinder {
             skip_non_matching_threads: !matches!(mode, ProfilingMode::All),
             capture,
             controller,
+            exit_watcher,
             collect_stats,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             r_debug_reader: None,
@@ -203,15 +207,12 @@ impl NativeOnlyUnwinder {
         // No polling support on this architecture
     }
 
-    fn drain_events(&mut self) {
-        if let Err(e) = self.controller.drain_events() {
-            tracing::trace!(
-                target: "chronon::ptrace::drain",
-                pid = self.pid,
-                error = %e,
-                "drain_events failed"
-            );
-        }
+    fn drain_events(&mut self) -> bool {
+        chronon_suspend::drain_and_confirm_exit(
+            &mut self.controller,
+            &mut self.exit_watcher,
+            self.pid,
+        )
     }
 
     fn enumerate_threads(&self) -> Vec<i32> {
@@ -249,7 +250,12 @@ impl NativeOnlyUnwinder {
         F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
     {
         // Drain any pending events first
-        self.drain_events();
+        if self.drain_events() {
+            return Err(chronon::Error::ProcessNotFound(format!(
+                "process {} exited after tracked threads were exhausted",
+                self.pid
+            )));
+        }
         self.maybe_refresh_modules();
 
         self.sample_count += 1;
@@ -489,6 +495,7 @@ impl NativeOnlyUnwinder {
         let native_unwinder = NativeUnwinder::new(pid, task, config)?;
         let capture = MacOSLiveCapture::new(task, native_config.capture_stack_size());
         let controller = ProcessController::new(pid, task);
+        let exit_watcher = chronon_process::state::try_new_exit_watcher(pid);
 
         Ok(Self {
             pid,
@@ -499,6 +506,7 @@ impl NativeOnlyUnwinder {
             skip_non_matching_threads: !matches!(mode, ProfilingMode::All),
             capture,
             controller,
+            exit_watcher,
             collect_stats,
             _task_port: task_port,
         })
@@ -540,15 +548,12 @@ impl NativeOnlyUnwinder {
         }
     }
 
-    fn drain_events(&mut self) {
-        if let Err(e) = self.controller.drain_events() {
-            tracing::trace!(
-                target: "chronon::mach::thread",
-                pid = self.pid,
-                error = %e,
-                "drain_events failed"
-            );
-        }
+    fn drain_events(&mut self) -> bool {
+        chronon_suspend::drain_and_confirm_exit(
+            &mut self.controller,
+            &mut self.exit_watcher,
+            self.pid,
+        )
     }
 
     /// Get thread_act_t values and their corresponding thread identifiers.
@@ -632,7 +637,12 @@ impl NativeOnlyUnwinder {
         F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
     {
         // Drain any pending events first
-        self.drain_events();
+        if self.drain_events() {
+            return Err(chronon::Error::ProcessNotFound(format!(
+                "process {} exited after tracked threads were exhausted",
+                self.pid
+            )));
+        }
         self.maybe_refresh_modules();
 
         self.sample_count += 1;

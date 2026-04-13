@@ -1,8 +1,95 @@
 //! macOS process-state inspection via Mach APIs and `proc_pidinfo`.
 
 use crate::{NativeThreadId, ProcessImageIdentity};
+use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
 
-use super::CpuState;
+use super::{CpuState, ProcessExitState};
+
+/// Buffer for non-blocking kqueue polling.
+const KEVENT_POLL_BUF_SIZE: usize = 4;
+
+pub(super) struct ProcessExitWatcher {
+    kqueue: Kqueue,
+    /// Inner latch: once we observe NOTE_EXIT, stay in Exited state even if
+    /// EV_CLEAR resets the kernel event. The outer wrapper in state/mod.rs
+    /// also latches, but this makes the inner watcher self-consistent.
+    exited: bool,
+}
+
+impl ProcessExitWatcher {
+    pub(super) fn try_new(pid: i32) -> crate::Result<Self> {
+        if pid <= 0 {
+            return Err(crate::Error::ProcessNotFound(format!("pid {pid}")));
+        }
+
+        let kqueue = Kqueue::new()
+            .map_err(|err| crate::Error::OsError(format!("kqueue() failed: {err}")))?;
+        let changes = [KEvent::new(
+            pid as usize,
+            EventFilter::EVFILT_PROC,
+            EventFlag::EV_ADD | EventFlag::EV_ENABLE | EventFlag::EV_CLEAR,
+            FilterFlag::NOTE_EXIT,
+            0,
+            0,
+        )];
+        let mut events = [];
+        kqueue.kevent(&changes, &mut events, None).map_err(|err| {
+            crate::Error::OsError(format!(
+                "kevent NOTE_EXIT registration for pid {pid} failed: {err}"
+            ))
+        })?;
+
+        Ok(Self {
+            kqueue,
+            exited: false,
+        })
+    }
+
+    pub(super) fn poll(&mut self) -> crate::Result<ProcessExitState> {
+        if self.exited {
+            return Ok(ProcessExitState::Exited);
+        }
+        let timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut events = [KEvent::new(
+            0,
+            EventFilter::EVFILT_USER,
+            EventFlag::empty(),
+            FilterFlag::empty(),
+            0,
+            0,
+        ); KEVENT_POLL_BUF_SIZE];
+        let count = match self.kqueue.kevent(&[], &mut events, Some(timeout)) {
+            Ok(count) => count,
+            Err(nix::errno::Errno::EINTR) => return Ok(ProcessExitState::RunningOrUnknown),
+            Err(err) => {
+                return Err(crate::Error::OsError(format!(
+                    "kevent NOTE_EXIT poll failed: {err}"
+                )));
+            }
+        };
+
+        if count == 0 {
+            return Ok(ProcessExitState::RunningOrUnknown);
+        }
+
+        for event in events.iter().take(count) {
+            if event
+                .filter()
+                .map_err(|err| crate::Error::OsError(format!("invalid kevent filter: {err}")))?
+                == EventFilter::EVFILT_PROC
+                && event.fflags().contains(FilterFlag::NOTE_EXIT)
+            {
+                self.exited = true;
+                return Ok(ProcessExitState::Exited);
+            }
+        }
+
+        Ok(ProcessExitState::RunningOrUnknown)
+    }
+}
 
 /// Check whether `pid` is alive by delegating to the Mach process backend.
 pub(super) fn process_exists(pid: i32) -> bool {

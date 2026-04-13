@@ -299,6 +299,17 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         }
     }
 
+    fn drain_controller_and_confirm_exit_hint(&mut self) -> Result<bool> {
+        let Some(controller) = self.process_controller.as_mut() else {
+            return Ok(false);
+        };
+        Ok(chronon_suspend::drain_and_confirm_exit(
+            controller,
+            &mut self.process_exit_watcher,
+            self.handle.pid(),
+        ))
+    }
+
     /// Collect stack traces from all Python threads.
     ///
     /// # Errors
@@ -308,15 +319,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             self.stats.total_samples += 1;
         });
 
-        #[cfg(target_os = "linux")]
-        if let Some(controller) = self.process_controller_mut() {
-            if let Err(e) = controller.drain_events() {
-                tracing::trace!(
-                    target: "chronon::ptrace::drain",
-                    error = %e,
-                    "drain_events failed during sampling"
-                );
-            }
+        if self.drain_controller_and_confirm_exit_hint()? {
+            let pid = self.handle.pid();
+            return Err(Error::ProcessNotFound(format!(
+                "process {pid} exited after tracked threads were exhausted"
+            )));
         }
 
         crate::debug_log!(
@@ -1068,15 +1075,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             self.stats.total_samples += 1;
         });
 
-        #[cfg(target_os = "linux")]
-        if let Some(controller) = self.process_controller_mut() {
-            if let Err(e) = controller.drain_events() {
-                tracing::trace!(
-                    target: "chronon::ptrace::drain",
-                    error = %e,
-                    "drain_events failed during sampling"
-                );
-            }
+        if self.drain_controller_and_confirm_exit_hint()? {
+            let pid = self.handle.pid();
+            return Err(Error::ProcessNotFound(format!(
+                "process {pid} exited after tracked threads were exhausted"
+            )));
         }
 
         self.maybe_refresh_native_modules();

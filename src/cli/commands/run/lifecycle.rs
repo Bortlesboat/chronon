@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chronon_process::state::{
-    process_exists, process_image_changed, process_image_identity, ProcessImageIdentity,
+    confirm_exit_immediate, poll_exit_watcher, process_exists, process_image_changed,
+    process_image_identity, try_new_exit_watcher, ProcessExitWatcher, ProcessImageIdentity,
 };
 use colored::Colorize;
 
@@ -199,9 +200,10 @@ pub(super) fn ensure_exception_detection_supported(
 ///
 /// Probes are throttled so that steady-state sampling does not turn into
 /// a process-existence syscall on every iteration.
-pub(super) struct ProcessWatch {
+pub(crate) struct ProcessWatch {
     pid: i32,
     allow_exec_transitions: bool,
+    exit_watcher: Option<ProcessExitWatcher>,
     last_exit_probe: Option<Instant>,
     last_exec_probe: Option<Instant>,
     initial_process_image: Option<ProcessImageIdentity>,
@@ -210,15 +212,23 @@ pub(super) struct ProcessWatch {
 
 impl ProcessWatch {
     /// Create a new watcher, capturing the process's current image identity.
-    pub(super) fn new(pid: i32, allow_exec_transitions: bool) -> Self {
+    pub(crate) fn new(pid: i32, allow_exec_transitions: bool) -> Self {
+        let exit_watcher = try_new_exit_watcher(pid);
+
         Self {
             pid,
             allow_exec_transitions,
+            exit_watcher,
             last_exit_probe: None,
             last_exec_probe: None,
             initial_process_image: process_image_identity(pid),
             logged_process_image_unavailable: false,
         }
+    }
+
+    /// Poll the best available authoritative process-exit watcher.
+    pub(crate) fn poll_authoritative_exit(&mut self) -> bool {
+        poll_exit_watcher(&mut self.exit_watcher, self.pid)
     }
 
     /// Check whether the process has `exec`'d since profiling started.
@@ -227,7 +237,7 @@ impl ProcessWatch {
     ///
     /// Returns an error message describing the image change if an exec
     /// transition is detected.
-    pub(super) fn check_exec_transition(&mut self) -> Result<(), String> {
+    pub(crate) fn check_exec_transition(&mut self) -> Result<(), String> {
         if !should_run_periodic_probe(&mut self.last_exec_probe, EXEC_TRANSITION_PROBE_INTERVAL) {
             return Ok(());
         }
@@ -290,10 +300,16 @@ impl ProcessWatch {
     ) -> bool {
         if let Err(error) = sample_result {
             let looks_like_exit = error_needs_exit_confirmation(error);
-            if looks_like_exit && self.confirm_process_exit() {
+            let confirmed_source = if looks_like_exit {
+                self.confirm_process_exit_immediate()
+            } else {
+                None
+            };
+            if let Some(source) = confirmed_source {
                 tracing::debug!(
                     target: "chronon::session",
-                    "sample_loop exit: confirmed process gone after sampler error (pid={}): {}",
+                    "sample_loop exit: confirmed process gone after sampler error via {} (pid={}): {}",
+                    source,
                     self.pid,
                     error
                 );
@@ -309,19 +325,24 @@ impl ProcessWatch {
                 tracing::trace!("sample_loop: sampling error (continuing): {}", error);
             }
             *error_count += 1;
-        } else if thread_count == 0 && self.confirm_process_exit() {
+        } else if let Some(source) = (thread_count == 0)
+            .then(|| self.confirm_process_exit_immediate())
+            .flatten()
+        {
             tracing::debug!(
                 target: "chronon::session",
-                "sample_loop exit: confirmed process gone after empty iteration (pid={})",
+                "sample_loop exit: confirmed process gone after empty iteration via {} (pid={})",
+                source,
                 self.pid
             );
             return true;
         }
 
-        if self.confirm_process_exit() {
+        if let Some(source) = self.confirm_process_exit_periodic() {
             tracing::debug!(
                 target: "chronon::session",
-                "sample_loop exit: periodic probe confirmed process gone (pid={})",
+                "sample_loop exit: periodic probe confirmed process gone via {} (pid={})",
+                source,
                 self.pid
             );
             return true;
@@ -330,9 +351,22 @@ impl ProcessWatch {
         false
     }
 
-    fn confirm_process_exit(&mut self) -> bool {
-        should_run_periodic_probe(&mut self.last_exit_probe, PROCESS_GONE_PROBE_INTERVAL)
+    pub(crate) fn confirm_process_exit_immediate(&mut self) -> Option<&'static str> {
+        confirm_exit_immediate(&mut self.exit_watcher, self.pid)
+    }
+
+    fn confirm_process_exit_periodic(&mut self) -> Option<&'static str> {
+        if self.poll_authoritative_exit() {
+            return Some("authoritative watcher");
+        }
+
+        if should_run_periodic_probe(&mut self.last_exit_probe, PROCESS_GONE_PROBE_INTERVAL)
             && !process_exists(self.pid)
+        {
+            Some("periodic process_exists fallback")
+        } else {
+            None
+        }
     }
 }
 
@@ -393,5 +427,108 @@ fn reap_child(child: &mut Child) {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProcessWatch;
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn immediate_exit_confirmation_detects_child_exit() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+
+        let mut watch = ProcessWatch::new(child.id() as i32, false);
+        assert!(!watch.poll_authoritative_exit());
+
+        child.kill().expect("kill child");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_exit = false;
+        while Instant::now() < deadline {
+            if watch.confirm_process_exit_immediate().is_some() {
+                saw_exit = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = child.wait();
+        assert!(saw_exit, "process watch should confirm child exit promptly");
+    }
+
+    #[test]
+    fn immediate_exit_confirmation_uses_process_exists_fallback_without_watcher() {
+        let mut watch = ProcessWatch::new(999_999_999, false);
+        assert_eq!(
+            watch.confirm_process_exit_immediate(),
+            Some("immediate process_exists fallback")
+        );
+    }
+
+    #[test]
+    fn periodic_exit_confirmation_uses_watcher_even_when_fallback_is_throttled() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+
+        let mut watch = ProcessWatch::new(child.id() as i32, false);
+        watch.last_exit_probe = Some(Instant::now());
+
+        child.kill().expect("kill child");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut source = None;
+        while Instant::now() < deadline {
+            source = watch.confirm_process_exit_periodic();
+            if source.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = child.wait();
+        assert_eq!(source, Some("authoritative watcher"));
+    }
+
+    #[test]
+    fn periodic_exit_confirmation_throttles_process_exists_fallback() {
+        let mut watch = ProcessWatch::new(999_999_999, false);
+        watch.exit_watcher = None;
+
+        assert_eq!(
+            watch.confirm_process_exit_periodic(),
+            Some("periodic process_exists fallback")
+        );
+        assert_eq!(
+            watch.confirm_process_exit_periodic(),
+            None,
+            "periodic fallback should respect the probe interval"
+        );
+
+        watch.last_exit_probe = Some(
+            Instant::now()
+                .checked_sub(super::PROCESS_GONE_PROBE_INTERVAL + Duration::from_millis(1))
+                .expect("construct elapsed instant"),
+        );
+        assert_eq!(
+            watch.confirm_process_exit_periodic(),
+            Some("periodic process_exists fallback")
+        );
     }
 }

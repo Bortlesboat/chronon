@@ -53,7 +53,7 @@
 //! }
 //!
 //! // 6. Detach from all threads. Also runs automatically on Drop.
-//! ctl.detach_all();
+//! ctl.try_detach_all()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -128,7 +128,10 @@
 pub mod spawn_tracing;
 pub mod suspension;
 
-pub use suspension::{ControllerEvent, EventKind, EventQueue};
+pub use suspension::drain_and_confirm_exit;
+pub use suspension::{
+    ControllerEvent, ControllerLivenessHint, DetachReport, EventKind, EventQueue,
+};
 pub use suspension::{PollResult, StopReason, ThreadId, ThreadResumed, ThreadStopped};
 
 #[cfg(target_os = "linux")]

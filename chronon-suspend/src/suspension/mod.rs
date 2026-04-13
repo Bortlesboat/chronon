@@ -108,6 +108,19 @@ impl ThreadResumed {
     }
 }
 
+/// Non-authoritative liveness information from a process controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControllerLivenessHint {
+    /// The controller does not currently know that all tracked threads are gone.
+    #[default]
+    AliveOrUnknown,
+    /// The controller currently tracks no threads.
+    ///
+    /// This only means all tracked threads are gone. It is not proof that the
+    /// OS process itself has exited.
+    TrackedThreadsGone,
+}
+
 /// Result of draining events from the process.
 #[derive(Debug, Default)]
 pub struct PollResult {
@@ -222,6 +235,53 @@ impl EventQueue {
     #[must_use]
     pub fn has_event(&self, kind_match: impl Fn(&EventKind) -> bool) -> bool {
         self.count_by_kind(kind_match) > 0
+    }
+}
+
+/// Drain controller events and, if all tracked threads are gone, run
+/// two-tier exit confirmation (authoritative watcher then `process_exists`
+/// fallback).
+///
+/// Returns `true` when the process is confirmed exited and the caller
+/// should stop sampling.
+pub fn drain_and_confirm_exit(
+    controller: &mut crate::ProcessController,
+    exit_watcher: &mut Option<chronon_process::state::ProcessExitWatcher>,
+    pid: i32,
+) -> bool {
+    let tracked_threads_gone = match controller.drain_events() {
+        Ok(_) => controller.liveness_hint() == ControllerLivenessHint::TrackedThreadsGone,
+        Err(error) => {
+            tracing::trace!(
+                target: "chronon::suspend::drain",
+                pid,
+                error = %error,
+                "drain_events failed"
+            );
+            false
+        }
+    };
+
+    if !tracked_threads_gone {
+        return false;
+    }
+
+    let confirmation_source = chronon_process::state::confirm_exit_immediate(exit_watcher, pid);
+    if let Some(source) = confirmation_source {
+        tracing::debug!(
+            target: "chronon::session",
+            pid,
+            "controller exhausted tracked threads and exit was confirmed via {}",
+            source
+        );
+        true
+    } else {
+        tracing::trace!(
+            target: "chronon::suspend::drain",
+            pid,
+            "controller exhausted tracked threads but process still appears alive; continuing"
+        );
+        false
     }
 }
 

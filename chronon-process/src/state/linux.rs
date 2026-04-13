@@ -8,13 +8,71 @@ use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use crate::{LinuxProcess, NativeThreadId, ProcessImageIdentity, ProcessMemory, RemoteAddress};
 
-use super::CpuState;
+use super::{CpuState, ProcessExitState};
 
 thread_local! {
     static THREAD_STAT_FILES: RefCell<HashMap<(i32, u64), File>> = RefCell::new(HashMap::new());
+}
+
+pub(super) struct ProcessExitWatcher {
+    pidfd: OwnedFd,
+}
+
+impl ProcessExitWatcher {
+    pub(super) fn try_new(pid: i32) -> crate::Result<Self> {
+        if pid <= 0 {
+            return Err(crate::Error::ProcessNotFound(format!("pid {pid}")));
+        }
+
+        // SAFETY: pidfd_open is a raw Linux syscall taking an integer pid and flags.
+        let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open as libc::c_long, pid, 0) };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ESRCH) => Err(crate::Error::ProcessNotFound(format!("pid {pid}"))),
+                Some(libc::EPERM) => Err(crate::Error::PermissionDenied(format!("pid {pid}"))),
+                _ => Err(crate::Error::OsError(format!(
+                    "pidfd_open(pid={pid}) failed: {err}"
+                ))),
+            };
+        }
+
+        Ok(Self {
+            // SAFETY: raw_fd came from pidfd_open and is now uniquely owned here.
+            pidfd: unsafe { OwnedFd::from_raw_fd(raw_fd as i32) },
+        })
+    }
+
+    pub(super) fn poll(&mut self) -> crate::Result<ProcessExitState> {
+        let mut fds = libc::pollfd {
+            fd: self.pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+
+        // SAFETY: `fds` points to valid storage for a single pollfd entry.
+        let rc = unsafe { libc::poll(&mut fds, 1, 0) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                return Ok(ProcessExitState::RunningOrUnknown);
+            }
+            return Err(crate::Error::OsError(format!(
+                "poll(pidfd={}) failed: {err}",
+                self.pidfd.as_raw_fd()
+            )));
+        }
+
+        if rc > 0 && (fds.revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+            return Ok(ProcessExitState::Exited);
+        }
+
+        Ok(ProcessExitState::RunningOrUnknown)
+    }
 }
 
 /// Check whether `pid` is alive by inspecting `/proc/<pid>/task`.
@@ -255,6 +313,72 @@ fn find_auxv_entry(auxv: &[u8], word_size: usize, target_type: u64) -> Option<u6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pidfd_watcher_reports_child_exit() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+
+        let pid = child.id() as i32;
+        let mut watcher = ProcessExitWatcher::try_new(pid).expect("create pidfd watcher");
+        assert_eq!(
+            watcher.poll().expect("poll live child"),
+            ProcessExitState::RunningOrUnknown
+        );
+
+        child.kill().expect("kill child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_exit = false;
+        while Instant::now() < deadline {
+            if watcher.poll().expect("poll exiting child") == ProcessExitState::Exited {
+                saw_exit = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.wait();
+        assert!(saw_exit, "pidfd watcher should observe child exit");
+    }
+
+    #[test]
+    fn pidfd_watcher_stays_exited_after_reap() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+
+        let pid = child.id() as i32;
+        let mut watcher = ProcessExitWatcher::try_new(pid).expect("create pidfd watcher");
+
+        child.kill().expect("kill child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if watcher.poll().expect("poll exiting child") == ProcessExitState::Exited {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = child.wait();
+        assert_eq!(
+            watcher.poll().expect("poll reaped child"),
+            ProcessExitState::Exited,
+            "pidfd watcher should remain in exited state after the child is reaped"
+        );
+    }
 
     #[test]
     fn parse_thread_cpu_state_detects_linux_states() {

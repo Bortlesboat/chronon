@@ -355,11 +355,32 @@ pub(super) fn sample_loop(
             }
         }
 
+        let mut check_exit = |tag: &str| -> bool {
+            if process_watch.poll_authoritative_exit() {
+                tracing::debug!(
+                    target: "chronon::session",
+                    "sample_loop exit [{tag}]: authoritative watcher confirmed process gone (pid={})",
+                    unwinder.pid()
+                );
+                true
+            } else {
+                false
+            }
+        };
+
+        if check_exit("pre-sleep") {
+            break;
+        }
+
         if let (Some(interval), Some(deadline)) = (ctx.timing.sample_interval, next_sample_deadline)
         {
             wait_until_deadline(deadline);
             next_sample_deadline =
                 Some(advance_sample_deadline(deadline, Instant::now(), interval));
+
+            if check_exit("post-sleep") {
+                break;
+            }
         }
 
         process_watch.check_exec_transition()?;

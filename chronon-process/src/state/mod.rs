@@ -25,6 +25,58 @@ pub enum CpuState {
     Unknown,
 }
 
+/// Current process liveness as observed by an authoritative platform watcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessExitState {
+    /// The watcher has not observed process exit, or cannot currently tell.
+    RunningOrUnknown,
+    /// The watcher has authoritatively observed process exit.
+    Exited,
+}
+
+/// Best-effort platform process-exit watcher.
+///
+/// This is backed by `pidfd` on Linux and `kqueue` `NOTE_EXIT` on macOS.
+/// Construction or polling may fail; callers should fall back to
+/// [`process_exists`] when that happens. Once exit has been observed, the
+/// watcher latches that state and future polls continue to return
+/// [`ProcessExitState::Exited`].
+pub struct ProcessExitWatcher {
+    inner: platform::ProcessExitWatcher,
+    exited: bool,
+}
+
+impl ProcessExitWatcher {
+    /// Create a watcher for the given live process ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the platform watcher cannot be created.
+    pub fn try_new(pid: i32) -> Result<Self> {
+        platform::ProcessExitWatcher::try_new(pid).map(|inner| Self {
+            inner,
+            exited: false,
+        })
+    }
+
+    /// Poll the watcher without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the watcher backend fails and should be discarded.
+    pub fn poll(&mut self) -> Result<ProcessExitState> {
+        if self.exited {
+            return Ok(ProcessExitState::Exited);
+        }
+
+        let state = self.inner.poll()?;
+        if state == ProcessExitState::Exited {
+            self.exited = true;
+        }
+        Ok(state)
+    }
+}
+
 /// Snapshot of a process's on-disk executable and a marker that changes across
 /// `exec` calls, used to detect when a target process replaces its image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +117,69 @@ impl fmt::Display for ProcessImageIdentity {
             Some(marker) => write!(f, "{} @ 0x{marker:x}", self.executable_path),
             None => f.write_str(&self.executable_path),
         }
+    }
+}
+
+/// Try to create a [`ProcessExitWatcher`], logging on failure.
+///
+/// Returns `None` if the platform watcher cannot be created (the caller
+/// should fall back to [`process_exists`] polling).
+#[must_use]
+pub fn try_new_exit_watcher(pid: i32) -> Option<ProcessExitWatcher> {
+    match ProcessExitWatcher::try_new(pid) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            tracing::debug!(
+                pid,
+                error = %error,
+                "authoritative process-exit watcher unavailable; falling back to direct liveness checks"
+            );
+            None
+        }
+    }
+}
+
+/// Poll an optional exit watcher, returning `true` if the process has exited.
+///
+/// On error the watcher is dropped (set to `None`) so callers fall back to
+/// [`process_exists`] polling on subsequent calls.
+#[must_use]
+pub fn poll_exit_watcher(watcher: &mut Option<ProcessExitWatcher>, pid: i32) -> bool {
+    let Some(w) = watcher.as_mut() else {
+        return false;
+    };
+
+    match w.poll() {
+        Ok(ProcessExitState::Exited) => true,
+        Ok(ProcessExitState::RunningOrUnknown) => false,
+        Err(error) => {
+            tracing::debug!(
+                pid,
+                error = %error,
+                "authoritative process-exit watcher failed; falling back to direct liveness checks"
+            );
+            *watcher = None;
+            false
+        }
+    }
+}
+
+/// Two-tier exit confirmation: authoritative watcher first, then
+/// [`process_exists`] fallback.
+///
+/// Returns the human-readable source of the confirmation (e.g.
+/// `"authoritative watcher"`), or `None` if the process still appears alive.
+#[must_use]
+pub fn confirm_exit_immediate(
+    watcher: &mut Option<ProcessExitWatcher>,
+    pid: i32,
+) -> Option<&'static str> {
+    if poll_exit_watcher(watcher, pid) {
+        Some("authoritative watcher")
+    } else if pid > 0 && !process_exists(pid) {
+        Some("immediate process_exists fallback")
+    } else {
+        None
     }
 }
 

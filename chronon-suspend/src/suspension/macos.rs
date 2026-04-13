@@ -19,7 +19,10 @@ use std::collections::BTreeSet;
 use std::mem;
 use tracing::{debug, trace};
 
-use super::{EventKind, EventQueue, PollResult, StopReason, ThreadResumed, ThreadStopped};
+use super::{
+    ControllerLivenessHint, DetachReport, EventKind, EventQueue, PollResult, StopReason,
+    ThreadResumed, ThreadStopped,
+};
 
 extern "C" {
     fn mach_port_deallocate(task: mach_port_t, name: mach_port_t) -> i32;
@@ -92,9 +95,22 @@ impl ProcessController {
         self.threads.len()
     }
 
+    /// Returns `true` when the controller currently tracks no threads.
+    ///
+    /// This reflects only controller-owned thread state and is not
+    /// authoritative proof that the OS process has exited.
     #[must_use]
     pub fn is_process_dead(&self) -> bool {
         self.threads.is_empty()
+    }
+
+    #[must_use]
+    pub fn liveness_hint(&self) -> ControllerLivenessHint {
+        if self.threads.is_empty() {
+            ControllerLivenessHint::TrackedThreadsGone
+        } else {
+            ControllerLivenessHint::AliveOrUnknown
+        }
     }
 
     #[must_use]
@@ -245,14 +261,28 @@ impl ProcessController {
         new_count
     }
 
-    pub fn detach_all(&mut self) {
+    pub fn try_detach_all(&mut self) -> Result<DetachReport> {
+        let mut report = DetachReport::default();
         for (&tid, info) in &self.threads {
             trace!(target: "chronon::mach::thread", tid, "detaching thread");
             self.record_event(Some(tid), EventKind::ThreadDetached);
             unsafe { mach_port_deallocate(mach_task_self(), info.port) };
+            report.detached_threads += 1;
         }
 
         self.threads.clear();
+        Ok(report)
+    }
+
+    pub fn detach_all(&mut self) {
+        if let Err(error) = self.try_detach_all() {
+            debug!(
+                target: "chronon::mach::thread",
+                pid = self.pid,
+                error = %error,
+                "best-effort detach failed"
+            );
+        }
     }
 }
 

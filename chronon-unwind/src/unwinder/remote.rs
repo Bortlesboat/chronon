@@ -113,6 +113,9 @@ pub struct RemoteUnwinder<
     /// Process controller for seize-once thread management
     pub(crate) process_controller: Option<chronon_suspend::ProcessController>,
 
+    /// Best-effort authoritative process-exit watcher for live targets.
+    pub(crate) process_exit_watcher: Option<chronon_process::state::ProcessExitWatcher>,
+
     /// `r_debug` reader for library change detection (Linux only)
     #[cfg(all(
         target_os = "linux",
@@ -209,6 +212,7 @@ impl UnwinderBuilder {
             },
             native_sample_count: 0,
             process_controller: None,
+            process_exit_watcher: None,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -258,6 +262,7 @@ impl UnwinderBuilder {
             hybrid_buf: Vec::with_capacity(128),
             native_sample_count: 0,
             process_controller: None,
+            process_exit_watcher: None,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -570,6 +575,8 @@ impl CoreFileUnwinder {
             native_sample_count: 0,
             #[cfg(target_os = "linux")]
             process_controller: None,
+            #[cfg(target_os = "linux")]
+            process_exit_watcher: None,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -632,6 +639,8 @@ impl CoreFileUnwinder {
             native_sample_count: self.native_sample_count,
             #[cfg(target_os = "linux")]
             process_controller: self.process_controller,
+            #[cfg(target_os = "linux")]
+            process_exit_watcher: self.process_exit_watcher,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -893,6 +902,8 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             }
         }
 
+        self.process_exit_watcher = chronon_process::state::try_new_exit_watcher(pid);
+
         self.process_controller = Some(controller);
         tracing::debug!(
             target: "chronon::ptrace::attach",
@@ -920,6 +931,8 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         let mut controller = chronon_suspend::ProcessController::new(pid, task);
 
         controller.seize_all_threads()?;
+
+        self.process_exit_watcher = chronon_process::state::try_new_exit_watcher(pid);
 
         self.process_controller = Some(controller);
         tracing::debug!(
@@ -1024,6 +1037,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             hybrid_buf: self.hybrid_buf,
             native_sample_count: self.native_sample_count,
             process_controller: self.process_controller,
+            process_exit_watcher: self.process_exit_watcher,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -1104,6 +1118,7 @@ impl<P: ProcessMemory, C: ThreadCapture> RemoteUnwinder<P, C, Uninitialized, Nat
             hybrid_buf: Vec::new(),
             native_sample_count: 0,
             process_controller: None,
+            process_exit_watcher: None,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")

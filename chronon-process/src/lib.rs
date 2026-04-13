@@ -131,7 +131,10 @@ pub mod types;
 
 pub use capture::{CapturedState, StackAccess, ThreadCapture};
 pub use process::{attach, MockProcess, Process, ProcessMemory};
-pub use state::{CpuState, ProcessImageIdentity};
+pub use state::{
+    confirm_exit_immediate, poll_exit_watcher, try_new_exit_watcher, CpuState, ProcessExitState,
+    ProcessExitWatcher, ProcessImageIdentity,
+};
 pub use types::address::{AddressDiff, NativeThreadId, RemoteAddress, StructOffset};
 pub use types::error::{Error, ErrorContext, Result};
 pub use types::registers::{Aarch64Regs, CapturedRegs, X86_64Regs};
