@@ -196,14 +196,35 @@ fn set_if_present(slot: &mut Option<String>, value: String) {
     }
 }
 
+fn write_best_effort<W: Write>(out: &mut W, args: fmt::Arguments<'_>) {
+    let _ = out.write_fmt(args);
+}
+
+fn write_best_effort_line<W: Write>(out: &mut W, args: fmt::Arguments<'_>) {
+    write_best_effort(out, args);
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
 fn emit_diagnostic(message: &CliDiagnostic) {
     let _ = std::io::stdout().flush();
     let mut rendered = String::new();
     report_handler()
         .render_report(&mut rendered, message)
         .expect("rendering diagnostic should succeed");
-    eprint!("{}", rendered.trim_end());
-    eprintln!();
+    let mut stderr = std::io::stderr().lock();
+    write_best_effort_line(&mut stderr, format_args!("{}", rendered.trim_end()));
+}
+
+pub fn write_status_line(args: fmt::Arguments<'_>) {
+    let mut stderr = std::io::stderr().lock();
+    write_best_effort_line(&mut stderr, args);
+}
+
+pub fn write_status(args: fmt::Arguments<'_>) {
+    let mut stderr = std::io::stderr().lock();
+    write_best_effort(&mut stderr, args);
+    let _ = stderr.flush();
 }
 
 pub fn fatal_with(message: CliDiagnostic) -> ! {

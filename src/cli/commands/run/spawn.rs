@@ -14,7 +14,9 @@ use colored::Colorize;
 
 #[cfg(not(feature = "native"))]
 use crate::cli::output::native_feature_required_diagnostic;
-use crate::cli::output::{fatal_with, symbols, target_error_diagnostic, CliDiagnostic};
+use crate::cli::output::{
+    fatal_with, symbols, target_error_diagnostic, write_status_line, CliDiagnostic,
+};
 #[cfg(feature = "native")]
 use crate::cli::unwinder::AnyUnwinder;
 use crate::cli::unwinder::{InitializedAnyUnwinder, UninitUnwinder};
@@ -25,11 +27,8 @@ use super::config::{
 };
 #[cfg(feature = "native")]
 use super::lifecycle::check_early_exit;
-use super::lifecycle::{
-    ensure_exception_detection_supported, kill_child, shutdown_profiled_child,
-    start_subprocess_tracker,
-};
-use super::session::{run_profiling_loop, ProfilingSession};
+use super::lifecycle::{ensure_exception_detection_supported, kill_child, shutdown_profiled_child};
+use super::session::{run_profiling_session, ProfilingSession};
 use super::startup;
 use super::RunConfig;
 
@@ -95,23 +94,17 @@ pub(super) fn run_spawn(
     let request = SpawnRequest::new(command, config);
     let mut target = bootstrap_spawn_target(&request, target_rate, config);
 
-    println!(
+    write_status_line(format_args!(
         "{} {}",
         symbols::BULLET.green(),
         "Profiling (Ctrl-C to stop)...".green().bold()
-    );
+    ));
 
-    let tracker_handle = if config.subprocesses {
-        start_subprocess_tracker(target.pid, running.clone(), config)
-    } else {
-        None
-    };
     let session = ProfilingSession::new(target.pid, target_rate, running, config);
-    let result = run_profiling_loop(&mut target.unwinder, &session);
+    let result = run_profiling_session(&mut target.unwinder, &session);
 
     drop(target.unwinder);
     shutdown_profiled_child(&mut target.child);
-    drop(tracker_handle);
 
     if let Err(err) = result {
         fatal_with(err);
@@ -136,11 +129,11 @@ fn bootstrap_spawn_target(
         "spawn profiling requested"
     );
 
-    println!(
+    write_status_line(format_args!(
         "{} Running: {}",
         symbols::BULLET.cyan(),
         request.display_cmd().yellow().bold()
-    );
+    ));
 
     let mut cmd = Command::new(&request.executable);
     cmd.args(&request.args)
@@ -170,11 +163,11 @@ fn bootstrap_spawn_target(
         "spawned target process"
     );
 
-    println!(
+    write_status_line(format_args!(
         "{} Attaching to process {}...",
         symbols::BULLET.cyan(),
         pid.to_string().yellow().bold()
-    );
+    ));
 
     let mode = get_profiling_mode(&config.format, &config.opts);
     let unwinder_config = create_unwinder_config(mode, &config.opts);
@@ -232,25 +225,24 @@ fn bootstrap_spawn_target(
             unwinder_config,
             startup_timeout,
         );
-        if request.use_traced_startup {
+        let startup_result = if request.use_traced_startup {
             tracing::debug!(
                 target: "chronon::startup::spawn",
                 pid,
                 "handoff to traced spawn startup sequence"
             );
-            startup::run_spawn_startup(&mut child, startup_context).unwrap_or_else(|err| {
-                fatal_with(err.into_diagnostic(&request.display_cmd(), &request.executable))
-            })
+            startup::run_spawn_startup(&mut child, startup_context)
         } else {
             tracing::debug!(
                 target: "chronon::startup::spawn",
                 pid,
                 "handoff to untraced spawn startup sequence"
             );
-            startup::run_untraced_spawn_startup(&mut child, startup_context).unwrap_or_else(|err| {
-                fatal_with(err.into_diagnostic(&request.display_cmd(), &request.executable))
-            })
-        }
+            startup::run_untraced_spawn_startup(&mut child, startup_context)
+        };
+        startup_result.unwrap_or_else(|err| {
+            fatal_with(err.into_diagnostic(&request.display_cmd(), &request.executable))
+        })
     };
     tracing::debug!(
         target: "chronon::startup::spawn",
@@ -268,27 +260,23 @@ fn bootstrap_spawn_target(
             );
             unwinder
         }
-        Err(err) => match child.try_wait() {
-            Ok(Some(status)) => {
-                kill_child(&mut child);
-                fatal_with(
+        Err(err) => {
+            let diagnostic = match child.try_wait() {
+                Ok(Some(status)) => {
                     CliDiagnostic::error("The spawned process exited before profiling could start.")
                         .cause(format!("The process exited with status {status}."))
-                        .fix("Run a longer-lived command, or attach to an already-running process with `--pid`."),
-                );
-            }
-            _ => {
-                kill_child(&mut child);
-                fatal_with(
-                    target_error_diagnostic(
-                        format!(
-                            "Chronon attached to process {pid}, but profiling could not be initialized."
-                        ),
-                        &err,
+                        .fix("Run a longer-lived command, or attach to an already-running process with `--pid`.")
+                }
+                _ => target_error_diagnostic(
+                    format!(
+                        "Chronon attached to process {pid}, but profiling could not be initialized."
                     ),
-                );
-            }
-        },
+                    &err,
+                ),
+            };
+            kill_child(&mut child);
+            fatal_with(diagnostic);
+        }
     };
 
     if let Err(err) = ensure_exception_detection_supported(&config.opts.capture.mode, &unwinder) {

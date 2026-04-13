@@ -4,7 +4,23 @@ use colored::{Color, Colorize};
 
 use chronon::stats::ErrorStatsFormatter;
 
+use super::output::{write_status, write_status_line};
 use super::unwinder::{InitUnwinder, InitializedAnyUnwinder};
+
+macro_rules! statusln {
+    () => {
+        write_status_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        write_status_line(format_args!($($arg)*))
+    };
+}
+
+macro_rules! statusprint {
+    ($($arg:tt)*) => {
+        write_status(format_args!($($arg)*))
+    };
+}
 
 const STATS_HEADER_WIDTH: usize = 60;
 const SUCCESS_RATE_HIGH_THRESHOLD: f64 = 95.0;
@@ -286,13 +302,13 @@ impl SamplingStatsSummary {
 
 fn print_section_header(title: &str, color: Color) {
     let separator = "=".repeat(STATS_HEADER_WIDTH + 1);
-    println!("\n{}", separator.color(color).bold());
-    println!("{}", title.color(color).bold());
-    println!("{}", separator.color(color).bold());
+    statusln!("\n{}", separator.color(color).bold());
+    statusln!("{}", title.color(color).bold());
+    statusln!("{}", separator.color(color).bold());
 }
 
 fn print_stat(label: &str, value: &str, color: Color) {
-    println!("  {} {}", label.cyan(), value.color(color));
+    statusln!("  {} {}", label.cyan(), value.color(color));
 }
 
 fn percentage_bar_color(pct: f64) -> Color {
@@ -326,7 +342,7 @@ fn print_phase_breakdown_stat(
     let label_text = format!("{label}:");
     let detail_text = format!("{secs:.3} seconds ({pct:.1}% of work)");
 
-    print!(
+    statusprint!(
         "  {} {} {}",
         "\u{25cf}".cyan(),
         format!("{label_text:<label_width$}").cyan(),
@@ -335,18 +351,18 @@ fn print_phase_breakdown_stat(
 
     for c in bar.chars() {
         if c == '\u{2588}' {
-            print!("{}", format!("{c}").color(pct_color));
+            statusprint!("{}", format!("{c}").color(pct_color));
         } else {
-            print!("{}", format!("{c}").bright_black());
+            statusprint!("{}", format!("{c}").bright_black());
         }
     }
-    println!();
+    statusln!();
 }
 
 pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     print_section_header(stats.title, Color::Green);
 
-    println!("\n{}", "Basic Statistics:".cyan().bold());
+    statusln!("\n{}", "Basic Statistics:".cyan().bold());
     print_stat(
         "Wall time:",
         &format!("{:.3} seconds", stats.wall_time_secs),
@@ -372,7 +388,7 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     }
 
     let success_rate = stats.success_rate();
-    println!(
+    statusln!(
         "  {} {}",
         "Success rate:".cyan(),
         format!("{success_rate:.2}%")
@@ -392,7 +408,7 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
         Color::Red
     };
 
-    println!("\n{}", "Performance Metrics:".cyan().bold());
+    statusln!("\n{}", "Performance Metrics:".cyan().bold());
     print_stat(
         "Average call time:",
         &format!("{average_call_time_us:.2} \u{b5}s"),
@@ -431,7 +447,7 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
             Color::Yellow,
         );
 
-        println!("\n{}", "Profiler Work Breakdown:".cyan().bold());
+        statusln!("\n{}", "Profiler Work Breakdown:".cyan().bold());
         let phase_rows = stats
             .impact
             .phase_timing
@@ -459,7 +475,7 @@ pub(crate) fn print_unwinder_stats_summary(unwinder: &InitializedAnyUnwinder) {
 
     print_section_header("Unwinder Statistics", Color::Cyan);
 
-    println!("\n{}", "Frame Cache:".bold());
+    statusln!("\n{}", "Frame Cache:".bold());
     print_stat(
         "Total samples:",
         &format!("{}", stats.total_samples),
@@ -484,12 +500,12 @@ pub(crate) fn print_unwinder_stats_summary(unwinder: &InitializedAnyUnwinder) {
         print_stat("Cache misses:", &format!("{}", fc_stats.misses), Color::Red);
         print_stat("Hit rate:", &format!("{hit_rate:.1}%"), Color::Green);
     } else {
-        println!("  {} disabled", "Cache:".cyan());
+        statusln!("  {} disabled", "Cache:".cyan());
     }
 
-    println!("\n{}", "Memory:".bold());
+    statusln!("\n{}", "Memory:".bold());
     let bytes_mb = stats.memory_bytes_read as f64 / (1024.0 * 1024.0);
-    println!(
+    statusln!(
         "  {} {} ({})",
         "Read operations:".cyan(),
         format!("{}", stats.memory_reads).magenta(),
@@ -517,7 +533,7 @@ fn print_stats_line(line: &str) {
         .replace("Failed:", "Failed samples:")
         .replace("No sample errors", "No failed samples");
     if line.starts_with("Overview:") || (line.ends_with(':') && !line.contains('\u{25cf}')) {
-        println!("{}", line.bold());
+        statusln!("{}", line.bold());
     } else if line.contains('\u{25cf}') {
         print_error_entry(&line);
     } else if line.contains("Total samples:")
@@ -526,9 +542,9 @@ fn print_stats_line(line: &str) {
     {
         print_overview_line(&line);
     } else if line.contains("No failed samples") {
-        println!("  {}", line.trim().green());
+        statusln!("  {}", line.trim().green());
     } else {
-        println!("{line}");
+        statusln!("{line}");
     }
 }
 
@@ -549,9 +565,9 @@ fn print_overview_line(line: &str) {
             Color::Magenta
         };
 
-        println!("  {} {}", format!("{label}:").cyan(), value.color(color));
+        statusln!("  {} {}", format!("{label}:").cyan(), value.color(color));
     } else {
-        println!("{line}");
+        statusln!("{line}");
     }
 }
 
@@ -579,18 +595,18 @@ fn print_error_entry(line: &str) {
             .unwrap_or(after_bullet.len());
         let (text_part, bar_part) = after_bullet.split_at(bar_start);
 
-        print!("  {} {}", "\u{25cf}".cyan(), text_part.trim().cyan());
+        statusprint!("  {} {}", "\u{25cf}".cyan(), text_part.trim().cyan());
 
         for c in bar_part.chars() {
             if c == '\u{2588}' {
-                print!("{}", format!("{c}").color(pct_color));
+                statusprint!("{}", format!("{c}").color(pct_color));
             } else {
-                print!("{}", format!("{c}").bright_black());
+                statusprint!("{}", format!("{c}").bright_black());
             }
         }
-        println!();
+        statusln!();
     } else {
-        println!("{line}");
+        statusln!("{line}");
     }
 }
 
