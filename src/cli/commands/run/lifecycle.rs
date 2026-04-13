@@ -94,6 +94,7 @@ pub(super) fn start_subprocess_tracker(
         capture: config.opts.capture,
         binary_compression: config.opts.binary_compression,
         gecko_skip_idle: config.opts.gecko_skip_idle,
+        quiet: config.quiet,
         poll_interval_ms: config.poll_interval_ms,
         startup_timeout_ms: config.startup_timeout_ms,
     };

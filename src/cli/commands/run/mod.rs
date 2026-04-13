@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
+use crate::cli::output::{fatal_with, init_ui_verbosity, warn_with, CliDiagnostic, UiVerbosity};
 use crate::cli::{OutputFormat, ProfileMode};
 
 mod attach;
@@ -27,6 +27,12 @@ pub use startup::DEFAULT_STARTUP_TIMEOUT_MS;
 /// [`attach::run_attach`] (when `--pid` is given) or [`spawn::run_spawn`]
 /// (when a command is given).
 pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
+    init_ui_verbosity(if config.quiet {
+        UiVerbosity::Quiet
+    } else {
+        UiVerbosity::Normal
+    });
+
     if matches!(config.format, OutputFormat::Gecko)
         && !matches!(config.opts.capture.mode, ProfileMode::Wall)
     {

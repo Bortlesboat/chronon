@@ -4,6 +4,7 @@
 //! instance for each one.  Uses the library's [`ChildProcessMonitor`] for
 //! polling and [`discover_children`] for platform-specific enumeration.
 
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -150,6 +151,8 @@ pub struct SubprocessConfig {
     pub binary_compression: bool,
     /// Skip idle threads in Gecko output.
     pub gecko_skip_idle: bool,
+    /// Suppress status/progress output in spawned child profilers.
+    pub quiet: bool,
     /// Polling interval for subprocess discovery in milliseconds.
     pub poll_interval_ms: u64,
     /// Startup attach/probe timeout in milliseconds.
@@ -357,6 +360,45 @@ fn finalize_pending_python(
 }
 
 /// Spawn a `chronon run --pid <child_pid> --subprocesses …` process.
+fn build_profiler_command(
+    chronon_exe: &Path,
+    child_pid: i32,
+    output: &str,
+    config: &SubprocessConfig,
+) -> Command {
+    let mut cmd = Command::new(chronon_exe);
+    cmd.arg("run")
+        .arg("--pid")
+        .arg(child_pid.to_string())
+        .arg("--output")
+        .arg(output)
+        .arg("--format")
+        .arg(config.format.cli_name())
+        .arg("--rate")
+        .arg(&config.rate)
+        .arg("--subprocesses")
+        .arg("--poll-interval")
+        .arg(config.poll_interval_ms.to_string())
+        .arg("--startup-timeout")
+        .arg(config.startup_timeout_ms.to_string());
+
+    config.capture.append_run_flags(&mut cmd);
+
+    if config.binary_compression {
+        cmd.arg("--binary-compression").arg("true");
+    }
+    if config.gecko_skip_idle {
+        cmd.arg("--gecko-skip-idle");
+    }
+    if config.quiet {
+        cmd.arg("--quiet");
+    }
+
+    cmd.env(INTERNAL_SUBPROCESS_PROFILER_ENV, "1");
+    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    cmd
+}
+
 fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Result<Child, String> {
     let output = children::subprocess_output_path(&config.output, child_pid);
     tracing::debug!(
@@ -384,33 +426,7 @@ fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Result<Child, St
         }
     };
 
-    let mut cmd = Command::new(chronon_exe);
-    cmd.arg("run")
-        .arg("--pid")
-        .arg(child_pid.to_string())
-        .arg("--output")
-        .arg(&output)
-        .arg("--format")
-        .arg(config.format.cli_name())
-        .arg("--rate")
-        .arg(&config.rate)
-        .arg("--subprocesses")
-        .arg("--poll-interval")
-        .arg(config.poll_interval_ms.to_string())
-        .arg("--startup-timeout")
-        .arg(config.startup_timeout_ms.to_string());
-
-    config.capture.append_run_flags(&mut cmd);
-
-    if config.binary_compression {
-        cmd.arg("--binary-compression").arg("true");
-    }
-    if config.gecko_skip_idle {
-        cmd.arg("--gecko-skip-idle");
-    }
-
-    cmd.env(INTERNAL_SUBPROCESS_PROFILER_ENV, "1");
-    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    let mut cmd = build_profiler_command(&chronon_exe, child_pid, &output, config);
     tracing::debug!(
         target: "chronon::subprocess",
         child_pid,
@@ -772,6 +788,7 @@ mod tests {
             capture: CaptureOptions::default(),
             binary_compression: false,
             gecko_skip_idle: false,
+            quiet: false,
             poll_interval_ms: 100,
             startup_timeout_ms: 500,
         };
@@ -794,6 +811,7 @@ mod tests {
             },
             binary_compression: true,
             gecko_skip_idle: false,
+            quiet: false,
             poll_interval_ms: 100,
             startup_timeout_ms: 500,
         };
@@ -818,5 +836,29 @@ mod tests {
             format_subprocess_summary(summary),
             "Subprocess summary: 24 discovered, 21 attached, 3 exited before attach"
         );
+    }
+
+    #[test]
+    fn profiler_command_inherits_quiet_mode() {
+        let config = SubprocessConfig {
+            output: "profile.svg".to_string(),
+            format: OutputFormat::Flamegraph,
+            rate: "150".to_string(),
+            capture: CaptureOptions::default(),
+            binary_compression: false,
+            gecko_skip_idle: false,
+            quiet: true,
+            poll_interval_ms: 100,
+            startup_timeout_ms: 500,
+        };
+
+        let cmd =
+            build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile.4242.svg", &config);
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(args.iter().any(|arg| arg == "--quiet"));
     }
 }

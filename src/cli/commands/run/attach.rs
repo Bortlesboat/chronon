@@ -33,7 +33,9 @@ use chronon::ProfilingMode;
 
 use super::config::{create_unwinder_config, ensure_native_only_mode_valid, get_profiling_mode};
 use super::lifecycle::ensure_exception_detection_supported;
-use super::session::{print_profiling_banner, run_profiling_session, ProfilingSession};
+use super::session::{
+    print_profiling_banner, run_profiling_session, write_quiet_run_success, ProfilingSession,
+};
 use super::startup;
 use super::RunConfig;
 
@@ -291,6 +293,7 @@ fn run_attached_session(
     if let Err(err) = run_profiling_session(unwinder, &session) {
         fatal_with(err);
     }
+    write_quiet_run_success(&config.output);
 }
 
 #[cfg(feature = "native")]

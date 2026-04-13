@@ -14,8 +14,9 @@ use chronon_formats::collectors::Collector;
 
 use crate::cli::collector_factory;
 use crate::cli::output::{
-    fatal_with, internal_subprocess_profiler_active, output_write_error_diagnostic, symbols,
-    warn_with, write_status_line, CliDiagnostic,
+    current_ui_verbosity, fatal_with, internal_subprocess_profiler_active,
+    output_write_error_diagnostic, symbols, warn_with, write_status_line, write_summary_line,
+    CliDiagnostic, UiVerbosity,
 };
 use crate::cli::stats_output::{
     print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
@@ -104,6 +105,18 @@ pub(super) fn run_profiling_session(
     let result = run_profiling_loop(unwinder, session);
     drop(tracker_handle);
     result
+}
+
+pub(super) fn write_quiet_run_success(output: &str) {
+    if internal_subprocess_profiler_active() || current_ui_verbosity() != UiVerbosity::Quiet {
+        return;
+    }
+
+    write_summary_line(format_args!(
+        "{} Wrote profile to {}",
+        symbols::BULLET.green(),
+        output.cyan().bold()
+    ));
 }
 
 /// Build a collector, run the sampling loop, finalize output, and optionally

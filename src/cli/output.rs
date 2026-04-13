@@ -233,10 +233,16 @@ fn write_best_effort_line<W: Write>(out: &mut W, args: fmt::Arguments<'_>) {
 }
 
 static PROGRESS_LINE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static UI_VERBOSITY: OnceLock<UiVerbosity> = OnceLock::new();
 
 #[must_use]
 pub fn current_ui_verbosity() -> UiVerbosity {
-    UiVerbosity::Normal
+    *UI_VERBOSITY.get_or_init(|| UiVerbosity::Normal)
+}
+
+pub fn init_ui_verbosity(verbosity: UiVerbosity) {
+    let _ = UI_VERBOSITY.set(verbosity);
+    debug_assert_eq!(current_ui_verbosity(), verbosity);
 }
 
 #[must_use]

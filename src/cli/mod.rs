@@ -237,6 +237,10 @@ pub(crate) struct RunArgs {
     #[arg(long, help_heading = "Advanced")]
     show_stats: bool,
 
+    /// Suppress progress and status output; keep warnings/errors and the final summary
+    #[arg(short = 'q', long, help_heading = "Advanced")]
+    quiet: bool,
+
     /// Track subprocesses recursively (one output per child).
     ///
     /// By default only Python children are tracked; combine with
@@ -816,14 +820,16 @@ impl RunArgs {
         let output = self
             .output
             .unwrap_or_else(|| self.format.default_filename().to_string());
-        let capture = CaptureOptions::for_run(self.mode, self.capture, self.show_stats);
+        let show_stats = self.show_stats && !self.quiet;
+        let capture = CaptureOptions::for_run(self.mode, self.capture, show_stats);
         let config = commands::run::RunConfig {
             output,
             format: self.format,
             duration: self.duration,
             rate_str: self.rate,
             control: self.control,
-            show_stats: self.show_stats,
+            show_stats,
+            quiet: self.quiet,
             subprocesses: self.subprocesses,
             poll_interval_ms: self.poll_interval,
             opts: commands::run::RunOptions {
@@ -988,6 +994,22 @@ mod tests {
         assert_eq!(config.opts.capture.native_stack_size, Some(65_536));
         assert_eq!(config.opts.capture.native_max_frames, Some(4_096));
         assert!(config.opts.capture.native_only);
+    }
+
+    #[test]
+    fn run_cli_quiet_disables_show_stats_in_parts() {
+        let cli =
+            Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--show-stats", "--quiet"])
+                .expect("run CLI should accept --quiet with --show-stats");
+
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        let (_, _, config) = args.into_parts();
+
+        assert!(config.quiet);
+        assert!(!config.show_stats);
+        assert!(!config.opts.capture.collect_stats);
     }
 
     #[test]

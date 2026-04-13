@@ -33,6 +33,8 @@ pub struct RunConfig {
     pub control: Option<String>,
     /// Show unwinder and failed-sample statistics after profiling.
     pub show_stats: bool,
+    /// Suppress progress/status output while keeping warnings/errors and summaries.
+    pub quiet: bool,
     /// Track subprocesses recursively.
     pub subprocesses: bool,
     /// Subprocess discovery polling interval in milliseconds.

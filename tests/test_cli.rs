@@ -115,6 +115,17 @@ fn assert_stderr_not_contains(output: &Output, pattern: &str, context: &str) {
     );
 }
 
+fn assert_stderr_not_contains_any(output: &Output, patterns: &[&str], context: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for pattern in patterns {
+        assert!(
+            !stderr.contains(pattern),
+            "{context}: did not expect '{pattern}' in stderr.\nGot stderr: {}",
+            &stderr[..stderr.len().min(800)]
+        );
+    }
+}
+
 fn assert_svg_output(path: &str) {
     let content = std::fs::read_to_string(path).expect("Failed to read output file");
     assert!(
@@ -1242,6 +1253,74 @@ mod benchmark_command {
     }
 
     #[test]
+    fn test_run_quiet_keeps_only_final_output_summary() {
+        let (fixture, _stream) = setup_python_with_socket(30);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon(&[
+            "run",
+            "-p",
+            &fixture.pid().to_string(),
+            "-d",
+            "1",
+            "-o",
+            &output_path,
+            "--quiet",
+        ]);
+
+        assert_chronon_success(&output, "Run --quiet");
+        assert_svg_output(&output_path);
+        assert_stderr_contains(
+            &output,
+            &format!("Wrote profile to {output_path}"),
+            "quiet run should keep the final output summary",
+        );
+        assert_stderr_not_contains_any(
+            &output,
+            &[
+                "Attaching to process",
+                "Profiling",
+                "Collected ",
+                "Writing to ",
+            ],
+            "quiet run should suppress status/progress output",
+        );
+    }
+
+    #[test]
+    fn test_run_quiet_overrides_show_stats_output() {
+        let (fixture, _stream) = setup_python_with_socket(30);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon(&[
+            "run",
+            "-p",
+            &fixture.pid().to_string(),
+            "-d",
+            "1",
+            "-o",
+            &output_path,
+            "--quiet",
+            "--show-stats",
+        ]);
+
+        assert_chronon_success(&output, "Run --quiet --show-stats");
+        assert_svg_output(&output_path);
+        assert_stderr_contains(
+            &output,
+            &format!("Wrote profile to {output_path}"),
+            "quiet run should still report the written output",
+        );
+        assert_stderr_not_contains_any(
+            &output,
+            &["Profiling Statistics", "Unwinder Statistics"],
+            "quiet should suppress stats even when --show-stats is passed",
+        );
+    }
+
+    #[test]
     fn test_benchmark_hidden_from_top_level_help() {
         let output = run_chronon(&["--help"]);
         assert_chronon_success(&output, "Top-level --help");
@@ -1745,6 +1824,51 @@ mod run_spawn_process {
         );
     }
 
+    fn assert_quiet_spawn_python_script(context: &str) {
+        let python = common::python_path();
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let script_path = temp_dir.path().join("test_script.py");
+        std::fs::write(&script_path, socket_ready_profiled_sleep_script(port, 30))
+            .expect("Failed to write script");
+
+        let temp_output = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_output.path().to_string_lossy().to_string();
+
+        let start = std::time::Instant::now();
+        let child = spawn_chronon_run_with_options(
+            &["--quiet"],
+            &output_path,
+            "2",
+            &[&python, script_path.to_str().unwrap()],
+        );
+        let _stream = wait_for_ready_or_panic(
+            &listener,
+            "Quiet Python script did not connect",
+            "Quiet Python script did not send ready",
+        );
+
+        let output = child
+            .wait_with_output()
+            .expect("Failed to wait for chronon");
+        let elapsed = start.elapsed();
+
+        assert_chronon_success(&output, context);
+        assert_profile_elapsed(&output, elapsed, context);
+        assert_svg_output(&output_path);
+        assert_svg_has_python_frames(&output_path);
+        assert_stderr_contains(
+            &output,
+            &format!("Wrote profile to {output_path}"),
+            "quiet spawn should keep the final output summary",
+        );
+        assert_stderr_not_contains_any(
+            &output,
+            &["Running:", "Attaching to process", "Profiling"],
+            "quiet spawn should suppress status/progress output",
+        );
+    }
+
     fn assert_spawn_trampoline_exec_chain_with_options(extra_args: &[&str], context: &str) {
         let Some(shell) = require_executable("sh", context) else {
             return;
@@ -1794,7 +1918,11 @@ mod run_spawn_process {
         );
     }
 
-    fn assert_subprocess_wrapper_exec_chain_with_delay(delay_secs: &str, context: &str) {
+    fn assert_subprocess_wrapper_exec_chain_with_delay(
+        delay_secs: &str,
+        extra_run_args: &[&str],
+        context: &str,
+    ) {
         let Some(shell) = require_executable("sh", context) else {
             return;
         };
@@ -1851,7 +1979,7 @@ profiled_sleep()
         let output_path_str = output_path.to_string_lossy().to_string();
         let start = std::time::Instant::now();
         let child = spawn_chronon_run_with_options(
-            &["--subprocesses"],
+            extra_run_args,
             &output_path_str,
             "3",
             &[&python, root_script_path.to_str().unwrap()],
@@ -1867,34 +1995,54 @@ profiled_sleep()
             .expect("Failed to wait for chronon");
         let elapsed = start.elapsed();
 
+        let quiet = extra_run_args.contains(&"--quiet");
+
         assert_chronon_success(&output, context);
         assert_profile_elapsed(&output, elapsed, context);
         assert_svg_output(&output_path_str);
         assert_stderr_contains(
             &output,
-            "Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 1500 ms)",
-            "stderr should describe subprocess tracking mode",
-        );
-        assert_stderr_contains(
-            &output,
-            &format!("Tracking subprocess {wrapper_pid}"),
-            "stderr should show subprocess discovery",
-        );
-        assert_stderr_contains(
-            &output,
-            &format!("Attached subprocess {wrapper_pid} (python)"),
-            "stderr should show pid-aware subprocess attach success",
-        );
-        assert_stderr_contains(
-            &output,
             "Subprocess summary:",
             "stderr should include a subprocess summary",
         );
-        assert_stderr_not_contains(
-            &output,
-            "\u{1b}[2K",
-            "stderr should not include raw clear-line escape sequences when piped",
-        );
+
+        if quiet {
+            assert_stderr_contains(
+                &output,
+                &format!("Wrote profile to {output_path_str}"),
+                "quiet subprocess tracking should keep the final output summary",
+            );
+            assert_stderr_not_contains_any(
+                &output,
+                &[
+                    "Subprocess tracking enabled",
+                    "Tracking subprocess",
+                    "Attached subprocess",
+                ],
+                "quiet subprocess tracking should suppress info lines",
+            );
+        } else {
+            assert_stderr_contains(
+                &output,
+                "Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 1500 ms)",
+                "stderr should describe subprocess tracking mode",
+            );
+            assert_stderr_contains(
+                &output,
+                &format!("Tracking subprocess {wrapper_pid}"),
+                "stderr should show subprocess discovery",
+            );
+            assert_stderr_contains(
+                &output,
+                &format!("Attached subprocess {wrapper_pid} (python)"),
+                "stderr should show pid-aware subprocess attach success",
+            );
+            assert_stderr_not_contains(
+                &output,
+                "\u{1b}[2K",
+                "stderr should not include raw clear-line escape sequences when piped",
+            );
+        }
 
         let subprocess_output =
             chronon::children::subprocess_output_path(&output_path_str, wrapper_pid);
@@ -1907,7 +2055,7 @@ profiled_sleep()
         );
     }
 
-    fn assert_subprocess_exits_before_attach(context: &str) {
+    fn assert_subprocess_exits_before_attach(extra_run_args: &[&str], context: &str) {
         let Some(shell) = require_executable("sh", context) else {
             return;
         };
@@ -1939,7 +2087,7 @@ profiled_sleep()
 
         let output_path_str = output_path.to_string_lossy().to_string();
         let child = spawn_chronon_run_with_options(
-            &["--subprocesses"],
+            extra_run_args,
             &output_path_str,
             "2",
             &[&python, root_script_path.to_str().unwrap()],
@@ -1965,6 +2113,13 @@ profiled_sleep()
             "Subprocess summary: 1 discovered, 0 attached, 1 exited before attach",
             "stderr should count exited-before-attach subprocesses in the summary",
         );
+        if extra_run_args.contains(&"--quiet") {
+            assert_stderr_not_contains_any(
+                &output,
+                &["Tracking subprocess", "Subprocess tracking enabled"],
+                "quiet subprocess should suppress info lines while keeping warnings",
+            );
+        }
     }
 
     fn assert_subprocess_clean_exit_before_shutdown(context: &str) {
@@ -2084,6 +2239,11 @@ profiled_sleep()
     }
 
     #[test]
+    fn test_run_quiet_spawn_python_script() {
+        assert_quiet_spawn_python_script("Spawn Python script with --quiet");
+    }
+
+    #[test]
     #[cfg(unix)]
     fn test_run_spawn_python_script_blocking() {
         assert_spawn_python_script_with_options(
@@ -2131,14 +2291,33 @@ profiled_sleep()
     fn test_run_subprocesses_tracks_shell_wrapper_exec_chain_within_grace() {
         assert_subprocess_wrapper_exec_chain_with_delay(
             "0.8",
+            &["--subprocesses"],
             "Track shell wrapper subprocess that execs Python within grace window",
+        );
+    }
+
+    #[test]
+    fn test_run_quiet_subprocesses_keep_only_summaries() {
+        assert_subprocess_wrapper_exec_chain_with_delay(
+            "0.8",
+            &["--quiet", "--subprocesses"],
+            "Quiet subprocess tracking should keep summaries but suppress info lines",
         );
     }
 
     #[test]
     fn test_run_subprocesses_softens_transient_attach_miss() {
         assert_subprocess_exits_before_attach(
+            &["--subprocesses"],
             "Subprocess that exits before attach should surface as a soft warning",
+        );
+    }
+
+    #[test]
+    fn test_run_quiet_subprocess_warning_still_visible() {
+        assert_subprocess_exits_before_attach(
+            &["--quiet", "--subprocesses"],
+            "Quiet subprocess tracking should still surface attach-race warnings",
         );
     }
 
