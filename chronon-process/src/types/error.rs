@@ -8,6 +8,66 @@ use std::fmt;
 use std::io;
 use tracing_error::SpanTrace;
 
+/// Concrete reasons why native/Python stack merge alignment failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeAlignmentCause {
+    TooManyPythonFrames {
+        python_groups: usize,
+        eval_frames: usize,
+    },
+    TooFewPythonFrames {
+        python_groups: usize,
+        eval_frames: usize,
+    },
+    NativeStackTruncation,
+    NativeFramehopDidNotAdvance,
+    NativeFramehopReturnAddressNull,
+    NativeFramehopMovedBackwards,
+    NativeFramehopIntegerOverflow,
+    NativeStackPreparationFailed,
+}
+
+impl fmt::Display for MergeAlignmentCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyPythonFrames {
+                python_groups,
+                eval_frames,
+            } => write!(
+                f,
+                "Too many Python frame groups ({python_groups}) for eval frames ({eval_frames})"
+            ),
+            Self::TooFewPythonFrames {
+                python_groups,
+                eval_frames,
+            } => write!(
+                f,
+                "Too few Python frame groups ({python_groups}) for eval frames ({eval_frames})"
+            ),
+            Self::NativeStackTruncation => {
+                f.write_str("native stack truncation prevented merge alignment")
+            }
+            Self::NativeFramehopDidNotAdvance => {
+                f.write_str("native framehop did not advance during merge alignment")
+            }
+            Self::NativeFramehopReturnAddressNull => f.write_str(
+                "native framehop stopped on a null return address during merge alignment",
+            ),
+            Self::NativeFramehopMovedBackwards => {
+                f.write_str("native framehop moved backwards during merge alignment")
+            }
+            Self::NativeFramehopIntegerOverflow => {
+                f.write_str("native framehop overflowed while preparing merge alignment")
+            }
+            Self::NativeStackPreparationFailed => {
+                f.write_str("native stack preparation failed before merge alignment")
+            }
+        }
+    }
+}
+
+impl StdError for MergeAlignmentCause {}
+
 /// Main error type for chronon operations.
 ///
 /// Supports context chaining: when an operation fails, you can wrap the error
@@ -33,7 +93,7 @@ pub enum Error {
     RuntimeError(String),
 
     /// Native/Python stack merge alignment failed during sampling.
-    NativePythonMergeAlignmentFailed,
+    NativePythonMergeAlignmentFailed { source: MergeAlignmentCause },
 
     /// Invalid data read from remote process
     InvalidData(String),
@@ -89,7 +149,7 @@ impl fmt::Display for Error {
             Error::PermissionDenied(msg) => write!(f, "Permission denied: {msg}")?,
             Error::OsError(msg) => write!(f, "OS error: {msg}")?,
             Error::RuntimeError(msg) => write!(f, "Runtime error: {msg}")?,
-            Error::NativePythonMergeAlignmentFailed => {
+            Error::NativePythonMergeAlignmentFailed { .. } => {
                 write!(f, "Native/Python stack merge alignment failed")?
             }
             Error::InvalidData(msg) => write!(f, "Invalid data: {msg}")?,
@@ -139,6 +199,7 @@ impl StdError for Error {
         match self {
             Error::MemoryRead { source, .. } | Error::MemoryWrite { source, .. } => Some(source),
             Error::Io(err) => Some(err),
+            Error::NativePythonMergeAlignmentFailed { source } => Some(source),
             Error::WithContext { source, .. } => Some(source.as_ref()),
             _ => None,
         }
@@ -210,6 +271,12 @@ impl Error {
             size,
             source,
         }
+    }
+
+    /// Create a native/Python stack merge alignment error with its underlying cause.
+    #[must_use]
+    pub fn native_python_merge_alignment_failed(source: MergeAlignmentCause) -> Self {
+        Error::NativePythonMergeAlignmentFailed { source }
     }
 
     /// Generic error chain traversal. Checks this error and all errors in the chain.
@@ -304,7 +371,7 @@ impl Error {
     #[must_use]
     pub fn is_native_python_merge_alignment_failed(&self) -> bool {
         self.find_in_chain(
-            |e| matches!(e, Error::NativePythonMergeAlignmentFailed),
+            |e| matches!(e, Error::NativePythonMergeAlignmentFailed { .. }),
             |_| false,
         )
     }
@@ -513,10 +580,18 @@ mod tests {
 
     #[test]
     fn test_is_native_python_merge_alignment_failed() {
-        let err = Error::NativePythonMergeAlignmentFailed;
+        let err =
+            Error::native_python_merge_alignment_failed(MergeAlignmentCause::TooManyPythonFrames {
+                python_groups: 3,
+                eval_frames: 2,
+            });
         assert!(err.is_native_python_merge_alignment_failed());
 
-        let wrapped = Error::NativePythonMergeAlignmentFailed
+        let wrapped =
+            Error::native_python_merge_alignment_failed(MergeAlignmentCause::TooFewPythonFrames {
+                python_groups: 1,
+                eval_frames: 2,
+            })
             .with_context("while merging native and Python frames");
         assert!(wrapped.is_native_python_merge_alignment_failed());
 

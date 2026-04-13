@@ -1120,10 +1120,17 @@ mod tests {
 
     #[test]
     fn test_map_sample_error_preserves_merge_alignment_kind() {
-        let err = chronon_unwind::Error::NativePythonMergeAlignmentFailed;
+        let err = chronon_unwind::Error::native_python_merge_alignment_failed(
+            chronon_process::MergeAlignmentCause::TooFewPythonFrames {
+                python_groups: 1,
+                eval_frames: 2,
+            },
+        );
         match map_sample_error(err) {
             Error::Sample { message, kind } => {
-                assert_eq!(message, "Native/Python stack merge alignment failed");
+                assert!(message.contains("Native/Python stack merge alignment failed"));
+                assert!(message
+                    .contains("caused by: Too few Python frame groups (1) for eval frames (2)"));
                 assert_eq!(kind, Some(SampleFailureKind::NativePythonMergeAlignment));
             }
             other => panic!("expected Sample, got {other:?}"),

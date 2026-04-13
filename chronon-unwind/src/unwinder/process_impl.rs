@@ -14,7 +14,7 @@ use crate::stats::SampleErrorKind;
 use crate::types::frame::FrameList;
 use crate::{InterpreterResult, Process, ProcessMemory, ThreadInfo};
 use chronon_process::capture::ThreadCapture;
-use chronon_process::{Error, ErrorContext, NativeThreadId, Result};
+use chronon_process::{Error, ErrorContext, MergeAlignmentCause, NativeThreadId, Result};
 use chronon_python_engine::buffer::{
     get_member_address, get_member_i32, get_member_i64, get_member_u32, get_member_u64,
 };
@@ -59,7 +59,7 @@ enum NativeMergeResult {
     /// Merge failed or no native unwinder available - original Python frames returned.
     PythonOnly(Vec<crate::types::frame::FrameInfo>),
     /// Native/Python stack merge alignment failed — original Python frames returned.
-    MergeFailed(Vec<crate::types::frame::FrameInfo>),
+    MergeFailed(Vec<crate::types::frame::FrameInfo>, MergeAlignmentCause),
 }
 
 enum ProcessedNativeUnwind {
@@ -88,6 +88,28 @@ fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
 #[inline]
 fn is_fatal_native_truncation(kind: Option<NativeFramehopErrorKind>) -> bool {
     matches!(kind, Some(NativeFramehopErrorKind::CouldNotReadStack))
+}
+
+#[inline]
+fn merge_alignment_failure_cause(kind: Option<NativeFramehopErrorKind>) -> MergeAlignmentCause {
+    match kind {
+        Some(NativeFramehopErrorKind::CouldNotReadStack) => {
+            MergeAlignmentCause::NativeStackTruncation
+        }
+        Some(NativeFramehopErrorKind::DidNotAdvance) => {
+            MergeAlignmentCause::NativeFramehopDidNotAdvance
+        }
+        Some(NativeFramehopErrorKind::ReturnAddressIsNull) => {
+            MergeAlignmentCause::NativeFramehopReturnAddressNull
+        }
+        Some(NativeFramehopErrorKind::FramepointerUnwindingMovedBackwards) => {
+            MergeAlignmentCause::NativeFramehopMovedBackwards
+        }
+        Some(NativeFramehopErrorKind::IntegerOverflow) => {
+            MergeAlignmentCause::NativeFramehopIntegerOverflow
+        }
+        None => MergeAlignmentCause::NativeStackPreparationFailed,
+    }
 }
 
 #[inline]
@@ -936,7 +958,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ) -> NativeMergeResult {
         match self.process_native_unwind_result(unwind_result) {
             ProcessedNativeUnwind::ReadError => NativeMergeResult::PythonOnly(python_frames),
-            ProcessedNativeUnwind::FatalTruncation => NativeMergeResult::MergeFailed(python_frames),
+            ProcessedNativeUnwind::FatalTruncation => NativeMergeResult::MergeFailed(
+                python_frames,
+                merge_alignment_failure_cause(Some(NativeFramehopErrorKind::CouldNotReadStack)),
+            ),
             ProcessedNativeUnwind::Stack(native_stack) => {
                 let framehop_error_kind = native_stack.framehop_error_kind();
                 let mut hybrid_buf = std::mem::take(&mut self.hybrid_buf);
@@ -974,7 +999,23 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                             };
                             self.stats.error_stats.record(merge_kind);
                         }
-                        NativeMergeResult::MergeFailed(python_frames)
+                        let cause = match err {
+                            crate::native::hybrid::MergeError::TooManyPythonFrames {
+                                python_groups,
+                                eval_frames,
+                            } => MergeAlignmentCause::TooManyPythonFrames {
+                                python_groups,
+                                eval_frames,
+                            },
+                            crate::native::hybrid::MergeError::TooFewPythonFrames {
+                                python_groups,
+                                eval_frames,
+                            } => MergeAlignmentCause::TooFewPythonFrames {
+                                python_groups,
+                                eval_frames,
+                            },
+                        };
+                        NativeMergeResult::MergeFailed(python_frames, cause)
                     }
                 }
             }
@@ -998,8 +1039,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 Ok(())
             }
             NativeMergeResult::PythonOnly(_) => Ok(()),
-            NativeMergeResult::MergeFailed(_) if self.is_core_file() => Ok(()),
-            NativeMergeResult::MergeFailed(_) => Err(Error::NativePythonMergeAlignmentFailed),
+            NativeMergeResult::MergeFailed(_, _) if self.is_core_file() => Ok(()),
+            NativeMergeResult::MergeFailed(_, cause) => {
+                Err(Error::native_python_merge_alignment_failed(cause))
+            }
         }
     }
 
@@ -1247,10 +1290,12 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         match self.merge_with_native(python_frames, native_stack) {
             NativeMergeResult::Hybrid(hybrid) => Ok(FrameList::from_hybrid(hybrid)),
             NativeMergeResult::PythonOnly(frames) => Ok(FrameList::owned(frames)),
-            NativeMergeResult::MergeFailed(frames) if self.is_core_file() => {
+            NativeMergeResult::MergeFailed(frames, _) if self.is_core_file() => {
                 Ok(FrameList::owned(frames))
             }
-            NativeMergeResult::MergeFailed(_) => Err(Error::NativePythonMergeAlignmentFailed),
+            NativeMergeResult::MergeFailed(_, cause) => {
+                Err(Error::native_python_merge_alignment_failed(cause))
+            }
         }
     }
 
