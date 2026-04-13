@@ -136,7 +136,7 @@ pub use state::{
     ProcessExitWatcher, ProcessImageIdentity,
 };
 pub use types::address::{AddressDiff, NativeThreadId, RemoteAddress, StructOffset};
-pub use types::error::{Error, ErrorContext, Result};
+pub use types::error::{Error, ErrorContext, MergeAlignmentCause, Result};
 pub use types::registers::{Aarch64Regs, CapturedRegs, X86_64Regs};
 
 #[cfg(target_os = "linux")]
