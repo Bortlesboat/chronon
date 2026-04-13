@@ -14,10 +14,9 @@ pub use error::{Error, Result};
 pub use header::{
     CompressionType, Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, MAGIC, VERSION,
 };
-pub use reader::{LendingIterator, ProfileReader, ReaderStats, SampleCursor};
-pub use types::ProfileFramePosition as FramePosition;
+pub use reader::{LendingIterator, ProfileReader, ReaderStats, ReplayCursor, SampleCursor};
 pub use types::{
-    FrameKind, ProfileFrame, ProfileFramePosition, ProfileSample, SampleRef, StackEncoding,
-    StatusFlags,
+    FrameKind, ProfileFrame, ProfileFramePosition, ProfileFramePosition as FramePosition,
+    ProfileSample, RepeatRunRef, ReplayRecordRef, SampleRef, StackEncoding, StatusFlags,
 };
 pub use writer::{Compression, ProfileWriter, WriteOptions};

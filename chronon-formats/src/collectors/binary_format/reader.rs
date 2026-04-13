@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 
-use super::encoding::{self, DecodedSample, ThreadDecoderState};
+use super::encoding::{self, DecodedRecordKind, DecodedSample, ThreadDecoderState};
 use super::error::{Error, Result};
 use super::header::{Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, FOOTER_SIZE, HEADER_SIZE};
 use super::tables;
-use super::types::{ProfileFrame, SampleRef};
+use super::types::{ProfileFrame, RepeatRunRef, ReplayRecordRef, SampleRef};
 use super::varint::ReadCursor;
 
 /// Buffer size for reading (512KB, same as C implementation).
@@ -200,6 +200,14 @@ impl ProfileReader {
         }
     }
 
+    /// Iterate over replay records while preserving REPEAT boundaries.
+    #[must_use]
+    pub fn replay_records(&self) -> ReplayCursor {
+        ReplayCursor {
+            core: self.new_core(),
+        }
+    }
+
     fn new_core(&self) -> IteratorCore {
         IteratorCore::new(
             self.open_sample_stream(),
@@ -317,6 +325,41 @@ impl LendingIterator for SampleCursor {
     }
 }
 
+/// Lending cursor over replay records.
+pub struct ReplayCursor {
+    core: IteratorCore,
+}
+
+impl LendingIterator for ReplayCursor {
+    type Item<'a> = Result<ReplayRecordRef<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item<'_>> {
+        let kind = match self.core.decode_next_record()? {
+            Ok(kind) => kind,
+            Err(e) => return Some(Err(e)),
+        };
+        let first = self.core.decode_out.first().copied()?;
+        let key = (first.thread_id, first.process_id);
+        let frames = &self.core.thread_states[&key].current_stack;
+
+        match kind {
+            DecodedRecordKind::Single => Some(Ok(ReplayRecordRef::Sample(SampleRef {
+                thread_id: first.thread_id,
+                process_id: first.process_id,
+                timestamp_us: first.timestamp_us,
+                status: first.status,
+                frames,
+            }))),
+            DecodedRecordKind::Repeat => Some(Ok(ReplayRecordRef::Repeat(RepeatRunRef {
+                thread_id: first.thread_id,
+                process_id: first.process_id,
+                frames,
+                entries: &self.core.decode_out,
+            }))),
+        }
+    }
+}
+
 /// Chunked stream buffer that reads from a `Box<dyn Read>` in fixed-size
 /// chunks, compacts consumed data, and tracks EOF.  This isolates all
 /// buffer management from decode logic.
@@ -408,18 +451,8 @@ impl IteratorCore {
         }
     }
 
-    /// Low-level: advance to the next decoded sample metadata.
-    ///
-    /// Frame indices are *not* included — they live in
-    /// `thread_states[(thread_id, process_id)].current_stack` and
-    /// can be borrowed from there without allocation.
-    fn next_decoded(&mut self) -> Option<Result<DecodedSample>> {
-        // Yield pending samples from a previous REPEAT decode.
-        // decode_out is stored reversed so pop() yields in forward order.
-        if let Some(decoded) = self.decode_out.pop() {
-            return Some(Ok(decoded));
-        }
-
+    /// Low-level: decode the next encoded record into `decode_out`.
+    fn decode_next_record(&mut self) -> Option<Result<DecodedRecordKind>> {
         if let Some(err) = self.init_error.take() {
             return Some(Err(err));
         }
@@ -427,11 +460,11 @@ impl IteratorCore {
         let sb = &mut self.stream_buf;
         loop {
             if sb.has_data() {
-                // decode_sample_into saves/restores cursor on error, so the
+                // decode_sample_record_into saves/restores cursor on error, so the
                 // buffer position is never corrupted by a partial decode.
                 let result = {
                     let mut cursor = ReadCursor::from_offset(&sb.buf, sb.pos);
-                    let r = encoding::decode_sample_into(
+                    let r = encoding::decode_sample_record_into(
                         &mut cursor,
                         self.start_timestamp,
                         &mut self.thread_states,
@@ -442,17 +475,14 @@ impl IteratorCore {
                     r
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(kind) => {
                         if self.decode_out.is_empty() {
                             continue;
                         }
-                        // Reverse so pop() yields in original (forward) order.
-                        self.decode_out.reverse();
-                        let first = self.decode_out.pop()?;
-                        return Some(Ok(first));
+                        return Some(Ok(kind));
                     }
                     Err(err) if !sb.is_eof() => {
-                        // pos was restored by decode_sample_into.
+                        // pos was restored by decode_sample_record_into.
                         // Try to bring in more data; if we get some, retry.
                         if let Err(fill_err) = sb.fill() {
                             return Some(Err(fill_err));
@@ -474,6 +504,30 @@ impl IteratorCore {
                 return Some(Err(err));
             }
         }
+    }
+
+    /// Low-level: advance to the next decoded sample metadata.
+    ///
+    /// Frame indices are *not* included — they live in
+    /// `thread_states[(thread_id, process_id)].current_stack` and
+    /// can be borrowed from there without allocation.
+    fn next_decoded(&mut self) -> Option<Result<DecodedSample>> {
+        // Yield pending samples from a previous REPEAT decode.
+        // decode_out is stored reversed so pop() yields in forward order.
+        if let Some(decoded) = self.decode_out.pop() {
+            return Some(Ok(decoded));
+        }
+
+        let kind = match self.decode_next_record()? {
+            Ok(kind) => kind,
+            Err(e) => return Some(Err(e)),
+        };
+        if matches!(kind, DecodedRecordKind::Repeat) {
+            // Reverse so pop() yields in original (forward) order.
+            self.decode_out.reverse();
+        }
+        let first = self.decode_out.pop()?;
+        Some(Ok(first))
     }
 }
 
@@ -637,6 +691,67 @@ mod tests {
         assert!(cursor.next().is_none());
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_replay_records_preserve_repeat_boundaries() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
+            writer.set_python_version(3, 12, 0);
+            writer.set_start_timestamp(1_000_000);
+            writer.set_sample_interval(1000);
+            writer.write_sample(
+                7,
+                0,
+                1_001_000,
+                StatusFlags::HAS_GIL,
+                &[("test.py", "func", 1)],
+            );
+            writer.write_sample(
+                7,
+                0,
+                1_002_000,
+                StatusFlags::HAS_GIL,
+                &[("test.py", "func", 1)],
+            );
+            writer.write_sample(
+                7,
+                0,
+                1_003_000,
+                StatusFlags::ON_CPU,
+                &[("test.py", "func", 1)],
+            );
+            writer.finish().unwrap();
+        }
+
+        let temp_dir = std::env::temp_dir();
+        let temp_path = temp_dir.join("test_replay_records_preserve_repeat_boundaries.bin");
+        std::fs::write(&temp_path, buf.into_inner()).unwrap();
+
+        let reader = ProfileReader::open(&temp_path).unwrap();
+        let mut cursor = reader.replay_records();
+
+        match cursor.next().unwrap().unwrap() {
+            ReplayRecordRef::Sample(_) => {}
+            ReplayRecordRef::Repeat(_) => panic!("expected single sample"),
+        }
+        match cursor.next().unwrap().unwrap() {
+            ReplayRecordRef::Repeat(run) => {
+                assert_eq!(run.thread_id, 7);
+                assert_eq!(run.process_id, 0);
+                assert_eq!(run.frames.len(), 1);
+                assert_eq!(run.entries.len(), 2);
+                assert_eq!(run.entries[0].timestamp_us, 1_002_000);
+                assert_eq!(run.entries[1].timestamp_us, 1_003_000);
+                assert_eq!(run.entries[0].status, StatusFlags::HAS_GIL);
+                assert_eq!(run.entries[1].status, StatusFlags::ON_CPU);
+            }
+            ReplayRecordRef::Sample(_) => panic!("expected repeat run"),
+        }
+        assert!(cursor.next().is_none());
+
+        std::fs::remove_file(&temp_path).ok();
     }
 
     #[test]

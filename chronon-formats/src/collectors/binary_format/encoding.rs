@@ -21,6 +21,12 @@ pub struct DecodedSample {
     pub status: StatusFlags,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodedRecordKind {
+    Single,
+    Repeat,
+}
+
 /// Per-thread state for delta decoding.
 #[derive(Debug, Default)]
 pub struct ThreadDecoderState {
@@ -46,11 +52,25 @@ pub fn decode_sample_into<S: BuildHasher>(
     needs_swap: bool,
     out: &mut Vec<DecodedSample>,
 ) -> Result<()> {
+    decode_sample_record_into(cursor, start_timestamp, thread_states, needs_swap, out).map(|_| ())
+}
+
+/// Decode a sample record from bytes and report which record shape was seen.
+///
+/// This is identical to [`decode_sample_into`] but preserves whether the input
+/// record was a single sample or a REPEAT run.
+pub fn decode_sample_record_into<S: BuildHasher>(
+    cursor: &mut ReadCursor,
+    start_timestamp: u64,
+    thread_states: &mut HashMap<(u64, u32), ThreadDecoderState, S>,
+    needs_swap: bool,
+    out: &mut Vec<DecodedSample>,
+) -> Result<DecodedRecordKind> {
     let saved_pos = cursor.pos();
     out.clear();
 
     match decode_record(cursor, start_timestamp, thread_states, needs_swap, out) {
-        Ok(()) => Ok(()),
+        Ok(kind) => Ok(kind),
         Err(e) => {
             cursor.set_pos(saved_pos);
             out.clear();
@@ -69,7 +89,7 @@ fn decode_record<S: BuildHasher>(
     thread_states: &mut HashMap<(u64, u32), ThreadDecoderState, S>,
     needs_swap: bool,
     out: &mut Vec<DecodedSample>,
-) -> Result<()> {
+) -> Result<DecodedRecordKind> {
     // Fixed header: thread_id (8) + process_id (4) + encoding (1) = 13 bytes.
     cursor.check_remaining(13)?;
 
@@ -102,10 +122,22 @@ fn decode_record<S: BuildHasher>(
         });
 
     match encoding {
-        StackEncoding::Repeat => decode_repeat(cursor, thread_id, process_id, state, out),
-        StackEncoding::Full => decode_full(cursor, thread_id, process_id, state, out),
-        StackEncoding::Suffix => decode_suffix(cursor, thread_id, process_id, state, out),
-        StackEncoding::PopPush => decode_pop_push(cursor, thread_id, process_id, state, out),
+        StackEncoding::Repeat => {
+            decode_repeat(cursor, thread_id, process_id, state, out)?;
+            Ok(DecodedRecordKind::Repeat)
+        }
+        StackEncoding::Full => {
+            decode_full(cursor, thread_id, process_id, state, out)?;
+            Ok(DecodedRecordKind::Single)
+        }
+        StackEncoding::Suffix => {
+            decode_suffix(cursor, thread_id, process_id, state, out)?;
+            Ok(DecodedRecordKind::Single)
+        }
+        StackEncoding::PopPush => {
+            decode_pop_push(cursor, thread_id, process_id, state, out)?;
+            Ok(DecodedRecordKind::Single)
+        }
     }
 }
 
@@ -415,14 +447,7 @@ pub fn encode_sample(
 
     match encoding {
         StackEncoding::Full => {
-            encode_full(
-                buf,
-                thread_id,
-                process_id,
-                timestamp_delta,
-                status,
-                frames,
-            );
+            encode_full(buf, thread_id, process_id, timestamp_delta, status, frames);
         }
         StackEncoding::Suffix => {
             let new_count = frames.len() - shared_count;

@@ -139,7 +139,7 @@
 //!         if let Some(frame) = reader.get_frame(frame_idx) {
 //!             let file_name = reader.get_string(frame.file_name_idx).unwrap_or("<?>");
 //!             let func_name = reader.get_string(frame.func_name_idx).unwrap_or("<?>");
-//!             println!("    {}:{} {}", file_name, frame.lineno, func_name);
+//!             println!("    {}:{} {}", file_name, frame.position.lineno, func_name);
 //!         }
 //!     }
 //! }

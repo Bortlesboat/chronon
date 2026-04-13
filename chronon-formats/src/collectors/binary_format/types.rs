@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use bitflags::bitflags;
 
+use super::encoding::DecodedSample;
+
 /// Stack encoding types for delta compression.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,11 +146,8 @@ impl ProfileFramePosition {
     #[must_use]
     pub fn with_opcode(lineno: i32, opcode: Option<u8>) -> Self {
         Self {
-            lineno,
-            end_lineno: -1,
-            column: -1,
-            end_column: -1,
             opcode,
+            ..Self::line_only(lineno)
         }
     }
 }
@@ -293,6 +292,28 @@ pub struct SampleRef<'a> {
     pub status: StatusFlags,
     /// Frame indices (innermost first), borrowed from decoder state.
     pub frames: &'a [u32],
+}
+
+/// Borrowed view of a decoded REPEAT record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepeatRunRef<'a> {
+    /// Thread identifier.
+    pub thread_id: u64,
+    /// Process identity (OS process ID as u32).
+    pub process_id: u32,
+    /// Shared frame indices (innermost first), borrowed from decoder state.
+    pub frames: &'a [u32],
+    /// Logical samples contained in the REPEAT run.
+    pub entries: &'a [DecodedSample],
+}
+
+/// Borrowed replay-facing view of a decoded record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayRecordRef<'a> {
+    /// A normal decoded sample record.
+    Sample(SampleRef<'a>),
+    /// A decoded REPEAT run that preserves record boundaries.
+    Repeat(RepeatRunRef<'a>),
 }
 
 impl SampleRef<'_> {

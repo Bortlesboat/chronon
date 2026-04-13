@@ -21,6 +21,15 @@ pub use stackcollapse::StackCollapseCollector;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::FrameList;
 
+pub(crate) const DEFAULT_SAMPLE_INTERVAL_US: u64 = 1_000;
+
+/// Replay metadata for one logical sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplaySampleInfo {
+    pub timestamp_us: u64,
+    pub status: ThreadStatus,
+}
+
 /// Trait for collecting profiling samples and producing output files.
 ///
 /// Each collector implements `collect()` directly.  Collectors that support
@@ -73,6 +82,45 @@ pub trait Collector {
     /// Merged replay can switch tables between spools when subprocesses come
     /// from different Python minor versions.
     fn set_opcode_labels(&mut self, _opcode_labels: Option<OpcodeLabels>) {}
+
+    /// Replay hook invoked before frames are materialized.
+    ///
+    /// Return `Ok(true)` when the replay caller should still rebuild the
+    /// stack frames for this sample, or `Ok(false)` when the collector has
+    /// fully handled the metadata-only path and does not need frames.
+    fn replay_prepare_sample(
+        &mut self,
+        _process_id: i32,
+        _thread_id: u64,
+        _timestamp_us: u64,
+        _status: ThreadStatus,
+    ) -> std::io::Result<bool> {
+        Ok(true)
+    }
+
+    /// Replay hook for one or more samples that share the same stack.
+    ///
+    /// The default path replays them one by one through [`collect`]. Replay
+    /// implementations can override this to reuse work across repeated-stack
+    /// runs after calling [`replay_prepare_sample`] for each logical sample.
+    fn replay_collect_prepared(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        frame_list: &FrameList,
+        samples: &[ReplaySampleInfo],
+    ) -> std::io::Result<()> {
+        for sample in samples {
+            self.collect(
+                process_id,
+                thread_id,
+                sample.timestamp_us,
+                frame_list,
+                sample.status,
+            )?;
+        }
+        Ok(())
+    }
 
     /// Get current sample count.
     fn sample_count(&self) -> u64;
