@@ -355,7 +355,7 @@ pub(super) fn sample_loop(
             }
         }
 
-        let mut check_exit = |tag: &str| -> bool {
+        let mut check_authoritative_exit = |tag: &str| -> bool {
             if process_watch.poll_authoritative_exit() {
                 tracing::debug!(
                     target: "chronon::session",
@@ -368,7 +368,7 @@ pub(super) fn sample_loop(
             }
         };
 
-        if check_exit("pre-sleep") {
+        if check_authoritative_exit("pre-sleep") {
             break;
         }
 
@@ -378,7 +378,7 @@ pub(super) fn sample_loop(
             next_sample_deadline =
                 Some(advance_sample_deadline(deadline, Instant::now(), interval));
 
-            if check_exit("post-sleep") {
+            if check_authoritative_exit("post-sleep") {
                 break;
             }
         }
@@ -386,6 +386,9 @@ pub(super) fn sample_loop(
         process_watch.check_exec_transition()?;
 
         if !collection_enabled {
+            if process_watch.should_stop_while_paused() {
+                break;
+            }
             continue;
         }
 

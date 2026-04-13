@@ -128,6 +128,15 @@ pub struct PollResult {
     pub new_threads: usize,
 }
 
+/// Summary of an explicit controller teardown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DetachReport {
+    /// Threads successfully detached via the platform detach API.
+    pub detached_threads: usize,
+    /// Threads that reached a terminal exit state and were reaped/removed.
+    pub reaped_threads: usize,
+}
+
 /// A recorded event from the process controller, timestamped relative to
 /// when event recording was enabled.
 #[derive(Debug, Clone, PartialEq)]

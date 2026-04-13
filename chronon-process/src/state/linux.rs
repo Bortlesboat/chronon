@@ -71,6 +71,14 @@ impl ProcessExitWatcher {
             return Ok(ProcessExitState::Exited);
         }
 
+        if rc > 0 && (fds.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return Err(crate::Error::OsError(format!(
+                "poll(pidfd={}) returned error revents: {:#x}",
+                self.pidfd.as_raw_fd(),
+                fds.revents
+            )));
+        }
+
         Ok(ProcessExitState::RunningOrUnknown)
     }
 }
@@ -378,6 +386,49 @@ mod tests {
             ProcessExitState::Exited,
             "pidfd watcher should remain in exited state after the child is reaped"
         );
+    }
+
+    #[test]
+    fn pidfd_watcher_returns_error_on_pollnval() {
+        use std::mem::ManuallyDrop;
+
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+
+        let pid = child.id() as i32;
+        let watcher = ProcessExitWatcher::try_new(pid).expect("create pidfd watcher");
+
+        // Extract the raw fd, then prevent OwnedFd from closing it on drop
+        // (Rust's IO safety check aborts on double-close in debug builds).
+        let raw = watcher.pidfd.as_raw_fd();
+        let mut watcher = ManuallyDrop::new(watcher);
+
+        // SAFETY: close the fd to provoke POLLNVAL on next poll.
+        unsafe {
+            libc::close(raw);
+        }
+
+        // ManuallyDrop<T> implements DerefMut, so we can call poll() directly.
+        let result = watcher.poll();
+        assert!(
+            result.is_err(),
+            "poll on invalidated pidfd should return Err"
+        );
+        let err_msg = format!("{}", result.unwrap_err());
+        assert!(
+            err_msg.contains("error revents"),
+            "error should mention revents, got: {err_msg}"
+        );
+
+        // watcher is ManuallyDrop - its fd is already closed, nothing to clean up.
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

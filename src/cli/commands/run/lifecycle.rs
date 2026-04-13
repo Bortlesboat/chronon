@@ -27,16 +27,19 @@ use super::startup::is_benign_child_cleanup_error;
 use super::RunConfig;
 
 pub(super) struct TrackerGuard {
+    root_pid: i32,
     handle: Option<std::thread::JoinHandle<Vec<(i32, std::process::Child)>>>,
     shutdown_tx: Option<Sender<()>>,
 }
 
 impl TrackerGuard {
     fn new(
+        root_pid: i32,
         handle: std::thread::JoinHandle<Vec<(i32, std::process::Child)>>,
         shutdown_tx: Sender<()>,
     ) -> Self {
         Self {
+            root_pid,
             handle: Some(handle),
             shutdown_tx: Some(shutdown_tx),
         }
@@ -54,7 +57,7 @@ impl Drop for TrackerGuard {
         };
 
         match handle.join() {
-            Ok(children) => subprocess_tracker::wait_for_children(children),
+            Ok(children) => subprocess_tracker::wait_for_children(self.root_pid, children),
             Err(_) => {
                 warn_with(
                     CliDiagnostic::warning("The subprocess tracker thread panicked.")
@@ -66,7 +69,7 @@ impl Drop for TrackerGuard {
 }
 
 /// Rate-limit confirmation probes so suspicious steady-state runs do not turn
-/// into a process-existence syscall on every iteration.
+/// into watcher/process-existence syscalls on every iteration.
 const PROCESS_GONE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const EXEC_TRANSITION_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const CHILD_EXIT_GRACE_PERIOD: Duration = Duration::from_secs(1);
@@ -102,7 +105,7 @@ pub(super) fn start_subprocess_tracker(
 
     let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
     match subprocess_tracker::spawn_tracker(pid, running, shutdown_rx, sub_config) {
-        Ok(handle) => Some(TrackerGuard::new(handle, shutdown_tx)),
+        Ok(handle) => Some(TrackerGuard::new(pid, handle, shutdown_tx)),
         Err(err) => {
             warn_with(
                 CliDiagnostic::warning("Chronon could not start subprocess tracking.")
@@ -355,14 +358,28 @@ impl ProcessWatch {
         confirm_exit_immediate(&mut self.exit_watcher, self.pid)
     }
 
+    pub(super) fn should_stop_while_paused(&mut self) -> bool {
+        if let Some(source) = self.confirm_process_exit_periodic() {
+            tracing::debug!(
+                target: "chronon::session",
+                "sample_loop exit: periodic probe confirmed process gone while collection paused via {} (pid={})",
+                source,
+                self.pid
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     fn confirm_process_exit_periodic(&mut self) -> Option<&'static str> {
-        if self.poll_authoritative_exit() {
-            return Some("authoritative watcher");
+        if !should_run_periodic_probe(&mut self.last_exit_probe, PROCESS_GONE_PROBE_INTERVAL) {
+            return None;
         }
 
-        if should_run_periodic_probe(&mut self.last_exit_probe, PROCESS_GONE_PROBE_INTERVAL)
-            && !process_exists(self.pid)
-        {
+        if self.poll_authoritative_exit() {
+            Some("authoritative watcher")
+        } else if !process_exists(self.pid) {
             Some("periodic process_exists fallback")
         } else {
             None
@@ -477,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn periodic_exit_confirmation_uses_watcher_even_when_fallback_is_throttled() {
+    fn periodic_exit_confirmation_detects_child_exit_on_probe() {
         let mut child = Command::new("sh")
             .arg("-c")
             .arg("sleep 30")
@@ -488,7 +505,6 @@ mod tests {
             .expect("spawn sleep child");
 
         let mut watch = ProcessWatch::new(child.id() as i32, false);
-        watch.last_exit_probe = Some(Instant::now());
 
         child.kill().expect("kill child");
 
@@ -503,7 +519,10 @@ mod tests {
         }
 
         let _ = child.wait();
-        assert_eq!(source, Some("authoritative watcher"));
+        assert!(
+            source.is_some(),
+            "periodic confirmation should detect child exit"
+        );
     }
 
     #[test]

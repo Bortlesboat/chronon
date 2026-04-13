@@ -101,6 +101,60 @@ fn test_control_fifo_stop_ends_run_early() {
     validate_format("stackcollapse", &output);
 }
 
+#[test]
+fn test_control_disable_still_exits_when_target_dies() {
+    let (fixture, _stream) = setup_python_with_socket(30);
+    let temp = TempDir::new().expect("temp dir");
+    let output = temp.path().join("profile.folded");
+    let control = temp.path().join("chronon.sock");
+
+    let mut chronon = guard(
+        spawn_chronon_with_control(
+            fixture.pid(),
+            "stackcollapse",
+            &output,
+            &format!("unix:{}", control.display()),
+        ),
+        |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        },
+    );
+
+    common::wait_for_path(&control, CONTROL_WAIT_TIMEOUT, "control path");
+
+    let mut stream = UnixStream::connect(&control).expect("connect unix control");
+    stream
+        .set_read_timeout(Some(CONTROL_POLL_INTERVAL))
+        .expect("set read timeout");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+
+    stream.write_all(b"disable\n").expect("write disable");
+    stream.flush().expect("flush disable");
+
+    let mut disable_reply = String::new();
+    read_line_with_timeout(
+        &mut reader,
+        &mut disable_reply,
+        CONTROL_WAIT_TIMEOUT,
+        "[control disable] reply",
+    );
+    assert_eq!(disable_reply, "ok disable\n");
+
+    unsafe {
+        libc::kill(fixture.pid(), libc::SIGKILL);
+    }
+
+    let status = chronon
+        .wait_timeout(CONTROL_WAIT_TIMEOUT)
+        .expect("wait timeout check")
+        .expect("chronon did not exit after target died while paused");
+    assert!(
+        status.success(),
+        "chronon failed after paused target exit with status {status}"
+    );
+}
+
 /// Read a file as text, panicking with a format-tagged message on failure.
 fn read_text(format: &str, path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("[{format}] read output: {e}"))

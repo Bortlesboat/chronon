@@ -22,6 +22,7 @@ const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CHILD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const PYTHON_GRACE_WINDOW_MULTIPLIER: u64 = 3;
 const PYTHON_GRACE_WINDOW_FLOOR_MS: u64 = 1_500;
+pub(crate) const SUBPROCESS_PROFILER_ENV: &str = "CHRONON_SUBPROCESS_PROFILER";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingPythonSubprocess {
@@ -178,6 +179,7 @@ fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Option<Child> {
         cmd.arg("--show-stats");
     }
 
+    cmd.env(SUBPROCESS_PROFILER_ENV, "1");
     cmd.stdin(Stdio::null()).stdout(Stdio::null());
 
     match cmd.spawn() {
@@ -259,15 +261,17 @@ pub fn spawn_tracker(
 
 /// Signal all child `chronon` processes to shut down gracefully (SIGINT) and
 /// wait for them to finish writing their output files.
-pub fn wait_for_children(children: Vec<(i32, Child)>) {
+pub fn wait_for_children(root_pid: i32, children: Vec<(i32, Child)>) {
     if children.is_empty() {
         return;
     }
 
+    let total_children = children.len();
     eprintln!(
-        "{} Waiting for {} subprocess profiler(s) to finish...",
+        "{} Waiting for {} subprocess profiler(s) to finish for target pid {}...",
         symbols::BULLET.magenta(),
-        children.len().to_string().yellow().bold()
+        total_children.to_string().yellow().bold(),
+        root_pid.to_string().yellow().bold()
     );
 
     struct PendingProfiler {
@@ -304,6 +308,8 @@ pub fn wait_for_children(children: Vec<(i32, Child)>) {
         .into_iter()
         .map(|(target_pid, child)| PendingProfiler { target_pid, child })
         .collect();
+    let mut exited_with_errors = 0usize;
+    let mut wait_failures = 0usize;
 
     for profiler in &pending {
         send_sigint(&profiler.child, profiler.target_pid);
@@ -313,6 +319,9 @@ pub fn wait_for_children(children: Vec<(i32, Child)>) {
     while !pending.is_empty() && std::time::Instant::now() < deadline {
         pending.retain_mut(|profiler| match profiler.child.try_wait() {
             Ok(Some(status)) => {
+                if !status.success() {
+                    exited_with_errors += 1;
+                }
                 tracing::debug!(
                     target: "chronon::subprocess",
                     "Subprocess profiler for pid {} exited with {}",
@@ -323,6 +332,7 @@ pub fn wait_for_children(children: Vec<(i32, Child)>) {
             }
             Ok(None) => true,
             Err(error) => {
+                wait_failures += 1;
                 tracing::debug!(
                     target: "chronon::subprocess",
                     "Error waiting for subprocess profiler (pid {}): {}",
@@ -338,6 +348,7 @@ pub fn wait_for_children(children: Vec<(i32, Child)>) {
         }
     }
 
+    let timed_out = pending.len();
     for mut profiler in pending {
         eprintln!(
             "{} Subprocess profiler for pid {} did not exit in time, killing",
@@ -346,6 +357,33 @@ pub fn wait_for_children(children: Vec<(i32, Child)>) {
         );
         let _ = profiler.child.kill();
         let _ = profiler.child.wait();
+    }
+
+    if timed_out == 0 && exited_with_errors == 0 && wait_failures == 0 {
+        eprintln!(
+            "{} All {} subprocess profiler(s) finished cleanly for target pid {}.",
+            symbols::BULLET.green(),
+            total_children.to_string().cyan().bold(),
+            root_pid.to_string().yellow().bold()
+        );
+    } else if timed_out == 0 && wait_failures == 0 {
+        eprintln!(
+            "{} {} subprocess profiler(s) finished for target pid {}, but {} exited with errors.",
+            "Warning:".yellow().bold(),
+            total_children.to_string().yellow().bold(),
+            root_pid.to_string().yellow().bold(),
+            exited_with_errors.to_string().yellow().bold()
+        );
+    } else {
+        eprintln!(
+            "{} {} subprocess profiler(s) for target pid {} did not finish cleanly ({} exited with errors, {} wait operations failed, {} were killed after timeout).",
+            "Warning:".yellow().bold(),
+            total_children.to_string().yellow().bold(),
+            root_pid.to_string().yellow().bold(),
+            exited_with_errors.to_string().yellow().bold(),
+            wait_failures.to_string().yellow().bold(),
+            timed_out.to_string().yellow().bold()
+        );
     }
 }
 

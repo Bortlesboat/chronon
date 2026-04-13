@@ -315,13 +315,14 @@ impl NativeUnwinder {
                 let generation_before = self.module_manager.generation();
                 match self.refresh_modules() {
                     Ok(()) => {
-                        self.module_manager.update_link_map_tail(Some(&adapter));
                         let generation_after = self.module_manager.generation();
+                        let modules_changed = generation_after != generation_before;
+                        self.module_manager.update_link_map_tail(Some(&adapter));
                         tracing::debug!(
                             target: "chronon::unwinder::native",
                             generation_before,
                             generation_after,
-                            modules_changed = generation_after != generation_before,
+                            modules_changed,
                             num_modules = self.module_manager.modules().len(),
                             "Library change detected via r_debug polling"
                         );
