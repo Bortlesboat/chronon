@@ -14,7 +14,8 @@ use chronon_formats::collectors::Collector;
 
 use crate::cli::collector_factory;
 use crate::cli::output::{
-    fatal_with, output_write_error_diagnostic, symbols, warn_with, CliDiagnostic,
+    fatal_with, internal_subprocess_profiler_active, output_write_error_diagnostic, symbols,
+    warn_with, write_status_line, CliDiagnostic,
 };
 use crate::cli::stats_output::{
     print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
@@ -58,6 +59,10 @@ impl<'a> ProfilingSession<'a> {
 
 /// Print a one-line banner showing the profiling duration and sample rate.
 pub(super) fn print_profiling_banner(duration: u64, target_rate: u64) {
+    if internal_subprocess_profiler_active() {
+        return;
+    }
+
     let rate_msg = if target_rate > 0 {
         format!(" at {}", format_rate(target_rate))
     } else {
@@ -65,18 +70,18 @@ pub(super) fn print_profiling_banner(duration: u64, target_rate: u64) {
     };
 
     if duration > 0 {
-        println!(
+        write_status_line(format_args!(
             "{} Profiling for {} seconds{} (Ctrl-C to stop early)...",
             symbols::BULLET.blue(),
             duration.to_string().yellow().bold(),
             rate_msg.cyan()
-        );
+        ));
     } else {
-        println!(
+        write_status_line(format_args!(
             "{} Profiling{} until Ctrl-C...",
             symbols::BULLET.blue(),
             rate_msg.cyan()
-        );
+        ));
     }
 }
 
@@ -177,11 +182,11 @@ pub(super) fn run_profiling_loop(
                     .fix("Check the control-channel path/spec and make sure the directory exists."),
             )
         });
-        eprintln!(
+        write_status_line(format_args!(
             "{} Control channel listening on {}",
             symbols::BULLET.cyan(),
             channel.path().display()
-        );
+        ));
         channel
     });
 
@@ -240,52 +245,61 @@ fn finalize_output(
     show_stats: bool,
 ) -> Result<(), CliDiagnostic> {
     let sample_count = collector.sample_count();
-    println!();
-    if show_stats {
-        println!(
-            "{} Collected {} samples over {} iterations ({} errors, {:.1}%) in {:.1}s",
-            symbols::BULLET.green(),
-            sample_count.to_string().cyan().bold(),
-            loop_result.total_attempts.to_string().cyan(),
-            loop_result.error_count.to_string().yellow(),
-            loop_result.error_percentage(),
-            elapsed_secs
-        );
-    } else {
-        println!(
-            "{} Collected {} samples in {:.1}s",
-            symbols::BULLET.green(),
-            sample_count.to_string().cyan().bold(),
-            elapsed_secs
-        );
+    let internal_subprocess = internal_subprocess_profiler_active();
+    if !internal_subprocess {
+        write_status_line(format_args!(""));
+        if show_stats {
+            write_status_line(format_args!(
+                "{} Collected {} samples over {} iterations ({} errors, {:.1}%) in {:.1}s",
+                symbols::BULLET.green(),
+                sample_count.to_string().cyan().bold(),
+                loop_result.total_attempts.to_string().cyan(),
+                loop_result.error_count.to_string().yellow(),
+                loop_result.error_percentage(),
+                elapsed_secs
+            ));
+        } else {
+            write_status_line(format_args!(
+                "{} Collected {} samples in {:.1}s",
+                symbols::BULLET.green(),
+                sample_count.to_string().cyan().bold(),
+                elapsed_secs
+            ));
+        }
     }
 
     if sample_count == 0 {
-        warn_with(
-            CliDiagnostic::warning("Chronon did not collect any stack samples.")
-                .fix("Check that the target stayed alive long enough and try a longer duration or a lower sample rate."),
-        );
+        if !internal_subprocess {
+            warn_with(
+                CliDiagnostic::warning("Chronon did not collect any stack samples.")
+                    .fix("Check that the target stayed alive long enough and try a longer duration or a lower sample rate."),
+            );
+        }
         collector
             .finish(output)
             .map_err(|err| output_write_error_diagnostic(output, &err))?;
         return Ok(());
     }
 
-    println!(
-        "{} Writing to {}...",
-        symbols::BULLET.blue(),
-        output.cyan().bold()
-    );
+    if !internal_subprocess {
+        write_status_line(format_args!(
+            "{} Writing to {}...",
+            symbols::BULLET.blue(),
+            output.cyan().bold()
+        ));
+    }
 
     collector
         .finish(output)
         .map_err(|err| output_write_error_diagnostic(output, &err))?;
 
-    println!(
-        "{} {} written successfully!",
-        symbols::BULLET.green(),
-        output.cyan().bold()
-    );
+    if !internal_subprocess {
+        write_status_line(format_args!(
+            "{} {} written successfully!",
+            symbols::BULLET.green(),
+            output.cyan().bold()
+        ));
+    }
 
     Ok(())
 }
@@ -297,6 +311,10 @@ fn print_stats(
     sample_count: u64,
     elapsed_secs: f64,
 ) {
+    if internal_subprocess_profiler_active() {
+        return;
+    }
+
     let summary = SamplingStatsSummary::profiling_run(
         "Profiling Statistics",
         elapsed_secs,

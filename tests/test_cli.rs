@@ -93,6 +93,28 @@ fn assert_output_contains_any(output: &Output, patterns: &[&str], context: &str)
     );
 }
 
+fn assert_stderr_contains(output: &Output, pattern: &str, context: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_lower = stderr.to_lowercase();
+    let pattern_lower = pattern.to_lowercase();
+
+    assert!(
+        stderr_lower.contains(&pattern_lower),
+        "{context}: expected '{pattern}' in stderr.\nGot stderr: {}",
+        &stderr[..stderr.len().min(800)]
+    );
+}
+
+fn assert_stderr_not_contains(output: &Output, pattern: &str, context: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !stderr.contains(pattern),
+        "{context}: did not expect '{pattern}' in stderr.\nGot stderr: {}",
+        &stderr[..stderr.len().min(800)]
+    );
+}
+
 fn assert_svg_output(path: &str) {
     let content = std::fs::read_to_string(path).expect("Failed to read output file");
     assert!(
@@ -1848,6 +1870,31 @@ profiled_sleep()
         assert_chronon_success(&output, context);
         assert_profile_elapsed(&output, elapsed, context);
         assert_svg_output(&output_path_str);
+        assert_stderr_contains(
+            &output,
+            "Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 1500 ms)",
+            "stderr should describe subprocess tracking mode",
+        );
+        assert_stderr_contains(
+            &output,
+            &format!("Tracking subprocess {wrapper_pid}"),
+            "stderr should show subprocess discovery",
+        );
+        assert_stderr_contains(
+            &output,
+            &format!("Attached subprocess {wrapper_pid} (python)"),
+            "stderr should show pid-aware subprocess attach success",
+        );
+        assert_stderr_contains(
+            &output,
+            "Subprocess summary:",
+            "stderr should include a subprocess summary",
+        );
+        assert_stderr_not_contains(
+            &output,
+            "\u{1b}[2K",
+            "stderr should not include raw clear-line escape sequences when piped",
+        );
 
         let subprocess_output =
             chronon::children::subprocess_output_path(&output_path_str, wrapper_pid);
@@ -1857,6 +1904,148 @@ profiled_sleep()
             &subprocess_output,
             PROFILED_FUNC_NAME,
             "subprocess profile should contain Python child function",
+        );
+    }
+
+    fn assert_subprocess_exits_before_attach(context: &str) {
+        let Some(shell) = require_executable("sh", context) else {
+            return;
+        };
+
+        let python = common::python_path();
+        let shell_escaped = escape_single_quoted_literal(&shell.to_string_lossy());
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let output_path = temp_dir.path().join("profile.svg");
+        let wrapper_path = temp_dir.path().join("wrapper.sh");
+        let wrapper_escaped = escape_single_quoted_literal(&wrapper_path.to_string_lossy());
+        let root_script_path = temp_dir.path().join("root_script.py");
+
+        write_script(&wrapper_path, "#!/bin/sh\nsleep 0.05\nexit 0\n");
+
+        let root_script = format!(
+            "import socket, subprocess, time\n\
+             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
+             sock.connect(('127.0.0.1', {port}))\n\
+             child = subprocess.Popen(\n\
+                 ['{shell_escaped}', '{wrapper_escaped}'],\n\
+                 stdout=subprocess.DEVNULL,\n\
+                 stderr=subprocess.DEVNULL,\n\
+             )\n\
+             sock.sendall(f'ready:{{child.pid}}\\n'.encode())\n\
+             time.sleep(3)\n"
+        );
+        std::fs::write(&root_script_path, root_script).expect("Failed to write root script");
+
+        let output_path_str = output_path.to_string_lossy().to_string();
+        let child = spawn_chronon_run_with_options(
+            &["--subprocesses"],
+            &output_path_str,
+            "2",
+            &[&python, root_script_path.to_str().unwrap()],
+        );
+        let wrapper_pid = wait_for_ready_pid_or_panic(
+            &listener,
+            "Fast-exit subprocess parent did not connect",
+            "Fast-exit subprocess parent did not send ready pid",
+        );
+
+        let output = child
+            .wait_with_output()
+            .expect("Failed to wait for chronon");
+
+        assert_chronon_success(&output, context);
+        assert_stderr_contains(
+            &output,
+            &format!("Subprocess {wrapper_pid} exited before Chronon could attach (python)"),
+            "stderr should soften transient subprocess attach misses",
+        );
+        assert_stderr_contains(
+            &output,
+            "Subprocess summary: 1 discovered, 0 attached, 1 exited before attach",
+            "stderr should count exited-before-attach subprocesses in the summary",
+        );
+    }
+
+    fn assert_subprocess_clean_exit_before_shutdown(context: &str) {
+        let python = common::python_path();
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let output_path = temp_dir.path().join("profile.svg");
+        let child_script_path = temp_dir.path().join("child_script.py");
+        let root_script_path = temp_dir.path().join("root_script.py");
+        let python_escaped = escape_single_quoted_literal(&python);
+        let child_script_escaped =
+            escape_single_quoted_literal(&child_script_path.to_string_lossy());
+
+        std::fs::write(
+            &child_script_path,
+            r"
+import time
+
+def profiled_sleep():
+    time.sleep(1.0)
+
+profiled_sleep()
+",
+        )
+        .expect("Failed to write subprocess child script");
+
+        let root_script = format!(
+            "import socket, subprocess, time\n\
+             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
+             sock.connect(('127.0.0.1', {port}))\n\
+             child = subprocess.Popen(\n\
+                 ['{python_escaped}', '{child_script_escaped}'],\n\
+                 stdout=subprocess.DEVNULL,\n\
+                 stderr=subprocess.DEVNULL,\n\
+             )\n\
+             sock.sendall(f'ready:{{child.pid}}\\n'.encode())\n\
+             time.sleep(4)\n"
+        );
+        std::fs::write(&root_script_path, root_script).expect("Failed to write root script");
+
+        let output_path_str = output_path.to_string_lossy().to_string();
+        let child = spawn_chronon_run_with_options(
+            &["--subprocesses"],
+            &output_path_str,
+            "3",
+            &[&python, root_script_path.to_str().unwrap()],
+        );
+        let child_pid = wait_for_ready_pid_or_panic(
+            &listener,
+            "Short-lived child parent did not connect",
+            "Short-lived child parent did not send ready pid",
+        );
+
+        let output = child
+            .wait_with_output()
+            .expect("Failed to wait for chronon");
+
+        assert_chronon_success(&output, context);
+        assert_stderr_contains(
+            &output,
+            &format!("Attached subprocess {child_pid} (python)"),
+            "stderr should show subprocess attach success before child exits",
+        );
+        assert_stderr_contains(
+            &output,
+            "Subprocess summary: 1 discovered, 1 attached, 0 exited before attach",
+            "stderr should keep successfully attached subprocesses counted as attached",
+        );
+        assert_stderr_not_contains(
+            &output,
+            "already gone during shutdown",
+            "stderr should not warn when an attached subprocess profiler already exited cleanly",
+        );
+
+        let subprocess_output =
+            chronon::children::subprocess_output_path(&output_path_str, child_pid);
+        assert_svg_output(&subprocess_output);
+        super::assert_file_contains(
+            &subprocess_output,
+            PROFILED_FUNC_NAME,
+            "short-lived subprocess profile should contain Python child function",
         );
     }
 
@@ -1943,6 +2132,20 @@ profiled_sleep()
         assert_subprocess_wrapper_exec_chain_with_delay(
             "0.8",
             "Track shell wrapper subprocess that execs Python within grace window",
+        );
+    }
+
+    #[test]
+    fn test_run_subprocesses_softens_transient_attach_miss() {
+        assert_subprocess_exits_before_attach(
+            "Subprocess that exits before attach should surface as a soft warning",
+        );
+    }
+
+    #[test]
+    fn test_run_subprocesses_does_not_warn_for_clean_child_shutdown() {
+        assert_subprocess_clean_exit_before_shutdown(
+            "Short-lived attached subprocess should not look like a shutdown failure",
         );
     }
 

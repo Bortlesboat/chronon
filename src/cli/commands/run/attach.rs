@@ -6,9 +6,11 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fmt, process};
 
 use chronon::ThreadSelection;
 use chronon_process::startup::ExecutableKind;
+use chronon_process::state::process_exists;
 use colored::Colorize;
 
 #[cfg(not(feature = "native"))]
@@ -16,8 +18,16 @@ use crate::cli::output::native_feature_required_diagnostic;
 #[cfg(feature = "native")]
 use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::write_status_line;
-use crate::cli::output::{ensure_process_exists, fatal_with, symbols, target_pid_diagnostic};
+use crate::cli::output::{
+    detected_unsupported_python_runtime, ensure_process_exists, fatal_with,
+    internal_subprocess_profiler_active, symbols, target_pid_diagnostic, write_ui_line,
+    UiEventKind, UiScope,
+};
 use crate::cli::unwinder::{AnyUnwinder, InitializedAnyUnwinder, UninitUnwinder};
+use crate::subprocess_tracker::{
+    log_subprocess_warning, subprocess_mode_tag, SUBPROCESS_EXIT_ATTACH_FAILED,
+    SUBPROCESS_EXIT_TARGET_GONE,
+};
 #[cfg(feature = "native")]
 use chronon::ProfilingMode;
 
@@ -27,6 +37,125 @@ use super::session::{print_profiling_banner, run_profiling_session, ProfilingSes
 use super::startup;
 use super::RunConfig;
 
+fn extract_cpython_version(text: &str) -> Option<&str> {
+    let start = text.find("CPython ")? + "CPython ".len();
+    let remainder = &text[start..];
+    let end = remainder
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(remainder.len());
+    let version = remainder[..end].trim_end_matches('.');
+    (!version.is_empty()).then_some(version)
+}
+
+fn short_subprocess_attach_reason(pid: i32, err: &chronon::Error) -> String {
+    if let Some(message) = detected_unsupported_python_runtime(pid) {
+        if let Some(version) = extract_cpython_version(&message.summary)
+            .or_else(|| extract_cpython_version(&message.cause))
+        {
+            return format!("unsupported Python runtime (CPython {version})");
+        }
+        return message.summary;
+    }
+
+    if err.is_not_python() {
+        return "not a Python process".to_string();
+    }
+
+    err.to_string()
+}
+
+fn short_subprocess_startup_reason(
+    error: &startup::StartupError,
+    startup_timeout_ms: u64,
+) -> (i32, String) {
+    match error {
+        startup::StartupError::ProcessGone(_) => (
+            SUBPROCESS_EXIT_TARGET_GONE,
+            "exited before Chronon could attach".to_string(),
+        ),
+        startup::StartupError::TimedOut { .. } => (
+            SUBPROCESS_EXIT_ATTACH_FAILED,
+            format!("attach failed: startup timed out after {startup_timeout_ms} ms"),
+        ),
+        startup::StartupError::Operation { step, detail } => (
+            SUBPROCESS_EXIT_ATTACH_FAILED,
+            format!("attach failed: {step} failed: {detail}"),
+        ),
+        startup::StartupError::Message(message) => (
+            SUBPROCESS_EXIT_ATTACH_FAILED,
+            format!("attach failed: {message}"),
+        ),
+        startup::StartupError::Direct { summary, .. } => {
+            if let Some(version) = extract_cpython_version(summary) {
+                return (
+                    SUBPROCESS_EXIT_ATTACH_FAILED,
+                    format!("attach failed: unsupported Python runtime (CPython {version})"),
+                );
+            }
+            if summary.contains("not Python") {
+                return (
+                    SUBPROCESS_EXIT_ATTACH_FAILED,
+                    "attach failed: not a Python process".to_string(),
+                );
+            }
+            (
+                SUBPROCESS_EXIT_ATTACH_FAILED,
+                format!("attach failed: {summary}"),
+            )
+        }
+        startup::StartupError::Cleanup { startup, .. } => {
+            short_subprocess_startup_reason(startup, startup_timeout_ms)
+        }
+    }
+}
+
+fn exit_internal_subprocess(
+    pid: i32,
+    capture: crate::cli::CaptureOptions,
+    code: i32,
+    message: impl fmt::Display,
+) -> ! {
+    let rendered = message.to_string();
+    let mode = subprocess_mode_tag(capture);
+    tracing::debug!(
+        target: "chronon::subprocess::startup",
+        child_pid = pid,
+        exit_code = code,
+        mode,
+        message = %rendered,
+        "internal subprocess attach failed"
+    );
+    log_subprocess_warning(pid, capture, &rendered);
+    process::exit(code);
+}
+
+fn write_internal_subprocess_attached(pid: i32, capture: crate::cli::CaptureOptions) {
+    let mode = subprocess_mode_tag(capture);
+    tracing::debug!(
+        target: "chronon::subprocess::startup",
+        child_pid = pid,
+        mode,
+        "internal subprocess attach succeeded"
+    );
+    write_ui_line(
+        UiEventKind::Info,
+        UiScope::Subprocess { pid },
+        format_args!(
+            "{} Attached subprocess {} ({})",
+            symbols::BULLET.green(),
+            pid.to_string().yellow().bold(),
+            mode
+        ),
+    );
+}
+
+fn internal_native_only_capture() -> crate::cli::CaptureOptions {
+    crate::cli::CaptureOptions {
+        native_only: true,
+        ..crate::cli::CaptureOptions::default()
+    }
+}
+
 /// Attach to a running process and profile it.
 ///
 /// Probes the target until it becomes ready for the requested profiling mode,
@@ -34,7 +163,16 @@ use super::RunConfig;
 pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
     let mode = get_profiling_mode(&config.format, &config.opts);
     let unwinder_config = create_unwinder_config(mode, &config.opts);
+    let internal_subprocess = internal_subprocess_profiler_active();
 
+    if internal_subprocess && !process_exists(pid) {
+        exit_internal_subprocess(
+            pid,
+            config.opts.capture,
+            SUBPROCESS_EXIT_TARGET_GONE,
+            "exited before Chronon could attach",
+        );
+    }
     ensure_process_exists(pid);
 
     if config.opts.capture.native_only {
@@ -58,11 +196,13 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
         fatal_with(native_feature_required_diagnostic());
     }
 
-    write_status_line(format_args!(
-        "{} Attaching to process {}...",
-        symbols::BULLET.cyan(),
-        pid.to_string().yellow().bold()
-    ));
+    if !internal_subprocess {
+        write_status_line(format_args!(
+            "{} Attaching to process {}...",
+            symbols::BULLET.cyan(),
+            pid.to_string().yellow().bold()
+        ));
+    }
 
     let executable = startup::attached_pid_executable(pid);
     let startup_context = startup::StartupProbeContext::new(
@@ -74,16 +214,36 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
         Duration::from_millis(config.startup_timeout_ms),
     );
 
-    let unwinder = match startup::run_attached_pid_startup(pid, startup_context) {
-        Ok(unwinder) => unwinder,
-        Err(err) => {
-            fatal_with(err);
+    let unwinder = if internal_subprocess {
+        match startup::run_attached_pid_startup_raw(pid, startup_context) {
+            Ok(unwinder) => unwinder,
+            Err(err) => {
+                let (code, message) =
+                    short_subprocess_startup_reason(&err, config.startup_timeout_ms);
+                exit_internal_subprocess(pid, config.opts.capture, code, message);
+            }
+        }
+    } else {
+        match startup::run_attached_pid_startup(pid, startup_context) {
+            Ok(unwinder) => unwinder,
+            Err(err) => fatal_with(err),
         }
     };
 
     let mut unwinder = match unwinder.init(config.opts.capture.thread_selection()) {
         Ok(unwinder) => unwinder,
         Err(err) => {
+            if internal_subprocess {
+                exit_internal_subprocess(
+                    pid,
+                    config.opts.capture,
+                    SUBPROCESS_EXIT_ATTACH_FAILED,
+                    format!(
+                        "attach failed: {}",
+                        short_subprocess_attach_reason(pid, &err)
+                    ),
+                );
+            }
             fatal_with(target_pid_diagnostic(
                 format!(
                     "Chronon attached to process {pid}, but profiling could not be initialized."
@@ -95,14 +255,26 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
     };
 
     if let Err(err) = ensure_exception_detection_supported(&config.opts.capture.mode, &unwinder) {
+        if internal_subprocess {
+            exit_internal_subprocess(
+                pid,
+                config.opts.capture,
+                SUBPROCESS_EXIT_ATTACH_FAILED,
+                format!("attach failed: {}", err),
+            );
+        }
         fatal_with(err);
     }
 
-    write_status_line(format_args!(
-        "{} {}",
-        symbols::BULLET.green(),
-        "Successfully attached!".green().bold()
-    ));
+    if internal_subprocess {
+        write_internal_subprocess_attached(pid, config.opts.capture);
+    } else {
+        write_status_line(format_args!(
+            "{} {}",
+            symbols::BULLET.green(),
+            "Successfully attached!".green().bold()
+        ));
+    }
 
     run_attached_session(pid, target_rate, running, config, &mut unwinder);
 }
@@ -130,15 +302,26 @@ fn attach_native_unwinder(
     attach_mode: &str,
     success_message: &str,
 ) -> InitializedAnyUnwinder {
-    write_status_line(format_args!(
-        "{} Attaching to process {} ({attach_mode})...",
-        symbols::BULLET.cyan(),
-        pid.to_string().yellow().bold()
-    ));
+    let internal_subprocess = internal_subprocess_profiler_active();
+    if !internal_subprocess {
+        write_status_line(format_args!(
+            "{} Attaching to process {} ({attach_mode})...",
+            symbols::BULLET.cyan(),
+            pid.to_string().yellow().bold()
+        ));
+    }
 
     let unwinder = match AnyUnwinder::create_native_only(pid, mode, native_config, collect_stats) {
         Ok(unwinder) => unwinder,
         Err(err) => {
+            if internal_subprocess {
+                exit_internal_subprocess(
+                    pid,
+                    internal_native_only_capture(),
+                    SUBPROCESS_EXIT_ATTACH_FAILED,
+                    format!("attach failed: {}", err),
+                );
+            }
             fatal_with(target_error_diagnostic(
                 format!("Chronon couldn't attach to process {pid} for native profiling."),
                 &err,
@@ -149,6 +332,17 @@ fn attach_native_unwinder(
     let unwinder = match unwinder.init(ThreadSelection::AllThreads) {
         Ok(unwinder) => unwinder,
         Err(err) => {
+            if internal_subprocess {
+                exit_internal_subprocess(
+                    pid,
+                    internal_native_only_capture(),
+                    SUBPROCESS_EXIT_ATTACH_FAILED,
+                    format!(
+                        "attach failed: {}",
+                        short_subprocess_attach_reason(pid, &err)
+                    ),
+                );
+            }
             fatal_with(target_error_diagnostic(
                 format!(
                     "Chronon attached to process {pid}, but native profiling could not be initialized."
@@ -158,11 +352,15 @@ fn attach_native_unwinder(
         }
     };
 
-    write_status_line(format_args!(
-        "{} {}",
-        symbols::BULLET.green(),
-        success_message.green().bold()
-    ));
+    if internal_subprocess {
+        write_internal_subprocess_attached(pid, internal_native_only_capture());
+    } else {
+        write_status_line(format_args!(
+            "{} {}",
+            symbols::BULLET.green(),
+            success_message.green().bold()
+        ));
+    }
 
     unwinder
 }

@@ -14,6 +14,8 @@ use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 pub mod symbols {
     pub const ARROW: &str = "→";
@@ -22,6 +24,30 @@ pub mod symbols {
     pub const FRAME_CONNECTOR: &str = "├";
     pub const FRAME_END: &str = "╰";
     pub const WARNING: &str = "⚠";
+}
+
+pub(crate) const INTERNAL_SUBPROCESS_PROFILER_ENV: &str = "CHRONON_SUBPROCESS_PROFILER";
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiVerbosity {
+    Normal,
+    Quiet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiEventKind {
+    Progress,
+    Info,
+    Warning,
+    Error,
+    Summary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiScope {
+    Root,
+    Subprocess { pid: i32 },
 }
 
 /// Contributor rule for user-facing diagnostics:
@@ -206,7 +232,101 @@ fn write_best_effort_line<W: Write>(out: &mut W, args: fmt::Arguments<'_>) {
     let _ = out.flush();
 }
 
+static PROGRESS_LINE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[must_use]
+pub fn current_ui_verbosity() -> UiVerbosity {
+    UiVerbosity::Normal
+}
+
+#[must_use]
+pub fn internal_subprocess_profiler_active() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| std::env::var_os(INTERNAL_SUBPROCESS_PROFILER_ENV).is_some())
+}
+
+#[must_use]
+pub fn should_render_ui_event(kind: UiEventKind, verbosity: UiVerbosity) -> bool {
+    match verbosity {
+        UiVerbosity::Normal => true,
+        UiVerbosity::Quiet => matches!(
+            kind,
+            UiEventKind::Warning | UiEventKind::Error | UiEventKind::Summary
+        ),
+    }
+}
+
+fn stderr_is_terminal() -> bool {
+    std::io::stderr().is_terminal()
+}
+
+pub fn clear_progress_line_if_needed() {
+    if !PROGRESS_LINE_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    if !stderr_is_terminal() {
+        return;
+    }
+
+    let mut stderr = std::io::stderr().lock();
+    let _ = write!(stderr, "\r\x1b[2K");
+    let _ = stderr.flush();
+}
+
+pub fn mark_progress_line_active() {
+    PROGRESS_LINE_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+pub fn clear_progress_line() {
+    if !stderr_is_terminal() {
+        return;
+    }
+
+    let mut stderr = std::io::stderr().lock();
+    let _ = write!(stderr, "\r\x1b[2K");
+    let _ = stderr.flush();
+}
+
+pub fn progress_ui_enabled() -> bool {
+    should_render_ui_event(UiEventKind::Progress, current_ui_verbosity())
+}
+
+fn write_ui_message(kind: UiEventKind, _scope: UiScope, newline: bool, args: fmt::Arguments<'_>) {
+    if !should_render_ui_event(kind, current_ui_verbosity()) {
+        return;
+    }
+
+    if kind != UiEventKind::Progress {
+        if internal_subprocess_profiler_active() {
+            clear_progress_line();
+        } else {
+            clear_progress_line_if_needed();
+        }
+    }
+
+    let mut stderr = std::io::stderr().lock();
+    if newline {
+        write_best_effort_line(&mut stderr, args);
+    } else {
+        write_best_effort(&mut stderr, args);
+        let _ = stderr.flush();
+    }
+}
+
 fn emit_diagnostic(message: &CliDiagnostic) {
+    let kind = match message.severity {
+        Severity::Warning => UiEventKind::Warning,
+        _ => UiEventKind::Error,
+    };
+    if !should_render_ui_event(kind, current_ui_verbosity()) {
+        return;
+    }
+
+    if internal_subprocess_profiler_active() {
+        clear_progress_line();
+    } else {
+        clear_progress_line_if_needed();
+    }
     let _ = std::io::stdout().flush();
     let mut rendered = String::new();
     report_handler()
@@ -217,14 +337,23 @@ fn emit_diagnostic(message: &CliDiagnostic) {
 }
 
 pub fn write_status_line(args: fmt::Arguments<'_>) {
-    let mut stderr = std::io::stderr().lock();
-    write_best_effort_line(&mut stderr, args);
+    write_ui_message(UiEventKind::Info, UiScope::Root, true, args);
 }
 
 pub fn write_status(args: fmt::Arguments<'_>) {
-    let mut stderr = std::io::stderr().lock();
-    write_best_effort(&mut stderr, args);
-    let _ = stderr.flush();
+    write_ui_message(UiEventKind::Info, UiScope::Root, false, args);
+}
+
+pub fn write_ui_line(kind: UiEventKind, scope: UiScope, args: fmt::Arguments<'_>) {
+    write_ui_message(kind, scope, true, args);
+}
+
+pub fn write_warning_line(args: fmt::Arguments<'_>) {
+    write_ui_message(UiEventKind::Warning, UiScope::Root, true, args);
+}
+
+pub fn write_summary_line(args: fmt::Arguments<'_>) {
+    write_ui_message(UiEventKind::Summary, UiScope::Root, true, args);
 }
 
 pub fn fatal_with(message: CliDiagnostic) -> ! {

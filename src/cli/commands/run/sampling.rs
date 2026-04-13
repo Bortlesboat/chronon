@@ -13,7 +13,10 @@ use colored::Colorize;
 
 use chronon_formats::collectors::Collector;
 
-use crate::cli::output::{snapshot_write_error_diagnostic, symbols, warn_with, CliDiagnostic};
+use crate::cli::output::{
+    mark_progress_line_active, progress_ui_enabled, snapshot_write_error_diagnostic, symbols,
+    warn_with, write_status_line, CliDiagnostic,
+};
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::control::{self, ControlChannel, ControlCommand};
 
@@ -195,12 +198,12 @@ fn handle_control_command(
         ControlCommand::Snapshot => {
             *snapshot_seq += 1;
             let snap_path = control::snapshot_filename(output_base, *snapshot_seq);
-            eprintln!(
-                "\n{} Snapshot #{} → {}",
+            write_status_line(format_args!(
+                "{} Snapshot #{} → {}",
                 symbols::BULLET.cyan(),
                 snapshot_seq,
                 snap_path
-            );
+            ));
             if let Err(err) = collector.snapshot(&snap_path) {
                 warn_with(snapshot_write_error_diagnostic(&snap_path, &err));
                 ctl.respond_err(cmd, &err.to_string());
@@ -224,7 +227,10 @@ fn handle_control_command(
         ControlCommand::Enable => {
             if !*collection_enabled {
                 *collection_enabled = true;
-                eprintln!("\n{} Collection resumed", symbols::BULLET.green());
+                write_status_line(format_args!(
+                    "{} Collection resumed",
+                    symbols::BULLET.green()
+                ));
             }
             ctl.respond_ok(cmd, None);
             false
@@ -232,14 +238,20 @@ fn handle_control_command(
         ControlCommand::Disable => {
             if *collection_enabled {
                 *collection_enabled = false;
-                eprintln!("\n{} Collection paused", symbols::BULLET.yellow());
+                write_status_line(format_args!(
+                    "{} Collection paused",
+                    symbols::BULLET.yellow()
+                ));
             }
             ctl.respond_ok(cmd, None);
             false
         }
         ControlCommand::Stop => {
             tracing::debug!(target: "chronon::control", "sample_loop exit: stop via control channel");
-            eprintln!("\n{} Stopped via control channel", symbols::BULLET.cyan());
+            write_status_line(format_args!(
+                "{} Stopped via control channel",
+                symbols::BULLET.cyan()
+            ));
             true
         }
     }
@@ -324,7 +336,7 @@ pub(super) fn sample_loop(
     let mut snapshot_seq: u32 = 0;
     let mut collection_enabled = true;
     let mut stop_via_control = false;
-    let interactive = std::io::stdout().is_terminal();
+    let interactive = std::io::stderr().is_terminal() && progress_ui_enabled();
     let mut process_watch = ProcessWatch::new(unwinder.pid(), unwinder.allows_exec_transitions());
     // Keep a fixed cadence so sleep overshoot does not permanently lower the achieved rate.
     let mut next_sample_deadline = ctx
@@ -342,7 +354,10 @@ pub(super) fn sample_loop(
 
         if !ctx.running.load(Ordering::SeqCst) {
             tracing::debug!(target: "chronon::session", "sample_loop exit: user interrupted");
-            println!("\n{} Interrupted by user", symbols::BULLET.yellow());
+            write_status_line(format_args!(
+                "{} Interrupted by user",
+                symbols::BULLET.yellow()
+            ));
             break;
         }
 
@@ -462,20 +477,20 @@ fn maybe_print_progress(
     let elapsed_safe = elapsed.max(0.001);
     let collected_rate = loop_stats.total_attempts as f64 / elapsed_safe;
     let colorize = colored::control::SHOULD_COLORIZE.should_colorize();
-    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
 
     // Common preamble: clear line, status dot, timing, sample count.
-    let _ = write!(stdout, "\r\x1b[2K");
+    let _ = write!(stderr, "\r\x1b[2K");
     let _ = write_progress_fragment(
-        &mut stdout,
+        &mut stderr,
         colorize,
         animated_status_dot_style(progress_tick),
         STATUS_DOT,
     );
-    let _ = write!(stdout, " ");
-    let _ = write_timing_segment(&mut stdout, colorize, timing, elapsed);
+    let _ = write!(stderr, " ");
+    let _ = write_timing_segment(&mut stderr, colorize, timing, elapsed);
     let _ = write_labeled_segment(
-        &mut stdout,
+        &mut stderr,
         colorize,
         "samples",
         ProgressStyle::Cyan,
@@ -498,15 +513,15 @@ fn maybe_print_progress(
             .unwrap_or(0);
 
         let _ = write_labeled_segment(
-            &mut stdout,
+            &mut stderr,
             colorize,
             "iterations",
             ProgressStyle::Cyan,
             loop_stats.total_attempts,
         );
-        let _ = write!(stdout, " @ ");
+        let _ = write!(stderr, " @ ");
         let _ = write_progress_fragment(
-            &mut stdout,
+            &mut stderr,
             colorize,
             ProgressStyle::Cyan,
             SampleRateDisplay(collected_rate),
@@ -514,7 +529,7 @@ fn maybe_print_progress(
 
         if thread_count > 0 {
             let _ = write_labeled_segment(
-                &mut stdout,
+                &mut stderr,
                 colorize,
                 "threads",
                 ProgressStyle::Cyan,
@@ -523,17 +538,17 @@ fn maybe_print_progress(
         }
 
         let _ = write_labeled_segment(
-            &mut stdout,
+            &mut stderr,
             colorize,
             "errors",
             ProgressStyle::Yellow,
             loop_stats.error_count,
         );
-        let _ = write!(stdout, " ({error_pct:.1}%)");
+        let _ = write!(stderr, " ({error_pct:.1}%)");
 
         if merge_errors > 0 {
             let _ = write_labeled_segment(
-                &mut stdout,
+                &mut stderr,
                 colorize,
                 "failed merges",
                 ProgressStyle::Yellow,
@@ -541,15 +556,16 @@ fn maybe_print_progress(
             );
         }
     } else {
-        let _ = write!(stdout, " @ ");
+        let _ = write!(stderr, " @ ");
         let _ = write_progress_fragment(
-            &mut stdout,
+            &mut stderr,
             colorize,
             ProgressStyle::Cyan,
             SampleRateDisplay(collected_rate),
         );
     }
-    let _ = stdout.flush();
+    let _ = stderr.flush();
+    mark_progress_line_active();
 }
 
 #[cfg(test)]

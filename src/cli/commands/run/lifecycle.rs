@@ -18,7 +18,9 @@ use colored::Colorize;
 
 #[cfg(feature = "native")]
 use crate::cli::output::fatal_with;
-use crate::cli::output::{symbols, warn_with, CliDiagnostic};
+use crate::cli::output::{
+    internal_subprocess_profiler_active, warn_with, write_status_line, CliDiagnostic,
+};
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::cli::ProfileMode;
 use crate::subprocess_tracker;
@@ -28,14 +30,14 @@ use super::RunConfig;
 
 pub(super) struct TrackerGuard {
     root_pid: i32,
-    handle: Option<std::thread::JoinHandle<Vec<(i32, std::process::Child)>>>,
+    handle: Option<std::thread::JoinHandle<subprocess_tracker::TrackerRun>>,
     shutdown_tx: Option<Sender<()>>,
 }
 
 impl TrackerGuard {
     fn new(
         root_pid: i32,
-        handle: std::thread::JoinHandle<Vec<(i32, std::process::Child)>>,
+        handle: std::thread::JoinHandle<subprocess_tracker::TrackerRun>,
         shutdown_tx: Sender<()>,
     ) -> Self {
         Self {
@@ -57,7 +59,7 @@ impl Drop for TrackerGuard {
         };
 
         match handle.join() {
-            Ok(children) => subprocess_tracker::wait_for_children(self.root_pid, children),
+            Ok(run) => subprocess_tracker::wait_for_children(self.root_pid, run),
             Err(_) => {
                 warn_with(
                     CliDiagnostic::warning("The subprocess tracker thread panicked.")
@@ -92,16 +94,19 @@ pub(super) fn start_subprocess_tracker(
         capture: config.opts.capture,
         binary_compression: config.opts.binary_compression,
         gecko_skip_idle: config.opts.gecko_skip_idle,
-        show_stats: config.show_stats,
         poll_interval_ms: config.poll_interval_ms,
         startup_timeout_ms: config.startup_timeout_ms,
     };
 
-    println!(
-        "{} Subprocess tracking {}",
-        symbols::BULLET.magenta(),
-        "enabled".magenta().bold()
-    );
+    if !internal_subprocess_profiler_active() {
+        write_status_line(format_args!(
+            "{} {}",
+            crate::cli::output::symbols::BULLET.magenta(),
+            subprocess_tracker::subprocess_tracking_enabled_message(&sub_config)
+                .magenta()
+                .bold()
+        ));
+    }
 
     let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
     match subprocess_tracker::spawn_tracker(pid, running, shutdown_rx, sub_config) {

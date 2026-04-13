@@ -1154,10 +1154,10 @@ fn attached_pid_startup_diagnostic(
     }
 }
 
-pub(super) fn run_attached_pid_startup(
+pub(super) fn run_attached_pid_startup_raw(
     pid: i32,
     context: StartupProbeContext<'_>,
-) -> Result<AnyUnwinder, CliDiagnostic> {
+) -> StartupResult<AnyUnwinder> {
     tracing::debug!(
         target: "chronon::startup::probe",
         pid,
@@ -1170,7 +1170,14 @@ pub(super) fn run_attached_pid_startup(
 
     let deadlines = StartupProbeDeadline::from_deadline(Instant::now() + context.startup_timeout());
     let mut adapter = AttachedPidStartupAdapter { pid };
-    run_startup_loop(&mut adapter, context, &deadlines).map_err(|err| {
+    run_startup_loop(&mut adapter, context, &deadlines)
+}
+
+pub(super) fn run_attached_pid_startup(
+    pid: i32,
+    context: StartupProbeContext<'_>,
+) -> Result<AnyUnwinder, CliDiagnostic> {
+    run_attached_pid_startup_raw(pid, context).map_err(|err| {
         attached_pid_startup_diagnostic(pid, context.executable, context.startup_timeout(), err)
     })
 }

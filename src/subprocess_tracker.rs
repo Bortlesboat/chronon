@@ -4,7 +4,7 @@
 //! instance for each one.  Uses the library's [`ChildProcessMonitor`] for
 //! polling and [`discover_children`] for platform-specific enumeration.
 
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use colored::Colorize;
 
-use crate::cli::output::symbols;
+use crate::cli::output::{
+    symbols, write_status_line, write_summary_line, write_ui_line, write_warning_line, UiEventKind,
+    UiScope, INTERNAL_SUBPROCESS_PROFILER_ENV,
+};
 use crate::cli::{CaptureOptions, OutputFormat};
 
 use chronon::children::{self, ChildProcessMonitor};
@@ -22,8 +25,39 @@ const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CHILD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const PYTHON_GRACE_WINDOW_MULTIPLIER: u64 = 3;
 const PYTHON_GRACE_WINDOW_FLOOR_MS: u64 = 1_500;
-pub(crate) const SUBPROCESS_PROFILER_ENV: &str = "CHRONON_SUBPROCESS_PROFILER";
 
+pub(crate) const SUBPROCESS_EXIT_TARGET_GONE: i32 = 40;
+pub(crate) const SUBPROCESS_EXIT_ATTACH_FAILED: i32 = 42;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SubprocessSummary {
+    pub discovered: usize,
+    pub attached: usize,
+    pub exited_before_attach: usize,
+    pub never_became_python: usize,
+    pub failed_to_attach: usize,
+}
+
+impl SubprocessSummary {
+    fn finalize_attached(&mut self) {
+        self.attached = self.discovered.saturating_sub(
+            self.exited_before_attach + self.never_became_python + self.failed_to_attach,
+        );
+    }
+}
+
+#[derive(Debug)]
+pub struct TrackerRun {
+    children: Vec<(i32, Child)>,
+    summary: SubprocessSummary,
+}
+
+#[derive(Debug, Default)]
+struct PendingPythonPollOutcome {
+    ready: Vec<i32>,
+    disappeared: Vec<i32>,
+    timed_out: Vec<i32>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingPythonSubprocess {
     pid: i32,
@@ -53,8 +87,8 @@ impl PendingPythonSubprocesses {
         grace_timeout: Duration,
         mut pid_exists: impl FnMut(i32) -> bool,
         mut is_python_process: impl FnMut(i32) -> bool,
-    ) -> Vec<i32> {
-        let mut ready = Vec::new();
+    ) -> PendingPythonPollOutcome {
+        let mut outcome = PendingPythonPollOutcome::default();
 
         self.subprocesses.retain(|pending| {
             if !pid_exists(pending.pid) {
@@ -63,6 +97,7 @@ impl PendingPythonSubprocesses {
                     child_pid = pending.pid,
                     "dropping disappeared subprocess before Python readiness"
                 );
+                outcome.disappeared.push(pending.pid);
                 return false;
             }
 
@@ -73,7 +108,7 @@ impl PendingPythonSubprocesses {
                     elapsed_ms = now.saturating_duration_since(pending.first_seen_at).as_millis(),
                     "subprocess became Python within grace window"
                 );
-                ready.push(pending.pid);
+                outcome.ready.push(pending.pid);
                 return false;
             }
 
@@ -84,17 +119,18 @@ impl PendingPythonSubprocesses {
                     grace_ms = grace_timeout.as_millis(),
                     "skipping subprocess that never became Python within grace window"
                 );
+                outcome.timed_out.push(pending.pid);
                 return false;
             }
 
             true
         });
 
-        ready
+        outcome
     }
 }
 
-fn python_readiness_grace_window_ms(startup_timeout_ms: u64) -> u64 {
+pub(crate) fn python_readiness_grace_window_ms(startup_timeout_ms: u64) -> u64 {
     startup_timeout_ms
         .saturating_mul(PYTHON_GRACE_WINDOW_MULTIPLIER)
         .max(PYTHON_GRACE_WINDOW_FLOOR_MS)
@@ -114,16 +150,214 @@ pub struct SubprocessConfig {
     pub binary_compression: bool,
     /// Skip idle threads in Gecko output.
     pub gecko_skip_idle: bool,
-    /// Show detailed error statistics.
-    pub show_stats: bool,
     /// Polling interval for subprocess discovery in milliseconds.
     pub poll_interval_ms: u64,
     /// Startup attach/probe timeout in milliseconds.
     pub startup_timeout_ms: u64,
 }
 
+#[must_use]
+pub(crate) fn subprocess_mode_tag(capture: CaptureOptions) -> &'static str {
+    if capture.native_only {
+        "--native-only"
+    } else if capture.native {
+        "--native"
+    } else {
+        "python"
+    }
+}
+
+fn subprocess_tracker_mode_label(capture: CaptureOptions) -> String {
+    let tag = subprocess_mode_tag(capture);
+    if capture.native_only || capture.native {
+        tag.to_string()
+    } else {
+        format!("{tag} attach")
+    }
+}
+
+pub(crate) fn subprocess_tracking_enabled_message(config: &SubprocessConfig) -> String {
+    let mode_name = config.capture.mode.name();
+    if config.capture.native_only {
+        format!(
+            "Subprocess tracking enabled ({}; --mode {}; all children; no Python readiness wait)",
+            subprocess_tracker_mode_label(config.capture),
+            mode_name
+        )
+    } else {
+        format!(
+            "Subprocess tracking enabled ({}; --mode {}; Python children only; grace {} ms)",
+            subprocess_tracker_mode_label(config.capture),
+            mode_name,
+            python_readiness_grace_window_ms(config.startup_timeout_ms)
+        )
+    }
+}
+
+fn format_subprocess_summary(summary: SubprocessSummary) -> String {
+    let mut segments = vec![
+        format!("{} discovered", summary.discovered),
+        format!("{} attached", summary.attached),
+        format!("{} exited before attach", summary.exited_before_attach),
+    ];
+    if summary.never_became_python > 0 {
+        segments.push(format!(
+            "{} never became Python",
+            summary.never_became_python
+        ));
+    }
+    if summary.failed_to_attach > 0 {
+        segments.push(format!("{} failed to attach", summary.failed_to_attach));
+    }
+    format!("Subprocess summary: {}", segments.join(", "))
+}
+
+fn log_subprocess_summary(root_pid: i32, summary: SubprocessSummary) {
+    tracing::debug!(
+        target: "chronon::subprocess",
+        root_pid,
+        discovered = summary.discovered,
+        attached = summary.attached,
+        exited_before_attach = summary.exited_before_attach,
+        never_became_python = summary.never_became_python,
+        failed_to_attach = summary.failed_to_attach,
+        "subprocess tracking summary"
+    );
+}
+
+pub(crate) fn log_subprocess_warning(
+    child_pid: i32,
+    capture: CaptureOptions,
+    message: impl std::fmt::Display,
+) {
+    write_ui_line(
+        UiEventKind::Warning,
+        UiScope::Subprocess { pid: child_pid },
+        format_args!(
+            "{} Subprocess {} {} ({})",
+            symbols::WARNING.yellow(),
+            child_pid.to_string().yellow().bold(),
+            message,
+            subprocess_mode_tag(capture)
+        ),
+    );
+}
+
+fn classify_child_startup_exit(status: ExitStatus) -> Option<i32> {
+    match status.code() {
+        Some(SUBPROCESS_EXIT_TARGET_GONE) => Some(SUBPROCESS_EXIT_TARGET_GONE),
+        Some(SUBPROCESS_EXIT_ATTACH_FAILED) => Some(SUBPROCESS_EXIT_ATTACH_FAILED),
+        _ => None,
+    }
+}
+
+fn record_profiler_spawn_result(run: &mut TrackerRun, child_pid: i32, config: &SubprocessConfig) {
+    match spawn_profiler(child_pid, config) {
+        Ok(child) => {
+            tracing::debug!(
+                target: "chronon::subprocess",
+                child_pid,
+                profiler_pid = child.id(),
+                mode = subprocess_mode_tag(config.capture),
+                "spawned internal subprocess profiler"
+            );
+            run.children.push((child_pid, child));
+        }
+        Err(reason) => {
+            tracing::debug!(
+                target: "chronon::subprocess::startup",
+                child_pid,
+                error = %reason,
+                mode = subprocess_mode_tag(config.capture),
+                "failed to start internal subprocess profiler"
+            );
+            run.summary.failed_to_attach += 1;
+            log_subprocess_warning(
+                child_pid,
+                config.capture,
+                format!("attach failed: {reason}"),
+            );
+        }
+    }
+}
+
+fn record_pre_attach_outcome(
+    run: &mut TrackerRun,
+    outcome: PendingPythonPollOutcome,
+    grace_timeout: Duration,
+    capture: CaptureOptions,
+) -> Vec<i32> {
+    for child_pid in &outcome.disappeared {
+        run.summary.exited_before_attach += 1;
+        log_subprocess_warning(*child_pid, capture, "exited before Chronon could attach");
+    }
+
+    for child_pid in &outcome.timed_out {
+        run.summary.never_became_python += 1;
+        log_subprocess_warning(
+            *child_pid,
+            capture,
+            format!(
+                "never became Python within {} ms",
+                grace_timeout.as_millis()
+            ),
+        );
+    }
+
+    outcome.ready
+}
+
+fn record_python_poll_outcome(
+    run: &mut TrackerRun,
+    outcome: PendingPythonPollOutcome,
+    config: &SubprocessConfig,
+    grace_timeout: Duration,
+) {
+    for child_pid in record_pre_attach_outcome(run, outcome, grace_timeout, config.capture) {
+        record_profiler_spawn_result(run, child_pid, config);
+    }
+}
+
+fn finalize_pending_python(
+    run: &mut TrackerRun,
+    pending_python: &mut PendingPythonSubprocesses,
+    root_pid: i32,
+    config: &SubprocessConfig,
+    grace_timeout: Duration,
+) {
+    let drained = pending_python.take_ready(
+        Instant::now(),
+        grace_timeout,
+        chronon_process::state::process_exists,
+        chronon::is_python_process,
+    );
+    let ready = record_pre_attach_outcome(run, drained, grace_timeout, config.capture);
+    let ready_on_shutdown = ready.len();
+
+    if ready_on_shutdown > 0 {
+        tracing::debug!(
+            target: "chronon::subprocess",
+            root_pid,
+            count = ready_on_shutdown,
+            "tracker stopped before ready subprocesses could be attached"
+        );
+        run.summary.failed_to_attach += ready_on_shutdown;
+    }
+
+    let unresolved_pending = pending_python.subprocesses.len();
+    if unresolved_pending > 0 {
+        tracing::debug!(
+            target: "chronon::subprocess",
+            root_pid,
+            count = unresolved_pending,
+            "tracker stopped with unresolved pending subprocesses"
+        );
+        run.summary.failed_to_attach += unresolved_pending;
+    }
+}
+
 /// Spawn a `chronon run --pid <child_pid> --subprocesses …` process.
-fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Option<Child> {
+fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Result<Child, String> {
     let output = children::subprocess_output_path(&config.output, child_pid);
     tracing::debug!(
         target: "chronon::subprocess",
@@ -131,23 +365,22 @@ fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Option<Child> {
         output = %output,
         "starting subprocess profiler"
     );
-    eprintln!(
-        "{} Tracking subprocess {} {} {}",
-        symbols::BULLET.magenta(),
-        child_pid.to_string().yellow().bold(),
-        "->".bright_black(),
-        output.cyan()
+    write_ui_line(
+        UiEventKind::Info,
+        UiScope::Subprocess { pid: child_pid },
+        format_args!(
+            "{} Tracking subprocess {} {} {}",
+            symbols::BULLET.magenta(),
+            child_pid.to_string().yellow().bold(),
+            "->".bright_black(),
+            output.cyan()
+        ),
     );
 
     let chronon_exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
-            eprintln!(
-                "{} Failed to resolve chronon executable: {}",
-                "Warning:".yellow().bold(),
-                e
-            );
-            return None;
+            return Err(format!("couldn't resolve chronon executable: {e}"));
         }
     };
 
@@ -175,24 +408,21 @@ fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Option<Child> {
     if config.gecko_skip_idle {
         cmd.arg("--gecko-skip-idle");
     }
-    if config.show_stats {
-        cmd.arg("--show-stats");
-    }
 
-    cmd.env(SUBPROCESS_PROFILER_ENV, "1");
+    cmd.env(INTERNAL_SUBPROCESS_PROFILER_ENV, "1");
     cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    tracing::debug!(
+        target: "chronon::subprocess",
+        child_pid,
+        output = %output,
+        mode = subprocess_mode_tag(config.capture),
+        command = ?cmd,
+        "spawning internal subprocess profiler"
+    );
 
     match cmd.spawn() {
-        Ok(child) => Some(child),
-        Err(e) => {
-            eprintln!(
-                "{} Failed to spawn chronon for subprocess {}: {}",
-                "Warning:".yellow().bold(),
-                child_pid,
-                e
-            );
-            None
-        }
+        Ok(child) => Ok(child),
+        Err(e) => Err(format!("couldn't start internal profiler: {e}")),
     }
 }
 
@@ -206,7 +436,7 @@ pub fn spawn_tracker(
     running: Arc<AtomicBool>,
     shutdown_rx: Receiver<()>,
     config: SubprocessConfig,
-) -> std::io::Result<JoinHandle<Vec<(i32, Child)>>> {
+) -> std::io::Result<JoinHandle<TrackerRun>> {
     let poll_interval = Duration::from_millis(config.poll_interval_ms);
     let subprocess_startup_timeout =
         Duration::from_millis(python_readiness_grace_window_ms(config.startup_timeout_ms));
@@ -215,17 +445,20 @@ pub fn spawn_tracker(
     std::thread::Builder::new()
         .name(format!("subprocess-tracker-{root_pid}"))
         .spawn(move || {
-            let mut chronon_children: Vec<(i32, Child)> = Vec::new();
+            let mut run = TrackerRun {
+                children: Vec::new(),
+                summary: SubprocessSummary::default(),
+            };
             let mut pending_python = PendingPythonSubprocesses::default();
 
             while running.load(Ordering::SeqCst) {
                 let now = Instant::now();
                 let new_pids = monitor.poll();
                 for child_pid in new_pids {
+                    run.summary.discovered += 1;
+
                     if config.capture.native_only {
-                        if let Some(child) = spawn_profiler(child_pid, &config) {
-                            chronon_children.push((child_pid, child));
-                        }
+                        record_profiler_spawn_result(&mut run, child_pid, &config);
                         continue;
                     }
 
@@ -238,16 +471,13 @@ pub fn spawn_tracker(
                     pending_python.observe(child_pid, now);
                 }
 
-                for child_pid in pending_python.take_ready(
+                let outcome = pending_python.take_ready(
                     now,
                     subprocess_startup_timeout,
                     chronon_process::state::process_exists,
                     chronon::is_python_process,
-                ) {
-                    if let Some(child) = spawn_profiler(child_pid, &config) {
-                        chronon_children.push((child_pid, child));
-                    }
-                }
+                );
+                record_python_poll_outcome(&mut run, outcome, &config, subprocess_startup_timeout);
 
                 match shutdown_rx.recv_timeout(poll_interval) {
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
@@ -255,24 +485,33 @@ pub fn spawn_tracker(
                 }
             }
 
-            chronon_children
+            finalize_pending_python(
+                &mut run,
+                &mut pending_python,
+                root_pid,
+                &config,
+                subprocess_startup_timeout,
+            );
+
+            run
         })
 }
 
 /// Signal all child `chronon` processes to shut down gracefully (SIGINT) and
 /// wait for them to finish writing their output files.
-pub fn wait_for_children(root_pid: i32, children: Vec<(i32, Child)>) {
-    if children.is_empty() {
+pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
+    if run.summary.discovered == 0 && run.children.is_empty() {
         return;
     }
 
-    let total_children = children.len();
-    eprintln!(
-        "{} Waiting for {} subprocess profiler(s) to finish for target pid {}...",
-        symbols::BULLET.magenta(),
-        total_children.to_string().yellow().bold(),
-        root_pid.to_string().yellow().bold()
-    );
+    let total_children = run.children.len();
+    if total_children > 0 {
+        write_status_line(format_args!(
+            "{} Shutting down {} subprocess profiler(s)...",
+            symbols::BULLET.magenta(),
+            total_children.to_string().yellow().bold()
+        ));
+    }
 
     struct PendingProfiler {
         target_pid: i32,
@@ -283,10 +522,38 @@ pub fn wait_for_children(root_pid: i32, children: Vec<(i32, Child)>) {
         i32::try_from(child.id()).ok()
     }
 
+    fn record_child_exit(
+        run: &mut TrackerRun,
+        target_pid: i32,
+        status: ExitStatus,
+        exited_with_errors: &mut usize,
+    ) {
+        match classify_child_startup_exit(status) {
+            Some(SUBPROCESS_EXIT_TARGET_GONE) => {
+                run.summary.exited_before_attach += 1;
+            }
+            Some(SUBPROCESS_EXIT_ATTACH_FAILED) => {
+                run.summary.failed_to_attach += 1;
+            }
+            _ => {
+                if !status.success() {
+                    *exited_with_errors += 1;
+                }
+            }
+        }
+        tracing::debug!(
+            target: "chronon::subprocess::shutdown",
+            target_pid,
+            exit_code = status.code(),
+            status = %status,
+            "subprocess profiler exited"
+        );
+    }
+
     fn send_sigint(child: &Child, target_pid: i32) {
         let Some(chronon_pid) = child_pid_i32(child) else {
             tracing::debug!(
-                target: "chronon::subprocess",
+                target: "chronon::subprocess::shutdown",
                 "Skipping SIGINT for profiler of target pid {}: child pid out of range",
                 target_pid
             );
@@ -295,7 +562,7 @@ pub fn wait_for_children(root_pid: i32, children: Vec<(i32, Child)>) {
 
         if let Err(err) = chronon_process::state::interrupt_process(chronon_pid) {
             tracing::debug!(
-                target: "chronon::subprocess",
+                target: "chronon::subprocess::shutdown",
                 "Failed to send SIGINT to subprocess profiler {} for target pid {}: {}",
                 chronon_pid,
                 target_pid,
@@ -304,12 +571,36 @@ pub fn wait_for_children(root_pid: i32, children: Vec<(i32, Child)>) {
         }
     }
 
+    let children = std::mem::take(&mut run.children);
     let mut pending: Vec<PendingProfiler> = children
         .into_iter()
         .map(|(target_pid, child)| PendingProfiler { target_pid, child })
         .collect();
     let mut exited_with_errors = 0usize;
     let mut wait_failures = 0usize;
+
+    pending.retain_mut(|profiler| match profiler.child.try_wait() {
+        Ok(Some(status)) => {
+            record_child_exit(
+                &mut run,
+                profiler.target_pid,
+                status,
+                &mut exited_with_errors,
+            );
+            false
+        }
+        Ok(None) => true,
+        Err(error) => {
+            wait_failures += 1;
+            tracing::debug!(
+                target: "chronon::subprocess::shutdown",
+                target_pid = profiler.target_pid,
+                error = %error,
+                "error waiting for subprocess profiler before shutdown"
+            );
+            false
+        }
+    });
 
     for profiler in &pending {
         send_sigint(&profiler.child, profiler.target_pid);
@@ -319,14 +610,11 @@ pub fn wait_for_children(root_pid: i32, children: Vec<(i32, Child)>) {
     while !pending.is_empty() && std::time::Instant::now() < deadline {
         pending.retain_mut(|profiler| match profiler.child.try_wait() {
             Ok(Some(status)) => {
-                if !status.success() {
-                    exited_with_errors += 1;
-                }
-                tracing::debug!(
-                    target: "chronon::subprocess",
-                    "Subprocess profiler for pid {} exited with {}",
+                record_child_exit(
+                    &mut run,
                     profiler.target_pid,
-                    status
+                    status,
+                    &mut exited_with_errors,
                 );
                 false
             }
@@ -334,10 +622,10 @@ pub fn wait_for_children(root_pid: i32, children: Vec<(i32, Child)>) {
             Err(error) => {
                 wait_failures += 1;
                 tracing::debug!(
-                    target: "chronon::subprocess",
-                    "Error waiting for subprocess profiler (pid {}): {}",
-                    profiler.target_pid,
-                    error
+                    target: "chronon::subprocess::shutdown",
+                    target_pid = profiler.target_pid,
+                    error = %error,
+                    "error waiting for subprocess profiler"
                 );
                 false
             }
@@ -350,41 +638,51 @@ pub fn wait_for_children(root_pid: i32, children: Vec<(i32, Child)>) {
 
     let timed_out = pending.len();
     for mut profiler in pending {
-        eprintln!(
-            "{} Subprocess profiler for pid {} did not exit in time, killing",
-            "Warning:".yellow().bold(),
-            profiler.target_pid
+        tracing::debug!(
+            target: "chronon::subprocess::shutdown",
+            target_pid = profiler.target_pid,
+            "subprocess profiler timed out during shutdown; killing"
         );
         let _ = profiler.child.kill();
         let _ = profiler.child.wait();
     }
 
-    if timed_out == 0 && exited_with_errors == 0 && wait_failures == 0 {
-        eprintln!(
-            "{} All {} subprocess profiler(s) finished cleanly for target pid {}.",
-            symbols::BULLET.green(),
-            total_children.to_string().cyan().bold(),
-            root_pid.to_string().yellow().bold()
-        );
-    } else if timed_out == 0 && wait_failures == 0 {
-        eprintln!(
-            "{} {} subprocess profiler(s) finished for target pid {}, but {} exited with errors.",
-            "Warning:".yellow().bold(),
-            total_children.to_string().yellow().bold(),
-            root_pid.to_string().yellow().bold(),
+    if exited_with_errors > 0 {
+        write_warning_line(format_args!(
+            "{} {} attached subprocess profiler(s) exited with errors during shutdown",
+            symbols::WARNING.yellow(),
             exited_with_errors.to_string().yellow().bold()
-        );
-    } else {
-        eprintln!(
-            "{} {} subprocess profiler(s) for target pid {} did not finish cleanly ({} exited with errors, {} wait operations failed, {} were killed after timeout).",
-            "Warning:".yellow().bold(),
-            total_children.to_string().yellow().bold(),
-            root_pid.to_string().yellow().bold(),
-            exited_with_errors.to_string().yellow().bold(),
-            wait_failures.to_string().yellow().bold(),
-            timed_out.to_string().yellow().bold()
-        );
+        ));
     }
+    if wait_failures > 0 {
+        write_warning_line(format_args!(
+            "{} {} subprocess profiler wait operation(s) failed during shutdown",
+            symbols::WARNING.yellow(),
+            wait_failures.to_string().yellow().bold()
+        ));
+    }
+    if timed_out > 0 {
+        write_warning_line(format_args!(
+            "{} {} subprocess profiler(s) did not exit in time and were killed",
+            symbols::WARNING.yellow(),
+            timed_out.to_string().yellow().bold()
+        ));
+    }
+
+    if total_children > 0 {
+        write_status_line(format_args!(
+            "{} Subprocess shutdown complete",
+            symbols::BULLET.green()
+        ));
+    }
+
+    run.summary.finalize_attached();
+    log_subprocess_summary(root_pid, run.summary);
+    write_summary_line(format_args!(
+        "{} {}",
+        symbols::BULLET.green(),
+        format_subprocess_summary(run.summary)
+    ));
 }
 
 #[cfg(test)]
@@ -403,7 +701,9 @@ mod tests {
             |_pid| true,
             |pid| pid == 42,
         );
-        assert_eq!(ready, vec![42]);
+        assert_eq!(ready.ready, vec![42]);
+        assert!(ready.disappeared.is_empty());
+        assert!(ready.timed_out.is_empty());
 
         let second = pending.take_ready(
             now + Duration::from_millis(600),
@@ -412,7 +712,7 @@ mod tests {
             |_pid| true,
         );
         assert!(
-            second.is_empty(),
+            second.ready.is_empty(),
             "ready subprocess should not be returned twice"
         );
     }
@@ -430,7 +730,8 @@ mod tests {
             |_pid| false,
         );
 
-        assert!(ready.is_empty());
+        assert!(ready.ready.is_empty());
+        assert_eq!(ready.disappeared, vec![7]);
         assert!(pending.subprocesses.is_empty());
     }
 
@@ -447,7 +748,8 @@ mod tests {
             |_pid| false,
         );
 
-        assert!(ready.is_empty());
+        assert!(ready.ready.is_empty());
+        assert_eq!(ready.timed_out, vec![9]);
         assert!(pending.subprocesses.is_empty());
     }
 
@@ -459,5 +761,62 @@ mod tests {
         );
         assert_eq!(python_readiness_grace_window_ms(1_000), 3_000);
         assert_eq!(python_readiness_grace_window_ms(2_500), 7_500);
+    }
+
+    #[test]
+    fn tracking_enabled_message_describes_default_python_attach() {
+        let config = SubprocessConfig {
+            output: "profile.svg".to_string(),
+            format: OutputFormat::Flamegraph,
+            rate: "150".to_string(),
+            capture: CaptureOptions::default(),
+            binary_compression: false,
+            gecko_skip_idle: false,
+            poll_interval_ms: 100,
+            startup_timeout_ms: 500,
+        };
+
+        assert_eq!(
+            subprocess_tracking_enabled_message(&config),
+            "Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 1500 ms)"
+        );
+    }
+
+    #[test]
+    fn tracking_enabled_message_describes_native_only_mode() {
+        let config = SubprocessConfig {
+            output: "profile.bin".to_string(),
+            format: OutputFormat::Binary,
+            rate: "1k".to_string(),
+            capture: CaptureOptions {
+                native_only: true,
+                ..CaptureOptions::default()
+            },
+            binary_compression: true,
+            gecko_skip_idle: false,
+            poll_interval_ms: 100,
+            startup_timeout_ms: 500,
+        };
+
+        assert_eq!(
+            subprocess_tracking_enabled_message(&config),
+            "Subprocess tracking enabled (--native-only; --mode wall; all children; no Python readiness wait)"
+        );
+    }
+
+    #[test]
+    fn subprocess_summary_omits_zero_optional_categories() {
+        let summary = SubprocessSummary {
+            discovered: 24,
+            attached: 21,
+            exited_before_attach: 3,
+            never_became_python: 0,
+            failed_to_attach: 0,
+        };
+
+        assert_eq!(
+            format_subprocess_summary(summary),
+            "Subprocess summary: 24 discovered, 21 attached, 3 exited before attach"
+        );
     }
 }
