@@ -107,6 +107,13 @@ pub fn remove_file_quiet(path: &Path) {
 }
 
 #[inline]
+pub fn stream_file(writer: &mut impl IoWrite, path: &Path) -> io::Result<()> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    std::io::copy(&mut file, writer)?;
+    Ok(())
+}
+
+#[inline]
 pub fn read_u64_opt(
     reader: &mut impl Read,
     truncated_msg: &'static str,

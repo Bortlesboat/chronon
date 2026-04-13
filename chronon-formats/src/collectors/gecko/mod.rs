@@ -18,10 +18,10 @@ use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::utils::{
     process_thread_key, read_and_validate_magic, read_i32, read_u64, read_u64_opt,
-    remove_file_quiet, sidecar_path, thread_id_from_key, write_escaped_json, FNV_OFFSET_BASIS,
-    FNV_PRIME,
+    remove_file_quiet, sidecar_path, stream_file, thread_id_from_key, write_escaped_json,
+    FNV_OFFSET_BASIS, FNV_PRIME,
 };
-use super::{Collector, OpcodeLabels};
+use super::{Collector, OpcodeLabels, ReplaySampleInfo};
 
 pub use state::{PendingMarker, StateTracker};
 pub use strings::StringTable;
@@ -458,7 +458,27 @@ impl GeckoCollector {
 
         let mut frame_data = std::mem::take(&mut self.frame_data_buf);
         let stack_hash = self.collect_frame_data_into(frames, &mut frame_data);
+        let result = self.add_sample_with_stack_data(
+            process_id,
+            tid,
+            timestamp_us,
+            &frame_data,
+            stack_hash,
+            status,
+        );
+        self.frame_data_buf = frame_data;
+        result
+    }
 
+    fn add_sample_with_stack_data(
+        &mut self,
+        process_id: i32,
+        tid: u64,
+        timestamp_us: u64,
+        frame_data: &[FrameData],
+        stack_hash: u64,
+        status: ThreadStatus,
+    ) -> io::Result<()> {
         let thread_key = process_thread_key(process_id, tid);
         let is_main = self.resolve_main_thread(process_id, tid, thread_key);
         let thread = self
@@ -468,9 +488,8 @@ impl GeckoCollector {
         if is_main {
             thread.is_main = true;
         }
-        let stack_idx = Self::build_stack_idx(thread, &frame_data, stack_hash);
+        let stack_idx = Self::build_stack_idx(thread, frame_data, stack_hash);
 
-        self.frame_data_buf = frame_data;
         let created_sample =
             self.record_thread_sample(process_id, tid, timestamp_us, stack_idx, status)?;
         if created_sample {
@@ -480,6 +499,58 @@ impl GeckoCollector {
 
         self.sample_count += 1;
         Ok(())
+    }
+
+    fn replay_prepare_sample_status(
+        &mut self,
+        process_id: i32,
+        tid: u64,
+        timestamp_us: u64,
+        status: ThreadStatus,
+    ) -> bool {
+        let elapsed_us = timestamp_us.saturating_sub(self.start_timestamp_us);
+        let time_ms = elapsed_us as f64 / 1000.0;
+        self.last_sample_time_ms = self.last_sample_time_ms.max(time_ms);
+        self.track_thread_status(process_id, tid, status, time_ms);
+        !self.should_skip_sample(status)
+    }
+
+    fn replay_collect_prepared_samples(
+        &mut self,
+        process_id: i32,
+        tid: u64,
+        frame_list: &FrameList,
+        samples: &[ReplaySampleInfo],
+    ) -> io::Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+
+        let mut frame_data = std::mem::take(&mut self.frame_data_buf);
+        let labels = self.opcode_labels.take();
+        let stack_hash = if let Some(ref labels) = labels {
+            self.collect_frame_data_into(
+                labels.expand_stack(frame_list.iter_all()),
+                &mut frame_data,
+            )
+        } else {
+            self.collect_frame_data_into(frame_list.iter_all(), &mut frame_data)
+        };
+        self.opcode_labels = labels;
+
+        let result = samples.iter().try_for_each(|sample| {
+            let elapsed_us = sample.timestamp_us.saturating_sub(self.start_timestamp_us);
+            self.add_sample_with_stack_data(
+                process_id,
+                tid,
+                elapsed_us,
+                &frame_data,
+                stack_hash,
+                sample.status,
+            )
+        });
+        self.frame_data_buf = frame_data;
+        result
     }
 
     #[inline]
@@ -989,6 +1060,26 @@ impl GeckoCollector {
     ) -> std::io::Result<()> {
         write!(writer, r#""samples":{{"stack":["#)?;
         let mut first_stack = true;
+        let delta_sidecar = spool.map(|spool| sidecar_path(&spool.path, "time_deltas.json"));
+        let weight_sidecar = spool
+            .filter(|spool| spool.has_non_default_weight)
+            .map(|spool| sidecar_path(&spool.path, "weights.json"));
+        let mut delta_writer = match delta_sidecar.as_ref() {
+            Some(path) => Some(BufWriter::with_capacity(
+                SPOOL_BUF_CAPACITY,
+                File::create(path)?,
+            )),
+            None => None,
+        };
+        let mut weight_writer = match weight_sidecar.as_ref() {
+            Some(path) => Some(BufWriter::with_capacity(
+                SPOOL_BUF_CAPACITY,
+                File::create(path)?,
+            )),
+            None => None,
+        };
+        let mut first_delta = true;
+        let mut first_weight = true;
         let actual_len = Self::for_each_thread_spool_record(spool, |record| {
             if !first_stack {
                 write!(writer, ",")?;
@@ -998,34 +1089,44 @@ impl GeckoCollector {
                 Some(v) => write!(writer, "{v}")?,
                 None => writer.write_all(b"null")?,
             }
-            Ok(())
-        })?;
 
-        write!(writer, r#"],"timeDeltas":["#)?;
-        let mut first_delta = true;
-        let delta_len = Self::for_each_thread_spool_record(spool, |record| {
-            if !first_delta {
-                write!(writer, ",")?;
+            if let Some(delta_writer) = delta_writer.as_mut() {
+                if !first_delta {
+                    write!(delta_writer, ",")?;
+                }
+                first_delta = false;
+                Self::write_millis_from_us(delta_writer, record.delta_us)?;
             }
-            first_delta = false;
-            Self::write_millis_from_us(writer, record.delta_us)?;
-            Ok(())
-        })?;
-        Self::validate_samples_table_pass_len("timeDeltas", actual_len, delta_len)?;
 
-        if spool.is_some_and(|s| s.has_non_default_weight) {
-            write!(writer, r#"],"weight":["#)?;
-            let mut first_weight = true;
-            let weight_len = Self::for_each_thread_spool_record(spool, |record| {
+            if let Some(weight_writer) = weight_writer.as_mut() {
                 if !first_weight {
-                    write!(writer, ",")?;
+                    write!(weight_writer, ",")?;
                 }
                 first_weight = false;
-                write!(writer, "{}", record.weight)?;
-                Ok(())
-            })?;
-            Self::validate_samples_table_pass_len("weight", actual_len, weight_len)?;
+                write!(weight_writer, "{}", record.weight)?;
+            }
+
+            Ok(())
+        })?;
+
+        if let Some(delta_writer) = delta_writer.as_mut() {
+            delta_writer.flush()?;
+        }
+        if let Some(weight_writer) = weight_writer.as_mut() {
+            weight_writer.flush()?;
+        }
+
+        write!(writer, r#"],"timeDeltas":["#)?;
+        if let Some(path) = delta_sidecar.as_ref() {
+            stream_file(writer, path)?;
+            remove_file_quiet(path);
+        }
+
+        if let Some(path) = weight_sidecar.as_ref() {
+            write!(writer, r#"],"weight":["#)?;
+            stream_file(writer, path)?;
             write!(writer, "]")?;
+            remove_file_quiet(path);
         } else {
             write!(writer, r#"],"weight":null"#)?;
         }
@@ -1039,22 +1140,6 @@ impl GeckoCollector {
             r#","weightType":"samples","length":{actual_len}}},"#
         )?;
         Ok(())
-    }
-
-    #[inline]
-    fn validate_samples_table_pass_len(
-        field: &str,
-        expected: usize,
-        actual: usize,
-    ) -> io::Result<()> {
-        if expected == actual {
-            return Ok(());
-        }
-
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("gecko samples.{field} count mismatch: expected {expected}, got {actual}"),
-        ))
     }
 
     #[inline]
@@ -1315,6 +1400,26 @@ impl Collector for GeckoCollector {
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
         self.opcode_labels = opcode_labels.map(Box::new);
+    }
+
+    fn replay_prepare_sample(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        timestamp_us: u64,
+        status: ThreadStatus,
+    ) -> io::Result<bool> {
+        Ok(self.replay_prepare_sample_status(process_id, thread_id, timestamp_us, status))
+    }
+
+    fn replay_collect_prepared(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        frame_list: &FrameList,
+        samples: &[ReplaySampleInfo],
+    ) -> io::Result<()> {
+        self.replay_collect_prepared_samples(process_id, thread_id, frame_list, samples)
     }
 
     fn sample_count(&self) -> u64 {
