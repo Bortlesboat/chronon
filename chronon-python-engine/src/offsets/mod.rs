@@ -78,7 +78,9 @@ pub fn parse_debug_offsets(data: &[u8]) -> Option<PyDebugOffsets> {
     match minor {
         13 => v313::parse(data),
         14 => v314::parse(data),
-        _ => v315::parse(data), // 3.15+ uses canonical format
+        // 3.15+ uses the 3.15 wire layout and is then converted to the
+        // canonical in-memory representation.
+        _ => v315::parse(data),
     }
 }
 
@@ -95,7 +97,10 @@ pub fn debug_offsets_size_for_version(minor: u32) -> usize {
         12 => std::mem::size_of::<v312::PyDebugOffsets312>(),
         13 => std::mem::size_of::<v313::PyDebugOffsets313>(),
         14 => std::mem::size_of::<v314::PyDebugOffsets314>(),
-        _ => std::mem::size_of::<PyDebugOffsets>(),
+        // 3.15+ is parsed from the raw 3.15 wire layout, which is smaller than
+        // the canonical Rust representation because the latter includes
+        // `thread_state.gc_frame` for older-version normalization.
+        _ => std::mem::size_of::<v315::PyDebugOffsets315>(),
     }
 }
 
@@ -291,5 +296,16 @@ mod tests {
         assert!(msg.contains("100 bytes"));
         assert!(msg.contains("50 bytes"));
         assert!(msg.contains("SIZEOF_TEST_OBJECT"));
+    }
+
+    #[test]
+    fn test_debug_offsets_size_for_version_uses_raw_315_layout() {
+        assert_eq!(
+            debug_offsets_size_for_version(15),
+            std::mem::size_of::<v315::PyDebugOffsets315>()
+        );
+        assert!(
+            std::mem::size_of::<PyDebugOffsets>() > std::mem::size_of::<v315::PyDebugOffsets315>()
+        );
     }
 }
