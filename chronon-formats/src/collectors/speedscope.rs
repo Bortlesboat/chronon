@@ -12,7 +12,7 @@ use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::utils::{
     process_thread_key, read_and_validate_magic, read_u32, read_u64_opt, remove_file_quiet,
-    sidecar_path, write_escaped_json, FNV_OFFSET_BASIS, FNV_PRIME,
+    sidecar_path, stream_file, write_escaped_json, FNV_OFFSET_BASIS, FNV_PRIME,
 };
 use super::{Collector, OpcodeLabels, DEFAULT_SAMPLE_INTERVAL_US};
 const THREAD_SPOOL_MAGIC: &[u8] = b"CHSSTSPL2";
@@ -438,59 +438,42 @@ impl SpeedscopeCollector {
             write!(writer, r#""endValue":{},"#, profile.end_value_us)?;
 
             write!(writer, r#""samples":["#)?;
+            let weights_sidecar = sidecar_path(&profile.spool_path, "weights.json");
+            let mut weights_writer =
+                BufWriter::with_capacity(IO_BUF_CAPACITY, File::create(&weights_sidecar)?);
             let mut first_run = true;
-            let sample_count =
-                Self::for_each_spool_run(&profile.spool_path, |_weight_us, stack| {
-                    if !first_run {
+            let mut first_weight = true;
+            Self::for_each_spool_run(&profile.spool_path, |weight_us, stack| {
+                if !first_run {
+                    write!(writer, ",")?;
+                }
+                first_run = false;
+                write!(writer, "[")?;
+                for (j, frame_idx) in stack.iter().enumerate() {
+                    if j > 0 {
                         write!(writer, ",")?;
                     }
-                    first_run = false;
-                    write!(writer, "[")?;
-                    for (j, frame_idx) in stack.iter().enumerate() {
-                        if j > 0 {
-                            write!(writer, ",")?;
-                        }
-                        write!(writer, "{frame_idx}")?;
-                    }
-                    write!(writer, "]")?;
-                    Ok(())
-                })?;
+                    write!(writer, "{frame_idx}")?;
+                }
+                write!(writer, "]")?;
+
+                if !first_weight {
+                    write!(weights_writer, ",")?;
+                }
+                first_weight = false;
+                write!(weights_writer, "{weight_us}")?;
+                Ok(())
+            })?;
+            weights_writer.flush()?;
             write!(writer, "],")?;
 
             write!(writer, r#""weights":["#)?;
-            let mut first_weight = true;
-            let weight_count =
-                Self::for_each_spool_run(&profile.spool_path, |weight_us, _stack| {
-                    if !first_weight {
-                        write!(writer, ",")?;
-                    }
-                    first_weight = false;
-                    write!(writer, "{weight_us}")?;
-                    Ok(())
-                })?;
-            Self::validate_profile_run_count(&profile.name, sample_count, weight_count)?;
+            stream_file(writer, &weights_sidecar)?;
             write!(writer, "]}}")?;
+            remove_file_quiet(&weights_sidecar);
         }
         write!(writer, "]")?;
         Ok(())
-    }
-
-    #[inline]
-    fn validate_profile_run_count(
-        profile_name: &str,
-        expected: usize,
-        actual: usize,
-    ) -> io::Result<()> {
-        if expected == actual {
-            return Ok(());
-        }
-
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "speedscope run count mismatch for profile {profile_name}: expected {expected}, got {actual}"
-            ),
-        ))
     }
 
     fn write_final_json(
