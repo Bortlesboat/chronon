@@ -1,8 +1,13 @@
 .chronon-profile {
+    --chr-accent: #4a90d9;
+    --chr-border: #ddd;
+    --chr-text-muted: #666;
+    --chr-toolbar-bg: linear-gradient(to bottom, #f8f9fa, #f0f1f2);
+
     font-family: "SF Mono", "Monaco", "Menlo", "Consolas", "DejaVu Sans Mono", monospace;
     font-size: 13px;
     line-height: 1.5;
-    border: 1px solid #ddd;
+    border: 1px solid var(--chr-border);
     border-radius: 8px;
     overflow: hidden;
     background: #fff;
@@ -11,8 +16,8 @@
 /* Tab navigation */
 .chronon-profile .tab-nav {
     display: flex;
-    background: linear-gradient(to bottom, #f8f9fa, #f0f1f2);
-    border-bottom: 1px solid #ddd;
+    background: var(--chr-toolbar-bg);
+    border-bottom: 1px solid var(--chr-border);
 }
 
 .chronon-profile .tab-btn {
@@ -23,8 +28,8 @@
     background: transparent;
     border: none;
     border-bottom: 2px solid transparent;
-    color: #666;
-    transition: all 0.15s ease;
+    color: var(--chr-text-muted);
+    transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
     margin-bottom: -1px;
 }
 
@@ -34,8 +39,8 @@
 }
 
 .chronon-profile .tab-btn.active {
-    color: #4a90d9;
-    border-bottom-color: #4a90d9;
+    color: var(--chr-accent);
+    border-bottom-color: var(--chr-accent);
     background: #fff;
 }
 
@@ -47,66 +52,13 @@
     display: block;
 }
 
-/* Flamegraph container */
-.chronon-profile .flamegraph-container {
-    padding: 16px;
-    min-height: 400px;
-    background: #fafafa;
-}
-
-.chronon-profile .flamegraph-container svg {
-    width: 100%;
-    height: auto;
-}
-
-.chronon-profile .flamegraph-toolbar {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 8px 16px;
-    background: #fff;
-    border-bottom: 1px solid #eee;
-}
-
-.chronon-profile .flamegraph-toolbar button {
-    padding: 4px 12px;
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-    background: #fff;
-    border: 1px solid #ccc;
-    border-radius: 4px;
-    color: #666;
-    transition: all 0.15s ease;
-}
-
-.chronon-profile .flamegraph-toolbar button:hover {
-    background: #f0f0f0;
-    border-color: #999;
-}
-
-.chronon-profile .flamegraph-search {
-    flex: 1;
-    max-width: 300px;
-    padding: 4px 10px;
-    font-size: 12px;
-    border: 1px solid #ccc;
-    border-radius: 4px;
-}
-
-.chronon-profile .flamegraph-info {
-    color: #666;
-    font-size: 12px;
-    margin-left: auto;
-}
-
 .chronon-profile .toolbar {
     display: flex;
     flex-direction: column;
     gap: 8px;
     padding: 10px 16px;
-    background: linear-gradient(to bottom, #f8f9fa, #f0f1f2);
-    border-bottom: 1px solid #ddd;
+    background: var(--chr-toolbar-bg);
+    border-bottom: 1px solid var(--chr-border);
 }
 
 .chronon-profile .toolbar-row {
@@ -123,7 +75,7 @@
 }
 
 .chronon-profile .toolbar-stats {
-    color: #666;
+    color: var(--chr-text-muted);
     font-size: 12px;
 }
 
@@ -230,8 +182,8 @@
     cursor: pointer;
     background: #fff;
     border: none;
-    color: #666;
-    transition: all 0.15s ease;
+    color: var(--chr-text-muted);
+    transition: color 0.15s ease, background-color 0.15s ease;
 }
 
 .chronon-profile .toggle-btn:not(:last-child) {
@@ -243,7 +195,7 @@
 }
 
 .chronon-profile .toggle-btn.active {
-    background: #4a90d9;
+    background: var(--chr-accent);
     color: #fff;
 }
 
@@ -258,14 +210,14 @@
     border: 1px solid #ccc;
     border-radius: 4px;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .chronon-profile .bytecode-expand-all:hover,
 .chronon-profile .bytecode-expand-all.expanded {
-    background: #4a90d9;
+    background: var(--chr-accent);
     color: #fff;
-    border-color: #4a90d9;
+    border-color: var(--chr-accent);
 }
 
 .chronon-profile .bytecode-expand-all .expand-icon {
@@ -331,11 +283,11 @@
 }
 
 .chronon-profile .bytecode-toggle:hover {
-    color: #4a90d9;
+    color: var(--chr-accent);
 }
 
 .chronon-profile .bytecode-toggle.expanded {
-    color: #4a90d9;
+    color: var(--chr-accent);
 }
 
 .chronon-profile .bytecode-toggle .toggle-icon {
@@ -380,7 +332,7 @@
     width: 70px;
     text-align: right;
     padding: 2px 8px;
-    color: #666;
+    color: var(--chr-text-muted);
     font-size: 11px;
     flex-shrink: 0;
 }
@@ -412,7 +364,7 @@
     background: #fafafa;
     border-top: 1px solid #eee;
     font-size: 11px;
-    color: #666;
+    color: var(--chr-text-muted);
 }
 
 .chronon-profile .legend-item {
@@ -536,7 +488,7 @@
 .chronon-profile .bytecode-heatbar-fill {
     height: 100%;
     border-radius: 4px;
-    background: #4a90d9;
+    background: var(--chr-accent);
 }
 
 .chronon-profile .bytecode-empty {
@@ -657,8 +609,8 @@
     align-items: center;
     gap: 12px;
     padding: 10px 16px;
-    background: linear-gradient(to bottom, #f8f9fa, #f0f1f2);
-    border-bottom: 1px solid #ddd;
+    background: var(--chr-toolbar-bg);
+    border-bottom: 1px solid var(--chr-border);
 }
 
 .chronon-profile .flamegraph-toolbar button {
@@ -670,12 +622,12 @@
     border: 1px solid #ccc;
     border-radius: 4px;
     color: #555;
-    transition: all 0.15s ease;
+    transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .chronon-profile .flamegraph-toolbar button:hover {
-    background: #4a90d9;
-    border-color: #4a90d9;
+    background: var(--chr-accent);
+    border-color: var(--chr-accent);
     color: #fff;
 }
 
@@ -692,7 +644,7 @@
 }
 
 .chronon-profile .flamegraph-search:focus {
-    border-color: #4a90d9;
+    border-color: var(--chr-accent);
     box-shadow: 0 0 0 2px rgba(74, 144, 217, 0.2);
 }
 
@@ -718,8 +670,8 @@
 }
 
 .chronon-profile .flamegraph-invert-btn.active {
-    background: #4a90d9;
-    border-color: #4a90d9;
+    background: var(--chr-accent);
+    border-color: var(--chr-accent);
     color: #fff;
 }
 

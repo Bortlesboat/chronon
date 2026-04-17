@@ -6,6 +6,8 @@
 (function() {
     'use strict';
 
+    const HOT_THRESHOLD_PCT = 30;
+
     // These will be injected by the Python code per-widget
     let OPCODE_NAMES = {};
     let OPCODE_DEOPT = {};
@@ -19,7 +21,18 @@
     }
 
     function isSpecialized(opcode) {
-        return OPCODE_DEOPT.hasOwnProperty(opcode);
+        return Object.prototype.hasOwnProperty.call(OPCODE_DEOPT, opcode);
+    }
+
+    function parseOpcodes(opcodesData) {
+        if (!opcodesData) {
+            return null;
+        }
+        try {
+            return JSON.parse(opcodesData);
+        } catch (_) {
+            return null;
+        }
     }
 
     function escapeHtml(text) {
@@ -39,7 +52,7 @@
             .map(([op, data]) => {
                 const count = typeof data === 'object' ? data.count : data;
                 const positions = typeof data === 'object' ? data.positions : {};
-                return [parseInt(op), count, positions];
+                return [parseInt(op, 10), count, positions];
             })
             .sort((a, b) => b[1] - a[1]);
 
@@ -85,14 +98,14 @@
 
             const pct = totalSamples > 0 ? Math.round(100 * count / totalSamples) : 0;
             const barWidth = maxSamples > 0 ? Math.round(60 * count / maxSamples) : 0;
-            const hotClass = pct > 30 ? 'hot' : '';
+            const hotClass = pct > HOT_THRESHOLD_PCT ? 'hot' : '';
 
             const opnameClass = specialized ? 'bytecode-opname specialized' : 'bytecode-opname';
             const baseOpHtml = baseName ? '<span class="base-op">(' + baseName + ')</span>' : '';
 
             const posData = JSON.stringify(positions);
 
-            html += '<div class="bytecode-instruction" data-op="' + op + '" data-positions=\'' + posData.replace(/'/g, "&#39;") + '\' data-specialized="' + specialized + '" data-hot="' + (pct > 30) + '">' +
+            html += '<div class="bytecode-instruction" data-op="' + op + '" data-positions=\'' + posData.replace(/'/g, "&#39;") + '\' data-specialized="' + specialized + '" data-hot="' + (pct > HOT_THRESHOLD_PCT) + '">' +
                 '<span class="' + opnameClass + '">' + name + baseOpHtml + '</span>' +
                 '<span class="bytecode-samples ' + hotClass + '">' + count + '</span>' +
                 '<div class="bytecode-heatbar"><div class="bytecode-heatbar-fill" style="width: ' + barWidth + 'px;"></div></div>' +
@@ -141,22 +154,32 @@
 
         highlights.sort((a, b) => b.col - a.col);
 
-        let html = escapeHtml(originalText);
-        let chars = [...originalText];
+        const chars = [...originalText];
+        const segments = [];
+        let cursor = 0;
 
-        highlights.forEach(h => {
-            if (h.col < chars.length && h.endCol <= chars.length) {
-                const before = escapeHtml(chars.slice(0, h.col).join(''));
-                const highlighted = escapeHtml(chars.slice(h.col, h.endCol).join(''));
-                const after = escapeHtml(chars.slice(h.endCol).join(''));
-
+        highlights
+            .map(h => ({
+                col: Math.max(0, h.col),
+                endCol: Math.min(chars.length, h.endCol)
+            }))
+            .filter(h => h.endCol > h.col)
+            .sort((a, b) => a.col - b.col)
+            .forEach(h => {
+                if (h.col < cursor) return;
+                if (h.col > cursor) {
+                    segments.push(escapeHtml(chars.slice(cursor, h.col).join('')));
+                }
                 const highlightClass = 'code-highlight' + (specialized ? ' specialized' : '') + (hot ? ' hot' : '');
-                html = before + '<span class="' + highlightClass + '">' + highlighted + '</span>' + after;
-                chars = [...originalText];
-            }
-        });
+                segments.push('<span class="' + highlightClass + '">' + escapeHtml(chars.slice(h.col, h.endCol).join('')) + '</span>');
+                cursor = h.endCol;
+            });
 
-        codeEl.innerHTML = html;
+        if (cursor < chars.length) {
+            segments.push(escapeHtml(chars.slice(cursor).join('')));
+        }
+
+        codeEl.innerHTML = segments.join('');
         instrEl.classList.add('highlight');
     }
 
@@ -183,22 +206,38 @@
     }
 
     function calcSpecPct(opcodesData) {
-        if (!opcodesData) return 0;
-        try {
-            const opcodes = JSON.parse(opcodesData);
-            let total = 0;
-            let specialized = 0;
-            for (const [op, data] of Object.entries(opcodes)) {
-                const count = typeof data === 'object' ? data.count : data;
-                total += count;
-                if (isSpecialized(op)) {
-                    specialized += count;
-                }
+        const opcodes = parseOpcodes(opcodesData);
+        if (!opcodes) return 0;
+
+        let total = 0;
+        let specialized = 0;
+        for (const [op, data] of Object.entries(opcodes)) {
+            const count = typeof data === 'object' ? data.count : data;
+            total += count;
+            if (isSpecialized(op)) {
+                specialized += count;
             }
-            return total > 0 ? Math.round(100 * specialized / total) : 0;
-        } catch (e) {
-            return 0;
         }
+        return total > 0 ? Math.round(100 * specialized / total) : 0;
+    }
+
+    function ensurePanelRendered(line, panel, wrapper, onErrorText) {
+        if (panel.dataset.rendered) {
+            return true;
+        }
+        const opcodes = parseOpcodes(line.dataset.opcodes);
+        if (!opcodes) {
+            if (onErrorText) {
+                panel.innerHTML = '<div class="bytecode-empty">' + onErrorText + '</div>';
+            } else {
+                panel.innerHTML = '<div class="bytecode-empty">No bytecode data</div>';
+            }
+            panel.dataset.rendered = 'true';
+            return false;
+        }
+        renderBytecodePanel(panel, opcodes, wrapper);
+        panel.dataset.rendered = 'true';
+        return true;
     }
 
     // Public API
@@ -219,20 +258,10 @@
             btn.classList.remove('expanded');
             clearCodeHighlight(wrapper);
         } else {
-            if (!panel.dataset.rendered) {
-                const opcodesData = line.dataset.opcodes;
-                if (opcodesData) {
-                    try {
-                        const opcodes = JSON.parse(opcodesData);
-                        renderBytecodePanel(panel, opcodes, wrapper);
-                        panel.dataset.rendered = 'true';
-                    } catch (e) {
-                        panel.innerHTML = '<div class="bytecode-empty">Error loading bytecode</div>';
-                    }
-                }
+            if (ensurePanelRendered(line, panel, wrapper, 'Error loading bytecode')) {
+                panel.classList.add('expanded');
+                btn.classList.add('expanded');
             }
-            panel.classList.add('expanded');
-            btn.classList.add('expanded');
         }
     };
 
@@ -260,19 +289,10 @@
                 const panel = wrapper.querySelector('.bytecode-panel');
                 const line = wrapper.querySelector('.line');
 
-                if (!panel.dataset.rendered) {
-                    const opcodesData = line.dataset.opcodes;
-                    if (opcodesData) {
-                        try {
-                            const opcodes = JSON.parse(opcodesData);
-                            renderBytecodePanel(panel, opcodes, wrapper);
-                            panel.dataset.rendered = 'true';
-                        } catch (e) {}
-                    }
+                if (ensurePanelRendered(line, panel, wrapper, null)) {
+                    panel.classList.add('expanded');
+                    btn.classList.add('expanded');
                 }
-
-                panel.classList.add('expanded');
-                btn.classList.add('expanded');
             });
         }
     };
