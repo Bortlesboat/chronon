@@ -153,22 +153,39 @@ HybridFrame::Native(NativeFrame)  --native frame with optional symbol name
     - **Interpreter internals.** Certain interpreter states (finalization,
       garbage collection) can create transient misalignments.
 
-    The error types are:
+    Each merge failure is classified by a concrete cause so that the
+    error breakdown surfaces the actual reason rather than collapsing
+    everything into a generic "merge failed":
 
-    - **`TooManyPythonFrames`**: More Python groups than eval frames.
-    - **`TooFewPythonFrames`**: Fewer Python groups than eval frames.
+    - **`TooManyPythonFrames`** / **`TooFewPythonFrames`**: The number
+      of Python frame groups disagrees with the number of eval frames
+      seen on the native stack. The error includes both counts so the
+      asymmetry is visible at a glance.
+    - **`NativeStackTruncation`**: The native unwind hit the captured
+      stack-memory limit before reaching all eval frames, leaving the
+      merger with a truncated input.
+    - **`NativeFramehopDidNotAdvance`**: The native unwinder produced
+      the same frame twice in a row, so framehop refused to keep
+      walking. Usually a missing or wrong unwind descriptor.
+    - **`NativeFramehopReturnAddressNull`**: Framehop hit a null return
+      address before reaching all eval frames.
+    - **`NativeFramehopMovedBackwards`**: Framehop returned a stack
+      pointer below the previous frame; another sign of bad unwind
+      info.
+    - **`NativeFramehopIntegerOverflow`**: Address arithmetic overflowed
+      while preparing the next frame.
+    - **`NativeStackPreparationFailed`**: The captured stack snapshot
+      could not be turned into a framehop input at all (typically a
+      register-state or memory-read failure further down).
 
     On merge failure, Chronon falls back to showing only the Python frames,
     filtered to remove synthetic markers like `<native>` and `<GC>`.
 
-    Chronon tracks detailed error statistics for native profiling. Each
-    sample failure is classified by root cause (register capture failure,
-    stack read failure, framehop unwinding errors like
-    `DidNotAdvance` or `ReturnAddressNull`, and merge alignment errors)
-    and reported as both a count and a percentage of total samples when
-    profiling completes. This breakdown helps diagnose why native
-    samples are failing, whether it's incomplete unwind info, torn
-    stacks, or unusual interpreter states.
+    Chronon tracks counts and percentages for each of these causes
+    (along with non-merge native errors like register capture failures
+    and stack read failures) and prints the breakdown at end of run
+    when `--show-stats` is set. This helps distinguish "incomplete
+    unwind info" from "torn stack" from "unusual interpreter state."
 
 ---
 
