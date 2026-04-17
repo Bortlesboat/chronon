@@ -205,7 +205,7 @@ is spent.
 
 ## Output formats
 
-Chronon produces output in four formats. Each serves a different analysis
+Chronon produces output in six formats. Each serves a different analysis
 workflow.
 
 ### Flamegraph
@@ -234,7 +234,23 @@ view or prefer Speedscope's interface.
 Compact binary format with optional zstd compression. Cannot be viewed
 directly; designed for efficient capture with minimal profiler overhead.
 Best for production environments and archiving profiles for later
-analysis.
+analysis. Replay later with `chronon replay` to convert into any of the
+viewable formats.
+
+### Chrome Trace Event
+
+JSON output for Perfetto and `chrome://tracing`. Renders samples as a
+timeline of slices that you can scrub through. Useful when you already
+have other Chrome-trace data (browser, kernel, app traces) and want to
+view Chronon samples alongside them.
+
+### Stackcollapse
+
+Plain-text "collapsed stacks" format consumed by Brendan Gregg's
+[FlameGraph toolchain](https://github.com/brendangregg/FlameGraph) and
+similar tools. Each line is a semicolon-separated stack with a sample
+count. Useful for piping into custom analysis scripts or for tools that
+expect this de facto interchange format.
 
 ### Choosing a format
 
@@ -246,6 +262,8 @@ analysis.
 | GIL contention in multi-threaded code | `gecko` |
 | Callers and callees of a specific function | `speedscope` |
 | Production capture, minimal overhead | `binary` |
+| Mixing Chronon traces with other Chrome traces | `chrometrace` |
+| Custom scripts or FlameGraph toolchain pipelines | `stackcollapse` |
 
 When in doubt, use the default `flamegraph`. It works everywhere and
 requires no additional tools.
@@ -391,6 +409,49 @@ Earlier Python versions are not supported.
 Python 3.15 introduced a canonical debug offsets format. Future Python
 versions that maintain this format are automatically supported without any
 changes to Chronon.
+
+
+## Runtime control channel
+
+The `--control` flag opens a side channel that lets external processes
+send commands to a running profiling session without interrupting
+collection. This is designed for long-running or indefinite profiling
+sessions where you want to take snapshots on demand, pause and resume
+sampling, or stop profiling gracefully from another process.
+
+Two transport types are supported:
+
+- **FIFO** (`fifo:<path>`): A named pipe for fire-and-forget commands.
+  You write a command to the pipe; Chronon reads and executes it. No
+  response is sent back. FIFOs are simple and work with basic shell
+  tools (`echo snapshot > /tmp/ctl`).
+
+- **Unix socket** (`unix:<path>`): A Unix domain socket for
+  request/response interaction. The sender writes a command and reads a
+  one-line reply: `ok <command> [detail]` on success, `err <command>
+  <message>` on failure. This is useful when you need confirmation that
+  a snapshot was written or when building tooling that reacts to command
+  results.
+
+The channel supports four commands: `snapshot` (flush current data to
+disk and continue profiling), `stop` (stop gracefully), `enable`
+(resume collection), and `disable` (pause collection; samples are
+discarded until re-enabled).
+
+The `snapshot` command is particularly useful for continuous monitoring.
+Each snapshot captures all data collected so far and writes it to a
+sequenced file (e.g., `profile.001.svg`, `profile.002.svg`). Profiling
+continues uninterrupted after each snapshot, so you get periodic
+checkpoints without restarting the session.
+
+For practical examples, see
+[How-To: Use the control channel](how-to.md#how-to-use-the-control-channel-for-runtime-commands).
+For the complete flag reference, see
+[CLI Reference: Control channel options](cli-reference.md#control-channel-options).
+
+The Python API provides the same snapshot capability through
+[`ProfileProcessJob.snapshot()`](../python-api/reference.md#chronon.types.ProfileProcessJob.snapshot),
+which uses an internal channel rather than a filesystem transport.
 
 
 ## Controlling sample collection

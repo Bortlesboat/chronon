@@ -71,6 +71,7 @@ For hybrid Python + native stack behavior and trade-offs, see
 | `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native`) |
 | `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native mode |
 | `--no-gc` | off | Exclude garbage collection frames |
+| `--opcodes` | off | Insert synthetic per-frame opcode markers into the captured stacks (works best with `--format stackcollapse`) |
 
 !!! note "Option interactions"
 
@@ -83,12 +84,12 @@ For hybrid Python + native stack behavior and trade-offs, see
 
 ### Output options
 
-For format-specific workflow details (`flamegraph`, `binary`, `gecko`,
-`speedscope`), see [Concepts: Output formats](concepts.md#output-formats).
+For format-specific workflow details, see
+[Concepts: Output formats](concepts.md#output-formats).
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope` |
+| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse` |
 | `--output <FILE>`, `-o <FILE>` | auto | Output file path. Default: `profile.<PID>.<ext>` |
 | `--binary-compression <BOOL>` | `true` | Enable/disable zstd compression for `binary` output |
 | `--gecko-skip-idle` | off | Skip idle threads in Gecko output |
@@ -108,6 +109,38 @@ For recursive child-process behavior and output naming, see
 |--------|---------|-------------|
 | `--subprocesses` | off | Track and profile child processes recursively |
 | `--poll-interval <MS>` | `500` | How often to scan for new child processes (milliseconds) |
+| `--startup-timeout <MS>` | `500` | How long to wait after the initial traced attach for the target's Python runtime to become ready. Increase for targets with heavy import paths (large ML stacks). |
+
+
+### Control channel options
+
+For runtime control of long-running profiling sessions, see
+[How-To: Use the control channel](how-to.md#how-to-use-the-control-channel-for-runtime-commands)
+and [Concepts: Runtime control channel](concepts.md#runtime-control-channel).
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--control <SPEC>` | off | Runtime control channel: `fifo:<path>` or `unix:<path>` |
+
+The control channel lets external processes send commands to a running
+profiling session without stopping collection. Two transport types are
+supported:
+
+- **`fifo:<path>`**; creates a named pipe (FIFO) for fire-and-forget
+  commands. Write a command to the pipe; Chronon reads and executes it.
+  No response is sent back.
+- **`unix:<path>`**; creates a Unix domain socket for request/response
+  interaction. Send a command; receive a structured one-line reply
+  (`ok <command> [detail]` or `err <command> <message>`).
+
+Supported commands:
+
+| Command | Description |
+|---------|-------------|
+| `snapshot` | Flush current data to disk with a sequenced filename, continue profiling |
+| `stop` | Stop profiling gracefully |
+| `enable` | Resume sample collection (after a previous `disable`) |
+| `disable` | Pause sample collection; profiling continues but samples are discarded |
 
 
 ### Diagnostic options
@@ -115,7 +148,6 @@ For recursive child-process behavior and output naming, see
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--show-stats` | off | Display detailed error statistics after profiling |
-| `--self-trace <PATH>` | off | Emit Perfetto-compatible self-trace (requires `self-trace` feature) |
 
 `--show-stats` is where Chronon politely explains why reality disagreed with your assumptions.
 
@@ -164,6 +196,18 @@ chronon run --native-only -- /usr/bin/myapp arg1 arg2
 
 # GIL contention analysis on a training loop
 chronon run --pid 12345 --mode gil --duration 60 --format gecko -o gil.gecko.json
+
+# FIFO control channel (fire-and-forget commands)
+chronon run --control fifo:/tmp/chronon-ctl -- python3 app.py
+echo snapshot > /tmp/chronon-ctl
+echo stop > /tmp/chronon-ctl
+
+# Unix socket control channel (request/response)
+chronon run --control unix:/tmp/chronon.sock -- python3 app.py
+printf 'snapshot\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
+# => ok snapshot /tmp/profile.001.svg
+printf 'stop\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
+# => ok stop
 ```
 
 
@@ -279,7 +323,6 @@ chronon benchmark <PID> [OPTIONS]
 | `--native` | off | Include native stack unwinding |
 | `--blocking` | off | Suspend threads during sampling |
 | `--show-stats` | off | Display detailed error statistics |
-| `--self-trace <PATH>` | off | Emit Perfetto-compatible self-trace |
 
 
 ### Output
@@ -333,8 +376,20 @@ chronon replay <INPUT> [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `gecko`, `speedscope` |
+| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse`. Note that `binary` is not a replay output (the binary input is what you started with). |
 | `--output <FILE>`, `-o <FILE>` | auto | Output file path |
+| `--opcodes` | off | Insert synthetic per-frame opcode markers into the replayed output (requires the original profile to have been captured with `--opcodes`) |
+
+!!! note "Progress and intermediate files"
+
+    Replay progress is written to **stderr** so that pipelines redirecting
+    stdout into a file (e.g. `chronon replay profile.bin -f stackcollapse > out.collapsed`)
+    are not corrupted by progress-bar output.
+
+    The `gecko` and `speedscope` replays may create a temporary `.d/`
+    sidecar directory next to the output file while streaming records to
+    disk. The directory is cleaned up automatically when the replay
+    finishes.
 
 
 ### Examples
@@ -348,6 +403,9 @@ chronon replay profile.bin --format gecko -o profile.gecko.json
 
 # Replay to Speedscope format
 chronon replay profile.bin --format speedscope -o profile.speedscope.json
+
+# Replay as collapsed stacks with synthetic opcode frames
+chronon replay profile.bin --format stackcollapse --opcodes -o profile.collapsed
 ```
 
 

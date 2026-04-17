@@ -48,14 +48,15 @@ Each page has a different purpose:
 - **[How-To Guides](how-to.md)**; Task-oriented recipes. Each one
   addresses a specific goal: profile in CPU mode, identify GIL
   contention, capture hybrid native stacks, profile subprocesses,
-  analyze a core dump, set up platform permissions, and more. Jump to
-  whichever recipe matches your situation.
+  use the control channel for runtime commands, analyze a core dump,
+  set up platform permissions, and more. Jump to whichever recipe
+  matches your situation.
 
 - **[Concepts](concepts.md)**; Background reading that makes the rest
   click. Covers sampling profiling, profiling modes and thread state,
   flamegraph anatomy, output formats, native stack unwinding, blocking
-  vs non-blocking sampling, subprocess orchestration, and core dump
-  analysis.
+  vs non-blocking sampling, runtime control channels, subprocess
+  orchestration, and core dump analysis.
 
 - **[CLI Reference](cli-reference.md)**; Complete command and option
   reference for all three subcommands (`run`, `dump`, `benchmark`).

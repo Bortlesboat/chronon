@@ -12,7 +12,7 @@ Chronon is a sampling profiler written in Rust that profiles running processes f
 
 Chronon provides zero-instrumentation profiling that lets you attach to any running Python process without modifying it. Generate interactive SVG flamegraphs showing where your application spends time, with the option to capture hybrid stack traces that include both Python and native (C/C++/Rust) frames in unified traces.
 
-The profiler supports multiple profiling modes to match your investigation needs: wall-clock, CPU-only, GIL-only, active thread sampling, or exception-only mode (Python 3.15+). Beyond live profiling, Chronon can analyze core dumps for post-mortem debugging of crashed processes. The tool works across Python 3.12, 3.13, 3.14, and 3.15+, including free-threaded builds. Multiple output formats are supported: interactive SVG flamegraphs, Firefox Profiler JSON, Speedscope JSON, and a compact binary format for post-processing.
+The profiler supports multiple profiling modes to match your investigation needs: wall-clock, CPU-only, GIL-only, active thread sampling, or exception-only mode (Python 3.15+). Beyond live profiling, Chronon can analyze core dumps for post-mortem debugging of crashed processes. The tool works across Python 3.12, 3.13, 3.14, and 3.15+, including free-threaded builds. Multiple output formats are supported: interactive SVG flamegraphs, Firefox Profiler JSON, Speedscope JSON, Chrome Trace Event JSON for Perfetto, collapsed-stack text for the FlameGraph toolchain, and a compact binary format for post-processing.
 
 ## Installation
 
@@ -109,6 +109,8 @@ Chronon supports multiple output formats for different visualization tools:
 | `binary` | `.bin` | Compact binary format for post-processing |
 | `gecko` | `.gecko.json` | Firefox Profiler format (https://profiler.firefox.com/) |
 | `speedscope` | `.speedscope.json` | Speedscope format (https://www.speedscope.app/) |
+| `chrometrace` | `.chrometrace.json` | Chrome Trace Event format for Perfetto / `chrome://tracing` |
+| `stackcollapse` | `.collapsed` | Collapsed-stack text format for the FlameGraph toolchain |
 
 ```bash
 chronon run --pid <PID> --format gecko --output profile.gecko.json
@@ -147,7 +149,7 @@ chronon/
 ├── chronon-unwind/         # Frame-pointer and DWARF unwinding
 ├── chronon-python-engine/  # Python frame walking and local variable inspection
 ├── chronon-native-engine/  # Native stack unwinding and symbol resolution
-├── chronon-formats/        # Output format serializers (flamegraph, gecko, speedscope, binary)
+├── chronon-formats/        # Output format serializers (flamegraph, gecko, speedscope, binary, chrometrace, stackcollapse)
 ├── chronon/                # CLI and high-level API
 └── chronon-py/             # Python bindings
 ```
@@ -164,8 +166,8 @@ chronon run --pid <PID> [OPTIONS]
 
 Options:
   -p, --pid <PID>           Attach to running process
-  -o, --output <FILE>       Output file (default depends on format: profile.svg, .bin, .gecko.json, .speedscope.json)
-  -f, --format <FORMAT>     Output format: flamegraph|binary|gecko|speedscope [default: flamegraph]
+  -o, --output <FILE>       Output file (default depends on format: profile.svg, .bin, .gecko.json, .speedscope.json, .chrometrace.json, .collapsed)
+  -f, --format <FORMAT>     Output format: flamegraph|binary|gecko|speedscope|chrometrace|stackcollapse [default: flamegraph]
   -d, --duration <SECONDS>  Profiling duration (0 = until exit or Ctrl-C) [default: 0]
   -r, --rate <RATE>         Sample rate (e.g., 100, 1k, 10k, 0 = max) [default: 1000]
       --mode <MODE>         Sampling mode: wall|cpu|gil|all|exception [default: wall]
@@ -234,7 +236,7 @@ Replay a binary profile into different output formats.
 chronon replay <INPUT> [OPTIONS]
 
 Options:
-  -f, --format <FORMAT>     Output format: flamegraph|speedscope|gecko [default: flamegraph]
+  -f, --format <FORMAT>     Output format: flamegraph|gecko|speedscope|chrometrace|stackcollapse [default: flamegraph]
   -o, --output <FILE>       Output file path (default depends on format)
 ```
 

@@ -680,6 +680,99 @@ sudo chronon run --pid 12345
 
 ---
 
+## How to use the control channel for runtime commands
+
+You have a long-running profiling session and you want to interact with
+it without stopping collection: take point-in-time snapshots,
+pause/resume sampling, or stop gracefully from another terminal.
+
+The `--control` flag opens a channel that accepts commands from external
+processes while profiling continues.
+
+### Fire-and-forget with FIFOs
+
+A named pipe (FIFO) is the simplest option. Write a command; Chronon
+reads and executes it. No response is sent back.
+
+```bash
+chronon run --control fifo:/tmp/chronon-ctl -- python3 app.py
+```
+
+From another terminal:
+
+```bash
+# Take a snapshot (writes current data to a sequenced file)
+echo snapshot > /tmp/chronon-ctl
+
+# Pause collection (profiling continues, samples discarded)
+echo disable > /tmp/chronon-ctl
+
+# Resume collection
+echo enable > /tmp/chronon-ctl
+
+# Stop profiling gracefully
+echo stop > /tmp/chronon-ctl
+```
+
+FIFOs are ideal for scripted workflows where you do not need
+confirmation that the command succeeded.
+
+### Request/response with Unix sockets
+
+A Unix domain socket provides structured replies so the sender knows
+whether a command succeeded and can read the result:
+
+```bash
+chronon run --control unix:/tmp/chronon.sock -- python3 app.py
+```
+
+From another terminal:
+
+```bash
+printf 'snapshot\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
+# => ok snapshot /tmp/profile.001.svg
+
+printf 'snapshot\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
+# => ok snapshot /tmp/profile.002.svg
+
+printf 'stop\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
+# => ok stop
+```
+
+Responses follow a simple format: `ok <command> [detail]` on success,
+`err <command> <message>` on failure.
+
+### Supported commands
+
+| Command | Description |
+|---------|-------------|
+| `snapshot` | Flush current data to disk with a sequenced filename, continue profiling |
+| `stop` | Stop profiling gracefully |
+| `enable` | Resume sample collection (after a previous `disable`) |
+| `disable` | Pause sample collection; samples are discarded until `enable` |
+
+### Snapshot file naming
+
+Snapshot files are named sequentially based on the output path:
+
+| Output path | Snapshot 1 | Snapshot 2 |
+|-------------|------------|------------|
+| `profile.svg` | `profile.001.svg` | `profile.002.svg` |
+| `out.gecko.json` | `out.001.gecko.json` | `out.002.gecko.json` |
+
+Each snapshot captures all data collected up to that point. Profiling
+continues after the snapshot, so subsequent snapshots contain
+progressively more data.
+
+!!! tip
+
+    Combine `--control` with `--duration 0` (the default) for
+    indefinite profiling that you stop explicitly via the control
+    channel. This is useful for production monitoring where you want to
+    capture snapshots on demand rather than on a fixed schedule.
+
+---
+
 ## How to troubleshoot profiling failures
 
 Something went wrong: zero samples, permission errors, empty

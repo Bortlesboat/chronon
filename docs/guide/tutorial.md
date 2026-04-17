@@ -196,8 +196,8 @@ source context:
   Interpreter #0
 
     ◎ Thread 97626 IDLE
-      ├   0 smooth → first_profile.py:14
-      ╰   1 <module> → first_profile.py:30
+      ├   0 smooth → first_profile.py:50
+      ╰   1 <module> → first_profile.py:65
 ```
 
 The status badges tell you what each thread is doing:
@@ -237,9 +237,10 @@ each one.
 
 ## Next steps
 
-- **[How-To Guides](how-to.md)**; task-oriented recipes for specific goals.
+- **[How-To Guides](how-to.md)**; task-oriented recipes for specific goals,
+  including runtime control channels for long-running sessions.
 - **[Concepts](concepts.md)**; background reading on profiling modes,
-  flamegraphs, native stacks, and more.
+  flamegraphs, native stacks, control channels, and more.
 - **[CLI Reference](cli-reference.md)**; complete command and option reference.
 - **[Python API](../python-api/index.md)**; programmatic profiling and
   analysis from Python code.
