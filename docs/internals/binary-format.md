@@ -347,14 +347,14 @@ exited between sampling and stack walking) has status `0x04` (`UNKNOWN`).
 
 ### Record structure
 
-Each sample record begins with a fixed-size header identifying the
-thread, followed by encoding-specific fields:
+Each sample record begins with a fixed-size 13-byte header identifying
+the source process and thread, followed by encoding-specific fields:
 
 ```
 +----------+----------+----------+----------+----------+----------+----------+----------+
 |                                  thread_id (u64)                                      |
 +----------+----------+----------+----------+----------+----------+----------+----------+
-|              interpreter_id (u32)         | encoding |
+|              process_id (u32)             | encoding |
 +----------+----------+----------+----------+----------+
 ```
 
@@ -364,10 +364,16 @@ varint) because thread IDs can be large, unpredictable values, and the
 fixed width simplifies parsing since the reader always knows where each
 field begins.
 
-The **interpreter ID** identifies which Python sub-interpreter the
-thread belongs to. Most programs have only one interpreter (ID 0), but
-programs using sub-interpreters will have multiple. Fixed 4-byte
-encoding.
+The **process ID** is the OS-level PID of the process the sample came
+from. When subprocess profiling merges samples from multiple processes
+into a single binary file, this field preserves which PID each sample
+belongs to so replay can keep them visually separated. For single-process
+captures, every record carries the same value. Fixed 4-byte encoding.
+
+Encoder state (timestamp delta base, previous stack for delta encoding,
+RLE accumulator) is keyed by `(thread_id, process_id)` so that samples
+from different processes never share or contaminate each other's delta
+chains.
 
 The **encoding** byte selects which of the four delta compression
 strategies was used for this record:
@@ -408,6 +414,15 @@ Repeated count times:
 The stack is inherited from this thread's previous sample. This encoding
 is by far the most common in practice, since hot loops produce long runs
 of identical stacks.
+
+The repeat run is **bounded at 4096 samples per record**. A single
+thread spinning on the same stack for an entire profiling session would
+otherwise produce a single, unbounded record that the replay path
+cannot stream incrementally; capping the run length lets the writer
+emit a fresh record after every 4096-sample window and lets replay
+deliver progress and bounded memory usage. A long steady-state run
+becomes a sequence of full-length Repeat records followed by a short
+trailing one.
 
 **Full (0x01)** encodes a complete call stack from scratch. It is used for
 the first sample from a thread, or when the stack has changed so much
@@ -514,15 +529,24 @@ bytes) still needs only 1 byte for the length (`0x29`), since 41 < 128.
 ## Frame Table
 
 The frame table stores deduplicated frame entries. Each unique combination
-of (filename, function name, line number, column, opcode) gets one entry:
+of (kind, filename, function name, line number, column, opcode) gets one
+entry:
 
 ```
-+=============+=============+========+================+========+=================+--------+
-| filename_idx| funcname_idx| lineno |end_lineno_delta| column |end_column_delta | opcode |
-|   varint    |   varint    | svarint|    svarint     | svarint|     svarint     |   u8   |
-+=============+=============+========+================+========+=================+--------+
++------+=============+=============+========+================+========+=================+--------+
+| kind | filename_idx| funcname_idx| lineno |end_lineno_delta| column |end_column_delta | opcode |
+|  u8  |   varint    |   varint    | svarint|    svarint     | svarint|     svarint     |   u8   |
++------+=============+=============+========+================+========+=================+--------+
 (repeated for each frame)
 ```
+
+The **kind** byte distinguishes Python frames from native (C/C++/Rust)
+frames so that hybrid profiles can be reconstructed losslessly:
+
+| Code | Kind   | Description |
+|------|--------|-------------|
+| 0x00 | Python | Frame from CPython's interpreter (with source-level location) |
+| 0x01 | Native | Frame from a C/C++/Rust binary or shared library |
 
 The `filename_idx` and `funcname_idx` fields are unsigned varint indices
 into the string table, providing an additional layer of deduplication.
