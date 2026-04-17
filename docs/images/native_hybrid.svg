@@ -1,0 +1,491 @@
+<?xml version="1.0" standalone="no"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg version="1.1" width="1200" height="422" onload="init(evt)" viewBox="0 0 1200 422" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:fg="http://github.com/jonhoo/inferno"><!--Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples.--><!--NOTES: --><defs><linearGradient id="background" y1="0" y2="1" x1="0" x2="0"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs><style type="text/css">
+text { font-family:monospace; font-size:12px }
+#title { text-anchor:middle; font-size:17px; }
+#matched { text-anchor:end; }
+#search { text-anchor:end; opacity:0.1; cursor:pointer; }
+#search:hover, #search.show { opacity:1; }
+#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+#unzoom { cursor:pointer; }
+#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+.hide { display:none; }
+.parent { opacity:0.5; }
+</style><script type="text/ecmascript"><![CDATA[
+        var nametype = 'Function:';
+        var fontsize = 12;
+        var fontwidth = 0.59;
+        var xpad = 10;
+        var inverted = false;
+        var searchcolor = 'rgb(230,0,230)';
+        var fluiddrawing = true;
+        var truncate_text_right = false;
+    ]]><![CDATA["use strict";
+var details, searchbtn, unzoombtn, matchedtxt, svg, searching, frames, known_font_width;
+function init(evt) {
+    details = document.getElementById("details").firstChild;
+    searchbtn = document.getElementById("search");
+    unzoombtn = document.getElementById("unzoom");
+    matchedtxt = document.getElementById("matched");
+    svg = document.getElementsByTagName("svg")[0];
+    frames = document.getElementById("frames");
+    known_font_width = get_monospace_width(frames);
+    total_samples = parseInt(frames.attributes.total_samples.value);
+    searching = 0;
+
+    // Use GET parameters to restore a flamegraph's state.
+    var restore_state = function() {
+        var params = get_params();
+        if (params.x && params.y)
+            zoom(find_group(document.querySelector('[*|x="' + params.x + '"][y="' + params.y + '"]')));
+        if (params.s)
+            search(params.s);
+    };
+
+    if (fluiddrawing) {
+        // Make width dynamic so the SVG fits its parent's width.
+        svg.removeAttribute("width");
+        // Edge requires us to have a viewBox that gets updated with size changes.
+        var isEdge = /Edge\/\d./i.test(navigator.userAgent);
+        if (!isEdge) {
+            svg.removeAttribute("viewBox");
+        }
+        var update_for_width_change = function() {
+            if (isEdge) {
+                svg.attributes.viewBox.value = "0 0 " + svg.width.baseVal.value + " " + svg.height.baseVal.value;
+            }
+
+            // Keep consistent padding on left and right of frames container.
+            frames.attributes.width.value = svg.width.baseVal.value - xpad * 2;
+
+            // Text truncation needs to be adjusted for the current width.
+            update_text_for_elements(frames.children);
+
+            // Keep search elements at a fixed distance from right edge.
+            var svgWidth = svg.width.baseVal.value;
+            searchbtn.attributes.x.value = svgWidth - xpad;
+            matchedtxt.attributes.x.value = svgWidth - xpad;
+        };
+        window.addEventListener('resize', function() {
+            update_for_width_change();
+        });
+        // This needs to be done asynchronously for Safari to work.
+        setTimeout(function() {
+            unzoom();
+            update_for_width_change();
+            restore_state();
+        }, 0);
+    } else {
+        restore_state();
+    }
+}
+// event listeners
+window.addEventListener("click", function(e) {
+    var target = find_group(e.target);
+    if (target) {
+        if (target.nodeName == "a") {
+            if (e.ctrlKey === false) return;
+            e.preventDefault();
+        }
+        if (target.classList.contains("parent")) unzoom();
+        zoom(target);
+
+        // set parameters for zoom state
+        var el = target.querySelector("rect");
+        if (el && el.attributes && el.attributes.y && el.attributes["fg:x"]) {
+            var params = get_params()
+            params.x = el.attributes["fg:x"].value;
+            params.y = el.attributes.y.value;
+            history.replaceState(null, null, parse_params(params));
+        }
+    }
+    else if (e.target.id == "unzoom") {
+        unzoom();
+
+        // remove zoom state
+        var params = get_params();
+        if (params.x) delete params.x;
+        if (params.y) delete params.y;
+        history.replaceState(null, null, parse_params(params));
+    }
+    else if (e.target.id == "search") search_prompt();
+}, false)
+// mouse-over for info
+// show
+window.addEventListener("mouseover", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = nametype + " " + g_to_text(target);
+}, false)
+// clear
+window.addEventListener("mouseout", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = ' ';
+}, false)
+// ctrl-F for search
+window.addEventListener("keydown",function (e) {
+    if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+        e.preventDefault();
+        search_prompt();
+    }
+}, false)
+// functions
+function get_params() {
+    var params = {};
+    var paramsarr = window.location.search.substr(1).split('&');
+    for (var i = 0; i < paramsarr.length; ++i) {
+        var tmp = paramsarr[i].split("=");
+        if (!tmp[0] || !tmp[1]) continue;
+        params[tmp[0]]  = decodeURIComponent(tmp[1]);
+    }
+    return params;
+}
+function parse_params(params) {
+    var uri = "?";
+    for (var key in params) {
+        uri += key + '=' + encodeURIComponent(params[key]) + '&';
+    }
+    if (uri.slice(-1) == "&")
+        uri = uri.substring(0, uri.length - 1);
+    if (uri == '?')
+        uri = window.location.href.split('?')[0];
+    return uri;
+}
+function find_child(node, selector) {
+    var children = node.querySelectorAll(selector);
+    if (children.length) return children[0];
+    return;
+}
+function find_group(node) {
+    var parent = node.parentElement;
+    if (!parent) return;
+    if (parent.id == "frames") return node;
+    return find_group(parent);
+}
+function orig_save(e, attr, val) {
+    if (e.attributes["fg:orig_" + attr] != undefined) return;
+    if (e.attributes[attr] == undefined) return;
+    if (val == undefined) val = e.attributes[attr].value;
+    e.setAttribute("fg:orig_" + attr, val);
+}
+function orig_load(e, attr) {
+    if (e.attributes["fg:orig_"+attr] == undefined) return;
+    e.attributes[attr].value = e.attributes["fg:orig_" + attr].value;
+    e.removeAttribute("fg:orig_" + attr);
+}
+function g_to_text(e) {
+    var text = find_child(e, "title").firstChild.nodeValue;
+    return (text)
+}
+function g_to_func(e) {
+    var func = g_to_text(e);
+    // if there's any manipulation we want to do to the function
+    // name before it's searched, do it here before returning.
+    return (func);
+}
+function get_monospace_width(frames) {
+    // Given the id="frames" element, return the width of text characters if
+    // this is a monospace font, otherwise return 0.
+    text = find_child(frames.children[0], "text");
+    originalContent = text.textContent;
+    text.textContent = "!";
+    bangWidth = text.getComputedTextLength();
+    text.textContent = "W";
+    wWidth = text.getComputedTextLength();
+    text.textContent = originalContent;
+    if (bangWidth === wWidth) {
+        return bangWidth;
+    } else {
+        return 0;
+    }
+}
+function update_text_for_elements(elements) {
+    // In order to render quickly in the browser, you want to do one pass of
+    // reading attributes, and one pass of mutating attributes. See
+    // https://web.dev/avoid-large-complex-layouts-and-layout-thrashing/ for details.
+
+    // Fall back to inefficient calculation, if we're variable-width font.
+    // TODO This should be optimized somehow too.
+    if (known_font_width === 0) {
+        for (var i = 0; i < elements.length; i++) {
+            update_text(elements[i]);
+        }
+        return;
+    }
+
+    var textElemNewAttributes = [];
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var r = find_child(e, "rect");
+        var t = find_child(e, "text");
+        var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+        var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+        var newX = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+        // Smaller than this size won't fit anything
+        if (w < 2 * known_font_width) {
+            textElemNewAttributes.push([newX, ""]);
+            continue;
+        }
+
+        // Fit in full text width
+        if (txt.length * known_font_width < w) {
+            textElemNewAttributes.push([newX, txt]);
+            continue;
+        }
+
+        var substringLength = Math.floor(w / known_font_width) - 2;
+        if (truncate_text_right) {
+            // Truncate the right side of the text.
+            textElemNewAttributes.push([newX, txt.substring(0, substringLength) + ".."]);
+            continue;
+        } else {
+            // Truncate the left side of the text.
+            textElemNewAttributes.push([newX, ".." + txt.substring(txt.length - substringLength, txt.length)]);
+            continue;
+        }
+    }
+
+    console.assert(textElemNewAttributes.length === elements.length, "Resize failed, please file a bug at https://github.com/jonhoo/inferno/");
+
+    // Now that we know new textContent, set it all in one go so we don't refresh a bazillion times.
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var values = textElemNewAttributes[i];
+        var t = find_child(e, "text");
+        t.attributes.x.value = values[0];
+        t.textContent = values[1];
+    }
+}
+
+function update_text(e) {
+    var r = find_child(e, "rect");
+    var t = find_child(e, "text");
+    var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+    var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+    t.attributes.x.value = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+    // Smaller than this size won't fit anything
+    if (w < 2 * fontsize * fontwidth) {
+        t.textContent = "";
+        return;
+    }
+    t.textContent = txt;
+    // Fit in full text width
+    if (t.getComputedTextLength() < w)
+        return;
+    if (truncate_text_right) {
+        // Truncate the right side of the text.
+        for (var x = txt.length - 2; x > 0; x--) {
+            if (t.getSubStringLength(0, x + 2) <= w) {
+                t.textContent = txt.substring(0, x) + "..";
+                return;
+            }
+        }
+    } else {
+        // Truncate the left side of the text.
+        for (var x = 2; x < txt.length; x++) {
+            if (t.getSubStringLength(x - 2, txt.length) <= w) {
+                t.textContent = ".." + txt.substring(x, txt.length);
+                return;
+            }
+        }
+    }
+    t.textContent = "";
+}
+// zoom
+function zoom_reset(e) {
+    if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * parseInt(e.attributes["fg:x"].value) / total_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / total_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_reset(c[i]);
+    }
+}
+function zoom_child(e, x, zoomed_width_samples) {
+    if (e.tagName == "text") {
+        var parent_x = parseFloat(find_child(e.parentNode, "rect[x]").attributes.x.value);
+        e.attributes.x.value = format_percent(parent_x + (100 * 3 / frames.attributes.width.value));
+    } else if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * (parseInt(e.attributes["fg:x"].value) - x) / zoomed_width_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / zoomed_width_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_child(c[i], x, zoomed_width_samples);
+    }
+}
+function zoom_parent(e) {
+    if (e.attributes) {
+        if (e.attributes.x != undefined) {
+            e.attributes.x.value = "0.0%";
+        }
+        if (e.attributes.width != undefined) {
+            e.attributes.width.value = "100.0%";
+        }
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_parent(c[i]);
+    }
+}
+function zoom(node) {
+    var attr = find_child(node, "rect").attributes;
+    var width = parseInt(attr["fg:w"].value);
+    var xmin = parseInt(attr["fg:x"].value);
+    var xmax = xmin + width;
+    var ymin = parseFloat(attr.y.value);
+    unzoombtn.classList.remove("hide");
+    var el = frames.children;
+    var to_update_text = [];
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        var a = find_child(e, "rect").attributes;
+        var ex = parseInt(a["fg:x"].value);
+        var ew = parseInt(a["fg:w"].value);
+        // Is it an ancestor
+        if (!inverted) {
+            var upstack = parseFloat(a.y.value) > ymin;
+        } else {
+            var upstack = parseFloat(a.y.value) < ymin;
+        }
+        if (upstack) {
+            // Direct ancestor
+            if (ex <= xmin && (ex+ew) >= xmax) {
+                e.classList.add("parent");
+                zoom_parent(e);
+                to_update_text.push(e);
+            }
+            // not in current path
+            else
+                e.classList.add("hide");
+        }
+        // Children maybe
+        else {
+            // no common path
+            if (ex < xmin || ex >= xmax) {
+                e.classList.add("hide");
+            }
+            else {
+                zoom_child(e, xmin, width);
+                to_update_text.push(e);
+            }
+        }
+    }
+    update_text_for_elements(to_update_text);
+}
+function unzoom() {
+    unzoombtn.classList.add("hide");
+    var el = frames.children;
+    for(var i = 0; i < el.length; i++) {
+        el[i].classList.remove("parent");
+        el[i].classList.remove("hide");
+        zoom_reset(el[i]);
+    }
+    update_text_for_elements(el);
+}
+// search
+function reset_search() {
+    var el = document.querySelectorAll("#frames rect");
+    for (var i = 0; i < el.length; i++) {
+        orig_load(el[i], "fill")
+    }
+    var params = get_params();
+    delete params.s;
+    history.replaceState(null, null, parse_params(params));
+}
+function search_prompt() {
+    if (!searching) {
+        var term = prompt("Enter a search term (regexp " +
+            "allowed, eg: ^ext4_)", "");
+        if (term != null) {
+            search(term)
+        }
+    } else {
+        reset_search();
+        searching = 0;
+        searchbtn.classList.remove("show");
+        searchbtn.firstChild.nodeValue = "Search"
+        matchedtxt.classList.add("hide");
+        matchedtxt.firstChild.nodeValue = ""
+    }
+}
+function search(term) {
+    var re = new RegExp(term);
+    var el = frames.children;
+    var matches = new Object();
+    var maxwidth = 0;
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        // Skip over frames which are either not visible, or below the zoomed-to frame
+        if (e.classList.contains("hide") || e.classList.contains("parent")) {
+            continue;
+        }
+        var func = g_to_func(e);
+        var rect = find_child(e, "rect");
+        if (func == null || rect == null)
+            continue;
+        // Save max width. Only works as we have a root frame
+        var w = parseInt(rect.attributes["fg:w"].value);
+        if (w > maxwidth)
+            maxwidth = w;
+        if (func.match(re)) {
+            // highlight
+            var x = parseInt(rect.attributes["fg:x"].value);
+            orig_save(rect, "fill");
+            rect.attributes.fill.value = searchcolor;
+            // remember matches
+            if (matches[x] == undefined) {
+                matches[x] = w;
+            } else {
+                if (w > matches[x]) {
+                    // overwrite with parent
+                    matches[x] = w;
+                }
+            }
+            searching = 1;
+        }
+    }
+    if (!searching)
+        return;
+    var params = get_params();
+    params.s = term;
+    history.replaceState(null, null, parse_params(params));
+
+    searchbtn.classList.add("show");
+    searchbtn.firstChild.nodeValue = "Reset Search";
+    // calculate percent matched, excluding vertical overlap
+    var count = 0;
+    var lastx = -1;
+    var lastw = 0;
+    var keys = Array();
+    for (k in matches) {
+        if (matches.hasOwnProperty(k))
+            keys.push(k);
+    }
+    // sort the matched frames by their x location
+    // ascending, then width descending
+    keys.sort(function(a, b){
+        return a - b;
+    });
+    // Step through frames saving only the biggest bottom-up frames
+    // thanks to the sort order. This relies on the tree property
+    // where children are always smaller than their parents.
+    for (var k in keys) {
+        var x = parseInt(keys[k]);
+        var w = matches[keys[k]];
+        if (x >= lastx + lastw) {
+            count += w;
+            lastx = x;
+            lastw = w;
+        }
+    }
+    // display matched percent
+    matchedtxt.classList.remove("hide");
+    var pct = 100 * count / maxwidth;
+    if (pct != 100) pct = pct.toFixed(1);
+    matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+}
+function format_percent(n) {
+    return n.toFixed(4) + "%";
+}
+]]></script><rect x="0" y="0" width="100%" height="422" fill="url(#background)"/><text id="title" fill="rgb(0,0,0)" x="50.0000%" y="24.00">Python Flamegraph - PID 93122 (2327 samples)</text><text id="details" fill="rgb(0,0,0)" x="10" y="405.00"> </text><text id="unzoom" class="hide" fill="rgb(0,0,0)" x="10" y="24.00">Reset Zoom</text><text id="search" fill="rgb(0,0,0)" x="1190" y="24.00">Search</text><text id="matched" fill="rgb(0,0,0)" x="1190" y="405.00"> </text><svg id="frames" x="10" width="1180" total_samples="2327"><g><title>&lt;module&gt; (native_demo.py:27) (1 samples, 0.04%)</title><rect x="0.0000%" y="325" width="0.0430%" height="15" fill="rgb(227,0,7)" fg:x="0" fg:w="1"/><text x="0.2500%" y="335.50"></text></g><g><title>simulate_returns (native_demo.py:9) (1 samples, 0.04%)</title><rect x="0.0000%" y="309" width="0.0430%" height="15" fill="rgb(217,0,24)" fg:x="0" fg:w="1"/><text x="0.2500%" y="319.50"></text></g><g><title>__pyx_pw_5numpy_6random_10_generator_9Generator_31standard_normal [_generator.cpython-314-x86_64-linux-gnu.so] (1 samples, 0.04%)</title><rect x="0.0000%" y="293" width="0.0430%" height="15" fill="rgb(221,193,54)" fg:x="0" fg:w="1"/><text x="0.2500%" y="303.50"></text></g><g><title>__pyx_f_5numpy_6random_7_common_double_fill [_common.cpython-314-x86_64-linux-gnu.so] (1 samples, 0.04%)</title><rect x="0.0000%" y="277" width="0.0430%" height="15" fill="rgb(248,212,6)" fg:x="0" fg:w="1"/><text x="0.2500%" y="287.50"></text></g><g><title>random_standard_normal_fill [_generator.cpython-314-x86_64-linux-gnu.so] (1 samples, 0.04%)</title><rect x="0.0000%" y="261" width="0.0430%" height="15" fill="rgb(208,68,35)" fg:x="0" fg:w="1"/><text x="0.2500%" y="271.50"></text></g><g><title>random_standard_normal [_generator.cpython-314-x86_64-linux-gnu.so] (1 samples, 0.04%)</title><rect x="0.0000%" y="245" width="0.0430%" height="15" fill="rgb(232,128,0)" fg:x="0" fg:w="1"/><text x="0.2500%" y="255.50"></text></g><g><title>_int_free_chunk [libc.so.6:4729] (3 samples, 0.13%)</title><rect x="0.0430%" y="293" width="0.1289%" height="15" fill="rgb(207,160,47)" fg:x="1" fg:w="3"/><text x="0.2930%" y="303.50"></text></g><g><title>systrim [libc.so.6:3011] (3 samples, 0.13%)</title><rect x="0.0430%" y="277" width="0.1289%" height="15" fill="rgb(228,23,34)" fg:x="1" fg:w="3"/><text x="0.2930%" y="287.50"></text></g><g><title>__glibc_morecore [libc.so.6:29] (3 samples, 0.13%)</title><rect x="0.0430%" y="261" width="0.1289%" height="15" fill="rgb(218,30,26)" fg:x="1" fg:w="3"/><text x="0.2930%" y="271.50"></text></g><g><title>__GI___sbrk [libc.so.6:74] (3 samples, 0.13%)</title><rect x="0.0430%" y="245" width="0.1289%" height="15" fill="rgb(220,122,19)" fg:x="1" fg:w="3"/><text x="0.2930%" y="255.50"></text></g><g><title>__brk [libc.so.6:37] (3 samples, 0.13%)</title><rect x="0.0430%" y="229" width="0.1289%" height="15" fill="rgb(250,228,42)" fg:x="1" fg:w="3"/><text x="0.2930%" y="239.50"></text></g><g><title>array_dealloc [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (4 samples, 0.17%)</title><rect x="0.0430%" y="309" width="0.1719%" height="15" fill="rgb(240,193,28)" fg:x="1" fg:w="4"/><text x="0.2930%" y="319.50"></text></g><g><title>_int_free_chunk [libc.so.6:4757] (1 samples, 0.04%)</title><rect x="0.1719%" y="293" width="0.0430%" height="15" fill="rgb(216,20,37)" fg:x="4" fg:w="1"/><text x="0.4219%" y="303.50"></text></g><g><title>__GI_munmap [libc.so.6:117] (1 samples, 0.04%)</title><rect x="0.1719%" y="277" width="0.0430%" height="15" fill="rgb(206,188,39)" fg:x="4" fg:w="1"/><text x="0.4219%" y="287.50"></text></g><g><title>array_true_divide [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (4 samples, 0.17%)</title><rect x="0.2149%" y="293" width="0.1719%" height="15" fill="rgb(217,207,13)" fg:x="5" fg:w="4"/><text x="0.4649%" y="303.50"></text></g><g><title>try_binary_elide [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (4 samples, 0.17%)</title><rect x="0.2149%" y="277" width="0.1719%" height="15" fill="rgb(231,73,38)" fg:x="5" fg:w="4"/><text x="0.4649%" y="287.50"></text></g><g><title>ufunc_generic_fastcall [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (4 samples, 0.17%)</title><rect x="0.2149%" y="261" width="0.1719%" height="15" fill="rgb(225,20,46)" fg:x="5" fg:w="4"/><text x="0.4649%" y="271.50"></text></g><g><title>generic_wrapped_legacy_loop [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (4 samples, 0.17%)</title><rect x="0.2149%" y="245" width="0.1719%" height="15" fill="rgb(210,31,41)" fg:x="5" fg:w="4"/><text x="0.4649%" y="255.50"></text></g><g><title>DOUBLE_divide_X86_V3 [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (4 samples, 0.17%)</title><rect x="0.2149%" y="229" width="0.1719%" height="15" fill="rgb(221,200,47)" fg:x="5" fg:w="4"/><text x="0.4649%" y="239.50"></text></g><g><title>&lt;0xbef4dc2f74f8aad6&gt; (4 samples, 0.17%)</title><rect x="0.7306%" y="181" width="0.1719%" height="15" fill="rgb(226,26,5)" fg:x="17" fg:w="4"/><text x="0.9806%" y="191.50"></text></g><g><title>dgemm_kernel_HASWELL [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="0.7306%" y="165" width="0.1719%" height="15" fill="rgb(249,33,26)" fg:x="17" fg:w="4"/><text x="0.9806%" y="175.50"></text></g><g><title>dgemm_itcopy_HASWELL [libscipy_openblas64_-096271d3.so] (5 samples, 0.21%)</title><rect x="0.9024%" y="181" width="0.2149%" height="15" fill="rgb(235,183,28)" fg:x="21" fg:w="5"/><text x="1.1524%" y="191.50"></text></g><g><title>dgemm_otcopy_HASWELL [libscipy_openblas64_-096271d3.so] (7 samples, 0.30%)</title><rect x="1.1173%" y="181" width="0.3008%" height="15" fill="rgb(221,5,38)" fg:x="26" fg:w="7"/><text x="1.3673%" y="191.50"></text></g><g><title>dscal_k_HASWELL [libscipy_openblas64_-096271d3.so] (8 samples, 0.34%)</title><rect x="1.4181%" y="181" width="0.3438%" height="15" fill="rgb(247,18,42)" fg:x="33" fg:w="8"/><text x="1.6681%" y="191.50"></text></g><g><title>dscal_kernel_8_zero [libscipy_openblas64_-096271d3.so] (8 samples, 0.34%)</title><rect x="1.4181%" y="165" width="0.3438%" height="15" fill="rgb(241,131,45)" fg:x="33" fg:w="8"/><text x="1.6681%" y="175.50"></text></g><g><title>compute_risk (native_demo.py:14) (37 samples, 1.59%)</title><rect x="0.2149%" y="309" width="1.5900%" height="15" fill="rgb(249,31,29)" fg:x="5" fg:w="37"/><text x="0.4649%" y="319.50"></text></g><g><title>ufunc_generic_fastcall [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (33 samples, 1.42%)</title><rect x="0.3868%" y="293" width="1.4181%" height="15" fill="rgb(225,111,53)" fg:x="9" fg:w="33"/><text x="0.6368%" y="303.50"></text></g><g><title>PyUFunc_GeneralizedFunctionInternal [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (33 samples, 1.42%)</title><rect x="0.3868%" y="277" width="1.4181%" height="15" fill="rgb(238,160,17)" fg:x="9" fg:w="33"/><text x="0.6368%" y="287.50"></text></g><g><title>generic_wrapped_legacy_loop [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (33 samples, 1.42%)</title><rect x="0.3868%" y="261" width="1.4181%" height="15" fill="rgb(214,148,48)" fg:x="9" fg:w="33"/><text x="0.6368%" y="271.50"></text></g><g><title>DOUBLE_matmul [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (33 samples, 1.42%)</title><rect x="0.3868%" y="245" width="1.4181%" height="15" fill="rgb(232,36,49)" fg:x="9" fg:w="33"/><text x="0.6368%" y="255.50"></text></g><g><title>DOUBLE_matmul_matrixmatrix.isra.0 [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (33 samples, 1.42%)</title><rect x="0.3868%" y="229" width="1.4181%" height="15" fill="rgb(209,103,24)" fg:x="9" fg:w="33"/><text x="0.6368%" y="239.50"></text></g><g><title>scipy_cblas_dsyrk64_ [libscipy_openblas64_-096271d3.so] (25 samples, 1.07%)</title><rect x="0.7306%" y="213" width="1.0743%" height="15" fill="rgb(229,88,8)" fg:x="17" fg:w="25"/><text x="0.9806%" y="223.50"></text></g><g><title>dsyrk_LN [libscipy_openblas64_-096271d3.so] (25 samples, 1.07%)</title><rect x="0.7306%" y="197" width="1.0743%" height="15" fill="rgb(213,181,19)" fg:x="17" fg:w="25"/><text x="0.9806%" y="207.50"></text></g><g><title>dsyrk_kernel_L [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="1.7619%" y="181" width="0.0430%" height="15" fill="rgb(254,191,54)" fg:x="41" fg:w="1"/><text x="2.0119%" y="191.50"></text></g><g><title>_int_free_chunk [libc.so.6:4757] (7 samples, 0.30%)</title><rect x="1.8049%" y="197" width="0.3008%" height="15" fill="rgb(241,83,37)" fg:x="42" fg:w="7"/><text x="2.0549%" y="207.50"></text></g><g><title>__GI_munmap [libc.so.6:117] (7 samples, 0.30%)</title><rect x="1.8049%" y="181" width="0.3008%" height="15" fill="rgb(233,36,39)" fg:x="42" fg:w="7"/><text x="2.0549%" y="191.50"></text></g><g><title>dcopy_k_HASWELL [libscipy_openblas64_-096271d3.so] (20 samples, 0.86%)</title><rect x="2.1057%" y="197" width="0.8595%" height="15" fill="rgb(226,3,54)" fg:x="49" fg:w="20"/><text x="2.3557%" y="207.50"></text></g><g><title>dcopy_k_HASWELL [libscipy_openblas64_-096271d3.so] (106 samples, 4.56%)</title><rect x="3.3949%" y="117" width="4.5552%" height="15" fill="rgb(245,192,40)" fg:x="79" fg:w="106"/><text x="3.6449%" y="127.50">dcopy..</text></g><g><title>__memcpy_avx_unaligned_erms [libc.so.6:266] (1 samples, 0.04%)</title><rect x="7.9502%" y="101" width="0.0430%" height="15" fill="rgb(238,167,29)" fg:x="185" fg:w="1"/><text x="8.2002%" y="111.50"></text></g><g><title>__memcpy_avx_unaligned_erms [libc.so.6:486] (1 samples, 0.04%)</title><rect x="7.9931%" y="101" width="0.0430%" height="15" fill="rgb(232,182,51)" fg:x="186" fg:w="1"/><text x="8.2431%" y="111.50"></text></g><g><title>scipy_dlasd2_64_ [libscipy_openblas64_-096271d3.so] (114 samples, 4.90%)</title><rect x="3.3090%" y="133" width="4.8990%" height="15" fill="rgb(231,60,39)" fg:x="77" fg:w="114"/><text x="3.5590%" y="143.50">scipy_..</text></g><g><title>scipy_dlacpy_64_ [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="7.9502%" y="117" width="0.2578%" height="15" fill="rgb(208,69,12)" fg:x="185" fg:w="6"/><text x="8.2002%" y="127.50"></text></g><g><title>__memcpy_avx_unaligned_erms [libc.so.6:660] (4 samples, 0.17%)</title><rect x="8.0361%" y="101" width="0.1719%" height="15" fill="rgb(235,93,37)" fg:x="187" fg:w="4"/><text x="8.2861%" y="111.50"></text></g><g><title>dnrm2_k_HASWELL [libscipy_openblas64_-096271d3.so] (11 samples, 0.47%)</title><rect x="12.3335%" y="117" width="0.4727%" height="15" fill="rgb(213,116,39)" fg:x="287" fg:w="11"/><text x="12.5835%" y="127.50"></text></g><g><title>__memset_avx2_unaligned_erms [libc.so.6:198] (1 samples, 0.04%)</title><rect x="12.8062%" y="69" width="0.0430%" height="15" fill="rgb(222,207,29)" fg:x="298" fg:w="1"/><text x="13.0562%" y="79.50"></text></g><g><title>__memset_avx2_unaligned_erms [libc.so.6:237] (1 samples, 0.04%)</title><rect x="12.8492%" y="69" width="0.0430%" height="15" fill="rgb(206,96,30)" fg:x="299" fg:w="1"/><text x="13.0992%" y="79.50"></text></g><g><title>__memset_avx2_unaligned_erms [libc.so.6:291] (1 samples, 0.04%)</title><rect x="12.8921%" y="69" width="0.0430%" height="15" fill="rgb(218,138,4)" fg:x="300" fg:w="1"/><text x="13.1421%" y="79.50"></text></g><g><title>__memset_avx2_unaligned_erms [libc.so.6:326] (10 samples, 0.43%)</title><rect x="12.9351%" y="69" width="0.4297%" height="15" fill="rgb(250,191,14)" fg:x="301" fg:w="10"/><text x="13.1851%" y="79.50"></text></g><g><title>dgemm_beta_HASWELL [libscipy_openblas64_-096271d3.so] (14 samples, 0.60%)</title><rect x="12.8062%" y="85" width="0.6016%" height="15" fill="rgb(239,60,40)" fg:x="298" fg:w="14"/><text x="13.0562%" y="95.50"></text></g><g><title>_fini [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="13.3648%" y="69" width="0.0430%" height="15" fill="rgb(206,27,48)" fg:x="311" fg:w="1"/><text x="13.6148%" y="79.50"></text></g><g><title>dgemm_itcopy_HASWELL [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="13.4078%" y="85" width="0.2578%" height="15" fill="rgb(225,35,8)" fg:x="312" fg:w="6"/><text x="13.6578%" y="95.50"></text></g><g><title>scipy_dgemm_64_ [libscipy_openblas64_-096271d3.so] (28 samples, 1.20%)</title><rect x="12.8062%" y="117" width="1.2033%" height="15" fill="rgb(250,213,24)" fg:x="298" fg:w="28"/><text x="13.0562%" y="127.50"></text></g><g><title>dgemm_nn [libscipy_openblas64_-096271d3.so] (28 samples, 1.20%)</title><rect x="12.8062%" y="101" width="1.2033%" height="15" fill="rgb(247,123,22)" fg:x="298" fg:w="28"/><text x="13.0562%" y="111.50"></text></g><g><title>dgemm_oncopy_HASWELL [libscipy_openblas64_-096271d3.so] (8 samples, 0.34%)</title><rect x="13.6657%" y="85" width="0.3438%" height="15" fill="rgb(231,138,38)" fg:x="318" fg:w="8"/><text x="13.9157%" y="95.50"></text></g><g><title>scipy_dlasd1_64_ [libscipy_openblas64_-096271d3.so] (331 samples, 14.22%)</title><rect x="3.2660%" y="149" width="14.2243%" height="15" fill="rgb(231,145,46)" fg:x="76" fg:w="331"/><text x="3.5160%" y="159.50">scipy_dlasd1_64_ [libs..</text></g><g><title>scipy_dlasd3_64_ [libscipy_openblas64_-096271d3.so] (216 samples, 9.28%)</title><rect x="8.2080%" y="133" width="9.2823%" height="15" fill="rgb(251,118,11)" fg:x="191" fg:w="216"/><text x="8.4580%" y="143.50">scipy_dlasd3_..</text></g><g><title>scipy_dlasd4_64_ [libscipy_openblas64_-096271d3.so] (81 samples, 3.48%)</title><rect x="14.0095%" y="117" width="3.4809%" height="15" fill="rgb(217,147,25)" fg:x="326" fg:w="81"/><text x="14.2595%" y="127.50">sci..</text></g><g><title>scipy_dlaed6_64_ [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="17.4474%" y="101" width="0.0430%" height="15" fill="rgb(247,81,37)" fg:x="406" fg:w="1"/><text x="17.6974%" y="111.50"></text></g><g><title>scipy_dlartg_64_ [libscipy_openblas64_-096271d3.so] (3 samples, 0.13%)</title><rect x="17.5333%" y="117" width="0.1289%" height="15" fill="rgb(209,12,38)" fg:x="408" fg:w="3"/><text x="17.7833%" y="127.50"></text></g><g><title>scipy_dbdsqr_64_ [libscipy_openblas64_-096271d3.so] (8 samples, 0.34%)</title><rect x="17.4903%" y="133" width="0.3438%" height="15" fill="rgb(227,1,9)" fg:x="407" fg:w="8"/><text x="17.7403%" y="143.50"></text></g><g><title>scipy_dlasr_64_ [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="17.6622%" y="117" width="0.1719%" height="15" fill="rgb(248,47,43)" fg:x="411" fg:w="4"/><text x="17.9122%" y="127.50"></text></g><g><title>scipy_lsame_64_ [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="17.7911%" y="101" width="0.0430%" height="15" fill="rgb(221,10,30)" fg:x="414" fg:w="1"/><text x="18.0411%" y="111.50"></text></g><g><title>scipy_dlasd0_64_ [libscipy_openblas64_-096271d3.so] (341 samples, 14.65%)</title><rect x="3.2230%" y="165" width="14.6541%" height="15" fill="rgb(210,229,1)" fg:x="75" fg:w="341"/><text x="3.4730%" y="175.50">scipy_dlasd0_64_ [libs..</text></g><g><title>scipy_dlasdq_64_ [libscipy_openblas64_-096271d3.so] (9 samples, 0.39%)</title><rect x="17.4903%" y="149" width="0.3868%" height="15" fill="rgb(222,148,37)" fg:x="407" fg:w="9"/><text x="17.7403%" y="159.50"></text></g><g><title>scipy_dlasr_64_ [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="17.8341%" y="133" width="0.0430%" height="15" fill="rgb(234,67,33)" fg:x="415" fg:w="1"/><text x="18.0841%" y="143.50"></text></g><g><title>scipy_dlaset_64_ [libscipy_openblas64_-096271d3.so] (25 samples, 1.07%)</title><rect x="17.8771%" y="165" width="1.0743%" height="15" fill="rgb(247,98,35)" fg:x="416" fg:w="25"/><text x="18.1271%" y="175.50"></text></g><g><title>scipy_dbdsdc_64_ [libscipy_openblas64_-096271d3.so] (392 samples, 16.85%)</title><rect x="2.9652%" y="181" width="16.8457%" height="15" fill="rgb(247,138,52)" fg:x="69" fg:w="392"/><text x="3.2152%" y="191.50">scipy_dbdsdc_64_ [libscipy..</text></g><g><title>scipy_dswap_64_ [libscipy_openblas64_-096271d3.so] (20 samples, 0.86%)</title><rect x="18.9514%" y="165" width="0.8595%" height="15" fill="rgb(213,79,30)" fg:x="441" fg:w="20"/><text x="19.2014%" y="175.50"></text></g><g><title>dswap_k_HASWELL [libscipy_openblas64_-096271d3.so] (20 samples, 0.86%)</title><rect x="18.9514%" y="149" width="0.8595%" height="15" fill="rgb(246,177,23)" fg:x="441" fg:w="20"/><text x="19.2014%" y="159.50"></text></g><g><title>scipy_dgebd2_64_ [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="19.8109%" y="165" width="0.0859%" height="15" fill="rgb(230,62,27)" fg:x="461" fg:w="2"/><text x="20.0609%" y="175.50"></text></g><g><title>scipy_dlarf_64_ [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="19.8109%" y="149" width="0.0859%" height="15" fill="rgb(216,154,8)" fg:x="461" fg:w="2"/><text x="20.0609%" y="159.50"></text></g><g><title>scipy_dger_64_ [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="19.8109%" y="133" width="0.0859%" height="15" fill="rgb(244,35,45)" fg:x="461" fg:w="2"/><text x="20.0609%" y="143.50"></text></g><g><title>dger_k_HASWELL [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="19.8109%" y="117" width="0.0859%" height="15" fill="rgb(251,115,12)" fg:x="461" fg:w="2"/><text x="20.0609%" y="127.50"></text></g><g><title>daxpy_k_HASWELL [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="19.8109%" y="101" width="0.0859%" height="15" fill="rgb(240,54,50)" fg:x="461" fg:w="2"/><text x="20.0609%" y="111.50"></text></g><g><title>daxpy_kernel_8 [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="19.8109%" y="85" width="0.0859%" height="15" fill="rgb(233,84,52)" fg:x="461" fg:w="2"/><text x="20.0609%" y="95.50"></text></g><g><title>dgemm_itcopy_HASWELL [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="19.8969%" y="133" width="0.0859%" height="15" fill="rgb(207,117,47)" fg:x="463" fg:w="2"/><text x="20.1469%" y="143.50"></text></g><g><title>dgemm_nn [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="19.8969%" y="149" width="0.2578%" height="15" fill="rgb(249,43,39)" fg:x="463" fg:w="6"/><text x="20.1469%" y="159.50"></text></g><g><title>dgemm_oncopy_HASWELL [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="19.9828%" y="133" width="0.1719%" height="15" fill="rgb(209,38,44)" fg:x="465" fg:w="4"/><text x="20.2328%" y="143.50"></text></g><g><title>scipy_dgemm_64_ [libscipy_openblas64_-096271d3.so] (7 samples, 0.30%)</title><rect x="19.8969%" y="165" width="0.3008%" height="15" fill="rgb(236,212,23)" fg:x="463" fg:w="7"/><text x="20.1469%" y="175.50"></text></g><g><title>dgemm_nt [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="20.1547%" y="149" width="0.0430%" height="15" fill="rgb(242,79,21)" fg:x="469" fg:w="1"/><text x="20.4047%" y="159.50"></text></g><g><title>dgemm_otcopy_HASWELL [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="20.1547%" y="133" width="0.0430%" height="15" fill="rgb(211,96,35)" fg:x="469" fg:w="1"/><text x="20.4047%" y="143.50"></text></g><g><title>__strcmp_avx2 [libc.so.6:319] (1 samples, 0.04%)</title><rect x="20.1977%" y="133" width="0.0430%" height="15" fill="rgb(253,215,40)" fg:x="470" fg:w="1"/><text x="20.4477%" y="143.50"></text></g><g><title>__GI___pthread_mutex_unlock_usercnt [libc.so.6:48] (1 samples, 0.04%)</title><rect x="20.2407%" y="117" width="0.0430%" height="15" fill="rgb(211,81,21)" fg:x="471" fg:w="1"/><text x="20.4907%" y="127.50"></text></g><g><title>blas_memory_alloc [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="20.2407%" y="133" width="0.0859%" height="15" fill="rgb(208,190,38)" fg:x="471" fg:w="2"/><text x="20.4907%" y="143.50"></text></g><g><title>___pthread_mutex_lock [libc.so.6:77] (1 samples, 0.04%)</title><rect x="20.2836%" y="117" width="0.0430%" height="15" fill="rgb(235,213,38)" fg:x="472" fg:w="1"/><text x="20.5336%" y="127.50"></text></g><g><title>add_y [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="21.8737%" y="117" width="0.0859%" height="15" fill="rgb(237,122,38)" fg:x="509" fg:w="2"/><text x="22.1237%" y="127.50"></text></g><g><title>dgemv_kernel_4x1 [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="21.9596%" y="117" width="0.0859%" height="15" fill="rgb(244,218,35)" fg:x="511" fg:w="2"/><text x="22.2096%" y="127.50"></text></g><g><title>dgemv_kernel_4x2 [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="22.0456%" y="117" width="0.0859%" height="15" fill="rgb(240,68,47)" fg:x="513" fg:w="2"/><text x="22.2956%" y="127.50"></text></g><g><title>dgemv_n_HASWELL [libscipy_openblas64_-096271d3.so] (793 samples, 34.08%)</title><rect x="20.3266%" y="133" width="34.0782%" height="15" fill="rgb(210,16,53)" fg:x="473" fg:w="793"/><text x="20.5766%" y="143.50">dgemv_n_HASWELL [libscipy_openblas64_-096271d3.so]</text></g><g><title>dgemv_kernel_4x4 [libscipy_openblas64_-096271d3.so] (751 samples, 32.27%)</title><rect x="22.1315%" y="117" width="32.2733%" height="15" fill="rgb(235,124,12)" fg:x="515" fg:w="751"/><text x="22.3815%" y="127.50">dgemv_kernel_4x4 [libscipy_openblas64_-096271d3.so]</text></g><g><title>add_y [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="55.3932%" y="117" width="0.1719%" height="15" fill="rgb(224,169,11)" fg:x="1289" fg:w="4"/><text x="55.6432%" y="127.50"></text></g><g><title>dgemv_t_HASWELL [libscipy_openblas64_-096271d3.so] (782 samples, 33.61%)</title><rect x="54.4048%" y="133" width="33.6055%" height="15" fill="rgb(250,166,2)" fg:x="1266" fg:w="782"/><text x="54.6548%" y="143.50">dgemv_t_HASWELL [libscipy_openblas64_-096271d3.so]</text></g><g><title>dgemv_kernel_4x4 [libscipy_openblas64_-096271d3.so] (755 samples, 32.45%)</title><rect x="55.5651%" y="117" width="32.4452%" height="15" fill="rgb(242,216,29)" fg:x="1293" fg:w="755"/><text x="55.8151%" y="127.50">dgemv_kernel_4x4 [libscipy_openblas64_-096271d3.so]</text></g><g><title>scipy_dgemv_64_ [libscipy_openblas64_-096271d3.so] (1,579 samples, 67.86%)</title><rect x="20.1977%" y="149" width="67.8556%" height="15" fill="rgb(230,116,27)" fg:x="470" fg:w="1579"/><text x="20.4477%" y="159.50">scipy_dgemv_64_ [libscipy_openblas64_-096271d3.so]</text></g><g><title>dscal_k_HASWELL [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="88.0103%" y="133" width="0.0430%" height="15" fill="rgb(228,99,48)" fg:x="2048" fg:w="1"/><text x="88.2603%" y="143.50"></text></g><g><title>dscal_kernel_8_zero [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="88.0103%" y="117" width="0.0430%" height="15" fill="rgb(253,11,6)" fg:x="2048" fg:w="1"/><text x="88.2603%" y="127.50"></text></g><g><title>scipy_dgebrd_64_ [libscipy_openblas64_-096271d3.so] (1,589 samples, 68.29%)</title><rect x="19.8109%" y="181" width="68.2853%" height="15" fill="rgb(247,143,39)" fg:x="461" fg:w="1589"/><text x="20.0609%" y="191.50">scipy_dgebrd_64_ [libscipy_openblas64_-096271d3.so]</text></g><g><title>scipy_dlabrd_64_ [libscipy_openblas64_-096271d3.so] (1,580 samples, 67.90%)</title><rect x="20.1977%" y="165" width="67.8986%" height="15" fill="rgb(236,97,10)" fg:x="470" fg:w="1580"/><text x="20.4477%" y="175.50">scipy_dlabrd_64_ [libscipy_openblas64_-096271d3.so]</text></g><g><title>scipy_dlarfg_64_ [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="88.0533%" y="149" width="0.0430%" height="15" fill="rgb(233,208,19)" fg:x="2049" fg:w="1"/><text x="88.3033%" y="159.50"></text></g><g><title>dnrm2_k_HASWELL [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="88.0533%" y="133" width="0.0430%" height="15" fill="rgb(216,164,2)" fg:x="2049" fg:w="1"/><text x="88.3033%" y="143.50"></text></g><g><title>_fini [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="88.3111%" y="165" width="0.0430%" height="15" fill="rgb(220,129,5)" fg:x="2055" fg:w="1"/><text x="88.5611%" y="175.50"></text></g><g><title>scipy_dlange_64_ [libscipy_openblas64_-096271d3.so] (11 samples, 0.47%)</title><rect x="88.0963%" y="181" width="0.4727%" height="15" fill="rgb(242,17,10)" fg:x="2050" fg:w="11"/><text x="88.3463%" y="191.50"></text></g><g><title>scipy_disnan_64_ [libscipy_openblas64_-096271d3.so] (5 samples, 0.21%)</title><rect x="88.3541%" y="165" width="0.2149%" height="15" fill="rgb(242,107,0)" fg:x="2056" fg:w="5"/><text x="88.6041%" y="175.50"></text></g><g><title>scipy_dlaisnan_64_ [libscipy_openblas64_-096271d3.so] (5 samples, 0.21%)</title><rect x="88.3541%" y="149" width="0.2149%" height="15" fill="rgb(251,28,31)" fg:x="2056" fg:w="5"/><text x="88.6041%" y="159.50"></text></g><g><title>scipy_dlaset_64_ [libscipy_openblas64_-096271d3.so] (19 samples, 0.82%)</title><rect x="88.5690%" y="181" width="0.8165%" height="15" fill="rgb(233,223,10)" fg:x="2061" fg:w="19"/><text x="88.8190%" y="191.50"></text></g><g><title>dlarft_.localalias [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="89.3855%" y="85" width="0.2578%" height="15" fill="rgb(215,21,27)" fg:x="2080" fg:w="6"/><text x="89.6355%" y="95.50"></text></g><g><title>scipy_dgemm_64_ [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="89.3855%" y="69" width="0.2578%" height="15" fill="rgb(232,23,21)" fg:x="2080" fg:w="6"/><text x="89.6355%" y="79.50"></text></g><g><title>dgemm_nt [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="89.3855%" y="53" width="0.2578%" height="15" fill="rgb(244,5,23)" fg:x="2080" fg:w="6"/><text x="89.6355%" y="63.50"></text></g><g><title>dgemm_itcopy_HASWELL [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="89.3855%" y="37" width="0.2578%" height="15" fill="rgb(226,81,46)" fg:x="2080" fg:w="6"/><text x="89.6355%" y="47.50"></text></g><g><title>dgemm_itcopy_HASWELL [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="89.6433%" y="53" width="0.0430%" height="15" fill="rgb(247,70,30)" fg:x="2086" fg:w="1"/><text x="89.8933%" y="63.50"></text></g><g><title>dlarft_.localalias [libscipy_openblas64_-096271d3.so] (8 samples, 0.34%)</title><rect x="89.3855%" y="101" width="0.3438%" height="15" fill="rgb(212,68,19)" fg:x="2080" fg:w="8"/><text x="89.6355%" y="111.50"></text></g><g><title>scipy_dgemm_64_ [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="89.6433%" y="85" width="0.0859%" height="15" fill="rgb(240,187,13)" fg:x="2086" fg:w="2"/><text x="89.8933%" y="95.50"></text></g><g><title>dgemm_nt [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="89.6433%" y="69" width="0.0859%" height="15" fill="rgb(223,113,26)" fg:x="2086" fg:w="2"/><text x="89.8933%" y="79.50"></text></g><g><title>dgemm_otcopy_HASWELL [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="89.6863%" y="53" width="0.0430%" height="15" fill="rgb(206,192,2)" fg:x="2087" fg:w="1"/><text x="89.9363%" y="63.50"></text></g><g><title>dlarft_.localalias [libscipy_openblas64_-096271d3.so] (9 samples, 0.39%)</title><rect x="89.3855%" y="149" width="0.3868%" height="15" fill="rgb(241,108,4)" fg:x="2080" fg:w="9"/><text x="89.6355%" y="159.50"></text></g><g><title>dlarft_.localalias [libscipy_openblas64_-096271d3.so] (9 samples, 0.39%)</title><rect x="89.3855%" y="133" width="0.3868%" height="15" fill="rgb(247,173,49)" fg:x="2080" fg:w="9"/><text x="89.6355%" y="143.50"></text></g><g><title>dlarft_.localalias [libscipy_openblas64_-096271d3.so] (9 samples, 0.39%)</title><rect x="89.3855%" y="117" width="0.3868%" height="15" fill="rgb(224,114,35)" fg:x="2080" fg:w="9"/><text x="89.6355%" y="127.50"></text></g><g><title>scipy_dgemm_64_ [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="89.7293%" y="101" width="0.0430%" height="15" fill="rgb(245,159,27)" fg:x="2088" fg:w="1"/><text x="89.9793%" y="111.50"></text></g><g><title>dgemm_nt [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="89.7293%" y="85" width="0.0430%" height="15" fill="rgb(245,172,44)" fg:x="2088" fg:w="1"/><text x="89.9793%" y="95.50"></text></g><g><title>dgemm_itcopy_HASWELL [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="89.7293%" y="69" width="0.0430%" height="15" fill="rgb(236,23,11)" fg:x="2088" fg:w="1"/><text x="89.9793%" y="79.50"></text></g><g><title>dcopy_k_HASWELL [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="90.1590%" y="133" width="0.1719%" height="15" fill="rgb(205,117,38)" fg:x="2098" fg:w="4"/><text x="90.4090%" y="143.50"></text></g><g><title>dgemm_nn [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="90.3309%" y="117" width="0.2578%" height="15" fill="rgb(237,72,25)" fg:x="2102" fg:w="6"/><text x="90.5809%" y="127.50"></text></g><g><title>dgemm_oncopy_HASWELL [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="90.3309%" y="101" width="0.2578%" height="15" fill="rgb(244,70,9)" fg:x="2102" fg:w="6"/><text x="90.5809%" y="111.50"></text></g><g><title>dgemm_itcopy_HASWELL [libscipy_openblas64_-096271d3.so] (42 samples, 1.80%)</title><rect x="90.5887%" y="101" width="1.8049%" height="15" fill="rgb(217,125,39)" fg:x="2108" fg:w="42"/><text x="90.8387%" y="111.50">d..</text></g><g><title>scipy_dgemm_64_ [libscipy_openblas64_-096271d3.so] (51 samples, 2.19%)</title><rect x="90.3309%" y="133" width="2.1917%" height="15" fill="rgb(235,36,10)" fg:x="2102" fg:w="51"/><text x="90.5809%" y="143.50">s..</text></g><g><title>dgemm_nt [libscipy_openblas64_-096271d3.so] (45 samples, 1.93%)</title><rect x="90.5887%" y="117" width="1.9338%" height="15" fill="rgb(251,123,47)" fg:x="2108" fg:w="45"/><text x="90.8387%" y="127.50">d..</text></g><g><title>dgemm_otcopy_HASWELL [libscipy_openblas64_-096271d3.so] (3 samples, 0.13%)</title><rect x="92.3936%" y="101" width="0.1289%" height="15" fill="rgb(221,13,13)" fg:x="2150" fg:w="3"/><text x="92.6436%" y="111.50"></text></g><g><title>dgemm_itcopy_HASWELL [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="92.5226%" y="101" width="0.0859%" height="15" fill="rgb(238,131,9)" fg:x="2153" fg:w="2"/><text x="92.7726%" y="111.50"></text></g><g><title>dtrmm_kernel_RN_HASWELL [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="92.6085%" y="101" width="0.2578%" height="15" fill="rgb(211,50,8)" fg:x="2155" fg:w="6"/><text x="92.8585%" y="111.50"></text></g><g><title>dtrmm_kernel_4x8 [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="92.6085%" y="85" width="0.2578%" height="15" fill="rgb(245,182,24)" fg:x="2155" fg:w="6"/><text x="92.8585%" y="95.50"></text></g><g><title>dtrmm_RNUU [libscipy_openblas64_-096271d3.so] (9 samples, 0.39%)</title><rect x="92.5226%" y="117" width="0.3868%" height="15" fill="rgb(242,14,37)" fg:x="2153" fg:w="9"/><text x="92.7726%" y="127.50"></text></g><g><title>dtrmm_ounucopy_HASWELL [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="92.8664%" y="101" width="0.0430%" height="15" fill="rgb(246,228,12)" fg:x="2161" fg:w="1"/><text x="93.1164%" y="111.50"></text></g><g><title>dtrmm_RTUN [libscipy_openblas64_-096271d3.so] (7 samples, 0.30%)</title><rect x="92.9093%" y="117" width="0.3008%" height="15" fill="rgb(213,55,15)" fg:x="2162" fg:w="7"/><text x="93.1593%" y="127.50"></text></g><g><title>dtrmm_kernel_RT_HASWELL [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="92.9523%" y="101" width="0.2578%" height="15" fill="rgb(209,9,3)" fg:x="2163" fg:w="6"/><text x="93.2023%" y="111.50"></text></g><g><title>dtrmm_kernel_4x8 [libscipy_openblas64_-096271d3.so] (6 samples, 0.26%)</title><rect x="92.9523%" y="85" width="0.2578%" height="15" fill="rgb(230,59,30)" fg:x="2163" fg:w="6"/><text x="93.2023%" y="95.50"></text></g><g><title>dgemm_itcopy_HASWELL [libscipy_openblas64_-096271d3.so] (3 samples, 0.13%)</title><rect x="93.2101%" y="101" width="0.1289%" height="15" fill="rgb(209,121,21)" fg:x="2169" fg:w="3"/><text x="93.4601%" y="111.50"></text></g><g><title>scipy_dormlq_64_ [libscipy_openblas64_-096271d3.so] (100 samples, 4.30%)</title><rect x="89.3855%" y="165" width="4.2974%" height="15" fill="rgb(220,109,13)" fg:x="2080" fg:w="100"/><text x="89.6355%" y="175.50">scipy..</text></g><g><title>scipy_dlarfb_64_ [libscipy_openblas64_-096271d3.so] (91 samples, 3.91%)</title><rect x="89.7722%" y="149" width="3.9106%" height="15" fill="rgb(232,18,1)" fg:x="2089" fg:w="91"/><text x="90.0222%" y="159.50">scip..</text></g><g><title>scipy_dtrmm_64_ [libscipy_openblas64_-096271d3.so] (27 samples, 1.16%)</title><rect x="92.5226%" y="133" width="1.1603%" height="15" fill="rgb(215,41,42)" fg:x="2153" fg:w="27"/><text x="92.7726%" y="143.50"></text></g><g><title>dtrmm_RTUU [libscipy_openblas64_-096271d3.so] (11 samples, 0.47%)</title><rect x="93.2101%" y="117" width="0.4727%" height="15" fill="rgb(224,123,36)" fg:x="2169" fg:w="11"/><text x="93.4601%" y="127.50"></text></g><g><title>dtrmm_kernel_RT_HASWELL [libscipy_openblas64_-096271d3.so] (8 samples, 0.34%)</title><rect x="93.3391%" y="101" width="0.3438%" height="15" fill="rgb(240,125,3)" fg:x="2172" fg:w="8"/><text x="93.5891%" y="111.50"></text></g><g><title>dtrmm_kernel_4x8 [libscipy_openblas64_-096271d3.so] (8 samples, 0.34%)</title><rect x="93.3391%" y="85" width="0.3438%" height="15" fill="rgb(205,98,50)" fg:x="2172" fg:w="8"/><text x="93.5891%" y="95.50"></text></g><g><title>blas_memory_alloc [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="93.6829%" y="53" width="0.0430%" height="15" fill="rgb(205,185,37)" fg:x="2180" fg:w="1"/><text x="93.9329%" y="63.50"></text></g><g><title>__GI___pthread_mutex_unlock_usercnt [libc.so.6:72] (1 samples, 0.04%)</title><rect x="93.6829%" y="37" width="0.0430%" height="15" fill="rgb(238,207,15)" fg:x="2180" fg:w="1"/><text x="93.9329%" y="47.50"></text></g><g><title>dgemm_incopy_HASWELL [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="93.7258%" y="37" width="0.0430%" height="15" fill="rgb(213,199,42)" fg:x="2181" fg:w="1"/><text x="93.9758%" y="47.50"></text></g><g><title>dlarft_.localalias [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="93.6829%" y="149" width="0.1719%" height="15" fill="rgb(235,201,11)" fg:x="2180" fg:w="4"/><text x="93.9329%" y="159.50"></text></g><g><title>dlarft_.localalias [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="93.6829%" y="133" width="0.1719%" height="15" fill="rgb(207,46,11)" fg:x="2180" fg:w="4"/><text x="93.9329%" y="143.50"></text></g><g><title>dlarft_.localalias [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="93.6829%" y="117" width="0.1719%" height="15" fill="rgb(241,35,35)" fg:x="2180" fg:w="4"/><text x="93.9329%" y="127.50"></text></g><g><title>dlarft_.localalias [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="93.6829%" y="101" width="0.1719%" height="15" fill="rgb(243,32,47)" fg:x="2180" fg:w="4"/><text x="93.9329%" y="111.50"></text></g><g><title>dlarft_.localalias [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="93.6829%" y="85" width="0.1719%" height="15" fill="rgb(247,202,23)" fg:x="2180" fg:w="4"/><text x="93.9329%" y="95.50"></text></g><g><title>scipy_dgemm_64_ [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="93.6829%" y="69" width="0.1719%" height="15" fill="rgb(219,102,11)" fg:x="2180" fg:w="4"/><text x="93.9329%" y="79.50"></text></g><g><title>dgemm_tn [libscipy_openblas64_-096271d3.so] (3 samples, 0.13%)</title><rect x="93.7258%" y="53" width="0.1289%" height="15" fill="rgb(243,110,44)" fg:x="2181" fg:w="3"/><text x="93.9758%" y="63.50"></text></g><g><title>dgemm_oncopy_HASWELL [libscipy_openblas64_-096271d3.so] (2 samples, 0.09%)</title><rect x="93.7688%" y="37" width="0.0859%" height="15" fill="rgb(222,74,54)" fg:x="2182" fg:w="2"/><text x="94.0188%" y="47.50"></text></g><g><title>dcopy_k_HASWELL [libscipy_openblas64_-096271d3.so] (7 samples, 0.30%)</title><rect x="94.2845%" y="133" width="0.3008%" height="15" fill="rgb(216,99,12)" fg:x="2194" fg:w="7"/><text x="94.5345%" y="143.50"></text></g><g><title>dgemm_nt [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="94.5853%" y="117" width="0.1719%" height="15" fill="rgb(226,22,26)" fg:x="2201" fg:w="4"/><text x="94.8353%" y="127.50"></text></g><g><title>dgemm_otcopy_HASWELL [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="94.5853%" y="101" width="0.1719%" height="15" fill="rgb(217,163,10)" fg:x="2201" fg:w="4"/><text x="94.8353%" y="111.50"></text></g><g><title>dgemm_incopy_HASWELL [libscipy_openblas64_-096271d3.so] (56 samples, 2.41%)</title><rect x="94.7572%" y="101" width="2.4065%" height="15" fill="rgb(213,25,53)" fg:x="2205" fg:w="56"/><text x="95.0072%" y="111.50">dg..</text></g><g><title>scipy_dgemm_64_ [libscipy_openblas64_-096271d3.so] (63 samples, 2.71%)</title><rect x="94.5853%" y="133" width="2.7073%" height="15" fill="rgb(252,105,26)" fg:x="2201" fg:w="63"/><text x="94.8353%" y="143.50">sc..</text></g><g><title>dgemm_tn [libscipy_openblas64_-096271d3.so] (59 samples, 2.54%)</title><rect x="94.7572%" y="117" width="2.5355%" height="15" fill="rgb(220,39,43)" fg:x="2205" fg:w="59"/><text x="95.0072%" y="127.50">dg..</text></g><g><title>dgemm_oncopy_HASWELL [libscipy_openblas64_-096271d3.so] (3 samples, 0.13%)</title><rect x="97.1637%" y="101" width="0.1289%" height="15" fill="rgb(229,68,48)" fg:x="2261" fg:w="3"/><text x="97.4137%" y="111.50"></text></g><g><title>dgemm_itcopy_HASWELL [libscipy_openblas64_-096271d3.so] (1 samples, 0.04%)</title><rect x="97.2927%" y="101" width="0.0430%" height="15" fill="rgb(252,8,32)" fg:x="2264" fg:w="1"/><text x="97.5427%" y="111.50"></text></g><g><title>dtrmm_RNLU [libscipy_openblas64_-096271d3.so] (4 samples, 0.17%)</title><rect x="97.2927%" y="117" width="0.1719%" height="15" fill="rgb(223,20,43)" fg:x="2264" fg:w="4"/><text x="97.5427%" y="127.50"></text></g><g><title>dtrmm_kernel_RT_HASWELL [libscipy_openblas64_-096271d3.so] (3 samples, 0.13%)</title><rect x="97.3356%" y="101" width="0.1289%" height="15" fill="rgb(229,81,49)" fg:x="2265" fg:w="3"/><text x="97.5856%" y="111.50"></text></g><g><title>dtrmm_kernel_4x8 [libscipy_openblas64_-096271d3.so] (3 samples, 0.13%)</title><rect x="97.3356%" y="85" width="0.1289%" height="15" fill="rgb(236,28,36)" fg:x="2265" fg:w="3"/><text x="97.5856%" y="95.50"></text></g><g><title>dtrmm_RTLU [libscipy_openblas64_-096271d3.so] (7 samples, 0.30%)</title><rect x="97.4645%" y="117" width="0.3008%" height="15" fill="rgb(249,185,26)" fg:x="2268" fg:w="7"/><text x="97.7145%" y="127.50"></text></g><g><title>dtrmm_kernel_RN_HASWELL [libscipy_openblas64_-096271d3.so] (7 samples, 0.30%)</title><rect x="97.4645%" y="101" width="0.3008%" height="15" fill="rgb(249,174,33)" fg:x="2268" fg:w="7"/><text x="97.7145%" y="111.50"></text></g><g><title>dtrmm_kernel_4x8 [libscipy_openblas64_-096271d3.so] (7 samples, 0.30%)</title><rect x="97.4645%" y="85" width="0.3008%" height="15" fill="rgb(233,201,37)" fg:x="2268" fg:w="7"/><text x="97.7145%" y="95.50"></text></g><g><title>scipy_dgesdd_64_ [libscipy_openblas64_-096271d3.so] (2,211 samples, 95.02%)</title><rect x="2.9652%" y="197" width="95.0150%" height="15" fill="rgb(221,78,26)" fg:x="69" fg:w="2211"/><text x="3.2152%" y="207.50">scipy_dgesdd_64_ [libscipy_openblas64_-096271d3.so]</text></g><g><title>scipy_dormbr_64_ [libscipy_openblas64_-096271d3.so] (200 samples, 8.59%)</title><rect x="89.3855%" y="181" width="8.5948%" height="15" fill="rgb(250,127,30)" fg:x="2080" fg:w="200"/><text x="89.6355%" y="191.50">scipy_dormbr..</text></g><g><title>scipy_dormqr_64_ [libscipy_openblas64_-096271d3.so] (100 samples, 4.30%)</title><rect x="93.6829%" y="165" width="4.2974%" height="15" fill="rgb(230,49,44)" fg:x="2180" fg:w="100"/><text x="93.9329%" y="175.50">scipy..</text></g><g><title>scipy_dlarfb_64_ [libscipy_openblas64_-096271d3.so] (96 samples, 4.13%)</title><rect x="93.8547%" y="149" width="4.1255%" height="15" fill="rgb(229,67,23)" fg:x="2184" fg:w="96"/><text x="94.1047%" y="159.50">scip..</text></g><g><title>scipy_dtrmm_64_ [libscipy_openblas64_-096271d3.so] (16 samples, 0.69%)</title><rect x="97.2927%" y="133" width="0.6876%" height="15" fill="rgb(249,83,47)" fg:x="2264" fg:w="16"/><text x="97.5427%" y="143.50"></text></g><g><title>dtrmm_RTUN [libscipy_openblas64_-096271d3.so] (5 samples, 0.21%)</title><rect x="97.7654%" y="117" width="0.2149%" height="15" fill="rgb(215,43,3)" fg:x="2275" fg:w="5"/><text x="98.0154%" y="127.50"></text></g><g><title>dtrmm_kernel_RT_HASWELL [libscipy_openblas64_-096271d3.so] (5 samples, 0.21%)</title><rect x="97.7654%" y="101" width="0.2149%" height="15" fill="rgb(238,154,13)" fg:x="2275" fg:w="5"/><text x="98.0154%" y="111.50"></text></g><g><title>dtrmm_kernel_4x8 [libscipy_openblas64_-096271d3.so] (5 samples, 0.21%)</title><rect x="97.7654%" y="85" width="0.2149%" height="15" fill="rgb(219,56,2)" fg:x="2275" fg:w="5"/><text x="98.0154%" y="95.50"></text></g><g><title>all (2,327 samples, 100%)</title><rect x="0.0000%" y="373" width="100.0000%" height="15" fill="rgb(233,0,4)" fg:x="0" fg:w="2327"/><text x="0.2500%" y="383.50"></text></g><g><title>__libc_start_main_impl [libc.so.6:360] (2,327 samples, 100.00%)</title><rect x="0.0000%" y="357" width="100.0000%" height="15" fill="rgb(235,30,7)" fg:x="0" fg:w="2327"/><text x="0.2500%" y="367.50">__libc_start_main_impl [libc.so.6:360]</text></g><g><title>__libc_start_call_main [libc.so.6:58] (2,327 samples, 100.00%)</title><rect x="0.0000%" y="341" width="100.0000%" height="15" fill="rgb(250,79,13)" fg:x="0" fg:w="2327"/><text x="0.2500%" y="351.50">__libc_start_call_main [libc.so.6:58]</text></g><g><title>&lt;module&gt; (native_demo.py:29) (2,326 samples, 99.96%)</title><rect x="0.0430%" y="325" width="99.9570%" height="15" fill="rgb(211,146,34)" fg:x="1" fg:w="2326"/><text x="0.2930%" y="335.50">&lt;module&gt; (native_demo.py:29)</text></g><g><title>compute_risk (native_demo.py:15) (2,285 samples, 98.20%)</title><rect x="1.8049%" y="309" width="98.1951%" height="15" fill="rgb(228,22,38)" fg:x="42" fg:w="2285"/><text x="2.0549%" y="319.50">compute_risk (native_demo.py:15)</text></g><g><title>dispatcher_vectorcall [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (2,285 samples, 98.20%)</title><rect x="1.8049%" y="293" width="98.1951%" height="15" fill="rgb(235,168,5)" fg:x="42" fg:w="2285"/><text x="2.0549%" y="303.50">dispatcher_vectorcall [_multiarray_umath.cpython-314-x86_64-linux-gnu.so]</text></g><g><title>svd (_linalg.py:1841) (2,285 samples, 98.20%)</title><rect x="1.8049%" y="277" width="98.1951%" height="15" fill="rgb(221,155,16)" fg:x="42" fg:w="2285"/><text x="2.0549%" y="287.50">svd (_linalg.py:1841)</text></g><g><title>ufunc_generic_fastcall [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (2,285 samples, 98.20%)</title><rect x="1.8049%" y="261" width="98.1951%" height="15" fill="rgb(215,215,53)" fg:x="42" fg:w="2285"/><text x="2.0549%" y="271.50">ufunc_generic_fastcall [_multiarray_umath.cpython-314-x86_64-linux-gnu.so]</text></g><g><title>PyUFunc_GeneralizedFunctionInternal [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (2,285 samples, 98.20%)</title><rect x="1.8049%" y="245" width="98.1951%" height="15" fill="rgb(223,4,10)" fg:x="42" fg:w="2285"/><text x="2.0549%" y="255.50">PyUFunc_GeneralizedFunctionInternal [_multiarray_umath.cpython-314-x86_64-linux-gnu.so]</text></g><g><title>generic_wrapped_legacy_loop [_multiarray_umath.cpython-314-x86_64-linux-gnu.so] (2,285 samples, 98.20%)</title><rect x="1.8049%" y="229" width="98.1951%" height="15" fill="rgb(234,103,6)" fg:x="42" fg:w="2285"/><text x="2.0549%" y="239.50">generic_wrapped_legacy_loop [_multiarray_umath.cpython-314-x86_64-linux-gnu.so]</text></g><g><title>void svd_wrapper&lt;double&gt;(char, char**, long const*, long const*) [clone .constprop.0] [_umath_linalg.cpython-314-x86_64-linux-gnu.so] (2,285 samples, 98.20%)</title><rect x="1.8049%" y="213" width="98.1951%" height="15" fill="rgb(227,97,0)" fg:x="42" fg:w="2285"/><text x="2.0549%" y="223.50">void svd_wrapper&lt;double&gt;(char, char**, long const*, long const*) [clone .constprop.0] [_umath_linalg.cpython-314-x86_64-linux-gnu.so]</text></g><g><title>void* delinearize_matrix&lt;double&gt;(double*, double*, linearize_data const*) [clone .isra.0] [_umath_linalg.cpython-314-x86_64-linux-gnu.so] (47 samples, 2.02%)</title><rect x="97.9802%" y="197" width="2.0198%" height="15" fill="rgb(234,150,53)" fg:x="2280" fg:w="47"/><text x="98.2302%" y="207.50">v..</text></g><g><title>dcopy_k_HASWELL [libscipy_openblas64_-096271d3.so] (47 samples, 2.02%)</title><rect x="97.9802%" y="181" width="2.0198%" height="15" fill="rgb(228,201,54)" fg:x="2280" fg:w="47"/><text x="98.2302%" y="191.50">d..</text></g></svg></svg>
