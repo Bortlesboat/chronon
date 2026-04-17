@@ -80,12 +80,16 @@ This thread runs a simple loop:
 4. Sleep for the configured poll interval, or break immediately if a
    shutdown signal arrives.
 
-**Python filtering.** In the default mode, each newly discovered PID is
-probed for Python runtime structures in its memory. Non-Python children
---- shell commands, compiled utilities, helper scripts in other languages
---- are silently skipped. When `--native-only` is active, this check is
-bypassed and all children are profiled regardless of whether they run
-Python.
+**Python filtering.** In the default mode, newly discovered PIDs do
+not get probed immediately. They enter a pending queue and the tracker
+gives each one a **Python readiness grace window** -- `3 ×
+--startup-timeout`, with a 1.5-second floor -- to load Python and
+expose `_PyRuntime`. Children that pass the check inside that window
+get a profiler attached; children that exit, vanish, or never become
+Python within the window are silently dropped from the queue and
+counted under "never became Python" in the shutdown summary. When
+`--native-only` is active, this gating is bypassed and all children
+are profiled regardless of whether they run Python.
 
 **Shutdown signaling.** The sleep between polls doubles as a shutdown
 listener: when the main profiling session ends, it signals the tracker
@@ -174,6 +178,37 @@ indefinitely waiting for a stuck child.
 Because each child profiler may itself have spawned grandchild profilers,
 the `SIGINT` propagates recursively: each child's tracker thread will shut
 down its own children using the same three-phase sequence.
+
+---
+
+## Reporting outcomes
+
+Subprocess attach attempts can fail for several distinct reasons, and
+collapsing them into a single "child profiler died" message would hide
+useful diagnostic detail. Chronon classifies each spawned child by
+outcome and prints a per-category summary at the end of the run:
+
+| Category | Meaning |
+|----------|---------|
+| **discovered** | Total number of children the tracker observed |
+| **attached** | Children that successfully became a profiled session |
+| **exited before attach** | Child died before the attach handshake completed |
+| **never became Python** | Stayed alive past the grace window without exposing `_PyRuntime` |
+| **failed to attach** | Attach handshake itself returned an error (permissions, ptrace conflict, etc.) |
+
+Child profilers cooperate with this classification by exiting with
+specific status codes when they themselves detect failure modes the
+parent cannot easily distinguish:
+
+| Exit code | Meaning |
+|-----------|---------|
+| `40` | The target process disappeared before attach completed |
+| `42` | The attach itself failed (the target was alive but unprofileable) |
+
+The parent maps these codes back into the `exited before attach` and
+`failed to attach` columns of the summary so that transient races
+(target exiting between discovery and attach) are not reported as
+warnings.
 
 ---
 
