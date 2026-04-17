@@ -17,23 +17,23 @@ Python, each designed for a fundamentally different workflow.
 [**`profile_process()`**](reference.md#chronon.profile_process) is the
 batch API. You give it a PID, an output path, and a duration; it
 launches a background sampling job, writes a binary file, and returns a
-[`ProfileProcessJob`](reference.md#chronon.ProfileProcessJob) that you
+[`ProfileProcessJob`](reference.md#chronon.types.ProfileProcessJob) that you
 can poll, cancel, or wait on. This is "profile now, analyze later." The
 binary file captures everything; every sample, every thread state flag,
 every frame; so you can slice it any way you want after the fact.
 
 [**`stream_process()`**](reference.md#chronon.stream_process) is the
 streaming API. You give it a PID and iterate over
-[`SampleRecord`](reference.md#chronon.SampleRecord) objects as they
+[`SampleRecord`](reference.md#chronon.types.SampleRecord) objects as they
 arrive in real time. Each record contains one tick's worth of thread
 snapshots. There is no file; data flows directly from the target to
 your code. You decide what to do with each record: display it, aggregate
 it, check invariants, or discard it.
 
-[**`Profiler`**](reference.md#chronon.Profiler) is the low-level live
+[**`Profiler`**](reference.md#chronon.types.Profiler) is the low-level live
 API. You give it a PID, and it attaches to the process and stays
 attached. Each call to
-[`sample()`](reference.md#chronon.Profiler.sample) takes a single
+[`sample()`](reference.md#chronon.types.Profiler.sample) takes a single
 snapshot of all threads and returns it immediately as a list of
 `ThreadSnapshot` objects. There is no file, no loop, no duration. You
 control when to sample, how often, and what to do with the result.
@@ -77,7 +77,7 @@ about capability.
     use
     [`stream_process()`](reference.md#chronon.stream_process). If you
     need single-shot sampling for maximum control, use
-    [`Profiler`](reference.md#chronon.Profiler).
+    [`Profiler`](reference.md#chronon.types.Profiler).
 
 There are also convenience wrappers for profiling the current process:
 [`profile_self()`](reference.md#chronon.profile_self) and
@@ -162,19 +162,19 @@ There are two representations of a sample, corresponding to the API
 layers:
 
 - **Streaming and live APIs** return
-  [`ThreadSnapshot`](reference.md#chronon.ThreadSnapshot) objects via
-  [`SampleRecord.threads`](reference.md#chronon.SampleRecord) (from
+  [`ThreadSnapshot`](reference.md#chronon.types.ThreadSnapshot) objects via
+  [`SampleRecord.threads`](reference.md#chronon.types.SampleRecord) (from
   `stream_process()`) or directly from
-  [`Profiler.sample()`](reference.md#chronon.Profiler.sample). Each
+  [`Profiler.sample()`](reference.md#chronon.types.Profiler.sample). Each
   snapshot contains the thread's status flags and a `frames` list of
-  [`FrameSnapshot`](reference.md#chronon.FrameSnapshot) objects. Live
+  [`FrameSnapshot`](reference.md#chronon.types.FrameSnapshot) objects. Live
   frames include an `is_native` flag that tells you whether the frame
   came from Python code or from a native (C/C++/Rust) extension.
 
 - **Recorded profiles** (from
   [`read_profile()`](reference.md#chronon.read_profile)) are iterable
-  over [`Sample`](reference.md#chronon.Sample) objects, each containing
-  [`Frame`](reference.md#chronon.Frame) objects. The recorded
+  over [`Sample`](reference.md#chronon.types.Sample) objects, each containing
+  [`Frame`](reference.md#chronon.types.Frame) objects. The recorded
   representation carries richer data: `Frame` objects have `column`,
   `end_line`, `end_column`, and `opcode` properties that live snapshots
   do not carry. These extra fields come from the binary format, which
@@ -275,7 +275,7 @@ A sampling mode tells Chronon which samples to keep and which to
 discard. The filtering happens at collection time, based on the thread's
 status flags at the moment each sample is taken.
 
-### [`SamplingMode.All`](reference.md#chronon.SamplingMode) (the default)
+### [`SamplingMode.All`](reference.md#chronon.types.SamplingMode) (the default)
 
 Keeps every sample regardless of thread state. This is equivalent to
 wall-clock profiling: it includes time spent computing, waiting for I/O,
@@ -284,7 +284,7 @@ attaches the full set of status flags to each sample, which is why it is
 the default for the Python API (and why the CLI's `--mode all` produces
 the richest data for tools like the Firefox Profiler).
 
-### [`SamplingMode.CpuOnly`](reference.md#chronon.SamplingMode)
+### [`SamplingMode.CpuOnly`](reference.md#chronon.types.SamplingMode)
 
 Keeps only samples where the thread was executing on a CPU core
 (`on_cpu` is true). Threads that are sleeping, blocked on I/O, or
@@ -296,7 +296,7 @@ profile of the same workload. If a function appears in 80% of All
 samples but 5% of CpuOnly samples, you know it spends almost all of
 its time waiting, not computing. The CLI equivalent is `--mode cpu`.
 
-### [`SamplingMode.GilOnly`](reference.md#chronon.SamplingMode)
+### [`SamplingMode.GilOnly`](reference.md#chronon.types.SamplingMode)
 
 Keeps only samples where the thread holds the GIL. This reveals which
 code paths monopolize the interpreter lock. In a multi-threaded program,
@@ -310,7 +310,7 @@ distinction described in the [Profiling Modes](../guide/concepts.md#profiling-mo
 guide, where `matrix_multiply` (NumPy, releases GIL) nearly vanishes in
 GIL mode while `python_aggregation` (pure Python, holds GIL) dominates.
 
-### [`SamplingMode.Exception`](reference.md#chronon.SamplingMode)
+### [`SamplingMode.Exception`](reference.md#chronon.types.SamplingMode)
 
 Keeps only samples where the thread has an active exception. This
 requires Python 3.15+, because earlier versions do not expose the
@@ -394,17 +394,23 @@ when it stops, and how you handle errors.
 ### Batch: `ProfileProcessJob`
 
 `profile_process()` returns immediately with a
-[`ProfileProcessJob`](reference.md#chronon.ProfileProcessJob). The
+[`ProfileProcessJob`](reference.md#chronon.types.ProfileProcessJob). The
 sampling runs in a background thread. You interact with the job through
 three methods:
 
 - **`poll()`** returns the current
-  [`JobState`](reference.md#chronon.JobState) (`Pending`, `Running`,
+  [`JobState`](reference.md#chronon.types.JobState) (`Pending`, `Running`,
   `Done`, `Failed`, `Cancelled`) without blocking.
 - **`cancel()`** requests early termination. The profiler stops sampling
   and writes whatever it has collected so far.
+- **`snapshot(output=None)`** captures a point-in-time snapshot of all
+  data collected so far and writes it to disk, without stopping
+  profiling. Returns the `Path` to the snapshot file. If `output` is
+  `None`, filenames are generated sequentially (`profile.001.bin`,
+  `profile.002.bin`, etc.). This is the programmatic equivalent of the
+  CLI's `--control` channel `snapshot` command.
 - **`wait(timeout)`** blocks until the job finishes and returns a
-  [`ProfileRunResult`](reference.md#chronon.ProfileRunResult) with the
+  [`ProfileRunResult`](reference.md#chronon.types.ProfileRunResult) with the
   final sample count, duration, and output path.
 
 Treat `wait()` as the synchronization point: after it returns, the
@@ -413,9 +419,9 @@ output file is guaranteed to be complete and safe to read.
 ### Streaming: `ProcessRecordStream`
 
 `stream_process()` returns a
-[`ProcessRecordStream`](reference.md#chronon.ProcessRecordStream), which
+[`ProcessRecordStream`](reference.md#chronon.types.ProcessRecordStream), which
 is both an iterator and a context manager. Each iteration yields a
-[`SampleRecord`](reference.md#chronon.SampleRecord) containing one
+[`SampleRecord`](reference.md#chronon.types.SampleRecord) containing one
 tick's worth of thread snapshots. The stream ends when the duration
 expires, the target exits, or you call `close()`.
 
@@ -454,9 +460,9 @@ API for your situation.
 ### Live API: snapshot classes
 
 `Profiler.sample()` and `stream_process()` return
-[`ThreadSnapshot`](reference.md#chronon.ThreadSnapshot) objects. Each
+[`ThreadSnapshot`](reference.md#chronon.types.ThreadSnapshot) objects. Each
 snapshot contains the thread's ID, status flags, and a list of
-[`FrameSnapshot`](reference.md#chronon.FrameSnapshot) entries.
+[`FrameSnapshot`](reference.md#chronon.types.FrameSnapshot) entries.
 
 A `FrameSnapshot` has four fields: `function`, `file`, `line`, and
 `is_native`. The `is_native` flag is unique to the live API; it tells
@@ -468,8 +474,8 @@ library."
 ### Recorded API: classes with rich data
 
 Iterating over a `Profile` yields
-[`Sample`](reference.md#chronon.Sample) objects, each containing
-[`Frame`](reference.md#chronon.Frame) objects. These carry data that
+[`Sample`](reference.md#chronon.types.Sample) objects, each containing
+[`Frame`](reference.md#chronon.types.Frame) objects. These carry data that
 live frames do not: `end_line`, `column`, `end_column`, and `opcode`.
 This information comes from the binary format's frame table, which
 stores the full source position extracted from CPython's line table.
@@ -496,7 +502,7 @@ calling Python function. The C function itself is invisible.
 Setting `native=True` (on
 [`profile_process()`](reference.md#chronon.profile_process),
 [`stream_process()`](reference.md#chronon.stream_process), or
-[`Profiler`](reference.md#chronon.Profiler)) changes this. Chronon
+[`Profiler`](reference.md#chronon.types.Profiler)) changes this. Chronon
 captures both the Python frame chain and the native (C-level) call
 stack, then merges them into a single hybrid stack. The merge works by
 finding where CPython's bytecode evaluation loop appears in the native

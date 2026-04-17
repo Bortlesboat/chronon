@@ -92,18 +92,16 @@ The `%%profile` magic accepts options on the first line, before your
 code begins:
 
 ```python
-%%profile --duration 15 --mode cpu --native
+%%profile --duration 15 --mode cpu
 # your code here
 ```
 
 | Argument | Short | Default | Description |
 |----------|-------|---------|-------------|
-| `--duration` | `-d` | `30` | Maximum profiling duration in seconds. Profiling stops when the cell finishes or the duration expires, whichever comes first. |
+| `--duration` | `-d` | until cell finishes | Maximum profiling duration in seconds. If omitted, profiling runs until the cell completes (capped at 24 hours as a safety limit). |
 | `--interval` | `-i` | `100` | Sample interval in microseconds. Lower values give finer resolution but higher overhead. |
 | `--mode` | `-m` | `wall` | Sampling mode: `wall`, `cpu`, `gil`, or `exception`. |
-| `--native` | | off | Enable native (C extension) stack unwinding. |
-| `--blocking` | | off | Use blocking mode for atomic sampling. |
-| `--opcodes` | | off | Capture bytecode opcodes for instruction-level detail. |
+| `--opcodes` | | off | Insert synthetic per-frame opcode markers into the profile for instruction-level analysis. |
 | `--output` | `-o` | | Save the binary profile to a file for later analysis. |
 
 Arguments follow standard CLI conventions. You can combine short forms:

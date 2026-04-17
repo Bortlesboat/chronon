@@ -319,7 +319,7 @@ from collections import Counter
 job = chronon.profile_process(
     pid=12345,
     output_path="cpu_only.bin",
-    mode=chronon.SamplingMode.CpuOnly,
+    mode=chronon.types.SamplingMode.CpuOnly,
 )
 result = job.wait(timeout=30.0)
 
@@ -361,7 +361,7 @@ import chronon
 job = chronon.profile_process(
     pid=12345,
     output_path="gil.bin",
-    mode=chronon.SamplingMode.GilOnly,
+    mode=chronon.types.SamplingMode.GilOnly,
 )
 result = job.wait(timeout=30.0)
 ```
@@ -737,7 +737,7 @@ job = chronon.profile_process(
     output_path="profile.bin",
     blocking=True,
     native=True,
-    mode=chronon.SamplingMode.CpuOnly,
+    mode=chronon.types.SamplingMode.CpuOnly,
 )
 ```
 
@@ -826,6 +826,109 @@ supported formats and their trade-offs.
 
 ---
 
+## How to take snapshots during profiling
+
+You have a long-running profiling session and you want to capture
+periodic checkpoints without stopping collection. Maybe you are
+profiling a training loop and want to compare early iterations against
+later ones, or you want to grab the current state on demand while the
+session continues.
+
+### Taking snapshots
+
+The `snapshot()` method on `ProfileProcessJob` captures a point-in-time
+snapshot of all data collected so far and writes it to disk. Profiling
+continues uninterrupted after each snapshot.
+
+```python
+import chronon
+import time
+
+job = chronon.profile_process(
+    pid=12345,
+    output_path="profile.bin",
+    duration_secs=60.0,
+)
+
+# Let some data accumulate, then snapshot
+time.sleep(10.0)
+snap1 = job.snapshot()  # => profile.001.bin
+
+time.sleep(10.0)
+snap2 = job.snapshot()  # => profile.002.bin
+
+# Each snapshot is a valid, loadable profile
+p1 = chronon.read_profile(snap1)
+p2 = chronon.read_profile(snap2)
+print(f"After 10s: {p1.sample_count} samples")
+print(f"After 20s: {p2.sample_count} samples")
+
+result = job.wait(timeout=120.0)
+```
+
+### Auto-generated vs explicit filenames
+
+If you call `snapshot()` without an argument, filenames are generated
+sequentially from the job's output path:
+
+| Output path | Snapshot 1 | Snapshot 2 |
+|-------------|------------|------------|
+| `profile.bin` | `profile.001.bin` | `profile.002.bin` |
+| `output.bin` | `output.001.bin` | `output.002.bin` |
+
+You can also pass an explicit path:
+
+```python
+snap = job.snapshot("checkpoint_epoch3.bin")  # => checkpoint_epoch3.bin
+```
+
+### Comparing snapshots
+
+Since each snapshot is a valid profile, you can compare them to
+understand how behavior changes over time:
+
+```python
+from collections import Counter
+
+def top_functions(profile, n=5):
+    counts = Counter()
+    for sample in profile:
+        if len(sample) == 0:
+            continue
+        counts[sample[0].function] += 1
+    return counts.most_common(n)
+
+p1 = chronon.read_profile(snap1)
+p2 = chronon.read_profile(snap2)
+
+print("Early phase:")
+for func, count in top_functions(p1):
+    print(f"  {func}: {count}")
+
+print("Later phase:")
+for func, count in top_functions(p2):
+    print(f"  {func}: {count}")
+```
+
+!!! note
+
+    Snapshots capture *all* data from the start of profiling, not just
+    the data since the last snapshot. Each snapshot is independently
+    loadable and contains the complete history up to that point. Later
+    snapshots are supersets of earlier ones.
+
+!!! warning
+
+    Calling `snapshot()` after the profiling job has finished raises
+    `RuntimeError`. Check `job.done` before snapshotting if the job
+    might have completed.
+
+The CLI provides the same capability through the `--control` channel's
+`snapshot` command; see
+[How-To: Use the control channel](../guide/how-to.md#how-to-use-the-control-channel-for-runtime-commands).
+
+---
+
 ## How to stream live data without saving to disk
 
 Sometimes you do not want a file on disk. You want to observe a process
@@ -904,7 +1007,7 @@ For maximum control over when each sample is taken, use the low-level
 import chronon
 import time
 
-profiler = chronon.Profiler(pid=12345)
+profiler = chronon.types.Profiler(pid=12345)
 
 for _ in range(10):
     threads = profiler.sample()
@@ -932,8 +1035,8 @@ structured per-tick records with automatic lifecycle management. Use
     print(f"Target is Python {major}.{minor}.{micro}")
     ```
 
-See the [Reference](reference.md#chronon.Profiler) for the full
-`Profiler` API and the [`ThreadSnapshot`](reference.md#chronon.ThreadSnapshot)
+See the [Reference](reference.md#chronon.types.Profiler) for the full
+`Profiler` API and the [`ThreadSnapshot`](reference.md#chronon.types.ThreadSnapshot)
 schema.
 
 ---
@@ -1031,7 +1134,7 @@ job = chronon.profile_process(
     pid=proc.pid,
     output_path="ci_profile.bin",
     duration_secs=30.0,
-    mode=chronon.SamplingMode.CpuOnly,
+    mode=chronon.types.SamplingMode.CpuOnly,
 )
 result = job.wait(timeout=60.0)
 proc.wait()

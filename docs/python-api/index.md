@@ -48,7 +48,7 @@ job = chronon.profile_process(
     pid=12345,
     output_path="profile.bin",
     duration_secs=10.0,
-    mode=chronon.SamplingMode.CpuOnly,
+    mode=chronon.types.SamplingMode.CpuOnly,
 )
 result = job.wait(timeout=30.0)
 
@@ -70,7 +70,9 @@ for line, time_us in line_times.most_common(5):
 `profile_process()` launches a background sampling thread and returns a
 `ProfileProcessJob` immediately. Call `wait()` to block until sampling
 finishes. `read_profile()` loads the binary file into a `Profile` object
-that you can iterate over to build custom aggregations.
+that you can iterate over to build custom aggregations. For long-running
+sessions, call `job.snapshot()` to capture point-in-time checkpoints
+without stopping collection.
 
 This is the workflow for performance investigations: collect a complete
 profile, then slice it any way you want.
@@ -97,7 +99,7 @@ and real-time diagnostics.
 ```python
 import chronon
 
-profiler = chronon.Profiler(pid=12345)
+profiler = chronon.types.Profiler(pid=12345)
 threads = profiler.sample()
 
 for thread in threads:
@@ -125,10 +127,11 @@ Each page has a different purpose:
   live data. Start here if you have never used the Python API before.
 
 - **[How-To Guides](how-to.md)**; Task-oriented recipes. Each one
-  addresses a specific goal: profile a subprocess, find the slowest
-  lines, diagnose GIL contention, compare two profiles, export collapsed
-  stacks, stream live data, set up CI integration, and more. Jump to
-  whichever recipe matches your situation.
+  addresses a specific goal: profile a subprocess, take mid-session
+  snapshots, find the slowest lines, diagnose GIL contention, compare
+  two profiles, export collapsed stacks, stream live data, set up CI
+  integration, and more. Jump to whichever recipe matches your
+  situation.
 
 - **[Concepts](concepts.md)**; Background reading that makes the rest
   click. Covers the three-layer API design, the sample/frame data model,

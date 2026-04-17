@@ -25,23 +25,23 @@ package. For conceptual background on how the pieces fit together, see
 | [`read_profile()`](#chronon.read_profile) | function | Load a binary profile into a `Profile` object. |
 | [`open()`](#chronon.open) | function | Alias for `read_profile()`. |
 | [`is_python_process()`](#chronon.is_python_process) | function | Check whether a PID is a profilable Python process. |
-| [`SamplingMode`](#chronon.SamplingMode) | enum | Controls which samples to keep (all, CPU-only, GIL-only, exception). |
-| [`JobState`](#chronon.JobState) | enum | States of a background profiling job. |
-| [`ProfileProcessJob`](#chronon.ProfileProcessJob) | class | Handle for a background profiling job. |
-| [`ProfileRunResult`](#chronon.ProfileRunResult) | class | Result of a completed profiling job. |
-| [`ProcessRecordStream`](#chronon.ProcessRecordStream) | class | Iterator over live sampling records. |
-| [`SampleRecord`](#chronon.SampleRecord) | class | One sampling tick from a stream. |
-| [`Profile`](#chronon.Profile) | class | A loaded profile, iterable over `Sample` objects. |
-| [`Sample`](#chronon.Sample) | class | One per-thread snapshot from a recorded profile. |
-| [`Frame`](#chronon.Frame) | class | One stack frame within a recorded sample. |
-| [`Profiler`](#chronon.Profiler) | class | Live profiler for on-demand single-shot sampling. |
-| [`ThreadSnapshot`](#chronon.ThreadSnapshot) | class | Thread snapshot from live/streaming sampling. |
-| [`FrameSnapshot`](#chronon.FrameSnapshot) | class | Stack frame within a `ThreadSnapshot`. |
-| [`HeatmapData`](#chronon.HeatmapData) | class | Aggregated analysis data for visualization. |
-| [`RuntimeStats`](#chronon.RuntimeStats) | class | Aggregate runtime statistics. |
-| [`CollapsedStack`](#chronon.CollapsedStack) | class | One collapsed stack entry with count. |
-| [`LineOpcodeStat`](#chronon.LineOpcodeStat) | class | Per-line/per-opcode aggregate from opcode analysis. |
-| [`OpcodePosition`](#chronon.OpcodePosition) | class | Column-span aggregate within a `LineOpcodeStat`. |
+| [`SamplingMode`](#chronon.types.SamplingMode) | enum | Controls which samples to keep (all, CPU-only, GIL-only, exception). |
+| [`JobState`](#chronon.types.JobState) | enum | States of a background profiling job. |
+| [`ProfileProcessJob`](#chronon.types.ProfileProcessJob) | class | Handle for a background profiling job. Supports mid-session snapshots via [`snapshot()`](#chronon.types.ProfileProcessJob.snapshot). |
+| [`ProfileRunResult`](#chronon.types.ProfileRunResult) | class | Result of a completed profiling job. |
+| [`ProcessRecordStream`](#chronon.types.ProcessRecordStream) | class | Iterator over live sampling records. |
+| [`SampleRecord`](#chronon.types.SampleRecord) | class | One sampling tick from a stream. |
+| [`Profile`](#chronon.types.Profile) | class | A loaded profile, iterable over `Sample` objects. |
+| [`Sample`](#chronon.types.Sample) | class | One per-thread snapshot from a recorded profile. |
+| [`Frame`](#chronon.types.Frame) | class | One stack frame within a recorded sample. |
+| [`Profiler`](#chronon.types.Profiler) | class | Live profiler for on-demand single-shot sampling. |
+| [`ThreadSnapshot`](#chronon.types.ThreadSnapshot) | class | Thread snapshot from live/streaming sampling. |
+| [`FrameSnapshot`](#chronon.types.FrameSnapshot) | class | Stack frame within a `ThreadSnapshot`. |
+| [`HeatmapData`](#chronon.types.HeatmapData) | class | Aggregated analysis data for visualization. |
+| [`RuntimeStats`](#chronon.types.RuntimeStats) | class | Aggregate runtime statistics. |
+| [`CollapsedStack`](#chronon.types.CollapsedStack) | class | One collapsed stack entry with count. |
+| [`LineOpcodeStat`](#chronon.types.LineOpcodeStat) | class | Per-line/per-opcode aggregate from opcode analysis. |
+| [`OpcodePosition`](#chronon.types.OpcodePosition) | class | Column-span aggregate within a `LineOpcodeStat`. |
 | [`load_ipython_extension()`](#chronon.load_ipython_extension) | function | Register the `%%profile` Jupyter magic. |
 
 ---
@@ -70,7 +70,7 @@ This is the primary entry point for batch profiling. It launches a
 background sampling thread, which attaches to the target process, runs a
 sampling loop for the specified duration, and writes every collected
 sample to a compact binary file. The call returns immediately with a
-[`ProfileProcessJob`](#chronon.ProfileProcessJob) that you can poll,
+[`ProfileProcessJob`](#chronon.types.ProfileProcessJob) that you can poll,
 cancel, or wait on.
 
 The target process continues running normally; it is never paused,
@@ -84,7 +84,7 @@ job = chronon.profile_process(
     pid=12345,
     output_path="profile.bin",
     duration_secs=10.0,
-    mode=chronon.SamplingMode.CpuOnly,
+    mode=chronon.types.SamplingMode.CpuOnly,
 )
 result = job.wait(timeout=30.0)
 print(f"Collected {result.sample_count} samples")
@@ -98,12 +98,12 @@ print(f"Collected {result.sample_count} samples")
 | `output_path` | `str \| PathLike[str]` | *required* | Path where the binary profile file will be written. Parent directories must exist. |
 | `duration_secs` | `float` | `5.0` | How long to profile, in seconds. Profiling also stops if the target exits. |
 | `sample_interval_us` | `int` | `1000` | Interval between samples in microseconds. The default 1000 us gives 1 kHz (1000 samples/sec). Lower values capture finer detail at the cost of larger files. |
-| `mode` | [`SamplingMode`](#chronon.SamplingMode) | `SamplingMode.All` | Which samples to keep. `All` keeps every sample (wall-clock). `CpuOnly` discards idle samples. `GilOnly` keeps only GIL-holding samples. `Exception` keeps only exception-handling samples. |
+| `mode` | [`SamplingMode`](#chronon.types.SamplingMode) | `SamplingMode.All` | Which samples to keep. `All` keeps every sample (wall-clock). `CpuOnly` discards idle samples. `GilOnly` keeps only GIL-holding samples. `Exception` keeps only exception-handling samples. |
 | `native` | `bool` | `False` | When `True`, capture C/C++/Rust stack frames in addition to Python frames. Produces hybrid stacks. Higher overhead. See [Native Profiling](../guide/concepts.md#native-stack-unwinding). |
 | `blocking` | `bool` | `False` | When `True`, briefly suspend target threads during each sample for atomic snapshots. Reduces failed samples at the cost of small perturbation. See [Blocking vs Non-blocking](../internals/blocking-mode.md). |
 | `opcodes` | `bool` | `False` | When `True`, record the bytecode opcode executing in each frame. Enables opcode-level analysis via per-frame `Frame.opcode`. |
 
-**Returns:** [`ProfileProcessJob`](#chronon.ProfileProcessJob); a handle
+**Returns:** [`ProfileProcessJob`](#chronon.types.ProfileProcessJob); a handle
 for the background profiling job.
 
 **Raises:**
@@ -140,7 +140,7 @@ with chronon.profile_self("output.bin") as job:
 ```
 
 The context variable is the underlying
-[`ProfileProcessJob`](#chronon.ProfileProcessJob), which you can poll or
+[`ProfileProcessJob`](#chronon.types.ProfileProcessJob), which you can poll or
 inspect during execution. On exit, the job is cancelled and waited on
 automatically.
 
@@ -150,7 +150,7 @@ automatically.
 |------|------|---------|-------------|
 | `output` | `str \| PathLike[str]` | *required* | Path for the binary profile file. |
 | `interval_us` | `int` | `1000` | Sample interval in microseconds. |
-| `mode` | [`SamplingMode`](#chronon.SamplingMode) | `SamplingMode.All` | Sampling mode. |
+| `mode` | [`SamplingMode`](#chronon.types.SamplingMode) | `SamplingMode.All` | Sampling mode. |
 | `native` | `bool` | `False` | Enable native stack unwinding. |
 | `blocking` | `bool` | `False` | Use blocking mode. |
 | `opcodes` | `bool` | `False` | Capture bytecode opcodes. |
@@ -173,8 +173,8 @@ chronon.stream_process(
 
 Stream live sampling data from a running process.
 
-Returns a [`ProcessRecordStream`](#chronon.ProcessRecordStream) that
-yields [`SampleRecord`](#chronon.SampleRecord) objects as they are
+Returns a [`ProcessRecordStream`](#chronon.types.ProcessRecordStream) that
+yields [`SampleRecord`](#chronon.types.SampleRecord) objects as they are
 collected. Each record contains one tick's worth of thread snapshots.
 The stream ends when the duration expires (if set), the target exits,
 or you call `close()`.
@@ -195,13 +195,13 @@ with chronon.stream_process(pid=12345, duration_secs=5.0) as records:
 |------|------|---------|-------------|
 | `pid` | `int` | *required* | Process ID of the target Python process. |
 | `sample_interval_us` | `int` | `1000` | Interval between samples in microseconds. |
-| `mode` | [`SamplingMode`](#chronon.SamplingMode) | `SamplingMode.All` | Sampling mode. |
+| `mode` | [`SamplingMode`](#chronon.types.SamplingMode) | `SamplingMode.All` | Sampling mode. |
 | `native` | `bool` | `False` | Enable native stack unwinding. |
 | `blocking` | `bool` | `False` | Use blocking mode. |
 | `opcodes` | `bool` | `False` | Capture bytecode opcodes. |
 | `duration_secs` | `float \| None` | `None` | Maximum streaming duration. `None` means stream until the target exits or `close()` is called. |
 
-**Returns:** [`ProcessRecordStream`](#chronon.ProcessRecordStream)
+**Returns:** [`ProcessRecordStream`](#chronon.types.ProcessRecordStream)
 
 **Raises:** `RuntimeError`; if the process cannot be attached to.
 
@@ -238,14 +238,14 @@ automatically set to `os.getpid()` and `interval_us` is used instead of
 chronon.read_profile(path: str | PathLike[str]) -> Profile
 ```
 
-Load a binary profile from disk into a [`Profile`](#chronon.Profile)
+Load a binary profile from disk into a [`Profile`](#chronon.types.Profile)
 object.
 
 The file must have been created by
 [`profile_process()`](#chronon.profile_process) (or by `chronon run
 --format binary` on the CLI). The returned `Profile` contains all
 collected samples and is iterable over individual
-[`Sample`](#chronon.Sample) objects.
+[`Sample`](#chronon.types.Sample) objects.
 
 ```python
 profile = chronon.read_profile("profile.bin")
@@ -258,7 +258,7 @@ print(f"{profile.sample_count} samples at {profile.sample_interval_us}us interva
 |------|------|---------|-------------|
 | `path` | `str \| PathLike[str]` | *required* | Path to the binary profile file. |
 
-**Returns:** [`Profile`](#chronon.Profile); the loaded profile.
+**Returns:** [`Profile`](#chronon.types.Profile); the loaded profile.
 
 **Raises:** `IOError`; if the file does not exist, is not readable, or
 is not a valid Chronon binary profile.
@@ -339,17 +339,17 @@ Unregister the `%%profile` cell magic.
 
 ## Enumerations
 
-### `chronon.SamplingMode` {#chronon.SamplingMode}
+### `chronon.types.SamplingMode` {#chronon.types.SamplingMode}
 
 ```python
-class chronon.SamplingMode(IntEnum)
+class chronon.types.SamplingMode(IntEnum)
 ```
 
 Controls which samples are kept during profiling. Each mode filters
 samples based on the thread's runtime state at the moment of capture.
 Pass a mode to [`profile_process()`](#chronon.profile_process),
 [`stream_process()`](#chronon.stream_process), or
-[`Profiler()`](#chronon.Profiler) to control what data you collect.
+[`Profiler()`](#chronon.types.Profiler) to control what data you collect.
 
 | Value | Member | Description |
 |------:|--------|-------------|
@@ -362,7 +362,7 @@ Since `SamplingMode` is an `IntEnum`, members compare equal to their
 integer values and can be used anywhere an `int` is expected:
 
 ```python
-assert chronon.SamplingMode.CpuOnly == 1
+assert chronon.types.SamplingMode.CpuOnly == 1
 ```
 
 See [Profiling Modes](../guide/concepts.md#profiling-modes-and-thread-state) for detailed guidance
@@ -372,14 +372,14 @@ for how filtering works internally.
 
 ---
 
-### `chronon.JobState` {#chronon.JobState}
+### `chronon.types.JobState` {#chronon.types.JobState}
 
 ```python
-class chronon.JobState(IntEnum)
+class chronon.types.JobState(IntEnum)
 ```
 
 States of a background profiling job, returned by
-[`ProfileProcessJob.poll()`](#chronon.ProfileProcessJob).
+[`ProfileProcessJob.poll()`](#chronon.types.ProfileProcessJob).
 
 | Value | Member | Description |
 |------:|--------|-------------|
@@ -393,10 +393,10 @@ States of a background profiling job, returned by
 
 ## Classes
 
-### `chronon.ProfileProcessJob` {#chronon.ProfileProcessJob}
+### `chronon.types.ProfileProcessJob` {#chronon.types.ProfileProcessJob}
 
 ```python
-class chronon.ProfileProcessJob
+class chronon.types.ProfileProcessJob
 ```
 
 Handle for a background profiling job, returned by
@@ -422,7 +422,7 @@ print(f"Collected {result.sample_count} samples")
 | `output_path` | `Path` | Output file path (alias for `output`). |
 | `done` | `bool` | `True` if the job has finished (successfully, failed, or cancelled). |
 
-#### `ProfileProcessJob.poll` {#chronon.ProfileProcessJob.poll}
+#### `ProfileProcessJob.poll` {#chronon.types.ProfileProcessJob.poll}
 
 ```python
 ProfileProcessJob.poll() -> JobState
@@ -430,9 +430,9 @@ ProfileProcessJob.poll() -> JobState
 
 Check the current state of the job without blocking.
 
-**Returns:** [`JobState`](#chronon.JobState)
+**Returns:** [`JobState`](#chronon.types.JobState)
 
-#### `ProfileProcessJob.cancel` {#chronon.ProfileProcessJob.cancel}
+#### `ProfileProcessJob.cancel` {#chronon.types.ProfileProcessJob.cancel}
 
 ```python
 ProfileProcessJob.cancel() -> None
@@ -442,7 +442,53 @@ Request early termination. The profiler stops sampling and writes
 whatever data it has collected so far. The output file is valid and
 loadable after cancellation.
 
-#### `ProfileProcessJob.wait` {#chronon.ProfileProcessJob.wait}
+#### `ProfileProcessJob.snapshot` {#chronon.types.ProfileProcessJob.snapshot}
+
+```python
+ProfileProcessJob.snapshot(output: str | PathLike[str] | None = None) -> Path
+```
+
+Capture a point-in-time snapshot of the profile data collected so far
+and write it to disk. Profiling continues after the snapshot is written.
+
+This is the programmatic equivalent of the CLI's `--control` channel
+`snapshot` command. It lets you capture periodic checkpoints from a
+long-running profiling session without stopping collection.
+
+The call blocks until the snapshot file is written (the GIL is released
+while waiting, so other Python threads can run). If the profiling job
+has already finished, a `RuntimeError` is raised.
+
+| Name | Type | Default | Description |
+|------|------|---------|-------------|
+| `output` | `str \| PathLike[str] \| None` | `None` | Path for the snapshot file. If `None`, a sequenced filename is generated automatically from the job's output path (e.g., `profile.001.bin`, `profile.002.bin`). |
+
+**Returns:** `Path`; the path to the written snapshot file.
+
+**Raises:** `RuntimeError`; if the profiling job has already completed
+or failed.
+
+```python
+job = chronon.profile_process(pid=12345, output_path="profile.bin", duration_secs=30.0)
+
+import time
+time.sleep(5.0)
+snap1 = job.snapshot()            # => profile.001.bin
+time.sleep(5.0)
+snap2 = job.snapshot()            # => profile.002.bin
+snap3 = job.snapshot("check.bin") # => check.bin
+
+# Each snapshot is a valid profile
+profile = chronon.read_profile(snap1)
+print(f"Snapshot has {profile.sample_count} samples")
+```
+
+See [How-To: Take snapshots during profiling](how-to.md#how-to-take-snapshots-during-profiling)
+for practical recipes.
+
+---
+
+#### `ProfileProcessJob.wait` {#chronon.types.ProfileProcessJob.wait}
 
 ```python
 ProfileProcessJob.wait(timeout: float | None = None) -> ProfileRunResult
@@ -457,21 +503,21 @@ safe to read with [`read_profile()`](#chronon.read_profile).
 |------|------|---------|-------------|
 | `timeout` | `float \| None` | `None` | Maximum time to wait in seconds. `None` waits indefinitely. |
 
-**Returns:** [`ProfileRunResult`](#chronon.ProfileRunResult)
+**Returns:** [`ProfileRunResult`](#chronon.types.ProfileRunResult)
 
 **Raises:** `TimeoutError`; if the timeout expires before the job
 finishes.
 
 ---
 
-### `chronon.ProfileRunResult` {#chronon.ProfileRunResult}
+### `chronon.types.ProfileRunResult` {#chronon.types.ProfileRunResult}
 
 ```python
-class chronon.ProfileRunResult
+class chronon.types.ProfileRunResult
 ```
 
 Result of a completed profiling job, returned by
-[`ProfileProcessJob.wait()`](#chronon.ProfileProcessJob.wait).
+[`ProfileProcessJob.wait()`](#chronon.types.ProfileProcessJob.wait).
 
 #### Properties
 
@@ -484,10 +530,10 @@ Result of a completed profiling job, returned by
 
 ---
 
-### `chronon.ProcessRecordStream` {#chronon.ProcessRecordStream}
+### `chronon.types.ProcessRecordStream` {#chronon.types.ProcessRecordStream}
 
 ```python
-class chronon.ProcessRecordStream(Iterator[SampleRecord])
+class chronon.types.ProcessRecordStream(Iterator[SampleRecord])
 ```
 
 Iterator over live sampling records, returned by
@@ -505,17 +551,17 @@ with chronon.stream_process(pid=12345, duration_secs=5.0) as records:
 | Method | Description |
 |--------|-------------|
 | `__iter__()` | Returns self. |
-| `__next__()` | Yields the next [`SampleRecord`](#chronon.SampleRecord). Raises `StopIteration` when the stream ends. |
+| `__next__()` | Yields the next [`SampleRecord`](#chronon.types.SampleRecord). Raises `StopIteration` when the stream ends. |
 | `__enter__()` | Returns self (context manager entry). |
 | `__exit__(...)` | Calls `close()` (context manager exit). |
 | `close()` | Stop streaming and release resources. |
 
 ---
 
-### `chronon.SampleRecord` {#chronon.SampleRecord}
+### `chronon.types.SampleRecord` {#chronon.types.SampleRecord}
 
 ```python
-class chronon.SampleRecord
+class chronon.types.SampleRecord
 ```
 
 One sampling tick from a stream, containing snapshots of all captured
@@ -526,14 +572,14 @@ threads at that instant.
 | Property | Type | Description |
 |----------|------|-------------|
 | `timestamp_us` | `int` | Timestamp of this tick in microseconds since the epoch. |
-| `threads` | `list[`[`ThreadSnapshot`](#chronon.ThreadSnapshot)`]` | Thread snapshots captured during this tick, one per thread. |
+| `threads` | `list[`[`ThreadSnapshot`](#chronon.types.ThreadSnapshot)`]` | Thread snapshots captured during this tick, one per thread. |
 
 ---
 
-### `chronon.Profile` {#chronon.Profile}
+### `chronon.types.Profile` {#chronon.types.Profile}
 
 ```python
-class chronon.Profile
+class chronon.types.Profile
 ```
 
 A complete profile loaded from a binary file. Returned by
@@ -543,7 +589,7 @@ This is the main analysis object. It holds all samples collected during a
 profiling session. You never construct a `Profile` directly; you always
 get one from `read_profile()`.
 
-`Profile` is iterable: each item is a [`Sample`](#chronon.Sample)
+`Profile` is iterable: each item is a [`Sample`](#chronon.types.Sample)
 (one per-thread snapshot at one timestamp). It also supports `len()`.
 
 ```python
@@ -569,14 +615,14 @@ for sample in profile:
 `len(profile)` returns `sample_count`. `repr(profile)` returns a
 human-readable summary string.
 
-#### `Profile.__iter__` {#chronon.Profile.__iter__}
+#### `Profile.__iter__` {#chronon.types.Profile.__iter__}
 
 ```python
 Profile.__iter__() -> SampleIter
 ```
 
 Iterate over all samples, ordered by timestamp. Each item is a
-[`Sample`](#chronon.Sample); a snapshot of one thread at one point
+[`Sample`](#chronon.types.Sample); a snapshot of one thread at one point
 in time.
 
 ```python
@@ -585,7 +631,7 @@ for sample in profile:
     print(f"t={sample.timestamp_us}us  thread={sample.thread_id}  {top}")
 ```
 
-#### `Profile.has_opcodes` {#chronon.Profile.has_opcodes}
+#### `Profile.has_opcodes` {#chronon.types.Profile.has_opcodes}
 
 ```python
 Profile.has_opcodes() -> bool
@@ -598,17 +644,17 @@ otherwise. Check this before inspecting `Frame.opcode`.
 
 ---
 
-### `chronon.Sample` {#chronon.Sample}
+### `chronon.types.Sample` {#chronon.types.Sample}
 
 ```python
-class chronon.Sample
+class chronon.types.Sample
 ```
 
 A single profiling sample from a recorded profile. Each sample captures
 the state of one thread at one point in time: which thread, what it was
 doing (status flags), and where it was in the code (call stack).
 
-You get samples by iterating over a [`Profile`](#chronon.Profile).
+You get samples by iterating over a [`Profile`](#chronon.types.Profile).
 
 #### Properties
 
@@ -623,14 +669,14 @@ You get samples by iterating over a [`Profile`](#chronon.Profile).
 | `has_exception` | `bool` | An exception was being handled (raised or in an `except` block). |
 | `in_gc` | `bool` | The garbage collector was running. This is a process-wide flag, not per-thread. |
 
-`Sample` is iterable over [`Frame`](#chronon.Frame) objects, ordered
+`Sample` is iterable over [`Frame`](#chronon.types.Frame) objects, ordered
 **innermost (leaf) first**. `sample[0]` is the currently executing
 function; `sample[-1]` (via iteration) is the outermost caller.
 `len(sample)` returns the number of frames. Indexing with `sample[i]`
 is supported.
 
 The status flags are the mechanism behind
-[`SamplingMode`](#chronon.SamplingMode) filtering: `CpuOnly` keeps
+[`SamplingMode`](#chronon.types.SamplingMode) filtering: `CpuOnly` keeps
 samples where `on_cpu` is true, `GilOnly` keeps samples where `has_gil`
 is true, and so on. They are also available for your own analysis; for
 example, filtering samples to find threads that held the GIL while not
@@ -638,16 +684,16 @@ on CPU (a sign of lock contention).
 
 ---
 
-### `chronon.Frame` {#chronon.Frame}
+### `chronon.types.Frame` {#chronon.types.Frame}
 
 ```python
-class chronon.Frame
+class chronon.types.Frame
 ```
 
 A single stack frame from a recorded profile. Represents one level in
 the call stack at the time a sample was taken.
 
-You get frames by iterating over a [`Sample`](#chronon.Sample) or
+You get frames by iterating over a [`Sample`](#chronon.types.Sample) or
 indexing into it.
 
 #### Properties
@@ -675,10 +721,10 @@ representations.
 
 ---
 
-### `chronon.Profiler` {#chronon.Profiler}
+### `chronon.types.Profiler` {#chronon.types.Profiler}
 
 ```python
-class chronon.Profiler(
+class chronon.types.Profiler(
     pid: int,
     native: bool = False,
     mode: SamplingMode = SamplingMode.All,
@@ -697,7 +743,7 @@ to sample and what to do with each snapshot. The profiler attaches once
 at construction time and stays attached for the lifetime of the object.
 
 ```python
-profiler = chronon.Profiler(pid=12345)
+profiler = chronon.types.Profiler(pid=12345)
 threads = profiler.sample()
 for t in threads:
     top = t.frames[0].function if t.frames else "(idle)"
@@ -710,13 +756,13 @@ for t in threads:
 |------|------|---------|-------------|
 | `pid` | `int` | *required* | Process ID of the target Python process. |
 | `native` | `bool` | `False` | Enable native (C/C++/Rust) stack unwinding. |
-| `mode` | [`SamplingMode`](#chronon.SamplingMode) | `SamplingMode.All` | Filtering mode for which threads/states to include in samples. |
+| `mode` | [`SamplingMode`](#chronon.types.SamplingMode) | `SamplingMode.All` | Filtering mode for which threads/states to include in samples. |
 | `blocking` | `bool` | `False` | Use blocking mode for atomic snapshots. |
 
 **Raises:** `RuntimeError`; if the process does not exist, is not a
 supported Python process, or cannot be attached to.
 
-#### `Profiler.sample` {#chronon.Profiler.sample}
+#### `Profiler.sample` {#chronon.types.Profiler.sample}
 
 ```python
 Profiler.sample() -> list[ThreadSnapshot]
@@ -724,21 +770,21 @@ Profiler.sample() -> list[ThreadSnapshot]
 
 Take a single snapshot of all threads in the target process.
 
-Returns a list of [`ThreadSnapshot`](#chronon.ThreadSnapshot) objects,
+Returns a list of [`ThreadSnapshot`](#chronon.types.ThreadSnapshot) objects,
 one per active thread. Each object contains the thread's ID, runtime
 status flags (GIL, CPU, GC, exception), and the full call stack as a
-list of [`FrameSnapshot`](#chronon.FrameSnapshot) entries.
+list of [`FrameSnapshot`](#chronon.types.FrameSnapshot) entries.
 
 Because the `Profiler` stays attached between calls, there is no
 re-attach overhead. This makes repeated sampling much cheaper than
 calling `profile_process()` in a loop.
 
-**Returns:** `list[`[`ThreadSnapshot`](#chronon.ThreadSnapshot)`]`
+**Returns:** `list[`[`ThreadSnapshot`](#chronon.types.ThreadSnapshot)`]`
 
 See [How-To: Stream live data](how-to.md#how-to-stream-live-data-without-saving-to-disk)
 for usage patterns including watchdogs and monitoring dashboards.
 
-#### `Profiler.python_version` {#chronon.Profiler.python_version}
+#### `Profiler.python_version` {#chronon.types.Profiler.python_version}
 
 ```python
 Profiler.python_version() -> tuple[int, int, int]
@@ -772,15 +818,15 @@ from chronon import (
 )
 ```
 
-### `chronon.ThreadSnapshot` {#chronon.ThreadSnapshot}
+### `chronon.types.ThreadSnapshot` {#chronon.types.ThreadSnapshot}
 
 ```python
 class ThreadSnapshot
 ```
 
 Thread state snapshot returned by
-[`Profiler.sample()`](#chronon.Profiler.sample) and found inside
-[`SampleRecord.threads`](#chronon.SampleRecord).
+[`Profiler.sample()`](#chronon.types.Profiler.sample) and found inside
+[`SampleRecord.threads`](#chronon.types.SampleRecord).
 
 Each object represents one thread at the instant of sampling. The
 status flags tell you what the thread was doing; the `frames` list tells
@@ -795,24 +841,24 @@ you where it was in the code.
 | `gil_requested` | `bool` | Thread is waiting to acquire the GIL. |
 | `has_exception` | `bool` | An exception is being handled. |
 | `in_gc` | `bool` | Garbage collector is running (process-wide flag). |
-| `frames` | `list[`[`FrameSnapshot`](#chronon.FrameSnapshot)`]` | Call stack, innermost (leaf) first. Empty if the thread has no Python frames. |
+| `frames` | `list[`[`FrameSnapshot`](#chronon.types.FrameSnapshot)`]` | Call stack, innermost (leaf) first. Empty if the thread has no Python frames. |
 
 This is the live/streaming API's equivalent of
-[`Sample`](#chronon.Sample). `Sample` has richer recorded data (`column`,
+[`Sample`](#chronon.types.Sample). `Sample` has richer recorded data (`column`,
 `end_line`, `opcode`). See
 [Concepts: Live vs recorded data](concepts.md#live-data-vs-recorded-data)
 for more.
 
 ---
 
-### `chronon.FrameSnapshot` {#chronon.FrameSnapshot}
+### `chronon.types.FrameSnapshot` {#chronon.types.FrameSnapshot}
 
 ```python
 class FrameSnapshot
 ```
 
 A single stack frame within a
-[`ThreadSnapshot`](#chronon.ThreadSnapshot).
+[`ThreadSnapshot`](#chronon.types.ThreadSnapshot).
 
 | Property | Type | Description |
 |----------|------|-------------|
@@ -821,13 +867,13 @@ A single stack frame within a
 | `line` | `int` | Current line number. |
 | `is_native` | `bool` | `True` if this is a native (C/C++/Rust) frame, `False` for Python. Only meaningful when the `Profiler` or `stream_process()` was created with `native=True`. |
 
-This is the live/streaming API's equivalent of [`Frame`](#chronon.Frame).
+This is the live/streaming API's equivalent of [`Frame`](#chronon.types.Frame).
 The recorded `Frame` object has additional fields (`end_line`, `column`,
 `end_column`, `opcode`) that live frames do not carry.
 
 ---
 
-### `chronon.HeatmapData` {#chronon.HeatmapData}
+### `chronon.types.HeatmapData` {#chronon.types.HeatmapData}
 
 ```python
 class HeatmapData
@@ -840,20 +886,20 @@ Contains pre-computed timing, statistics, and stack data.
 |----------|------|-------------|
 | `cumulative_line_times` | `dict[int, int]` | Mapping of line number to cumulative time in microseconds. Includes time in callees. |
 | `self_line_times` | `dict[int, int]` | Mapping of line number to self time in microseconds. Only the leaf frame. |
-| `opcode_stats` | `list[`[`LineOpcodeStat`](#chronon.LineOpcodeStat)`]` | Per-line/per-opcode breakdown. Empty if `opcodes=False`. |
-| `runtime_stats` | [`RuntimeStats`](#chronon.RuntimeStats) | Aggregate runtime statistics across all samples. |
-| `collapsed_stacks` | `list[`[`CollapsedStack`](#chronon.CollapsedStack)`]` | Collapsed stack traces with counts, suitable for flamegraph tools. |
+| `opcode_stats` | `list[`[`LineOpcodeStat`](#chronon.types.LineOpcodeStat)`]` | Per-line/per-opcode breakdown. Empty if `opcodes=False`. |
+| `runtime_stats` | [`RuntimeStats`](#chronon.types.RuntimeStats) | Aggregate runtime statistics across all samples. |
+| `collapsed_stacks` | `list[`[`CollapsedStack`](#chronon.types.CollapsedStack)`]` | Collapsed stack traces with counts, suitable for flamegraph tools. |
 
 ---
 
-### `chronon.RuntimeStats` {#chronon.RuntimeStats}
+### `chronon.types.RuntimeStats` {#chronon.types.RuntimeStats}
 
 ```python
 class RuntimeStats
 ```
 
 Aggregate runtime statistics, available via
-[`HeatmapData.runtime_stats`](#chronon.HeatmapData).
+[`HeatmapData.runtime_stats`](#chronon.types.HeatmapData).
 
 All values are sample counts. Divide by `total_samples` to get
 percentages. Note that these counters are **not mutually exclusive**: a
@@ -886,7 +932,7 @@ single sample can be counted in multiple fields (e.g., a thread can be
 
 ---
 
-### `chronon.CollapsedStack` {#chronon.CollapsedStack}
+### `chronon.types.CollapsedStack` {#chronon.types.CollapsedStack}
 
 ```python
 class CollapsedStack
@@ -905,14 +951,14 @@ for a complete export workflow.
 
 ---
 
-### `chronon.LineOpcodeStat` {#chronon.LineOpcodeStat}
+### `chronon.types.LineOpcodeStat` {#chronon.types.LineOpcodeStat}
 
 ```python
 class LineOpcodeStat
 ```
 
 Per-line/per-opcode aggregate from opcode analysis, found inside
-[`HeatmapData.opcode_stats`](#chronon.HeatmapData).
+[`HeatmapData.opcode_stats`](#chronon.types.HeatmapData).
 
 Each row describes one `(line, opcode)` aggregate and carries a list of
 column-span counts for sub-line precision.
@@ -922,18 +968,18 @@ column-span counts for sub-line precision.
 | `line` | `int` | Source line number. |
 | `opcode` | `int` | Bytecode opcode value. |
 | `count` | `int` | Total hit count for this line/opcode combination. |
-| `positions` | `list[`[`OpcodePosition`](#chronon.OpcodePosition)`]` | Column-level position data. |
+| `positions` | `list[`[`OpcodePosition`](#chronon.types.OpcodePosition)`]` | Column-level position data. |
 
 ---
 
-### `chronon.OpcodePosition` {#chronon.OpcodePosition}
+### `chronon.types.OpcodePosition` {#chronon.types.OpcodePosition}
 
 ```python
 class OpcodePosition
 ```
 
 Column-span aggregate within a
-[`LineOpcodeStat`](#chronon.LineOpcodeStat).
+[`LineOpcodeStat`](#chronon.types.LineOpcodeStat).
 
 Column offsets are 0-indexed UTF-8 byte offsets, matching CPython's code
 object conventions.

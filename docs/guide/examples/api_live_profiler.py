@@ -13,7 +13,7 @@ proc = subprocess.Popen([sys.executable, "api_target.py"])
 time.sleep(0.1)
 
 # Attach the live profiler
-profiler = chronon.Profiler(pid=proc.pid)
+profiler = chronon.types.Profiler(pid=proc.pid)
 version = profiler.python_version()
 print(f"Attached to Python {'.'.join(map(str, version))}")
 

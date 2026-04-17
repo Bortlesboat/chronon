@@ -274,8 +274,9 @@ The stream ends when the duration expires or the target exits.
 That is the core workflow: launch, profile, load, analyze. From here:
 
 - **[How-To Guides](how-to.md)**; recipes for specific tasks:
-  diagnosing GIL contention, comparing profiles, exporting stacks,
-  live sampling, native profiling, CI integration, and more.
+  taking mid-session snapshots, diagnosing GIL contention, comparing
+  profiles, exporting stacks, live sampling, native profiling, CI
+  integration, and more.
 - **[API Reference](reference.md)**; every class, method, and type
   in the `chronon` package.
 - **[Concepts](concepts.md)**; how the API is designed, cumulative

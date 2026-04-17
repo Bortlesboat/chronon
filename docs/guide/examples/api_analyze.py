@@ -16,7 +16,7 @@ job = chronon.profile_process(
     "profile.bin",
     duration_secs=30.0,
     sample_interval_us=1_000,
-    mode=chronon.SamplingMode.All,
+    mode=chronon.types.SamplingMode.All,
 )
 
 # Wait for the target to finish, then cancel profiling
