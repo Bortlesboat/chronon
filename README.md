@@ -142,11 +142,14 @@ Chronon is organized as a Rust workspace with focused crates:
 
 ```
 chronon/
-├── chronon-process/   # Process memory abstraction
-├── chronon-suspend/   # Thread suspension primitives
-├── chronon-unwind/    # Python + Native + Hybrid unwinding
-├── chronon/           # CLI and high-level API
-└── chronon-py/        # Python bindings
+├── chronon-process/        # Process memory abstraction
+├── chronon-suspend/        # Thread suspension primitives
+├── chronon-unwind/         # Frame-pointer and DWARF unwinding
+├── chronon-python-engine/  # Python frame walking and local variable inspection
+├── chronon-native-engine/  # Native stack unwinding and symbol resolution
+├── chronon-formats/        # Output format serializers (flamegraph, gecko, speedscope, binary)
+├── chronon/                # CLI and high-level API
+└── chronon-py/             # Python bindings
 ```
 
 ## CLI Reference
@@ -164,10 +167,13 @@ Options:
   -o, --output <FILE>       Output file (default depends on format: profile.svg, .bin, .gecko.json, .speedscope.json)
   -f, --format <FORMAT>     Output format: flamegraph|binary|gecko|speedscope [default: flamegraph]
   -d, --duration <SECONDS>  Profiling duration (0 = until exit or Ctrl-C) [default: 0]
-  -r, --rate <RATE>         Sample rate (e.g., 100, 1k, 10k, 0 = max) [default: 0]
+  -r, --rate <RATE>         Sample rate (e.g., 100, 1k, 10k, 0 = max) [default: 1000]
       --mode <MODE>         Sampling mode: wall|cpu|gil|all|exception [default: wall]
       --native              Include native stack frames (hybrid Python + C)
       --native-only         Profile as native-only (skip Python detection entirely)
+      --native-all-threads  Sample all OS threads, not just Python ones (requires --native)
+      --show-python-runtime Show Python runtime frames (libpython internals) in native mode
+      --subprocesses        Track subprocesses recursively (one output per child)
       --no-gc               Exclude garbage collection frames
       --blocking            Suspend threads during sampling
       --gecko-skip-idle     Skip idle threads in Gecko output
@@ -212,9 +218,30 @@ Options:
   -c, --core <FILE>         Core file to analyze
       --lib-method <METHOD> Core file lib discovery: auto|rendezvous|nt_file [default: auto]
       --native              Include native stack frames
+      --native-only         Dump native-only stacks (skip Python detection)
+      --locals              Show local variables and arguments for each frame
+      --show-python-runtime Show Python runtime frames in native mode
       --no-gc               Exclude garbage collection frames
       --no-source           Don't display source code context
       --blocking            Suspend threads during sampling
+```
+
+### replay
+
+Replay a binary profile into different output formats.
+
+```
+chronon replay <INPUT> [OPTIONS]
+
+Options:
+  -f, --format <FORMAT>     Output format: flamegraph|speedscope|gecko [default: flamegraph]
+  -o, --output <FILE>       Output file path (default depends on format)
+```
+
+Examples:
+```bash
+chronon replay profile.bin                              # flamegraph SVG
+chronon replay profile.bin -f speedscope -o out.json    # speedscope JSON
 ```
 
 ### benchmark

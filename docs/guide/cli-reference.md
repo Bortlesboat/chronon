@@ -1,0 +1,370 @@
+# CLI Reference
+
+Complete command and option reference for Chronon. For a task-first
+walkthrough, start with [Tutorial](tutorial.md). For mode
+selection guidance, see [Concepts: Profiling modes](concepts.md#profiling-modes-and-thread-state).
+
+
+## Commands
+
+Chronon provides four subcommands:
+
+| Command | Purpose |
+|---------|---------|
+| `run` | Profile a process and generate output |
+| `dump` | Single-shot stack dump with source context |
+| `benchmark` | Measure Chronon's own sampling performance |
+| `replay` | Convert a binary profile to another output format |
+
+
+---
+
+
+## `chronon run`
+
+Profile a process by attaching to a running PID or by launching a command.
+
+```
+chronon run [OPTIONS] [-- COMMAND...]
+chronon run --pid <PID> [OPTIONS]
+```
+
+### Target selection
+
+One of these is required:
+
+| Option | Description |
+|--------|-------------|
+| `--pid <PID>`, `-p <PID>` | Attach to a running process by PID |
+| `-- COMMAND...` | Launch a command and profile it |
+
+Chronon is flexible, but still insists you pick an actual target.
+
+
+### Sampling options
+
+For practical guidance on choosing `wall`, `cpu`, `gil`, `all`, and
+`exception`, see [Concepts: Profiling modes](concepts.md#profiling-modes-and-thread-state).
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--rate <RATE>`, `-r <RATE>` | `1000` | Sample rate. Values: `100`, `1k`, `10k`, `100k`, `1m`, or `0` for maximum |
+| `--duration <SECONDS>`, `-d <SECONDS>` | `0` | Profiling duration. `0` means until exit or Ctrl+C |
+| `--mode <MODE>` | `wall` | Sampling mode: `wall`, `cpu`, `gil`, `all`, `exception` |
+| `--blocking` | off | Suspend threads during each sample for consistent snapshots |
+
+!!! warning "High rate with `--blocking` can slow the target"
+
+    Blocking mode pauses threads each sample. At very high rates, pause time
+    can dominate runtime. Start with `--rate 1k` and adjust upward only if needed.
+
+
+### Stack options
+
+For hybrid Python + native stack behavior and trade-offs, see
+[How-To: Hybrid stacks](how-to.md#how-to-capture-hybrid-python-native-stacks).
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--native` | off | Capture hybrid Python + native (C/C++/Rust) stacks |
+| `--native-only` | off | Profile as a native binary, skip Python detection |
+| `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native`) |
+| `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native mode |
+| `--no-gc` | off | Exclude garbage collection frames |
+
+!!! note "Option interactions"
+
+    `--native` adds native frames to Python stacks. By default, native mode
+    filters out libpython internals (the eval loop, object allocator, etc.)
+    to keep output focused. Use `--show-python-runtime` to include them.
+
+    `--native-only` skips Python detection entirely and is not combined with `--native`.
+
+
+### Output options
+
+For format-specific workflow details (`flamegraph`, `binary`, `gecko`,
+`speedscope`), see [Concepts: Output formats](concepts.md#output-formats).
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope` |
+| `--output <FILE>`, `-o <FILE>` | auto | Output file path. Default: `profile.<PID>.<ext>` |
+| `--binary-compression <BOOL>` | `true` | Enable/disable zstd compression for `binary` output |
+| `--gecko-skip-idle` | off | Skip idle threads in Gecko output |
+
+!!! tip "Choose output format before tuning sample settings"
+
+    Start by picking the consumer workflow (`flamegraph`, Gecko, Speedscope, or binary capture).
+    Then tune `--rate`, `--duration`, and mode for that workflow.
+
+
+### Subprocess options
+
+For recursive child-process behavior and output naming, see
+[How-To: Profile subprocesses](how-to.md#how-to-profile-subprocesses).
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--subprocesses` | off | Track and profile child processes recursively |
+| `--poll-interval <MS>` | `500` | How often to scan for new child processes (milliseconds) |
+
+
+### Diagnostic options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--show-stats` | off | Display detailed error statistics after profiling |
+| `--self-trace <PATH>` | off | Emit Perfetto-compatible self-trace (requires `self-trace` feature) |
+
+`--show-stats` is where Chronon politely explains why reality disagreed with your assumptions.
+
+
+### Examples
+
+=== "Latency investigation"
+
+    ```bash
+    chronon run --pid 12345 --mode wall --duration 60 --format gecko -o latency.gecko.json
+    ```
+
+=== "CPU hotspot investigation"
+
+    ```bash
+    chronon run --pid 12345 --mode cpu --duration 30 --format flamegraph -o cpu.svg
+    ```
+
+=== "Crash / post-mortem"
+
+    ```bash
+    chronon dump --core /tmp/core.12345 --native --lib-method auto
+    ```
+
+```bash
+# Basic: profile a data pipeline, generate flamegraph
+chronon run -- python3 pipeline.py
+
+# Attach to a running Jupyter kernel for 60 seconds
+chronon run --pid 12345 --duration 60
+
+# CPU mode with hybrid stacks, output to Firefox Profiler
+chronon run --pid 12345 --mode cpu --native --format gecko -o profile.gecko.json
+
+# Profile at 10k samples/sec for 30 seconds
+chronon run --pid 12345 --rate 10k --duration 30
+
+# Profile a module with arguments
+chronon run -- python3 -m mypackage.etl --config pipeline.yaml
+
+# Profile all subprocesses in a parallel ETL
+chronon run --subprocesses -- python3 parallel_etl.py
+
+# Profile a native binary
+chronon run --native-only -- /usr/bin/myapp arg1 arg2
+
+# GIL contention analysis on a training loop
+chronon run --pid 12345 --mode gil --duration 60 --format gecko -o gil.gecko.json
+```
+
+
+---
+
+
+## `chronon dump`
+
+Capture a single-shot stack trace from a live process or core file.
+
+```
+chronon dump --pid <PID> [OPTIONS]
+chronon dump --core <FILE> [OPTIONS]
+```
+
+### Target selection
+
+One of these is required:
+
+| Option | Description |
+|--------|-------------|
+| `--pid <PID>`, `-p <PID>` | Process ID to dump |
+| `--core <FILE>`, `-c <FILE>` | Core file to analyze (Linux only) |
+
+
+### Display options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--locals` | off | Show local variables and arguments for each Python frame |
+| `--native` | off | Include native (C/C++/Rust) frames |
+| `--native-only` | off | Dump native-only stacks, skip Python detection |
+| `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native mode |
+| `--no-gc` | off | Exclude garbage collection frames |
+| `--no-source` | off | Don't display source code context alongside frames |
+| `--blocking` | off | Suspend threads during the dump for consistent snapshots |
+
+
+### Core file options
+
+For core-dump setup and troubleshooting, see
+[How-To: Analyze a core dump](how-to.md#how-to-analyze-a-core-dump).
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--lib-method <METHOD>` | `auto` | Library discovery method: `auto`, `rendezvous`, `nt-file` |
+
+
+### Output
+
+The dump command prints to stdout. For each thread, it shows:
+
+- Thread ID and status badges (GIL, CPU, ERR, WAIT, IDLE)
+- Complete call stack with function names, filenames, and line numbers
+- Source code context around each frame (unless `--no-source`)
+- Visual connectors between frames
+- Local variables and arguments for each frame (with `--locals`)
+
+
+### Examples
+
+```bash
+# Quick snapshot of a running process
+chronon dump --pid 12345
+
+# Show local variables and arguments for each frame
+chronon dump --pid 12345 --locals
+
+# With native frames
+chronon dump --pid 12345 --native
+
+# Native frames including libpython internals
+chronon dump --pid 12345 --native --show-python-runtime
+
+# Without source context (compact output)
+chronon dump --pid 12345 --no-source
+
+# Analyze a core dump
+chronon dump --core /tmp/core.12345
+
+# Core dump with hybrid stacks
+chronon dump --core /tmp/core.12345 --native
+
+# Core dump with local variables
+chronon dump --core /tmp/core.12345 --locals
+
+# Core dump with specific library discovery
+chronon dump --core /tmp/core.12345 --lib-method nt-file
+```
+
+
+---
+
+
+## `chronon benchmark`
+
+Measure Chronon's sampling performance against a target process. This is
+a diagnostic tool for understanding how fast Chronon can sample and what
+proportion of samples succeed.
+
+```
+chronon benchmark <PID> [OPTIONS]
+```
+
+
+### Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--duration <SECONDS>`, `-d <SECONDS>` | `10` | Benchmark duration |
+| `--threads <MODE>` | `all` | Which threads to sample: `all`, `main`, `active` |
+| `--no-cache` | off | Disable frame caching (for comparison) |
+| `--native` | off | Include native stack unwinding |
+| `--blocking` | off | Suspend threads during sampling |
+| `--show-stats` | off | Display detailed error statistics |
+| `--self-trace <PATH>` | off | Emit Perfetto-compatible self-trace |
+
+
+### Output
+
+The benchmark reports:
+
+- **Total attempts**: How many sample attempts were made
+- **Success rate**: Percentage of attempts that produced valid stack traces
+- **Samples/sec**: Achieved sampling throughput
+- **Wall time**: Total elapsed time
+- **Work time**: Time spent actively sampling (excluding sleep)
+- **Average work time**: Per-sample cost
+
+Results are color-coded: green for high success rates, yellow for moderate,
+red for low.
+
+
+### Examples
+
+```bash
+# Basic benchmark
+chronon benchmark 12345
+
+# 30-second benchmark with native stacks
+chronon benchmark 12345 --duration 30 --native
+
+# Compare cached vs uncached performance
+chronon benchmark 12345 --duration 10
+chronon benchmark 12345 --duration 10 --no-cache
+
+# See detailed error breakdown
+chronon benchmark 12345 --show-stats
+```
+
+
+---
+
+
+## `chronon replay`
+
+Replay a binary profile into a different output format. This lets you
+capture once with `--format binary` (fastest, lowest overhead) and
+produce multiple visualizations later without re-profiling.
+
+```
+chronon replay <INPUT> [OPTIONS]
+```
+
+
+### Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `gecko`, `speedscope` |
+| `--output <FILE>`, `-o <FILE>` | auto | Output file path |
+
+
+### Examples
+
+```bash
+# Replay a binary profile as a flamegraph
+chronon replay profile.bin -o profile.svg
+
+# Replay to Firefox Profiler format
+chronon replay profile.bin --format gecko -o profile.gecko.json
+
+# Replay to Speedscope format
+chronon replay profile.bin --format speedscope -o profile.speedscope.json
+```
+
+
+---
+
+
+## Environment variables
+
+| Variable | Description |
+|----------|-------------|
+| `RUST_LOG` | Log level: `error`, `warn`, `info`, `debug`, `trace` |
+| `DEBUGINFOD_URLS` | Space-separated list of debuginfod server URLs for symbol resolution |
+| `CHRONON_DEBUG_DIRS` | Colon-separated list of directories to search for `.build-id` debug files |
+| `CHRONON_DEBUGINFOD_CACHE_DIR` | Directory for caching downloaded debuginfod files |
+
+## See also
+
+- [Tutorial](tutorial.md)
+- [How-To Guides](how-to.md)
+- [Concepts](concepts.md)

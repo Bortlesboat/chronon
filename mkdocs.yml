@@ -1,0 +1,129 @@
+site_name: Chronon
+site_description: A high-performance sampling profiler for Python
+site_url: https://pablogsal.github.io/chronon/
+edit_uri: ""
+
+theme:
+  name: material
+  custom_dir: docs/overrides
+  logo: images/logo.png
+  favicon: images/logo.png
+  icon:
+    admonition:
+      note: fontawesome/solid/note-sticky
+      tip: fontawesome/solid/bullhorn
+      warning: fontawesome/solid/triangle-exclamation
+      info: fontawesome/solid/circle-info
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: deep purple
+      accent: amber
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: deep purple
+      accent: amber
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  font:
+    text: Inter
+    code: JetBrains Mono
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.expand
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - navigation.instant
+    - navigation.instant.progress
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+    - search.suggest
+    - search.highlight
+    - search.share
+    - toc.follow
+    - header.autohide
+
+extra:
+  generator: false
+
+extra_css:
+  - stylesheets/extra.css
+
+extra_javascript:
+  - javascripts/profiler-comparison-plots.js
+  - javascripts/flamegraph-embed.js
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - def_list
+  - footnotes
+  - tables
+  - toc:
+      permalink: "#"
+      toc_depth: 3
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.tabbed:
+      alternate_style: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - pymdownx.details
+  - pymdownx.mark
+  - pymdownx.keys
+  - pymdownx.smartsymbols
+  - pymdownx.snippets
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+
+plugins:
+  - search
+
+nav:
+  - Home: index.md
+  - Why Chronon: why-chronon.md
+  - Guide:
+    - guide/index.md
+    - Tutorial: guide/tutorial.md
+    - How-To Guides: guide/how-to.md
+    - Concepts: guide/concepts.md
+    - CLI Reference: guide/cli-reference.md
+  - Python API:
+    - python-api/index.md
+    - Tutorial: python-api/tutorial.md
+    - How-To Guides: python-api/how-to.md
+    - Concepts: python-api/concepts.md
+    - API Reference: python-api/reference.md
+    - Jupyter Integration: python-api/jupyter.md
+  - How Chronon Works:
+    - Overview: internals/index.md
+    - Attaching to the Target: internals/attaching.md
+    - Sampling Python: internals/sampling-python.md
+    - Blocking vs Non-blocking: internals/blocking-mode.md
+    - Native Stack Unwinding: internals/native-unwinding.md
+    - Modules and Symbols: internals/modules-and-symbols.md
+    - Hybrid Merging: internals/hybrid-merging.md
+    - Local Variable Inspection: internals/locals.md
+    - Profiling Fast: internals/profiling-fast.md
+    - Binary Profile Format: internals/binary-format.md
+    - Core Dump Analysis: internals/core-dumps.md
+    - Subprocess Tracking: internals/subprocess-tracking.md
