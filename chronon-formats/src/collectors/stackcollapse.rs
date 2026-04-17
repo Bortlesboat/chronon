@@ -58,6 +58,13 @@ impl StackCollapseCollector {
         self.opcode_labels = Some(labels);
         self
     }
+
+    /// Show full file paths instead of basenames.
+    #[must_use]
+    pub fn with_full_filenames(mut self, full_filenames: bool) -> Self {
+        self.stack_counts.set_full_filenames(full_filenames);
+        self
+    }
 }
 
 impl StackCollapseCollector {

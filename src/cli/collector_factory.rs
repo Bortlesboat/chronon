@@ -27,6 +27,7 @@ pub struct CollectorContext<'a> {
 pub struct ReplayOptions {
     pub filter_python_runtime: bool,
     pub gecko_skip_idle: bool,
+    pub full_filenames: bool,
 }
 
 pub(crate) struct OpcodeLabelPlan {
@@ -70,8 +71,9 @@ pub fn build_run_collector(
 
     match ctx.format {
         OutputFormat::Flamegraph => {
-            let mut c =
-                FlamegraphCollector::new(ctx.pid).with_filter_python_runtime(filter_runtime);
+            let mut c = FlamegraphCollector::new(ctx.pid)
+                .with_filter_python_runtime(filter_runtime)
+                .with_full_filenames(opts.full_filenames);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
@@ -96,6 +98,7 @@ pub fn build_run_collector(
                 ctx.sample_interval_us,
                 GeckoOptions {
                     skip_idle: opts.gecko_skip_idle,
+                    full_filenames: opts.full_filenames,
                 },
             )
             .map_err(|e| format!("Failed to create gecko collector: {e}"))?
@@ -112,7 +115,8 @@ pub fn build_run_collector(
                 ctx.sample_interval_us,
             )
             .map_err(|e| format!("Failed to create speedscope collector: {e}"))?
-            .with_filter_python_runtime(filter_runtime);
+            .with_filter_python_runtime(filter_runtime)
+            .with_full_filenames(opts.full_filenames);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
@@ -125,37 +129,23 @@ pub fn build_run_collector(
                 ctx.sample_interval_us,
             )
             .map_err(|e| format!("Failed to create chrometrace collector: {e}"))?
-            .with_filter_python_runtime(filter_runtime);
+            .with_filter_python_runtime(filter_runtime)
+            .with_full_filenames(opts.full_filenames);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
             Ok(Box::new(c))
         }
         OutputFormat::Stackcollapse => {
-            let mut c = StackCollapseCollector::new().with_filter_python_runtime(filter_runtime);
+            let mut c = StackCollapseCollector::new()
+                .with_filter_python_runtime(filter_runtime)
+                .with_full_filenames(opts.full_filenames);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
             Ok(Box::new(c))
         }
     }
-}
-
-pub fn build_replay_collector(
-    format: OutputFormat,
-    output: &str,
-    start_timestamp_us: u64,
-    sample_interval_us: u64,
-    opcode_labels: Option<OpcodeLabels>,
-) -> Result<Box<dyn Collector>, String> {
-    build_replay_collector_with_options(
-        format,
-        output,
-        start_timestamp_us,
-        sample_interval_us,
-        opcode_labels,
-        &ReplayOptions::default(),
-    )
 }
 
 pub fn build_replay_collector_with_options(
@@ -171,7 +161,8 @@ pub fn build_replay_collector_with_options(
     match format {
         OutputFormat::Flamegraph => {
             let mut c = FlamegraphCollector::new(REPLAY_PID)
-                .with_filter_python_runtime(options.filter_python_runtime);
+                .with_filter_python_runtime(options.filter_python_runtime)
+                .with_full_filenames(options.full_filenames);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
@@ -184,6 +175,7 @@ pub fn build_replay_collector_with_options(
                 sample_interval_us,
                 GeckoOptions {
                     skip_idle: options.gecko_skip_idle,
+                    full_filenames: options.full_filenames,
                 },
             )
             .map_err(|e| format!("Failed to create gecko collector: {e}"))?
@@ -196,7 +188,8 @@ pub fn build_replay_collector_with_options(
         OutputFormat::Speedscope => {
             let mut c = SpeedscopeCollector::new(output, start_timestamp_us, sample_interval_us)
                 .map_err(|e| format!("Failed to create speedscope collector: {e}"))?
-                .with_filter_python_runtime(options.filter_python_runtime);
+                .with_filter_python_runtime(options.filter_python_runtime)
+                .with_full_filenames(options.full_filenames);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
@@ -205,7 +198,8 @@ pub fn build_replay_collector_with_options(
         OutputFormat::Chrometrace => {
             let mut c = ChrometraceCollector::new(output, start_timestamp_us, sample_interval_us)
                 .map_err(|e| format!("Failed to create chrometrace collector: {e}"))?
-                .with_filter_python_runtime(options.filter_python_runtime);
+                .with_filter_python_runtime(options.filter_python_runtime)
+                .with_full_filenames(options.full_filenames);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }
@@ -213,7 +207,8 @@ pub fn build_replay_collector_with_options(
         }
         OutputFormat::Stackcollapse => {
             let mut c = StackCollapseCollector::new()
-                .with_filter_python_runtime(options.filter_python_runtime);
+                .with_filter_python_runtime(options.filter_python_runtime)
+                .with_full_filenames(options.full_filenames);
             if let Some(l) = opcode_labels {
                 c = c.with_opcode_names(l);
             }

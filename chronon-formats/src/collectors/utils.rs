@@ -11,12 +11,6 @@ pub const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
 #[inline]
 #[must_use]
-pub fn basename_start_index(path: &str) -> usize {
-    memchr::memrchr(b'/', path.as_bytes()).map_or(0, |i| i + 1)
-}
-
-#[inline]
-#[must_use]
 pub fn escape_json_string(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
     for c in s.chars() {
@@ -199,14 +193,6 @@ pub fn insert_process_name<S: std::hash::BuildHasher>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_basename_start_index() {
-        assert_eq!(basename_start_index("/usr/lib/python3.13/lib.so"), 20);
-        assert_eq!(basename_start_index("module.so"), 0);
-        assert_eq!(basename_start_index("/single/path.so"), 8);
-        assert_eq!(basename_start_index(""), 0);
-    }
 
     #[test]
     fn test_escape_json_string_basic() {

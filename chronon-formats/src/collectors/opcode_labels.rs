@@ -175,6 +175,8 @@ mod tests {
                 column: None,
                 function_start_line: None,
                 function_start_column: None,
+                module_basename_start: 0,
+                file_basename_start: 0,
                 offset: 0,
                 is_eval_frame: false,
                 should_ignore: false,

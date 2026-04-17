@@ -20,16 +20,18 @@ use chronon_unwind::types::{FrameInfo, FrameList, LocationInfo};
 
 use crate::cli::collector_factory;
 use crate::cli::output::{fatal_with, symbols, warn_with, CliDiagnostic};
-use crate::cli::ReplayOutputFormat;
+use crate::cli::{ReplayArgs, ReplayOutputFormat};
 
 const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
 
-pub fn run(
-    input: String,
-    format: Option<ReplayOutputFormat>,
-    output: Option<String>,
-    opcodes: bool,
-) {
+pub fn run(args: ReplayArgs) {
+    let ReplayArgs {
+        input,
+        format,
+        output,
+        opcodes,
+        full_filenames,
+    } = args;
     let format = format
         .unwrap_or(ReplayOutputFormat::Flamegraph)
         .as_output_format();
@@ -54,12 +56,17 @@ pub fn run(
         warn_with(CliDiagnostic::warning(message));
     }
 
-    let mut collector = match collector_factory::build_replay_collector(
+    let replay_options = collector_factory::ReplayOptions {
+        full_filenames,
+        ..Default::default()
+    };
+    let mut collector = match collector_factory::build_replay_collector_with_options(
         format,
         output,
         reader.start_timestamp(),
         reader.sample_interval(),
         opcode_plan.labels,
+        &replay_options,
     ) {
         Ok(collector) => collector,
         Err(err) => fatal_with(
@@ -393,26 +400,32 @@ fn sample_to_frame_list(frame_table: &[ReplayFrame], frame_indices: &[u32]) -> F
                 || HybridFrame::Python(FrameInfo::synthetic("<?>")),
                 |frame| match frame {
                     ReplayFrame::Python(frame) => HybridFrame::Python(frame),
-                    ReplayFrame::Native(frame) => HybridFrame::Native(NativeFrame {
-                        pc: 0,
-                        sp: 0,
-                        symbol: Some(NativeSymbol {
-                            name: frame.func_name,
-                            // The binary format merges file and module into a single
-                            // field, so we use it for both. The original distinction
-                            // is not preserved.
-                            module: frame.file_or_module.clone(),
-                            file: Some(frame.file_or_module),
-                            line: frame.line,
-                            column: frame.column,
-                            function_start_line: None,
-                            function_start_column: None,
-                            offset: 0,
-                            is_eval_frame: false,
-                            should_ignore: false,
-                        }),
-                        is_python_runtime: false,
-                    }),
+                    ReplayFrame::Native(frame) => {
+                        let basename_start =
+                            chronon_unwind::native::basename_start(&frame.file_or_module);
+                        HybridFrame::Native(NativeFrame {
+                            pc: 0,
+                            sp: 0,
+                            symbol: Some(NativeSymbol {
+                                name: frame.func_name,
+                                // The binary format merges file and module into a single
+                                // field, so we use it for both. The original distinction
+                                // is not preserved.
+                                module: frame.file_or_module.clone(),
+                                file: Some(frame.file_or_module),
+                                line: frame.line,
+                                column: frame.column,
+                                function_start_line: None,
+                                function_start_column: None,
+                                module_basename_start: basename_start,
+                                file_basename_start: basename_start,
+                                offset: 0,
+                                is_eval_frame: false,
+                                should_ignore: false,
+                            }),
+                            is_python_runtime: false,
+                        })
+                    }
                 },
             )
         })
@@ -650,6 +663,8 @@ mod tests {
                 column: Some(3),
                 function_start_line: None,
                 function_start_column: None,
+                module_basename_start: 0,
+                file_basename_start: 5,
                 offset: 0,
                 is_eval_frame: false,
                 should_ignore: false,
@@ -901,7 +916,10 @@ mod tests {
             &output_path,
             1_000_000,
             1_000,
-            GeckoOptions { skip_idle: true },
+            GeckoOptions {
+                skip_idle: true,
+                ..Default::default()
+            },
         )
         .expect("create gecko collector");
 

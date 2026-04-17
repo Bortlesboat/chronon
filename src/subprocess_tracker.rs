@@ -153,6 +153,8 @@ pub struct SubprocessConfig {
     pub gecko_skip_idle: bool,
     /// Suppress status/progress output in spawned child profilers.
     pub quiet: bool,
+    /// Show full file paths instead of basenames in output.
+    pub full_filenames: bool,
     /// Polling interval for subprocess discovery in milliseconds.
     pub poll_interval_ms: u64,
     /// Startup attach/probe timeout in milliseconds.
@@ -389,6 +391,9 @@ fn build_profiler_command(
     }
     if config.gecko_skip_idle {
         cmd.arg("--gecko-skip-idle");
+    }
+    if config.full_filenames {
+        cmd.arg("--full-filenames");
     }
     if config.quiet {
         cmd.arg("--quiet");
@@ -789,6 +794,7 @@ mod tests {
             binary_compression: false,
             gecko_skip_idle: false,
             quiet: false,
+            full_filenames: false,
             poll_interval_ms: 100,
             startup_timeout_ms: 500,
         };
@@ -812,6 +818,7 @@ mod tests {
             binary_compression: true,
             gecko_skip_idle: false,
             quiet: false,
+            full_filenames: false,
             poll_interval_ms: 100,
             startup_timeout_ms: 500,
         };
@@ -848,6 +855,7 @@ mod tests {
             binary_compression: false,
             gecko_skip_idle: false,
             quiet: true,
+            full_filenames: false,
             poll_interval_ms: 100,
             startup_timeout_ms: 500,
         };

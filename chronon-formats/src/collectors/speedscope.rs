@@ -24,6 +24,8 @@ struct SpeedscopeFrame {
     name: Rc<str>,
     file: Option<Rc<str>>,
     module: Option<Rc<str>>,
+    file_basename_start: u16,
+    module_basename_start: u16,
     line: Option<i32>,
     col: Option<i32>,
     offset: Option<u64>,
@@ -118,6 +120,7 @@ pub struct SpeedscopeCollector {
     sample_buf: Vec<u32>,
     filter_python_runtime: bool,
     opcode_labels: Option<Box<OpcodeLabels>>,
+    full_filenames: bool,
 }
 
 #[inline]
@@ -161,6 +164,7 @@ impl SpeedscopeCollector {
             sample_buf: Vec::with_capacity(64),
             filter_python_runtime: false,
             opcode_labels: None,
+            full_filenames: false,
         })
     }
 
@@ -175,6 +179,13 @@ impl SpeedscopeCollector {
     #[must_use]
     pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
         self.opcode_labels = Some(Box::new(labels));
+        self
+    }
+
+    /// Show full file paths instead of basenames.
+    #[must_use]
+    pub fn with_full_filenames(mut self, full_filenames: bool) -> Self {
+        self.full_filenames = full_filenames;
         self
     }
 
@@ -226,16 +237,18 @@ impl SpeedscopeCollector {
         // Frame count fits in u32
         let idx = self.frames.len() as u32;
 
-        let file = if frame.is_synthetic() {
-            None
+        let (file, file_basename_start) = if frame.is_synthetic() {
+            (None, 0)
         } else {
-            Some(Rc::from(&frame.file_name[frame.basename_start as usize..]))
+            (Some(frame.file_name.clone()), frame.basename_start)
         };
 
         self.frames.push(SpeedscopeFrame {
             name: frame.func_name.clone(),
             file,
             module: None,
+            file_basename_start,
+            module_basename_start: 0,
             line: Some(frame.location.lineno),
             col: if frame.location.column >= 0 {
                 Some(frame.location.column)
@@ -270,19 +283,19 @@ impl SpeedscopeCollector {
             // Frame count fits in u32
             let idx = self.frames.len() as u32;
 
-            let basename_start = super::utils::basename_start_index(&sym.module);
-            let module_basename = &sym.module[basename_start..];
-            let file = if let Some(ref file) = sym.file {
-                let file_basename_start = super::utils::basename_start_index(file);
-                Rc::from(&file[file_basename_start..])
+            let module = sym.module.clone();
+            let (file, file_basename_start) = if let Some(ref file) = sym.file {
+                (file.clone(), sym.file_basename_start)
             } else {
-                Rc::from(module_basename)
+                (Rc::clone(&module), sym.module_basename_start)
             };
 
             self.frames.push(SpeedscopeFrame {
                 name: sym.name.clone(),
                 file: Some(file),
-                module: Some(Rc::from(module_basename)),
+                module: Some(module),
+                file_basename_start,
+                module_basename_start: sym.module_basename_start,
                 // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX
                 line: sym.line.map(|l| l as i32),
                 col: sym.column.map(|c| c as i32),
@@ -307,6 +320,8 @@ impl SpeedscopeCollector {
                 name: Rc::from(name.as_str()),
                 file: None,
                 module: None,
+                file_basename_start: 0,
+                module_basename_start: 0,
                 line: None,
                 col: None,
                 offset: None,
@@ -376,7 +391,11 @@ impl SpeedscopeCollector {
         Ok(count)
     }
 
-    fn write_frames_json(frames: &[SpeedscopeFrame], writer: &mut impl Write) -> io::Result<()> {
+    fn write_frames_json(
+        frames: &[SpeedscopeFrame],
+        full_filenames: bool,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
         write!(writer, r#""shared":{{"frames":["#)?;
         for (i, frame) in frames.iter().enumerate() {
             if i > 0 {
@@ -386,13 +405,23 @@ impl SpeedscopeCollector {
             write_escaped_json(writer, &frame.name)?;
             write!(writer, r#"""#)?;
             if let Some(ref file) = frame.file {
+                let display = if full_filenames {
+                    file.as_ref()
+                } else {
+                    &file[frame.file_basename_start as usize..]
+                };
                 write!(writer, r#","file":""#)?;
-                write_escaped_json(writer, file)?;
+                write_escaped_json(writer, display)?;
                 write!(writer, r#"""#)?;
             }
             if let Some(ref module) = frame.module {
+                let display = if full_filenames {
+                    module.as_ref()
+                } else {
+                    &module[frame.module_basename_start as usize..]
+                };
                 write!(writer, r#","module":""#)?;
-                write_escaped_json(writer, module)?;
+                write_escaped_json(writer, display)?;
                 write!(writer, r#"""#)?;
             }
             if let Some(line) = frame.line {
@@ -479,6 +508,7 @@ impl SpeedscopeCollector {
     fn write_final_json(
         frames: &[SpeedscopeFrame],
         profiles: &FxHashMap<u128, ProfileData>,
+        full_filenames: bool,
         writer: &mut impl Write,
     ) -> io::Result<()> {
         write!(writer, r#"{{"exporter":"chronon","#)?;
@@ -490,7 +520,7 @@ impl SpeedscopeCollector {
         write!(writer, r#""activeProfileIndex":0,"#)?;
         Self::write_profiles_json(profiles, writer)?;
         write!(writer, ",")?;
-        Self::write_frames_json(frames, writer)?;
+        Self::write_frames_json(frames, full_filenames, writer)?;
         write!(writer, "}}")?;
 
         Ok(())
@@ -545,7 +575,12 @@ impl Collector for SpeedscopeCollector {
 
         let file = File::create(&tmp_path)?;
         let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
-        Self::write_final_json(&self.frames, &self.profiles, &mut writer)?;
+        Self::write_final_json(
+            &self.frames,
+            &self.profiles,
+            self.full_filenames,
+            &mut writer,
+        )?;
         writer.flush()?;
         drop(writer);
 
@@ -568,7 +603,12 @@ impl Collector for SpeedscopeCollector {
 
         let final_file = File::create(&final_path)?;
         let mut final_writer = BufWriter::with_capacity(IO_BUF_CAPACITY, final_file);
-        Self::write_final_json(&this.frames, &this.profiles, &mut final_writer)?;
+        Self::write_final_json(
+            &this.frames,
+            &this.profiles,
+            this.full_filenames,
+            &mut final_writer,
+        )?;
         final_writer.flush()?;
         drop(final_writer);
 

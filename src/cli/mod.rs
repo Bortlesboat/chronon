@@ -220,6 +220,10 @@ pub(crate) struct RunArgs {
     #[arg(long, help_heading = "Advanced")]
     gecko_skip_idle: bool,
 
+    /// Show full file paths instead of basenames in output
+    #[arg(long, help_heading = "Output")]
+    full_filenames: bool,
+
     /// Control channel for runtime commands (enable/disable/snapshot/stop).
     ///
     /// Accepts a path or transport spec:
@@ -311,6 +315,10 @@ pub(crate) struct ReplayArgs {
     /// Insert synthetic per-frame opcode frames into the replayed output
     #[arg(long)]
     opcodes: bool,
+
+    /// Show full file paths instead of basenames in output
+    #[arg(long)]
+    full_filenames: bool,
 }
 
 #[derive(Args)]
@@ -836,6 +844,7 @@ impl RunArgs {
                 capture,
                 binary_compression: self.binary_compression,
                 gecko_skip_idle: self.gecko_skip_idle,
+                full_filenames: self.full_filenames,
             },
             startup_timeout_ms: self.startup_timeout,
         };
@@ -866,12 +875,6 @@ impl DumpArgs {
             ),
         };
         (self.pid, self.core, self.lib_method, opts)
-    }
-}
-
-impl ReplayArgs {
-    pub(crate) fn into_parts(self) -> (String, Option<ReplayOutputFormat>, Option<String>, bool) {
-        (self.input, self.format, self.output, self.opcodes)
     }
 }
 

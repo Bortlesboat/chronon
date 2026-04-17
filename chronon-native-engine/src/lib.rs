@@ -132,7 +132,7 @@ pub use module_base::ModuleImageBase;
 pub use module_traits::{ModuleInfoRecord, ModuleSource};
 pub use symbols::{SymModule, SymbolizerWrapper, SymbolsRc};
 pub use types::{
-    NativeConfig, NativeFrame, NativeFramehopErrorKind, NativeStack, NativeSymbol,
+    basename_start, NativeConfig, NativeFrame, NativeFramehopErrorKind, NativeStack, NativeSymbol,
     NativeUnwindStopReason, NativeUnwinderStats, SourceLocation,
 };
 pub use unwinder_core::NativeUnwinderCore;

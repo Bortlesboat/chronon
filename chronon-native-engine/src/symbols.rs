@@ -570,6 +570,11 @@ fn build_native_symbol(
     is_python_runtime: bool,
 ) -> NativeSymbol {
     let name_str: Rc<str> = name.into();
+    let module_basename_start = crate::types::basename_start(module);
+    let file_basename_start = source
+        .file
+        .as_deref()
+        .map_or(0, crate::types::basename_start);
     NativeSymbol {
         is_eval_frame: is_eval_frame(&name_str),
         name: name_str,
@@ -579,6 +584,8 @@ fn build_native_symbol(
         function_start_line: source.function_start_line,
         function_start_column: source.function_start_column,
         module: Rc::clone(module),
+        module_basename_start,
+        file_basename_start,
         offset,
         should_ignore: is_python_runtime,
     }
@@ -883,6 +890,7 @@ impl SymbolizerWrapper {
             if let Some(sym_table) = self.symbol_tables.get(&path) {
                 if let Some(name) = sym_table.lookup(relative_addr) {
                     let is_eval = is_eval_frame(name);
+                    let module_basename_start = crate::types::basename_start(&module_rc);
                     symbols.push(NativeSymbol {
                         name: name.into(),
                         file: None,
@@ -891,6 +899,8 @@ impl SymbolizerWrapper {
                         function_start_line: None,
                         function_start_column: None,
                         module: Rc::clone(&module_rc),
+                        module_basename_start,
+                        file_basename_start: 0,
                         offset: relative_addr,
                         is_eval_frame: is_eval,
                         should_ignore: is_python_runtime,

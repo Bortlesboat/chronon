@@ -1463,6 +1463,7 @@ mod tests {
             capture: CaptureOptions::default(),
             binary_compression: false,
             gecko_skip_idle: false,
+            full_filenames: false,
         }
     }
 

@@ -10,10 +10,10 @@ pub mod hybrid;
 pub mod unwinder;
 
 pub use chronon_native_engine::{
-    is_python_module, path_to_name, CapturedWhileStopped, LiveNativeCapture, ModuleInfoRecord,
-    ModuleSource, NativeConfig, NativeFrame, NativeFramehopErrorKind, NativeStack, NativeSymbol,
-    NativeUnwindStopReason, NativeUnwinderStats, ReadyToUnwind, SourceLocation, SymModule,
-    SymbolizerWrapper, SymbolsRc,
+    basename_start, is_python_module, path_to_name, CapturedWhileStopped, LiveNativeCapture,
+    ModuleInfoRecord, ModuleSource, NativeConfig, NativeFrame, NativeFramehopErrorKind,
+    NativeStack, NativeSymbol, NativeUnwindStopReason, NativeUnwinderStats, ReadyToUnwind,
+    SourceLocation, SymModule, SymbolizerWrapper, SymbolsRc,
 };
 pub use hybrid::{HybridFrame, HybridStack};
 pub use unwinder::NativeUnwinder;

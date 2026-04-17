@@ -220,6 +220,7 @@ fn write_categories(writer: &mut impl Write) -> std::io::Result<()> {
 #[derive(Clone, Debug, Default)]
 pub struct GeckoOptions {
     pub skip_idle: bool,
+    pub full_filenames: bool,
 }
 
 /// Collector that writes Firefox Profiler JSON output.
@@ -811,7 +812,7 @@ impl GeckoCollector {
         symbol_key: PythonSymbolCacheKey,
     ) -> CachedPythonSymbolValue {
         let name_idx = self.strings.intern(&frame.func_name);
-        let file_idx = if frame.basename_start == 0 {
+        let file_idx = if self.options.full_filenames || frame.basename_start == 0 {
             self.strings.intern(&frame.file_name)
         } else {
             self.strings.intern_str(frame.basename())
@@ -848,14 +849,24 @@ impl GeckoCollector {
             address,
         ) = if let Some(ref sym) = frame.symbol {
             let name_idx = self.strings.intern_str(&sym.name);
-            let module_basename_start = super::utils::basename_start_index(&sym.module);
-            let module_basename = &sym.module[module_basename_start..];
-            let resource_idx = self.strings.intern_str(module_basename);
-            let file_idx = if let Some(ref file) = sym.file {
-                let source_basename_start = super::utils::basename_start_index(file);
-                self.strings.intern_str(&file[source_basename_start..])
+            let (resource_idx, file_idx) = if self.options.full_filenames {
+                let resource_idx = self.strings.intern_str(&sym.module);
+                let file_idx = if let Some(ref file) = sym.file {
+                    self.strings.intern_str(file)
+                } else {
+                    resource_idx
+                };
+                (resource_idx, file_idx)
             } else {
-                resource_idx
+                let module_basename = &sym.module[sym.module_basename_start as usize..];
+                let resource_idx = self.strings.intern_str(module_basename);
+                let file_idx = if let Some(ref file) = sym.file {
+                    self.strings
+                        .intern_str(&file[sym.file_basename_start as usize..])
+                } else {
+                    resource_idx
+                };
+                (resource_idx, file_idx)
             };
             // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX
             let line = sym.line.map(|l| l as i32);

@@ -434,6 +434,8 @@ mod tests {
                 function_start_line: Some(40),
                 function_start_column: Some(3),
                 module: "libnative.so".into(),
+                module_basename_start: 0,
+                file_basename_start: 4,
                 offset: 0x123,
                 is_eval_frame: false,
                 should_ignore: false,

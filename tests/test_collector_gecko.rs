@@ -550,7 +550,10 @@ mod gecko_collector {
             &output_path,
             1_000_000,
             1000,
-            GeckoOptions { skip_idle: true },
+            GeckoOptions {
+                skip_idle: true,
+                ..Default::default()
+            },
         )
         .expect("create gecko collector");
         let frames = vec![make_frame("idle_func", "test.py", 1)];

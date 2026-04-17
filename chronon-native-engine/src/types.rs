@@ -39,6 +39,16 @@ pub struct SourceLocation {
     pub function_start_column: Option<u32>,
 }
 
+/// Index of the basename within a path string, or 0 if no `/` is present.
+#[inline]
+#[must_use]
+pub fn basename_start(path: &str) -> u16 {
+    path.as_bytes()
+        .iter()
+        .rposition(|&b| b == b'/')
+        .map_or(0, |i| (i + 1) as u16)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeSymbol {
     pub name: Rc<str>,
@@ -48,6 +58,10 @@ pub struct NativeSymbol {
     pub function_start_line: Option<u32>,
     pub function_start_column: Option<u32>,
     pub module: Rc<str>,
+    /// Precomputed once during symbolization so writers can slice without
+    /// rescanning the path on every emitted frame.
+    pub module_basename_start: u16,
+    pub file_basename_start: u16,
     pub offset: u64,
     pub is_eval_frame: bool,
     pub should_ignore: bool,
@@ -62,6 +76,9 @@ impl NativeSymbol {
         is_eval_frame: bool,
         should_ignore: bool,
     ) -> Self {
+        let module = module.into();
+        let module_basename_start = basename_start(&module);
+        let file_basename_start = source.file.as_deref().map_or(0, basename_start);
         Self {
             name: name.into(),
             file: source.file,
@@ -69,7 +86,9 @@ impl NativeSymbol {
             column: source.column,
             function_start_line: source.function_start_line,
             function_start_column: source.function_start_column,
-            module: module.into(),
+            module,
+            module_basename_start,
+            file_basename_start,
             offset,
             is_eval_frame,
             should_ignore,

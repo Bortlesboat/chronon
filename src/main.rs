@@ -131,8 +131,7 @@ fn dispatch_command(command: Commands) {
             commands::dump::run(pid, core, &lib_method, &opts);
         }
         Commands::Replay(args) => {
-            let (input, format, output, opcodes) = args.into_parts();
-            commands::replay::run(input, format, output, opcodes);
+            commands::replay::run(args);
         }
         Commands::Benchmark(args) => {
             let (pid, duration, threads, opts) = args.into_parts();

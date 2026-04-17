@@ -12,9 +12,7 @@ use chronon_unwind::native::NativeFrame;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
-use super::utils::{
-    basename_start_index, process_thread_key, remove_file_quiet, write_escaped_json,
-};
+use super::utils::{process_thread_key, remove_file_quiet, write_escaped_json};
 use super::{Collector, OpcodeLabels, DEFAULT_SAMPLE_INTERVAL_US};
 
 const OUTPUT_BUF_CAPACITY: usize = 256 * 1024;
@@ -52,6 +50,8 @@ struct FrameMeta {
     name: Rc<str>,
     file: Option<Rc<str>>,
     module: Option<Rc<str>>,
+    file_basename_start: u16,
+    module_basename_start: u16,
     line: Option<i32>,
     col: Option<i32>,
     offset: Option<u64>,
@@ -98,6 +98,10 @@ impl FrameInterner {
             name: frame.func_name.clone(),
             file: Some(frame.file_name.clone()),
             module: None,
+            // Python frames in chrometrace emit the full file path regardless
+            // of --full-filenames; offset 0 makes the writer's slice a no-op.
+            file_basename_start: 0,
+            module_basename_start: 0,
             line: Some(frame.location.lineno),
             col: (frame.location.column >= 0).then_some(frame.location.column),
             offset: None,
@@ -123,26 +127,18 @@ impl FrameInterner {
             }
 
             let idx = u32::try_from(self.frames.len()).expect("frame interner overflow");
-            let module_basename_start = basename_start_index(&sym.module);
-            let module = if module_basename_start == 0 {
-                sym.module.clone()
+            let module = sym.module.clone();
+            let (file, file_basename_start) = if let Some(ref file) = sym.file {
+                (Some(file.clone()), sym.file_basename_start)
             } else {
-                Rc::from(&sym.module[module_basename_start..])
-            };
-            let file = if let Some(ref file) = sym.file {
-                let file_basename_start = basename_start_index(file);
-                Some(if file_basename_start == 0 {
-                    file.clone()
-                } else {
-                    Rc::from(&file[file_basename_start..])
-                })
-            } else {
-                Some(Rc::clone(&module))
+                (Some(Rc::clone(&module)), sym.module_basename_start)
             };
             self.frames.push(FrameMeta {
                 name: sym.name.clone(),
                 file,
                 module: Some(module),
+                file_basename_start,
+                module_basename_start: sym.module_basename_start,
                 line: sym.line.map(|line| line as i32),
                 col: sym.column.map(|col| col as i32),
                 offset: Some(sym.offset),
@@ -161,6 +157,8 @@ impl FrameInterner {
                 name: Rc::from(format!("<0x{:x}>", frame.pc)),
                 file: None,
                 module: None,
+                file_basename_start: 0,
+                module_basename_start: 0,
                 line: None,
                 col: None,
                 offset: None,
@@ -181,6 +179,8 @@ impl FrameInterner {
                 name: Rc::from("<HAS GIL>"),
                 file: None,
                 module: None,
+                file_basename_start: 0,
+                module_basename_start: 0,
                 line: None,
                 col: None,
                 offset: None,
@@ -197,6 +197,8 @@ impl FrameInterner {
                 name: Rc::from("<WAITING FOR GIL>"),
                 file: None,
                 module: None,
+                file_basename_start: 0,
+                module_basename_start: 0,
                 line: None,
                 col: None,
                 offset: None,
@@ -242,6 +244,7 @@ struct TraceWriter {
     wrote_event: bool,
     next_flow_id: u64,
     seen_processes: FxHashSet<i32>,
+    full_filenames: bool,
 }
 
 impl TraceWriter {
@@ -251,6 +254,7 @@ impl TraceWriter {
             wrote_event: false,
             next_flow_id: 1,
             seen_processes: FxHashSet::default(),
+            full_filenames: false,
         }
     }
 
@@ -361,8 +365,13 @@ impl TraceWriter {
         let mut wrote_arg = false;
 
         if let Some(file) = &frame.file {
+            let display = if self.full_filenames {
+                file.as_ref()
+            } else {
+                &file[frame.file_basename_start as usize..]
+            };
             write!(self.writer, r#""file":""#)?;
-            write_escaped_json(&mut self.writer, file)?;
+            write_escaped_json(&mut self.writer, display)?;
             write!(self.writer, r#"""#)?;
             wrote_arg = true;
         }
@@ -387,8 +396,13 @@ impl TraceWriter {
             if wrote_arg {
                 self.writer.write_all(b",")?;
             }
+            let display = if self.full_filenames {
+                module.as_ref()
+            } else {
+                &module[frame.module_basename_start as usize..]
+            };
             write!(self.writer, r#""module":""#)?;
-            write_escaped_json(&mut self.writer, module)?;
+            write_escaped_json(&mut self.writer, display)?;
             write!(self.writer, r#"""#)?;
             wrote_arg = true;
         }
@@ -536,6 +550,13 @@ impl ChrometraceCollector {
     #[must_use]
     pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
         self.opcode_labels = Some(labels);
+        self
+    }
+
+    /// Show full file paths instead of basenames.
+    #[must_use]
+    pub fn with_full_filenames(mut self, full_filenames: bool) -> Self {
+        self.trace.full_filenames = full_filenames;
         self
     }
 }

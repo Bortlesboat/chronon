@@ -68,6 +68,7 @@ pub fn make_hybrid_native_frame_with_symbol(
     line: Option<u32>,
     pc: u64,
 ) -> HybridFrame {
+    let module_basename_start = chronon_unwind::native::basename_start(module);
     HybridFrame::Native(NativeFrame {
         pc,
         sp: 0,
@@ -79,6 +80,8 @@ pub fn make_hybrid_native_frame_with_symbol(
             column: None,
             function_start_line: None,
             function_start_column: None,
+            module_basename_start,
+            file_basename_start: 0,
             offset: 0,
             is_eval_frame: false,
             should_ignore: false,
@@ -102,6 +105,10 @@ pub struct NativeFrameDetails<'a> {
 
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
 pub fn make_hybrid_native_frame_with_details(details: NativeFrameDetails<'_>) -> HybridFrame {
+    let module_basename_start = chronon_unwind::native::basename_start(details.module);
+    let file_basename_start = details
+        .file
+        .map_or(0, chronon_unwind::native::basename_start);
     HybridFrame::Native(NativeFrame {
         pc: details.pc,
         sp: 0,
@@ -113,6 +120,8 @@ pub fn make_hybrid_native_frame_with_details(details: NativeFrameDetails<'_>) ->
             column: details.column,
             function_start_line: details.function_start_line,
             function_start_column: details.function_start_column,
+            module_basename_start,
+            file_basename_start,
             offset: details.offset,
             is_eval_frame: false,
             should_ignore: false,

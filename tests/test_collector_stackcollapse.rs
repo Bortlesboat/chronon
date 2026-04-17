@@ -408,4 +408,66 @@ mod stackcollapse_collector {
             assert_eq!(*count, 10, "Each stack should have 10 samples");
         }
     }
+
+    #[test]
+    fn test_stackcollapse_default_uses_basenames() {
+        // GIVEN -- frames with directory paths
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = StackCollapseCollector::new();
+        let frames = vec![make_frame("handler", "/usr/src/app/server.py", 42)];
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN -- output should contain only the basename
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(
+            content.contains("server.py"),
+            "Should contain basename: {content}"
+        );
+        assert!(
+            !content.contains("/usr/src/app/"),
+            "Should NOT contain directory path: {content}"
+        );
+    }
+
+    #[test]
+    fn test_stackcollapse_full_filenames() {
+        // GIVEN -- same paths, but with full_filenames enabled
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = StackCollapseCollector::new().with_full_filenames(true);
+        let frames = vec![make_frame("handler", "/usr/src/app/server.py", 42)];
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN -- output should contain the full path
+        let content = std::fs::read_to_string(&output_path).expect("Failed to read");
+        assert!(
+            content.contains("/usr/src/app/server.py"),
+            "Should contain full path: {content}"
+        );
+    }
 }

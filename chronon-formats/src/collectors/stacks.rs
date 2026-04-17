@@ -89,6 +89,7 @@ pub(crate) struct PointerHashedCounts {
     stacks: FxHashMap<u64, (Vec<FrameData>, u64)>,
     hash_buf: u64,
     frame_buf: Vec<FrameData>,
+    full_filenames: bool,
 }
 
 impl PointerHashedCounts {
@@ -97,7 +98,12 @@ impl PointerHashedCounts {
             stacks: FxHashMap::with_capacity_and_hasher(4096, FxBuildHasher),
             hash_buf: 0,
             frame_buf: Vec::with_capacity(FRAME_BUF_CAPACITY),
+            full_filenames: false,
         }
+    }
+
+    pub(crate) fn set_full_filenames(&mut self, full_filenames: bool) {
+        self.full_filenames = full_filenames;
     }
 
     #[inline]
@@ -134,7 +140,11 @@ impl PointerHashedCounts {
         self.frame_buf.push(FrameData::Python {
             func_name: f.func_name.clone(),
             file_name: f.file_name.clone(),
-            basename_start: f.basename_start,
+            basename_start: if self.full_filenames {
+                0
+            } else {
+                f.basename_start
+            },
             lineno: f.location.lineno,
             is_synthetic: f.is_synthetic(),
         });
@@ -143,7 +153,11 @@ impl PointerHashedCounts {
     #[inline]
     fn push_native_frame(&mut self, nf: &NativeFrame) {
         if let Some(ref sym) = nf.symbol {
-            let basename_start = super::utils::basename_start_index(&sym.module) as u16;
+            let basename_start = if self.full_filenames {
+                0
+            } else {
+                sym.module_basename_start
+            };
             self.frame_buf.push(FrameData::Native {
                 func_name: sym.name.clone(),
                 module: sym.module.clone(),

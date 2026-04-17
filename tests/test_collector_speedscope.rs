@@ -519,4 +519,74 @@ mod speedscope_collector {
         assert_eq!(frame["module"].as_str(), Some("libnative.so"));
         assert_eq!(frame["offset"].as_u64(), Some(0x123));
     }
+
+    #[test]
+    fn test_speedscope_default_uses_basenames() {
+        // GIVEN -- frames with directory paths
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+        let frames = vec![make_frame("handler", "/usr/src/app/server.py", 42)];
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN -- frame file should be basename only
+        let json = read_json_file(&output_path);
+        let frames = json["shared"]["frames"].as_array().expect("frames array");
+        let frame = frames
+            .iter()
+            .find(|f| f["name"].as_str() == Some("handler"))
+            .expect("handler frame");
+        assert_eq!(
+            frame["file"].as_str(),
+            Some("server.py"),
+            "Default should strip to basename"
+        );
+    }
+
+    #[test]
+    fn test_speedscope_full_filenames() {
+        // GIVEN -- same paths, but with full_filenames enabled
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path).with_full_filenames(true);
+        let frames = vec![make_frame("handler", "/usr/src/app/server.py", 42)];
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN -- frame file should be the full path
+        let json = read_json_file(&output_path);
+        let frames = json["shared"]["frames"].as_array().expect("frames array");
+        let frame = frames
+            .iter()
+            .find(|f| f["name"].as_str() == Some("handler"))
+            .expect("handler frame");
+        assert_eq!(
+            frame["file"].as_str(),
+            Some("/usr/src/app/server.py"),
+            "full_filenames should preserve full path"
+        );
+    }
 }

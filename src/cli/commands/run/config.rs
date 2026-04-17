@@ -17,6 +17,8 @@ pub struct RunOptions {
     pub binary_compression: bool,
     /// Skip idle threads in Gecko output.
     pub gecko_skip_idle: bool,
+    /// Show full file paths instead of basenames in output.
+    pub full_filenames: bool,
 }
 
 /// Full configuration for a profiling run, combining output settings with runtime options.
@@ -272,6 +274,7 @@ mod tests {
             capture: CaptureOptions::default(),
             binary_compression: false,
             gecko_skip_idle: false,
+            full_filenames: false,
         }
     }
 
