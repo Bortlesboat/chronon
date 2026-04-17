@@ -193,6 +193,11 @@ impl PointerHashedCounts {
         for frame_ref in frames {
             match frame_ref {
                 FrameRef::Python(pf) => {
+                    // Always skip frozen importlib frames — they create
+                    // noisy towers in flamegraphs and are never useful.
+                    if pf.file_name.starts_with("<frozen importlib") {
+                        continue;
+                    }
                     self.hash_python_frame(pf);
                     seen_visible = true;
                 }
@@ -219,7 +224,12 @@ impl PointerHashedCounts {
         self.frame_buf.clear();
         for frame_ref in frames {
             match frame_ref {
-                FrameRef::Python(pf) => self.push_python_frame(pf),
+                FrameRef::Python(pf) => {
+                    if pf.file_name.starts_with("<frozen importlib") {
+                        continue;
+                    }
+                    self.push_python_frame(pf);
+                }
                 FrameRef::Native(nf) => {
                     if filter_python_runtime
                         && matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore)
