@@ -116,7 +116,7 @@ nav:
     - Jupyter Integration: python-api/jupyter.md
   - How Chronon Works:
     - Overview: internals/index.md
-    - Attaching to the Target: internals/attaching.md
+    - Process Lifecycle: internals/process-lifecycle.md
     - Sampling Python: internals/sampling-python.md
     - Blocking vs Non-blocking: internals/blocking-mode.md
     - Native Stack Unwinding: internals/native-unwinding.md

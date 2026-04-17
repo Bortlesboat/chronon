@@ -299,7 +299,7 @@ match becomes the Python binary path used for the next step.
 `_PyRuntime` is CPython's master control block, the single structure
 from which all interpreter state, thread state, and frame data is
 reachable. Finding it is the critical step that unlocks everything else.
-The [Attaching to the Target](attaching.md) page describes how this
+The [Process Lifecycle](process-lifecycle.md#finding-pyruntime) page describes how this
 works for live processes. In a core file, the conceptual approach is the
 same but the mechanics differ.
 

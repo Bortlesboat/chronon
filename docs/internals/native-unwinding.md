@@ -26,7 +26,7 @@ binaries and function names) and [Hybrid Merging](hybrid-merging.md)
 !!! note "Scope"
     This page covers the `--native` and `--native-only` modes on Linux and
     macOS. The default Python-only mode is documented in
-    [Attaching to the Target](attaching.md).
+    [Process Lifecycle](process-lifecycle.md#finding-pyruntime).
 
 ---
 
@@ -51,7 +51,7 @@ File "app.py", line 5, in <module>
 ```
 
 Chronon's default mode reads this linked list directly from the target's
-memory (see [Attaching to the Target](attaching.md)). It doesn't need to
+memory (see [Process Lifecycle](process-lifecycle.md#finding-pyruntime)). It doesn't need to
 stop the process or interact with it in any special way; it just reads
 memory.
 
@@ -221,7 +221,7 @@ DWARF, which we'll cover shortly.
 ## Why we must stop the target
 
 In Python-only mode, Chronon reads memory from the target without stopping
-it (see [Reading another process's memory](attaching.md#reading-another-processs-memory)).
+it (see [Reading another process's memory](process-lifecycle.md#reading-another-processs-memory)).
 This works because the Python call stack is stored in heap-allocated structs
 that the profiler can read with `process_vm_readv` while the target keeps
 running.

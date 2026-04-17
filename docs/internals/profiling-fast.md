@@ -456,7 +456,7 @@ turnover.
 ## See also
 
 - [Sampling Python](sampling-python.md)
-- [Attaching to the Target](attaching.md)
+- [Process Lifecycle](process-lifecycle.md)
 - [Binary Profile Format](binary-format.md)
 - [Guide: Profiling Modes](../guide/concepts.md#profiling-modes-and-thread-state)
 - [Guide: CLI Reference](../guide/cli-reference.md)

@@ -170,7 +170,7 @@ mode omits to save overhead.
 
 Each page below dives into one part of the architecture:
 
-- **[Attaching to the Target](attaching.md)** -- Finding `_PyRuntime`, reading debug offsets, cross-process memory reads.
+- **[Process Lifecycle](process-lifecycle.md)** -- Startup tracing, Python runtime discovery, and process-exit monitoring across the profiler's lifetime.
 - **[Sampling Python](sampling-python.md)** -- The sampling loop, thread discovery, frame walking, line number resolution, and error handling.
 - **[Blocking vs Non-blocking](blocking-mode.md)** -- Torn stacks, suspension mechanics, tradeoffs, and how `--blocking` relates to `--native`.
 - **[Native Stack Unwinding](native-unwinding.md)** -- Stopping the target, reading registers and stack memory, DWARF and frame pointer unwinding.

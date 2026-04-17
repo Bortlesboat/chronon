@@ -1,6 +1,6 @@
 # Sampling Python
 
-Once Chronon has [attached to the target](attaching.md) and located
+Once Chronon has [attached to the target](process-lifecycle.md#finding-pyruntime) and located
 CPython's runtime structures, it enters the sampling phase: a tight loop
 that repeatedly reads the target's call stacks and records what it finds.
 
@@ -51,7 +51,7 @@ of this page is about that.
 ## Finding threads and reading their state
 
 Each sample begins at the `InterpreterState` that Chronon located during
-[attach](attaching.md). But a Python process can have more than one
+[attach](process-lifecycle.md#finding-pyruntime). But a Python process can have more than one
 interpreter. The sub-interpreters feature (used by some embedding
 scenarios and by free-threaded Python) creates multiple independent
 interpreter instances, each with its own set of threads and its own GIL.
