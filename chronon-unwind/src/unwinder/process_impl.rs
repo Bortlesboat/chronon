@@ -125,6 +125,7 @@ fn should_include_thread_by_mode(
 /// This provides a clean abstraction over the raw memory layout.
 #[derive(Debug)]
 struct ParsedInterpreterState {
+    interp_addr: InterpreterStateAddr,
     interpreter_id: i64,
     gc_frame: FrameAddr,
     gc_collecting: bool,
@@ -137,7 +138,12 @@ struct ParsedInterpreterState {
 impl ParsedInterpreterState {
     /// Parse interpreter state from a memory buffer.
     // CPython offset values fit in usize on 64-bit platforms
-    fn from_buffer(buffer: &[u8], offsets: &PyDebugOffsets, gc_enabled: bool) -> Self {
+    fn from_buffer(
+        interp_addr: InterpreterStateAddr,
+        buffer: &[u8],
+        offsets: &PyDebugOffsets,
+        gc_enabled: bool,
+    ) -> Self {
         let gc_frame = if gc_enabled && offsets.gc.frame != 0 {
             let offset = offsets.interpreter_state.gc as usize + offsets.gc.frame as usize;
             FrameAddr::new(get_member_address(buffer, offset).as_usize())
@@ -182,6 +188,7 @@ impl ParsedInterpreterState {
         );
 
         Self {
+            interp_addr,
             interpreter_id,
             gc_frame,
             gc_collecting,
@@ -221,6 +228,7 @@ impl ParsedInterpreterState {
             gil_holder_tstate: self.gil_holder_tstate,
             gc_frame: self.gc_frame,
             gc_collecting: self.gc_collecting,
+            interp_addr: self.interp_addr,
         }
     }
 }
@@ -412,6 +420,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ) -> Result<(Option<InterpreterResult>, InterpreterStateAddr, bool)> {
         let buffer = self.read_interpreter_buffer(interp_addr)?;
         let parsed = ParsedInterpreterState::from_buffer(
+            interp_addr,
             &buffer,
             &self.debug_offsets,
             self.python_config.gc,
@@ -1134,6 +1143,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         while !current_interpreter.is_null() {
             let buffer = self.read_interpreter_buffer(current_interpreter)?;
             let parsed = ParsedInterpreterState::from_buffer(
+                current_interpreter,
                 &buffer,
                 &self.debug_offsets,
                 self.python_config.gc,

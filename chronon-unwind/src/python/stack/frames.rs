@@ -927,16 +927,27 @@ pub fn clear_last_profiled_frames<
                 ));
             }
 
-            let lpf_addr = tstate_addr.as_remote()
-                + unwinder.debug_offsets.thread_state.last_profiled_frame as usize;
-            let _ = unwinder.handle.write_memory(lpf_addr, &zero.to_ne_bytes());
-
             let next_raw = unwinder
                 .handle
                 .read_ptr(
                     tstate_addr.as_remote() + unwinder.debug_offsets.thread_state.next as usize,
                 )
                 .unwrap_or(RemoteAddress::NULL);
+
+            let interp_back = unwinder
+                .handle
+                .read_ptr(
+                    tstate_addr.as_remote() + unwinder.debug_offsets.thread_state.interp as usize,
+                )
+                .unwrap_or(RemoteAddress::NULL);
+            let interp_matches = interp_back == current_interp.as_remote();
+
+            if interp_matches {
+                let lpf_addr = tstate_addr.as_remote()
+                    + unwinder.debug_offsets.thread_state.last_profiled_frame as usize;
+                let _ = unwinder.handle.write_memory(lpf_addr, &zero.to_ne_bytes());
+            }
+
             tstate_addr = ThreadStateAddr::new(next_raw.as_usize());
         }
 

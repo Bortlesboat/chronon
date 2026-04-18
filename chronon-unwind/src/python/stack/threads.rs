@@ -84,6 +84,10 @@ pub struct ThreadSampleContext {
     pub gil_holder_tstate: ThreadStateAddr,
     pub gc_frame: FrameAddr,
     pub gc_collecting: bool,
+    /// Expected interpreter owning this tstate. Used to validate tstate->interp
+    /// before writing last_profiled_frame; a freed tstate's interp back-pointer
+    /// will not match.
+    pub interp_addr: InterpreterStateAddr,
 }
 
 /// Returns: (`interpreter_state`, tstate) where tstate is NULL if `all_threads` is true
@@ -379,6 +383,17 @@ fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
     status
 }
 
+/// Per-thread inputs for `collect_frames_for_thread`.
+struct CollectFramesContext {
+    current_tstate: ThreadStateAddr,
+    frame_addr: FrameAddr,
+    base_frame_addr: FrameAddr,
+    gc_frame: FrameAddr,
+    last_profiled_frame: FrameAddr,
+    tid: isize,
+    interp_matches: bool,
+}
+
 /// Collect frames for a thread, handling cache/uncached branching and error recovery.
 ///
 /// Shared by `unwind_stack_for_thread` and `unwind_frames_only` to avoid
@@ -390,13 +405,18 @@ fn collect_frames_for_thread<
     N: NativeState,
 >(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
-    current_tstate: ThreadStateAddr,
-    frame_addr: FrameAddr,
-    base_frame_addr: FrameAddr,
-    gc_frame: FrameAddr,
-    last_profiled_frame: FrameAddr,
-    tid: isize,
+    ctx: CollectFramesContext,
 ) -> Result<(crate::types::FrameList, Option<String>)> {
+    let CollectFramesContext {
+        current_tstate,
+        frame_addr,
+        base_frame_addr,
+        gc_frame,
+        last_profiled_frame,
+        tid,
+        interp_matches,
+    } = ctx;
+
     let mut chunks: StackChunkList = Vec::new();
 
     if !unwinder.is_frame_cache_enabled() {
@@ -426,13 +446,16 @@ fn collect_frames_for_thread<
                 let lpf_addr = current_tstate.as_remote()
                     + unwinder.debug_offsets.thread_state.last_profiled_frame as usize;
                 let zero: usize = 0;
-                if let Err(write_err) = unwinder.handle.write_memory(lpf_addr, &zero.to_ne_bytes())
-                {
-                    tracing::warn!(
-                        tid,
-                        error = %write_err,
-                        "failed to reset last_profiled_frame after frame walk error; frame cache may be stale"
-                    );
+                if interp_matches {
+                    if let Err(write_err) =
+                        unwinder.handle.write_memory(lpf_addr, &zero.to_ne_bytes())
+                    {
+                        tracing::warn!(
+                            tid,
+                            error = %write_err,
+                            "failed to reset last_profiled_frame after frame walk error; frame cache may be stale"
+                        );
+                    }
                 }
                 chunks.clear();
                 return Err(e.with_context(format!(
@@ -460,15 +483,17 @@ fn collect_frames_for_thread<
         // CPython offset values fit in usize on 64-bit platforms
         let lpf_addr = current_tstate.as_remote()
             + unwinder.debug_offsets.thread_state.last_profiled_frame as usize;
-        if let Err(write_err) = unwinder
-            .handle
-            .write_memory(lpf_addr, &frame_addr.as_usize().to_ne_bytes())
-        {
-            tracing::warn!(
-                tid,
-                error = %write_err,
-                "failed to update last_profiled_frame; frame cache may be stale on next sample"
-            );
+        if interp_matches {
+            if let Err(write_err) = unwinder
+                .handle
+                .write_memory(lpf_addr, &frame_addr.as_usize().to_ne_bytes())
+            {
+                tracing::warn!(
+                    tid,
+                    error = %write_err,
+                    "failed to update last_profiled_frame; frame cache may be stale on next sample"
+                );
+            }
         }
     }
 
@@ -520,6 +545,7 @@ pub fn unwind_stack_for_thread<
 
     let tid = ts.native_thread_id();
     let next_tstate = ts.next();
+    let interp_matches = ts.interp() == ctx.interp_addr;
 
     debug_log!("Thread ID", "unwind_stack_for_thread: tid = {}", tid);
 
@@ -584,12 +610,15 @@ pub fn unwind_stack_for_thread<
 
     let (frame_list, incomplete_reason) = collect_frames_for_thread(
         unwinder,
-        current_tstate,
-        frame_addr,
-        base_frame_addr,
-        gc_frame,
-        last_profiled_frame,
-        tid,
+        CollectFramesContext {
+            current_tstate,
+            frame_addr,
+            base_frame_addr,
+            gc_frame,
+            last_profiled_frame,
+            tid,
+            interp_matches,
+        },
     )?;
 
     let expected_python_frames = frame_list.iter().filter(|f| !f.is_synthetic()).count();
@@ -653,6 +682,7 @@ pub fn unwind_frames_only<
         })?;
     let tid = ts.native_thread_id();
     let next_tstate = ts.next();
+    let interp_matches = ts.interp() == ctx.interp_addr;
 
     // Per-thread gc_frame (3.12 fork) takes priority over per-interpreter gc_frame
     let per_thread_gc_frame = ts.gc_frame();
@@ -690,12 +720,15 @@ pub fn unwind_frames_only<
 
     let (frame_list, _) = collect_frames_for_thread(
         unwinder,
-        current_tstate,
-        frame_addr,
-        base_frame_addr,
-        gc_frame,
-        last_profiled_frame,
-        tid,
+        CollectFramesContext {
+            current_tstate,
+            frame_addr,
+            base_frame_addr,
+            gc_frame,
+            last_profiled_frame,
+            tid,
+            interp_matches,
+        },
     )?;
 
     // thread ID from kernel API uses signed type for unsigned value
