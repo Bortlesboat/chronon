@@ -126,11 +126,9 @@ pub(super) fn run_profiling_loop(
             .as_micros(),
     )
     .unwrap_or(u64::MAX);
-    let sample_interval_us = if session.target_rate > 0 {
-        MICROS_PER_SECOND / session.target_rate
-    } else {
-        0
-    };
+    let sample_interval_us = MICROS_PER_SECOND
+        .checked_div(session.target_rate)
+        .unwrap_or(0);
     let python_version = unwinder.python_version().into();
     let opcode_plan = collector_factory::plan_opcode_labels(
         session.config.format,

@@ -242,13 +242,9 @@ pub(super) fn parse_rate(rate_str: &str) -> Result<u64, String> {
 
 /// Calculate the sample interval from the target rate.
 pub(super) fn calculate_sample_interval(target_rate: u64) -> Option<Duration> {
-    if target_rate > 0 {
-        Some(Duration::from_nanos(
-            (NANOS_PER_SECOND / target_rate).max(1),
-        ))
-    } else {
-        None
-    }
+    NANOS_PER_SECOND
+        .checked_div(target_rate)
+        .map(|nanos| Duration::from_nanos(nanos.max(1)))
 }
 
 /// Format rate with appropriate unit (Hz, kHz, MHz)

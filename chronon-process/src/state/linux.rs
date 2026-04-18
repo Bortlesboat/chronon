@@ -3,19 +3,27 @@
 //! All functions read from procfs and never require ptrace attachment.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+use lru::LruCache;
 
 use crate::{LinuxProcess, NativeThreadId, ProcessImageIdentity, ProcessMemory, RemoteAddress};
 
 use super::{CpuState, ProcessExitState};
 
+// Cap on open `/proc/<pid>/task/<tid>/stat` file handles per sampling thread.
+// Eviction drops the `File`, closing its fd, which keeps chronon under the
+// per-process FD limit when the target churns through many short-lived threads.
+const THREAD_STAT_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(128).unwrap();
+
 thread_local! {
-    static THREAD_STAT_FILES: RefCell<HashMap<(i32, u64), File>> = RefCell::new(HashMap::new());
+    static THREAD_STAT_FILES: RefCell<LruCache<(i32, u64), File>> =
+        RefCell::new(LruCache::new(THREAD_STAT_CACHE_CAPACITY));
 }
 
 pub(super) struct ProcessExitWatcher {
@@ -165,29 +173,26 @@ pub(super) fn thread_cpu_state(pid: i32, tid: NativeThreadId) -> CpuState {
     let key = (pid, tid.as_u64());
     THREAD_STAT_FILES.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let file = match cache.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let stat_path = format!("/proc/{pid}/task/{}/stat", tid.as_u64());
-                let Ok(file) = File::open(&stat_path) else {
-                    return CpuState::Unknown;
-                };
-                entry.insert(file)
-            }
+        let file = match cache.try_get_or_insert_mut(key, || {
+            let stat_path = format!("/proc/{pid}/task/{}/stat", tid.as_u64());
+            File::open(&stat_path)
+        }) {
+            Ok(file) => file,
+            Err(_) => return CpuState::Unknown,
         };
 
         if file.seek(SeekFrom::Start(0)).is_err() {
-            cache.remove(&key);
+            cache.pop(&key);
             return CpuState::Unknown;
         }
 
         let mut buffer = [0u8; 2048];
         let Ok(bytes_read) = file.read(&mut buffer[..2047]) else {
-            cache.remove(&key);
+            cache.pop(&key);
             return CpuState::Unknown;
         };
         if bytes_read == 0 {
-            cache.remove(&key);
+            cache.pop(&key);
             return CpuState::Unknown;
         }
 

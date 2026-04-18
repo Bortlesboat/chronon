@@ -37,7 +37,7 @@ pub fn read_frame_locals<P: ProcessMemory>(
 
     let limits = RenderLimits::default();
 
-    for (idx, (name, addr)) in names.into_iter().zip(slots.into_iter()).enumerate() {
+    for (idx, (name, addr)) in names.into_iter().zip(slots).enumerate() {
         if addr.is_null() {
             continue;
         }
