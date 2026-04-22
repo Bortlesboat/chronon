@@ -94,7 +94,7 @@ Chronon launches the script, attaches to it, and begins sampling:
 ● Attaching to process 97543...
 ● Profiling (Ctrl-C to stop)...
 
-● Collected 7,010 samples (65 failed samples) in 1.5s
+● Collected 7,010 samples in 1.5s
 ● Writing to profile.97543.svg...
 ● profile.97543.svg written successfully!
 ```
@@ -102,9 +102,11 @@ Chronon launches the script, attaches to it, and begins sampling:
 The output tells you:
 
 - **7,010 samples** were captured: snapshots of the call stack.
-- **65 failed samples** were discarded (use `--show-stats` when you need a
-  detailed error breakdown).
 - The result is an SVG flamegraph.
+
+Pass `--show-stats` for a richer end-of-run line that also reports total
+sample attempts, the failed-sample count, and the failure percentage,
+plus a per-error-kind breakdown.
 
 
 ## Reading the flamegraph
@@ -206,8 +208,9 @@ The status badges tell you what each thread is doing:
 |-------|---------|
 | **GIL** | Thread holds the global interpreter lock |
 | **CPU** | Thread is executing on a CPU core |
-| **IDLE** | Thread is sleeping or waiting for I/O |
+| **WAIT** | Thread is waiting to acquire the GIL |
 | **ERR** | Thread has an active exception |
+| **IDLE** | None of the above (sleeping, waiting on I/O, etc.) |
 
 `dump` is the fastest way to diagnose a stuck or slow process. No output
 files, no waiting, just an instant backtrace.

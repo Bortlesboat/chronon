@@ -218,8 +218,8 @@ for line, time_us in cumulative.most_common(10):
     the leaf frame). Use cumulative time to find the *responsible*
     functions. Use self time to find the *expensive* lines.
 
-    For a deeper explanation, see [Concepts: Cumulative vs self
-    time](concepts.md#cumulative-vs-self-time).
+    For a deeper explanation, see [Concepts: Cumulative time vs self
+    time](concepts.md#cumulative-time-vs-self-time).
 
 ### Custom aggregations
 

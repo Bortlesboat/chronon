@@ -239,7 +239,7 @@ The header is always exactly 64 bytes, using little-endian byte order:
  Offset   Size   Type      Description
 +--------+------+---------+----------------------------------------+
 |    0   |  4   | uint32  | Magic number (0x54414348 = "TACH")     |
-|    4   |  4   | uint32  | Format version (currently 2)           |
+|    4   |  4   | uint32  | Format version (currently 3)           |
 |    8   |  4   | bytes   | Python version (major, minor, micro,   |
 |        |      |         | reserved)                              |
 |   12   |  8   | uint64  | Start timestamp (microseconds)         |
@@ -261,8 +261,13 @@ value appears as `0x48434154` instead of `0x54414348`, and the reader
 uses this to detect cross-endian files and automatically byte-swap all
 multi-byte integer fields during parsing.
 
-The **format version** is currently 2. Version 2 added the opcode field
-to the frame table.
+The **format version** is currently 3. Version 2 added the opcode field
+to the frame table; version 3 added the per-frame `kind` byte (Python vs
+native) and the `process_id` field on every sample record so subprocess
+captures can be merged into a single file. Version 2 files are still
+readable: the reader assumes `FrameKind::Python` when the `kind` byte is
+absent, which is correct because version 2 predates native frame
+serialization.
 
 The **Python version** field records the major, minor, and micro version
 of the Python interpreter that was profiled (e.g., `[3, 13, 1, 0]` for

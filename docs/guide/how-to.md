@@ -633,6 +633,23 @@ analysis, and for workflows where you want to generate both a flamegraph
 and a Gecko profile from the same capture. To disable compression, pass
 `--binary-compression false`.
 
+To turn a captured binary profile into any other format later, use
+`chronon replay`:
+
+```bash
+# Render the same capture into multiple visualizations
+chronon replay profile.bin -o profile.svg
+chronon replay profile.bin --format gecko       -o profile.gecko.json
+chronon replay profile.bin --format speedscope  -o profile.speedscope.json
+chronon replay profile.bin --format stackcollapse -o profile.folded
+```
+
+Replay progress is written to **stderr**, so you can pipe stdout into a
+file or another tool without corrupting the output. Pass
+`--full-filenames` to keep full paths instead of basenames in the
+rendered output, which helps when several modules share the same file
+name across packages.
+
 ---
 
 ## How to set up platform permissions

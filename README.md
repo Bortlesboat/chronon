@@ -110,7 +110,7 @@ Chronon supports multiple output formats for different visualization tools:
 | `gecko` | `.gecko.json` | Firefox Profiler format (https://profiler.firefox.com/) |
 | `speedscope` | `.speedscope.json` | Speedscope format (https://www.speedscope.app/) |
 | `chrometrace` | `.chrometrace.json` | Chrome Trace Event format for Perfetto / `chrome://tracing` |
-| `stackcollapse` | `.collapsed` | Collapsed-stack text format for the FlameGraph toolchain |
+| `stackcollapse` | `.folded` | Collapsed-stack text format for the FlameGraph toolchain |
 
 ```bash
 chronon run --pid <PID> --format gecko --output profile.gecko.json
@@ -165,21 +165,30 @@ chronon run [OPTIONS] [-- COMMAND...]
 chronon run --pid <PID> [OPTIONS]
 
 Options:
-  -p, --pid <PID>           Attach to running process
-  -o, --output <FILE>       Output file (default depends on format: profile.svg, .bin, .gecko.json, .speedscope.json, .chrometrace.json, .collapsed)
-  -f, --format <FORMAT>     Output format: flamegraph|binary|gecko|speedscope|chrometrace|stackcollapse [default: flamegraph]
-  -d, --duration <SECONDS>  Profiling duration (0 = until exit or Ctrl-C) [default: 0]
-  -r, --rate <RATE>         Sample rate (e.g., 100, 1k, 10k, 0 = max) [default: 1000]
-      --mode <MODE>         Sampling mode: wall|cpu|gil|all|exception [default: wall]
-      --native              Include native stack frames (hybrid Python + C)
-      --native-only         Profile as native-only (skip Python detection entirely)
-      --native-all-threads  Sample all OS threads, not just Python ones (requires --native)
-      --show-python-runtime Show Python runtime frames (libpython internals) in native mode
-      --subprocesses        Track subprocesses recursively (one output per child)
-      --no-gc               Exclude garbage collection frames
-      --blocking            Suspend threads during sampling
-      --gecko-skip-idle     Skip idle threads in Gecko output
-      --control <SPEC>      Runtime control channel: fifo:<path> or unix:<path>
+  -p, --pid <PID>             Attach to running process
+  -o, --output <FILE>         Output file (default profile.<ext> based on --format: .svg/.bin/.gecko.json/.speedscope.json/.chrometrace.json/.folded)
+  -f, --format <FORMAT>       Output format: flamegraph|binary|gecko|speedscope|chrometrace|stackcollapse [default: flamegraph]
+  -d, --duration <SECONDS>    Profiling duration (0 = until exit or Ctrl-C) [default: 0]
+  -r, --rate <RATE>           Sample rate (e.g., 100, 1k, 10k, 0 = max) [default: 1000]
+      --mode <MODE>           Sampling mode: wall|cpu|gil|all|exception [default: wall]
+      --native                Include native stack frames (hybrid Python + C)
+      --native-only           Profile as native-only (skip Python detection entirely)
+      --native-all-threads    Sample all OS threads, not just Python ones (requires --native)
+      --native-stack-size <BYTES>     Maximum native stack capture size in bytes
+      --native-max-frames <FRAMES>    Maximum native frames to unwind before truncating
+      --show-python-runtime   Show Python runtime frames (libpython internals) in native mode
+      --opcodes               Insert synthetic per-frame opcode frames into the captured stacks
+      --no-gc                 Exclude garbage collection frames
+      --blocking              Suspend threads during sampling
+      --full-filenames        Show full file paths instead of basenames in output
+      --gecko-skip-idle       Skip idle threads in Gecko output
+      --binary-compression <BOOL>     Compress binary output with zstd [default: true]
+      --subprocesses          Track subprocesses recursively (one output per child)
+      --poll-interval <MS>    Subprocess discovery polling interval [default: 500]
+      --startup-timeout <MS>  Startup probe timeout after initial traced attach [default: 500]
+      --control <SPEC>        Runtime control channel: fifo:<path> or unix:<path>
+      --show-stats            Print unwinder and failed-sample statistics after profiling
+  -q, --quiet                 Suppress progress and status output (warnings/errors and summary still print)
 ```
 
 Examples:
@@ -216,16 +225,19 @@ chronon dump --pid <PID> [OPTIONS]
 chronon dump --core <FILE> [OPTIONS]
 
 Options:
-  -p, --pid <PID>           Process ID to dump
-  -c, --core <FILE>         Core file to analyze
-      --lib-method <METHOD> Core file lib discovery: auto|rendezvous|nt_file [default: auto]
-      --native              Include native stack frames
-      --native-only         Dump native-only stacks (skip Python detection)
-      --locals              Show local variables and arguments for each frame
-      --show-python-runtime Show Python runtime frames in native mode
-      --no-gc               Exclude garbage collection frames
-      --no-source           Don't display source code context
-      --blocking            Suspend threads during sampling
+  -p, --pid <PID>             Process ID to dump
+  -c, --core <FILE>           Core file to analyze
+      --lib-method <METHOD>   Core file lib discovery: auto|rendezvous|nt-file [default: auto]
+      --native                Include native stack frames
+      --native-only           Dump native-only stacks (skip Python detection)
+      --native-all-threads    Sample all OS threads, not just Python ones (requires --native or --native-only)
+      --native-stack-size <BYTES>     Maximum native stack capture size in bytes
+      --native-max-frames <FRAMES>    Maximum native frames to unwind before truncating
+      --locals                Show local variables and arguments for each frame
+      --show-python-runtime   Show Python runtime frames in native mode
+      --no-gc                 Exclude garbage collection frames
+      --no-source             Don't display source code context
+      --blocking              Suspend threads during sampling
 ```
 
 ### replay
@@ -238,6 +250,8 @@ chronon replay <INPUT> [OPTIONS]
 Options:
   -f, --format <FORMAT>     Output format: flamegraph|gecko|speedscope|chrometrace|stackcollapse [default: flamegraph]
   -o, --output <FILE>       Output file path (default depends on format)
+      --opcodes             Insert synthetic per-frame opcode frames into the replayed output
+      --full-filenames      Show full file paths instead of basenames in output
 ```
 
 Examples:

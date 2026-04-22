@@ -33,7 +33,9 @@ package. For conceptual background on how the pieces fit together, see
 | [`SampleRecord`](#chronon.types.SampleRecord) | class | One sampling tick from a stream. |
 | [`Profile`](#chronon.types.Profile) | class | A loaded profile, iterable over `Sample` objects. |
 | [`Sample`](#chronon.types.Sample) | class | One per-thread snapshot from a recorded profile. |
+| [`SampleIter`](#chronon.types.SampleIter) | class | Iterator over `Sample` objects, yielded by `Profile.__iter__`. |
 | [`Frame`](#chronon.types.Frame) | class | One stack frame within a recorded sample. |
+| [`FrameIter`](#chronon.types.FrameIter) | class | Iterator over `Frame` objects, yielded by `Sample.__iter__`. |
 | [`Profiler`](#chronon.types.Profiler) | class | Live profiler for on-demand single-shot sampling. |
 | [`ThreadSnapshot`](#chronon.types.ThreadSnapshot) | class | Thread snapshot from live/streaming sampling. |
 | [`FrameSnapshot`](#chronon.types.FrameSnapshot) | class | Stack frame within a `ThreadSnapshot`. |
@@ -721,6 +723,35 @@ representations.
 
 ---
 
+### `chronon.types.SampleIter` {#chronon.types.SampleIter}
+
+```python
+class chronon.types.SampleIter
+```
+
+Iterator over [`Sample`](#chronon.types.Sample) objects. Returned by
+[`Profile.__iter__()`](#chronon.types.Profile.__iter__). Implements the
+standard iterator protocol (`__iter__`, `__next__`) and exposes
+`__length_hint__()` so containers like `list()` can pre-allocate.
+
+You normally don't construct one directly: use `for sample in profile`.
+
+---
+
+### `chronon.types.FrameIter` {#chronon.types.FrameIter}
+
+```python
+class chronon.types.FrameIter
+```
+
+Iterator over [`Frame`](#chronon.types.Frame) objects. Returned by
+`Sample.__iter__()`. Implements the standard iterator protocol and
+exposes `__length_hint__()`.
+
+You normally don't construct one directly: use `for frame in sample`.
+
+---
+
 ### `chronon.types.Profiler` {#chronon.types.Profiler}
 
 ```python
@@ -849,6 +880,9 @@ This is the live/streaming API's equivalent of
 [Concepts: Live vs recorded data](concepts.md#live-data-vs-recorded-data)
 for more.
 
+Also exported as `chronon.types.StreamThreadSnapshot` (an alias kept for
+older streaming code).
+
 ---
 
 ### `chronon.types.FrameSnapshot` {#chronon.types.FrameSnapshot}
@@ -870,6 +904,9 @@ A single stack frame within a
 This is the live/streaming API's equivalent of [`Frame`](#chronon.types.Frame).
 The recorded `Frame` object has additional fields (`end_line`, `column`,
 `end_column`, `opcode`) that live frames do not carry.
+
+Also exported as `chronon.types.StreamFrameSnapshot` (an alias kept for
+older streaming code).
 
 ---
 

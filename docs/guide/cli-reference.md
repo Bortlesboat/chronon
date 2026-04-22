@@ -69,6 +69,8 @@ For hybrid Python + native stack behavior and trade-offs, see
 | `--native` | off | Capture hybrid Python + native (C/C++/Rust) stacks |
 | `--native-only` | off | Profile as a native binary, skip Python detection |
 | `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native`) |
+| `--native-stack-size <BYTES>` | engine default | Maximum native stack capture size in bytes (requires `--native` or `--native-only`) |
+| `--native-max-frames <FRAMES>` | engine default | Maximum native frames to unwind before truncating (requires `--native` or `--native-only`) |
 | `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native mode |
 | `--no-gc` | off | Exclude garbage collection frames |
 | `--opcodes` | off | Insert synthetic per-frame opcode markers into the captured stacks (works best with `--format stackcollapse`) |
@@ -90,9 +92,10 @@ For format-specific workflow details, see
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse` |
-| `--output <FILE>`, `-o <FILE>` | auto | Output file path. Default: `profile.<PID>.<ext>` |
+| `--output <FILE>`, `-o <FILE>` | auto | Output file path. Default: `profile.<ext>` |
 | `--binary-compression <BOOL>` | `true` | Enable/disable zstd compression for `binary` output |
 | `--gecko-skip-idle` | off | Skip idle threads in Gecko output |
+| `--full-filenames` | off | Show full file paths instead of basenames in output (useful when disambiguating identically-named files across packages) |
 
 !!! tip "Choose output format before tuning sample settings"
 
@@ -148,8 +151,13 @@ Supported commands:
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--show-stats` | off | Display detailed error statistics after profiling |
+| `--quiet`, `-q` | off | Suppress progress and status output. Warnings, errors, and the final success summary (with output path) are still printed. Wins over `--show-stats`. Propagates to subprocess profilers when `--subprocesses` is set. |
 
 `--show-stats` is where Chronon politely explains why reality disagreed with your assumptions.
+
+Use `--quiet` for scripts and CI: status lines and per-subprocess attach
+chatter disappear, but you still get warnings, errors, and the final
+output path for downstream steps to consume.
 
 
 ### Examples
@@ -240,6 +248,9 @@ One of these is required:
 | `--locals` | off | Show local variables and arguments for each Python frame |
 | `--native` | off | Include native (C/C++/Rust) frames |
 | `--native-only` | off | Dump native-only stacks, skip Python detection |
+| `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native` or `--native-only`) |
+| `--native-stack-size <BYTES>` | engine default | Maximum native stack capture size in bytes (requires `--native` or `--native-only`) |
+| `--native-max-frames <FRAMES>` | engine default | Maximum native frames to unwind before truncating (requires `--native` or `--native-only`) |
 | `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native mode |
 | `--no-gc` | off | Exclude garbage collection frames |
 | `--no-source` | off | Don't display source code context alongside frames |
@@ -379,11 +390,12 @@ chronon replay <INPUT> [OPTIONS]
 | `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse`. Note that `binary` is not a replay output (the binary input is what you started with). |
 | `--output <FILE>`, `-o <FILE>` | auto | Output file path |
 | `--opcodes` | off | Insert synthetic per-frame opcode markers into the replayed output (requires the original profile to have been captured with `--opcodes`) |
+| `--full-filenames` | off | Show full file paths instead of basenames in output |
 
 !!! note "Progress and intermediate files"
 
     Replay progress is written to **stderr** so that pipelines redirecting
-    stdout into a file (e.g. `chronon replay profile.bin -f stackcollapse > out.collapsed`)
+    stdout into a file (e.g. `chronon replay profile.bin -f stackcollapse > out.folded`)
     are not corrupted by progress-bar output.
 
     The `gecko` and `speedscope` replays may create a temporary `.d/`
@@ -405,7 +417,7 @@ chronon replay profile.bin --format gecko -o profile.gecko.json
 chronon replay profile.bin --format speedscope -o profile.speedscope.json
 
 # Replay as collapsed stacks with synthetic opcode frames
-chronon replay profile.bin --format stackcollapse --opcodes -o profile.collapsed
+chronon replay profile.bin --format stackcollapse --opcodes -o profile.folded
 ```
 
 

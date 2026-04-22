@@ -76,8 +76,9 @@ CPython's eval loop functions. Chronon recognizes:
 | Pattern | CPython Version |
 |---------|-----------------|
 | `_PyEval_EvalFrameDefault` | All supported versions |
+| `PyEval_EvalFrameDefault` | Builds where the leading underscore is stripped from the symbol |
 | `PyEval_EvalFrameEx` | Older CPython builds |
-| `_TAIL_CALL_*.llvm.*` | 3.14+ (tail-call interpreter) |
+| `_TAIL_CALL_*.llvm.*` / `TAIL_CALL_*.llvm.*` | 3.14+ (tail-call interpreter, with or without leading underscore) |
 
 Matching uses **substring search** (`contains`), not exact string
 comparison. This is important because modern compilers create multiple
