@@ -203,7 +203,7 @@ pub(crate) struct RunArgs {
     #[arg(
         short = 'r',
         long,
-        default_value = "1000",
+        default_value = "100",
         help_heading = "Sampling",
         value_name = "RATE"
     )]
