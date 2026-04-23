@@ -1,6 +1,6 @@
 [package]
 name = "chronon-suspend"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Thread and process suspension for chronon profiler"
 license = "MIT"
