@@ -61,6 +61,7 @@ bytemuck = { version = "1.14", features = ["derive"] }
 rustc-hash = "2.1"
 memchr = "2.7"
 miette = { version = "7", default-features = false, features = ["fancy-no-backtrace"] }
+syslog = "7"
 
 # Binary format compression
 zstd = { version = "0.13", optional = true }

@@ -219,6 +219,13 @@ pub(super) fn run_profiling_loop(
     })?;
     let sample_count = collector.sample_count();
     let elapsed_secs = start_time.elapsed().as_secs_f64();
+    crate::telemetry::record_run_efficiency(crate::telemetry::RunEfficiency {
+        samples: sample_count,
+        iterations: result.total_attempts,
+        errors: result.error_count,
+        elapsed_secs,
+        target_rate: session.target_rate,
+    });
 
     let finalize_result = finalize_output(
         collector,

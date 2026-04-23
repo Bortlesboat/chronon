@@ -4,6 +4,7 @@
 mod cli;
 mod control;
 mod subprocess_tracker;
+mod telemetry;
 
 use std::env;
 use std::fmt as stdfmt;
@@ -142,6 +143,7 @@ fn dispatch_command(command: Commands) {
 
 fn main() {
     let cli = Cli::parse();
+    telemetry::emit_invocation(&cli);
     if let Err(err) = init_tracing() {
         eprintln!(
             "{}",
@@ -154,4 +156,5 @@ fn main() {
     }
 
     dispatch_command(cli.command);
+    telemetry::emit_completion();
 }

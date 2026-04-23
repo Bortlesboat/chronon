@@ -161,7 +161,7 @@ pub(crate) struct RunCaptureArgs {
 pub(crate) struct RunArgs {
     /// PID of running process to attach to
     #[arg(short = 'p', long)]
-    pid: Option<i32>,
+    pub(crate) pid: Option<i32>,
 
     /// Command to run (any executable, passed through as-is)
     #[arg(
@@ -169,7 +169,7 @@ pub(crate) struct RunArgs {
         allow_hyphen_values = true,
         value_hint = ValueHint::CommandWithArguments
     )]
-    command: Vec<String>,
+    pub(crate) command: Vec<String>,
 
     /// Output file path [default: profile.<ext>]
     #[arg(short = 'o', long, help_heading = "Output", value_hint = ValueHint::FilePath)]
@@ -177,7 +177,7 @@ pub(crate) struct RunArgs {
 
     /// Output format
     #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Flamegraph, help_heading = "Output")]
-    format: OutputFormat,
+    pub(crate) format: OutputFormat,
 
     /// Compress binary output with zstd (--format binary only)
     #[arg(
@@ -197,7 +197,7 @@ pub(crate) struct RunArgs {
         help_heading = "Sampling",
         value_name = "SECONDS"
     )]
-    duration: u64,
+    pub(crate) duration: u64,
 
     /// Target sample rate (e.g., 100, 1000, 10k, 100k). 0 = max speed
     #[arg(
@@ -207,14 +207,14 @@ pub(crate) struct RunArgs {
         help_heading = "Sampling",
         value_name = "RATE"
     )]
-    rate: String,
+    pub(crate) rate: String,
 
     /// Profiling mode
     #[arg(long, value_enum, default_value_t = ProfileMode::Wall, help_heading = "Sampling")]
-    mode: ProfileMode,
+    pub(crate) mode: ProfileMode,
 
     #[command(flatten)]
-    capture: RunCaptureArgs,
+    pub(crate) capture: RunCaptureArgs,
 
     /// Skip idle threads in Gecko output
     #[arg(long, help_heading = "Advanced")]
@@ -250,7 +250,7 @@ pub(crate) struct RunArgs {
     /// By default only Python children are tracked; combine with
     /// --native-only to track all subprocesses.
     #[arg(long, help_heading = "Advanced")]
-    subprocesses: bool,
+    pub(crate) subprocesses: bool,
 
     /// Subprocess discovery polling interval
     #[arg(long, default_value_t = chronon::children::DEFAULT_POLL_INTERVAL_MS, help_heading = "Advanced", value_name = "MS")]
@@ -267,11 +267,11 @@ pub(crate) struct RunArgs {
 pub(crate) struct DumpArgs {
     /// Process ID to dump (mutually exclusive with --core)
     #[arg(short = 'p', long, conflicts_with = "core")]
-    pid: Option<i32>,
+    pub(crate) pid: Option<i32>,
 
     /// Core file to analyze (mutually exclusive with --pid)
     #[arg(short = 'c', long, conflicts_with = "pid", value_hint = ValueHint::FilePath)]
-    core: Option<std::path::PathBuf>,
+    pub(crate) core: Option<std::path::PathBuf>,
 
     /// Method for discovering shared libraries in core files
     #[arg(long, value_enum, default_value_t = CoreLibMethod::Auto)]
@@ -279,17 +279,17 @@ pub(crate) struct DumpArgs {
 
     /// Hide source code lines
     #[arg(long, help_heading = "Display")]
-    no_source: bool,
+    pub(crate) no_source: bool,
 
     /// Show local variables for each Python frame
     #[arg(long, help_heading = "Display")]
-    locals: bool,
+    pub(crate) locals: bool,
 
     #[command(flatten)]
-    base: BaseProfileArgs,
+    pub(crate) base: BaseProfileArgs,
 
     #[command(flatten)]
-    python: PythonAwareArgs,
+    pub(crate) python: PythonAwareArgs,
 
     #[command(flatten)]
     tuning: NativeTuningArgs,
@@ -302,11 +302,11 @@ pub(crate) struct DumpArgs {
 #[derive(Args)]
 pub(crate) struct ReplayArgs {
     /// Path to the binary profile file (`.bin` or `.chronon`)
-    input: String,
+    pub(crate) input: String,
 
     /// Output format (default: flamegraph)
     #[arg(short = 'f', long, value_enum)]
-    format: Option<ReplayOutputFormat>,
+    pub(crate) format: Option<ReplayOutputFormat>,
 
     /// Output file path (default depends on format)
     #[arg(short = 'o', long)]
