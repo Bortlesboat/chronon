@@ -1,6 +1,6 @@
 [package]
 name = "chronon-python-engine"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Python runtime discovery and frame walking engine for chronon"
 license = "MIT"
