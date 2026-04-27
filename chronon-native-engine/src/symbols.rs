@@ -26,10 +26,9 @@ use wholesym::{
     AddressInfo, LookupAddress, SymbolManager, SymbolManagerConfig, SymbolMap as WholeSymbolMap,
 };
 
+use std::collections::HashMap;
 #[cfg(target_os = "macos")]
-use std::collections::BTreeMap;
-use std::collections::HashSet;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(target_os = "macos")]
 use std::ops::Bound;
 use std::ops::Range;
@@ -87,8 +86,59 @@ impl From<&MacOSModuleInfo> for SymModule {
     }
 }
 
+type SymModuleLayoutKey = (Range<u64>, Option<ModuleImageBase>, bool, bool);
+
+fn sym_module_layout_key(module: &SymModule) -> SymModuleLayoutKey {
+    (
+        module.avma_range.clone(),
+        module.image_base,
+        module.is_executable,
+        module.is_python_runtime,
+    )
+}
+
+fn sym_module_layouts_by_path(modules: &[SymModule]) -> HashMap<&Path, Vec<SymModuleLayoutKey>> {
+    let mut layouts = HashMap::new();
+    for module in modules {
+        layouts
+            .entry(module.path.as_path())
+            .or_insert_with(Vec::new)
+            .push(sym_module_layout_key(module));
+    }
+    layouts
+}
+
+#[derive(Clone, Copy)]
+struct ModuleAddressIndexEntry {
+    start: u64,
+    end: u64,
+    module_index: usize,
+}
+
+fn build_module_address_index(modules: &[SymModule]) -> Box<[ModuleAddressIndexEntry]> {
+    let mut index: Vec<_> = modules
+        .iter()
+        .enumerate()
+        .map(|(module_index, module)| ModuleAddressIndexEntry {
+            start: module.avma_range.start,
+            end: module.avma_range.end,
+            module_index,
+        })
+        .collect();
+    index.sort_by_key(|entry| entry.start);
+    debug_assert!(
+        index.windows(2).all(|w| w[0].end <= w[1].start),
+        "module_address_index must be non-overlapping for binary search",
+    );
+    index.into_boxed_slice()
+}
+
 /// Cached symbols - wrapped in Rc for cheap cloning
-pub type SymbolsRc = Rc<Vec<NativeSymbol>>;
+pub type SymbolsRc = Rc<[NativeSymbol]>;
+
+fn symbols_rc(symbols: Vec<NativeSymbol>) -> SymbolsRc {
+    Rc::from(symbols.into_boxed_slice())
+}
 
 /// Symbols that indicate the Python eval loop.
 ///
@@ -119,6 +169,12 @@ fn is_python_runtime_module(module_path: impl AsRef<Path>) -> bool {
         .unwrap_or_else(|| module_path.as_ref().as_os_str())
         .to_str()
         .is_some_and(chronon_process::startup::is_python_module)
+}
+
+fn mark_python_runtime_modules(modules: &mut [SymModule]) {
+    for module in modules {
+        module.is_python_runtime = is_python_runtime_module(module.path.as_path());
+    }
 }
 
 /// Standard system debug directory on Linux.
@@ -264,51 +320,33 @@ fn build_symbol_manager_config(
 }
 
 #[cfg(target_os = "linux")]
-fn collect_linux_debug_file_redirects(
+fn discover_linux_debug_file_redirect(
     runtime: &TokioRuntime,
-    modules: &[SymModule],
+    path: &Path,
     debug_dirs: &[PathBuf],
-) -> HashMap<PathBuf, (PathBuf, PathBuf)> {
+) -> Option<(PathBuf, PathBuf)> {
     if debug_dirs.is_empty() {
-        return HashMap::new();
+        return None;
     }
 
-    let mut redirects = HashMap::new();
-    let mut seen_paths = BTreeSet::<&Path>::new();
-    for module in modules {
-        let path = module.path.as_path();
-        if !seen_paths.insert(path) {
-            continue;
-        }
+    let library_info =
+        match runtime.block_on(SymbolManager::library_info_for_binary_at_path(path, None)) {
+            Ok(info) => info,
+            Err(err) => {
+                tracing::trace!(
+                    name: "wholesym library info failed",
+                    module = %path.display(),
+                    error = %err,
+                    "Skipping custom debug-dir redirect discovery"
+                );
+                return None;
+            }
+        };
 
-        let library_info =
-            match runtime.block_on(SymbolManager::library_info_for_binary_at_path(path, None)) {
-                Ok(info) => info,
-                Err(err) => {
-                    tracing::trace!(
-                        name: "wholesym library info failed",
-                        module = %path.display(),
-                        error = %err,
-                        "Skipping custom debug-dir redirect discovery"
-                    );
-                    continue;
-                }
-            };
-
-        let Some(build_id) = linux_build_id_string(&library_info) else {
-            continue;
-        };
-        let Some(standard_path) = standard_build_id_debug_path(&build_id) else {
-            continue;
-        };
-        let Some(actual_path) = lookup_local_debug_file(&build_id, debug_dirs) else {
-            continue;
-        };
-        if actual_path != standard_path {
-            redirects.insert(path.to_path_buf(), (standard_path, actual_path));
-        }
-    }
-    redirects
+    let build_id = linux_build_id_string(&library_info)?;
+    let standard_path = standard_build_id_debug_path(&build_id)?;
+    let actual_path = lookup_local_debug_file(&build_id, debug_dirs)?;
+    (actual_path != standard_path).then_some((standard_path, actual_path))
 }
 
 #[cfg(target_os = "linux")]
@@ -326,15 +364,22 @@ pub struct SymbolizerWrapper {
     /// Loaded modules for symbolization
     modules: Vec<SymModule>,
 
-    /// Cache of resolved symbols: address -> symbols (Rc for cheap cloning)
+    /// Sorted by `start`, non-overlapping; see `find_module_index`.
+    module_address_index: Box<[ModuleAddressIndexEntry]>,
+
+    /// Resolved symbols by address. Only attributed addresses are stored;
+    /// every key MUST also appear in `cache_keys_by_path` for its path.
     cache: HashMap<u64, SymbolsRc>,
+
+    /// Per-path index into `cache` for selective eviction on layout change.
+    cache_keys_by_path: HashMap<PathBuf, Vec<u64>>,
 
     /// Whether to include inlined frames
     include_inlines: bool,
 
     /// Local debug directories for `.build-id` lookup (Linux only).
     #[cfg(target_os = "linux")]
-    local_debug_dirs: Vec<PathBuf>,
+    local_debug_dirs: Box<[PathBuf]>,
 
     /// Cached redirect mappings keyed by module path (Linux only).
     /// Maps module path -> (standard_debug_path, actual_debug_path).
@@ -348,7 +393,7 @@ pub struct SymbolizerWrapper {
 
     /// Loaded dyld shared cache mmaps reused across system-library lookups.
     #[cfg(target_os = "macos")]
-    dyld_shared_caches: Option<Vec<DyldSharedCacheData>>,
+    dyld_shared_caches: Option<Box<[DyldSharedCacheData]>>,
 
     /// Shared symbol manager used for symbolization.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -367,7 +412,7 @@ pub struct SymbolizerWrapper {
 #[cfg(target_os = "macos")]
 struct SymbolTable {
     /// Sorted list of function ranges in relative-address space.
-    symbols: Vec<SymbolEntry>,
+    symbols: Box<[SymbolEntry]>,
 }
 
 #[cfg(target_os = "macos")]
@@ -381,7 +426,7 @@ struct SymbolEntry {
 struct DyldSharedCacheData {
     path: PathBuf,
     root: Mmap,
-    subcaches: Vec<Mmap>,
+    subcaches: Box<[Mmap]>,
 }
 
 #[cfg(target_os = "macos")]
@@ -420,7 +465,7 @@ impl DyldSharedCacheData {
 impl SymbolTable {
     fn new() -> Self {
         Self {
-            symbols: Vec::new(),
+            symbols: Box::default(),
         }
     }
 
@@ -476,7 +521,7 @@ impl<'a> MachOData<'a> {
         }
     }
 
-    fn get_function_starts(&self) -> Option<Vec<u64>> {
+    fn get_function_starts(&self) -> Option<Box<[u64]>> {
         let data = self.function_start_data()?;
         let mut function_starts = Vec::new();
         let mut previous = 0u64;
@@ -491,7 +536,7 @@ impl<'a> MachOData<'a> {
             bytes = rest;
         }
 
-        Some(function_starts)
+        Some(function_starts.into_boxed_slice())
     }
 
     fn function_start_data(&self) -> Option<&'a [u8]> {
@@ -675,10 +720,13 @@ impl SymbolizerWrapper {
         let local_debug_dirs = parse_debug_dirs();
         let symbol_manager =
             SymbolManager::with_config(build_symbol_manager_config(&local_debug_dirs, &[]));
+        let local_debug_dirs = local_debug_dirs.into_boxed_slice();
 
         Self {
             modules: Vec::new(),
+            module_address_index: Box::default(),
             cache: HashMap::new(),
+            cache_keys_by_path: HashMap::new(),
             include_inlines: true,
             local_debug_dirs,
             redirect_cache: HashMap::new(),
@@ -700,7 +748,9 @@ impl SymbolizerWrapper {
 
         Self {
             modules: Vec::new(),
+            module_address_index: Box::default(),
             cache: HashMap::new(),
+            cache_keys_by_path: HashMap::new(),
             include_inlines: true,
             symbol_tables: HashMap::new(),
             dyld_shared_caches: None,
@@ -712,74 +762,133 @@ impl SymbolizerWrapper {
 
     /// Enable or disable inline frame expansion
     pub fn set_include_inlines(&mut self, include: bool) {
+        if self.include_inlines == include {
+            return;
+        }
         self.include_inlines = include;
         self.cache.clear();
+        self.cache_keys_by_path.clear();
+    }
+
+    fn cache_insert(&mut self, addr: u64, path: &Path, value: SymbolsRc) {
+        self.cache.insert(addr, value);
+        self.cache_keys_by_path
+            .entry(path.to_path_buf())
+            .or_default()
+            .push(addr);
+    }
+
+    fn evict_cache_for_path(&mut self, path: &Path) {
+        if let Some(keys) = self.cache_keys_by_path.remove(path) {
+            for addr in keys {
+                self.cache.remove(&addr);
+            }
+        }
+    }
+
+    /// Drop all per-path state for `path`. On Linux, returns `true` when a
+    /// debug-file redirect was removed (caller must rebuild `SymbolManager`).
+    #[cfg(target_os = "linux")]
+    fn evict_path_state(&mut self, path: &Path) -> bool {
+        self.evict_cache_for_path(path);
+        self.symbol_maps.remove(path);
+        self.redirect_cache.remove(path).is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn evict_path_state(&mut self, path: &Path) {
+        self.evict_cache_for_path(path);
+        self.symbol_maps.remove(path);
+        self.symbol_tables.remove(path);
     }
 
     /// Set modules for symbolization.
     ///
     /// Diffs old vs new module paths to avoid re-loading symbol maps for
-    /// modules that haven't changed. Only evicts entries for removed modules
-    /// and only computes debug-file redirects for newly-added modules.
+    /// modules that haven't changed. Only evicts entries for removed modules;
+    /// Linux debug-file redirects are discovered lazily during symbol loading.
     pub fn set_modules(&mut self, mut modules: Vec<SymModule>) {
-        for module in &mut modules {
-            module.is_python_runtime = is_python_runtime_module(module.path.as_path());
+        mark_python_runtime_modules(&mut modules);
+
+        let old_layouts = sym_module_layouts_by_path(&self.modules);
+        let new_layouts = sym_module_layouts_by_path(&modules);
+        let mut evicted: Vec<PathBuf> = Vec::new();
+        for (path, old) in &old_layouts {
+            match new_layouts.get(*path) {
+                None => evicted.push((*path).to_path_buf()),
+                Some(new) if new != old => evicted.push((*path).to_path_buf()),
+                _ => {}
+            }
         }
-
-        let old_paths: HashSet<&Path> = self.modules.iter().map(|m| m.path.as_path()).collect();
-        let new_paths: HashSet<&Path> = modules.iter().map(|m| m.path.as_path()).collect();
-        let removed: Vec<PathBuf> = old_paths
-            .difference(&new_paths)
-            .map(|path| path.to_path_buf())
-            .collect();
-
-        self.cache.clear();
 
         #[cfg(target_os = "linux")]
         {
-            let added: HashSet<&Path> = new_paths.difference(&old_paths).copied().collect();
-            let mut removed_had_redirects = false;
-            for path in &removed {
-                self.symbol_maps.remove(path);
-                if self.redirect_cache.remove(path).is_some() {
-                    removed_had_redirects = true;
-                }
+            let mut redirects_evicted = false;
+            for path in &evicted {
+                redirects_evicted |= self.evict_path_state(path);
             }
-
-            let mut has_new_redirects = false;
-            if !added.is_empty() {
-                let added_modules: Vec<SymModule> = modules
-                    .iter()
-                    .filter(|module| added.contains(module.path.as_path()))
-                    .cloned()
-                    .collect();
-                let new_redirects = collect_linux_debug_file_redirects(
-                    &self.runtime,
-                    &added_modules,
-                    &self.local_debug_dirs,
-                );
-                has_new_redirects = !new_redirects.is_empty();
-                self.redirect_cache.extend(new_redirects);
-            }
-
-            if has_new_redirects || removed_had_redirects {
-                let all_redirects: Vec<(PathBuf, PathBuf)> =
-                    self.redirect_cache.values().cloned().collect();
-                self.symbol_manager = SymbolManager::with_config(build_symbol_manager_config(
-                    &self.local_debug_dirs,
-                    &all_redirects,
-                ));
+            if redirects_evicted {
+                self.rebuild_symbol_manager();
             }
         }
         #[cfg(target_os = "macos")]
-        {
-            for path in &removed {
-                self.symbol_tables.remove(path);
-                self.symbol_maps.remove(path);
-            }
+        for path in &evicted {
+            self.evict_path_state(path);
         }
 
         self.modules = modules;
+        self.rebuild_module_address_index();
+    }
+
+    pub fn update_modules_for_path(&mut self, path: &Path, mut modules: Box<[SymModule]>) {
+        mark_python_runtime_modules(modules.as_mut());
+
+        let unchanged = self
+            .modules
+            .iter()
+            .filter(|module| module.path == path)
+            .map(sym_module_layout_key)
+            .eq(modules.iter().map(sym_module_layout_key));
+        if unchanged {
+            return;
+        }
+
+        #[cfg(target_os = "linux")]
+        if self.evict_path_state(path) {
+            self.rebuild_symbol_manager();
+        }
+        #[cfg(target_os = "macos")]
+        self.evict_path_state(path);
+
+        self.modules.retain(|module| module.path != path);
+        self.modules.extend(modules.into_vec());
+        self.rebuild_module_address_index();
+    }
+
+    fn rebuild_module_address_index(&mut self) {
+        self.module_address_index = build_module_address_index(&self.modules);
+    }
+
+    fn find_module_index(&self, addr: u64, executable_only: bool) -> Option<usize> {
+        let idx = self
+            .module_address_index
+            .partition_point(|entry| entry.start <= addr);
+        let entry = self.module_address_index.get(idx.checked_sub(1)?)?;
+        if addr >= entry.end {
+            return None;
+        }
+        let module = &self.modules[entry.module_index];
+        (!executable_only || module.is_executable).then_some(entry.module_index)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rebuild_symbol_manager(&mut self) {
+        let all_redirects: Vec<(PathBuf, PathBuf)> =
+            self.redirect_cache.values().cloned().collect();
+        self.symbol_manager = SymbolManager::with_config(build_symbol_manager_config(
+            &self.local_debug_dirs,
+            &all_redirects,
+        ));
     }
 
     /// Resolve a batch of instruction addresses to symbol information.
@@ -789,7 +898,7 @@ impl SymbolizerWrapper {
             return Vec::new();
         }
 
-        let empty: SymbolsRc = Rc::new(Vec::new());
+        let empty = symbols_rc(Vec::new());
         let mut results: Vec<SymbolsRc> = vec![Rc::clone(&empty); addrs.len()];
         for (idx, &addr) in addrs.iter().enumerate() {
             if let Some(cached) = self.cache.get(&addr) {
@@ -797,20 +906,18 @@ impl SymbolizerWrapper {
                 continue;
             }
 
-            let module = self
-                .modules
-                .iter()
-                .find(|module| module.avma_range.contains(&addr) && module.is_executable);
-            let Some(module) = module else {
-                self.cache.insert(addr, Rc::clone(&empty));
+            let Some(module_idx) = self.find_module_index(addr, true) else {
                 continue;
             };
-            let Some(image_base) = module.image_base else {
-                self.cache.insert(addr, Rc::clone(&empty));
+            let module = &self.modules[module_idx];
+            let path = module.path.clone();
+            let image_base_opt = module.image_base;
+            let is_python_runtime = module.is_python_runtime;
+            let Some(image_base) = image_base_opt else {
+                self.cache_insert(addr, &path, Rc::clone(&empty));
                 continue;
             };
 
-            let path = module.path.clone();
             let svma = image_base.svma_for_avma(addr);
             let module_offset = image_base.relative_address(addr);
             let module_rc = module_name_rc(&path);
@@ -821,12 +928,12 @@ impl SymbolizerWrapper {
                     LookupAddress::Svma(svma),
                     module_offset,
                     &module_rc,
-                    module.is_python_runtime,
+                    is_python_runtime,
                 )
                 .unwrap_or_default();
 
-            let symbols_rc = Rc::new(symbols);
-            self.cache.insert(addr, Rc::clone(&symbols_rc));
+            let symbols_rc = symbols_rc(symbols);
+            self.cache_insert(addr, &path, Rc::clone(&symbols_rc));
             results[idx] = symbols_rc;
         }
 
@@ -840,7 +947,7 @@ impl SymbolizerWrapper {
             return Vec::new();
         }
 
-        let empty: SymbolsRc = Rc::new(Vec::new());
+        let empty = symbols_rc(Vec::new());
         let mut results: Vec<SymbolsRc> = vec![Rc::clone(&empty); addrs.len()];
 
         for (idx, &addr) in addrs.iter().enumerate() {
@@ -849,19 +956,19 @@ impl SymbolizerWrapper {
                 continue;
             }
 
-            let module_info = self.modules.iter().find(|m| m.avma_range.contains(&addr));
-            let Some(module) = module_info else {
-                self.cache.insert(addr, Rc::clone(&empty));
+            let Some(module_idx) = self.find_module_index(addr, false) else {
                 continue;
             };
-            let Some(image_base) = module.image_base else {
-                self.cache.insert(addr, Rc::clone(&empty));
+            let module = &self.modules[module_idx];
+            let path = module.path.clone();
+            let image_base_opt = module.image_base;
+            let is_python_runtime = module.is_python_runtime;
+            let Some(image_base) = image_base_opt else {
+                self.cache_insert(addr, &path, Rc::clone(&empty));
                 continue;
             };
 
             let relative_addr = image_base.relative_address(addr);
-            let path = module.path.clone();
-            let is_python_runtime = module.is_python_runtime;
             let module_rc = module_name_rc(&path);
 
             if !is_macos_system_library(&path) {
@@ -873,8 +980,8 @@ impl SymbolizerWrapper {
                         &module_rc,
                         is_python_runtime,
                     ) {
-                        let symbols_rc = Rc::new(symbols);
-                        self.cache.insert(addr, Rc::clone(&symbols_rc));
+                        let symbols_rc = symbols_rc(symbols);
+                        self.cache_insert(addr, &path, Rc::clone(&symbols_rc));
                         results[idx] = symbols_rc;
                         continue;
                     }
@@ -908,8 +1015,8 @@ impl SymbolizerWrapper {
                 }
             }
 
-            let symbols_rc = Rc::new(symbols);
-            self.cache.insert(addr, Rc::clone(&symbols_rc));
+            let symbols_rc = symbols_rc(symbols);
+            self.cache_insert(addr, &path, Rc::clone(&symbols_rc));
             results[idx] = symbols_rc;
         }
 
@@ -941,6 +1048,9 @@ impl SymbolizerWrapper {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn ensure_symbol_map_loaded(&mut self, path: &Path) {
         if !self.symbol_maps.contains_key(path) {
+            #[cfg(target_os = "linux")]
+            self.prefetch_linux_debug_redirects([path]);
+
             #[cfg(target_os = "macos")]
             let disambiguator = Some(MultiArchDisambiguator::BestMatchForNative);
             #[cfg(target_os = "linux")]
@@ -961,15 +1071,41 @@ impl SymbolizerWrapper {
         }
     }
 
+    /// Discover and cache debug-file redirects for `paths` (skipping ones
+    /// already cached); rebuild the `SymbolManager` once if anything new.
+    #[cfg(target_os = "linux")]
+    pub fn prefetch_linux_debug_redirects<P>(&mut self, paths: impl IntoIterator<Item = P>)
+    where
+        P: AsRef<Path>,
+    {
+        let mut discovered = false;
+        for path in paths {
+            let path = path.as_ref();
+            if self.redirect_cache.contains_key(path) {
+                continue;
+            }
+            if let Some(redirect) =
+                discover_linux_debug_file_redirect(&self.runtime, path, &self.local_debug_dirs)
+            {
+                self.redirect_cache.insert(path.to_path_buf(), redirect);
+                discovered = true;
+            }
+        }
+        if discovered {
+            self.rebuild_symbol_manager();
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn dyld_shared_caches(&mut self) -> &[DyldSharedCacheData] {
         self.dyld_shared_caches
             .get_or_insert_with(|| {
                 dyld_shared_cache_candidate_paths()
                     .filter_map(DyldSharedCacheData::load)
-                    .collect()
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
             })
-            .as_slice()
+            .as_ref()
     }
 
     #[cfg(target_os = "macos")]
@@ -1019,7 +1155,7 @@ fn with_path_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-fn load_dyld_subcaches(root_path: &Path) -> Vec<Mmap> {
+fn load_dyld_subcaches(root_path: &Path) -> Box<[Mmap]> {
     let mut subcaches = Vec::with_capacity(8);
 
     for index in 1.. {
@@ -1039,7 +1175,7 @@ fn load_dyld_subcaches(root_path: &Path) -> Vec<Mmap> {
         subcaches.push(symbols_cache);
     }
 
-    subcaches
+    subcaches.into_boxed_slice()
 }
 
 #[cfg(target_os = "macos")]
@@ -1143,7 +1279,7 @@ fn build_symbol_table(
     }
 
     if let Some(function_starts) = macho_data.get_function_starts() {
-        boundaries.extend(function_starts);
+        boundaries.extend(function_starts.iter().copied());
     }
 
     boundaries.extend(obj.sections().filter_map(|section| {
@@ -1157,16 +1293,17 @@ fn build_symbol_table(
             .flatten()
     }));
 
-    let mut table = SymbolTable::new();
-    table.symbols = symbols_by_start
-        .into_iter()
-        .map(|(start, name)| SymbolEntry {
-            start,
-            end: next_boundary_after(&boundaries, start),
-            name,
-        })
-        .collect();
-    table
+    SymbolTable {
+        symbols: symbols_by_start
+            .into_iter()
+            .map(|(start, name)| SymbolEntry {
+                start,
+                end: next_boundary_after(&boundaries, start),
+                name,
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    }
 }
 
 /// Load symbols from a file, handling both regular Mach-O and fat (universal) binaries.
@@ -1277,11 +1414,11 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn test_sym_module(path: &str) -> SymModule {
+    fn test_sym_module_with_range(path: &str, avma_range: Range<u64>) -> SymModule {
         SymModule {
             path: PathBuf::from(path),
-            avma_range: 0x1000..0x2000,
-            image_base: Some(ModuleImageBase::new(0x1000, 0x1000)),
+            avma_range,
+            image_base: Some(ModuleImageBase::new(0, 0)),
             is_executable: true,
             is_python_runtime: false,
         }
@@ -1307,7 +1444,8 @@ mod tests {
                     end: None,
                     name: "func_c".to_string(),
                 },
-            ],
+            ]
+            .into_boxed_slice(),
         };
 
         // Exact match
@@ -1389,27 +1527,26 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_set_modules_only_evicts_removed_linux_caches() {
+    fn test_set_modules_evicts_only_changed_paths_from_symbol_cache() {
         let keep = PathBuf::from("/tmp/libkeep.so");
         let removed = PathBuf::from("/tmp/libremoved.so");
         let added = PathBuf::from("/tmp/libadded.so");
 
         let mut symbolizer = SymbolizerWrapper::new(0);
-        symbolizer.local_debug_dirs.clear();
+        symbolizer.local_debug_dirs = Box::default();
         symbolizer.modules = vec![
-            test_sym_module(keep.to_str().unwrap()),
-            test_sym_module(removed.to_str().unwrap()),
+            test_sym_module_with_range(keep.to_str().unwrap(), 0x1000..0x2000),
+            test_sym_module_with_range(removed.to_str().unwrap(), 0x3000..0x4000),
         ];
-        symbolizer.cache.insert(
-            0x1234,
-            Rc::new(vec![build_native_symbol(
-                "cached".to_string(),
-                SourceLocation::default(),
-                &module_name_rc(&keep),
-                0,
-                false,
-            )]),
-        );
+        let keep_symbol = symbols_rc(vec![build_native_symbol(
+            "cached".to_string(),
+            SourceLocation::default(),
+            &module_name_rc(&keep),
+            0,
+            false,
+        )]);
+        symbolizer.cache_insert(0x1234, &keep, keep_symbol);
+        symbolizer.cache_insert(0x3456, &removed, symbols_rc(Vec::new()));
         symbolizer.symbol_maps.insert(keep.clone(), None);
         symbolizer.symbol_maps.insert(removed.clone(), None);
         symbolizer.redirect_cache.insert(
@@ -1428,16 +1565,62 @@ mod tests {
         );
 
         symbolizer.set_modules(vec![
-            test_sym_module(keep.to_str().unwrap()),
-            test_sym_module(added.to_str().unwrap()),
+            test_sym_module_with_range(keep.to_str().unwrap(), 0x1000..0x2000),
+            test_sym_module_with_range(added.to_str().unwrap(), 0x5000..0x6000),
         ]);
 
-        assert!(symbolizer.cache.is_empty());
+        assert!(symbolizer.cache.contains_key(&0x1234));
+        assert!(!symbolizer.cache.contains_key(&0x3456));
+        assert!(symbolizer.cache_keys_by_path.contains_key(&keep));
+        assert!(!symbolizer.cache_keys_by_path.contains_key(&removed));
         assert!(symbolizer.symbol_maps.contains_key(&keep));
         assert!(!symbolizer.symbol_maps.contains_key(&removed));
         assert!(!symbolizer.symbol_maps.contains_key(&added));
         assert!(symbolizer.redirect_cache.contains_key(&keep));
         assert!(!symbolizer.redirect_cache.contains_key(&removed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_update_modules_for_path_evicts_only_that_path_from_symbol_cache() {
+        let keep = PathBuf::from("/tmp/libkeep.so");
+        let changed = PathBuf::from("/tmp/libchanged.so");
+        let mut symbolizer = SymbolizerWrapper::new(0);
+        symbolizer.local_debug_dirs = Box::default();
+        symbolizer.set_modules(vec![
+            test_sym_module_with_range(keep.to_str().unwrap(), 0x1000..0x2000),
+            test_sym_module_with_range(changed.to_str().unwrap(), 0x3000..0x4000),
+        ]);
+        symbolizer.cache_insert(0x1234, &keep, symbols_rc(Vec::new()));
+        symbolizer.cache_insert(0x3456, &changed, symbols_rc(Vec::new()));
+        symbolizer.symbol_maps.insert(keep.clone(), None);
+        symbolizer.symbol_maps.insert(changed.clone(), None);
+
+        symbolizer.update_modules_for_path(
+            &changed,
+            vec![test_sym_module_with_range(
+                changed.to_str().unwrap(),
+                0x5000..0x6000,
+            )]
+            .into_boxed_slice(),
+        );
+
+        assert!(symbolizer.cache.contains_key(&0x1234));
+        assert!(!symbolizer.cache.contains_key(&0x3456));
+        assert!(symbolizer.cache_keys_by_path.contains_key(&keep));
+        assert!(!symbolizer.cache_keys_by_path.contains_key(&changed));
+        assert!(symbolizer.symbol_maps.contains_key(&keep));
+        assert!(!symbolizer.symbol_maps.contains_key(&changed));
+        assert_eq!(
+            symbolizer.find_module_index(0x5555, true),
+            Some(
+                symbolizer
+                    .modules
+                    .iter()
+                    .position(|module| module.path == changed)
+                    .unwrap()
+            )
+        );
     }
 
     // ── is_python_runtime_module tests ──────────────────────────────────
