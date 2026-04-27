@@ -9,6 +9,7 @@
 use super::elf_loader;
 use super::types::{ElfSectionInfo, ModuleInfo};
 use crate::error::Result;
+use crate::module_traits::find_module_by_address_sorted;
 use crate::FramehopSectionData;
 use crate::ModuleImageBase;
 use crate::{is_python_module, path_to_name, ModuleSource};
@@ -26,7 +27,7 @@ use std::sync::Arc;
 /// Creates one `ModuleInfo` per memory mapping with image-wide bases.
 pub struct CoreModuleLoader {
     /// Loaded modules with DWARF info (one per mapping)
-    modules: Vec<ModuleInfo>,
+    modules: Box<[ModuleInfo]>,
 
     /// Cached ELF sections by path
     elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
@@ -45,16 +46,20 @@ impl CoreModuleLoader {
     /// Individual module loading failures are logged and skipped.
     pub fn from_shared_libs(libs: &[SharedLibrary]) -> Result<Self> {
         let mut loader = Self {
-            modules: Vec::with_capacity(libs.len()),
+            modules: Box::default(),
             elf_cache: HashMap::with_capacity(libs.len()),
         };
+        let mut modules = Vec::with_capacity(libs.len());
 
-        loader.load_all_modules(libs);
+        loader.load_all_modules(libs, &mut modules);
+        crate::module_traits::sort_modules_by_avma_start(&mut modules);
+        let module_count = modules.len();
+        loader.modules = modules.into_boxed_slice();
 
         tracing::debug!(
             name: "Core modules summary",
             "CoreModuleLoader: Loaded {} modules from {} shared library entries",
-            loader.modules.len(),
+            module_count,
             libs.len()
         );
 
@@ -62,14 +67,14 @@ impl CoreModuleLoader {
     }
 
     /// Load all modules from shared library entries.
-    fn load_all_modules(&mut self, libs: &[SharedLibrary]) {
+    fn load_all_modules(&mut self, libs: &[SharedLibrary], modules: &mut Vec<ModuleInfo>) {
         for lib in libs {
             let result = if !lib.is_rendezvous {
                 // Per-mapping entry (from NT_FILE): use directly
-                self.load_mapping_module(lib)
+                self.load_mapping_module(lib, modules)
             } else {
                 // Per-library entry (from rendezvous): expand to per-segment
-                self.load_library_modules(lib)
+                self.load_library_modules(lib, modules)
             };
             if let Err(e) = result {
                 tracing::debug!(
@@ -82,11 +87,19 @@ impl CoreModuleLoader {
         }
     }
 
+    fn module_for_address(&self, addr: u64) -> Option<&ModuleInfo> {
+        find_module_by_address_sorted(&self.modules, addr)
+    }
+
     /// Load a single per-mapping module (from NT_FILE entry).
     ///
     /// The SharedLibrary already has avma_start, avma_end, and file_off_start.
     /// We just need to find the matching PT_LOAD segment and compute bases.
-    fn load_mapping_module(&mut self, lib: &SharedLibrary) -> Result<()> {
+    fn load_mapping_module(
+        &mut self,
+        lib: &SharedLibrary,
+        modules: &mut Vec<ModuleInfo>,
+    ) -> Result<()> {
         let path = &lib.path;
         let section_info = self.load_or_get_elf_sections(path)?;
         let name = path_to_name(path);
@@ -128,7 +141,7 @@ impl CoreModuleLoader {
             )
         };
 
-        self.modules.push(ModuleInfo {
+        modules.push(ModuleInfo {
             name,
             path: path.clone(),
             avma_range: lib.avma_start..lib.avma_end,
@@ -145,7 +158,11 @@ impl CoreModuleLoader {
     /// Load per-segment modules from a per-library entry (from rendezvous).
     ///
     /// Expands a single library entry into one ModuleInfo per PT_LOAD segment.
-    fn load_library_modules(&mut self, lib: &SharedLibrary) -> Result<()> {
+    fn load_library_modules(
+        &mut self,
+        lib: &SharedLibrary,
+        modules: &mut Vec<ModuleInfo>,
+    ) -> Result<()> {
         let path = &lib.path;
         let section_info = self.load_or_get_elf_sections(path)?;
         let name = path_to_name(path);
@@ -163,7 +180,7 @@ impl CoreModuleLoader {
             let is_executable =
                 resolved.map_or((seg.p_flags & 0x1) != 0, |resolved| resolved.is_executable);
 
-            self.modules.push(ModuleInfo {
+            modules.push(ModuleInfo {
                 name: name.clone(),
                 path: path.clone(),
                 avma_range: avma_start..avma_end,
@@ -209,6 +226,10 @@ impl ModuleSource for CoreModuleLoader {
 
     fn modules(&self) -> &[ModuleInfo] {
         &self.modules
+    }
+
+    fn find_module(&self, addr: u64) -> Option<&Self::Module> {
+        self.module_for_address(addr)
     }
 }
 
@@ -259,7 +280,8 @@ mod tests {
                     is_executable: true,
                     section_info: Some(fake_exec_section_info()),
                 },
-            ],
+            ]
+            .into_boxed_slice(),
             elf_cache: HashMap::new(),
         };
 
@@ -267,5 +289,52 @@ mod tests {
 
         assert_eq!(fh_modules.len(), 1);
         assert_eq!(fh_modules[0].name(), "libpython.so");
+    }
+
+    #[test]
+    fn test_core_find_module_uses_sorted_address_lookup() {
+        let mut modules = vec![
+            ModuleInfo {
+                name: "liblate.so".into(),
+                path: PathBuf::from("/lib/liblate.so"),
+                avma_range: 0x8000..0x9000,
+                image_base: Some(ModuleImageBase::new(0x8000, 0)),
+                file_off_start: 0,
+                is_python: false,
+                is_executable: true,
+                section_info: Some(fake_exec_section_info()),
+            },
+            ModuleInfo {
+                name: "libpython.so".into(),
+                path: PathBuf::from("/lib/libpython.so"),
+                avma_range: 0x2000..0x3000,
+                image_base: Some(ModuleImageBase::new(0x2000, 0)),
+                file_off_start: 0,
+                is_python: true,
+                is_executable: true,
+                section_info: Some(fake_exec_section_info()),
+            },
+        ];
+        crate::module_traits::sort_modules_by_avma_start(&mut modules);
+        let loader = CoreModuleLoader {
+            modules: modules.into_boxed_slice(),
+            elf_cache: HashMap::new(),
+        };
+
+        assert_eq!(
+            loader
+                .find_module(0x2800)
+                .map(|module| module.name.as_str()),
+            Some("libpython.so")
+        );
+        assert!(loader.find_module(0x5000).is_none());
+        assert_eq!(
+            loader
+                .find_module(0x8800)
+                .map(|module| module.name.as_str()),
+            Some("liblate.so")
+        );
+        assert!(loader.is_python_address(0x2800));
+        assert!(!loader.is_python_address(0x8800));
     }
 }

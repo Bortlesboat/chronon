@@ -379,7 +379,7 @@ impl NativeUnwinder {
             if let Some(ref loader) = self.core_module_loader {
                 return loader.is_python_address(addr);
             }
-            return self.python_ranges.iter().any(|range| range.contains(&addr));
+            self.python_ranges.iter().any(|range| range.contains(&addr))
         }
 
         #[cfg(target_os = "macos")]

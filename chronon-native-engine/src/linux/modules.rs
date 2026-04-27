@@ -5,6 +5,7 @@
 
 use super::types::{ElfSectionInfo, ModuleInfo};
 use crate::error::Result;
+use crate::module_traits::find_module_by_address_sorted;
 use crate::FramehopSectionData;
 use crate::{is_python_module, path_to_name, ModuleImageBase, ModuleSource};
 use std::collections::{HashMap, HashSet};
@@ -21,7 +22,7 @@ use std::sync::Arc;
 pub struct ModuleManager {
     pid: i32,
     /// Sorted by `avma_range.start`, non-overlapping; see `module_for_address`.
-    modules: Vec<ModuleInfo>,
+    modules: Box<[ModuleInfo]>,
     generation: u64,
     elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
     framehop_attempted_paths: HashSet<PathBuf>,
@@ -38,7 +39,7 @@ pub struct ModuleManager {
 
 pub struct EnsureUnwindModulesResult {
     /// `(owning_path, framehop_modules)` for the address, if any modules loaded.
-    pub path_modules: Option<(PathBuf, Vec<framehop::Module<FramehopSectionData>>)>,
+    pub path_modules: Option<(PathBuf, Box<[framehop::Module<FramehopSectionData>]>)>,
     pub metadata_path: Option<PathBuf>,
 }
 
@@ -66,7 +67,7 @@ impl ModuleManager {
     pub fn new(pid: i32) -> Self {
         Self {
             pid,
-            modules: Vec::new(),
+            modules: Box::default(),
             generation: 0,
             elf_cache: HashMap::new(),
             framehop_attempted_paths: HashSet::new(),
@@ -82,7 +83,7 @@ impl ModuleManager {
         crate::module_traits::sort_modules_by_avma_start(&mut modules);
         Self {
             pid: -1,
-            modules,
+            modules: modules.into_boxed_slice(),
             generation: 1,
             elf_cache: HashMap::new(),
             framehop_attempted_paths: HashSet::new(),
@@ -190,7 +191,7 @@ impl ModuleManager {
         if !stale_paths.is_empty() {
             self.retain_elf_cache_for_modules(&new_modules);
             self.apply_cached_section_info(&mut new_modules);
-            self.modules = new_modules;
+            self.modules = new_modules.into_boxed_slice();
             self.generation += 1;
             self.framehop_attempted_paths
                 .retain(|path| !stale_paths.contains(path));
@@ -200,19 +201,20 @@ impl ModuleManager {
     }
 
     fn compute_stale_paths(old: &[ModuleInfo], new: &[ModuleInfo]) -> HashSet<PathBuf> {
-        let sig = |m: &ModuleInfo| {
+        fn sig(m: &ModuleInfo) -> (&Path, std::ops::Range<u64>, u64, bool) {
             (
-                m.path.clone(),
+                m.path.as_path(),
                 m.avma_range.clone(),
                 m.file_off_start,
                 m.is_executable,
             )
-        };
+        }
+
         let old_set: HashSet<_> = old.iter().map(sig).collect();
         let new_set: HashSet<_> = new.iter().map(sig).collect();
         old_set
             .symmetric_difference(&new_set)
-            .map(|(p, ..)| p.clone())
+            .map(|(p, ..)| p.to_path_buf())
             .collect()
     }
 
@@ -242,7 +244,14 @@ impl ModuleManager {
         // Path may contain spaces and a trailing " (deleted)" marker that the
         // kernel appends when the backing file has been unlinked. Rejoin the
         // remaining tokens and strip the marker.
-        let path: String = parts.collect::<Vec<&str>>().join(" ");
+        let path = parts.next().map_or_else(String::new, |first| {
+            let mut path = first.to_string();
+            for part in parts {
+                path.push(' ');
+                path.push_str(part);
+            }
+            path
+        });
         let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
 
         if path.is_empty() || path.starts_with('[') {
@@ -279,7 +288,7 @@ impl ModuleManager {
     /// Each mapping keeps its own `avma_range`, but the resolved image base is
     /// shared across mappings of the same object when correlation succeeds.
     fn compute_mapping_bases(&mut self) {
-        for module in &mut self.modules {
+        for module in self.modules.iter_mut() {
             if let Some(info) = module.section_info.as_ref() {
                 module.image_base = resolve_module_image_base(module, info);
             }
@@ -360,17 +369,7 @@ impl ModuleManager {
     }
 
     fn module_for_address(&self, addr: u64) -> Option<&ModuleInfo> {
-        debug_assert!(
-            self.modules
-                .windows(2)
-                .all(|w| w[0].avma_range.end <= w[1].avma_range.start),
-            "modules must be sorted with non-overlapping ranges for binary search",
-        );
-        let idx = self
-            .modules
-            .partition_point(|module| module.avma_range.start <= addr);
-        let module = self.modules.get(idx.checked_sub(1)?)?;
-        module.avma_range.contains(&addr).then_some(module)
+        find_module_by_address_sorted(&self.modules, addr)
     }
 
     /// Lazily build framehop modules for the executable mapping containing `addr`.
@@ -543,8 +542,7 @@ mod tests {
 
     #[test]
     fn test_parse_maps_line_strips_deleted_suffix() {
-        let line =
-            "7fa000000000-7fa000010000 r-xp 00000000 08:01 1 /tmp/libstale.so (deleted)";
+        let line = "7fa000000000-7fa000010000 r-xp 00000000 08:01 1 /tmp/libstale.so (deleted)";
         let module = ModuleManager::parse_maps_line(line).unwrap();
         assert_eq!(module.path, PathBuf::from("/tmp/libstale.so"));
         assert_eq!(module.name, "libstale.so");
