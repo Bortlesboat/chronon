@@ -16,6 +16,7 @@ use chronon_process::process::corefile::SharedLibrary;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Module loader for core file analysis.
 ///
@@ -28,7 +29,7 @@ pub struct CoreModuleLoader {
     modules: Vec<ModuleInfo>,
 
     /// Cached ELF sections by path
-    elf_cache: HashMap<PathBuf, ElfSectionInfo>,
+    elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
 }
 
 impl CoreModuleLoader {
@@ -170,7 +171,7 @@ impl CoreModuleLoader {
                 file_off_start,
                 is_python,
                 is_executable,
-                section_info: Some(section_info.clone()),
+                section_info: Some(Arc::clone(&section_info)),
             });
         }
 
@@ -178,14 +179,14 @@ impl CoreModuleLoader {
     }
 
     /// Load or retrieve cached ELF sections for a file.
-    fn load_or_get_elf_sections(&mut self, path: &Path) -> Result<ElfSectionInfo> {
+    fn load_or_get_elf_sections(&mut self, path: &Path) -> Result<Arc<ElfSectionInfo>> {
         if let Some(cached) = self.elf_cache.get(path) {
-            return Ok(cached.clone());
+            return Ok(Arc::clone(cached));
         }
 
         let section_info = Arc::new(elf_loader::load_elf_sections_from_path(path)?);
         self.elf_cache
-            .insert(path.to_path_buf(), section_info.clone());
+            .insert(path.to_path_buf(), Arc::clone(&section_info));
         Ok(section_info)
     }
 

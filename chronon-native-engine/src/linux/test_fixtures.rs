@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 /// Section info with a single write-only segment where `p_offset > p_vaddr`,
 /// exercising the underflow path in base-address calculation.
-pub fn fake_underflow_section_info() -> ElfSectionInfo {
-    ElfSectionInfo {
+pub fn fake_underflow_section_info() -> Arc<ElfSectionInfo> {
+    Arc::new(ElfSectionInfo {
         base_svma: 0,
         text_svma: None,
         text_file_range: None,
@@ -28,8 +28,8 @@ pub fn fake_underflow_section_info() -> ElfSectionInfo {
 }
 
 /// Section info for a simple executable with text, eh_frame, and GOT sections.
-pub fn fake_exec_section_info() -> ElfSectionInfo {
-    ElfSectionInfo {
+pub fn fake_exec_section_info() -> Arc<ElfSectionInfo> {
+    Arc::new(ElfSectionInfo {
         base_svma: 0,
         text_svma: Some(0x1000..0x2000),
         text_file_range: Some(0x1000..0x2000),
@@ -51,8 +51,8 @@ pub fn fake_exec_section_info() -> ElfSectionInfo {
 
 /// Hard-case section info with 4 segments and non-zero text offsets,
 /// matching the samply hard-case test scenario.
-pub fn fake_hard_case_section_info() -> ElfSectionInfo {
-    ElfSectionInfo {
+pub fn fake_hard_case_section_info() -> Arc<ElfSectionInfo> {
+    Arc::new(ElfSectionInfo {
         base_svma: 0,
         text_svma: Some(0x14be0c0..(0x14be0c0 + 0xf5bf60)),
         text_file_range: Some(0x14bd0c0..(0x14bd0c0 + 0xf5bf60)),

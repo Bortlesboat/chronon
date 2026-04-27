@@ -105,8 +105,10 @@ pub struct ModuleInfo {
     /// Whether this mapping has executable permissions.
     pub is_executable: bool,
 
-    /// ELF section information for framehop.
-    pub section_info: Option<ElfSectionInfo>,
+    /// ELF section information for framehop. Wrapped in `Arc` so multiple
+    /// mappings of the same library and the elf-section cache share storage
+    /// without deep-cloning `Box<[LoadSegment]>` per copy.
+    pub section_info: Option<Arc<ElfSectionInfo>>,
 }
 
 impl ModuleInfoRecord for ModuleInfo {

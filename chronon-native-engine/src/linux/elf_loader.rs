@@ -254,6 +254,13 @@ pub(crate) fn module_to_framehop(
     module_to_framehop_with_section_info(module, section_info)
 }
 
+#[inline]
+fn svma_range(svma: Option<u64>, data: Option<&ElfSectionData>) -> Option<Range<u64>> {
+    let addr = svma?;
+    let len = data?.len() as u64;
+    Some(addr..addr + len)
+}
+
 pub(crate) fn module_to_framehop_with_section_info(
     module: &ModuleInfo,
     section_info: &ElfSectionInfo,
@@ -268,19 +275,12 @@ pub(crate) fn module_to_framehop_with_section_info(
         stub_helper_svma: None,
         got_svma: section_info.got_svma.clone(),
         unwind_info: None,
-        eh_frame_svma: section_info.eh_frame_svma.and_then(|addr| {
-            section_info
-                .eh_frame
-                .as_ref()
-                .map(|data| addr..(addr + data.len() as u64))
-        }),
+        eh_frame_svma: svma_range(section_info.eh_frame_svma, section_info.eh_frame.as_ref()),
         eh_frame: section_info.eh_frame.clone(),
-        eh_frame_hdr_svma: section_info.eh_frame_hdr_svma.and_then(|addr| {
-            section_info
-                .eh_frame_hdr
-                .as_ref()
-                .map(|data| addr..(addr + data.len() as u64))
-        }),
+        eh_frame_hdr_svma: svma_range(
+            section_info.eh_frame_hdr_svma,
+            section_info.eh_frame_hdr.as_ref(),
+        ),
         eh_frame_hdr: section_info.eh_frame_hdr.clone(),
         debug_frame: None,
         text_segment_svma: None,

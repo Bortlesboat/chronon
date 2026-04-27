@@ -6,11 +6,10 @@
 use super::types::{ElfSectionInfo, ModuleInfo};
 use crate::error::Result;
 use crate::FramehopSectionData;
-#[cfg(test)]
-use crate::ModuleImageBase;
-use crate::{is_python_module, path_to_name, ModuleSource};
+use crate::{is_python_module, path_to_name, ModuleImageBase, ModuleSource};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Manages loaded modules for a target process.
 ///
@@ -21,9 +20,11 @@ use std::path::{Path, PathBuf};
 /// monitors the tail of the `link_map` chain for new library loads.
 pub struct ModuleManager {
     pid: i32,
+    /// Sorted by `avma_range.start`, non-overlapping; see `module_for_address`.
     modules: Vec<ModuleInfo>,
     generation: u64,
-    elf_cache: HashMap<PathBuf, ElfSectionInfo>,
+    elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
+    framehop_attempted_paths: HashSet<PathBuf>,
 
     /// Address of the last `link_map` entry (the one with `l_next == NULL`).
     /// When a new library is loaded, glibc appends it after this entry,
@@ -33,6 +34,21 @@ pub struct ModuleManager {
     /// Whether we've detected a change that still needs a successful
     /// `/proc/<pid>/maps` refresh before we can safely clear the signal.
     refresh_pending: bool,
+}
+
+pub struct EnsureUnwindModulesResult {
+    /// `(owning_path, framehop_modules)` for the address, if any modules loaded.
+    pub path_modules: Option<(PathBuf, Vec<framehop::Module<FramehopSectionData>>)>,
+    pub metadata_path: Option<PathBuf>,
+}
+
+impl EnsureUnwindModulesResult {
+    fn empty() -> Self {
+        Self {
+            path_modules: None,
+            metadata_path: None,
+        }
+    }
 }
 
 /// Minimal reader interface for Linux linker map polling.
@@ -53,6 +69,7 @@ impl ModuleManager {
             modules: Vec::new(),
             generation: 0,
             elf_cache: HashMap::new(),
+            framehop_attempted_paths: HashSet::new(),
             last_link_map_tail: 0,
             refresh_pending: false,
         }
@@ -61,12 +78,14 @@ impl ModuleManager {
     /// Create a module manager with pre-populated modules (for testing).
     #[cfg(test)]
     #[must_use]
-    pub fn with_modules(modules: Vec<ModuleInfo>) -> Self {
+    pub fn with_modules(mut modules: Vec<ModuleInfo>) -> Self {
+        crate::module_traits::sort_modules_by_avma_start(&mut modules);
         Self {
             pid: -1,
             modules,
             generation: 1,
             elf_cache: HashMap::new(),
+            framehop_attempted_paths: HashSet::new(),
             last_link_map_tail: 0,
             refresh_pending: false,
         }
@@ -156,32 +175,45 @@ impl ModuleManager {
         self.generation
     }
 
-    /// Refresh modules from /proc/[pid]/maps.
-    ///
-    /// Returns true if modules changed.
+    /// Refresh modules from `/proc/<pid>/maps`. Returns paths whose mappings
+    /// were added, removed, or relayouted; empty if nothing changed.
     ///
     /// # Errors
-    /// Returns an error if reading /proc/[pid]/maps fails.
-    pub fn refresh(&mut self) -> Result<bool> {
+    /// Returns an error if reading `/proc/<pid>/maps` fails.
+    pub fn refresh(&mut self) -> Result<HashSet<PathBuf>> {
         let maps_path = format!("/proc/{}/maps", self.pid);
         let content = std::fs::read_to_string(&maps_path)?;
 
         let mut new_modules = Self::parse_maps(&content);
-        preserve_existing_section_info(&self.modules, &mut new_modules);
-        let changed = new_modules.len() != self.modules.len()
-            || new_modules.iter().zip(self.modules.iter()).any(|(a, b)| {
-                a.path != b.path
-                    || a.avma_range != b.avma_range
-                    || a.file_off_start != b.file_off_start
-                    || a.is_executable != b.is_executable
-            });
+        let stale_paths = Self::compute_stale_paths(&self.modules, &new_modules);
 
-        if changed {
+        if !stale_paths.is_empty() {
+            self.retain_elf_cache_for_modules(&new_modules);
+            self.apply_cached_section_info(&mut new_modules);
             self.modules = new_modules;
             self.generation += 1;
+            self.framehop_attempted_paths
+                .retain(|path| !stale_paths.contains(path));
         }
 
-        Ok(changed)
+        Ok(stale_paths)
+    }
+
+    fn compute_stale_paths(old: &[ModuleInfo], new: &[ModuleInfo]) -> HashSet<PathBuf> {
+        let sig = |m: &ModuleInfo| {
+            (
+                m.path.clone(),
+                m.avma_range.clone(),
+                m.file_off_start,
+                m.is_executable,
+            )
+        };
+        let old_set: HashSet<_> = old.iter().map(sig).collect();
+        let new_set: HashSet<_> = new.iter().map(sig).collect();
+        old_set
+            .symmetric_difference(&new_set)
+            .map(|(p, ..)| p.clone())
+            .collect()
     }
 
     /// Parse /proc/[pid]/maps content into `ModuleInfo` entries.
@@ -190,14 +222,9 @@ impl ModuleManager {
     /// mappings because non-contiguous mappings (common with PIE executables)
     /// would create incorrect address ranges that overlap with other libraries.
     fn parse_maps(content: &str) -> Vec<ModuleInfo> {
-        let mut modules: Vec<ModuleInfo> = Vec::new();
-
-        for line in content.lines() {
-            if let Some(module) = Self::parse_maps_line(line) {
-                modules.push(module);
-            }
-        }
-
+        let mut modules: Vec<ModuleInfo> =
+            content.lines().filter_map(Self::parse_maps_line).collect();
+        crate::module_traits::sort_modules_by_avma_start(&mut modules);
         modules
     }
 
@@ -212,19 +239,22 @@ impl ModuleManager {
         let offset = parts.next()?;
         let _dev = parts.next()?;
         let _inode = parts.next()?;
-        let path = parts.next()?;
+        // Path may contain spaces and a trailing " (deleted)" marker that the
+        // kernel appends when the backing file has been unlinked. Rejoin the
+        // remaining tokens and strip the marker.
+        let path: String = parts.collect::<Vec<&str>>().join(" ");
+        let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
 
-        if path.starts_with('[') || path.is_empty() {
+        if path.is_empty() || path.starts_with('[') {
             return None;
         }
-
         if !perms.contains('x') && !perms.contains('r') {
             return None;
         }
 
-        let mut addr_parts = addr_range.split('-');
-        let start = u64::from_str_radix(addr_parts.next()?, 16).ok()?;
-        let end = u64::from_str_radix(addr_parts.next()?, 16).ok()?;
+        let (start_s, end_s) = addr_range.split_once('-')?;
+        let start = u64::from_str_radix(start_s, 16).ok()?;
+        let end = u64::from_str_radix(end_s, 16).ok()?;
         let file_offset = u64::from_str_radix(offset, 16).ok()?;
 
         let path_buf = PathBuf::from(path);
@@ -250,56 +280,153 @@ impl ModuleManager {
     /// shared across mappings of the same object when correlation succeeds.
     fn compute_mapping_bases(&mut self) {
         for module in &mut self.modules {
-            let Some(ref info) = module.section_info else {
-                continue;
-            };
-
-            let layout = super::elf_loader::ElfImageLayout::new(info);
-            module.image_base = layout
-                .resolve_mapping(
-                    module.file_off_start,
-                    module.avma_range.start,
-                    module.mapping_span(),
-                )
-                .map(|resolved| resolved.image_base);
+            if let Some(info) = module.section_info.as_ref() {
+                module.image_base = resolve_module_image_base(module, info);
+            }
         }
     }
 
     /// Load ELF sections needed for DWARF unwinding.
-    fn load_elf_sections(&mut self, path: &Path) -> Result<ElfSectionInfo> {
+    fn load_elf_sections(&mut self, path: &Path) -> Result<Arc<ElfSectionInfo>> {
         if let Some(cached) = self.elf_cache.get(path) {
-            return Ok(cached.clone());
+            return Ok(Arc::clone(cached));
         }
 
-        let section_info = super::elf_loader::load_elf_sections_from_path(path)?;
+        let section_info = Arc::new(super::elf_loader::load_elf_sections_from_path(path)?);
         self.elf_cache
-            .insert(path.to_path_buf(), section_info.clone());
+            .insert(path.to_path_buf(), Arc::clone(&section_info));
         Ok(section_info)
     }
 
-    fn ensure_section_info_loaded(&mut self) {
-        let pending_paths: HashSet<PathBuf> = self
-            .modules
-            .iter()
-            .filter(|module| module.section_info.is_none())
-            .map(|module| module.path.clone())
-            .collect();
+    fn retain_elf_cache_for_modules(&mut self, modules: &[ModuleInfo]) {
+        let live_paths: HashSet<&Path> =
+            modules.iter().map(|module| module.path.as_path()).collect();
+        self.elf_cache
+            .retain(|path, _| live_paths.contains(path.as_path()));
+    }
 
-        let mut loaded = HashMap::new();
-        for path in pending_paths {
-            let section_info = self.load_elf_sections(&path).ok();
-            loaded.insert(path, section_info);
-        }
-
-        for module in &mut self.modules {
-            if module.section_info.is_none() {
-                if let Some(Some(section_info)) = loaded.get(&module.path) {
-                    module.section_info = Some(section_info.clone());
-                }
+    fn apply_cached_section_info(&self, modules: &mut [ModuleInfo]) {
+        for module in modules {
+            if let Some(section_info) = self.elf_cache.get(module.path.as_path()) {
+                module.image_base = resolve_module_image_base(module, section_info);
+                module.section_info = Some(Arc::clone(section_info));
             }
+        }
+    }
+
+    fn ensure_section_info_loaded(&mut self) {
+        for idx in 0..self.modules.len() {
+            if self.modules[idx].section_info.is_some() {
+                continue;
+            }
+            let path = self.modules[idx].path.clone();
+            let Ok(info) = self.load_elf_sections(&path) else {
+                continue;
+            };
+            self.modules[idx].section_info = Some(info);
         }
 
         self.compute_mapping_bases();
+    }
+
+    /// Returns true if any matching module's `section_info` or `image_base` was updated.
+    fn apply_section_info_to_path(
+        &mut self,
+        path: &Path,
+        section_info: &Arc<ElfSectionInfo>,
+    ) -> bool {
+        self.modules
+            .iter_mut()
+            .filter(|m| m.path == path)
+            .fold(false, |changed, module| {
+                let same_arc = module
+                    .section_info
+                    .as_ref()
+                    .is_some_and(|existing| Arc::ptr_eq(existing, section_info));
+                if same_arc {
+                    return changed;
+                }
+                let added = module.section_info.is_none();
+                if added {
+                    module.section_info = Some(Arc::clone(section_info));
+                }
+                let image_base = resolve_module_image_base(module, section_info);
+                let rebased = module.image_base != image_base;
+                if rebased {
+                    module.image_base = image_base;
+                }
+                changed || added || rebased
+            })
+    }
+
+    fn module_for_address(&self, addr: u64) -> Option<&ModuleInfo> {
+        debug_assert!(
+            self.modules
+                .windows(2)
+                .all(|w| w[0].avma_range.end <= w[1].avma_range.start),
+            "modules must be sorted with non-overlapping ranges for binary search",
+        );
+        let idx = self
+            .modules
+            .partition_point(|module| module.avma_range.start <= addr);
+        let module = self.modules.get(idx.checked_sub(1)?)?;
+        module.avma_range.contains(&addr).then_some(module)
+    }
+
+    /// Lazily build framehop modules for the executable mapping containing `addr`.
+    /// `metadata_path` is `Some` only when ELF metadata was newly attached
+    /// (caller must refresh symbol modules for that path before symbolization).
+    pub fn ensure_unwind_modules_for_address(&mut self, addr: u64) -> EnsureUnwindModulesResult {
+        let path = {
+            let Some(module) = self
+                .module_for_address(addr)
+                .filter(|module| module.is_executable)
+            else {
+                return EnsureUnwindModulesResult::empty();
+            };
+
+            if self
+                .framehop_attempted_paths
+                .contains(module.path.as_path())
+            {
+                return EnsureUnwindModulesResult::empty();
+            }
+
+            module.path.clone()
+        };
+
+        let section_info = match self.load_elf_sections(&path) {
+            Ok(section_info) => section_info,
+            Err(err) => {
+                tracing::trace!(
+                    target: "chronon::native::modules",
+                    path = %path.display(),
+                    error = %err,
+                    "failed to lazily load ELF unwind sections"
+                );
+                self.framehop_attempted_paths.insert(path);
+                return EnsureUnwindModulesResult::empty();
+            }
+        };
+
+        let metadata_changed = self.apply_section_info_to_path(&path, &section_info);
+        let modules: Box<[_]> = self
+            .modules
+            .iter()
+            .filter(|module| module.path == path && module.is_executable)
+            .filter_map(|module| {
+                super::elf_loader::module_to_framehop_with_section_info(module, &section_info)
+            })
+            .collect();
+
+        let metadata_path = metadata_changed.then(|| path.clone());
+        let path_modules = (!modules.is_empty()).then(|| (path.clone(), modules));
+        self.framehop_attempted_paths.insert(path);
+
+        EnsureUnwindModulesResult {
+            path_modules,
+            metadata_path,
+        }
     }
 
     /// Build framehop modules from loaded executable module mappings.
@@ -307,17 +434,18 @@ impl ModuleManager {
     /// Creates one framehop Module per executable `/proc/[pid]/maps` mapping
     /// with a tight `avma_range` and a resolved image base.
     ///
-    /// Section data (.eh_frame, etc.) is shared across all mappings of the same
-    /// library via Arc-wrapped buffers.
+    /// Section data (.eh_frame, etc.) is shared through cloneable section views.
     pub fn build_framehop_modules(&mut self) -> Vec<framehop::Module<FramehopSectionData>> {
         self.ensure_section_info_loaded();
 
-        let mut section_info_by_path: HashMap<&PathBuf, &ElfSectionInfo> = HashMap::new();
-        for module in &self.modules {
-            if let Some(ref info) = module.section_info {
-                section_info_by_path.entry(&module.path).or_insert(info);
-            }
-        }
+        let section_info_by_path: HashMap<&PathBuf, &ElfSectionInfo> = self
+            .modules
+            .iter()
+            .filter_map(|m| m.section_info.as_ref().map(|info| (&m.path, info)))
+            .fold(HashMap::new(), |mut acc, (path, info)| {
+                acc.entry(path).or_insert(info);
+                acc
+            });
 
         self.modules
             .iter()
@@ -330,6 +458,19 @@ impl ModuleManager {
     }
 }
 
+fn resolve_module_image_base(
+    module: &ModuleInfo,
+    section_info: &ElfSectionInfo,
+) -> Option<ModuleImageBase> {
+    super::elf_loader::ElfImageLayout::new(section_info)
+        .resolve_mapping(
+            module.file_off_start,
+            module.avma_range.start,
+            module.mapping_span(),
+        )
+        .map(|resolved| resolved.image_base)
+}
+
 /// Implement `ModuleSource` trait for generic module lookup.
 ///
 /// This allows `ModuleManager` to be used with generic functions that work
@@ -340,36 +481,9 @@ impl ModuleSource for ModuleManager {
     fn modules(&self) -> &[ModuleInfo] {
         &self.modules
     }
-}
 
-fn preserve_existing_section_info(previous: &[ModuleInfo], new_modules: &mut [ModuleInfo]) {
-    let mut preserved: HashMap<(&Path, u64, u64, u64), _> = HashMap::new();
-    for module in previous {
-        if let Some(section_info) = module.section_info.clone() {
-            preserved.insert(
-                (
-                    &module.path,
-                    module.avma_range.start,
-                    module.avma_range.end,
-                    module.file_off_start,
-                ),
-                section_info,
-            );
-        }
-    }
-
-    for module in new_modules {
-        if module.section_info.is_none() {
-            let key: (&Path, u64, u64, u64) = (
-                &module.path,
-                module.avma_range.start,
-                module.avma_range.end,
-                module.file_off_start,
-            );
-            if let Some(section_info) = preserved.remove(&key) {
-                module.section_info = Some(section_info);
-            }
-        }
+    fn find_module(&self, addr: u64) -> Option<&Self::Module> {
+        self.module_for_address(addr)
     }
 }
 
@@ -417,6 +531,23 @@ mod tests {
         // Test anonymous mapping (should be skipped)
         let line = "7f9999900000-7f9999a00000 r-xp 00000000 00:00 0 [heap]";
         assert!(ModuleManager::parse_maps_line(line).is_none());
+    }
+
+    #[test]
+    fn test_parse_maps_line_handles_path_with_spaces() {
+        let line = "7fa000000000-7fa000010000 r-xp 00000000 08:01 1 /opt/My App/lib/libfoo.so";
+        let module = ModuleManager::parse_maps_line(line).unwrap();
+        assert_eq!(module.path, PathBuf::from("/opt/My App/lib/libfoo.so"));
+        assert_eq!(module.name, "libfoo.so");
+    }
+
+    #[test]
+    fn test_parse_maps_line_strips_deleted_suffix() {
+        let line =
+            "7fa000000000-7fa000010000 r-xp 00000000 08:01 1 /tmp/libstale.so (deleted)";
+        let module = ModuleManager::parse_maps_line(line).unwrap();
+        assert_eq!(module.path, PathBuf::from("/tmp/libstale.so"));
+        assert_eq!(module.name, "libstale.so");
     }
 
     #[test]
@@ -616,9 +747,11 @@ mod tests {
             "Should be 3 modules: 2 for libA, 1 for libB"
         );
 
-        // Collect ranges and sort
-        let mut ranges: Vec<_> = fh_modules.iter().map(|m| m.avma_range().clone()).collect();
-        ranges.sort_by_key(|r| r.start);
+        let ranges: Vec<_> = {
+            let mut v: Vec<_> = fh_modules.iter().map(|m| m.avma_range().clone()).collect();
+            v.sort_by_key(|r| r.start);
+            v
+        };
 
         // No range should overlap with any other
         for pair in ranges.windows(2) {
@@ -669,6 +802,159 @@ mod tests {
         let fh_modules = mgr.build_framehop_modules();
 
         assert_eq!(fh_modules.len(), 0, "No section_info anywhere = no modules");
+    }
+
+    #[test]
+    fn test_cached_elf_sections_survive_for_live_paths() {
+        let kept = PathBuf::from("/lib/libkept.so");
+        let removed = PathBuf::from("/lib/libremoved.so");
+        let mut modules = vec![ModuleInfo {
+            name: "libkept.so".into(),
+            path: kept.clone(),
+            avma_range: 0x7000..0x8000,
+            image_base: None,
+            file_off_start: 0,
+            is_python: false,
+            is_executable: true,
+            section_info: None,
+        }];
+
+        let mut mgr = ModuleManager::with_modules(Vec::new());
+        mgr.elf_cache.insert(kept.clone(), fake_exec_section_info());
+        mgr.elf_cache
+            .insert(removed.clone(), fake_exec_section_info());
+
+        mgr.retain_elf_cache_for_modules(&modules);
+        mgr.apply_cached_section_info(&mut modules);
+
+        assert!(mgr.elf_cache.contains_key(&kept));
+        assert!(!mgr.elf_cache.contains_key(&removed));
+        assert!(modules[0].section_info.is_some());
+        assert_eq!(modules[0].image_base, Some(ModuleImageBase::new(0x7000, 0)));
+    }
+
+    #[test]
+    fn test_lazy_framehop_loads_only_matching_path() {
+        let matching = PathBuf::from("/lib/libmatch.so");
+        let untouched = PathBuf::from("/lib/libuntouched.so");
+        let modules = vec![
+            ModuleInfo {
+                name: "libmatch.so".into(),
+                path: matching.clone(),
+                avma_range: 0x1000..0x2000,
+                image_base: None,
+                file_off_start: 0,
+                is_python: false,
+                is_executable: true,
+                section_info: None,
+            },
+            ModuleInfo {
+                name: "libuntouched.so".into(),
+                path: untouched.clone(),
+                avma_range: 0x3000..0x4000,
+                image_base: None,
+                file_off_start: 0,
+                is_python: false,
+                is_executable: true,
+                section_info: None,
+            },
+        ];
+
+        let mut mgr = ModuleManager::with_modules(modules);
+        mgr.elf_cache
+            .insert(matching.clone(), fake_exec_section_info());
+        mgr.elf_cache
+            .insert(untouched.clone(), fake_exec_section_info());
+
+        let result = mgr.ensure_unwind_modules_for_address(0x1800);
+
+        assert!(result.metadata_path.is_some());
+        let (_, modules) = result.path_modules.expect("modules loaded");
+        assert_eq!(modules.len(), 1);
+        assert!(mgr.framehop_attempted_paths.contains(&matching));
+        assert!(!mgr.framehop_attempted_paths.contains(&untouched));
+        assert!(mgr
+            .modules
+            .iter()
+            .find(|module| module.path == untouched)
+            .unwrap()
+            .section_info
+            .is_none());
+    }
+
+    #[test]
+    fn test_lazy_framehop_address_in_gap_does_not_load() {
+        let path = PathBuf::from("/lib/libgap.so");
+        let modules = vec![
+            ModuleInfo {
+                name: "libgap.so".into(),
+                path: path.clone(),
+                avma_range: 0x1000..0x2000,
+                image_base: None,
+                file_off_start: 0,
+                is_python: false,
+                is_executable: true,
+                section_info: None,
+            },
+            ModuleInfo {
+                name: "libgap.so".into(),
+                path: path.clone(),
+                avma_range: 0x4000..0x5000,
+                image_base: None,
+                file_off_start: 0x3000,
+                is_python: false,
+                is_executable: true,
+                section_info: None,
+            },
+        ];
+
+        let mut mgr = ModuleManager::with_modules(modules);
+        mgr.elf_cache.insert(path, fake_exec_section_info());
+
+        let result = mgr.ensure_unwind_modules_for_address(0x2800);
+
+        assert!(result.path_modules.is_none());
+        assert!(result.metadata_path.is_none());
+        assert!(mgr.framehop_attempted_paths.is_empty());
+    }
+
+    #[test]
+    fn test_find_module_uses_sorted_address_lookup() {
+        let modules = vec![
+            ModuleInfo {
+                name: "liblate.so".into(),
+                path: PathBuf::from("/lib/liblate.so"),
+                avma_range: 0x5000..0x6000,
+                image_base: None,
+                file_off_start: 0,
+                is_python: false,
+                is_executable: true,
+                section_info: None,
+            },
+            ModuleInfo {
+                name: "libearly.so".into(),
+                path: PathBuf::from("/lib/libearly.so"),
+                avma_range: 0x1000..0x2000,
+                image_base: None,
+                file_off_start: 0,
+                is_python: true,
+                is_executable: true,
+                section_info: None,
+            },
+        ];
+        let mgr = ModuleManager::with_modules(modules);
+
+        assert_eq!(
+            mgr.find_module(0x1800).map(|module| module.name.as_str()),
+            Some("libearly.so")
+        );
+        assert!(mgr.find_module(0x3000).is_none());
+        assert_eq!(
+            mgr.find_module(0x5800).map(|module| module.name.as_str()),
+            Some("liblate.so")
+        );
+        assert!(mgr.is_python_address(0x1800));
+        assert!(!mgr.is_python_address(0x5800));
     }
 
     #[test]
