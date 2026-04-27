@@ -8,16 +8,13 @@
 
 use super::elf_loader;
 use super::types::{ElfSectionInfo, ModuleInfo};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::FramehopSectionData;
 use crate::ModuleImageBase;
 use crate::{is_python_module, path_to_name, ModuleSource};
 use chronon_process::process::corefile::SharedLibrary;
 
-use goblin::elf::Elf;
-use memmap2::Mmap;
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Module loader for core file analysis.
@@ -186,13 +183,7 @@ impl CoreModuleLoader {
             return Ok(cached.clone());
         }
 
-        let file = File::open(path)?;
-        let mmap = unsafe { Mmap::map(&file) }?;
-        let elf = Elf::parse(&mmap).map_err(|e| {
-            Error::RuntimeError(format!("Failed to parse ELF {}: {}", path.display(), e))
-        })?;
-
-        let section_info = elf_loader::extract_elf_sections(&elf, &mmap);
+        let section_info = Arc::new(elf_loader::load_elf_sections_from_path(path)?);
         self.elf_cache
             .insert(path.to_path_buf(), section_info.clone());
         Ok(section_info)

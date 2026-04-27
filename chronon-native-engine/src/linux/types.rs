@@ -1,11 +1,77 @@
 //! Shared Linux module and ELF metadata types.
 
 use crate::{ModuleImageBase, ModuleInfoRecord};
+use memmap2::Mmap;
+use std::fmt;
+use std::ops::Deref;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use chronon_process::elf::LoadSegment;
+
+#[derive(Clone)]
+pub struct ElfSectionData {
+    storage: ElfSectionStorage,
+    range: Range<usize>,
+}
+
+#[derive(Clone)]
+enum ElfSectionStorage {
+    Owned(Arc<[u8]>),
+    Mmap(Arc<Mmap>),
+}
+
+impl ElfSectionData {
+    #[must_use]
+    pub fn owned(data: impl Into<Arc<[u8]>>) -> Self {
+        let data = data.into();
+        Self {
+            range: 0..data.len(),
+            storage: ElfSectionStorage::Owned(data),
+        }
+    }
+
+    pub(crate) fn mmap(mmap: Arc<Mmap>, range: Range<usize>) -> Option<Self> {
+        (range.start <= range.end && range.end <= mmap.len()).then_some(Self {
+            storage: ElfSectionStorage::Mmap(mmap),
+            range,
+        })
+    }
+}
+
+impl Deref for ElfSectionData {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        match &self.storage {
+            ElfSectionStorage::Owned(data) => &data[self.range.clone()],
+            ElfSectionStorage::Mmap(mmap) => &mmap[self.range.clone()],
+        }
+    }
+}
+
+impl AsRef<[u8]> for ElfSectionData {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl fmt::Debug for ElfSectionData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ElfSectionData")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+impl PartialEq for ElfSectionData {
+    fn eq(&self, other: &Self) -> bool {
+        self.deref() == other.deref()
+    }
+}
+
+impl Eq for ElfSectionData {}
 
 /// Information about a loaded module/DSO in the target process.
 ///
@@ -62,9 +128,8 @@ impl ModuleInfo {
 
 /// ELF section addresses and data needed for DWARF unwinding.
 ///
-/// The `eh_frame` and `eh_frame_hdr` fields are wrapped in `Arc` to enable
-/// cheap cloning when sharing section info between multiple memory mappings
-/// of the same library.
+/// `eh_frame` and `eh_frame_hdr` clone cheaply so multiple mappings of the same
+/// library share storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElfSectionInfo {
     /// Base stated virtual address from the first PT_LOAD segment.
@@ -80,17 +145,17 @@ pub struct ElfSectionInfo {
     pub eh_frame_svma: Option<u64>,
 
     /// .eh_frame section data
-    pub eh_frame: Option<Arc<[u8]>>,
+    pub eh_frame: Option<ElfSectionData>,
 
     /// .eh_frame_hdr section address (SVMA)
     pub eh_frame_hdr_svma: Option<u64>,
 
     /// .eh_frame_hdr section data
-    pub eh_frame_hdr: Option<Arc<[u8]>>,
+    pub eh_frame_hdr: Option<ElfSectionData>,
 
     /// .got section range (SVMA)
     pub got_svma: Option<Range<u64>>,
 
     /// PT_LOAD segments sorted by file offset.
-    pub load_segments: Vec<LoadSegment>,
+    pub load_segments: Box<[LoadSegment]>,
 }

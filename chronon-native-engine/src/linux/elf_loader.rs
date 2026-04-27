@@ -4,7 +4,7 @@
 //! needed by framehop for stack unwinding. Used by both `ModuleManager`
 //! (live processes) and `CoreModuleLoader` (core files).
 
-use super::types::{ElfSectionInfo, ModuleInfo};
+use super::types::{ElfSectionData, ElfSectionInfo, ModuleInfo};
 use crate::error::{Error, Result};
 use crate::{FramehopSectionData, ModuleImageBase};
 use chronon_process::elf::{
@@ -131,46 +131,34 @@ impl<'a> ElfImageLayout<'a> {
     }
 }
 
-/// Extract ELF section information needed for DWARF unwinding.
-///
-/// This is the core extraction logic shared between `ModuleManager` and
-/// `CoreModuleLoader`.
-pub(crate) fn extract_elf_sections(elf: &Elf, mmap: &Mmap) -> ElfSectionInfo {
-    let base_svma = calculate_base_svma(elf);
-    let eh_frame = find_section_by_name(".eh_frame", elf, mmap);
-    let eh_frame_hdr = find_section_by_name(".eh_frame_hdr", elf, mmap);
-    let text_svma = find_section_range(".text", elf);
-    let text_file_range = find_section_file_range(".text", elf);
-    let got_svma = find_section_range(".got", elf);
-    let load_segments = collect_load_segments(elf);
-
-    ElfSectionInfo {
-        base_svma,
-        text_svma,
-        text_file_range,
-        eh_frame_svma: eh_frame.as_ref().map(|(addr, _)| *addr),
-        eh_frame: eh_frame.map(|(_, data)| Arc::from(data)),
-        eh_frame_hdr_svma: eh_frame_hdr.as_ref().map(|(addr, _)| *addr),
-        eh_frame_hdr: eh_frame_hdr.map(|(_, data)| Arc::from(data)),
-        got_svma,
-        load_segments,
-    }
-}
-
-/// Load ELF sections from a file path.
-///
-/// Opens the file, memory maps it, parses the ELF, and extracts sections.
-/// This is a convenience wrapper around `extract_elf_sections`.
 pub(crate) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo> {
     use std::fs::File;
 
     let file = File::open(path)?;
-    let mmap = unsafe { Mmap::map(&file) }?;
-    let elf = Elf::parse(&mmap).map_err(|e| {
+    let mmap = Arc::new(unsafe { Mmap::map(&file) }?);
+    let elf = Elf::parse(&mmap[..]).map_err(|e| {
         Error::RuntimeError(format!("Failed to parse ELF {}: {}", path.display(), e))
     })?;
 
-    Ok(extract_elf_sections(&elf, &mmap))
+    let eh_frame = find_section_range_in_file(".eh_frame", &elf).and_then(|(addr, range)| {
+        ElfSectionData::mmap(Arc::clone(&mmap), range).map(|data| (addr, data))
+    });
+    let eh_frame_hdr =
+        find_section_range_in_file(".eh_frame_hdr", &elf).and_then(|(addr, range)| {
+            ElfSectionData::mmap(Arc::clone(&mmap), range).map(|data| (addr, data))
+        });
+
+    Ok(ElfSectionInfo {
+        base_svma: calculate_base_svma(&elf),
+        text_svma: find_section_range(".text", &elf),
+        text_file_range: find_section_file_range(".text", &elf),
+        eh_frame_svma: eh_frame.as_ref().map(|(addr, _)| *addr),
+        eh_frame: eh_frame.map(|(_, data)| data),
+        eh_frame_hdr_svma: eh_frame_hdr.as_ref().map(|(addr, _)| *addr),
+        eh_frame_hdr: eh_frame_hdr.map(|(_, data)| data),
+        got_svma: find_section_range(".got", &elf),
+        load_segments: collect_load_segments(&elf).into_boxed_slice(),
+    })
 }
 
 /// Calculate the base SVMA from `PT_LOAD` segments.
@@ -193,13 +181,11 @@ fn find_section_header<'a>(name: &str, elf: &'a Elf) -> Option<&'a goblin::elf::
     })
 }
 
-/// Find a section by name and return its address and data.
-// 64-bit only target: ELF section offsets and sizes fit in usize
-fn find_section_by_name(name: &str, elf: &Elf, mmap: &Mmap) -> Option<(u64, Vec<u8>)> {
+fn find_section_range_in_file(name: &str, elf: &Elf) -> Option<(u64, Range<usize>)> {
     let sh = find_section_header(name, elf)?;
-    let start = sh.sh_offset as usize;
-    let end = start + sh.sh_size as usize;
-    (end <= mmap.len()).then(|| (sh.sh_addr, mmap[start..end].to_vec()))
+    let start = sh.sh_offset.try_into().ok()?;
+    let size: usize = sh.sh_size.try_into().ok()?;
+    Some((sh.sh_addr, start..start.checked_add(size)?))
 }
 
 /// Find a section by name and return its SVMA range.
@@ -240,20 +226,17 @@ fn resolve_image_base_from_reference(
 /// Returns (`min_vaddr`, `max_vaddr`) covering all loadable segments.
 #[cfg(test)]
 fn calculate_memory_range(elf: &Elf) -> (u64, u64) {
-    let mut vaddr_min = u64::MAX;
-    let mut vaddr_max = 0u64;
-
-    for ph in &elf.program_headers {
-        if ph.p_type == PT_LOAD {
-            vaddr_min = vaddr_min.min(ph.p_vaddr);
-            vaddr_max = vaddr_max.max(ph.p_vaddr + ph.p_memsz);
-        }
-    }
-
-    if vaddr_min == u64::MAX {
+    let (min, max) = elf
+        .program_headers
+        .iter()
+        .filter(|ph| ph.p_type == PT_LOAD)
+        .fold((u64::MAX, 0u64), |(mi, ma), ph| {
+            (mi.min(ph.p_vaddr), ma.max(ph.p_vaddr + ph.p_memsz))
+        });
+    if min == u64::MAX {
         (0, 0)
     } else {
-        (vaddr_min, vaddr_max)
+        (min, max)
     }
 }
 
@@ -328,24 +311,18 @@ mod tests {
             "/usr/lib/libc.so.6",
         ];
 
-        let mut found = false;
-        for path in &libc_paths {
-            if let Ok(result) = load_elf_sections_from_path(Path::new(path)) {
-                found = true;
-                // libc should have .text and .eh_frame
-                assert!(result.text_svma.is_some(), "libc should have .text section");
-                assert!(
-                    result.eh_frame.is_some() || result.eh_frame_hdr.is_some(),
-                    "libc should have .eh_frame or .eh_frame_hdr"
-                );
-                // base_svma of 0 is valid for position-independent executables
-                break;
-            }
-        }
-        if !found {
-            // Skip test if no libc found (shouldn't happen on Linux)
+        let result = libc_paths
+            .iter()
+            .find_map(|path| load_elf_sections_from_path(Path::new(path)).ok());
+        let Some(result) = result else {
             eprintln!("No libc found, skipping test");
-        }
+            return;
+        };
+        assert!(result.text_svma.is_some(), "libc should have .text section");
+        assert!(
+            result.eh_frame.is_some() || result.eh_frame_hdr.is_some(),
+            "libc should have .eh_frame or .eh_frame_hdr"
+        );
     }
 
     #[test]
@@ -407,7 +384,7 @@ mod tests {
             eh_frame_hdr_svma: None,
             eh_frame_hdr: None,
             got_svma: None,
-            load_segments: Vec::new(),
+            load_segments: Box::default(),
         };
 
         let resolved = ElfImageLayout::new(&section_info)
@@ -433,7 +410,8 @@ mod tests {
                 p_memsz: 0x1000,
                 p_vaddr: 0x23c10,
                 p_flags: 0x5,
-            }],
+            }]
+            .into_boxed_slice(),
         };
 
         let resolved = ElfImageLayout::new(&section_info)
@@ -480,8 +458,11 @@ mod tests {
                 if let Ok(mmap) = unsafe { Mmap::map(&file) } {
                     if let Ok(elf) = Elf::parse(&mmap) {
                         // .nonexistent_section_xyz should not exist
-                        let missing = find_section_by_name(".nonexistent_section_xyz", &elf, &mmap);
-                        assert!(missing.is_none(), "nonexistent section should return None");
+                        let missing = find_section_range_in_file(".nonexistent_section_xyz", &elf);
+                        assert!(
+                            missing.is_none(),
+                            "nonexistent section file range should return None"
+                        );
 
                         let missing_range = find_section_range(".nonexistent_section_xyz", &elf);
                         assert!(

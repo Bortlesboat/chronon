@@ -11,4 +11,4 @@ pub mod types;
 
 pub use core_modules::CoreModuleLoader;
 pub use modules::{LinkMapReader, ModuleManager};
-pub use types::{ElfSectionInfo, ModuleInfo};
+pub use types::{ElfSectionData, ElfSectionInfo, ModuleInfo};

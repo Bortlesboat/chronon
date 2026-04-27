@@ -119,7 +119,9 @@ pub mod utils;
 
 #[cfg(target_os = "macos")]
 pub(crate) type FramehopSectionData = crate::macos::SectionBytes;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(crate) type FramehopSectionData = crate::linux::ElfSectionData;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) type FramehopSectionData = std::sync::Arc<[u8]>;
 
 #[cfg(target_os = "macos")]

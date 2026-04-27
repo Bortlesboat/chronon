@@ -1,6 +1,6 @@
 //! Shared test fixtures for Linux ELF module tests.
 
-use super::types::ElfSectionInfo;
+use super::types::{ElfSectionData, ElfSectionInfo};
 use chronon_process::elf::LoadSegment;
 use std::sync::Arc;
 
@@ -22,8 +22,9 @@ pub fn fake_underflow_section_info() -> ElfSectionInfo {
             p_memsz: 0x6878,
             p_vaddr: 0x11a000,
             p_flags: 0x2, // PF_W
-        }],
-    }
+        }]
+        .into_boxed_slice(),
+    })
 }
 
 /// Section info for a simple executable with text, eh_frame, and GOT sections.
@@ -33,9 +34,9 @@ pub fn fake_exec_section_info() -> ElfSectionInfo {
         text_svma: Some(0x1000..0x2000),
         text_file_range: Some(0x1000..0x2000),
         eh_frame_svma: Some(0x3000),
-        eh_frame: Some(Arc::from(vec![0u8; 64])),
+        eh_frame: Some(ElfSectionData::owned(vec![0u8; 64])),
         eh_frame_hdr_svma: Some(0x3100),
-        eh_frame_hdr: Some(Arc::from(vec![0u8; 32])),
+        eh_frame_hdr: Some(ElfSectionData::owned(vec![0u8; 32])),
         got_svma: Some(0x4000..0x4100),
         load_segments: vec![LoadSegment {
             p_offset: 0,
@@ -43,8 +44,9 @@ pub fn fake_exec_section_info() -> ElfSectionInfo {
             p_memsz: 0x5000,
             p_vaddr: 0,
             p_flags: 0x5, // PF_R | PF_X
-        }],
-    }
+        }]
+        .into_boxed_slice(),
+    })
 }
 
 /// Hard-case section info with 4 segments and non-zero text offsets,
@@ -88,6 +90,7 @@ pub fn fake_hard_case_section_info() -> ElfSectionInfo {
                 p_vaddr: 0x24aa940,
                 p_flags: 0x6,
             },
-        ],
-    }
+        ]
+        .into_boxed_slice(),
+    })
 }
