@@ -19,6 +19,10 @@ use chronon_process::CapturedRegs;
 use chronon_native_engine::linux::{CoreModuleLoader, LinkMapReader, ModuleManager};
 #[cfg(target_os = "linux")]
 use chronon_process::process::corefile::SharedLibrary;
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 use chronon_native_engine::macos::DyldModuleManager;
@@ -60,6 +64,14 @@ pub struct NativeUnwinder {
     #[cfg(target_os = "linux")]
     core_module_loader: Option<CoreModuleLoader>,
 
+    #[cfg(target_os = "linux")]
+    python_ranges: Box<[std::ops::Range<u64>]>,
+
+    /// Reusable scratch set: paths whose ELF metadata was newly attached
+    /// during the current lazy unwind. Cleared at the start of every walk.
+    #[cfg(target_os = "linux")]
+    lazy_metadata_paths: HashSet<PathBuf>,
+
     core: NativeUnwinderCore,
     stop_refresh_after_exit: bool,
 }
@@ -74,6 +86,8 @@ impl NativeUnwinder {
         Ok(Self {
             module_manager: ModuleManager::new(pid),
             core_module_loader: None,
+            python_ranges: Box::default(),
+            lazy_metadata_paths: HashSet::new(),
             core: NativeUnwinderCore::new(pid, config),
             stop_refresh_after_exit: false,
         })
@@ -110,6 +124,8 @@ impl NativeUnwinder {
         Ok(Self {
             module_manager: ModuleManager::new(-1),
             core_module_loader: Some(core_loader),
+            python_ranges: Box::default(),
+            lazy_metadata_paths: HashSet::new(),
             core,
             stop_refresh_after_exit: false,
         })
@@ -126,10 +142,15 @@ impl NativeUnwinder {
     }
 
     pub fn set_config(&mut self, config: NativeConfig) {
-        let symbolize = config.symbolize;
+        let enable_symbolization = !self.core.config().symbolize && config.symbolize;
         self.core.set_config(config);
+        if enable_symbolization {
+            self.sync_symbol_modules();
+        }
+    }
 
-        if !symbolize {
+    fn sync_symbol_modules(&mut self) {
+        if !self.core.config().symbolize {
             return;
         }
 
@@ -155,12 +176,46 @@ impl NativeUnwinder {
         self.core.set_symbol_modules(sym_modules);
     }
 
+    #[cfg(target_os = "linux")]
+    fn rebuild_python_ranges(&mut self) {
+        self.python_ranges = self
+            .module_manager
+            .modules()
+            .iter()
+            .filter(|module| module.is_python)
+            .map(|module| module.avma_range.clone())
+            .collect();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_symbol_modules_for_path(&mut self, path: &Path) {
+        let sym_modules: Box<[SymModule]> = self
+            .module_manager
+            .modules()
+            .iter()
+            .filter(|module| module.path == path)
+            .map(SymModule::from)
+            .collect();
+        self.core.update_symbol_modules_for_path(path, sym_modules);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_symbol_modules_for_paths(&mut self, paths: &HashSet<PathBuf>) {
+        if paths.is_empty() || !self.core.config().symbolize || self.core_module_loader.is_some() {
+            return;
+        }
+        for path in paths {
+            self.sync_symbol_modules_for_path(path);
+        }
+        self.core.prefetch_linux_debug_redirects(paths);
+    }
+
     /// Refresh module mappings and rebuild internal unwind/symbol maps if changed.
     ///
     /// # Errors
     /// Returns an error if module refresh fails.
     pub fn refresh_modules(&mut self) -> Result<()> {
-        if self.module_manager.refresh().map_err(|e| match e {
+        let stale_paths = self.module_manager.refresh().map_err(|e| match e {
             NativeError::Io(err) => Error::Io(err),
             NativeError::RuntimeError(msg) => Error::RuntimeError(msg),
             NativeError::InvalidData(msg) => Error::InvalidData(msg),
@@ -173,19 +228,24 @@ impl NativeUnwinder {
                 size,
                 source,
             },
-        })? {
-            self.core
-                .replace_framehop_modules(self.module_manager.build_framehop_modules());
-
-            let sym_modules: Vec<SymModule> = self
-                .module_manager
-                .modules()
-                .iter()
-                .map(SymModule::from)
-                .collect();
-            self.core.set_symbol_modules(sym_modules);
+        })?;
+        if stale_paths.is_empty() {
+            return Ok(());
         }
 
+        #[cfg(target_os = "linux")]
+        {
+            if self.core_module_loader.is_none() {
+                self.core.remove_framehop_modules_for_paths(&stale_paths);
+                self.rebuild_python_ranges();
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        self.core
+            .replace_framehop_modules(self.module_manager.build_framehop_modules());
+
+        self.sync_symbol_modules();
         Ok(())
     }
 
@@ -199,15 +259,35 @@ impl NativeUnwinder {
     ) -> Result<NativeStack> {
         #[cfg(target_os = "linux")]
         {
-            self.core
-                .unwind_live_raw(captured, |addr| {
-                    if let Some(ref loader) = self.core_module_loader {
-                        loader.is_python_address(addr)
-                    } else {
-                        self.module_manager.is_python_address(addr)
-                    }
-                })
-                .map_err(Error::RuntimeError)
+            if let Some(ref loader) = self.core_module_loader {
+                return self
+                    .core
+                    .unwind_live_raw(captured, |addr| loader.is_python_address(addr))
+                    .map_err(Error::RuntimeError);
+            }
+
+            self.lazy_metadata_paths.clear();
+            let core = &mut self.core;
+            let module_manager = &mut self.module_manager;
+            let metadata_paths = &mut self.lazy_metadata_paths;
+            let python_ranges = &self.python_ranges;
+            let result = core
+                .unwind_live_raw_lazy(
+                    captured,
+                    |addr| {
+                        let loaded = module_manager.ensure_unwind_modules_for_address(addr);
+                        if let Some(path) = loaded.metadata_path {
+                            metadata_paths.insert(path);
+                        }
+                        loaded.path_modules
+                    },
+                    |addr| python_ranges.iter().any(|range| range.contains(&addr)),
+                )
+                .map_err(Error::RuntimeError);
+            let paths = std::mem::take(&mut self.lazy_metadata_paths);
+            self.sync_symbol_modules_for_paths(&paths);
+            self.lazy_metadata_paths = paths;
+            result
         }
 
         #[cfg(target_os = "macos")]
@@ -258,23 +338,51 @@ impl NativeUnwinder {
     where
         F: FnMut(u64) -> std::result::Result<u64, ()>,
     {
-        self.core
-            .unwind_with_memory_reader(regs, &mut read_memory, |addr| {
-                if let Some(ref loader) = self.core_module_loader {
+        if let Some(ref loader) = self.core_module_loader {
+            return self
+                .core
+                .unwind_with_memory_reader(regs, &mut read_memory, |addr| {
                     loader.is_python_address(addr)
-                } else {
-                    self.module_manager.is_python_address(addr)
-                }
-            })
-            .map_err(Error::RuntimeError)
+                })
+                .map_err(Error::RuntimeError);
+        }
+
+        self.lazy_metadata_paths.clear();
+        let core = &mut self.core;
+        let module_manager = &mut self.module_manager;
+        let metadata_paths = &mut self.lazy_metadata_paths;
+        let python_ranges = &self.python_ranges;
+        let raw_result = core
+            .unwind_with_memory_reader_raw_lazy(
+                regs,
+                &mut read_memory,
+                |addr| {
+                    let loaded = module_manager.ensure_unwind_modules_for_address(addr);
+                    if let Some(path) = loaded.metadata_path {
+                        metadata_paths.insert(path);
+                    }
+                    loaded.path_modules
+                },
+                |addr| python_ranges.iter().any(|range| range.contains(&addr)),
+            )
+            .map_err(Error::RuntimeError);
+        let paths = std::mem::take(&mut self.lazy_metadata_paths);
+        self.sync_symbol_modules_for_paths(&paths);
+        self.lazy_metadata_paths = paths;
+        raw_result.map(|stack| self.symbolize_stack(stack))
     }
 
     #[must_use]
     pub fn is_python_address(&self, addr: u64) -> bool {
         #[cfg(target_os = "linux")]
-        if let Some(ref loader) = self.core_module_loader {
-            return loader.is_python_address(addr);
+        {
+            if let Some(ref loader) = self.core_module_loader {
+                return loader.is_python_address(addr);
+            }
+            return self.python_ranges.iter().any(|range| range.contains(&addr));
         }
+
+        #[cfg(target_os = "macos")]
         self.module_manager.is_python_address(addr)
     }
 

@@ -6,39 +6,55 @@ use crate::{
     NativeUnwinderStats, SymModule, SymbolizerWrapper,
 };
 use chronon_process::CapturedRegs;
-use framehop::Unwinder;
+use framehop::{FrameAddress, Unwinder};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// Walk frames using the architecture-specific register type and collect
-/// raw (unsymbolized) native frames.
-///
-/// This is a macro rather than a generic function because `framehop::Unwinder`
-/// uses distinct register types per architecture (`UnwindRegsX86_64` vs
-/// `UnwindRegsAarch64`) that do not share a trait.
+/// Framehop modules attached on-demand for an address, paired with the
+/// owning library path so they can be tracked per-path.
+pub type InjectedModules = (PathBuf, Box<[framehop::Module<FramehopSectionData>]>);
+
+/// Manual unwind loop (not `iter_frames`) so callers can register framehop
+/// modules between frames for lazy metadata loading.
 macro_rules! do_unwind_with_reader_raw {
-    ($self:expr, $pc:expr, $regs:expr, $read_fn:expr, $is_python_runtime:expr) => {{
-        let mut frames = Vec::with_capacity(128);
-        let mut iter =
-            $self
-                .unwinder
-                .iter_frames($pc, $regs, &mut $self.cache, $read_fn);
-
+    ($self:expr, $pc:expr, $regs:expr, $read_fn:expr, $inject_modules:expr, $is_python_runtime:expr) => {{
+        let mut frames = Vec::with_capacity($self.config.max_frames.min(128));
+        let mut regs = $regs;
+        let mut frame_addr = FrameAddress::InstructionPointer($pc);
         let mut stop_reason = NativeUnwindStopReason::Complete;
+
         loop {
-            match iter.next() {
-                Ok(Some(frame_addr)) => {
-                    if frames.len() >= $self.config.max_frames {
-                        stop_reason = NativeUnwindStopReason::MaxFrames;
+            if frames.len() >= $self.config.max_frames {
+                stop_reason = NativeUnwindStopReason::MaxFrames;
+                break;
+            }
+
+            let addr = frame_addr.address_for_lookup();
+            if let Some((path, modules)) = ($inject_modules)(addr) {
+                $self.add_framehop_modules_for_path(path, modules);
+            }
+            frames.push(NativeFrame {
+                pc: addr,
+                sp: 0,
+                symbol: None,
+                is_python_runtime: $is_python_runtime(addr),
+            });
+            $self.stats.record_frame();
+
+            match $self
+                .unwinder
+                .unwind_frame(frame_addr, &mut regs, &mut $self.cache, $read_fn)
+            {
+                Ok(Some(return_address)) => match FrameAddress::from_return_address(return_address)
+                {
+                    Some(next) => frame_addr = next,
+                    None => {
+                        stop_reason =
+                            NativeUnwindStopReason::FramehopError(framehop::Error::ReturnAddressIsNull);
                         break;
                     }
-                    let addr = frame_addr.address_for_lookup();
-                    frames.push(NativeFrame {
-                        pc: addr,
-                        sp: 0,
-                        symbol: None,
-                        is_python_runtime: $is_python_runtime(addr),
-                    });
-                    $self.stats.record_frame();
-                }
+                },
                 Ok(None) => break,
                 Err(e) => {
                     tracing::debug!(name: "Framehop unwind error", "framehop error after {} frames: {:?}", frames.len(), e);
@@ -77,7 +93,10 @@ pub struct NativeUnwinderCore {
 
     config: NativeConfig,
     stats: NativeUnwinderStats,
-    tracked_module_starts: Vec<u64>,
+    /// `(owning_path, avma_start)` for each loaded framehop module.
+    /// `None` is used by callers that always full-replace (macOS, core)
+    /// and never need selective removal by path.
+    tracked_modules: Vec<(Option<Arc<PathBuf>>, u64)>,
     addr_buf: Vec<u64>,
 }
 
@@ -109,7 +128,7 @@ impl NativeUnwinderCore {
             cache: CacheAarch64::new(),
             config,
             stats: NativeUnwinderStats::default(),
-            tracked_module_starts: Vec::new(),
+            tracked_modules: Vec::new(),
             addr_buf: Vec::new(),
         }
     }
@@ -150,17 +169,73 @@ impl NativeUnwinderCore {
         }
     }
 
+    pub fn update_symbol_modules_for_path(&mut self, path: &Path, sym_modules: Box<[SymModule]>) {
+        if let Some(ref mut sym) = self.symbolizer {
+            sym.update_modules_for_path(path, sym_modules);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn prefetch_linux_debug_redirects<P>(&mut self, paths: impl IntoIterator<Item = P>)
+    where
+        P: AsRef<Path>,
+    {
+        if let Some(ref mut sym) = self.symbolizer {
+            sym.prefetch_linux_debug_redirects(paths);
+        }
+    }
+
+    /// Clear all framehop modules then add `modules`. Used by macOS and
+    /// core-file paths that always reload everything; the path is left
+    /// untracked because these callers never selectively remove by path.
     pub fn replace_framehop_modules(
         &mut self,
         modules: Vec<framehop::Module<FramehopSectionData>>,
     ) {
-        for start in &self.tracked_module_starts {
-            self.unwinder.remove_module(*start);
-        }
-        self.tracked_module_starts.clear();
-
+        self.clear_framehop_modules();
         for module in modules {
-            self.tracked_module_starts.push(module.avma_range().start);
+            self.tracked_modules.push((None, module.avma_range().start));
+            self.unwinder.add_module(module);
+        }
+    }
+
+    fn clear_framehop_modules(&mut self) {
+        for (_, start) in self.tracked_modules.drain(..) {
+            self.unwinder.remove_module(start);
+        }
+    }
+
+    /// Remove only the framehop modules whose owning path is in `paths`.
+    /// Live Linux refresh uses this to preserve lazy-attached metadata for
+    /// unchanged libraries across `/proc/<pid>/maps` refreshes.
+    pub fn remove_framehop_modules_for_paths(&mut self, paths: &HashSet<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.tracked_modules.len() {
+            let matches = self.tracked_modules[i]
+                .0
+                .as_ref()
+                .is_some_and(|p| paths.contains(p.as_ref()));
+            if matches {
+                let (_, start) = self.tracked_modules.swap_remove(i);
+                self.unwinder.remove_module(start);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn add_framehop_modules_for_path(
+        &mut self,
+        path: PathBuf,
+        modules: Box<[framehop::Module<FramehopSectionData>]>,
+    ) {
+        let path = Arc::new(path);
+        for module in modules {
+            self.tracked_modules
+                .push((Some(Arc::clone(&path)), module.avma_range().start));
             self.unwinder.add_module(module);
         }
     }
@@ -175,15 +250,34 @@ impl NativeUnwinderCore {
     pub fn unwind_live_raw<State, F>(
         &mut self,
         captured: &mut LiveNativeCapture<State>,
+        is_python_runtime: F,
+    ) -> std::result::Result<NativeStack, String>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        self.unwind_live_raw_lazy(captured, |_| None, is_python_runtime)
+    }
+
+    pub fn unwind_live_raw_lazy<State, M, F>(
+        &mut self,
+        captured: &mut LiveNativeCapture<State>,
+        mut inject_modules: M,
         mut is_python_runtime: F,
     ) -> std::result::Result<NativeStack, String>
     where
+        M: FnMut(u64) -> Option<InjectedModules>,
         F: FnMut(u64) -> bool,
     {
         let captured = captured.captured_mut();
         let (pc, regs) = Self::convert_regs(&captured.regs)?;
         let mut read_fn = captured.stack.as_read_fn();
-        Ok(self.unwind_with_reader_raw(pc, regs, &mut read_fn, &mut is_python_runtime))
+        Ok(self.unwind_with_reader_raw_lazy(
+            pc,
+            regs,
+            &mut read_fn,
+            &mut inject_modules,
+            &mut is_python_runtime,
+        ))
     }
 
     /// Unwind frames from post-resume live captured state.
@@ -206,45 +300,71 @@ impl NativeUnwinderCore {
         &mut self,
         regs: &CapturedRegs,
         read_fn: &mut R,
-        mut is_python_runtime: F,
+        is_python_runtime: F,
     ) -> std::result::Result<NativeStack, String>
     where
         R: FnMut(u64) -> std::result::Result<u64, ()>,
         F: FnMut(u64) -> bool,
     {
-        let (pc, regs) = Self::convert_regs(regs)?;
-        let raw_stack = self.unwind_with_reader_raw(pc, regs, read_fn, &mut is_python_runtime);
+        let raw_stack =
+            self.unwind_with_memory_reader_raw_lazy(regs, read_fn, |_| None, is_python_runtime)?;
         Ok(self.symbolize_stack(raw_stack))
     }
 
+    pub fn unwind_with_memory_reader_raw_lazy<R, M, F>(
+        &mut self,
+        regs: &CapturedRegs,
+        read_fn: &mut R,
+        mut inject_modules: M,
+        mut is_python_runtime: F,
+    ) -> std::result::Result<NativeStack, String>
+    where
+        R: FnMut(u64) -> std::result::Result<u64, ()>,
+        M: FnMut(u64) -> Option<InjectedModules>,
+        F: FnMut(u64) -> bool,
+    {
+        let (pc, regs) = Self::convert_regs(regs)?;
+        Ok(self.unwind_with_reader_raw_lazy(
+            pc,
+            regs,
+            read_fn,
+            &mut inject_modules,
+            &mut is_python_runtime,
+        ))
+    }
+
     #[cfg(target_arch = "x86_64")]
-    fn unwind_with_reader_raw<R, F>(
+    fn unwind_with_reader_raw_lazy<R, M, F>(
         &mut self,
         pc: u64,
         regs: framehop::x86_64::UnwindRegsX86_64,
         read_fn: &mut R,
+        inject_modules: &mut M,
         is_python_runtime: &mut F,
     ) -> NativeStack
     where
         R: FnMut(u64) -> std::result::Result<u64, ()>,
+        M: FnMut(u64) -> Option<InjectedModules>,
         F: FnMut(u64) -> bool,
     {
-        do_unwind_with_reader_raw!(self, pc, regs, read_fn, is_python_runtime)
+        do_unwind_with_reader_raw!(self, pc, regs, read_fn, inject_modules, is_python_runtime)
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn unwind_with_reader_raw<R, F>(
+    fn unwind_with_reader_raw_lazy<R, M, F>(
         &mut self,
         pc: u64,
         regs: framehop::aarch64::UnwindRegsAarch64,
         read_fn: &mut R,
+        inject_modules: &mut M,
         is_python_runtime: &mut F,
     ) -> NativeStack
     where
         R: FnMut(u64) -> std::result::Result<u64, ()>,
+        M: FnMut(u64) -> Option<InjectedModules>,
         F: FnMut(u64) -> bool,
     {
-        do_unwind_with_reader_raw!(self, pc, regs, read_fn, is_python_runtime)
+        do_unwind_with_reader_raw!(self, pc, regs, read_fn, inject_modules, is_python_runtime)
     }
 
     /// Symbolize an already-unwound native stack.
