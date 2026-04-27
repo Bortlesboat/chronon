@@ -4,12 +4,12 @@ version = 4
 
 [[package]]
 name = "addr2line"
-version = "0.25.1"
+version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4b"
+checksum = "59317f77929f0e679d39364702289274de2f0f0b22cbf50b2b8cff2169a0b27a"
 dependencies = [
  "fallible-iterator",
- "gimli",
+ "gimli 0.33.0",
 ]
 
 [[package]]
@@ -296,6 +296,7 @@ dependencies = [
  "nix 0.29.0",
  "object 0.37.3",
  "once_cell",
+ "reqwest",
  "rustc-hash",
  "scopeguard",
  "serde",
@@ -772,7 +773,6 @@ checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
- "zlib-rs",
 ]
 
 [[package]]
@@ -799,7 +799,7 @@ dependencies = [
  "arrayvec",
  "cfg-if",
  "fallible-iterator",
- "gimli",
+ "gimli 0.32.3",
  "macho-unwind-info",
  "pe-unwind-info",
 ]
@@ -925,6 +925,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gimli"
+version = "0.33.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c"
+dependencies = [
+ "stable_deref_trait",
+]
+
+[[package]]
 name = "goblin"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1045,6 +1054,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
@@ -1357,9 +1367,9 @@ checksum = "bfae20f6b19ad527b550c223fddc3077a547fc70cda94b9b566575423fd303ee"
 
 [[package]]
 name = "linux-perf-data"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fab2acdab7737b0c69f86496747f251231321db9141827b53d964f25b150807d"
+checksum = "79544deaf2626fe2d10e5f87af7b7fca93c0d0062fc6ec84fc24e463039c6750"
 dependencies = [
  "byteorder",
  "linear-map",
@@ -1652,9 +1662,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.38.1"
+version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "271638cd5fa9cca89c4c304675ca658efc4e64a66c716b7cfe1afb4b9611dbbc"
+checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
 dependencies = [
  "flate2",
  "memchr",
@@ -1672,6 +1682,12 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "openssl-probe"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "option-ext"
@@ -2128,6 +2144,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -2210,6 +2227,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls-native-certs"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "612460d5f7bea540c490b2b6395d8e34a953e52b491accd6c86c8164c5932a63"
+dependencies = [
+ "openssl-probe",
+ "rustls-pki-types",
+ "schannel",
+ "security-framework",
+]
+
+[[package]]
 name = "rustls-pki-types"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2254,7 +2283,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "samply-debugid"
 version = "0.1.0"
-source = "git+https://github.com/mstange/samply?rev=d8d3d5e1968c27714ea9671921d86d1e20547a1c#d8d3d5e1968c27714ea9671921d86d1e20547a1c"
+source = "git+https://github.com/mstange/samply?rev=1920bd32c569de5650d1129eb035f43bd28ace27#1920bd32c569de5650d1129eb035f43bd28ace27"
 dependencies = [
  "debugid",
  "uuid",
@@ -2263,10 +2292,10 @@ dependencies = [
 [[package]]
 name = "samply-object"
 version = "0.1.0"
-source = "git+https://github.com/mstange/samply?rev=d8d3d5e1968c27714ea9671921d86d1e20547a1c#d8d3d5e1968c27714ea9671921d86d1e20547a1c"
+source = "git+https://github.com/mstange/samply?rev=1920bd32c569de5650d1129eb035f43bd28ace27#1920bd32c569de5650d1129eb035f43bd28ace27"
 dependencies = [
  "debugid",
- "object 0.38.1",
+ "object 0.39.1",
  "samply-debugid",
  "uuid",
 ]
@@ -2274,7 +2303,7 @@ dependencies = [
 [[package]]
 name = "samply-symbols"
 version = "0.24.1"
-source = "git+https://github.com/mstange/samply?rev=d8d3d5e1968c27714ea9671921d86d1e20547a1c#d8d3d5e1968c27714ea9671921d86d1e20547a1c"
+source = "git+https://github.com/mstange/samply?rev=1920bd32c569de5650d1129eb035f43bd28ace27#1920bd32c569de5650d1129eb035f43bd28ace27"
 dependencies = [
  "addr2line",
  "bitflags",
@@ -2283,14 +2312,14 @@ dependencies = [
  "debugid",
  "elsa",
  "flate2",
- "gimli",
+ "gimli 0.33.0",
  "linux-perf-data",
  "lzma-rs",
  "macho-unwind-info",
  "memchr",
  "msvc-demangler",
  "nom",
- "object 0.38.1",
+ "object 0.39.1",
  "pdb-addr2line",
  "rangemap",
  "rustc-demangle",
@@ -2311,6 +2340,15 @@ name = "scala-native-demangle"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0a4416eddc0eaf31e04aa4039bd3db4288ea1ba613955d86cf9c310049c5d1e2"
+
+[[package]]
+name = "schannel"
+version = "0.1.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91c1b7e4904c873ef0710c1f407dde2e6287de2bebc1bbbf7d430bb7cbffd939"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "scopeguard"
@@ -2336,6 +2374,29 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "security-framework"
+version = "3.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
+dependencies = [
+ "bitflags",
+ "core-foundation",
+ "core-foundation-sys",
+ "libc",
+ "security-framework-sys",
+]
+
+[[package]]
+name = "security-framework-sys"
+version = "2.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
 ]
 
 [[package]]
@@ -3121,14 +3182,12 @@ dependencies = [
 [[package]]
 name = "wholesym"
 version = "0.8.1"
-source = "git+https://github.com/mstange/samply?rev=d8d3d5e1968c27714ea9671921d86d1e20547a1c#d8d3d5e1968c27714ea9671921d86d1e20547a1c"
+source = "git+https://github.com/mstange/samply?rev=1920bd32c569de5650d1129eb035f43bd28ace27#1920bd32c569de5650d1129eb035f43bd28ace27"
 dependencies = [
- "async-compression",
  "bytes",
  "core-foundation",
  "core-foundation-sys",
  "debugid",
- "flate2",
  "fs4",
  "futures-util",
  "http",
@@ -3144,6 +3203,7 @@ dependencies = [
  "uuid",
  "yoke",
  "yoke-derive",
+ "zlib-rs",
 ]
 
 [[package]]

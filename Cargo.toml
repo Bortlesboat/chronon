@@ -66,6 +66,10 @@ syslog = "7"
 # Binary format compression
 zstd = { version = "0.13", optional = true }
 
+# Union rustls-tls-native-roots into wholesym's reqwest features so
+# debuginfod HTTPS uses the system certificate store in /etc/ssl/certs.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
 core-foundation = "0.10"
@@ -96,8 +100,8 @@ all = { level = "warn", priority = -1 }
 cognitive_complexity = "warn"
 
 [patch.crates-io]
-samply-symbols = { git = "https://github.com/mstange/samply", rev = "d8d3d5e1968c27714ea9671921d86d1e20547a1c" }
-wholesym = { git = "https://github.com/mstange/samply", rev = "d8d3d5e1968c27714ea9671921d86d1e20547a1c" }
+samply-symbols = { git = "https://github.com/mstange/samply", rev = "1920bd32c569de5650d1129eb035f43bd28ace27" }
+wholesym = { git = "https://github.com/mstange/samply", rev = "1920bd32c569de5650d1129eb035f43bd28ace27" }
 
 [profile.release]
 opt-level = 3
