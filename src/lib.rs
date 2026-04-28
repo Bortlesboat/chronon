@@ -280,7 +280,7 @@ pub use api::{sample, sample_with};
 
 pub use chronon_unwind::{
     attach, get_member_address, get_member_i32, get_member_i64, get_member_u32, get_member_u64,
-    is_prerelease_version, is_python_process, validate_debug_offsets, CodeObjectAddr,
+    is_prerelease_version, is_python_process, validate_debug_offsets, ActivityRank, CodeObjectAddr,
     CodeObjectCache, DebugConfig, Error, ErrorContext, ErrorStatsFormatter, FrameAddr, FrameCache,
     FrameCacheConfig, FrameInfo, FrameList, FrameListAllIter, FrameListAllStackIter,
     FrameListFlamegraphIter, FrameListIter, FrameRef, FrameWalkContext, Initialized,

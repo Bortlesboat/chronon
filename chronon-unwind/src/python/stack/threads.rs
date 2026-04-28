@@ -70,6 +70,39 @@ impl ThreadStatus {
         // Bitflags value is small and fits in i32
         self.bits() as i32
     }
+
+    /// Coarse activity classification for sorting threads in `chronon dump`
+    /// so the interesting thread surfaces first under `| head`. `IN_GC` is a
+    /// global flag and `UNKNOWN` carries no signal, so both fall through to
+    /// `Idle`.
+    #[must_use]
+    pub fn activity_rank(&self) -> ActivityRank {
+        if self.contains(ThreadStatus::HAS_GIL) {
+            ActivityRank::HasGil
+        } else if self.contains(ThreadStatus::ON_CPU) {
+            ActivityRank::OnCpu
+        } else if self.contains(ThreadStatus::GIL_REQUESTED) {
+            ActivityRank::GilRequested
+        } else if self.contains(ThreadStatus::HAS_EXCEPTION) {
+            ActivityRank::HasException
+        } else {
+            ActivityRank::Idle
+        }
+    }
+}
+
+/// Relative activity of a thread, used as a sort key in `chronon dump`.
+///
+/// Variants are declared in ascending order of activity, so the derived `Ord`
+/// makes `Reverse(rank)` put the most-active thread first. Do not reorder
+/// without updating callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ActivityRank {
+    Idle,
+    HasException,
+    GilRequested,
+    OnCpu,
+    HasGil,
 }
 
 #[inline]
@@ -737,7 +770,7 @@ pub fn unwind_frames_only<
 
 #[cfg(test)]
 mod tests {
-    use super::has_usable_native_thread_id;
+    use super::{has_usable_native_thread_id, ActivityRank, ThreadStatus};
 
     #[test]
     fn test_has_usable_native_thread_id() {
@@ -745,5 +778,24 @@ mod tests {
         assert!(!has_usable_native_thread_id(0));
         assert!(has_usable_native_thread_id(1));
         assert!(has_usable_native_thread_id(42));
+    }
+
+    #[test]
+    fn activity_rank_classifies_each_flag() {
+        use ActivityRank::*;
+        let rank = |s: ThreadStatus| s.activity_rank();
+
+        assert_eq!(rank(ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU), HasGil);
+        assert_eq!(rank(ThreadStatus::ON_CPU), OnCpu);
+        assert_eq!(rank(ThreadStatus::GIL_REQUESTED), GilRequested);
+        assert_eq!(rank(ThreadStatus::HAS_EXCEPTION), HasException);
+        assert_eq!(rank(ThreadStatus::empty()), Idle);
+        // UNKNOWN and IN_GC carry no per-thread activity signal.
+        assert_eq!(rank(ThreadStatus::UNKNOWN), Idle);
+        assert_eq!(rank(ThreadStatus::IN_GC), Idle);
+
+        // Sanity check: derived Ord matches declaration order.
+        assert!(HasGil > OnCpu && OnCpu > GilRequested);
+        assert!(GilRequested > HasException && HasException > Idle);
     }
 }

@@ -50,8 +50,8 @@ pub mod stack {
 
     pub use frames::{clear_last_profiled_frames, copy_stack_chunks, FrameWalker};
     pub use threads::{
-        populate_initial_state_data, unwind_frames_only, unwind_stack_for_thread, CpuState,
-        ThreadInfo, ThreadSampleContext, ThreadStatus, ThreadUnwindResult,
+        populate_initial_state_data, unwind_frames_only, unwind_stack_for_thread, ActivityRank,
+        CpuState, ThreadInfo, ThreadSampleContext, ThreadStatus, ThreadUnwindResult,
     };
 }
 
@@ -72,6 +72,6 @@ pub use objects::{parse_code_object, read_py_bytes, read_py_str};
 pub use runtime::{get_py_runtime_address, PythonRuntime};
 pub use stack::{
     clear_last_profiled_frames, copy_stack_chunks, populate_initial_state_data, unwind_frames_only,
-    unwind_stack_for_thread, CpuState, FrameWalker, ThreadInfo, ThreadSampleContext, ThreadStatus,
-    ThreadUnwindResult,
+    unwind_stack_for_thread, ActivityRank, CpuState, FrameWalker, ThreadInfo, ThreadSampleContext,
+    ThreadStatus, ThreadUnwindResult,
 };

@@ -294,7 +294,7 @@ pub use chronon_process::{NativeThreadId, RemoteAddress, StructOffset};
 
 // Re-export types that remain in chronon-unwind
 pub use chronon_python_engine::constants::*;
-pub use python::stack::{ThreadInfo, ThreadStatus};
+pub use python::stack::{ActivityRank, ThreadInfo, ThreadStatus};
 pub use stack::{NativeFrameInfo, Stack, StackFrame, StackFrameRef};
 pub use stats::{ErrorStatsFormatter, SampleErrorKind, SampleErrorStats};
 pub use types::frame::{

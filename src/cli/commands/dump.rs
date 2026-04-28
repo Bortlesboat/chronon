@@ -486,7 +486,10 @@ fn print_results(
     for interp in result {
         print_interpreter_header(interp.interpreter_id);
 
-        for thread in &interp.threads {
+        let mut threads: Vec<&_> = interp.threads.iter().collect();
+        threads.sort_by_key(|t| std::cmp::Reverse(t.status.activity_rank()));
+
+        for thread in threads {
             print_thread_header(thread.thread_id, thread.status);
 
             if thread.stack.is_empty() {
@@ -553,6 +556,9 @@ fn print_results(
 #[cfg(feature = "native")]
 fn print_native_only_results(threads: &[RenderedThread], source_desc: &str) {
     print_dump_header(source_desc);
+
+    let mut threads: Vec<&RenderedThread> = threads.iter().collect();
+    threads.sort_by_key(|t| std::cmp::Reverse(t.status.activity_rank()));
 
     for thread in threads {
         print_thread_header(thread.thread_id, thread.status);
