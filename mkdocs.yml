@@ -1,7 +1,9 @@
 site_name: Chronon
 site_description: A high-performance sampling profiler for Python
-site_url: https://pablogsal.github.io/chronon/
-edit_uri: ""
+site_url: https://hudson-trading.github.io/chronon/
+repo_url: https://github.com/hudson-trading/chronon/
+repo_name: GitLab
+edit_uri: -/edit/master/docs/
 
 theme:
   name: material
@@ -33,6 +35,11 @@ theme:
     text: Inter
     code: JetBrains Mono
   features:
+    - content.action.edit
+    - content.code.annotate
+    - content.code.copy
+    - content.tabs.link
+    - header.autohide
     - navigation.tabs
     - navigation.tabs.sticky
     - navigation.sections
@@ -42,14 +49,10 @@ theme:
     - navigation.footer
     - navigation.instant
     - navigation.instant.progress
-    - content.code.copy
-    - content.code.annotate
-    - content.tabs.link
     - search.suggest
     - search.highlight
     - search.share
     - toc.follow
-    - header.autohide
 
 extra:
   generator: false

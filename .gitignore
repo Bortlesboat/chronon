@@ -65,3 +65,6 @@ repro*.sh
 modules.txt
 lol.py
 test_dlopen.py
+
+# Docs
+/site/

@@ -25,6 +25,8 @@ dependencies = []
 
 [project.optional-dependencies]
 jupyter = ["ipython>=7.0"]
+# To render docs, run: uv sync --all-extras; uv run zensical serve
+docs = ["zensical"]
 dev = ["pytest", "maturin>=1.9.4,<2", "ipython>=7.0", "ruff", "ty"]
 
 [tool.ruff]

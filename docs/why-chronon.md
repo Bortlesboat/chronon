@@ -31,47 +31,46 @@ However, it has no native C/Rust frame unwinding and does not support core dump 
 
 **Chronon** builds on the same external-attach approach but pushes further on speed, native visibility, and post-mortem analysis:
 
-| | py-spy | Austin | Tachyon | Chronon |
+<div class="profiler-comparison" markdown>
+
+| | Chronon | Tachyon | py-spy | Austin |
 |---|---|---|---|---|
-| | | | | |
 | **Basics** | | | | |
 | Attach without restart | :material-check: | :material-check: | :material-check: | :material-check: |
 | Subprocess tracking | :material-check: | :material-check: | :material-check: | :material-check: |
-| Blocking mode | :material-check: | | :material-check: | :material-check: |
+| Blocking mode | :material-check: | :material-check: | :material-check: | |
 | Multiple profiling modes | :material-check: | :material-check: | :material-check: | :material-check: |
-| Multiple output formats | :material-check: | :material-check: | | :material-check: |
-| | | | | |
+| Multiple output formats | :material-check: | | :material-check: | :material-check: |
 | **Speed & efficiency** | | | | |
-| 100+ kHz sampling (Python) | | | :material-check: | :material-check: |
-| 10+ kHz sampling (native) | | | | :material-check: |
-| Low overhead[^1] | | | :material-check: | :material-check: |
-| Multi-level frame caching | | | | :material-check: |
-| Reliable stacks (entry frame validation) | | | :material-check: | :material-check: |
-| Streaming output[^6] | | | | :material-check: |
-| | | | | |
+| 100+ kHz sampling (Python) | :material-check: | :material-check: | | |
+| 10+ kHz sampling (native) | :material-check: | | | |
+| Low overhead[^1] | :material-check: | :material-check: | | |
+| Multi-level frame caching | :material-check: | | | |
+| Reliable stacks (entry frame validation) | :material-check: | :material-check: | | |
+| Streaming output[^2] | :material-check: | | | |
 | **Native code visibility** | | | | |
-| Native frames | :material-check: | :material-check: | | :material-check: |
-| Offline native unwinding[^2] | | | | :material-check: |
-| Inline symbols + debuginfod | | | | :material-check: |
-| AArch64 native profiling | | | | :material-check: |
-| | | | | |
+| Native frames | :material-check: | | :material-check: | :material-check: |
+| Offline native unwinding[^3] | :material-check: | | | |
+| Inline symbols + debuginfod | :material-check: | | | |
+| AArch64 native profiling | :material-check: | | | |
 | **Diagnostics** | | | | |
-| Rich thread state[^3] | | | | :material-check: |
-| Local variable inspection | :material-check:[^7] | | | :material-check: |
-| Core dump analysis | | | | :material-check: |
-| | | | | |
+| Rich thread state[^4] | :material-check: | | | |
+| Local variable inspection | :material-check: | | :material-check:[^5] | |
+| Core dump analysis | :material-check: | | | |
 | **Compatibility** | | | | |
-| Free-threaded Python (no-GIL) | | | | :material-check: |
-| Auto-support future CPython[^4] | | | | :material-check: |
-| Compact binary output[^5] | | | | :material-check: |
+| Free-threaded Python (no-GIL) | :material-check: | | | |
+| Auto-support future CPython[^6] | :material-check: | | | |
+| Compact binary output[^7] | :material-check: | | | |
+
+</div>
 
 [^1]: "Low overhead" here means at sustained high sample rates (10+ kHz). At moderate rates (~100 Hz), all external profilers in the table have low overhead in their non-blocking modes.
-[^2]: Capture registers + stack memory, resume the target immediately, unwind asynchronously in the profiler process. py-spy and Austin hold the target paused during the entire unwind.
-[^3]: Chronon tracks 5 per-sample flags (GIL held, on-CPU, in GC, has exception, GIL requested). py-spy exposes 2 (GIL holder, idle/active).
-[^4]: Via CPython's `_Py_DebugOffsets` metadata (3.12+). py-spy requires per-version `bindgen` struct definitions for each CPython release.
-[^5]: Deduplication, LEB128 varint encoding, delta-compressed timestamps, RLE for repeated stacks, optional zstd. Typical output is 200–400x smaller than equivalent JSON.
-[^6]: Samples are streamed to disk incrementally during profiling. py-spy buffers all samples in memory until the session ends, so profiler RAM usage grows linearly with session length.
-[^7]: py-spy's `dump --locals` shows local variable names and basic `repr()` values for a limited set of types. It requires a live process (no core dump support) and pauses the target to call into the interpreter. Chronon reads raw `PyObject` memory without executing any code, handles more types (dicts with combined/split storage, sets, frozensets, bytes, nested containers with bounded traversal and cycle detection), and works on both live processes and core dumps.
+[^2]: Samples are streamed to disk incrementally during profiling. py-spy buffers all samples in memory until the session ends, so profiler RAM usage grows linearly with session length.
+[^3]: Capture registers + stack memory, resume the target immediately, unwind asynchronously in the profiler process. py-spy and Austin hold the target paused during the entire unwind.
+[^4]: Chronon tracks 5 per-sample flags (GIL held, on-CPU, in GC, has exception, GIL requested). py-spy exposes 2 (GIL holder, idle/active).
+[^5]: py-spy's `dump --locals` shows local variable names and basic `repr()` values for a limited set of types. It requires a live process (no core dump support) and pauses the target to call into the interpreter. Chronon reads raw `PyObject` memory without executing any code, handles more types (dicts with combined/split storage, sets, frozensets, bytes, nested containers with bounded traversal and cycle detection), and works on both live processes and core dumps.
+[^6]: Via CPython's `_Py_DebugOffsets` metadata (3.12+). py-spy requires per-version `bindgen` struct definitions for each CPython release.
+[^7]: Deduplication, LEB128 varint encoding, delta-compressed timestamps, RLE for repeated stacks, optional zstd. Typical output is 200–400x smaller than equivalent JSON.
 
 For implementation details, see [How Chronon Works](internals/index.md).
 

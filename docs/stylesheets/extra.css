@@ -132,7 +132,6 @@ html {
   justify-content: center;
   gap: 1rem;
   text-align: center;
-  padding: 3rem 0 2.6rem;
 }
 
 .md-content:has(.hero) .md-typeset > h1:first-child {
@@ -322,18 +321,18 @@ html {
   margin-bottom: 1.4rem;
 }
 
-/* Feature tables: make Chronon column checks gold */
-.md-typeset table td:nth-child(5) .twemoji {
+/* Profiler comparison table: make Chronon column checks gold */
+.md-typeset .profiler-comparison td:nth-child(2) .twemoji {
   color: var(--chr-amber);
   filter: drop-shadow(0 0 3px color-mix(in srgb, var(--chr-amber) 40%, transparent));
 }
 
-[data-md-color-scheme="slate"] .md-typeset table td:nth-child(5) .twemoji {
+[data-md-color-scheme="slate"] .md-typeset .profiler-comparison td:nth-child(2) .twemoji {
   color: var(--chr-amber-light);
   filter: drop-shadow(0 0 5px color-mix(in srgb, var(--chr-amber-light) 55%, transparent));
 }
 
-.md-typeset table td:nth-child(5) .twemoji svg {
+.md-typeset .profiler-comparison td:nth-child(2) .twemoji svg {
   fill: currentColor;
 }
 
@@ -927,6 +926,17 @@ html {
   border-left-color: var(--chr-accent-border);
 }
 
+/* Round the left edge of the code block to match the right. Without this
+   the chr-purple accent stripe meets a square top-left/bottom-left corner
+   while the right edge is rounded by .highlight's border-radius +
+   overflow:hidden. Apply the radius to both the pre and the inner
+   .md-code__content (whose own background otherwise paints over the curve). */
+.md-typeset .highlight > pre,
+.md-typeset .highlight .md-code__content {
+  border-top-left-radius: .5rem;
+  border-bottom-left-radius: .5rem;
+}
+
 .md-typeset .flamegraph-embed {
   border: 1px solid var(--md-default-fg-color--lightest);
   border-radius: .5rem;
@@ -1258,4 +1268,61 @@ html {
     right: .75rem;
     bottom: .75rem;
   }
+}
+
+/* Display source link more compactly in header, and hide redundant repo link */
+.md-header__source {
+  max-width: 11.5rem;
+  width: auto;
+}
+
+.md-source__repository {
+  display: none;
+}
+
+/* Hide "Edit this page" button in header when hero is present, since it's duplicated in the hero actions */
+.md-content:has(.hero) .md-content__button[rel="edit"] {
+  display: none;
+}
+
+/* Center the check icons under each profiler column. !important is needed
+   because mkdocs-material's default text-align rule is prefixed with [dir=ltr],
+   bumping its specificity above a plain class selector. */
+.md-typeset .profiler-comparison th:not(:first-child),
+.md-typeset .profiler-comparison td:not(:first-child) {
+  text-align: center !important;
+}
+
+/* Keep profiler names (PY-SPY, etc.) on a single line in the header. */
+.md-typeset .profiler-comparison th {
+  white-space: nowrap;
+}
+
+/* Section sub-header rows (e.g. **Basics**, **Speed & efficiency**). These
+   rows have a bold label in the first cell and empty cells elsewhere; we
+   detect them via :has(td strong). The treatment is a tinted background plus
+   a top border so each section reads as a discrete group. The :hover override
+   suppresses mkdocs-material's default row-hover highlight so the subheaders
+   stay visually static (they aren't real data rows). */
+.md-typeset .profiler-comparison tr:has(td strong),
+.md-typeset .profiler-comparison tr:has(td strong):hover {
+  background: var(--chr-accent-soft);
+  box-shadow: none;
+}
+
+.md-typeset .profiler-comparison tr:has(td strong) td {
+  border-top: 1px solid var(--chr-accent-border);
+  padding-top: .35rem;
+  padding-bottom: .35rem;
+}
+
+/* Restyle the bold label as a small all-caps section title. Use a muted
+   foreground color so it reads as a quiet divider rather than competing
+   with the accent-tinted row background. */
+.md-typeset .profiler-comparison tr:has(td strong) strong {
+  color: var(--md-default-fg-color--light);
+  text-transform: uppercase;
+  letter-spacing: .07em;
+  font-size: .62rem;
+  font-weight: 600;
 }
