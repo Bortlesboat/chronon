@@ -961,14 +961,16 @@ html {
   box-shadow: 0 4px 20px color-mix(in srgb, var(--chr-accent) 22%, transparent);
 }
 
-.md-typeset .flamegraph-embed .flamegraph-svg {
-  display: block;
-  width: 100%;
-}
-
+/* Bleed the embedded SVG/img 1px past the parent's right edge. The
+   <object>-rendered flamegraph SVG doesn't always reach the parent's
+   inner border (subpixel rendering / SVG viewBox rounding), which
+   leaves a thin vertical line of the parent's border visible on the
+   right. The parent's overflow:hidden + border-radius clip the bleed
+   cleanly so nothing extends past the rounded corner. */
+.md-typeset .flamegraph-embed .flamegraph-svg,
 .md-typeset .flamegraph-embed img {
   display: block;
-  width: 100%;
+  width: calc(100% + 1px);
 }
 
 .md-typeset .flamegraph-embed .caption {
