@@ -180,20 +180,20 @@ This is why Chronon sustains **10+ kHz native sampling** — a rate no other Pyt
 
 ### Multi-level caching
 
-py-spy maintains a single LRU symbol cache (65,536 entries) for native frames.
-Python frame data is re-read from process memory on every sample with no caching layer.
+py-spy keeps a single 65k-entry LRU for resolved native symbols.
+Python frame data is re-read from target memory on every sample with no caching layer.
 
-Chronon uses a **multi-level cache** hierarchy:
+Each frame in a Chronon sample references the frame struct itself, the code object it points to, the line-number mapping for the current bytecode offset, and (on free-threaded builds) the thread-local bytecode pointer.
+To avoid redundant memory reads, Chronon caches all of these at multiple levels:
 
-| Level | What it caches | Invalidation |
+| Cache | What it avoids per sample | When it's refreshed |
 |---|---|---|
-| Frame chunk cache | Entire contiguous frame allocations | Generation counter |
-| Code object cache | Immutable `PyCodeObject` data (name, filename, line table) | Never (code objects are immutable) |
-| Location cache | Parsed `(code_object, bytecode_offset) → line` mappings | Never |
-| TLBC cache | Thread-local bytecode arrays (free-threaded 3.14+) | Generation counter |
-| Native symbol cache | DWARF/debuginfod lookups | Per-session |
+| Frame chunk | One `process_vm_readv` per Python frame | Hits are validated against CPython's per-thread `last_profiled_frame` pointer |
+| Code object | Re-reading `PyCodeObject` plus its filename, qualname, and line table; re-parsing the line table to map a bytecode offset to a source line | When CPython's code-object generation counter ticks (module imports, `exec`) |
+| Thread-Local Bytecode | Re-reading the per-thread bytecode pointer array off each code object (free-threaded 3.14+) | When the interpreter's TLBC generation counter ticks (thread create/destroy) |
+| Native symbol | DWARF lookups and debuginfod fetches (occasionally over HTTP) for an instruction address | Only when the loaded module list changes |
 
-Repeated stacks — the common case in any real workload — hit memory caches instead of issuing syscalls.
+Repeated stack samples — the common case in any real workload — hit these caches instead of issuing syscalls.
 
 ### Stack validation
 
@@ -211,12 +211,14 @@ py-spy buffers **every sample in memory** for the entire session.
 Nothing is written to disk until the session ends.
 At 1 kHz with 4 threads, a one-hour session accumulates roughly 1.8–3.6 GB of RAM — and a ten-hour session can exhaust available memory entirely.
 
-Chronon streams samples to disk **incrementally** through a 512 KiB buffered writer.
-Each sample is encoded (2–52 bytes depending on RLE, suffix, or full encoding) and flushed to the output file during profiling.
+Chronon writes samples to disk **continuously** during the session, rather than holding them in memory until the end.
+The binary format is also aggressive about exploiting repetition: when the current stack matches the previous sample exactly, only a counter is incremented; when only the topmost frames differ, only those new frames are recorded; otherwise the full stack is written.
+In practice, a single hot-loop sample compresses to a small number of bytes.
+
 The only in-memory structures that grow are the string and frame deduplication tables, which scale with the number of **unique** code paths, not with session duration.
 A typical program has a few thousand unique frames — so a 10-hour session uses roughly the same profiler memory as a 10-second session.
 
 ## Next steps
 
-- **[How Chronon Works](internals/index.md)**: Architecture walkthrough covering attach, sample, and finalize.
 - **[Tutorial](guide/tutorial.md)**: Install Chronon and run your first profile in under a minute.
+- **[How Chronon Works](internals/index.md)**: Architecture walkthrough covering attach, sample, and finalize.

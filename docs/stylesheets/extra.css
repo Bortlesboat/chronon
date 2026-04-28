@@ -670,8 +670,21 @@ html {
   font-weight: 600;
   text-align: center;
   margin-top: .35rem;
+  margin-bottom: 0;
+  color: var(--md-default-fg-color--light);
+}
+
+/* Small directional hint ("higher is better" / "lower is better") rendered
+   directly under the chart title so readers can interpret the axes at a
+   glance without re-reading the surrounding prose. */
+.md-typeset .comparison-plot-subtitle {
+  font-size: .58rem;
+  font-style: italic;
+  text-align: center;
+  margin-top: 0;
   margin-bottom: .3rem;
   color: var(--md-default-fg-color--light);
+  opacity: .7;
 }
 
 .md-typeset .plot-axis-label {

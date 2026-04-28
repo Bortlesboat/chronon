@@ -1,9 +1,9 @@
 # User Guide
 
 Chronon is a high-performance sampling profiler for Python applications.
-It attaches to running processes from the outside, without injecting code,
-installing agents, or restarting anything, and reads stack traces directly
-from process memory. Because observation happens externally, the profiled
+It attaches to running processes from the outside and reads stack traces
+directly from process memory, without injecting code, installing agents, or
+restarting anything. Because observation happens externally, the profiled
 application runs at full speed and is unaware it is being watched.
 
 Chronon is written in Rust and supports CPython 3.12 through 3.15+ on Linux

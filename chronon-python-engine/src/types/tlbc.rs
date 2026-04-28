@@ -1,6 +1,6 @@
-//! Thread-Local `BiCode` (TLBC) index type.
+//! Thread-Local Bytecode (TLBC) index type.
 
-/// Type-safe wrapper for TLBC (Thread-Local `BiCode`) index.
+/// Type-safe wrapper for TLBC (Thread-Local Bytecode) index.
 ///
 /// In free-threaded Python, each thread can have its own copy of bytecode for
 /// a code object. The TLBC index identifies which thread-local copy to use.

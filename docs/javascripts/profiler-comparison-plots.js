@@ -148,6 +148,7 @@
 
     return `
       <div class="comparison-plot-title">Achieved vs Target Sample Rate</div>
+      <div class="comparison-plot-subtitle">higher is better</div>
       <svg viewBox="0 0 ${CHART_WIDTH} ${height}" role="img" aria-label="Achieved rate vs target rate">
         <defs>
           <linearGradient id="${gapGradientId}" x1="0" y1="0" x2="0" y2="1">
@@ -211,6 +212,7 @@
 
     return `
       <div class="comparison-plot-title">Profiling Overhead vs Target Rate</div>
+      <div class="comparison-plot-subtitle">lower is better</div>
       <svg viewBox="0 0 ${CHART_WIDTH} ${height}" role="img" aria-label="Profiling overhead vs target rate">
         ${grid}
         <text class="plot-axis-label" x="${CHART_MARGIN.l + plotWidth / 2}" y="${height}" text-anchor="middle" font-size="11.5" fill="currentColor" opacity="0.45">Target Rate (Hz)</text>

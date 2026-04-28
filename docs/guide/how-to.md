@@ -1,12 +1,9 @@
 # How-To Guides
 
-Practical recipes for common profiling tasks. Each section addresses a
-specific goal; jump to whichever one matches your situation.
-
-Unlike the [Tutorial](tutorial.md), which walks through a single
-end-to-end workflow, these guides are independent. You can read them in
-any order. Each one starts with the problem, shows the command, and
-explains what is happening and why.
+These are practical recipes for common profiling tasks. Each section shows a
+specific goal, the command, and what happens. Jump to whichever matches your
+situation. Unlike the [Tutorial](tutorial.md), which walks through one
+end-to-end workflow, these guides are independent and can be read in any order.
 
 For the complete flag reference, see [CLI Reference](cli-reference.md).
 For background on the concepts behind these recipes, see
@@ -43,8 +40,8 @@ For implementation details on how values are extracted and rendered, see
 You have a program that mixes computation and I/O, and you want to focus
 on the compute hotspots without the I/O noise cluttering the picture.
 
-The default wall-clock mode records every sample regardless of thread
-state, which means time.sleep(), network waits, and lock contention all
+The default (`--mode wall`) records every sample regardless of thread
+state, which means `time.sleep()`, network waits, and lock contention all
 appear in the profile. CPU mode filters those out:
 
 ```bash
@@ -68,9 +65,9 @@ you the program is heavily I/O-bound.
 
 ## How to identify GIL contention
 
-Your multithreaded Python program is not scaling with thread count. You
-added more threads but throughput did not improve, or got worse. You
-suspect the GIL.
+You have a multithreaded Python program that is not scaling with thread
+count. Adding more threads has not improved throughput, or it has gotten
+worse. You suspect the GIL is the culprit.
 
 GIL mode records samples only when the thread holds Python's global
 interpreter lock:
@@ -79,8 +76,8 @@ interpreter lock:
 chronon run --mode gil --pid 12345 --duration 60
 ```
 
-Functions that dominate a GIL profile are monopolizing the interpreter
-and preventing other Python threads from running. The key diagnostic
+Functions that dominate a GIL profile monopolize the interpreter
+and prevent other Python threads from running. The key diagnostic
 technique is to compare a CPU profile with a GIL profile of the same
 workload. A function that is prominent in CPU mode but nearly absent in
 GIL mode releases the GIL during its computation (this is typical of
@@ -88,7 +85,7 @@ NumPy, OpenSSL, and other well-written C extensions). A function that
 is prominent in both CPU and GIL mode holds the interpreter lock the
 entire time and blocks all other Python threads for its duration.
 
-For a concrete worked example showing `matrix_multiply` (NumPy, releases
+For a concrete example showing `matrix_multiply` (NumPy, releases
 the GIL) versus `python_aggregation` (pure Python, holds the GIL), with
 side-by-side flamegraphs, see
 [Concepts: Profiling modes and thread state](concepts.md#profiling-modes-and-thread-state).
@@ -112,6 +109,8 @@ chronon run --mode gil --duration 60 --format gecko -o gil.gecko.json --pid 1234
 
 ## How to find exception-handling hotspots
 
+_(This mode requires **Python 3.15+** in order to read the per-thread exception state.)_
+
 You suspect that exception handling is costing more than it should.
 Perhaps your code uses exceptions for control flow (like `StopIteration`
 in iterators, or `KeyError` for dictionary lookups), and you want to
@@ -132,9 +131,6 @@ exceptions. This is particularly useful for finding hidden costs in
 try/except patterns that fire frequently, or for understanding which
 exception handlers are the most expensive.
 
-This mode requires **Python 3.15+**, which is the first version to
-expose per-thread exception state to external profilers.
-
 ---
 
 ## How to use blocking mode for consistent stacks
@@ -144,7 +140,8 @@ You are seeing a high failed sample count in your profiles, or
 happens because Chronon's default non-blocking mode reads the target's
 memory while the target is still running, and threads that change their
 stack mid-read produce torn (inconsistent) frame chains that the
-profiler must discard.
+profiler must discard. This may occur during rapid generator switching, or in
+async code.
 
 Blocking mode suspends threads briefly for each sample, reads the stack,
 then resumes:
@@ -180,8 +177,7 @@ see [Internals: Blocking vs Non-blocking](../internals/blocking-mode.md).
 
 A flamegraph shows a Python function consuming most of the profile, but
 you suspect the real work is happening inside a C extension it calls.
-The default Python-only profile stops at the Python wrapper; you see
-`np.linalg.svd` but not the LAPACK routines underneath.
+The default Python-only profile stops at the Python wrapper.
 
 Enable hybrid stacks with `--native`:
 
@@ -699,12 +695,12 @@ sudo chronon run --pid 12345
 
 ## How to use the control channel for runtime commands
 
-You have a long-running profiling session and you want to interact with
-it without stopping collection: take point-in-time snapshots,
-pause/resume sampling, or stop gracefully from another terminal.
+You know you will have a long-running profiling session and you want to interact
+with it without stopping collection: take point-in-time snapshots, pause/resume
+sampling, or stop gracefully from another terminal.
 
-The `--control` flag opens a channel that accepts commands from external
-processes while profiling continues.
+The `--control` flag prepares a channel that accepts commands from external
+processes while profiling continues uninterrupted.
 
 ### Fire-and-forget with FIFOs
 

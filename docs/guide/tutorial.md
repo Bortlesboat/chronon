@@ -79,12 +79,6 @@ Profile it:
     chronon run --pid 12345 --duration 30
     ```
 
-!!! tip "Fast sanity check"
-
-    A healthy first run should show: attach/start messages, a non-zero
-    sample count, and a written output file.
-    If sample count is near zero, increase runtime or profile during active work.
-
 No code changes, no decorators, no ritual sacrifices.
 
 Chronon launches the script, attaches to it, and begins sampling:
@@ -107,6 +101,12 @@ The output tells you:
 Pass `--show-stats` for a richer end-of-run line that also reports total
 sample attempts, the failed-sample count, and the failure percentage,
 plus a per-error-kind breakdown.
+
+!!! tip "Fast sanity check"
+
+    A healthy first run should show: attach/start messages, a non-zero
+    sample count, and a written output file.
+    If sample count is near zero, increase runtime or profile during active work.
 
 
 ## Reading the flamegraph
@@ -214,6 +214,11 @@ The status badges tell you what each thread is doing:
 
 `dump` is the fastest way to diagnose a stuck or slow process. No output
 files, no waiting, just an instant backtrace.
+
+!!! tip "Use `--locals` to see local variables in dumps"
+
+    By default, Chronon only shows function names and source lines.
+    Pass `--locals` to include local variable names and values in each frame.
 
 
 ## Choosing an output format
