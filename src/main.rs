@@ -8,6 +8,8 @@ mod telemetry;
 
 use std::env;
 use std::fmt as stdfmt;
+use std::io;
+use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -121,27 +123,26 @@ fn init_tracing() -> Result<(), String> {
     Ok(())
 }
 
-fn dispatch_command(command: Commands) {
+fn dispatch_command(command: Commands) -> io::Result<()> {
     match command {
         Commands::Run(args) => {
             let (pid, command, config) = args.into_parts();
             commands::run::run(pid, &command, &config);
+            Ok(())
         }
         Commands::Dump(args) => {
             let (pid, core, lib_method, opts) = args.into_parts();
-            commands::dump::run(pid, core, &lib_method, &opts);
+            commands::dump::run(pid, core, &lib_method, &opts)
         }
-        Commands::Replay(args) => {
-            commands::replay::run(args);
-        }
+        Commands::Replay(args) => commands::replay::run(args),
         Commands::Benchmark(args) => {
             let (pid, duration, threads, opts) = args.into_parts();
-            commands::benchmark::run(pid, duration, threads, &opts);
+            commands::benchmark::run(pid, duration, threads, &opts)
         }
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     let cli = Cli::parse();
     telemetry::emit_invocation(&cli);
     if let Err(err) = init_tracing() {
@@ -152,9 +153,29 @@ fn main() {
                 .fix("Check the `RUST_LOG` filter and retry.")
                 .render()
         );
-        std::process::exit(2);
+        return ExitCode::from(2);
     }
 
-    dispatch_command(cli.command);
-    telemetry::emit_completion();
+    match dispatch_command(cli.command) {
+        Ok(()) => {
+            telemetry::emit_completion();
+            ExitCode::SUCCESS
+        }
+        // Reader closed the pipe (e.g. `chronon … | head`); exit silently per
+        // Unix convention. Rust's runtime ignores SIGPIPE, so the closed pipe
+        // surfaces as an io::Error here instead of killing the process.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+            telemetry::emit_completion();
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!(
+                "{}",
+                CliDiagnostic::error("Chronon failed to write to stdout.")
+                    .cause(e.to_string())
+                    .render()
+            );
+            ExitCode::from(2)
+        }
+    }
 }

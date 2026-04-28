@@ -698,39 +698,96 @@ fn format_thread_status(status: ThreadStatus) -> String {
     }
 }
 
-pub fn print_interpreter_header(interp_id: i64) {
-    println!(
-        "\n  {} {}",
-        "Interpreter".bright_black(),
-        format!("#{interp_id}").white().bold()
-    );
-}
-
-pub fn print_thread_header(thread_id: NativeThreadId, status: ThreadStatus) {
+pub fn print_thread_header(
+    out: &mut impl Write,
+    thread_id: NativeThreadId,
+    status: ThreadStatus,
+) -> io::Result<()> {
     let status_badges = format_thread_status(status);
-    println!(
+    writeln!(
+        out,
         "\n    {} {} {} {}",
         symbols::THREAD_ICON.blue(),
         "Thread".blue(),
         format!("{thread_id}").cyan().bold(),
         status_badges
-    );
+    )
 }
 
-pub fn print_no_frames() {
-    println!(
+pub fn print_no_frames(out: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        out,
         "      {} {}",
         symbols::FRAME_END.bright_black(),
         "(no frames)".bright_black().italic()
-    );
+    )
 }
 
-pub fn print_incomplete_warning(reason: &str) {
-    println!(
-        "      {} {}",
-        symbols::WARNING.yellow(),
-        format!("Warning: incomplete stack trace - {reason}").yellow()
-    );
+/// Buffered stdout writer that adapts to its destination: line-buffered when
+/// stdout is a terminal (so each line shows up immediately during slow work),
+/// block-buffered when piped to another program (better throughput). Mirrors
+/// ripgrep's `grep::cli::stdout` strategy.
+pub struct BufferedStdout<'a>(BufferedStdoutKind<'a>);
+
+enum BufferedStdoutKind<'a> {
+    Line(io::LineWriter<io::StdoutLock<'a>>),
+    Block(io::BufWriter<io::StdoutLock<'a>>),
+}
+
+// 64KiB block buffer comfortably holds a many-thread `chronon dump` (50 threads
+// × ~30 colored frames) in one syscall. Default 8KiB would flush ~8 times.
+const BLOCK_BUFFER_CAPACITY: usize = 64 * 1024;
+
+impl BufferedStdout<'_> {
+    fn inner(&mut self) -> &mut dyn Write {
+        match &mut self.0 {
+            BufferedStdoutKind::Line(w) => w,
+            BufferedStdoutKind::Block(w) => w,
+        }
+    }
+}
+
+/// Run `f` with a fresh [`BufferedStdout`], then flush. Convenience wrapper
+/// for command entry points so each command's `run()` doesn't repeat the
+/// lock / build / flush dance.
+pub fn with_buffered_stdout<F, R>(f: F) -> io::Result<R>
+where
+    F: FnOnce(&mut BufferedStdout<'_>) -> io::Result<R>,
+{
+    let stdout = io::stdout();
+    let kind = if stdout.is_terminal() {
+        BufferedStdoutKind::Line(io::LineWriter::new(stdout.lock()))
+    } else {
+        BufferedStdoutKind::Block(io::BufWriter::with_capacity(
+            BLOCK_BUFFER_CAPACITY,
+            stdout.lock(),
+        ))
+    };
+    let mut out = BufferedStdout(kind);
+    let value = f(&mut out)?;
+    out.flush()?;
+    Ok(value)
+}
+
+impl Write for BufferedStdout<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner().write(buf)
+    }
+
+    // Forward write_all / write_vectored so we keep the inner LineWriter /
+    // BufWriter's optimized paths instead of falling back to the default
+    // `write`-in-a-loop shim.
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.inner().write_all(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.inner().write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner().flush()
+    }
 }
 
 #[cfg(test)]

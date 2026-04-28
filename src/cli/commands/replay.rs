@@ -3,6 +3,7 @@
 //! Reads a chronon binary profile file and replays samples through the same
 //! collectors used by live profiling.
 
+use std::io::{self, Write};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -19,12 +20,16 @@ use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, LocationInfo};
 
 use crate::cli::collector_factory;
-use crate::cli::output::{fatal_with, symbols, warn_with, CliDiagnostic};
+use crate::cli::output::{fatal_with, symbols, warn_with, with_buffered_stdout, CliDiagnostic};
 use crate::cli::{ReplayArgs, ReplayOutputFormat};
 
 const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
 
-pub fn run(args: ReplayArgs) {
+pub fn run(args: ReplayArgs) -> io::Result<()> {
+    with_buffered_stdout(|out| run_inner(out, args))
+}
+
+fn run_inner(out: &mut impl Write, args: ReplayArgs) -> io::Result<()> {
     let ReplayArgs {
         input,
         format,
@@ -39,17 +44,18 @@ pub fn run(args: ReplayArgs) {
     let reader = ProfileReader::open(&input)
         .unwrap_or_else(|e| fatal_with(replay_open_diagnostic(&input, e)));
 
-    print_metadata(&input, &reader);
+    print_metadata(out, &input, &reader)?;
 
     let output = output.as_deref().unwrap_or(format.default_filename());
 
-    println!(
+    writeln!(
+        out,
         "\n{} Replaying {} -> {} ({})",
         symbols::BULLET.blue(),
         input.yellow().bold(),
         output.cyan().bold(),
         format.label().bright_black()
-    );
+    )?;
     let python_version = reader.python_version().into();
     let opcode_plan = collector_factory::plan_opcode_labels(format, python_version, opcodes);
     if let Some(message) = opcode_plan.warning.as_deref() {
@@ -111,12 +117,13 @@ pub fn run(args: ReplayArgs) {
     spinner.finish_and_clear();
 
     let elapsed = start.elapsed();
-    println!(
+    writeln!(
+        out,
         "{} {} written successfully! ({:.2?})",
         symbols::BULLET.green(),
         output.cyan().bold(),
         elapsed
-    );
+    )
 }
 
 /// Pre-build a table of [`FrameInfo`] with interned `Rc<str>` strings.
@@ -474,38 +481,45 @@ fn statusflags_to_threadstatus(flags: StatusFlags) -> ThreadStatus {
     ThreadStatus::from_bits_truncate(flags.bits() as u32)
 }
 
-fn print_metadata(input: &str, reader: &ProfileReader) {
+fn print_metadata(out: &mut impl Write, input: &str, reader: &ProfileReader) -> io::Result<()> {
     let (major, minor, micro) = reader.python_version();
     let stats = reader.stats();
 
-    let field = |label: &str, value: &dyn std::fmt::Display| {
-        println!("  {} {}", label.bright_black(), value.to_string().cyan());
-    };
-
-    println!(
+    writeln!(
+        out,
         "\n{} {}",
         symbols::BULLET.cyan(),
         "Profile metadata".cyan().bold()
-    );
-    println!("  {} {}", "File:".bright_black(), input.yellow().bold());
-    println!(
-        "  {} Python {major}.{minor}.{micro}",
-        "Version:".bright_black(),
-    );
-    field("Samples:", &stats.sample_count);
-    field("Threads:", &stats.thread_count);
-    field("Strings:", &stats.string_count);
-    field("Frames:", &stats.frame_count);
+    )?;
+    writeln!(
+        out,
+        "  {} {}",
+        "File:".bright_black(),
+        input.yellow().bold()
+    )?;
+    let mut field = |label: &str, value: &dyn std::fmt::Display| -> io::Result<()> {
+        writeln!(
+            out,
+            "  {} {}",
+            label.bright_black(),
+            value.to_string().cyan()
+        )
+    };
+    field("Version:", &format_args!("Python {major}.{minor}.{micro}"))?;
+    field("Samples:", &stats.sample_count)?;
+    field("Threads:", &stats.thread_count)?;
+    field("Strings:", &stats.string_count)?;
+    field("Frames:", &stats.frame_count)?;
     field(
         "Sample data:",
         &format_args!("{} bytes", stats.sample_data_size),
-    );
-    field("File size:", &format_args!("{} bytes", stats.file_size));
-    field("Compression:", &stats.compression);
+    )?;
+    field("File size:", &format_args!("{} bytes", stats.file_size))?;
+    field("Compression:", &stats.compression)?;
     field(
         "Sample interval:",
         &format_args!("{} \u{03bc}s", reader.sample_interval()),
-    );
+    )
 }
 
 #[cfg(test)]

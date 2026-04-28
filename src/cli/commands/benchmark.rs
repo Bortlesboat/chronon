@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use colored::Colorize;
 
-use crate::cli::output::{fatal_with, target_pid_diagnostic};
+use crate::cli::output::{fatal_with, target_pid_diagnostic, with_buffered_stdout};
 use crate::cli::stats_output::{
     print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
     success_rate_color, ImpactMetrics, SamplingCounts, SamplingStatsSummary,
@@ -29,18 +29,35 @@ pub struct BenchmarkOptions {
     pub show_stats: bool,
 }
 
-pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions) {
-    println!("{}", "Chronon Benchmark Tool".magenta().bold());
-    println!("{}", "=".repeat(22).magenta().bold());
-    println!();
+pub fn run(
+    pid: i32,
+    duration: u64,
+    threads: ThreadMode,
+    opts: &BenchmarkOptions,
+) -> io::Result<()> {
+    with_buffered_stdout(|out| run_inner(out, pid, duration, threads, opts))
+}
 
-    println!("{} {}", "Target PID:".cyan(), format!("{pid}").bold());
-    println!(
+fn run_inner(
+    out: &mut impl Write,
+    pid: i32,
+    duration: u64,
+    threads: ThreadMode,
+    opts: &BenchmarkOptions,
+) -> io::Result<()> {
+    writeln!(out, "{}", "Chronon Benchmark Tool".magenta().bold())?;
+    writeln!(out, "{}", "=".repeat(22).magenta().bold())?;
+    writeln!(out)?;
+
+    writeln!(out, "{} {}", "Target PID:".cyan(), format!("{pid}").bold())?;
+    writeln!(
+        out,
         "{} {} seconds",
         "Duration:".cyan(),
         format!("{duration}").yellow()
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "{} {}",
         "Thread mode:".cyan(),
         match threads {
@@ -49,8 +66,9 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
             ThreadMode::Active => "active only",
         }
         .yellow()
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "{} {}",
         "Frame caching:".cyan(),
         if opts.capture.cache_frames {
@@ -58,8 +76,9 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
         } else {
             "disabled"
         }
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "{} {}",
         "Native unwinding:".cyan(),
         if opts.capture.native {
@@ -67,8 +86,9 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
         } else {
             "disabled"
         }
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "{} {}",
         "Blocking mode:".cyan(),
         if opts.capture.blocking {
@@ -76,9 +96,9 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
         } else {
             "disabled"
         }
-    );
+    )?;
 
-    println!("\n{}", "Initializing unwinder...".blue());
+    writeln!(out, "\n{}", "Initializing unwinder...".blue())?;
 
     let config = opts
         .capture
@@ -102,18 +122,22 @@ pub fn run(pid: i32, duration: u64, threads: ThreadMode, opts: &BenchmarkOptions
         ))
     });
 
-    println!("{}", "Unwinder initialized successfully".green());
+    writeln!(out, "{}", "Unwinder initialized successfully".green())?;
 
-    let results = run_benchmark(&mut unwinder, duration, opts.show_stats);
+    let results = run_benchmark(out, &mut unwinder, duration, opts.show_stats)?;
     let sample_count = results.sample_count;
+    // Stats summaries go to stderr via the `statusln!` macro, so they don't
+    // need (and can't share) the stdout writer threaded through here.
     print_benchmark_results(results);
     print_unwinder_stats(&unwinder, opts.show_stats, sample_count);
+    Ok(())
 }
 fn run_benchmark(
+    out: &mut impl Write,
     unwinder: &mut InitializedAnyUnwinder,
     duration_seconds: u64,
     show_stats: bool,
-) -> BenchmarkResults {
+) -> io::Result<BenchmarkResults> {
     let mut sample_count: u64 = 0;
     let mut fail_count: u64 = 0;
     let mut total_work_time: f64 = 0.0;
@@ -122,12 +146,13 @@ fn run_benchmark(
     let start_time = Instant::now();
     let end_duration = Duration::from_secs(duration_seconds);
 
-    println!(
+    writeln!(
+        out,
         "{}",
         format!("Benchmarking sampling speed for {duration_seconds} seconds...")
             .cyan()
             .bold()
-    );
+    )?;
 
     while start_time.elapsed() < end_duration {
         total_attempts += 1;
@@ -159,7 +184,8 @@ fn run_benchmark(
 
             let success_color = success_rate_color(success_rate);
 
-            print!(
+            write!(
+                out,
                 "\r{} {total_attempts} | {} {} | {} {} | {} {}    ",
                 "Attempts:".cyan(),
                 "Success:".cyan(),
@@ -168,23 +194,23 @@ fn run_benchmark(
                 format!("{work_rate:.1}Hz").magenta(),
                 "Avg:".cyan(),
                 format!("{avg_work_time_us:.2}\u{b5}s").yellow(),
-            );
-            let _ = io::stdout().flush();
+            )?;
+            out.flush()?;
         }
     }
 
-    println!();
+    writeln!(out)?;
 
     let wall_time = start_time.elapsed().as_secs_f64();
 
-    BenchmarkResults {
+    Ok(BenchmarkResults {
         wall_time,
         total_attempts,
         sample_count,
         fail_count,
         total_work_time,
         impact: ImpactMetrics::from_stats(unwinder.get_stats(), show_stats),
-    }
+    })
 }
 
 fn print_benchmark_results(results: BenchmarkResults) {

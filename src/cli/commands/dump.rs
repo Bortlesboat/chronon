@@ -23,15 +23,15 @@ use crate::cli::output::native_feature_required_diagnostic;
 #[cfg(feature = "native")]
 use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::{
-    ensure_process_exists, fatal_with, non_python_summary, print_incomplete_warning,
-    print_interpreter_header, print_no_frames, print_thread_header, symbols, target_pid_diagnostic,
-    warn_with, CliDiagnostic,
+    ensure_process_exists, fatal_with, non_python_summary, print_no_frames, print_thread_header,
+    symbols, target_pid_diagnostic, warn_with, with_buffered_stdout, CliDiagnostic,
 };
 use crate::cli::source::SourceProvider;
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, UninitUnwinder};
 use crate::cli::CoreLibMethod;
 use crate::cli::PythonVersion;
 use std::fmt::Display;
+use std::io::{self, Write};
 
 const DUMP_MAX_ITERATIONS: u32 = 1024;
 
@@ -63,13 +63,14 @@ fn create_native_unwinder(
 
 #[cfg(feature = "native")]
 fn run_live_native_only_dump(
+    out: &mut impl Write,
     pid: i32,
     native_config: chronon::NativeUnwindConfig,
     opts: &DumpOptions,
-) {
+) -> io::Result<()> {
     let mut unwinder = create_native_unwinder(pid, native_config);
     let source_desc = format!("PID {pid}");
-    run_dump_native_only(&mut unwinder, &source_desc, opts);
+    run_dump_native_only(out, &mut unwinder, &source_desc, opts)
 }
 
 #[cfg(not(feature = "native"))]
@@ -110,19 +111,18 @@ fn create_core_native_unwinder(
 
 #[cfg(all(feature = "native", target_os = "linux"))]
 fn run_core_native_only_dump(
+    out: &mut impl Write,
     core_path: &Path,
     lib_method: chronon::LibDiscoveryMethod,
     config: UnwinderConfig,
     source_desc: &str,
     opts: &DumpOptions,
-) {
+) -> io::Result<()> {
     let mut native_config = config;
     native_config.native.enabled = true;
 
     match try_create_python_aware_core_native_unwinder(core_path, lib_method, native_config) {
-        Ok(mut unwinder) => {
-            run_dump_native_only(&mut unwinder, source_desc, opts);
-        }
+        Ok(mut unwinder) => run_dump_native_only(out, &mut unwinder, source_desc, opts),
         Err(err) => {
             if !err.is_not_python() {
                 warn_with(
@@ -134,7 +134,7 @@ fn run_core_native_only_dump(
             }
 
             let mut unwinder = create_core_native_unwinder(core_path, lib_method, config.native);
-            run_dump_native_only(&mut unwinder, source_desc, opts);
+            run_dump_native_only(out, &mut unwinder, source_desc, opts)
         }
     }
 }
@@ -226,20 +226,31 @@ where
     result.expect("dump retry loop should return a successful result or exit on the last error")
 }
 
-fn print_dump_header(source_desc: &str) {
-    println!(
+fn print_dump_header(out: &mut impl Write, source_desc: &str) -> io::Result<()> {
+    writeln!(
+        out,
         "\n{} Stack dump for {}",
         symbols::BULLET.cyan(),
         source_desc.yellow().bold()
-    );
+    )
 }
 
 pub fn run(
     pid: Option<i32>,
     core: Option<PathBuf>,
+    lib_method: &CoreLibMethod,
+    opts: &DumpOptions,
+) -> io::Result<()> {
+    with_buffered_stdout(|out| dispatch_dump(out, pid, core, lib_method, opts))
+}
+
+fn dispatch_dump(
+    out: &mut impl Write,
+    pid: Option<i32>,
+    core: Option<PathBuf>,
     #[allow(unused)] lib_method: &CoreLibMethod,
     opts: &DumpOptions,
-) {
+) -> io::Result<()> {
     let config = opts.capture.to_unwinder_config(ProfilingMode::All);
 
     if let (Some(p), None) = (pid, core.as_ref()) {
@@ -248,8 +259,7 @@ pub fn run(
         if opts.capture.native_only {
             #[cfg(feature = "native")]
             {
-                run_live_native_only_dump(p, config.native, opts);
-                return;
+                return run_live_native_only_dump(out, p, config.native, opts);
             }
 
             #[cfg(not(feature = "native"))]
@@ -261,8 +271,7 @@ pub fn run(
         if !chronon::is_python_process(p) {
             #[cfg(feature = "native")]
             if opts.capture.native {
-                run_live_native_only_dump(p, config.native, opts);
-                return;
+                return run_live_native_only_dump(out, p, config.native, opts);
             }
 
             fatal_with(
@@ -291,17 +300,17 @@ pub fn run(
                 ))
             });
         let source_desc = format!("PID {p}");
-        run_dump(&mut unwinder, &source_desc, opts);
-        return;
+        return run_dump(out, &mut unwinder, &source_desc, opts);
     }
 
     match (pid, core) {
         (None, Some(core_path)) => {
-            println!(
+            writeln!(
+                out,
                 "{} Opening core file: {}",
                 symbols::BULLET.cyan(),
                 core_path.display().to_string().yellow().bold()
-            );
+            )?;
 
             #[cfg(target_os = "linux")]
             {
@@ -318,8 +327,14 @@ pub fn run(
                 if opts.capture.native_only {
                     #[cfg(feature = "native")]
                     {
-                        run_core_native_only_dump(&core_path, method, config, &source_desc, opts);
-                        return;
+                        return run_core_native_only_dump(
+                            out,
+                            &core_path,
+                            method,
+                            config,
+                            &source_desc,
+                            opts,
+                        );
                     }
 
                     #[cfg(not(feature = "native"))]
@@ -341,7 +356,7 @@ pub fn run(
                                     .fix("Check that the core file and matching binaries are present and readable."),
                                 )
                             });
-                    run_dump(&mut unwinder, &source_desc, opts);
+                    run_dump(out, &mut unwinder, &source_desc, opts)
                 } else {
                     let mut unwinder = RemoteUnwinder::from_core_file(&core_path, method)
                         .unwrap_or_else(|e| {
@@ -367,7 +382,7 @@ pub fn run(
                                 .fix("Make sure the core file matches the target binaries and Python runtime."),
                             )
                         });
-                    run_dump(&mut unwinder, &source_desc, opts);
+                    run_dump(out, &mut unwinder, &source_desc, opts)
                 }
             }
 
@@ -393,7 +408,12 @@ pub fn run(
     }
 }
 
-fn run_dump<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, opts: &DumpOptions) {
+fn run_dump<U: InitUnwinder>(
+    out: &mut impl Write,
+    unwinder: &mut U,
+    source_desc: &str,
+    opts: &DumpOptions,
+) -> io::Result<()> {
     let python_version = {
         let (major, minor, micro) = unwinder.python_version();
         if major > 0 {
@@ -414,11 +434,16 @@ fn run_dump<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, opts: &DumpOpt
                 .any(|interp| interp.threads.iter().any(|thread| !thread.stack.is_empty()))
         },
     );
-    print_results(&result, source_desc, opts, python_version);
+    print_results(out, &result, source_desc, opts, python_version)
 }
 
 #[cfg(feature = "native")]
-fn run_dump_native_only<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, opts: &DumpOptions) {
+fn run_dump_native_only<U: InitUnwinder>(
+    out: &mut impl Write,
+    unwinder: &mut U,
+    source_desc: &str,
+    opts: &DumpOptions,
+) -> io::Result<()> {
     let rendered_threads = run_with_retries(
         || {
             let mut rendered_threads = Vec::new();
@@ -427,7 +452,7 @@ fn run_dump_native_only<U: InitUnwinder>(unwinder: &mut U, source_desc: &str, op
         },
         |threads| threads.iter().any(|thread| !thread.frames.is_empty()),
     );
-    print_native_only_results(&rendered_threads, source_desc);
+    print_native_only_results(out, &rendered_threads, source_desc)
 }
 
 #[cfg(feature = "native")]
@@ -472,28 +497,34 @@ fn render_native_only_stack(
 }
 
 fn print_results(
+    out: &mut impl Write,
     result: &[chronon::InterpreterResult],
     source_desc: &str,
     opts: &DumpOptions,
     python_version: Option<PythonVersion>,
-) {
-    print_dump_header(source_desc);
+) -> io::Result<()> {
+    print_dump_header(out, source_desc)?;
 
     let filter_runtime = should_filter_runtime(opts);
     let mut source_provider = SourceProvider::new();
     let mut formatter = build_frame_formatter(opts, &mut source_provider, python_version);
 
     for interp in result {
-        print_interpreter_header(interp.interpreter_id);
+        writeln!(
+            out,
+            "\n  {} {}",
+            "Interpreter".bright_black(),
+            format!("#{}", interp.interpreter_id).white().bold()
+        )?;
 
         let mut threads: Vec<&_> = interp.threads.iter().collect();
         threads.sort_by_key(|t| std::cmp::Reverse(t.status.activity_rank()));
 
         for thread in threads {
-            print_thread_header(thread.thread_id, thread.status);
+            print_thread_header(out, thread.thread_id, thread.status)?;
 
             if thread.stack.is_empty() {
-                print_no_frames();
+                print_no_frames(out)?;
             } else {
                 let visible_frame_count = thread
                     .stack
@@ -504,7 +535,7 @@ fn print_results(
                     .count();
 
                 if visible_frame_count == 0 {
-                    print_no_frames();
+                    print_no_frames(out)?;
                 } else {
                     let mut rendered_index = 0usize;
                     let mut remaining_visible = visible_frame_count;
@@ -527,14 +558,15 @@ fn print_results(
 
                         remaining_visible -= 1;
                         let is_last = remaining_visible == 0;
-                        println!(
+                        writeln!(
+                            out,
                             "{}",
                             formatter.format_stack_frame(rendered_index, &frame, is_last)
-                        );
+                        )?;
                         if opts.display.locals {
                             if let Some(frame_locals) = locals_for_frame {
                                 for line in format_frame_locals(frame_locals, is_last) {
-                                    println!("{line}");
+                                    writeln!(out, "{line}")?;
                                 }
                             }
                         }
@@ -545,34 +577,43 @@ fn print_results(
             }
 
             if let Some(ref reason) = thread.incomplete_reason {
-                print_incomplete_warning(reason);
+                writeln!(
+                    out,
+                    "      {} {}",
+                    symbols::WARNING.yellow(),
+                    format!("Warning: incomplete stack trace - {reason}").yellow()
+                )?;
             }
         }
     }
 
-    println!();
+    writeln!(out)
 }
 
 #[cfg(feature = "native")]
-fn print_native_only_results(threads: &[RenderedThread], source_desc: &str) {
-    print_dump_header(source_desc);
+fn print_native_only_results(
+    out: &mut impl Write,
+    threads: &[RenderedThread],
+    source_desc: &str,
+) -> io::Result<()> {
+    print_dump_header(out, source_desc)?;
 
     let mut threads: Vec<&RenderedThread> = threads.iter().collect();
     threads.sort_by_key(|t| std::cmp::Reverse(t.status.activity_rank()));
 
     for thread in threads {
-        print_thread_header(thread.thread_id, thread.status);
+        print_thread_header(out, thread.thread_id, thread.status)?;
 
         if thread.frames.is_empty() {
-            print_no_frames();
+            print_no_frames(out)?;
         } else {
             for frame in &thread.frames {
-                println!("{frame}");
+                writeln!(out, "{frame}")?;
             }
         }
     }
 
-    println!();
+    writeln!(out)
 }
 
 #[cfg(test)]
