@@ -1,0 +1,503 @@
+//! Helpers for merged replay bundle discovery and process metadata.
+
+use std::borrow::Cow;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chronon_formats::collectors::binary_format::ProfileReader;
+
+pub const BUNDLE_SUFFIX: &str = "chronon.d";
+pub const MANIFEST_FILENAME: &str = "merge-session.meta";
+const PROCESS_METADATA_SUFFIX: &str = ".process.meta";
+
+#[must_use]
+pub fn is_binary_profile_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("bin") | Some("chronon")
+    )
+}
+
+#[must_use]
+pub fn is_bundle_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".chronon.d"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessMetadata {
+    pub pid: i32,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeManifestProcess {
+    pub pid: i32,
+    pub display_name: Option<String>,
+    pub spool: String,
+}
+
+impl MergeManifestProcess {
+    pub fn from_metadata(meta: ProcessMetadata, spool: String) -> Self {
+        Self {
+            pid: meta.pid,
+            display_name: meta.display_name,
+            spool,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeManifest {
+    pub version: u32,
+    pub created_at_unix_ms: u64,
+    pub final_output: Option<String>,
+    pub processes: Vec<MergeManifestProcess>,
+}
+
+impl MergeManifest {
+    #[must_use]
+    pub fn new(final_output: Option<String>, processes: Vec<MergeManifestProcess>) -> Self {
+        let created_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Self {
+            version: 1,
+            created_at_unix_ms,
+            final_output,
+            processes,
+        }
+    }
+}
+
+#[must_use]
+pub fn bundle_dir_for_output(output: &str) -> PathBuf {
+    let mut base = std::ffi::OsString::from(output);
+    base.push(".");
+    base.push(BUNDLE_SUFFIX);
+    PathBuf::from(base)
+}
+
+#[must_use]
+pub fn spool_path_for_process(bundle_dir: &Path, pid: i32) -> PathBuf {
+    bundle_dir.join(format!("process.{pid}.bin"))
+}
+
+#[must_use]
+pub fn process_metadata_path(spool_path: &Path) -> PathBuf {
+    let mut base = spool_path.as_os_str().to_os_string();
+    base.push(PROCESS_METADATA_SUFFIX);
+    PathBuf::from(base)
+}
+
+#[must_use]
+pub fn manifest_path(bundle_dir: &Path) -> PathBuf {
+    bundle_dir.join(MANIFEST_FILENAME)
+}
+
+pub fn ensure_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(bundle_dir)
+}
+
+#[must_use]
+fn pid_from_bundle_process_spool_name(name: &str) -> Option<i32> {
+    let mut parts = name.split('.');
+    if parts.next()? != "process" {
+        return None;
+    }
+    let pid = parts.next()?.parse().ok()?;
+    if !matches!(parts.next()?, "bin" | "chronon") {
+        return None;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(pid)
+}
+
+#[must_use]
+pub fn is_bundle_process_spool_name(name: &str) -> bool {
+    pid_from_bundle_process_spool_name(name).is_some()
+}
+
+#[must_use]
+pub fn is_bundle_process_spool_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_bundle_process_spool_name)
+}
+
+#[must_use]
+pub fn is_process_metadata_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(PROCESS_METADATA_SUFFIX))
+}
+
+fn bundle_process_spools(bundle_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut spools = Vec::new();
+
+    for entry in std::fs::read_dir(bundle_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if is_bundle_process_spool_path(&path) {
+            spools.push(path);
+        }
+    }
+
+    spools.sort();
+    Ok(spools)
+}
+
+pub fn reset_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
+    ensure_bundle_dir(bundle_dir)?;
+
+    for entry in std::fs::read_dir(bundle_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+
+        let is_manifest = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == MANIFEST_FILENAME);
+        if is_binary_profile_path(&path) || is_process_metadata_path(&path) || is_manifest {
+            std::fs::remove_file(path)?;
+        }
+    }
+
+    Ok(())
+}
+
+pub fn write_process_metadata(spool_path: &Path, metadata: &ProcessMetadata) -> io::Result<()> {
+    let mut file = File::create(process_metadata_path(spool_path))?;
+    writeln!(file, "pid {}", metadata.pid)?;
+    if let Some(name) = metadata.display_name.as_deref() {
+        writeln!(file, "name {}", sanitize_inline(name))?;
+    }
+    Ok(())
+}
+
+pub fn read_process_metadata(spool_path: &Path) -> io::Result<Option<ProcessMetadata>> {
+    let Some(contents) = read_optional_to_string(&process_metadata_path(spool_path))? else {
+        return Ok(None);
+    };
+
+    let mut pid: Option<i32> = None;
+    let mut display_name: Option<String> = None;
+    for line in contents.lines() {
+        let (key, value) = split_kv(line);
+        match key {
+            "pid" => pid = Some(parse_field("pid", value)?),
+            "name" => display_name = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    let pid = pid.ok_or_else(|| io::Error::other("process metadata missing 'pid'"))?;
+    Ok(Some(ProcessMetadata { pid, display_name }))
+}
+
+pub fn write_manifest(bundle_dir: &Path, manifest: &MergeManifest) -> io::Result<()> {
+    let mut file = File::create(manifest_path(bundle_dir))?;
+    writeln!(file, "version {}", manifest.version)?;
+    writeln!(file, "created_at_unix_ms {}", manifest.created_at_unix_ms)?;
+    if let Some(output) = manifest.final_output.as_deref() {
+        writeln!(file, "final_output {}", sanitize_inline(output))?;
+    }
+    for process in &manifest.processes {
+        write!(file, "process {} {}", process.pid, process.spool)?;
+        if let Some(name) = process.display_name.as_deref().filter(|name| !name.is_empty()) {
+            write!(file, " {}", sanitize_inline(name))?;
+        }
+        writeln!(file)?;
+    }
+    Ok(())
+}
+
+pub fn read_manifest(bundle_dir: &Path) -> io::Result<Option<MergeManifest>> {
+    let Some(contents) = read_optional_to_string(&manifest_path(bundle_dir))? else {
+        return Ok(None);
+    };
+
+    let mut version: Option<u32> = None;
+    let mut created_at_unix_ms: Option<u64> = None;
+    let mut final_output: Option<String> = None;
+    let mut processes: Vec<MergeManifestProcess> = Vec::new();
+
+    for line in contents.lines() {
+        let (key, value) = split_kv(line);
+        match key {
+            "version" => version = Some(parse_field("version", value)?),
+            "created_at_unix_ms" => {
+                created_at_unix_ms = Some(parse_field("created_at_unix_ms", value)?);
+            }
+            "final_output" => final_output = Some(value.to_string()),
+            "process" => processes.push(parse_process_line(value)?),
+            _ => {}
+        }
+    }
+
+    let version = version.ok_or_else(|| io::Error::other("manifest missing 'version'"))?;
+    let created_at_unix_ms = created_at_unix_ms
+        .ok_or_else(|| io::Error::other("manifest missing 'created_at_unix_ms'"))?;
+    Ok(Some(MergeManifest {
+        version,
+        created_at_unix_ms,
+        final_output,
+        processes,
+    }))
+}
+
+fn split_kv(line: &str) -> (&str, &str) {
+    line.split_once(' ').unwrap_or((line, ""))
+}
+
+fn read_optional_to_string(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn parse_field<T>(field: &str, value: &str) -> io::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    value.parse::<T>().map_err(|err| {
+        io::Error::other(format!("invalid value for '{field}': {value:?}: {err}"))
+    })
+}
+
+fn parse_process_line(value: &str) -> io::Result<MergeManifestProcess> {
+    let mut parts = value.splitn(3, ' ');
+    let pid_str = parts
+        .next()
+        .ok_or_else(|| io::Error::other("manifest 'process' line missing pid"))?;
+    let spool = parts
+        .next()
+        .ok_or_else(|| io::Error::other("manifest 'process' line missing spool"))?;
+    if spool.is_empty() {
+        return Err(io::Error::other("manifest 'process' line has empty spool"));
+    }
+    let display_name = parts
+        .next()
+        .map(str::to_string)
+        .filter(|name| !name.is_empty());
+    Ok(MergeManifestProcess {
+        pid: parse_field("pid", pid_str)?,
+        spool: spool.to_string(),
+        display_name,
+    })
+}
+
+fn sanitize_inline(value: &str) -> Cow<'_, str> {
+    if value.contains(['\n', '\r']) {
+        Cow::Owned(value.replace(['\n', '\r'], " "))
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+#[must_use]
+pub fn sanitize_manifest(mut manifest: MergeManifest) -> MergeManifest {
+    manifest
+        .processes
+        .retain(|process| is_bundle_process_spool_name(&process.spool));
+    manifest
+}
+
+pub fn build_manifest_from_bundle(
+    bundle_dir: &Path,
+    final_output: Option<&str>,
+) -> io::Result<MergeManifest> {
+    let mut processes = Vec::new();
+    for spool in bundle_process_spools(bundle_dir)? {
+        let metadata = read_process_metadata(&spool)?;
+        let Some(file_name) = spool.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        let spool_name = file_name.to_string();
+        let spool_pid = pid_from_bundle_process_spool_name(file_name).unwrap_or_default();
+        let process = match metadata {
+            Some(meta) => MergeManifestProcess::from_metadata(meta, spool_name),
+            None => MergeManifestProcess {
+                pid: spool_pid,
+                display_name: None,
+                spool: spool_name,
+            },
+        };
+        processes.push(process);
+    }
+
+    Ok(MergeManifest::new(
+        final_output.map(ToOwned::to_owned),
+        processes,
+    ))
+}
+
+pub fn manifest_has_replayable_samples(
+    bundle_dir: &Path,
+    manifest: &MergeManifest,
+) -> io::Result<bool> {
+    for process in &manifest.processes {
+        let spool_path = bundle_dir.join(&process.spool);
+        let reader = ProfileReader::open(&spool_path).map_err(io::Error::other)?;
+        if reader.sample_count() > 0 {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn process_metadata_roundtrip() {
+        let dir = TempDir::new().expect("tempdir");
+        let spool = dir.path().join("process.123.bin");
+        std::fs::write(&spool, b"").expect("write spool");
+
+        let expected = ProcessMetadata {
+            pid: 123,
+            display_name: Some("python3.14".to_string()),
+        };
+        write_process_metadata(&spool, &expected).expect("write metadata");
+
+        let actual = read_process_metadata(&spool)
+            .expect("read metadata")
+            .expect("metadata present");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn process_metadata_roundtrip_without_display_name() {
+        let dir = TempDir::new().expect("tempdir");
+        let spool = dir.path().join("process.7.bin");
+        std::fs::write(&spool, b"").expect("write spool");
+
+        let expected = ProcessMetadata {
+            pid: 7,
+            display_name: None,
+        };
+        write_process_metadata(&spool, &expected).expect("write metadata");
+
+        let actual = read_process_metadata(&spool)
+            .expect("read metadata")
+            .expect("metadata present");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn manifest_roundtrip() {
+        let dir = TempDir::new().expect("tempdir");
+        let bundle_dir = dir.path().join("profile.json.chronon.d");
+        std::fs::create_dir_all(&bundle_dir).expect("create bundle");
+
+        let expected = MergeManifest {
+            version: 1,
+            created_at_unix_ms: 1_745_318_400_000,
+            final_output: Some("/tmp/output with spaces.json".to_string()),
+            processes: vec![
+                MergeManifestProcess {
+                    pid: 123,
+                    display_name: Some("python3.14".to_string()),
+                    spool: "process.123.bin".to_string(),
+                },
+                MergeManifestProcess {
+                    pid: 456,
+                    display_name: None,
+                    spool: "process.456.bin".to_string(),
+                },
+            ],
+        };
+        write_manifest(&bundle_dir, &expected).expect("write manifest");
+
+        let actual = read_manifest(&bundle_dir)
+            .expect("read manifest")
+            .expect("manifest present");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn manifest_roundtrip_without_final_output() {
+        let dir = TempDir::new().expect("tempdir");
+        let bundle_dir = dir.path().join("profile.json.chronon.d");
+        std::fs::create_dir_all(&bundle_dir).expect("create bundle");
+
+        let expected = MergeManifest {
+            version: 1,
+            created_at_unix_ms: 42,
+            final_output: None,
+            processes: vec![MergeManifestProcess {
+                pid: 9,
+                display_name: None,
+                spool: "process.9.bin".to_string(),
+            }],
+        };
+        write_manifest(&bundle_dir, &expected).expect("write manifest");
+
+        let actual = read_manifest(&bundle_dir)
+            .expect("read manifest")
+            .expect("manifest present");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn manifest_sanitizes_newlines_in_strings() {
+        let dir = TempDir::new().expect("tempdir");
+        let bundle_dir = dir.path().join("profile.json.chronon.d");
+        std::fs::create_dir_all(&bundle_dir).expect("create bundle");
+
+        let manifest = MergeManifest {
+            version: 1,
+            created_at_unix_ms: 1,
+            final_output: Some("a\nb".to_string()),
+            processes: vec![MergeManifestProcess {
+                pid: 1,
+                display_name: Some("name\nwith\rnewlines".to_string()),
+                spool: "process.1.bin".to_string(),
+            }],
+        };
+        write_manifest(&bundle_dir, &manifest).expect("write manifest");
+
+        let actual = read_manifest(&bundle_dir)
+            .expect("read manifest")
+            .expect("manifest present");
+        assert_eq!(actual.final_output.as_deref(), Some("a b"));
+        assert_eq!(
+            actual.processes[0].display_name.as_deref(),
+            Some("name with newlines"),
+        );
+    }
+
+    #[test]
+    fn build_manifest_from_bundle_ignores_snapshot_spools() {
+        let dir = TempDir::new().expect("tempdir");
+        let bundle_dir = dir.path().join("profile.gecko.json.chronon.d");
+        std::fs::create_dir_all(&bundle_dir).expect("create bundle");
+
+        let spool = bundle_dir.join("process.123.bin");
+        let snapshot = bundle_dir.join("process.123.001.bin");
+        std::fs::write(&spool, b"spool").expect("write spool");
+        std::fs::write(&snapshot, b"snapshot").expect("write snapshot");
+
+        let manifest = build_manifest_from_bundle(&bundle_dir, None).expect("build manifest");
+        assert_eq!(manifest.processes.len(), 1);
+        assert_eq!(manifest.processes[0].pid, 123);
+        assert_eq!(manifest.processes[0].spool, "process.123.bin");
+    }
+}

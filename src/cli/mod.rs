@@ -6,6 +6,7 @@
 pub mod collector_factory;
 pub mod commands;
 pub mod formatter;
+pub(crate) mod merge_bundle;
 #[cfg(feature = "native")]
 pub mod native_unwinder;
 mod opcode_names;
@@ -251,6 +252,10 @@ pub(crate) struct RunArgs {
     /// --native-only to track all subprocesses.
     #[arg(long, help_heading = "Advanced")]
     pub(crate) subprocesses: bool,
+
+    /// Merge subprocess profiles into one final output.
+    #[arg(long, requires = "subprocesses", help_heading = "Advanced")]
+    merge: bool,
 
     /// Subprocess discovery polling interval
     #[arg(long, default_value_t = chronon::children::DEFAULT_POLL_INTERVAL_MS, help_heading = "Advanced", value_name = "MS")]
@@ -839,6 +844,11 @@ impl RunArgs {
             .output
             .unwrap_or_else(|| self.format.default_filename().to_string());
         let show_stats = self.show_stats && !self.quiet;
+        let bundle_dir = if self.merge {
+            Some(crate::cli::merge_bundle::bundle_dir_for_output(&output))
+        } else {
+            std::env::var_os(crate::cli::output::MERGE_BUNDLE_DIR_ENV).map(std::path::PathBuf::from)
+        };
         let capture = CaptureOptions::for_run(self.mode, self.capture, show_stats);
         let config = commands::run::RunConfig {
             output,
@@ -857,6 +867,8 @@ impl RunArgs {
                 full_filenames: self.full_filenames,
             },
             startup_timeout_ms: self.startup_timeout,
+            merge_output: self.merge.then_some(commands::run::MergeOutputConfig),
+            bundle_dir,
         };
         (self.pid, self.command, config)
     }

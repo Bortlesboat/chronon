@@ -23,6 +23,10 @@ use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, LocationInfo};
 
 use crate::cli::collector_factory;
+use crate::cli::merge_bundle::{
+    self, build_manifest_from_bundle, read_manifest, read_process_metadata, sanitize_manifest,
+    MergeManifestProcess,
+};
 use crate::cli::output::{
     fatal_with, progress_ui_enabled, symbols, warn_with, with_buffered_stdout, write_status_line,
     write_summary_line, CliDiagnostic,
@@ -705,6 +709,34 @@ fn run_merged_cli(
     run_merged_sources(sources, format, &output, &options, "merged replay");
 }
 
+pub(crate) fn run_merge_from_bundle_dir(
+    bundle_dir: &Path,
+    format: OutputFormat,
+    output: &str,
+    opcodes: bool,
+    options: &MergeReplayOptions,
+) {
+    let input = bundle_dir.to_string_lossy().into_owned();
+    let sources =
+        discover_merge_sources(&[input], format, opcodes).unwrap_or_else(|err| fatal_with(err));
+    run_merged_sources(sources, format, output, options, "merged subprocess replay");
+}
+
+fn load_or_build_manifest(bundle_dir: &Path) -> Result<merge_bundle::MergeManifest, CliDiagnostic> {
+    match read_manifest(bundle_dir).map_err(|err| {
+        CliDiagnostic::error("Chronon couldn't read a merge bundle manifest.")
+            .cause(err.to_string())
+            .fix("Check the bundle directory and retry.")
+    })? {
+        Some(manifest) => Ok(sanitize_manifest(manifest)),
+        None => build_manifest_from_bundle(bundle_dir, None).map_err(|err| {
+            CliDiagnostic::error("Chronon couldn't assemble merge bundle metadata.")
+                .cause(err.to_string())
+                .fix("Check the bundle directory contents and retry.")
+        }),
+    }
+}
+
 fn run_merged_sources(
     mut sources: Vec<MergeSource>,
     format: OutputFormat,
@@ -1308,7 +1340,12 @@ fn discover_merge_sources(
 
         if file_type.is_file() {
             if is_binary_profile_path(&path) {
-                source_specs.push(load_source_spec(path, next_rank, next_identity_group));
+                source_specs.push(load_source_spec(
+                    path,
+                    None,
+                    next_rank,
+                    next_identity_group,
+                )?);
                 next_rank += 1;
                 next_identity_group += 1;
                 continue;
@@ -1321,6 +1358,27 @@ fn discover_merge_sources(
                 path.display()
             ))
             .fix("Pass `.bin`/`.chronon` files or a directory containing them."));
+        }
+
+        let bundle_dirs = find_bundle_dirs(&path).map_err(|err| {
+            CliDiagnostic::error("Chronon couldn't inspect one of the merge input directories.")
+                .cause(err.to_string())
+                .fix("Check directory permissions and retry.")
+        })?;
+        if bundle_dirs.len() > 1 {
+            return Err(CliDiagnostic::error(
+                "Chronon found multiple unrelated merge bundles in one directory input.",
+            )
+            .detail(format!("Directory: {}", path.display()))
+            .fix("Pass a narrower directory, or specify the exact `.bin` files to merge."));
+        }
+
+        if let Some(bundle_dir) = bundle_dirs.into_iter().next() {
+            let bundle_specs = load_bundle_specs(&bundle_dir, next_rank, next_identity_group)?;
+            next_rank += bundle_specs.len();
+            next_identity_group += 1;
+            source_specs.extend(bundle_specs);
+            continue;
         }
 
         let loose_spools = find_binary_spools_recursive(&path).map_err(|err| {
@@ -1337,7 +1395,12 @@ fn discover_merge_sources(
         }
 
         for spool in loose_spools {
-            source_specs.push(load_source_spec(spool, next_rank, next_identity_group));
+            source_specs.push(load_source_spec(
+                spool,
+                None,
+                next_rank,
+                next_identity_group,
+            )?);
             next_rank += 1;
             next_identity_group += 1;
         }
@@ -1376,7 +1439,7 @@ fn discover_merge_sources(
             cached_frame_list: None,
             process_rank: spec.process_rank,
             identity_group: spec.identity_group,
-            process_name: None,
+            process_name: spec.display_name,
             pid_fallback: spec.pid_fallback,
             opcode_labels: opcode_plan.labels,
         };
@@ -1422,6 +1485,7 @@ struct SourceSpec {
     path: PathBuf,
     process_rank: usize,
     identity_group: usize,
+    display_name: Option<String>,
     pid_fallback: i32,
 }
 
@@ -1441,19 +1505,90 @@ fn bundle_spool_pid(path: &Path) -> Option<i32> {
     Some(pid)
 }
 
-fn load_source_spec(path: PathBuf, process_rank: usize, identity_group: usize) -> SourceSpec {
-    let pid_fallback = bundle_spool_pid(&path).unwrap_or_default();
-    SourceSpec {
+fn load_bundle_specs(
+    bundle_dir: &Path,
+    start_rank: usize,
+    identity_group: usize,
+) -> Result<Vec<SourceSpec>, CliDiagnostic> {
+    let manifest = load_or_build_manifest(bundle_dir)?;
+
+    manifest
+        .processes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, process)| {
+            load_source_spec(
+                bundle_dir.join(&process.spool),
+                Some(process),
+                start_rank + idx,
+                identity_group,
+            )
+        })
+        .collect()
+}
+
+fn load_source_spec(
+    path: PathBuf,
+    process: Option<MergeManifestProcess>,
+    process_rank: usize,
+    identity_group: usize,
+) -> Result<SourceSpec, CliDiagnostic> {
+    let metadata = if let Some(process) = process {
+        Some(process)
+    } else {
+        read_process_metadata(&path)
+            .map_err(|err| {
+                CliDiagnostic::error("Chronon couldn't read subprocess metadata for merged replay.")
+                    .cause(err.to_string())
+                    .fix("Check the spool directory and retry, or replay the `.bin` files explicitly.")
+            })?
+            .map(|meta| {
+                let spool = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                MergeManifestProcess::from_metadata(meta, spool)
+            })
+    };
+
+    let pid_fallback = metadata.as_ref().map_or_else(
+        || bundle_spool_pid(&path).unwrap_or_default(),
+        |meta| meta.pid,
+    );
+    let display_name = metadata.and_then(|meta| meta.display_name);
+    Ok(SourceSpec {
         path,
         process_rank,
         identity_group,
+        display_name,
         pid_fallback,
+    })
+}
+
+fn find_bundle_dirs(path: &Path) -> io::Result<Vec<PathBuf>> {
+    if merge_bundle::is_bundle_dir(path) {
+        return Ok(vec![path.to_path_buf()]);
     }
+
+    let mut bundles = Vec::new();
+    scan_dirs(path, &mut |dir| {
+        if merge_bundle::is_bundle_dir(dir) {
+            bundles.push(dir.to_path_buf());
+        }
+        Ok(())
+    })?;
+    bundles.sort();
+    bundles.dedup();
+    Ok(bundles)
 }
 
 fn find_binary_spools_recursive(path: &Path) -> io::Result<Vec<PathBuf>> {
     let mut spools = Vec::new();
     scan_dirs(path, &mut |dir| {
+        if merge_bundle::is_bundle_dir(dir) {
+            return Ok(());
+        }
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -1609,6 +1744,43 @@ mod tests {
             pid_fallback,
             opcode_labels: None,
         }
+    }
+
+    fn create_merge_bundle() -> (TempDir, std::path::PathBuf) {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let bundle_dir = temp_dir.path().join("merged.gecko.json.chronon.d");
+        std::fs::create_dir_all(&bundle_dir).expect("create bundle");
+        (temp_dir, bundle_dir)
+    }
+
+    fn write_bundle_process(
+        bundle_dir: &Path,
+        pid: i32,
+        display_name: &str,
+        samples: &[(u64, ThreadStatus, &str)],
+    ) {
+        let spool_path = merge_bundle::spool_path_for_process(bundle_dir, pid);
+        let owned_samples: Vec<_> = samples
+            .iter()
+            .map(|&(timestamp_us, status, func_name)| {
+                (0, pid as u64, timestamp_us, status, func_name)
+            })
+            .collect();
+        write_binary_spool(&spool_path, &owned_samples).expect("write spool");
+        merge_bundle::write_process_metadata(
+            &spool_path,
+            &merge_bundle::ProcessMetadata {
+                pid,
+                display_name: Some(display_name.to_string()),
+            },
+        )
+        .expect("write process metadata");
+    }
+
+    fn finalize_bundle(bundle_dir: &Path) {
+        let manifest =
+            merge_bundle::build_manifest_from_bundle(bundle_dir, None).expect("build manifest");
+        merge_bundle::write_manifest(bundle_dir, &manifest).expect("write manifest");
     }
 
     #[test]
@@ -1784,5 +1956,56 @@ mod tests {
             !marker_names.is_empty(),
             "state transitions from skipped idle samples should still emit markers"
         );
+    }
+
+    #[test]
+    fn merged_gecko_threads_include_process_identity() {
+        let (_temp_dir, bundle_dir) = create_merge_bundle();
+        write_bundle_process(
+            &bundle_dir,
+            101,
+            "parent",
+            &[(1_000, ThreadStatus::HAS_GIL, "parent")],
+        );
+        write_bundle_process(
+            &bundle_dir,
+            202,
+            "child",
+            &[(1_500, ThreadStatus::ON_CPU, "child")],
+        );
+        finalize_bundle(&bundle_dir);
+
+        let output_path = bundle_dir
+            .parent()
+            .expect("bundle parent")
+            .join("merged.gecko.json");
+        run_merge_from_bundle_dir(
+            &bundle_dir,
+            OutputFormat::Gecko,
+            &output_path.to_string_lossy(),
+            false,
+            &MergeReplayOptions::default(),
+        );
+
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&output_path).expect("read output"))
+                .expect("parse output");
+        let threads = json["threads"].as_array().expect("threads");
+        let identities = threads
+            .iter()
+            .map(|thread| {
+                (
+                    thread["pid"].as_str().expect("pid").to_string(),
+                    thread["processName"]
+                        .as_str()
+                        .expect("process name")
+                        .to_string(),
+                    thread["isMainThread"].as_bool().expect("main thread"),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert!(identities.contains(&("101".to_string(), "parent (101)".to_string(), true)));
+        assert!(identities.contains(&("202".to_string(), "child (202)".to_string(), true)));
     }
 }

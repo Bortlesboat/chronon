@@ -13,10 +13,16 @@ use colored::Colorize;
 use chronon_formats::collectors::Collector;
 
 use crate::cli::collector_factory;
+use crate::cli::commands::replay::{run_merge_from_bundle_dir, MergeReplayOptions};
+use crate::cli::merge_bundle::{
+    build_manifest_from_bundle, ensure_bundle_dir, manifest_has_replayable_samples,
+    reset_bundle_dir, spool_path_for_process, write_manifest, write_process_metadata,
+    ProcessMetadata,
+};
 use crate::cli::output::{
     current_ui_verbosity, fatal_with, internal_subprocess_profiler_active,
-    output_write_error_diagnostic, symbols, warn_with, write_status_line, write_summary_line,
-    CliDiagnostic, UiVerbosity,
+    output_write_error_diagnostic, pid_program_name, symbols, warn_with, write_status_line,
+    write_summary_line, CliDiagnostic, UiVerbosity,
 };
 use crate::cli::stats_output::{
     print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
@@ -96,6 +102,10 @@ pub(super) fn run_profiling_session(
     unwinder: &mut InitializedAnyUnwinder,
     session: &ProfilingSession<'_>,
 ) -> Result<(), CliDiagnostic> {
+    if session.config.merge_output.is_some() && !internal_subprocess_profiler_active() {
+        prepare_fresh_merge_bundle(session)?;
+    }
+
     let tracker_handle = if session.config.subprocesses {
         start_subprocess_tracker(session.pid, session.running.clone(), session.config)
     } else {
@@ -104,7 +114,25 @@ pub(super) fn run_profiling_session(
 
     let result = run_profiling_loop(unwinder, session);
     drop(tracker_handle);
-    result
+    result?;
+
+    if session.config.merge_output.is_some() && !internal_subprocess_profiler_active() {
+        finalize_merged_output(session)?;
+    }
+
+    Ok(())
+}
+
+fn prepare_fresh_merge_bundle(session: &ProfilingSession<'_>) -> Result<(), CliDiagnostic> {
+    let Some(bundle_dir) = session.config.bundle_dir.as_ref() else {
+        return Ok(());
+    };
+
+    reset_bundle_dir(bundle_dir).map_err(|err| {
+        CliDiagnostic::error("Chronon couldn't prepare a fresh merged replay bundle directory.")
+            .cause(err.to_string())
+            .fix("Check the output path and directory permissions, then retry.")
+    })
 }
 
 pub(super) fn write_quiet_run_success(output: &str) {
@@ -131,6 +159,19 @@ pub(super) fn run_profiling_loop(
     unwinder: &mut InitializedAnyUnwinder,
     session: &ProfilingSession<'_>,
 ) -> Result<(), CliDiagnostic> {
+    let (collector_output, collector_format) = if session.config.merge_output.is_some() {
+        let bundle_dir = session
+            .config
+            .bundle_dir
+            .as_ref()
+            .expect("merge output requires bundle dir");
+        let spool = spool_path_for_process(bundle_dir, session.pid)
+            .to_string_lossy()
+            .into_owned();
+        (spool, crate::cli::OutputFormat::Binary)
+    } else {
+        (session.config.output.clone(), session.config.format)
+    };
     let start_time = Instant::now();
     let start_timestamp_us = u64::try_from(
         SystemTime::now()
@@ -144,7 +185,7 @@ pub(super) fn run_profiling_loop(
         .unwrap_or(0);
     let python_version = unwinder.python_version().into();
     let opcode_plan = collector_factory::plan_opcode_labels(
-        session.config.format,
+        collector_format,
         python_version,
         session.config.opts.capture.opcodes,
     );
@@ -153,9 +194,9 @@ pub(super) fn run_profiling_loop(
     }
 
     let collector_ctx = collector_factory::CollectorContext {
-        format: session.config.format,
+        format: collector_format,
         pid: session.pid,
-        output: &session.config.output,
+        output: &collector_output,
         python_version,
         start_timestamp_us,
         sample_interval_us,
@@ -172,6 +213,8 @@ pub(super) fn run_profiling_loop(
                 .fix("Check the requested format and output path, then retry."),
         )
     });
+
+    write_process_bundle_metadata_if_needed(session, &collector_output)?;
 
     let end_duration = if session.config.duration > 0 {
         Some(Duration::from_secs(session.config.duration))
@@ -209,7 +252,13 @@ pub(super) fn run_profiling_loop(
             running: &session.running,
             show_stats: session.config.show_stats,
             control: control_channel.as_mut(),
-            output_base: &session.config.output,
+            snapshot_output_base: if session.config.merge_output.is_some()
+                && !internal_subprocess_profiler_active()
+            {
+                None
+            } else {
+                Some(&collector_output)
+            },
         },
     )
     .map_err(|err| {
@@ -231,7 +280,7 @@ pub(super) fn run_profiling_loop(
         collector,
         &result,
         elapsed_secs,
-        &session.config.output,
+        &collector_output,
         session.config.show_stats,
     );
     if result.stop_via_control {
@@ -318,6 +367,98 @@ fn finalize_output(
             output.cyan().bold()
         ));
     }
+
+    Ok(())
+}
+
+fn write_process_bundle_metadata_if_needed(
+    session: &ProfilingSession<'_>,
+    collector_output: &str,
+) -> Result<(), CliDiagnostic> {
+    let Some(bundle_dir) = session.config.bundle_dir.as_ref() else {
+        return Ok(());
+    };
+
+    ensure_bundle_dir(bundle_dir).map_err(|err| {
+        CliDiagnostic::error("Chronon couldn't create the merged replay bundle directory.")
+            .cause(err.to_string())
+            .fix("Check the output path and directory permissions, then retry.")
+    })?;
+
+    let metadata = ProcessMetadata {
+        pid: session.pid,
+        display_name: pid_program_name(session.pid),
+    };
+
+    write_process_metadata(std::path::Path::new(collector_output), &metadata).map_err(|err| {
+        CliDiagnostic::error("Chronon couldn't write subprocess metadata for merged replay.")
+            .cause(err.to_string())
+            .fix("Check the output directory permissions and retry.")
+    })
+}
+
+fn finalize_merged_output(session: &ProfilingSession<'_>) -> Result<(), CliDiagnostic> {
+    let bundle_dir = session
+        .config
+        .bundle_dir
+        .as_ref()
+        .expect("merge output requires bundle dir");
+    let manifest =
+        build_manifest_from_bundle(bundle_dir, Some(&session.config.output)).map_err(|err| {
+            CliDiagnostic::error("Chronon couldn't assemble the merged replay bundle.")
+                .cause(err.to_string())
+                .fix("Check that the binary spool files still exist and retry.")
+        })?;
+    write_manifest(bundle_dir, &manifest).map_err(|err| {
+        CliDiagnostic::error("Chronon couldn't write the merged replay manifest.")
+            .cause(err.to_string())
+            .fix("Check the bundle directory permissions and retry.")
+    })?;
+
+    if manifest.processes.is_empty() {
+        warn_with(
+            CliDiagnostic::warning(
+                "Chronon kept the merge bundle, but no subprocess spools were found.",
+            )
+            .detail(format!("Bundle: {}", bundle_dir.display()))
+            .fix("No merged profile was written because the profiling run collected zero samples. Re-run the workload or reduce the profiling load."),
+        );
+        return Ok(());
+    }
+
+    let has_replayable_samples =
+        manifest_has_replayable_samples(bundle_dir, &manifest).map_err(|err| {
+            CliDiagnostic::error("Chronon couldn't inspect the merged replay bundle contents.")
+                .cause(err.to_string())
+                .fix("Check that the bundle files are readable and retry.")
+        })?;
+    if !has_replayable_samples {
+        warn_with(
+            CliDiagnostic::warning(
+                "Chronon kept the merge bundle, but every subprocess spool was empty.",
+            )
+            .detail(format!("Bundle: {}", bundle_dir.display()))
+            .fix("No merged profile was written because the profiling run collected zero samples. Re-run the workload or reduce the profiling load."),
+        );
+        return Ok(());
+    }
+
+    write_status_line(format_args!(
+        "{} Merging subprocess spools from {}...",
+        symbols::BULLET.blue(),
+        bundle_dir.display().to_string().cyan().bold()
+    ));
+
+    run_merge_from_bundle_dir(
+        bundle_dir,
+        session.config.format,
+        &session.config.output,
+        session.config.opts.capture.opcodes,
+        &MergeReplayOptions {
+            gecko_skip_idle: session.config.opts.gecko_skip_idle,
+            full_filenames: session.config.opts.full_filenames,
+        },
+    );
 
     Ok(())
 }

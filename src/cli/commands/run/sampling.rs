@@ -56,7 +56,7 @@ pub(super) struct SampleLoopContext<'a> {
     pub(super) running: &'a AtomicBool,
     pub(super) show_stats: bool,
     pub(super) control: Option<&'a mut ControlChannel>,
-    pub(super) output_base: &'a str,
+    pub(super) snapshot_output_base: Option<&'a str>,
 }
 
 /// Progress update interval - update every 100ms for smooth display
@@ -190,12 +190,22 @@ fn handle_control_command(
     ctl: &mut ControlChannel,
     cmd: ControlCommand,
     collector: &mut dyn Collector,
-    output_base: &str,
+    snapshot_output_base: Option<&str>,
     collection_enabled: &mut bool,
     snapshot_seq: &mut u32,
 ) -> bool {
     match cmd {
         ControlCommand::Snapshot => {
+            let Some(output_base) = snapshot_output_base else {
+                warn_with(
+                    CliDiagnostic::warning(
+                        "Chronon can't create live snapshots during merged subprocess capture.",
+                    )
+                    .fix("Wait for the merged run to finish, or run without `--merge` if you need control-channel snapshots."),
+                );
+                ctl.respond_err(cmd, "snapshot unavailable during merged subprocess capture");
+                return false;
+            };
             *snapshot_seq += 1;
             let snap_path = control::snapshot_filename(output_base, *snapshot_seq);
             write_status_line(format_args!(
@@ -367,7 +377,7 @@ pub(super) fn sample_loop(
                     ctl,
                     cmd,
                     collector,
-                    ctx.output_base,
+                    ctx.snapshot_output_base,
                     &mut collection_enabled,
                     &mut snapshot_seq,
                 ) {

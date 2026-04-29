@@ -27,6 +27,7 @@ pub mod symbols {
 }
 
 pub(crate) const INTERNAL_SUBPROCESS_PROFILER_ENV: &str = "CHRONON_SUBPROCESS_PROFILER";
+pub(crate) const MERGE_BUNDLE_DIR_ENV: &str = "CHRONON_MERGE_BUNDLE_DIR";
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

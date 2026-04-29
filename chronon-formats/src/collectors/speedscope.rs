@@ -11,8 +11,8 @@ use chronon_unwind::native::NativeFrame;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::utils::{
-    process_thread_key, read_and_validate_magic, read_u32, read_u64_opt, remove_file_quiet,
-    sidecar_path, stream_file, write_escaped_json, FNV_OFFSET_BASIS, FNV_PRIME,
+    insert_process_name, process_thread_key, read_and_validate_magic, read_u32, read_u64_opt,
+    remove_file_quiet, sidecar_path, stream_file, write_escaped_json, FNV_OFFSET_BASIS, FNV_PRIME,
 };
 use super::{Collector, OpcodeLabels, DEFAULT_SAMPLE_INTERVAL_US};
 const THREAD_SPOOL_MAGIC: &[u8] = b"CHSSTSPL2";
@@ -121,6 +121,7 @@ pub struct SpeedscopeCollector {
     filter_python_runtime: bool,
     opcode_labels: Option<Box<OpcodeLabels>>,
     full_filenames: bool,
+    process_names: FxHashMap<i32, String>,
 }
 
 #[inline]
@@ -165,6 +166,7 @@ impl SpeedscopeCollector {
             filter_python_runtime: false,
             opcode_labels: None,
             full_filenames: false,
+            process_names: FxHashMap::default(),
         })
     }
 
@@ -192,6 +194,7 @@ impl SpeedscopeCollector {
     fn get_or_create_profile<'a>(
         profiles: &'a mut FxHashMap<u128, ProfileData>,
         spool_dir: &Path,
+        process_names: &FxHashMap<i32, String>,
         process_id: i32,
         thread_id: u64,
     ) -> io::Result<&'a mut ProfileData> {
@@ -199,7 +202,11 @@ impl SpeedscopeCollector {
         match profiles.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                Ok(entry.insert(ProfileData::create(spool_dir, process_id, thread_id)?))
+                let mut profile = ProfileData::create(spool_dir, process_id, thread_id)?;
+                if let Some(name) = process_names.get(&process_id) {
+                    profile.name = format!("{name} ({process_id}) / Thread-{thread_id}");
+                }
+                Ok(entry.insert(profile))
             }
         }
     }
@@ -555,7 +562,13 @@ impl Collector for SpeedscopeCollector {
         let spool_dir = &self.spool_dir;
         let sample_buf = &self.sample_buf;
         let profiles = &mut self.profiles;
-        let profile = Self::get_or_create_profile(profiles, spool_dir, process_id, thread_id)?;
+        let profile = Self::get_or_create_profile(
+            profiles,
+            spool_dir,
+            &self.process_names,
+            process_id,
+            thread_id,
+        )?;
         profile.push_sample(sample_buf, stack_hash, sample_interval_us)?;
 
         self.sample_count += 1;
@@ -623,6 +636,10 @@ impl Collector for SpeedscopeCollector {
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
         self.opcode_labels = opcode_labels.map(Box::new);
+    }
+
+    fn set_process_name(&mut self, process_id: i32, process_name: &str) {
+        insert_process_name(&mut self.process_names, process_id, process_name);
     }
 
     fn sample_count(&self) -> u64 {

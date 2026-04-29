@@ -16,6 +16,7 @@ use chronon_process::state::{
 };
 use colored::Colorize;
 
+use crate::cli::merge_bundle::ensure_bundle_dir;
 #[cfg(feature = "native")]
 use crate::cli::output::fatal_with;
 use crate::cli::output::{
@@ -87,6 +88,28 @@ pub(super) fn start_subprocess_tracker(
     running: Arc<AtomicBool>,
     config: &RunConfig,
 ) -> Option<TrackerGuard> {
+    if let Some(bundle_dir) = config.bundle_dir.as_ref() {
+        if let Err(err) = ensure_bundle_dir(bundle_dir) {
+            if config.merge_output.is_some() {
+                crate::cli::output::fatal_with(
+                    CliDiagnostic::error(
+                        "Chronon couldn't create the merged replay bundle directory.",
+                    )
+                    .cause(err.to_string())
+                    .fix("Check the output path and directory permissions, then retry."),
+                );
+            }
+            warn_with(
+                CliDiagnostic::warning(
+                    "Chronon could not create the merged replay bundle directory.",
+                )
+                .cause(err.to_string())
+                .fix("Profiling will continue without subprocess merge artifacts."),
+            );
+            return None;
+        }
+    }
+
     let sub_config = subprocess_tracker::SubprocessConfig {
         output: config.output.clone(),
         format: config.format,
@@ -98,6 +121,7 @@ pub(super) fn start_subprocess_tracker(
         full_filenames: config.opts.full_filenames,
         poll_interval_ms: config.poll_interval_ms,
         startup_timeout_ms: config.startup_timeout_ms,
+        bundle_dir: config.bundle_dir.clone(),
     };
 
     if !internal_subprocess_profiler_active() {

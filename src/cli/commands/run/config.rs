@@ -21,6 +21,8 @@ pub struct RunOptions {
     pub full_filenames: bool,
 }
 
+pub struct MergeOutputConfig;
+
 /// Full configuration for a profiling run, combining output settings with runtime options.
 pub struct RunConfig {
     /// Output file path (e.g. `profile.json`).
@@ -45,6 +47,10 @@ pub struct RunConfig {
     pub opts: RunOptions,
     /// Maximum time (in milliseconds) for the startup attach/probe sequence.
     pub startup_timeout_ms: u64,
+    /// Optional final merged-output configuration for the root profiling session.
+    pub merge_output: Option<MergeOutputConfig>,
+    /// Optional bundle directory used for subprocess binary spools and metadata.
+    pub bundle_dir: Option<std::path::PathBuf>,
 }
 
 /// Nanoseconds per second for rate calculations.

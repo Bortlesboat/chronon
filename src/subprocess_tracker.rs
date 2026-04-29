@@ -16,9 +16,9 @@ use colored::Colorize;
 
 use crate::cli::output::{
     symbols, write_status_line, write_summary_line, write_ui_line, write_warning_line, UiEventKind,
-    UiScope, INTERNAL_SUBPROCESS_PROFILER_ENV,
+    UiScope, INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV,
 };
-use crate::cli::{CaptureOptions, OutputFormat};
+use crate::cli::{merge_bundle, CaptureOptions, OutputFormat, ProfileMode};
 
 use chronon::children::{self, ChildProcessMonitor};
 
@@ -159,6 +159,8 @@ pub struct SubprocessConfig {
     pub poll_interval_ms: u64,
     /// Startup attach/probe timeout in milliseconds.
     pub startup_timeout_ms: u64,
+    /// Optional bundle directory for merged binary subprocess spools.
+    pub bundle_dir: Option<std::path::PathBuf>,
 }
 
 #[must_use]
@@ -369,13 +371,24 @@ fn build_profiler_command(
     config: &SubprocessConfig,
 ) -> Command {
     let mut cmd = Command::new(chronon_exe);
+    let bundle_dir = config.bundle_dir.as_ref();
+    let (child_format, child_capture) = match (bundle_dir, config.format) {
+        (Some(_), OutputFormat::Gecko) => {
+            let mut capture = config.capture;
+            capture.mode = ProfileMode::All;
+            (OutputFormat::Binary, capture)
+        }
+        (Some(_), _) => (OutputFormat::Binary, config.capture),
+        (None, _) => (config.format, config.capture),
+    };
+
     cmd.arg("run")
         .arg("--pid")
         .arg(child_pid.to_string())
         .arg("--output")
         .arg(output)
         .arg("--format")
-        .arg(config.format.cli_name())
+        .arg(child_format.cli_name())
         .arg("--rate")
         .arg(&config.rate)
         .arg("--subprocesses")
@@ -384,7 +397,7 @@ fn build_profiler_command(
         .arg("--startup-timeout")
         .arg(config.startup_timeout_ms.to_string());
 
-    config.capture.append_run_flags(&mut cmd);
+    child_capture.append_run_flags(&mut cmd);
 
     if config.binary_compression {
         cmd.arg("--binary-compression").arg("true");
@@ -400,12 +413,27 @@ fn build_profiler_command(
     }
 
     cmd.env(INTERNAL_SUBPROCESS_PROFILER_ENV, "1");
+    match bundle_dir {
+        Some(bundle_dir) => {
+            cmd.env(MERGE_BUNDLE_DIR_ENV, bundle_dir);
+        }
+        None => {
+            cmd.env_remove(MERGE_BUNDLE_DIR_ENV);
+        }
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::null());
     cmd
 }
 
 fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Result<Child, String> {
-    let output = children::subprocess_output_path(&config.output, child_pid);
+    let output = config.bundle_dir.as_ref().map_or_else(
+        || children::subprocess_output_path(&config.output, child_pid),
+        |bundle_dir| {
+            merge_bundle::spool_path_for_process(bundle_dir, child_pid)
+                .to_string_lossy()
+                .into_owned()
+        },
+    );
     tracing::debug!(
         target: "chronon::subprocess",
         child_pid,
@@ -710,6 +738,22 @@ pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
 mod tests {
     use super::*;
 
+    fn subprocess_config(format: OutputFormat) -> SubprocessConfig {
+        SubprocessConfig {
+            output: format.default_filename().to_string(),
+            format,
+            rate: "150".to_string(),
+            capture: CaptureOptions::default(),
+            binary_compression: false,
+            gecko_skip_idle: false,
+            quiet: false,
+            full_filenames: false,
+            poll_interval_ms: 100,
+            startup_timeout_ms: 500,
+            bundle_dir: None,
+        }
+    }
+
     #[test]
     fn pending_python_subprocess_becomes_ready_once() {
         let now = Instant::now();
@@ -786,18 +830,7 @@ mod tests {
 
     #[test]
     fn tracking_enabled_message_describes_default_python_attach() {
-        let config = SubprocessConfig {
-            output: "profile.svg".to_string(),
-            format: OutputFormat::Flamegraph,
-            rate: "150".to_string(),
-            capture: CaptureOptions::default(),
-            binary_compression: false,
-            gecko_skip_idle: false,
-            quiet: false,
-            full_filenames: false,
-            poll_interval_ms: 100,
-            startup_timeout_ms: 500,
-        };
+        let config = subprocess_config(OutputFormat::Flamegraph);
 
         assert_eq!(
             subprocess_tracking_enabled_message(&config),
@@ -807,21 +840,10 @@ mod tests {
 
     #[test]
     fn tracking_enabled_message_describes_native_only_mode() {
-        let config = SubprocessConfig {
-            output: "profile.bin".to_string(),
-            format: OutputFormat::Binary,
-            rate: "1k".to_string(),
-            capture: CaptureOptions {
-                native_only: true,
-                ..CaptureOptions::default()
-            },
-            binary_compression: true,
-            gecko_skip_idle: false,
-            quiet: false,
-            full_filenames: false,
-            poll_interval_ms: 100,
-            startup_timeout_ms: 500,
-        };
+        let mut config = subprocess_config(OutputFormat::Binary);
+        config.rate = "1k".to_string();
+        config.capture.native_only = true;
+        config.binary_compression = true;
 
         assert_eq!(
             subprocess_tracking_enabled_message(&config),
@@ -847,26 +869,45 @@ mod tests {
 
     #[test]
     fn profiler_command_inherits_quiet_mode() {
-        let config = SubprocessConfig {
-            output: "profile.svg".to_string(),
-            format: OutputFormat::Flamegraph,
-            rate: "150".to_string(),
-            capture: CaptureOptions::default(),
-            binary_compression: false,
-            gecko_skip_idle: false,
-            quiet: true,
-            full_filenames: false,
-            poll_interval_ms: 100,
-            startup_timeout_ms: 500,
-        };
+        let mut config = subprocess_config(OutputFormat::Flamegraph);
+        config.quiet = true;
 
         let cmd =
             build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile.4242.svg", &config);
-        let args: Vec<_> = cmd
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
 
-        assert!(args.iter().any(|arg| arg == "--quiet"));
+        assert!(cmd.get_args().any(|arg| arg == "--quiet"));
+    }
+
+    #[test]
+    fn profiler_command_clears_stale_merge_bundle_env_without_bundle() {
+        let config = subprocess_config(OutputFormat::Flamegraph);
+
+        let cmd =
+            build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile.4242.svg", &config);
+
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| { key == MERGE_BUNDLE_DIR_ENV && value.is_none() }));
+    }
+
+    #[test]
+    fn profiler_command_preserves_gecko_capture_mode_for_bundle_spools() {
+        let mut config = subprocess_config(OutputFormat::Gecko);
+        config.bundle_dir = Some("/tmp/chronon-bundle".into());
+
+        let cmd = build_profiler_command(
+            Path::new("/tmp/chronon"),
+            4242,
+            "/tmp/chronon-bundle/4242.bin",
+            &config,
+        );
+        let args: Vec<_> = cmd.get_args().collect();
+
+        assert!(args
+            .windows(2)
+            .any(|arg| arg[0] == "--format" && arg[1] == "binary"));
+        assert!(args
+            .windows(2)
+            .any(|arg| arg[0] == "--mode" && arg[1] == "all"));
     }
 }
