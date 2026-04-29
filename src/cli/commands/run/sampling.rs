@@ -474,12 +474,9 @@ fn maybe_print_progress(
     progress_tick: usize,
 ) {
     let elapsed = timing.start_time.elapsed().as_secs_f64();
-    let elapsed_safe = elapsed.max(0.001);
-    let collected_rate = loop_stats.total_attempts as f64 / elapsed_safe;
     let colorize = colored::control::SHOULD_COLORIZE.should_colorize();
     let mut stderr = std::io::stderr().lock();
 
-    // Common preamble: clear line, status dot, timing, sample count.
     let _ = write!(stderr, "\r\x1b[2K");
     let _ = write_progress_fragment(
         &mut stderr,
@@ -498,6 +495,7 @@ fn maybe_print_progress(
     );
 
     if show_stats {
+        let collected_rate = loop_stats.total_attempts as f64 / elapsed.max(0.001);
         let error_pct = loop_stats.error_percentage();
         let merge_errors = unwinder
             .get_stats()
@@ -540,7 +538,7 @@ fn maybe_print_progress(
         let _ = write_labeled_segment(
             &mut stderr,
             colorize,
-            "errors",
+            "failed samples",
             ProgressStyle::Yellow,
             loop_stats.error_count,
         );
@@ -555,14 +553,6 @@ fn maybe_print_progress(
                 merge_errors,
             );
         }
-    } else {
-        let _ = write!(stderr, " @ ");
-        let _ = write_progress_fragment(
-            &mut stderr,
-            colorize,
-            ProgressStyle::Cyan,
-            SampleRateDisplay(collected_rate),
-        );
     }
     let _ = stderr.flush();
     mark_progress_line_active();

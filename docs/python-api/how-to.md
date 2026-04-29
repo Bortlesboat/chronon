@@ -784,7 +784,7 @@ flamegraph.pl profile.folded > profile.svg
 ```
 
 Or drag the `.folded` file into
-[speedscope.app](https://www.speedscope.app/) in your browser.
+[speedscope](https://www.speedscope.app/) in your browser.
 
 ### Custom analysis on collapsed stacks
 

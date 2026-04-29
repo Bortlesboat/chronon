@@ -465,11 +465,11 @@ pub enum OutputFormat {
     Flamegraph,
     /// Binary profile format (for post-processing)
     Binary,
-    /// Firefox Profiler JSON format (<https://profiler.firefox.com>/)
+    /// Firefox Profiler JSON format (<https://profiler.firefox.com/>)
     Gecko,
-    /// Speedscope JSON format (<https://www.speedscope.app>/)
+    /// Speedscope JSON format (<https://www.speedscope.app/>)
     Speedscope,
-    /// Chrome Trace Event JSON format (<https://ui.perfetto.dev>/)
+    /// Chrome Trace Event JSON format (<https://ui.perfetto.dev/>)
     Chrometrace,
     /// Collapsed/folded stack format (for FlameGraph tools)
     Stackcollapse,
@@ -518,11 +518,11 @@ pub enum ReplayOutputFormat {
     /// Flamegraph SVG output
     #[default]
     Flamegraph,
-    /// Firefox Profiler JSON format (<https://profiler.firefox.com>/)
+    /// Firefox Profiler JSON format (<https://profiler.firefox.com/>)
     Gecko,
-    /// Speedscope JSON format (<https://www.speedscope.app>/)
+    /// Speedscope JSON format (<https://www.speedscope.app/>)
     Speedscope,
-    /// Chrome Trace Event JSON format (<https://ui.perfetto.dev>/)
+    /// Chrome Trace Event JSON format (<https://ui.perfetto.dev/>)
     Chrometrace,
     /// Collapsed/folded stack format (for FlameGraph tools)
     Stackcollapse,

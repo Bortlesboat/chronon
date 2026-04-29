@@ -218,7 +218,7 @@ web browser. Best for first-pass hotspot discovery and sharing results.
 
 ### Gecko (Firefox Profiler)
 
-JSON output for the [Firefox Profiler](https://profiler.firefox.com).
+JSON output for the [Firefox Profiler](https://profiler.firefox.com/).
 Provides timeline views showing how behavior changes over time, call
 trees with per-function statistics, flamegraphs with filtering tools,
 and marker charts for GIL/CPU/GC state transitions. Best for
@@ -242,7 +242,7 @@ viewable formats.
 
 ### Chrome Trace Event
 
-JSON output for Perfetto and `chrome://tracing`. Renders samples as a
+JSON output for [Perfetto](https://ui.perfetto.dev/) and `chrome://tracing`. Renders samples as a
 timeline of slices that you can scrub through. Useful when you already
 have other Chrome-trace data (browser, kernel, app traces) and want to
 view Chronon samples alongside them.

@@ -109,7 +109,7 @@ Chronon supports multiple output formats for different visualization tools:
 | `binary` | `.bin` | Compact binary format for post-processing |
 | `gecko` | `.gecko.json` | Firefox Profiler format (https://profiler.firefox.com/) |
 | `speedscope` | `.speedscope.json` | Speedscope format (https://www.speedscope.app/) |
-| `chrometrace` | `.chrometrace.json` | Chrome Trace Event format for Perfetto / `chrome://tracing` |
+| `chrometrace` | `.chrometrace.json` | Chrome Trace Event format for Perfetto (https://ui.perfetto.dev/) |
 | `stackcollapse` | `.folded` | Collapsed-stack text format for the FlameGraph toolchain |
 
 ```bash

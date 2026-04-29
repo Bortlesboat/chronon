@@ -560,7 +560,7 @@ Open in Firefox Profiler: https://profiler.firefox.com/
 ```
 
 To view the output, open
-[profiler.firefox.com](https://profiler.firefox.com) in your browser and
+[profiler.firefox.com](https://profiler.firefox.com/) in your browser and
 load the JSON file. The profiler runs entirely client-side; your data
 never leaves your machine.
 
@@ -594,7 +594,7 @@ understanding execution patterns that flamegraphs collapse.
 chronon run --format speedscope -o profile.speedscope.json -- python3 pipeline.py
 ```
 
-Open the result at [speedscope.app](https://www.speedscope.app/) or
+Open the result at [Speedscope](https://www.speedscope.app/) or
 install Speedscope locally. Like the Firefox Profiler, it runs
 client-side.
 
