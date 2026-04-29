@@ -12,11 +12,14 @@
 
 mod common;
 
+use chronon::python::stack::ThreadStatus;
+use chronon::types::{FrameInfo, FrameList, LocationInfo};
 use chronon_formats::binary_format::{LendingIterator, ProfileReader};
+use chronon_formats::collectors::{BinaryCollector, Collector};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use tempfile::{NamedTempFile, TempDir};
@@ -546,6 +549,30 @@ target()
 mod replay_command {
     use super::*;
 
+    fn write_binary_spool(path: &Path, pid: i32, func_name: &str) {
+        let output = path.to_string_lossy();
+        let mut collector = BinaryCollector::new(&output, (3, 14, 0), 1_000_000, 1_000, false)
+            .expect("Failed to create binary collector");
+        let frames = FrameList::owned(vec![FrameInfo::new(
+            "merge_test.py",
+            LocationInfo {
+                lineno: 7,
+                end_lineno: 7,
+                column: 0,
+                end_column: 0,
+            },
+            func_name,
+            None,
+            false,
+        )]);
+        collector
+            .collect(pid, 1, 1_001_000, &frames, ThreadStatus::ON_CPU)
+            .expect("Failed to write sample");
+        Box::new(collector)
+            .finish(&output)
+            .expect("Failed to finish binary spool");
+    }
+
     #[test]
     fn test_replay_to_chrometrace_output() {
         // GIVEN
@@ -645,6 +672,38 @@ target()
             "Replay output should contain synthetic opcode frames.\nContent preview: {}",
             &content[..content.len().min(500)]
         );
+    }
+
+    #[test]
+    fn test_replay_merge_status_goes_to_stderr_not_stdout() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let bundle_dir = temp_dir.path().join("merged.gecko.json.chronon.d");
+        std::fs::create_dir_all(&bundle_dir).expect("Failed to create bundle dir");
+        write_binary_spool(&bundle_dir.join("process.101.bin"), 101, "merged_child");
+
+        let output_path = temp_dir.path().join("merged.gecko.json");
+        let replay_output = run_chronon(&[
+            "replay",
+            &bundle_dir.to_string_lossy(),
+            "--merge",
+            "-f",
+            "gecko",
+            "-o",
+            &output_path.to_string_lossy(),
+        ]);
+
+        assert_chronon_success(&replay_output, "Merged replay");
+        let stdout = String::from_utf8_lossy(&replay_output.stdout);
+        let stderr = String::from_utf8_lossy(&replay_output.stderr);
+        assert!(
+            !stdout.contains("Replaying") && !stdout.contains("written successfully"),
+            "merged replay status should not be written to stdout.\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("Replaying") && stderr.contains("written successfully"),
+            "merged replay status should be written to stderr.\nstderr: {stderr}"
+        );
+        assert!(read_json_file(&output_path.to_string_lossy())["threads"].is_array());
     }
 }
 

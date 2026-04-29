@@ -301,8 +301,9 @@ pub(crate) struct DumpArgs {
 
 #[derive(Args)]
 pub(crate) struct ReplayArgs {
-    /// Path to the binary profile file (`.bin` or `.chronon`)
-    pub(crate) input: String,
+    /// Path(s) to binary profile files or directories to search
+    #[arg(required = true, value_hint = ValueHint::AnyPath)]
+    pub(crate) inputs: Vec<String>,
 
     /// Output format (default: flamegraph)
     #[arg(short = 'f', long, value_enum)]
@@ -315,6 +316,10 @@ pub(crate) struct ReplayArgs {
     /// Insert synthetic per-frame opcode frames into the replayed output
     #[arg(long)]
     opcodes: bool,
+
+    /// Merge multiple binary spools into one replayed output.
+    #[arg(long, requires = "format")]
+    merge: bool,
 
     /// Show full file paths instead of basenames in output
     #[arg(long)]
@@ -538,6 +543,11 @@ impl ReplayOutputFormat {
             Self::Chrometrace => OutputFormat::Chrometrace,
             Self::Stackcollapse => OutputFormat::Stackcollapse,
         }
+    }
+
+    #[must_use]
+    pub fn supports_merge(self) -> bool {
+        matches!(self, Self::Gecko | Self::Speedscope | Self::Chrometrace)
     }
 }
 

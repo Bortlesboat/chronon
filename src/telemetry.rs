@@ -156,7 +156,11 @@ fn replay_body(args: &ReplayArgs) -> String {
         .format
         .map(|f| f.as_output_format().cli_name())
         .unwrap_or_else(|| OutputFormat::default().cli_name());
-    format!("input={} format={}", basename(&args.input), format)
+    let inputs = match args.inputs.as_slice() {
+        [single] => basename(single),
+        many => format!("{} inputs", many.len()),
+    };
+    format!("input={} format={}", inputs, format)
 }
 
 /// Cap on the quoted `argv=` value. Stays well under the typical 1 KiB

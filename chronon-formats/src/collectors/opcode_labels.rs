@@ -27,6 +27,7 @@ const SYNTHETIC_LOCATION: LocationInfo = LocationInfo {
 /// `opcode:<NAME>` (resolved) or `opcode:<N>` (numeric fallback).
 /// Templates share `Rc<str>` pointers so repeated stacks produce identical
 /// pointer hashes in [`super::stacks::PointerHashedCounts`].
+#[derive(Clone)]
 pub struct OpcodeLabels {
     templates: [FrameInfo; 256],
 }
