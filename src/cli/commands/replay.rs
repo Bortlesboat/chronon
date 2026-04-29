@@ -38,6 +38,21 @@ use crate::cli::{OutputFormat, ReplayArgs, ReplayOutputFormat};
 const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
 const REPLAY_PROGRESS_FLUSH_INTERVAL: u64 = 4_096;
 
+/// Stack frame indices (innermost first), shared between samples that have the
+/// same stack and across the merge pipeline. `Arc` so the buffer can travel
+/// alongside `Send`-bound collector machinery.
+type SharedFrames = Arc<[u32]>;
+
+/// Whole-profile frame table, owned by a `MergeSource` for the duration of
+/// replay. `Box<[T]>` because it never grows once built and we want owned-
+/// without-capacity semantics.
+type FrameTable = Box<[ReplayFrame]>;
+
+/// Decoded Python frame info list cached on the replay thread between adjacent
+/// samples that share a stack. `Rc` (not `Arc`) is intentional: the cache is
+/// thread-local and we don't want to pay for atomic refcounts on the hot path.
+type CachedPythonFrames = Rc<Vec<FrameInfo>>;
+
 #[derive(Default)]
 pub(crate) struct MergeReplayOptions {
     pub downsample_stride: Option<NonZeroUsize>,
@@ -72,7 +87,7 @@ struct MergeSource {
     sample_count: u32,
     start_timestamp: u64,
     sample_interval: u64,
-    frame_table: Box<[ReplayFrame]>,
+    frame_table: FrameTable,
     cursor: ReplayCursor,
     next_record: Option<OwnedReplayRecord>,
     cached_frame_list: Option<CachedReplayFrameList>,
@@ -88,13 +103,13 @@ struct OwnedSampleRecord {
     process_id: u32,
     timestamp_us: u64,
     status: StatusFlags,
-    frames: Arc<[u32]>,
+    frames: SharedFrames,
 }
 
 struct OwnedRepeatRecord {
     thread_id: u64,
     process_id: u32,
-    frames: Arc<[u32]>,
+    frames: SharedFrames,
     entries: Box<[DecodedSample]>,
     next_entry: usize,
 }
@@ -115,12 +130,12 @@ impl OwnedReplayRecord {
 }
 
 struct CachedReplayFrameList {
-    frames: Arc<[u32]>,
+    frames: SharedFrames,
     data: CachedReplayFrameData,
 }
 
 enum CachedReplayFrameData {
-    Python(Rc<Vec<FrameInfo>>),
+    Python(CachedPythonFrames),
     Hybrid(HybridStack),
 }
 
@@ -312,7 +327,7 @@ pub(crate) struct ReplayNativeFrame {
 /// By building the frame table once up front and cloning from it (cheap
 /// `Rc` refcount bump), all samples that reference the same frame share the
 /// same `Rc<str>` pointers, and the pointer-hash dedup works correctly.
-pub(crate) fn build_frame_table(reader: &ProfileReader) -> Box<[ReplayFrame]> {
+pub(crate) fn build_frame_table(reader: &ProfileReader) -> FrameTable {
     let mut strings = FxHashMap::default();
     build_frame_table_with_interner(reader, &mut strings)
 }
@@ -320,7 +335,7 @@ pub(crate) fn build_frame_table(reader: &ProfileReader) -> Box<[ReplayFrame]> {
 fn build_frame_table_with_interner(
     reader: &ProfileReader,
     interner: &mut FxHashMap<String, Rc<str>>,
-) -> Box<[ReplayFrame]> {
+) -> FrameTable {
     let stats = reader.stats();
 
     let strings: Vec<Rc<str>> = (0..stats.string_count)
@@ -795,7 +810,8 @@ fn run_merged_sources(
     if sources.is_empty() {
         fatal_with(
             CliDiagnostic::error("Chronon couldn't find any replayable binary inputs to merge.")
-                .fix("Pass one or more `.bin`/`.chronon` files, or a directory containing Chronon binary spools."),
+                .detail("`--merge` only operates on Chronon's own binary spools (`.bin` / `.chronon`); other profilers' outputs (gecko, speedscope, cpuprofile) cannot be merged.")
+                .fix("Pass one or more `.bin`/`.chronon` files, or a directory containing them. If you used a shell glob, double-check that it actually matched any files."),
         );
     }
 
@@ -934,11 +950,11 @@ fn merged_replay_sample_interval(
 struct BatchKey {
     pid: OutputPid,
     thread: u64,
-    frames: Arc<[u32]>,
+    frames: SharedFrames,
 }
 
 impl BatchKey {
-    fn matches(&self, pid: OutputPid, thread: u64, frames: &Arc<[u32]>) -> bool {
+    fn matches(&self, pid: OutputPid, thread: u64, frames: &SharedFrames) -> bool {
         self.pid == pid
             && self.thread == thread
             && (Arc::ptr_eq(&self.frames, frames) || self.frames.as_ref() == frames.as_ref())
@@ -1158,7 +1174,7 @@ fn prepare_merged_sample(
     ctx: &mut MergeDrainCtx<'_, '_>,
     process_id: OutputPid,
     thread_id: u64,
-    frames: &Arc<[u32]>,
+    frames: &SharedFrames,
     timestamp_us: u64,
     status_flags: StatusFlags,
 ) -> Result<(), String> {
@@ -1209,7 +1225,7 @@ fn prepare_merged_sample(
 fn merged_frame_list(
     frame_table: &[ReplayFrame],
     cached_frame_list: &mut Option<CachedReplayFrameList>,
-    frames: &Arc<[u32]>,
+    frames: &SharedFrames,
 ) -> FrameList {
     if let Some(cached) = cached_frame_list.as_ref() {
         if Arc::ptr_eq(&cached.frames, frames) || cached.frames.as_ref() == frames.as_ref() {
@@ -1225,7 +1241,7 @@ fn merged_frame_list(
 
 fn build_cached_replay_frame_list(
     frame_table: &[ReplayFrame],
-    frame_indices: Arc<[u32]>,
+    frame_indices: SharedFrames,
 ) -> CachedReplayFrameList {
     let mut python_frames = Vec::with_capacity(frame_indices.len());
     let mut hybrid_frames: Option<Vec<HybridFrame>> = None;
@@ -1320,29 +1336,35 @@ fn select_next_source_with_competing(sources: &[MergeSource]) -> Option<(usize, 
     best.map(|(_, _, idx)| (idx, runner_up))
 }
 
-fn next_owned_record(cursor: &mut ReplayCursor) -> Result<Option<OwnedReplayRecord>, String> {
-    match cursor.next() {
-        Some(Ok(ReplayRecordRef::Sample(sample))) => {
-            Ok(Some(OwnedReplayRecord::Sample(OwnedSampleRecord {
+impl From<ReplayRecordRef<'_>> for OwnedReplayRecord {
+    fn from(record: ReplayRecordRef<'_>) -> Self {
+        match record {
+            ReplayRecordRef::Sample(sample) => Self::Sample(OwnedSampleRecord {
                 thread_id: sample.thread_id,
                 process_id: sample.process_id,
                 timestamp_us: sample.timestamp_us,
                 status: sample.status,
                 frames: Arc::from(sample.frames),
-            })))
-        }
-        Some(Ok(ReplayRecordRef::Repeat(run))) => {
-            Ok(Some(OwnedReplayRecord::Repeat(OwnedRepeatRecord {
+            }),
+            ReplayRecordRef::Repeat(run) => Self::Repeat(OwnedRepeatRecord {
                 thread_id: run.thread_id,
                 process_id: run.process_id,
                 frames: Arc::from(run.frames),
                 entries: Box::from(run.entries),
                 next_entry: 0,
-            })))
+            }),
         }
-        Some(Err(err)) => Err(format!("Failed to read merged replay record: {err}")),
-        None => Ok(None),
     }
+}
+
+fn next_owned_record(cursor: &mut ReplayCursor) -> Result<Option<OwnedReplayRecord>, String> {
+    cursor
+        .next()
+        .map(|res| {
+            res.map(OwnedReplayRecord::from)
+                .map_err(|err| format!("Failed to read merged replay record: {err}"))
+        })
+        .transpose()
 }
 
 fn merged_effective_thread_id(raw_pid: i32, thread_id: u64, output_pid: OutputPid) -> u64 {
@@ -1440,7 +1462,7 @@ fn discover_merge_sources(
                 "Chronon expected a binary profile file for merged replay.",
             )
             .detail(format!(
-                "`{}` is not a `.bin` or `.chronon` profile.",
+                "`{}` is not a `.bin` or `.chronon` profile. `--merge` only operates on Chronon's own binary spools — other profilers' outputs cannot be merged.",
                 path.display()
             ))
             .fix("Pass `.bin`/`.chronon` files or a directory containing them."));

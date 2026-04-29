@@ -11,6 +11,7 @@ use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
 use crate::cli::{CaptureOptions, OutputFormat};
 
 /// Options for run command.
+#[derive(Default)]
 pub struct RunOptions {
     /// Shared capture options (mode, native, blocking, opcode capture, etc.).
     pub capture: CaptureOptions,
@@ -332,15 +333,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{high_overhead_warning, parse_rate, should_use_traced_spawn_startup, RunOptions};
-    use crate::cli::CaptureOptions;
 
     fn run_options() -> RunOptions {
-        RunOptions {
-            capture: CaptureOptions::default(),
-            binary_compression: false,
-            gecko_skip_idle: false,
-            full_filenames: false,
-        }
+        RunOptions::default()
     }
 
     #[test]

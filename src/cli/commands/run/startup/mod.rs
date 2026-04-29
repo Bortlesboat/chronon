@@ -1369,7 +1369,6 @@ pub(super) fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {
 mod tests {
     use super::*;
     use crate::cli::commands::run::RunOptions;
-    use crate::cli::CaptureOptions;
     use std::collections::VecDeque;
 
     /// Mock event for test scenarios. Converted to `StartupEvent` on dequeue.
@@ -1459,12 +1458,7 @@ mod tests {
     }
 
     fn run_options() -> RunOptions {
-        RunOptions {
-            capture: CaptureOptions::default(),
-            binary_compression: false,
-            gecko_skip_idle: false,
-            full_filenames: false,
-        }
+        RunOptions::default()
     }
 
     #[test]

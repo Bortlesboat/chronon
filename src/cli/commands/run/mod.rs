@@ -46,9 +46,12 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
         }
         if !config.format.supports_merge() {
             fatal_with(
-                CliDiagnostic::error("This output format does not support live merged subprocess replay.")
-                    .detail("`run --subprocesses --merge` currently supports only `gecko`, `speedscope`, and `chrometrace`.")
-                    .fix("Choose `-f gecko`, `-f speedscope`, or `-f chrometrace`."),
+                CliDiagnostic::error(format!(
+                    "`{}` output does not support live merged subprocess replay.",
+                    config.format.cli_name()
+                ))
+                .detail("`run --subprocesses --merge` currently supports only `gecko`, `speedscope`, and `chrometrace`.")
+                .fix("Choose `-f gecko`, `-f speedscope`, or `-f chrometrace`."),
             );
         }
     }
