@@ -251,6 +251,10 @@ pub struct GeckoCollector {
     start_time_ms: f64,
     sample_interval_ms: f64,
     last_sample_time_ms: f64,
+    /// Like `last_sample_time_ms` but advanced for every sample, including
+    /// dropped ones. Used by `finalize_markers` so trailing intervals close at
+    /// the true run end even when the final samples are skipped.
+    last_seen_time_ms: f64,
     sample_count: u64,
     options: GeckoOptions,
     filter_python_runtime: bool,
@@ -304,6 +308,7 @@ impl GeckoCollector {
             start_time_ms: start_timestamp_us as f64 / 1000.0,
             sample_interval_ms: sample_interval_us as f64 / 1000.0,
             last_sample_time_ms: 0.0,
+            last_seen_time_ms: 0.0,
             sample_count: 0,
             options,
             filter_python_runtime: false,
@@ -415,6 +420,7 @@ impl GeckoCollector {
         status: ThreadStatus,
         current_time: f64,
     ) {
+        self.last_seen_time_ms = self.last_seen_time_ms.max(current_time);
         let thread_key = process_thread_key(process_id, tid);
         let mut markers = std::mem::take(&mut self.marker_buf);
         self.state_tracker
@@ -511,7 +517,13 @@ impl GeckoCollector {
     ) -> bool {
         let elapsed_us = timestamp_us.saturating_sub(self.start_timestamp_us);
         let time_ms = elapsed_us as f64 / 1000.0;
-        self.last_sample_time_ms = self.last_sample_time_ms.max(time_ms);
+        // last_sample_time_ms is advanced in replay_collect_prepared_samples so
+        // it tracks only samples that survive downsampling/idle skipping. The
+        // meta interval is computed as last_sample_time_ms / sample_count, so
+        // advancing here for dropped samples would inflate the interval and
+        // stretch the timeline by the drop ratio. (track_thread_status advances
+        // last_seen_time_ms for every sample so finalize_markers gets the true
+        // run end.)
         self.track_thread_status(process_id, tid, status, time_ms);
         !self.should_skip_sample(status)
     }
@@ -541,6 +553,8 @@ impl GeckoCollector {
 
         let result = samples.iter().try_for_each(|sample| {
             let elapsed_us = sample.timestamp_us.saturating_sub(self.start_timestamp_us);
+            let time_ms = elapsed_us as f64 / 1000.0;
+            self.last_sample_time_ms = self.last_sample_time_ms.max(time_ms);
             self.add_sample_with_stack_data(
                 process_id,
                 tid,
@@ -904,7 +918,7 @@ impl GeckoCollector {
     }
 
     fn finalize_markers(&mut self) {
-        let pending = self.state_tracker.finalize(self.last_sample_time_ms);
+        let pending = self.state_tracker.finalize(self.last_seen_time_ms);
         for m in pending {
             self.apply_pending_marker(m);
         }

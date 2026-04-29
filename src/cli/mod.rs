@@ -15,6 +15,8 @@ pub mod source;
 pub(crate) mod stats_output;
 pub mod unwinder;
 
+use std::num::NonZeroUsize;
+
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Args, Parser, Subcommand, ValueEnum, ValueHint};
 
@@ -35,14 +37,15 @@ fn cli_styles() -> Styles {
         .error(AnsiColor::Red.on_default() | Effects::BOLD)
 }
 
-fn parse_positive_usize(value: &str) -> Result<usize, String> {
-    let parsed = value
-        .parse::<usize>()
+fn parse_nonzero_usize(value: &str) -> Result<NonZeroUsize, String> {
+    let parsed: usize = value
+        .parse()
         .map_err(|_| format!("invalid positive integer: {value}"))?;
-    if parsed == 0 {
-        return Err("value must be at least 1".to_string());
-    }
-    Ok(parsed)
+    NonZeroUsize::new(parsed).ok_or_else(|| "value must be at least 1".to_string())
+}
+
+fn parse_positive_usize(value: &str) -> Result<usize, String> {
+    parse_nonzero_usize(value).map(NonZeroUsize::get)
 }
 
 /// 16 MiB upper bound for `--native-stack-size`.
@@ -257,6 +260,16 @@ pub(crate) struct RunArgs {
     #[arg(long, requires = "subprocesses", help_heading = "Advanced")]
     merge: bool,
 
+    /// Keep every Nth logical sample per process during merged replay.
+    #[arg(
+        long,
+        requires = "merge",
+        value_name = "N",
+        value_parser = parse_nonzero_usize,
+        help_heading = "Advanced"
+    )]
+    merge_downsample: Option<NonZeroUsize>,
+
     /// Subprocess discovery polling interval
     #[arg(long, default_value_t = chronon::children::DEFAULT_POLL_INTERVAL_MS, help_heading = "Advanced", value_name = "MS")]
     poll_interval: u64,
@@ -325,6 +338,10 @@ pub(crate) struct ReplayArgs {
     /// Merge multiple binary spools into one replayed output.
     #[arg(long, requires = "format")]
     merge: bool,
+
+    /// Keep every Nth logical sample per process during merged replay.
+    #[arg(long, requires = "merge", value_name = "N", value_parser = parse_nonzero_usize)]
+    merge_downsample: Option<NonZeroUsize>,
 
     /// Show full file paths instead of basenames in output
     #[arg(long)]
@@ -520,6 +537,12 @@ impl OutputFormat {
             OutputFormat::Chrometrace => "Chrome Trace Event JSON (Perfetto)",
             OutputFormat::Stackcollapse => "collapsed stacks",
         }
+    }
+
+    /// Whether this format can be produced by replaying a merged bundle.
+    #[must_use]
+    pub fn supports_merge(self) -> bool {
+        matches!(self, Self::Gecko | Self::Speedscope | Self::Chrometrace)
     }
 }
 
@@ -844,10 +867,19 @@ impl RunArgs {
             .output
             .unwrap_or_else(|| self.format.default_filename().to_string());
         let show_stats = self.show_stats && !self.quiet;
-        let bundle_dir = if self.merge {
-            Some(crate::cli::merge_bundle::bundle_dir_for_output(&output))
+        let bundle = if self.merge {
+            Some(commands::run::BundleConfig::merge_root(
+                &output,
+                self.merge_downsample,
+            ))
+        } else if crate::cli::output::internal_subprocess_profiler_active() {
+            // Only honor the env var inside an actual child profiler invocation,
+            // so a stale CHRONON_MERGE_BUNDLE_DIR leaked from a prior run can't
+            // silently route a plain `chronon run` into the bundle pipeline.
+            std::env::var_os(crate::cli::output::MERGE_BUNDLE_DIR_ENV)
+                .map(|raw| commands::run::BundleConfig::child_spool(std::path::PathBuf::from(raw)))
         } else {
-            std::env::var_os(crate::cli::output::MERGE_BUNDLE_DIR_ENV).map(std::path::PathBuf::from)
+            None
         };
         let capture = CaptureOptions::for_run(self.mode, self.capture, show_stats);
         let config = commands::run::RunConfig {
@@ -867,8 +899,7 @@ impl RunArgs {
                 full_filenames: self.full_filenames,
             },
             startup_timeout_ms: self.startup_timeout,
-            merge_output: self.merge.then_some(commands::run::MergeOutputConfig),
-            bundle_dir,
+            bundle,
         };
         (self.pid, self.command, config)
     }

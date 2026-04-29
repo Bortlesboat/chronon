@@ -18,7 +18,7 @@ mod session;
 mod spawn;
 mod startup;
 
-pub use config::{MergeOutputConfig, RunConfig, RunOptions};
+pub use config::{BundleConfig, RunConfig, RunOptions};
 pub use startup::DEFAULT_STARTUP_TIMEOUT_MS;
 
 /// Entry point for the `run` subcommand.
@@ -33,17 +33,18 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
         UiVerbosity::Normal
     });
 
-    if config.merge_output.is_some() {
+    if config
+        .bundle
+        .as_ref()
+        .is_some_and(BundleConfig::is_merge_root)
+    {
         if !config.subprocesses {
             fatal_with(
                 CliDiagnostic::error("`--merge` requires `--subprocesses` for live profiling.")
                     .fix("Add `--subprocesses`, or use `chronon replay --merge ...` to merge existing binary profiles."),
             );
         }
-        if !matches!(
-            config.format,
-            OutputFormat::Gecko | OutputFormat::Speedscope | OutputFormat::Chrometrace
-        ) {
+        if !config.format.supports_merge() {
             fatal_with(
                 CliDiagnostic::error("This output format does not support live merged subprocess replay.")
                     .detail("`run --subprocesses --merge` currently supports only `gecko`, `speedscope`, and `chrometrace`.")

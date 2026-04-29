@@ -3,15 +3,16 @@
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chronon_formats::collectors::binary_format::ProfileReader;
+use chronon_formats::collectors::utils::sidecar_path;
 
 pub const BUNDLE_SUFFIX: &str = "chronon.d";
 pub const MANIFEST_FILENAME: &str = "merge-session.meta";
-const PROCESS_METADATA_SUFFIX: &str = ".process.meta";
+const PROCESS_METADATA_SUFFIX: &str = "process.meta";
 
 #[must_use]
 pub fn is_binary_profile_path(path: &Path) -> bool {
@@ -77,10 +78,7 @@ impl MergeManifest {
 
 #[must_use]
 pub fn bundle_dir_for_output(output: &str) -> PathBuf {
-    let mut base = std::ffi::OsString::from(output);
-    base.push(".");
-    base.push(BUNDLE_SUFFIX);
-    PathBuf::from(base)
+    sidecar_path(Path::new(output), BUNDLE_SUFFIX)
 }
 
 #[must_use]
@@ -90,9 +88,7 @@ pub fn spool_path_for_process(bundle_dir: &Path, pid: i32) -> PathBuf {
 
 #[must_use]
 pub fn process_metadata_path(spool_path: &Path) -> PathBuf {
-    let mut base = spool_path.as_os_str().to_os_string();
-    base.push(PROCESS_METADATA_SUFFIX);
-    PathBuf::from(base)
+    sidecar_path(spool_path, PROCESS_METADATA_SUFFIX)
 }
 
 #[must_use]
@@ -136,7 +132,7 @@ pub fn is_bundle_process_spool_path(path: &Path) -> bool {
 pub fn is_process_metadata_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(PROCESS_METADATA_SUFFIX))
+        .is_some_and(|name| name.ends_with(".process.meta"))
 }
 
 fn bundle_process_spools(bundle_dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -206,20 +202,24 @@ pub fn read_process_metadata(spool_path: &Path) -> io::Result<Option<ProcessMeta
 }
 
 pub fn write_manifest(bundle_dir: &Path, manifest: &MergeManifest) -> io::Result<()> {
-    let mut file = File::create(manifest_path(bundle_dir))?;
-    writeln!(file, "version {}", manifest.version)?;
-    writeln!(file, "created_at_unix_ms {}", manifest.created_at_unix_ms)?;
+    let mut writer = BufWriter::new(File::create(manifest_path(bundle_dir))?);
+    writeln!(writer, "version {}", manifest.version)?;
+    writeln!(writer, "created_at_unix_ms {}", manifest.created_at_unix_ms)?;
     if let Some(output) = manifest.final_output.as_deref() {
-        writeln!(file, "final_output {}", sanitize_inline(output))?;
+        writeln!(writer, "final_output {}", sanitize_inline(output))?;
     }
     for process in &manifest.processes {
-        write!(file, "process {} {}", process.pid, process.spool)?;
-        if let Some(name) = process.display_name.as_deref().filter(|name| !name.is_empty()) {
-            write!(file, " {}", sanitize_inline(name))?;
+        write!(writer, "process {} {}", process.pid, process.spool)?;
+        if let Some(name) = process
+            .display_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+        {
+            write!(writer, " {}", sanitize_inline(name))?;
         }
-        writeln!(file)?;
+        writeln!(writer)?;
     }
-    Ok(())
+    writer.flush()
 }
 
 pub fn read_manifest(bundle_dir: &Path) -> io::Result<Option<MergeManifest>> {
@@ -273,9 +273,9 @@ where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
 {
-    value.parse::<T>().map_err(|err| {
-        io::Error::other(format!("invalid value for '{field}': {value:?}: {err}"))
-    })
+    value
+        .parse::<T>()
+        .map_err(|err| io::Error::other(format!("invalid value for '{field}': {value:?}: {err}")))
 }
 
 fn parse_process_line(value: &str) -> io::Result<MergeManifestProcess> {
@@ -350,13 +350,12 @@ pub fn manifest_has_replayable_samples(
     manifest: &MergeManifest,
 ) -> io::Result<bool> {
     for process in &manifest.processes {
-        let spool_path = bundle_dir.join(&process.spool);
-        let reader = ProfileReader::open(&spool_path).map_err(io::Error::other)?;
+        let reader =
+            ProfileReader::open(bundle_dir.join(&process.spool)).map_err(io::Error::other)?;
         if reader.sample_count() > 0 {
             return Ok(true);
         }
     }
-
     Ok(false)
 }
 

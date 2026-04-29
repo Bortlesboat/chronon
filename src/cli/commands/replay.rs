@@ -3,7 +3,9 @@
 //! Reads a chronon binary profile file and replays samples through the same
 //! collectors used by live profiling.
 
+use std::ffi::OsStr;
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,7 +13,7 @@ use std::time::Instant;
 
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use chronon_formats::collectors::binary_format::{
     encoding::DecodedSample, Error as BinaryProfileError, FrameKind, LendingIterator,
@@ -38,8 +40,31 @@ const REPLAY_PROGRESS_FLUSH_INTERVAL: u64 = 4_096;
 
 #[derive(Default)]
 pub(crate) struct MergeReplayOptions {
+    pub downsample_stride: Option<NonZeroUsize>,
     pub gecko_skip_idle: bool,
     pub full_filenames: bool,
+}
+
+/// Stable tie-break key for ordering merged sources at equal timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct ProcessRank(usize);
+
+/// Identifies a group of sources that share a real PID namespace; sources from
+/// different groups get synthetic PIDs assigned to keep collisions out of the
+/// merged output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct IdentityGroup(usize);
+
+/// PID written into the merged output. Only [`MergeIdentityNamespaces::maybe_map_pid`]
+/// can mint one, so it can't be swapped with a raw source PID at a call site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct OutputPid(i32);
+
+impl std::ops::Deref for OutputPid {
+    type Target = i32;
+    fn deref(&self) -> &i32 {
+        &self.0
+    }
 }
 
 struct MergeSource {
@@ -47,12 +72,12 @@ struct MergeSource {
     sample_count: u32,
     start_timestamp: u64,
     sample_interval: u64,
-    frame_table: Vec<ReplayFrame>,
+    frame_table: Box<[ReplayFrame]>,
     cursor: ReplayCursor,
     next_record: Option<OwnedReplayRecord>,
     cached_frame_list: Option<CachedReplayFrameList>,
-    process_rank: usize,
-    identity_group: usize,
+    process_rank: ProcessRank,
+    identity_group: IdentityGroup,
     process_name: Option<String>,
     pid_fallback: i32,
     opcode_labels: Option<OpcodeLabels>,
@@ -118,15 +143,13 @@ struct MergeReplaySummary {
 struct MergeIdentityNamespaces {
     enabled: bool,
     next_synthetic_pid: i32,
-    mapped_pids: FxHashMap<(usize, i32), i32>,
+    mapped_pids: FxHashMap<(IdentityGroup, i32), OutputPid>,
 }
 
 impl MergeIdentityNamespaces {
     fn new(sources: &[MergeSource]) -> Self {
-        let mut groups = FxHashMap::<usize, ()>::default();
-        for source in sources {
-            groups.insert(source.identity_group, ());
-        }
+        let groups: FxHashSet<IdentityGroup> =
+            sources.iter().map(|source| source.identity_group).collect();
         Self {
             enabled: groups.len() > 1,
             next_synthetic_pid: i32::MAX,
@@ -134,22 +157,27 @@ impl MergeIdentityNamespaces {
         }
     }
 
-    fn maybe_map_pid(&mut self, group: usize, raw_pid: i32) -> Result<i32, &'static str> {
+    fn maybe_map_pid(
+        &mut self,
+        group: IdentityGroup,
+        raw_pid: i32,
+    ) -> Result<OutputPid, &'static str> {
         if !self.enabled {
-            return Ok(raw_pid);
+            return Ok(OutputPid(raw_pid));
         }
 
-        if let Some(pid) = self.mapped_pids.get(&(group, raw_pid)) {
-            return Ok(*pid);
+        use std::collections::hash_map::Entry;
+        match self.mapped_pids.entry((group, raw_pid)) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let synthetic_pid = OutputPid(self.next_synthetic_pid);
+                self.next_synthetic_pid = self
+                    .next_synthetic_pid
+                    .checked_sub(1)
+                    .ok_or("ran out of synthetic process ids for merged replay")?;
+                Ok(*entry.insert(synthetic_pid))
+            }
         }
-
-        let synthetic_pid = self.next_synthetic_pid;
-        self.next_synthetic_pid = self
-            .next_synthetic_pid
-            .checked_sub(1)
-            .ok_or("ran out of synthetic process ids for merged replay")?;
-        self.mapped_pids.insert((group, raw_pid), synthetic_pid);
-        Ok(synthetic_pid)
     }
 }
 
@@ -164,10 +192,18 @@ fn run_inner(out: &mut impl Write, args: ReplayArgs) -> io::Result<()> {
         output,
         opcodes,
         merge,
+        merge_downsample,
         full_filenames,
     } = args;
     if merge {
-        run_merged_cli(inputs, format, output, opcodes, full_filenames);
+        run_merged_cli(
+            inputs,
+            format,
+            output,
+            opcodes,
+            merge_downsample,
+            full_filenames,
+        );
         Ok(())
     } else {
         let [input] = inputs.as_slice() else {
@@ -276,7 +312,7 @@ pub(crate) struct ReplayNativeFrame {
 /// By building the frame table once up front and cloning from it (cheap
 /// `Rc` refcount bump), all samples that reference the same frame share the
 /// same `Rc<str>` pointers, and the pointer-hash dedup works correctly.
-pub(crate) fn build_frame_table(reader: &ProfileReader) -> Vec<ReplayFrame> {
+pub(crate) fn build_frame_table(reader: &ProfileReader) -> Box<[ReplayFrame]> {
     let mut strings = FxHashMap::default();
     build_frame_table_with_interner(reader, &mut strings)
 }
@@ -284,7 +320,7 @@ pub(crate) fn build_frame_table(reader: &ProfileReader) -> Vec<ReplayFrame> {
 fn build_frame_table_with_interner(
     reader: &ProfileReader,
     interner: &mut FxHashMap<String, Rc<str>>,
-) -> Vec<ReplayFrame> {
+) -> Box<[ReplayFrame]> {
     let stats = reader.stats();
 
     let strings: Vec<Rc<str>> = (0..stats.string_count)
@@ -335,12 +371,13 @@ fn build_frame_table_with_interner(
 }
 
 fn intern_shared_string(interner: &mut FxHashMap<String, Rc<str>>, value: &str) -> Rc<str> {
+    // Avoid allocating a key String on the hit path; the second lookup on miss
+    // is the price for keeping hits zero-alloc without `raw_entry`.
     if let Some(existing) = interner.get(value) {
         return existing.clone();
     }
-
     let shared: Rc<str> = Rc::from(value);
-    interner.insert(value.to_string(), shared.clone());
+    interner.insert(value.to_owned(), shared.clone());
     shared
 }
 
@@ -455,7 +492,6 @@ fn replay_with_collector_progress_bounded(
         let record = result.map_err(|e| format!("Failed to read sample: {e}"))?;
         match record {
             ReplayRecordRef::Sample(sample) => {
-                prepared.clear();
                 let status = statusflags_to_threadstatus(sample.status);
                 let effective_pid = replay_effective_pid(sample.process_id, process_id);
                 if collector
@@ -467,25 +503,26 @@ fn replay_with_collector_progress_bounded(
                     )
                     .map_err(|e| format!("Failed to prepare replay sample: {e}"))?
                 {
-                    prepared.push(ReplaySampleInfo {
+                    let frame_list = sample_to_frame_list(frame_table, sample.frames);
+                    let info = [ReplaySampleInfo {
                         timestamp_us: sample.timestamp_us,
                         status,
-                    });
-                    let frame_list = sample_to_frame_list(frame_table, sample.frames);
-                    flush_prepared_samples(
-                        collector,
-                        effective_pid,
-                        sample.thread_id,
-                        &frame_list,
-                        &mut prepared,
-                    )?;
+                    }];
+                    collector
+                        .replay_collect_prepared(
+                            effective_pid,
+                            sample.thread_id,
+                            &frame_list,
+                            &info,
+                        )
+                        .map_err(|e| format!("Failed to collect replay sample: {e}"))?;
                 }
                 progress.inc(1);
             }
             ReplayRecordRef::Repeat(run) => {
                 prepared.clear();
                 let effective_pid = replay_effective_pid(run.process_id, process_id);
-                let mut frame_list = None;
+                let mut frame_list: Option<FrameList> = None;
                 for entry in run.entries {
                     let status = statusflags_to_threadstatus(entry.status);
                     if collector
@@ -497,30 +534,29 @@ fn replay_with_collector_progress_bounded(
                         )
                         .map_err(|e| format!("Failed to prepare replay sample: {e}"))?
                     {
+                        let fl = frame_list
+                            .get_or_insert_with(|| sample_to_frame_list(frame_table, run.frames));
                         prepared.push(ReplaySampleInfo {
                             timestamp_us: entry.timestamp_us,
                             status,
                         });
-                        if frame_list.is_none() {
-                            frame_list = Some(sample_to_frame_list(frame_table, run.frames));
-                        }
                         if prepared.len() >= prepared_batch_limit {
                             flush_prepared_samples(
                                 collector,
                                 effective_pid,
                                 run.thread_id,
-                                frame_list.as_ref().expect("frame list initialized"),
+                                fl,
                                 &mut prepared,
                             )?;
                         }
                     }
                 }
-                if let Some(frame_list) = frame_list.as_ref() {
+                if let Some(fl) = frame_list.as_ref() {
                     flush_prepared_samples(
                         collector,
                         effective_pid,
                         run.thread_id,
-                        frame_list,
+                        fl,
                         &mut prepared,
                     )?;
                 }
@@ -682,6 +718,7 @@ fn run_merged_cli(
     format: Option<ReplayOutputFormat>,
     output: Option<String>,
     opcodes: bool,
+    merge_downsample: Option<NonZeroUsize>,
     full_filenames: bool,
 ) {
     let format = format.expect("clap enforces --merge requires --format");
@@ -702,6 +739,7 @@ fn run_merged_cli(
     let sources =
         discover_merge_sources(&inputs, format, opcodes).unwrap_or_else(|err| fatal_with(err));
     let options = MergeReplayOptions {
+        downsample_stride: merge_downsample,
         gecko_skip_idle: false,
         full_filenames,
     };
@@ -716,6 +754,16 @@ pub(crate) fn run_merge_from_bundle_dir(
     opcodes: bool,
     options: &MergeReplayOptions,
 ) {
+    if !format.supports_merge() {
+        fatal_with(
+            CliDiagnostic::error("This output format cannot be assembled from a merge bundle.")
+                .detail(format!(
+                    "`{}` merged subprocess replay currently supports only `gecko`, `speedscope`, and `chrometrace`.",
+                    format.cli_name()
+                ))
+                .fix("Pick `-f gecko`, `-f speedscope`, or `-f chrometrace`."),
+        );
+    }
     let input = bundle_dir.to_string_lossy().into_owned();
     let sources =
         discover_merge_sources(&[input], format, opcodes).unwrap_or_else(|err| fatal_with(err));
@@ -783,7 +831,7 @@ fn run_merged_sources(
         format,
         output,
         replay_summary.start_timestamp,
-        replay_summary.sample_interval,
+        merged_replay_sample_interval(format, replay_summary.sample_interval, options),
         sources
             .first()
             .and_then(|source| source.opcode_labels.clone()),
@@ -801,37 +849,12 @@ fn run_merged_sources(
         ),
     };
 
-    let mut identity_namespaces = MergeIdentityNamespaces::new(&sources);
-    let mut seen_names = FxHashMap::<i32, String>::default();
-    for source in &sources {
-        if let Some(name) = source.process_name.as_deref() {
-            let raw_pid = source.pid_fallback;
-            let output_pid = identity_namespaces
-                .maybe_map_pid(source.identity_group, raw_pid)
-                .unwrap_or_else(|err| {
-                    fatal_with(
-                        CliDiagnostic::error(
-                            "Chronon couldn't assign merged replay process ids safely.",
-                        )
-                        .cause(err)
-                        .fix("Reduce the number of merged sessions and retry."),
-                    )
-                });
-            seen_names
-                .entry(output_pid)
-                .or_insert_with(|| name.to_string());
-        }
-    }
-    for (pid, name) in seen_names {
-        collector.set_process_name(pid, &name);
-    }
-
     let start = Instant::now();
     replay_merged_sources(
         &mut sources,
         collector.as_mut(),
+        options,
         replay_summary.total_samples,
-        &mut identity_namespaces,
         matches!(format, OutputFormat::Gecko),
     )
     .unwrap_or_else(
@@ -852,25 +875,29 @@ fn run_merged_sources(
 fn replay_merged_sources(
     sources: &mut [MergeSource],
     collector: &mut dyn Collector,
+    options: &MergeReplayOptions,
     total_samples: u64,
-    identity_namespaces: &mut MergeIdentityNamespaces,
     flush_between_records: bool,
 ) -> Result<(), String> {
+    let mut identity_namespaces = MergeIdentityNamespaces::new(sources);
+    let mut registered_named_pids = FxHashSet::<OutputPid>::default();
     let pb = new_replay_progress_bar(total_samples);
     let mut progress = ReplayProgress::new(Some(&pb));
     let mut current_opcode_source = None::<usize>;
+    let mut downsample_counters = FxHashMap::<OutputPid, usize>::default();
     let mut batch = MergeBatchState::new();
     let mut state = MergeReplayState {
         collector,
+        options,
+        downsample_counters: &mut downsample_counters,
         batch: &mut batch,
         flush_between_records,
         progress: &mut progress,
-        identity_namespaces,
+        identity_namespaces: &mut identity_namespaces,
+        registered_named_pids: &mut registered_named_pids,
     };
 
-    while let Some((source_idx, competing_min_timestamp)) =
-        select_next_source_with_competing(sources)
-    {
+    while let Some((source_idx, runner_up_key)) = select_next_source_with_competing(sources) {
         if current_opcode_source != Some(source_idx) {
             state
                 .collector
@@ -880,8 +907,9 @@ fn replay_merged_sources(
 
         replay_merged_source_burst(
             &mut sources[source_idx],
+            source_idx,
             &mut state,
-            competing_min_timestamp,
+            runner_up_key,
         )?;
     }
 
@@ -890,30 +918,45 @@ fn replay_merged_sources(
     Ok(())
 }
 
-struct MergeBatchState {
-    pid: i32,
+fn merged_replay_sample_interval(
+    format: OutputFormat,
+    sample_interval: u64,
+    options: &MergeReplayOptions,
+) -> u64 {
+    match (format, options.downsample_stride) {
+        (OutputFormat::Speedscope, Some(stride)) => {
+            sample_interval.saturating_mul(stride.get() as u64)
+        }
+        _ => sample_interval,
+    }
+}
+
+struct BatchKey {
+    pid: OutputPid,
     thread: u64,
-    frames: Option<Arc<[u32]>>,
+    frames: Arc<[u32]>,
+}
+
+impl BatchKey {
+    fn matches(&self, pid: OutputPid, thread: u64, frames: &Arc<[u32]>) -> bool {
+        self.pid == pid
+            && self.thread == thread
+            && (Arc::ptr_eq(&self.frames, frames) || self.frames.as_ref() == frames.as_ref())
+    }
+}
+
+struct MergeBatchState {
+    /// `Some` exactly when `samples` is non-empty.
+    key: Option<BatchKey>,
     samples: Vec<ReplaySampleInfo>,
 }
 
 impl MergeBatchState {
     fn new() -> Self {
         Self {
-            pid: 0,
-            thread: 0,
-            frames: None,
+            key: None,
             samples: Vec::with_capacity(REPLAY_PREPARED_BATCH_LIMIT.min(8)),
         }
-    }
-
-    fn mismatch(&self, process_id: i32, thread_id: u64, frames: &Arc<[u32]>) -> bool {
-        let Some(existing) = self.frames.as_ref() else {
-            return false;
-        };
-        self.pid != process_id
-            || self.thread != thread_id
-            || !(Arc::ptr_eq(existing, frames) || existing.as_ref() == frames.as_ref())
     }
 
     fn flush(
@@ -922,42 +965,77 @@ impl MergeBatchState {
         frame_table: &[ReplayFrame],
         cached_frame_list: &mut Option<CachedReplayFrameList>,
     ) -> Result<(), String> {
-        if self.samples.is_empty() {
+        let Some(key) = self.key.take() else {
             return Ok(());
-        }
-        let frame_list = merged_frame_list(
-            frame_table,
-            cached_frame_list,
-            self.frames
-                .as_ref()
-                .expect("batch frames initialized when samples are pending"),
-        );
-        collector
-            .replay_collect_prepared(self.pid, self.thread, &frame_list, &self.samples)
-            .map_err(|e| format!("Failed to collect merged replay sample: {e}"))?;
+        };
+        let frame_list = merged_frame_list(frame_table, cached_frame_list, &key.frames);
+        let result = collector
+            .replay_collect_prepared(*key.pid, key.thread, &frame_list, &self.samples)
+            .map_err(|e| format!("Failed to collect merged replay sample: {e}"));
         self.samples.clear();
-        self.frames = None;
-        self.pid = 0;
-        self.thread = 0;
-        Ok(())
+        result
     }
 }
 
 struct MergeReplayState<'a, 'p> {
     collector: &'a mut dyn Collector,
+    options: &'a MergeReplayOptions,
+    downsample_counters: &'a mut FxHashMap<OutputPid, usize>,
     batch: &'a mut MergeBatchState,
     flush_between_records: bool,
     progress: &'a mut ReplayProgress<'p>,
     identity_namespaces: &'a mut MergeIdentityNamespaces,
+    registered_named_pids: &'a mut FxHashSet<OutputPid>,
+}
+
+/// Stable per-burst view of a `MergeSource`: the fields that don't change
+/// while we're draining records and that the inner drain code needs to label
+/// samples and compare keys.
+struct MergeSourceIdentity<'a> {
+    source_idx: usize,
+    process_rank: ProcessRank,
+    identity_group: IdentityGroup,
+    pid_fallback: i32,
+    process_name: Option<&'a str>,
+}
+
+impl MergeSourceIdentity<'_> {
+    fn merge_key_at(&self, timestamp_us: u64) -> MergeKey {
+        (timestamp_us, self.process_rank, self.source_idx)
+    }
+
+    /// Map a record's raw `(process_id, thread_id)` into the merged output's
+    /// PID/TID space and register the source's process name on first sight.
+    fn resolve_pid_and_thread(
+        &self,
+        ctx: &mut MergeDrainCtx<'_, '_>,
+        raw_process_id: u32,
+        raw_thread_id: u64,
+    ) -> Result<(OutputPid, u64), String> {
+        let raw_pid = replay_effective_pid(raw_process_id, self.pid_fallback);
+        let process_id = ctx
+            .identity_namespaces
+            .maybe_map_pid(self.identity_group, raw_pid)
+            .map_err(str::to_string)?;
+        register_source_process_name(ctx, process_id, self.process_name);
+        let thread_id = merged_effective_thread_id(raw_pid, raw_thread_id, process_id);
+        Ok((process_id, thread_id))
+    }
 }
 
 fn replay_merged_source_burst(
     source: &mut MergeSource,
+    source_idx: usize,
     state: &mut MergeReplayState<'_, '_>,
-    competing_min_timestamp: Option<u64>,
+    runner_up_key: Option<MergeKey>,
 ) -> Result<(), String> {
-    let pid_fallback = source.pid_fallback;
-    let identity_group = source.identity_group;
+    let identity = MergeSourceIdentity {
+        source_idx,
+        process_rank: source.process_rank,
+        identity_group: source.identity_group,
+        pid_fallback: source.pid_fallback,
+        process_name: source.process_name.as_deref(),
+    };
 
     loop {
         let exhausted = {
@@ -968,17 +1046,14 @@ fn replay_merged_source_burst(
                 collector: &mut *state.collector,
                 frame_table: &source.frame_table,
                 cached_frame_list: &mut source.cached_frame_list,
+                options: state.options,
+                downsample_counters: &mut *state.downsample_counters,
                 batch: &mut *state.batch,
                 progress: &mut *state.progress,
                 identity_namespaces: &mut *state.identity_namespaces,
+                registered_named_pids: &mut *state.registered_named_pids,
             };
-            drain_merged_record(
-                &mut ctx,
-                record,
-                pid_fallback,
-                identity_group,
-                competing_min_timestamp,
-            )?
+            drain_merged_record(&mut ctx, record, &identity, runner_up_key)?
         };
 
         if exhausted {
@@ -991,7 +1066,8 @@ fn replay_merged_source_burst(
             }
             source.next_record = next_owned_record(&mut source.cursor)?;
             let should_continue = source.next_record.as_ref().is_some_and(|record| {
-                competing_min_timestamp.is_none_or(|other| record.next_timestamp() <= other)
+                let own_key = identity.merge_key_at(record.next_timestamp());
+                runner_up_key.is_none_or(|runner_up| own_key < runner_up)
             });
             if should_continue {
                 continue;
@@ -1012,26 +1088,24 @@ struct MergeDrainCtx<'a, 'p> {
     collector: &'a mut dyn Collector,
     frame_table: &'a [ReplayFrame],
     cached_frame_list: &'a mut Option<CachedReplayFrameList>,
+    options: &'a MergeReplayOptions,
+    downsample_counters: &'a mut FxHashMap<OutputPid, usize>,
     batch: &'a mut MergeBatchState,
     progress: &'a mut ReplayProgress<'p>,
     identity_namespaces: &'a mut MergeIdentityNamespaces,
+    registered_named_pids: &'a mut FxHashSet<OutputPid>,
 }
 
 fn drain_merged_record(
     ctx: &mut MergeDrainCtx<'_, '_>,
     record: &mut OwnedReplayRecord,
-    pid_fallback: i32,
-    identity_group: usize,
-    competing_min_timestamp: Option<u64>,
+    identity: &MergeSourceIdentity<'_>,
+    runner_up_key: Option<MergeKey>,
 ) -> Result<bool, String> {
     match record {
         OwnedReplayRecord::Sample(sample) => {
-            let raw_pid = replay_effective_pid(sample.process_id, pid_fallback);
-            let process_id = ctx
-                .identity_namespaces
-                .maybe_map_pid(identity_group, raw_pid)
-                .map_err(str::to_string)?;
-            let thread_id = merged_effective_thread_id(raw_pid, sample.thread_id, process_id);
+            let (process_id, thread_id) =
+                identity.resolve_pid_and_thread(ctx, sample.process_id, sample.thread_id)?;
             prepare_merged_sample(
                 ctx,
                 process_id,
@@ -1044,21 +1118,17 @@ fn drain_merged_record(
             Ok(true)
         }
         OwnedReplayRecord::Repeat(run) => {
-            let raw_pid = replay_effective_pid(run.process_id, pid_fallback);
-            let effective_pid = ctx
-                .identity_namespaces
-                .maybe_map_pid(identity_group, raw_pid)
-                .map_err(str::to_string)?;
-            let effective_thread =
-                merged_effective_thread_id(raw_pid, run.thread_id, effective_pid);
+            let (process_id, thread_id) =
+                identity.resolve_pid_and_thread(ctx, run.process_id, run.thread_id)?;
             while let Some(entry) = run.entries.get(run.next_entry).copied() {
-                if competing_min_timestamp.is_some_and(|other| entry.timestamp_us > other) {
+                let entry_key = identity.merge_key_at(entry.timestamp_us);
+                if runner_up_key.is_some_and(|runner_up| entry_key >= runner_up) {
                     return Ok(false);
                 }
                 prepare_merged_sample(
                     ctx,
-                    effective_pid,
-                    effective_thread,
+                    process_id,
+                    thread_id,
                     &run.frames,
                     entry.timestamp_us,
                     entry.status,
@@ -1071,9 +1141,22 @@ fn drain_merged_record(
     }
 }
 
+fn register_source_process_name(
+    ctx: &mut MergeDrainCtx<'_, '_>,
+    process_id: OutputPid,
+    process_name: Option<&str>,
+) {
+    let Some(name) = process_name else {
+        return;
+    };
+    if ctx.registered_named_pids.insert(process_id) {
+        ctx.collector.set_process_name(*process_id, name);
+    }
+}
+
 fn prepare_merged_sample(
     ctx: &mut MergeDrainCtx<'_, '_>,
-    process_id: i32,
+    process_id: OutputPid,
     thread_id: u64,
     frames: &Arc<[u32]>,
     timestamp_us: u64,
@@ -1082,24 +1165,35 @@ fn prepare_merged_sample(
     let status = statusflags_to_threadstatus(status_flags);
     let needs_frames = ctx
         .collector
-        .replay_prepare_sample(process_id, thread_id, timestamp_us, status)
+        .replay_prepare_sample(*process_id, thread_id, timestamp_us, status)
         .map_err(|e| format!("Failed to prepare merged replay sample: {e}"))?;
-
     if !needs_frames {
         return Ok(());
     }
+    if let Some(stride) = ctx.options.downsample_stride {
+        let counter = ctx.downsample_counters.entry(process_id).or_default();
+        let keep = (*counter).is_multiple_of(stride.get());
+        *counter = counter.saturating_add(1);
+        if !keep {
+            return Ok(());
+        }
+    }
 
-    if ctx.batch.mismatch(process_id, thread_id, frames) {
+    let needs_flush = ctx
+        .batch
+        .key
+        .as_ref()
+        .is_some_and(|key| !key.matches(process_id, thread_id, frames));
+    if needs_flush {
         ctx.batch
             .flush(ctx.collector, ctx.frame_table, ctx.cached_frame_list)?;
     }
 
-    if ctx.batch.samples.is_empty() {
-        ctx.batch.pid = process_id;
-        ctx.batch.thread = thread_id;
-        ctx.batch.frames = Some(frames.clone());
-    }
-
+    ctx.batch.key.get_or_insert_with(|| BatchKey {
+        pid: process_id,
+        thread: thread_id,
+        frames: frames.clone(),
+    });
     ctx.batch.samples.push(ReplaySampleInfo {
         timestamp_us,
         status,
@@ -1193,40 +1287,37 @@ fn replay_native_frame_to_hybrid(frame: ReplayNativeFrame) -> HybridFrame {
     })
 }
 
-/// Returns `(best_source_idx, competing_min_timestamp)` in a single pass.
-fn select_next_source_with_competing(sources: &[MergeSource]) -> Option<(usize, Option<u64>)> {
-    #[inline]
-    fn update_second_min(current: &mut Option<u64>, candidate: u64) {
-        *current = Some(current.map_or(candidate, |prev| prev.min(candidate)));
-    }
+/// Lexicographic ordering key used to schedule merged sources at every step:
+/// the source with the smallest `(timestamp, process_rank, idx)` tuple wins.
+type MergeKey = (u64, ProcessRank, usize);
 
-    let mut best: Option<(usize, usize, u64)> = None; // (idx, rank, timestamp)
-    let mut second_min_ts: Option<u64> = None;
+/// Returns `(best_source_idx, runner_up_key)` in a single pass. `runner_up_key`
+/// is the full `MergeKey` of the second-best source, so callers can keep
+/// emitting from the best source as long as their next key stays strictly
+/// below the runner-up — including the tie-break dimensions, not just the
+/// timestamp.
+fn select_next_source_with_competing(sources: &[MergeSource]) -> Option<(usize, Option<MergeKey>)> {
+    let mut best: Option<MergeKey> = None;
+    let mut runner_up: Option<MergeKey> = None;
 
     for (idx, source) in sources.iter().enumerate() {
         let Some(record) = source.next_record.as_ref() else {
             continue;
         };
-        let ts = record.next_timestamp();
-        let key = (ts, source.process_rank, idx);
-
-        match &best {
-            Some((best_idx, best_rank, best_ts)) => {
-                let best_key = (*best_ts, *best_rank, *best_idx);
-                if key < best_key {
-                    update_second_min(&mut second_min_ts, *best_ts);
-                    best = Some((idx, source.process_rank, ts));
-                } else {
-                    update_second_min(&mut second_min_ts, ts);
-                }
+        let key: MergeKey = (record.next_timestamp(), source.process_rank, idx);
+        match best {
+            Some(prev) if key < prev => {
+                runner_up = Some(runner_up.map_or(prev, |existing| existing.min(prev)));
+                best = Some(key);
             }
-            None => {
-                best = Some((idx, source.process_rank, ts));
+            Some(_) => {
+                runner_up = Some(runner_up.map_or(key, |existing| existing.min(key)));
             }
+            None => best = Some(key),
         }
     }
 
-    best.map(|(idx, _, _)| (idx, second_min_ts))
+    best.map(|(_, _, idx)| (idx, runner_up))
 }
 
 fn next_owned_record(cursor: &mut ReplayCursor) -> Result<Option<OwnedReplayRecord>, String> {
@@ -1254,71 +1345,66 @@ fn next_owned_record(cursor: &mut ReplayCursor) -> Result<Option<OwnedReplayReco
     }
 }
 
-fn merged_effective_thread_id(raw_pid: i32, thread_id: u64, output_pid: i32) -> u64 {
-    if raw_pid > 0 && thread_id == u64::from(raw_pid as u32) && output_pid != raw_pid {
-        return u64::from(output_pid as u32);
+fn merged_effective_thread_id(raw_pid: i32, thread_id: u64, output_pid: OutputPid) -> u64 {
+    if raw_pid > 0 && thread_id == u64::from(raw_pid as u32) && *output_pid != raw_pid {
+        return u64::from(*output_pid as u32);
     }
     thread_id
 }
 
 fn summarize_merged_sources(sources: &[MergeSource]) -> Result<MergeReplaySummary, CliDiagnostic> {
-    let mut total_samples = 0u64;
-    let mut start_timestamp = u64::MAX;
-    let mut distinct_intervals = Vec::<u64>::new();
+    let total_samples: u64 = sources.iter().map(|s| u64::from(s.sample_count)).sum();
+    let start_timestamp = sources.iter().map(|s| s.start_timestamp).min().unwrap_or(0);
+
     let mut interval_examples = Vec::<(PathBuf, u64)>::new();
-
     for source in sources {
-        total_samples += u64::from(source.sample_count);
-        start_timestamp = start_timestamp.min(source.start_timestamp);
-
         let sample_interval = source.sample_interval;
-        if !distinct_intervals.contains(&sample_interval) {
-            distinct_intervals.push(sample_interval);
+        if !interval_examples
+            .iter()
+            .any(|(_, interval)| *interval == sample_interval)
+        {
             interval_examples.push((source.path.clone(), sample_interval));
         }
     }
 
-    if distinct_intervals.len() > 1 {
+    if interval_examples.len() > 1 {
         return Err(mixed_sample_interval_diagnostic(&interval_examples));
     }
 
     Ok(MergeReplaySummary {
         total_samples,
-        start_timestamp: if start_timestamp == u64::MAX {
-            0
-        } else {
-            start_timestamp
-        },
-        sample_interval: distinct_intervals.first().copied().unwrap_or(0),
+        start_timestamp,
+        sample_interval: interval_examples
+            .first()
+            .map(|(_, interval)| *interval)
+            .unwrap_or(0),
     })
 }
 
-fn mixed_sample_interval_diagnostic(examples: &[(PathBuf, u64)]) -> CliDiagnostic {
-    let preview = examples
+fn preview_with_remainder<T>(items: &[T], take: usize, fmt: impl Fn(&T) -> String) -> String {
+    let preview = items
         .iter()
-        .take(4)
-        .map(|(path, interval)| format!("{}: {interval} us", path.display()))
+        .take(take)
+        .map(fmt)
         .collect::<Vec<_>>()
         .join(", ");
-    let remaining = examples.len().saturating_sub(4);
-    let detail = if remaining > 0 {
+    let remaining = items.len().saturating_sub(take);
+    if remaining > 0 {
         format!("{preview}, and {remaining} more")
     } else {
         preview
-    };
+    }
+}
 
+fn mixed_sample_interval_diagnostic(examples: &[(PathBuf, u64)]) -> CliDiagnostic {
+    let detail = preview_with_remainder(examples, 4, |(path, interval)| {
+        format!("{}: {interval} us", path.display())
+    });
     CliDiagnostic::error("Chronon can't merge profiles recorded with different sampling intervals.")
         .detail(format!(
             "Merged replay found incompatible intervals: {detail}"
         ))
         .fix("Replay inputs captured with the same `--rate`, or replay them separately.")
-}
-
-fn is_binary_profile_path(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|ext| ext.to_str()),
-        Some("bin") | Some("chronon")
-    )
 }
 
 fn discover_merge_sources(
@@ -1327,8 +1413,8 @@ fn discover_merge_sources(
     opcodes: bool,
 ) -> Result<Vec<MergeSource>, CliDiagnostic> {
     let mut source_specs = Vec::new();
-    let mut next_rank = 0usize;
-    let mut next_identity_group = 0usize;
+    let mut next_rank = ProcessRank(0);
+    let mut next_identity_group = IdentityGroup(0);
 
     for raw in inputs {
         let path = PathBuf::from(raw);
@@ -1339,15 +1425,15 @@ fn discover_merge_sources(
         })?;
 
         if file_type.is_file() {
-            if is_binary_profile_path(&path) {
+            if merge_bundle::is_binary_profile_path(&path) {
                 source_specs.push(load_source_spec(
                     path,
                     None,
                     next_rank,
                     next_identity_group,
                 )?);
-                next_rank += 1;
-                next_identity_group += 1;
+                next_rank.0 += 1;
+                next_identity_group.0 += 1;
                 continue;
             }
             return Err(CliDiagnostic::error(
@@ -1375,8 +1461,8 @@ fn discover_merge_sources(
 
         if let Some(bundle_dir) = bundle_dirs.into_iter().next() {
             let bundle_specs = load_bundle_specs(&bundle_dir, next_rank, next_identity_group)?;
-            next_rank += bundle_specs.len();
-            next_identity_group += 1;
+            next_rank.0 += bundle_specs.len();
+            next_identity_group.0 += 1;
             source_specs.extend(bundle_specs);
             continue;
         }
@@ -1401,14 +1487,18 @@ fn discover_merge_sources(
                 next_rank,
                 next_identity_group,
             )?);
-            next_rank += 1;
-            next_identity_group += 1;
+            next_rank.0 += 1;
+            next_identity_group.0 += 1;
         }
     }
 
     let mut shared_strings = FxHashMap::default();
     let mut sources = Vec::with_capacity(source_specs.len());
     let mut empty_spools = Vec::new();
+    // Opcode warnings only depend on (format, opcodes, python_version), and the
+    // first two are loop-invariant — so dedupe by (major, minor) instead of
+    // re-formatting the same warning string for every source.
+    let mut warned_opcode_versions = FxHashSet::<(u8, u8)>::default();
     for spec in source_specs {
         let reader = ProfileReader::open(&spec.path)
             .map_err(|err| replay_open_diagnostic(&spec.path.display().to_string(), err))?;
@@ -1422,7 +1512,9 @@ fn discover_merge_sources(
         let python_version = reader.python_version().into();
         let opcode_plan = collector_factory::plan_opcode_labels(format, python_version, opcodes);
         if let Some(message) = opcode_plan.warning.as_deref() {
-            warn_with(CliDiagnostic::warning(message));
+            if warned_opcode_versions.insert((python_version.major, python_version.minor)) {
+                warn_with(CliDiagnostic::warning(message));
+            }
         }
         let sample_count = reader.sample_count();
         let start_timestamp = reader.start_timestamp();
@@ -1459,56 +1551,24 @@ fn discover_merge_sources(
 }
 
 fn empty_merge_spools_diagnostic(paths: &[PathBuf]) -> CliDiagnostic {
-    let preview = paths
-        .iter()
-        .take(3)
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let remaining = paths.len().saturating_sub(3);
-    let preview = if remaining > 0 {
-        format!("{preview}, and {remaining} more")
-    } else {
-        preview
-    };
-
+    let preview = preview_with_remainder(paths, 3, |path| path.display().to_string());
     CliDiagnostic::error("Chronon found merge inputs, but every binary spool was empty.")
-        .detail(format!(
-            "{} empty spool(s): {}",
-            paths.len(),
-            preview
-        ))
+        .detail(format!("{} empty spool(s): {}", paths.len(), preview))
         .fix("The original profiling run did not collect any samples. Re-run the workload, or inspect why sampling produced empty spools.")
 }
 
 struct SourceSpec {
     path: PathBuf,
-    process_rank: usize,
-    identity_group: usize,
+    process_rank: ProcessRank,
+    identity_group: IdentityGroup,
     display_name: Option<String>,
     pid_fallback: i32,
 }
 
-fn bundle_spool_pid(path: &Path) -> Option<i32> {
-    let name = path.file_name()?.to_str()?;
-    let mut parts = name.split('.');
-    if parts.next()? != "process" {
-        return None;
-    }
-    let pid = parts.next()?.parse().ok()?;
-    if !matches!(parts.next()?, "bin" | "chronon") {
-        return None;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(pid)
-}
-
 fn load_bundle_specs(
     bundle_dir: &Path,
-    start_rank: usize,
-    identity_group: usize,
+    start_rank: ProcessRank,
+    identity_group: IdentityGroup,
 ) -> Result<Vec<SourceSpec>, CliDiagnostic> {
     let manifest = load_or_build_manifest(bundle_dir)?;
 
@@ -1520,7 +1580,7 @@ fn load_bundle_specs(
             load_source_spec(
                 bundle_dir.join(&process.spool),
                 Some(process),
-                start_rank + idx,
+                ProcessRank(start_rank.0 + idx),
                 identity_group,
             )
         })
@@ -1530,13 +1590,12 @@ fn load_bundle_specs(
 fn load_source_spec(
     path: PathBuf,
     process: Option<MergeManifestProcess>,
-    process_rank: usize,
-    identity_group: usize,
+    process_rank: ProcessRank,
+    identity_group: IdentityGroup,
 ) -> Result<SourceSpec, CliDiagnostic> {
-    let metadata = if let Some(process) = process {
-        Some(process)
-    } else {
-        read_process_metadata(&path)
+    let metadata = match process {
+        Some(process) => Some(process),
+        None => read_process_metadata(&path)
             .map_err(|err| {
                 CliDiagnostic::error("Chronon couldn't read subprocess metadata for merged replay.")
                     .cause(err.to_string())
@@ -1545,17 +1604,14 @@ fn load_source_spec(
             .map(|meta| {
                 let spool = path
                     .file_name()
-                    .and_then(|name| name.to_str())
+                    .and_then(OsStr::to_str)
                     .unwrap_or_default()
-                    .to_string();
+                    .to_owned();
                 MergeManifestProcess::from_metadata(meta, spool)
-            })
+            }),
     };
 
-    let pid_fallback = metadata.as_ref().map_or_else(
-        || bundle_spool_pid(&path).unwrap_or_default(),
-        |meta| meta.pid,
-    );
+    let pid_fallback = metadata.as_ref().map_or(0, |meta| meta.pid);
     let display_name = metadata.and_then(|meta| meta.display_name);
     Ok(SourceSpec {
         path,
@@ -1579,25 +1635,29 @@ fn find_bundle_dirs(path: &Path) -> io::Result<Vec<PathBuf>> {
         Ok(())
     })?;
     bundles.sort();
-    bundles.dedup();
     Ok(bundles)
 }
 
 fn find_binary_spools_recursive(path: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut spools = Vec::new();
-    scan_dirs(path, &mut |dir| {
+    fn walk(dir: &Path, spools: &mut Vec<PathBuf>) -> io::Result<()> {
         if merge_bundle::is_bundle_dir(dir) {
             return Ok(());
         }
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            let path = entry.path();
-            if path.is_file() && is_binary_profile_path(&path) {
-                spools.push(path);
+            let file_type = entry.file_type()?;
+            let entry_path = entry.path();
+            if file_type.is_dir() {
+                walk(&entry_path, spools)?;
+            } else if file_type.is_file() && merge_bundle::is_binary_profile_path(&entry_path) {
+                spools.push(entry_path);
             }
         }
         Ok(())
-    })?;
+    }
+
+    let mut spools = Vec::new();
+    walk(path, &mut spools)?;
     spools.sort();
     Ok(spools)
 }
@@ -1715,7 +1775,7 @@ mod tests {
 
     fn merge_source_from_spool(
         path: &Path,
-        process_rank: usize,
+        process_rank: ProcessRank,
         pid_fallback: i32,
         process_name: Option<&str>,
     ) -> MergeSource {
@@ -1739,7 +1799,7 @@ mod tests {
             next_record: Some(next_record),
             cached_frame_list: None,
             process_rank,
-            identity_group: 0,
+            identity_group: IdentityGroup(0),
             process_name: process_name.map(ToOwned::to_owned),
             pid_fallback,
             opcode_labels: None,
@@ -1876,14 +1936,19 @@ mod tests {
         .expect("write spool b");
 
         let mut sources = vec![
-            merge_source_from_spool(&spool_a, 0, 101, Some("parent")),
-            merge_source_from_spool(&spool_b, 1, 202, Some("child")),
+            merge_source_from_spool(&spool_a, ProcessRank(0), 101, Some("parent")),
+            merge_source_from_spool(&spool_b, ProcessRank(1), 202, Some("child")),
         ];
         let mut collector = MergeRecordingCollector::default();
-        let mut identity_namespaces = MergeIdentityNamespaces::new(&sources);
 
-        replay_merged_sources(&mut sources, &mut collector, 4, &mut identity_namespaces)
-            .expect("merged replay");
+        replay_merged_sources(
+            &mut sources,
+            &mut collector,
+            &MergeReplayOptions::default(),
+            4,
+            false,
+        )
+        .expect("merged replay");
 
         assert_eq!(
             collector
@@ -1955,6 +2020,65 @@ mod tests {
         assert!(
             !marker_names.is_empty(),
             "state transitions from skipped idle samples should still emit markers"
+        );
+    }
+
+    #[test]
+    fn merged_replay_downsamples_per_process_with_stride() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let spool_a = temp_dir.path().join("a.bin");
+        let spool_b = temp_dir.path().join("b.bin");
+        write_binary_spool(
+            &spool_a,
+            &[
+                (0, 101, 1_001_000, ThreadStatus::HAS_GIL, "parent"),
+                (0, 101, 1_001_500, ThreadStatus::HAS_GIL, "parent"),
+                (0, 101, 1_002_000, ThreadStatus::HAS_GIL, "parent"),
+                (0, 101, 1_002_500, ThreadStatus::HAS_GIL, "parent"),
+            ],
+        )
+        .expect("write spool a");
+        write_binary_spool(
+            &spool_b,
+            &[
+                (0, 202, 1_001_100, ThreadStatus::ON_CPU, "child"),
+                (0, 202, 1_001_600, ThreadStatus::ON_CPU, "child"),
+                (0, 202, 1_002_100, ThreadStatus::ON_CPU, "child"),
+            ],
+        )
+        .expect("write spool b");
+
+        let mut sources = vec![
+            merge_source_from_spool(&spool_a, ProcessRank(0), 101, Some("parent")),
+            merge_source_from_spool(&spool_b, ProcessRank(1), 202, Some("child")),
+        ];
+        let mut collector = MergeRecordingCollector::default();
+
+        replay_merged_sources(
+            &mut sources,
+            &mut collector,
+            &MergeReplayOptions {
+                downsample_stride: NonZeroUsize::new(2),
+                ..Default::default()
+            },
+            7,
+            false,
+        )
+        .expect("merged replay");
+
+        let collected: Vec<_> = collector
+            .batches
+            .iter()
+            .flat_map(|(pid, _, timestamps)| timestamps.iter().map(|ts| (*pid, *ts)))
+            .collect();
+        assert_eq!(
+            collected,
+            vec![
+                (101, 1_001_000),
+                (202, 1_001_100),
+                (101, 1_002_000),
+                (202, 1_002_100),
+            ]
         );
     }
 

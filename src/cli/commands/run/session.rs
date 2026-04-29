@@ -32,9 +32,9 @@ use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::control::{self, ControlCommand};
 
 use super::config::{calculate_sample_interval, format_rate};
-use super::lifecycle::start_subprocess_tracker;
+use super::lifecycle::{bundle_dir_create_error, start_subprocess_tracker};
 use super::sampling::{sample_loop, SampleLoopContext, SampleLoopResult, SampleTiming};
-use super::RunConfig;
+use super::{BundleConfig, RunConfig};
 
 /// Microseconds per second for interval calculations.
 const MICROS_PER_SECOND: u64 = 1_000_000;
@@ -102,8 +102,14 @@ pub(super) fn run_profiling_session(
     unwinder: &mut InitializedAnyUnwinder,
     session: &ProfilingSession<'_>,
 ) -> Result<(), CliDiagnostic> {
-    if session.config.merge_output.is_some() && !internal_subprocess_profiler_active() {
-        prepare_fresh_merge_bundle(session)?;
+    let merge_root = session
+        .config
+        .bundle
+        .as_ref()
+        .filter(|bundle| bundle.is_merge_root());
+
+    if let Some(bundle) = merge_root {
+        prepare_fresh_merge_bundle(bundle.bundle_dir())?;
     }
 
     let tracker_handle = if session.config.subprocesses {
@@ -116,18 +122,14 @@ pub(super) fn run_profiling_session(
     drop(tracker_handle);
     result?;
 
-    if session.config.merge_output.is_some() && !internal_subprocess_profiler_active() {
-        finalize_merged_output(session)?;
+    if let Some(bundle) = merge_root {
+        finalize_merged_output(session, bundle)?;
     }
 
     Ok(())
 }
 
-fn prepare_fresh_merge_bundle(session: &ProfilingSession<'_>) -> Result<(), CliDiagnostic> {
-    let Some(bundle_dir) = session.config.bundle_dir.as_ref() else {
-        return Ok(());
-    };
-
+fn prepare_fresh_merge_bundle(bundle_dir: &std::path::Path) -> Result<(), CliDiagnostic> {
     reset_bundle_dir(bundle_dir).map_err(|err| {
         CliDiagnostic::error("Chronon couldn't prepare a fresh merged replay bundle directory.")
             .cause(err.to_string())
@@ -159,12 +161,13 @@ pub(super) fn run_profiling_loop(
     unwinder: &mut InitializedAnyUnwinder,
     session: &ProfilingSession<'_>,
 ) -> Result<(), CliDiagnostic> {
-    let (collector_output, collector_format) = if session.config.merge_output.is_some() {
-        let bundle_dir = session
-            .config
-            .bundle_dir
-            .as_ref()
-            .expect("merge output requires bundle dir");
+    let merge_root_bundle_dir = session
+        .config
+        .bundle
+        .as_ref()
+        .filter(|bundle| bundle.is_merge_root())
+        .map(BundleConfig::bundle_dir);
+    let (collector_output, collector_format) = if let Some(bundle_dir) = merge_root_bundle_dir {
         let spool = spool_path_for_process(bundle_dir, session.pid)
             .to_string_lossy()
             .into_owned();
@@ -252,13 +255,9 @@ pub(super) fn run_profiling_loop(
             running: &session.running,
             show_stats: session.config.show_stats,
             control: control_channel.as_mut(),
-            snapshot_output_base: if session.config.merge_output.is_some()
-                && !internal_subprocess_profiler_active()
-            {
-                None
-            } else {
-                Some(&collector_output)
-            },
+            snapshot_output_base: merge_root_bundle_dir
+                .is_none()
+                .then_some(collector_output.as_str()),
         },
     )
     .map_err(|err| {
@@ -375,15 +374,11 @@ fn write_process_bundle_metadata_if_needed(
     session: &ProfilingSession<'_>,
     collector_output: &str,
 ) -> Result<(), CliDiagnostic> {
-    let Some(bundle_dir) = session.config.bundle_dir.as_ref() else {
+    let Some(bundle_dir) = session.config.bundle.as_ref().map(BundleConfig::bundle_dir) else {
         return Ok(());
     };
 
-    ensure_bundle_dir(bundle_dir).map_err(|err| {
-        CliDiagnostic::error("Chronon couldn't create the merged replay bundle directory.")
-            .cause(err.to_string())
-            .fix("Check the output path and directory permissions, then retry.")
-    })?;
+    ensure_bundle_dir(bundle_dir).map_err(bundle_dir_create_error)?;
 
     let metadata = ProcessMetadata {
         pid: session.pid,
@@ -397,12 +392,11 @@ fn write_process_bundle_metadata_if_needed(
     })
 }
 
-fn finalize_merged_output(session: &ProfilingSession<'_>) -> Result<(), CliDiagnostic> {
-    let bundle_dir = session
-        .config
-        .bundle_dir
-        .as_ref()
-        .expect("merge output requires bundle dir");
+fn finalize_merged_output(
+    session: &ProfilingSession<'_>,
+    bundle: &BundleConfig,
+) -> Result<(), CliDiagnostic> {
+    let bundle_dir = bundle.bundle_dir();
     let manifest =
         build_manifest_from_bundle(bundle_dir, Some(&session.config.output)).map_err(|err| {
             CliDiagnostic::error("Chronon couldn't assemble the merged replay bundle.")
@@ -455,6 +449,7 @@ fn finalize_merged_output(session: &ProfilingSession<'_>) -> Result<(), CliDiagn
         &session.config.output,
         session.config.opts.capture.opcodes,
         &MergeReplayOptions {
+            downsample_stride: bundle.merge_root_downsample(),
             gecko_skip_idle: session.config.opts.gecko_skip_idle,
             full_filenames: session.config.opts.full_filenames,
         },

@@ -88,25 +88,20 @@ pub(super) fn start_subprocess_tracker(
     running: Arc<AtomicBool>,
     config: &RunConfig,
 ) -> Option<TrackerGuard> {
-    if let Some(bundle_dir) = config.bundle_dir.as_ref() {
-        if let Err(err) = ensure_bundle_dir(bundle_dir) {
-            if config.merge_output.is_some() {
-                crate::cli::output::fatal_with(
-                    CliDiagnostic::error(
-                        "Chronon couldn't create the merged replay bundle directory.",
+    if let Some(bundle) = config.bundle.as_ref() {
+        if let Err(err) = ensure_bundle_dir(bundle.bundle_dir()) {
+            if bundle.is_merge_root() {
+                crate::cli::output::fatal_with(bundle_dir_create_error(err));
+            } else {
+                warn_with(
+                    CliDiagnostic::warning(
+                        "Chronon could not create the merged replay bundle directory.",
                     )
                     .cause(err.to_string())
-                    .fix("Check the output path and directory permissions, then retry."),
+                    .fix("Profiling will continue without subprocess merge artifacts."),
                 );
+                return None;
             }
-            warn_with(
-                CliDiagnostic::warning(
-                    "Chronon could not create the merged replay bundle directory.",
-                )
-                .cause(err.to_string())
-                .fix("Profiling will continue without subprocess merge artifacts."),
-            );
-            return None;
         }
     }
 
@@ -121,7 +116,10 @@ pub(super) fn start_subprocess_tracker(
         full_filenames: config.opts.full_filenames,
         poll_interval_ms: config.poll_interval_ms,
         startup_timeout_ms: config.startup_timeout_ms,
-        bundle_dir: config.bundle_dir.clone(),
+        bundle_dir: config
+            .bundle
+            .as_ref()
+            .map(|bundle| bundle.bundle_dir().to_path_buf()),
     };
 
     if !internal_subprocess_profiler_active() {
@@ -453,6 +451,12 @@ fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
             }
         }
     }
+}
+
+pub(super) fn bundle_dir_create_error(err: std::io::Error) -> CliDiagnostic {
+    CliDiagnostic::error("Chronon couldn't create the merged replay bundle directory.")
+        .cause(err.to_string())
+        .fix("Check the output path and directory permissions, then retry.")
 }
 
 /// Reap a spawned child process after profiling.

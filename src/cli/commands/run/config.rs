@@ -1,6 +1,7 @@
 //! Shared configuration helpers for `chronon run`.
 
-use std::path::Path;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -21,7 +22,66 @@ pub struct RunOptions {
     pub full_filenames: bool,
 }
 
-pub struct MergeOutputConfig;
+/// How a profiling run participates in the merged-subprocess bundle pipeline.
+///
+/// The variants encode the only valid combinations: a root run that owns the
+/// bundle directory and will produce the final merged output, or a child
+/// subprocess profiler that writes its spool into a parent's bundle directory.
+/// "No bundle" is represented by the surrounding `Option`, not an extra variant
+/// here, so a `BundleConfig` value always carries a real bundle directory.
+pub enum BundleConfig {
+    /// Root profiling run with `--merge`: assemble a final merged output by
+    /// replaying every per-process spool inside `bundle_dir`.
+    MergeRoot {
+        bundle_dir: PathBuf,
+        /// Keep every Nth logical sample per process during the final replay merge.
+        downsample_stride: Option<NonZeroUsize>,
+    },
+    /// Child subprocess profiler writing its spool into a parent run's bundle.
+    ChildSpool { bundle_dir: PathBuf },
+}
+
+impl BundleConfig {
+    /// Build a merge-root bundle for the given final output path.
+    #[must_use]
+    pub fn merge_root(output: &str, downsample_stride: Option<NonZeroUsize>) -> Self {
+        Self::MergeRoot {
+            bundle_dir: crate::cli::merge_bundle::bundle_dir_for_output(output),
+            downsample_stride,
+        }
+    }
+
+    /// Build a child-spool bundle from an existing bundle directory.
+    #[must_use]
+    pub fn child_spool(bundle_dir: PathBuf) -> Self {
+        Self::ChildSpool { bundle_dir }
+    }
+
+    /// The directory holding subprocess binary spools and the merge manifest.
+    #[must_use]
+    pub fn bundle_dir(&self) -> &Path {
+        match self {
+            Self::MergeRoot { bundle_dir, .. } | Self::ChildSpool { bundle_dir } => bundle_dir,
+        }
+    }
+
+    /// Whether this run is the merge root (responsible for finalizing the merged output).
+    #[must_use]
+    pub fn is_merge_root(&self) -> bool {
+        matches!(self, Self::MergeRoot { .. })
+    }
+
+    /// Per-process downsample stride applied during the final replay merge.
+    #[must_use]
+    pub fn merge_root_downsample(&self) -> Option<NonZeroUsize> {
+        match self {
+            Self::MergeRoot {
+                downsample_stride, ..
+            } => *downsample_stride,
+            Self::ChildSpool { .. } => None,
+        }
+    }
+}
 
 /// Full configuration for a profiling run, combining output settings with runtime options.
 pub struct RunConfig {
@@ -47,10 +107,9 @@ pub struct RunConfig {
     pub opts: RunOptions,
     /// Maximum time (in milliseconds) for the startup attach/probe sequence.
     pub startup_timeout_ms: u64,
-    /// Optional final merged-output configuration for the root profiling session.
-    pub merge_output: Option<MergeOutputConfig>,
-    /// Optional bundle directory used for subprocess binary spools and metadata.
-    pub bundle_dir: Option<std::path::PathBuf>,
+    /// Bundle participation: present for root `--merge` runs and child subprocess
+    /// profilers, absent for plain runs.
+    pub bundle: Option<BundleConfig>,
 }
 
 /// Nanoseconds per second for rate calculations.
