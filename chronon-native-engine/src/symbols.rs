@@ -1098,14 +1098,13 @@ impl SymbolizerWrapper {
 
     #[cfg(target_os = "macos")]
     fn dyld_shared_caches(&mut self) -> &[DyldSharedCacheData] {
-        self.dyld_shared_caches
-            .get_or_insert_with(|| {
-                dyld_shared_cache_candidate_paths()
-                    .filter_map(DyldSharedCacheData::load)
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice()
-            })
-            .as_ref()
+        let caches = self.dyld_shared_caches.get_or_insert_with(|| {
+            dyld_shared_cache_candidate_paths()
+                .filter_map(DyldSharedCacheData::load)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        &caches[..]
     }
 
     #[cfg(target_os = "macos")]

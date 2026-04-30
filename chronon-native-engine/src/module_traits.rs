@@ -34,6 +34,7 @@ pub trait ModuleSource {
 }
 
 /// Find an address in a slice sorted by non-overlapping `avma_range.start`.
+#[cfg(target_os = "linux")]
 pub(crate) fn find_module_by_address_sorted<T: ModuleInfoRecord>(
     modules: &[T],
     addr: u64,
@@ -46,6 +47,7 @@ pub(crate) fn find_module_by_address_sorted<T: ModuleInfoRecord>(
 /// Sort modules in place by their `avma_range.start`, the canonical layout
 /// expected by `find_module_by_address_sorted`. Asserts the resulting layout
 /// is non-overlapping in debug builds so the per-lookup hot path stays cheap.
+#[cfg(target_os = "linux")]
 pub(crate) fn sort_modules_by_avma_start<T: ModuleInfoRecord>(modules: &mut [T]) {
     modules.sort_by_key(|module| module.avma_range().start);
     debug_assert!(

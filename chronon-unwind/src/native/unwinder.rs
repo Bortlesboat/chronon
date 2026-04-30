@@ -215,7 +215,7 @@ impl NativeUnwinder {
     /// # Errors
     /// Returns an error if module refresh fails.
     pub fn refresh_modules(&mut self) -> Result<()> {
-        let stale_paths = self.module_manager.refresh().map_err(|e| match e {
+        let refreshed = self.module_manager.refresh().map_err(|e| match e {
             NativeError::Io(err) => Error::Io(err),
             NativeError::RuntimeError(msg) => Error::RuntimeError(msg),
             NativeError::InvalidData(msg) => Error::InvalidData(msg),
@@ -229,12 +229,14 @@ impl NativeUnwinder {
                 source,
             },
         })?;
-        if stale_paths.is_empty() {
-            return Ok(());
-        }
 
         #[cfg(target_os = "linux")]
         {
+            let stale_paths = refreshed;
+            if stale_paths.is_empty() {
+                return Ok(());
+            }
+
             if self.core_module_loader.is_none() {
                 self.core.remove_framehop_modules_for_paths(&stale_paths);
                 self.rebuild_python_ranges();
@@ -242,8 +244,14 @@ impl NativeUnwinder {
         }
 
         #[cfg(target_os = "macos")]
-        self.core
-            .replace_framehop_modules(self.module_manager.build_framehop_modules());
+        {
+            if !refreshed {
+                return Ok(());
+            }
+
+            self.core
+                .replace_framehop_modules(self.module_manager.build_framehop_modules());
+        }
 
         self.sync_symbol_modules();
         Ok(())
