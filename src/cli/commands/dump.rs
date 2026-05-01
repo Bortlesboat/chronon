@@ -161,7 +161,9 @@ struct RenderedThread {
 }
 
 fn should_filter_runtime(opts: &DumpOptions) -> bool {
-    !opts.capture.show_python_runtime && opts.capture.native_enabled()
+    // Hybrid mode only: in --native-only there are no Python frames, so
+    // libpython internals are the user's only view into the interpreter.
+    !opts.capture.show_python_runtime && opts.capture.native
 }
 
 fn build_frame_formatter<'a>(
@@ -635,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_filter_applies_in_native_only_mode() {
+    fn runtime_filter_does_not_apply_in_native_only_mode() {
         let opts = DumpOptions {
             display: DumpDisplayOptions::default(),
             capture: CaptureOptions {
@@ -644,7 +646,7 @@ mod tests {
             },
         };
 
-        assert!(should_filter_runtime(&opts));
+        assert!(!should_filter_runtime(&opts));
     }
 
     #[test]
@@ -652,7 +654,7 @@ mod tests {
         let opts = DumpOptions {
             display: DumpDisplayOptions::default(),
             capture: CaptureOptions {
-                native_only: true,
+                native: true,
                 show_python_runtime: true,
                 ..Default::default()
             },

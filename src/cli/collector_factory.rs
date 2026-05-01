@@ -67,7 +67,7 @@ pub fn build_run_collector(
     opts: &RunOptions,
     opcode_labels: Option<OpcodeLabels>,
 ) -> Result<Box<dyn Collector>, String> {
-    let filter_runtime = !opts.capture.show_python_runtime && opts.capture.native_enabled();
+    let filter_runtime = !opts.capture.show_python_runtime && opts.capture.native;
 
     match ctx.format {
         OutputFormat::Flamegraph => {
