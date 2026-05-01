@@ -565,7 +565,12 @@ fn process_interpreter_frame<
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameChainTermination {
     FullyWalked,
-    StoppedAtCachedFrame,
+    /// Walker stopped at the matched frame. `walk_resume_addr` is where a
+    /// fallback walk must resume to avoid re-pushing the matched frame; NULL
+    /// means nothing left to walk.
+    StoppedAtCachedFrame {
+        walk_resume_addr: FrameAddr,
+    },
     /// Incomplete walk - did not reach expected base frame (e.g., missing memory in core file)
     IncompleteWalk {
         expected_base: FrameAddr,
@@ -577,7 +582,7 @@ impl FrameChainTermination {
     #[inline]
     #[must_use]
     pub fn stopped_at_cache(&self) -> bool {
-        matches!(self, Self::StoppedAtCachedFrame)
+        matches!(self, Self::StoppedAtCachedFrame { .. })
     }
 
     #[inline]
@@ -654,8 +659,10 @@ enum SingleFrameOutcome {
         next_frame_addr: FrameAddr,
         was_native: bool,
     },
-    /// Frame matched the last profiled frame; stop walking (cache hit).
-    StoppedAtCache,
+    /// Frame matched the last profiled frame; stop walking. `next_frame_addr`
+    /// is the matched frame's `previous` pointer (passed up so the fallback
+    /// walk can resume there instead of re-pushing the matched frame).
+    StoppedAtCache { next_frame_addr: FrameAddr },
 }
 
 /// Process a single frame during the chain walk: parse, validate, and record it.
@@ -732,7 +739,11 @@ fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
             ctx.last_profiled_frame,
             &mut recorder,
         )? {
-            FrameAction::StoppedAtCache => return Ok(SingleFrameOutcome::StoppedAtCache),
+            FrameAction::StoppedAtCache => {
+                return Ok(SingleFrameOutcome::StoppedAtCache {
+                    next_frame_addr: parsed.next_frame_addr,
+                })
+            }
             FrameAction::Continue => {}
         }
     }
@@ -751,11 +762,13 @@ fn determine_chain_termination<
     N: NativeState,
 >(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
-    stopped_at_cached_frame: bool,
+    cached_walk_resume: Option<FrameAddr>,
     base_frame_addr: FrameAddr,
     last_frame_addr: FrameAddr,
 ) -> FrameChainTermination {
-    if !stopped_at_cached_frame && !base_frame_addr.is_null() && last_frame_addr != base_frame_addr
+    if cached_walk_resume.is_none()
+        && !base_frame_addr.is_null()
+        && last_frame_addr != base_frame_addr
     {
         unwinder
             .stats
@@ -767,10 +780,9 @@ fn determine_chain_termination<
         };
     }
 
-    if stopped_at_cached_frame {
-        FrameChainTermination::StoppedAtCachedFrame
-    } else {
-        FrameChainTermination::FullyWalked
+    match cached_walk_resume {
+        Some(walk_resume_addr) => FrameChainTermination::StoppedAtCachedFrame { walk_resume_addr },
+        None => FrameChainTermination::FullyWalked,
     }
 }
 
@@ -807,12 +819,15 @@ fn process_frame_chain_impl<
     // circular frame chains or corrupted memory before consuming excessive resources.
     const MAX_FRAMES: usize = 1024 + 512;
     let mut frame_count: usize = 0;
-    let mut stopped_at_cached_frame = false;
+    let mut cached_walk_resume: Option<FrameAddr> = None;
     let mut prev_was_native = false;
 
-    // Optimization: If the initial frame is already cached, the entire stack is cached
+    // Optimization: If the initial frame is already cached, the entire stack is cached.
+    // No frame was pushed here, so a fallback walk must resume at the matched frame.
     if !last_profiled_frame.is_null() && initial_frame_addr == last_profiled_frame {
-        return Ok(FrameChainTermination::StoppedAtCachedFrame);
+        return Ok(FrameChainTermination::StoppedAtCachedFrame {
+            walk_resume_addr: last_profiled_frame,
+        });
     }
 
     // Walk the frame chain: each frame's `previous` pointer leads to its caller
@@ -849,8 +864,8 @@ fn process_frame_chain_impl<
             prev_was_native,
             &mut output,
         )? {
-            SingleFrameOutcome::StoppedAtCache => {
-                stopped_at_cached_frame = true;
+            SingleFrameOutcome::StoppedAtCache { next_frame_addr } => {
+                cached_walk_resume = Some(next_frame_addr);
                 break;
             }
             SingleFrameOutcome::Continue {
@@ -866,14 +881,14 @@ fn process_frame_chain_impl<
 
     debug_log!(
         "Frame chain complete",
-        "process_frame_chain_impl: completed with frame_count={}, stopped_at_cached_frame={}",
+        "process_frame_chain_impl: completed with frame_count={}, cached_walk_resume={:?}",
         frame_count,
-        stopped_at_cached_frame
+        cached_walk_resume.map(|a| format!("0x{:x}", a.as_usize()))
     );
 
     Ok(determine_chain_termination(
         unwinder,
-        stopped_at_cached_frame,
+        cached_walk_resume,
         base_frame_addr,
         last_frame_addr,
     ))
@@ -1014,12 +1029,9 @@ fn try_full_cache_hit<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N:
 
 /// Extend frame list from cache or walk the remaining chain from memory.
 ///
-/// After a partial cache hit (stopped at a previously profiled frame), tries to
-/// extend the frame list from the cache. If the cache entry was evicted, falls back
-/// to walking the remaining chain from memory.
-///
-/// Returns `Ok(true)` on success, `Ok(false)` if the continuation walk was incomplete
-/// (caller should return an empty `FrameList`).
+/// `walk_resume_addr` comes from `FrameChainTermination::StoppedAtCachedFrame`.
+/// Returns `Ok(true)` on success, `Ok(false)` if the continuation walk was
+/// incomplete (caller should return an empty `FrameList`).
 fn extend_from_cache_or_walk<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -1029,6 +1041,7 @@ fn extend_from_cache_or_walk<
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     chunks: &StackChunkList,
     ctx: &FrameWalkContext,
+    walk_resume_addr: FrameAddr,
     frame_info: &mut Vec<FrameInfo>,
     frame_addrs: &mut Vec<FrameAddr>,
 ) -> Result<bool> {
@@ -1050,11 +1063,17 @@ fn extend_from_cache_or_walk<
     }
 
     // Cache miss during partial hit: the cached frame was evicted or invalidated.
-    // Fall back to walking the rest of the chain from memory.
+    // Resume walking at `walk_resume_addr` (the matched frame's `previous`), not
+    // at the matched frame itself — the primary walk already pushed it. NULL
+    // means the matched frame was the base, so nothing more to walk.
+    if walk_resume_addr.is_null() {
+        return Ok(true);
+    }
+
     let frames_before_walk = frame_info.len();
 
     let continuation_ctx = FrameWalkContext {
-        initial_frame: last_profiled_frame,
+        initial_frame: walk_resume_addr,
         base_frame: ctx.base_frame,
         gc_frame: ctx.gc_frame,
         last_profiled_frame: FrameAddr::NULL,
@@ -1162,13 +1181,24 @@ fn collect_frames_with_cache_impl<
         return Ok(FrameList::new());
     }
 
-    let stopped_at_cached = chain_result.stopped_at_cache();
+    let walk_resume_addr =
+        if let FrameChainTermination::StoppedAtCachedFrame { walk_resume_addr } = chain_result {
+            Some(walk_resume_addr)
+        } else {
+            None
+        };
 
     unwinder.stats.frames_read_from_memory += frame_info.len() as u64;
 
-    if stopped_at_cached {
-        let extended =
-            extend_from_cache_or_walk(unwinder, chunks, ctx, &mut frame_info, &mut frame_addrs)?;
+    if let Some(walk_resume_addr) = walk_resume_addr {
+        let extended = extend_from_cache_or_walk(
+            unwinder,
+            chunks,
+            ctx,
+            walk_resume_addr,
+            &mut frame_info,
+            &mut frame_addrs,
+        )?;
         if !extended {
             return Ok(FrameList::new());
         }

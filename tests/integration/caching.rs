@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use chronon::UnwinderConfig;
+use chronon::{FrameCacheConfig, UnwinderConfig};
 
 use super::support::*;
 
@@ -914,5 +914,95 @@ recurse(1100)
     assert!(
         diff <= 10,
         "Cached and non-cached should have similar frame counts: {cached_count} vs {no_cache_count}"
+    );
+}
+
+/// `max_frames: 1` clamps cached `addrs` to the top frame, so after
+/// `deep_call()` returns and CPython advances `last_profiled_frame` to
+/// `<module>`, the partial-hit lookup misses and the fallback walk fires.
+/// The fallback must resume past the matched frame, not at it, or
+/// `<module>` ends up duplicated in the result.
+#[test]
+fn partial_hit_fallback_skips_matched_frame() {
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = format!(
+        r#"
+import socket
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def bottom_fn():
+    sock.sendall(b"phase1")
+    sock.recv(16)
+
+def deep_call():
+    bottom_fn()
+
+def shallow_call():
+    sock.sendall(b"phase2")
+    sock.recv(16)
+
+deep_call()
+shallow_call()
+"#
+    );
+    let fixture = PythonFixture::spawn_script(&script);
+    let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
+    let config = UnwinderConfig {
+        python: chronon::PythonUnwindConfig {
+            cache_frames: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+        .expect("Failed to create unwinder");
+
+    if !unwinder.debug_offsets().supports_gil_detection() {
+        eprintln!(
+            "Skipping partial_hit_fallback_skips_matched_frame: \
+             Python {} lacks frame cache support",
+            unwinder.debug_offsets().version_string()
+        );
+        return;
+    }
+
+    unwinder.enable_frame_cache_with_config(FrameCacheConfig {
+        max_threads: 32,
+        max_frames: 1,
+    });
+    let mut unwinder = unwinder
+        .init(chronon::ThreadSelection::AllThreads)
+        .expect("Failed to init");
+
+    let _phase1 = sample_frames(
+        &mut stream,
+        &mut unwinder,
+        b"phase1",
+        b"ack1",
+        &["bottom_fn"],
+    )
+    .expect("phase1 sample missing");
+
+    let phase2 = sample_frames(
+        &mut stream,
+        &mut unwinder,
+        b"phase2",
+        b"done",
+        &["shallow_call"],
+    )
+    .expect("phase2 sample missing");
+
+    let dup = phase2
+        .windows(2)
+        .find(|w| w[0].func_name() == w[1].func_name() && w[0].line() == w[1].line());
+    assert!(
+        dup.is_none(),
+        "adjacent duplicate frame in phase2 sample. Stack: {:?}",
+        phase2
+            .iter()
+            .map(|f| format!("{}@{}:{:?}", f.func_name(), f.file_name(), f.line()))
+            .collect::<Vec<_>>(),
     );
 }
