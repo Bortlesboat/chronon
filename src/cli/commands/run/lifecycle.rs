@@ -146,8 +146,35 @@ pub(super) fn start_subprocess_tracker(
     }
 }
 
-/// Kill and reap a spawned child process.
+/// SIGKILL every descendant of `root_pid` (does not touch `root_pid` itself).
+///
+/// Without this, killing only the root leaves grandchildren behind when the
+/// target is a wrapper script (e.g. `sh -c` that forks a real workload instead
+/// of `exec`'ing it): the grandchild gets reparented to init and keeps running.
+pub(super) fn kill_descendants(root_pid: i32) {
+    // Collect first, then kill: if we killed parents inline during the walk,
+    // their children would reparent to init and we'd lose them on the next
+    // discover_children call (which looks them up by ppid).
+    let descendants = chronon_process::children::discover_all_descendants(root_pid);
+    for &pid in &descendants {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    if !descendants.is_empty() {
+        tracing::debug!(
+            target: "chronon::session",
+            root_pid,
+            killed = descendants.len(),
+            "SIGKILL'd descendants of spawned target"
+        );
+    }
+}
+
+/// Kill and reap a spawned child process, including any descendants.
 pub(super) fn kill_child(child: &mut Child) {
+    kill_descendants(child.id() as i32);
     let _ = child.kill();
     reap_child(child);
 }
@@ -162,6 +189,7 @@ pub(super) fn shutdown_profiled_child(child: &mut Child) {
         return;
     }
 
+    kill_descendants(child.id() as i32);
     if let Err(err) = child.kill() {
         tracing::debug!(
             target: "chronon::session",
@@ -484,10 +512,50 @@ fn reap_child(child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
-    use super::ProcessWatch;
+    use super::{kill_descendants, ProcessWatch};
+    use chronon_process::state::process_exists;
     use std::process::{Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_descendants_kills_grandchild_orphans() {
+        // Wrapper forks a grandchild instead of exec'ing it (mirrors the
+        // `./wrapper.py` shape that motivated this helper).
+        let mut wrapper = Command::new("sh")
+            .arg("-c")
+            .arg("( sh -c 'echo $$; exec sleep 30' ) & wait")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn wrapper");
+
+        let mut stdout = wrapper.stdout.take().expect("wrapper stdout");
+        let mut buf = [0u8; 32];
+        let n = std::io::Read::read(&mut stdout, &mut buf).expect("read grandchild pid");
+        let grandchild_pid: i32 = std::str::from_utf8(&buf[..n])
+            .expect("utf8")
+            .trim()
+            .parse()
+            .expect("parse grandchild pid");
+        assert!(process_exists(grandchild_pid), "grandchild should be alive");
+
+        kill_descendants(wrapper.id() as i32);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && process_exists(grandchild_pid) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !process_exists(grandchild_pid),
+            "grandchild {grandchild_pid} should be killed by kill_descendants"
+        );
+
+        let _ = wrapper.kill();
+        let _ = wrapper.wait();
+    }
 
     #[test]
     fn immediate_exit_confirmation_detects_child_exit() {

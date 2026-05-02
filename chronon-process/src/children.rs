@@ -108,6 +108,89 @@ pub fn discover_children(pid: i32) -> Vec<i32> {
     list_child_pids(pid)
 }
 
+/// Discover all transitive descendants of `root` (BFS through the process tree).
+///
+/// On Linux without `CONFIG_PROC_CHILDREN`, falls back to a single
+/// `/proc/*/stat` walk rather than calling [`discover_children`] per node
+/// (which would silently re-walk `/proc` per descendant).
+#[cfg(target_os = "linux")]
+pub fn discover_all_descendants(root: i32) -> Vec<i32> {
+    descendants_via_proc_children(root).unwrap_or_else(|| descendants_via_stat(root))
+}
+
+#[cfg(target_os = "linux")]
+fn descendants_via_proc_children(root: i32) -> Option<Vec<i32>> {
+    let mut visited: std::collections::HashSet<i32> = std::collections::HashSet::from([root]);
+    let mut stack = read_children_fast(root)?;
+    let mut out = Vec::new();
+    while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        out.push(pid);
+        // Once the fast path worked for root it works kernel-wide; per-pid
+        // failures here are races (pid exited), silently skipped.
+        stack.extend(read_children_fast(pid).unwrap_or_default());
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "linux")]
+fn read_children_fast(pid: i32) -> Option<Vec<i32>> {
+    let entries = std::fs::read_dir(proc_pid_path(pid).join("task")).ok()?;
+    discover_children_via_proc_children(entries)
+}
+
+#[cfg(target_os = "linux")]
+fn descendants_via_stat(root: i32) -> Vec<i32> {
+    let mut children_of: std::collections::HashMap<i32, Vec<i32>> =
+        std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(proc_pid_path(pid).join("stat")) else {
+            continue;
+        };
+        if let Some(ppid) = parse_parent_pid_from_stat(&stat) {
+            children_of.entry(ppid).or_default().push(pid);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        if let Some(kids) = children_of.get(&pid) {
+            for &kid in kids {
+                out.push(kid);
+                stack.push(kid);
+            }
+        }
+    }
+    out
+}
+
+/// Discover all transitive descendants of `root` (BFS through the process tree).
+#[cfg(target_os = "macos")]
+pub fn discover_all_descendants(root: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(pid) = stack.pop() {
+        for child in discover_children(pid) {
+            if visited.insert(child) {
+                out.push(child);
+                stack.push(child);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(target_os = "macos")]
 fn list_child_pids(ppid: i32) -> Vec<i32> {
     extern "C" {

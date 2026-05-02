@@ -5,6 +5,7 @@
 //! startup probe: it polls for exec transitions and periodically attempts
 //! unwinder creation, timing out with a user-facing error when the requested
 //! profiling mode never becomes ready.
+use super::lifecycle::kill_descendants;
 use super::RunOptions;
 use crate::cli::output::{
     detected_unsupported_python_runtime, unsupported_python_runtime_message,
@@ -1223,6 +1224,7 @@ fn cleanup_failed_spawn_child_with_retries(
         _ => {}
     }
 
+    kill_descendants(pid);
     let mut cleanup_error = match child.kill() {
         Ok(()) => None,
         // ESRCH: process is already gone, not an error.
