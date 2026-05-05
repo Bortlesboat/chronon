@@ -116,6 +116,10 @@ pub(crate) struct PythonAwareArgs {
     /// Exclude GC frames from output
     #[arg(long, help_heading = "Stack Unwinding")]
     pub no_gc: bool,
+
+    /// Disable the Python frame cache
+    #[arg(long, help_heading = "Stack Unwinding")]
+    pub no_cache: bool,
 }
 
 #[derive(Args, Clone, Copy, Debug, Default)]
@@ -660,7 +664,7 @@ impl CaptureOptions {
             blocking: args.base.blocking,
             native_all_threads: args.native_all_threads,
             opcodes: args.opcodes,
-            cache_frames: true,
+            cache_frames: !args.python.no_cache,
             locals: false,
             collect_stats,
         }
@@ -685,7 +689,7 @@ impl CaptureOptions {
             blocking: base.blocking,
             native_all_threads,
             opcodes: true,
-            cache_frames: true,
+            cache_frames: !python.no_cache,
             locals,
             collect_stats: false,
         }
@@ -798,6 +802,9 @@ impl CaptureOptions {
         }
         if self.no_gc {
             cmd.arg("--no-gc");
+        }
+        if !self.cache_frames {
+            cmd.arg("--no-cache");
         }
         if self.blocking {
             cmd.arg("--blocking");
@@ -1028,6 +1035,25 @@ mod tests {
     }
 
     #[test]
+    fn append_run_flags_propagates_no_cache() {
+        let capture = CaptureOptions {
+            mode: ProfileMode::Wall,
+            cache_frames: false,
+            ..Default::default()
+        };
+        let mut cmd = std::process::Command::new("chronon");
+
+        capture.append_run_flags(&mut cmd);
+
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(args.iter().any(|arg| arg == "--no-cache"));
+    }
+
+    #[test]
     fn run_cli_accepts_native_tuning_with_native_mode() {
         let cli = Cli::try_parse_from([
             "chronon",
@@ -1069,6 +1095,27 @@ mod tests {
     }
 
     #[test]
+    fn run_cli_accepts_no_cache() {
+        let cli = Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--no-cache"])
+            .expect("run CLI should accept --no-cache");
+
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        let (_, _, config) = args.into_parts();
+
+        assert!(!config.opts.capture.cache_frames);
+        assert!(
+            !config
+                .opts
+                .capture
+                .to_unwinder_config(chronon::ProfilingMode::Wall)
+                .python
+                .cache_frames
+        );
+    }
+
+    #[test]
     fn dump_cli_accepts_native_tuning_with_native_mode() {
         let cli = Cli::try_parse_from([
             "chronon",
@@ -1091,6 +1138,26 @@ mod tests {
         assert_eq!(opts.capture.native_stack_size, Some(131_072));
         assert_eq!(opts.capture.native_max_frames, Some(2_048));
         assert!(opts.capture.native);
+    }
+
+    #[test]
+    fn dump_cli_accepts_no_cache() {
+        let cli = Cli::try_parse_from(["chronon", "dump", "--pid", "1234", "--no-cache"])
+            .expect("dump CLI should accept --no-cache");
+
+        let Commands::Dump(args) = cli.command else {
+            panic!("expected dump command");
+        };
+        let (_, _, _, opts) = args.into_parts();
+
+        assert!(!opts.capture.cache_frames);
+        assert!(
+            !opts
+                .capture
+                .to_unwinder_config(chronon::ProfilingMode::All)
+                .python
+                .cache_frames
+        );
     }
 
     #[test]
