@@ -9,7 +9,6 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
 
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -30,8 +29,8 @@ use crate::cli::merge_bundle::{
     MergeManifestProcess,
 };
 use crate::cli::output::{
-    fatal_with, progress_ui_enabled, symbols, warn_with, with_buffered_stdout, write_status_line,
-    write_summary_line, CliDiagnostic,
+    fatal_with, progress_ui_enabled, symbols, warn_with, with_buffered_stdout,
+    write_profile_summary, write_status_line, CliDiagnostic,
 };
 use crate::cli::{OutputFormat, ReplayArgs, ReplayOutputFormat};
 
@@ -286,7 +285,6 @@ fn run_single(
 
     let frame_table = build_frame_table(&reader);
 
-    let start = Instant::now();
     replay_with_collector(&reader, &frame_table, collector.as_mut(), 0).unwrap_or_else(|e| {
         fatal_with(
             CliDiagnostic::error(
@@ -297,7 +295,7 @@ fn run_single(
         )
     });
 
-    finish_replay_output(collector, output, start);
+    finish_replay_output(collector, output, format);
     Ok(())
 }
 
@@ -694,7 +692,7 @@ fn print_metadata(out: &mut impl Write, input: &str, reader: &ProfileReader) -> 
     )
 }
 
-fn finish_replay_output(collector: Box<dyn Collector>, output: &str, start: Instant) {
+fn finish_replay_output(collector: Box<dyn Collector>, output: &str, format: OutputFormat) {
     let draw_target = if progress_ui_enabled() {
         ProgressDrawTarget::stderr()
     } else {
@@ -719,13 +717,7 @@ fn finish_replay_output(collector: Box<dyn Collector>, output: &str, start: Inst
 
     spinner.finish_and_clear();
 
-    let elapsed = start.elapsed();
-    write_summary_line(format_args!(
-        "{} {} written successfully! ({:.2?})",
-        symbols::BULLET.green(),
-        output.cyan().bold(),
-        elapsed
-    ));
+    write_profile_summary(output, format);
 }
 
 fn run_merged_cli(
@@ -865,7 +857,6 @@ fn run_merged_sources(
         ),
     };
 
-    let start = Instant::now();
     replay_merged_sources(
         &mut sources,
         collector.as_mut(),
@@ -885,7 +876,7 @@ fn run_merged_sources(
         },
     );
 
-    finish_replay_output(collector, output, start);
+    finish_replay_output(collector, output, format);
 }
 
 fn replay_merged_sources(

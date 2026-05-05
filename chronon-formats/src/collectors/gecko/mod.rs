@@ -1384,7 +1384,7 @@ impl Collector for GeckoCollector {
         Ok(())
     }
 
-    fn finish(self: Box<Self>, output: &str) -> std::io::Result<()> {
+    fn finish(self: Box<Self>, _output: &str) -> std::io::Result<()> {
         let mut this = *self;
         if this.threads.is_empty() {
             remove_file_quiet(&this.output_path);
@@ -1412,9 +1412,6 @@ impl Collector for GeckoCollector {
 
         std::fs::rename(&final_path, &this.output_path)?;
         this.cleanup_spool();
-
-        eprintln!("Gecko profile written to {output}");
-        eprintln!("Open in Firefox Profiler: https://profiler.firefox.com/");
 
         Ok(())
     }

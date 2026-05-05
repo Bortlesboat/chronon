@@ -667,7 +667,7 @@ impl Collector for ChrometraceCollector {
         file.flush()
     }
 
-    fn finish(mut self: Box<Self>, output: &str) -> io::Result<()> {
+    fn finish(mut self: Box<Self>, _output: &str) -> io::Result<()> {
         if self.sample_count == 0 {
             remove_file_quiet(&self.output_path);
             return Ok(());
@@ -693,9 +693,6 @@ impl Collector for ChrometraceCollector {
 
         self.trace.writer.write_all(b"]}")?;
         self.trace.writer.flush()?;
-
-        eprintln!("Chrome trace profile written to {output}");
-        eprintln!("Open at: https://ui.perfetto.dev/");
 
         Ok(())
     }

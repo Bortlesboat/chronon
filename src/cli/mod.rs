@@ -558,6 +558,19 @@ impl OutputFormat {
         }
     }
 
+    /// Returns the URL of an interactive viewer for this format, if any.
+    #[must_use]
+    pub fn viewer_url(self) -> Option<&'static str> {
+        match self {
+            OutputFormat::Speedscope => {
+                Some("https://www.speedscope.app/")
+            }
+            OutputFormat::Gecko => Some("https://profiler.firefox.com/"),
+            OutputFormat::Chrometrace => Some("https://ui.perfetto.dev/"),
+            OutputFormat::Flamegraph | OutputFormat::Binary | OutputFormat::Stackcollapse => None,
+        }
+    }
+
     /// Whether this format can be produced by replaying a merged bundle.
     #[must_use]
     pub fn supports_merge(self) -> bool {

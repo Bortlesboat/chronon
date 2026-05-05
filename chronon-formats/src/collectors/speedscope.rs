@@ -601,7 +601,7 @@ impl Collector for SpeedscopeCollector {
         Ok(())
     }
 
-    fn finish(self: Box<Self>, output: &str) -> io::Result<()> {
+    fn finish(self: Box<Self>, _output: &str) -> io::Result<()> {
         let mut this = *self;
         this.flush_pending_runs()?;
 
@@ -627,9 +627,6 @@ impl Collector for SpeedscopeCollector {
 
         std::fs::rename(&final_path, &this.output_path)?;
         this.cleanup_spool();
-
-        eprintln!("Speedscope profile written to {output}");
-        eprintln!("Open at: https://www.speedscope.app/");
 
         Ok(())
     }

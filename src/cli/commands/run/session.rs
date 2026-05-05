@@ -20,9 +20,8 @@ use crate::cli::merge_bundle::{
     ProcessMetadata,
 };
 use crate::cli::output::{
-    current_ui_verbosity, fatal_with, internal_subprocess_profiler_active,
-    output_write_error_diagnostic, pid_program_name, symbols, warn_with, write_status_line,
-    write_summary_line, CliDiagnostic, UiVerbosity,
+    fatal_with, internal_subprocess_profiler_active, output_write_error_diagnostic,
+    pid_program_name, symbols, warn_with, write_profile_summary, write_status_line, CliDiagnostic,
 };
 use crate::cli::stats_output::{
     print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
@@ -135,18 +134,6 @@ fn prepare_fresh_merge_bundle(bundle_dir: &std::path::Path) -> Result<(), CliDia
             .cause(err.to_string())
             .fix("Check the output path and directory permissions, then retry.")
     })
-}
-
-pub(super) fn write_quiet_run_success(output: &str) {
-    if internal_subprocess_profiler_active() || current_ui_verbosity() != UiVerbosity::Quiet {
-        return;
-    }
-
-    write_summary_line(format_args!(
-        "{} Wrote profile to {}",
-        symbols::BULLET.green(),
-        output.cyan().bold()
-    ));
 }
 
 /// Build a collector, run the sampling loop, finalize output, and optionally
@@ -285,7 +272,7 @@ pub(super) fn run_profiling_loop(
     if result.stop_via_control {
         if let Some(ctl) = control_channel.as_mut() {
             match &finalize_result {
-                Ok(()) => ctl.respond_ok(ControlCommand::Stop, None),
+                Ok(_) => ctl.respond_ok(ControlCommand::Stop, None),
                 Err(err) => {
                     let err_message = err.to_string();
                     ctl.respond_err(ControlCommand::Stop, &err_message);
@@ -293,23 +280,33 @@ pub(super) fn run_profiling_loop(
             }
         }
     }
-    finalize_result?;
+    let wrote_profile = finalize_result?;
 
     if session.config.show_stats {
         print_stats(unwinder, &result, sample_count, elapsed_secs);
+    }
+
+    // In merge mode the per-process output here is just a binary spool;
+    // the user-facing summary comes from the replay step that produces the
+    // merged file (finish_replay_output → write_profile_summary).
+    if wrote_profile && merge_root_bundle_dir.is_none() {
+        write_profile_summary(&collector_output, session.config.format);
     }
 
     Ok(())
 }
 
 /// Print summary and write the collected profile to disk.
+///
+/// Returns `true` if a profile file was written, `false` if `sample_count`
+/// was zero (collector skips the write in that case).
 fn finalize_output(
     collector: Box<dyn Collector>,
     loop_result: &SampleLoopResult,
     elapsed_secs: f64,
     output: &str,
     show_stats: bool,
-) -> Result<(), CliDiagnostic> {
+) -> Result<bool, CliDiagnostic> {
     let sample_count = collector.sample_count();
     let internal_subprocess = internal_subprocess_profiler_active();
     if !internal_subprocess {
@@ -344,7 +341,7 @@ fn finalize_output(
         collector
             .finish(output)
             .map_err(|err| output_write_error_diagnostic(output, &err))?;
-        return Ok(());
+        return Ok(false);
     }
 
     if !internal_subprocess {
@@ -359,15 +356,7 @@ fn finalize_output(
         .finish(output)
         .map_err(|err| output_write_error_diagnostic(output, &err))?;
 
-    if !internal_subprocess {
-        write_status_line(format_args!(
-            "{} {} written successfully!",
-            symbols::BULLET.green(),
-            output.cyan().bold()
-        ));
-    }
-
-    Ok(())
+    Ok(true)
 }
 
 fn write_process_bundle_metadata_if_needed(

@@ -28,7 +28,7 @@ use super::config::{
 #[cfg(feature = "native")]
 use super::lifecycle::check_early_exit;
 use super::lifecycle::{ensure_exception_detection_supported, kill_child, shutdown_profiled_child};
-use super::session::{run_profiling_session, write_quiet_run_success, ProfilingSession};
+use super::session::{run_profiling_session, ProfilingSession};
 use super::startup;
 use super::RunConfig;
 
@@ -109,7 +109,6 @@ pub(super) fn run_spawn(
     if let Err(err) = result {
         fatal_with(err);
     }
-    write_quiet_run_success(&config.output);
 }
 
 fn bootstrap_spawn_target(

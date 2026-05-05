@@ -696,11 +696,11 @@ target()
         let stdout = String::from_utf8_lossy(&replay_output.stdout);
         let stderr = String::from_utf8_lossy(&replay_output.stderr);
         assert!(
-            !stdout.contains("Replaying") && !stdout.contains("written successfully"),
+            !stdout.contains("Replaying") && !stdout.contains("Wrote profile to"),
             "merged replay status should not be written to stdout.\nstdout: {stdout}\nstderr: {stderr}"
         );
         assert!(
-            stderr.contains("Replaying") && stderr.contains("written successfully"),
+            stderr.contains("Replaying") && stderr.contains("Wrote profile to"),
             "merged replay status should be written to stderr.\nstderr: {stderr}"
         );
         assert!(read_json_file(&output_path.to_string_lossy())["threads"].is_array());

@@ -363,6 +363,23 @@ pub fn write_summary_line(args: fmt::Arguments<'_>) {
     write_ui_message(UiEventKind::Summary, UiScope::Root, true, args);
 }
 
+/// Emit the canonical "wrote a profile" summary. Summary-level so it survives
+/// `--quiet`; suppressed in subprocess profilers whose parent will print its
+/// own merged result.
+pub fn write_profile_summary(output: &str, format: super::OutputFormat) {
+    if internal_subprocess_profiler_active() {
+        return;
+    }
+    write_summary_line(format_args!(
+        "{} Wrote profile to {}",
+        symbols::BULLET.green(),
+        output.cyan().bold()
+    ));
+    if let Some(url) = format.viewer_url() {
+        write_summary_line(format_args!("  Open at: {}", url.cyan()));
+    }
+}
+
 pub fn fatal_with(message: CliDiagnostic) -> ! {
     emit_diagnostic(&message);
     process::exit(1);
