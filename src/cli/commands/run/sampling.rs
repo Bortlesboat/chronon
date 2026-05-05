@@ -348,11 +348,10 @@ pub(super) fn sample_loop(
     let mut stop_via_control = false;
     let interactive = std::io::stderr().is_terminal() && progress_ui_enabled();
     let mut process_watch = ProcessWatch::new(unwinder.pid(), unwinder.allows_exec_transitions());
-    // Keep a fixed cadence so sleep overshoot does not permanently lower the achieved rate.
-    let mut next_sample_deadline = ctx
-        .timing
-        .sample_interval
-        .and_then(|interval| ctx.timing.start_time.checked_add(interval));
+    // First deadline = start_time (not start_time + interval) so the first
+    // sample fires immediately; sub-interval workloads would otherwise finish
+    // before any sample is taken.
+    let mut next_sample_deadline = ctx.timing.sample_interval.map(|_| ctx.timing.start_time);
 
     loop {
         if let Some(max_dur) = ctx.timing.end_duration {
