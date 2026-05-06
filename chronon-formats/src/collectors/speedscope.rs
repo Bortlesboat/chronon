@@ -40,6 +40,11 @@ struct ProfileData {
     last_hash: u64,
     pending_weight_us: u64,
     end_value_us: u64,
+    // Wall-clock of the last accepted sample. Each sample's weight is the
+    // delta from the previous one so endValue tracks real time even when the
+    // unwinder drops ticks (e.g. a Python thread parked in GIL-released native
+    // code with no Python frames).
+    last_timestamp_us: Option<u64>,
 }
 
 impl ProfileData {
@@ -58,11 +63,26 @@ impl ProfileData {
             last_hash: 0,
             pending_weight_us: 0,
             end_value_us: 0,
+            last_timestamp_us: None,
         })
     }
 
     #[inline]
-    fn push_sample(&mut self, frames: &[u32], stack_hash: u64, weight_us: u64) -> io::Result<()> {
+    fn push_sample(
+        &mut self,
+        timestamp_us: u64,
+        default_weight_us: u64,
+        frames: &[u32],
+        stack_hash: u64,
+    ) -> io::Result<()> {
+        // First sample on this thread uses the configured interval, not the
+        // gap from t=0, so a late first sample doesn't gift a runaway weight
+        // to whichever stack won the race.
+        let weight_us = match self.last_timestamp_us {
+            Some(prev) => timestamp_us.saturating_sub(prev),
+            None => default_weight_us,
+        };
+        self.last_timestamp_us = Some(timestamp_us);
         self.end_value_us = self.end_value_us.saturating_add(weight_us);
 
         // Fast-path fingerprint: most of the time a different hash means a different stack,
@@ -539,7 +559,7 @@ impl Collector for SpeedscopeCollector {
         &mut self,
         process_id: i32,
         thread_id: u64,
-        _timestamp_us: u64,
+        timestamp_us: u64,
         frame_list: &FrameList,
         _status: chronon_unwind::python::stack::ThreadStatus,
     ) -> io::Result<()> {
@@ -569,7 +589,7 @@ impl Collector for SpeedscopeCollector {
             process_id,
             thread_id,
         )?;
-        profile.push_sample(sample_buf, stack_hash, sample_interval_us)?;
+        profile.push_sample(timestamp_us, sample_interval_us, sample_buf, stack_hash)?;
 
         self.sample_count += 1;
         Ok(())
