@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 chronon-unwind = { path = "../chronon-unwind" }
 bitflags = "2.4"
+hashbrown = "0.15"
 inferno = "0.12"
 itoa = "1.0"
 memchr = "2.7"

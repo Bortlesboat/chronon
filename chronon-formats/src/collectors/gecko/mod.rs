@@ -18,8 +18,8 @@ use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::utils::{
     process_thread_key, read_and_validate_magic, read_i32, read_u64, read_u64_opt,
-    remove_file_quiet, sidecar_path, stream_file, thread_id_from_key, write_escaped_json,
-    FNV_OFFSET_BASIS, FNV_PRIME,
+    remove_file_quiet, sidecar_path, stream_file, thread_id_from_key, unknown_pc_name,
+    write_escaped_json, FNV_OFFSET_BASIS, FNV_PRIME,
 };
 use super::{Collector, OpcodeLabels, ReplaySampleInfo};
 
@@ -899,7 +899,7 @@ impl GeckoCollector {
                 address,
             )
         } else {
-            let name = format!("<0x{:x}>", frame.pc);
+            let name = unknown_pc_name(frame.pc);
             let name_idx = self.strings.intern_str(&name);
             let file_idx = self.strings.intern_str("<unknown>");
             (name_idx, file_idx, file_idx, None, None, None, None, -1)

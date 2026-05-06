@@ -12,7 +12,10 @@ use chronon_unwind::native::NativeFrame;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
-use super::utils::{process_thread_key, remove_file_quiet, write_escaped_json, FrameKey};
+use super::utils::{
+    intern_frame, process_thread_key, remove_file_quiet, unknown_pc_name, write_escaped_json,
+    FrameKeyRef, FrameKeyTable, StringHashCache,
+};
 use super::{Collector, OpcodeLabels, DEFAULT_SAMPLE_INTERVAL_US};
 
 const OUTPUT_BUF_CAPACITY: usize = 256 * 1024;
@@ -38,7 +41,8 @@ struct FrameMeta {
 }
 
 struct FrameInterner {
-    cache: FxHashMap<FrameKey, u32>,
+    cache: FrameKeyTable,
+    string_hashes: StringHashCache,
     frames: Vec<FrameMeta>,
     has_gil_frame_idx: Option<u32>,
     waiting_gil_frame_idx: Option<u32>,
@@ -50,7 +54,8 @@ struct FrameInterner {
 impl FrameInterner {
     fn new() -> Self {
         Self {
-            cache: FxHashMap::default(),
+            cache: FrameKeyTable::new(),
+            string_hashes: StringHashCache::default(),
             frames: Vec::with_capacity(256),
             has_gil_frame_idx: None,
             waiting_gil_frame_idx: None,
@@ -61,90 +66,71 @@ impl FrameInterner {
 
     #[inline]
     fn get_or_create_python_frame(&mut self, frame: &FrameInfo) -> u32 {
-        let key = FrameKey::Python {
-            func: Rc::clone(&frame.func_name),
-            file: Rc::clone(&frame.file_name),
-            line: frame.location.lineno,
-            col: frame.location.column,
-        };
-
-        if let Some(&idx) = self.cache.get(&key) {
-            return idx;
-        }
-
-        let idx = u32::try_from(self.frames.len()).expect("frame interner overflow");
-        self.frames.push(FrameMeta {
-            name: frame.func_name.clone(),
-            file: Some(frame.file_name.clone()),
-            module: None,
-            // Python frames in chrometrace emit the full file path regardless
-            // of --full-filenames; offset 0 makes the writer's slice a no-op.
-            file_basename_start: 0,
-            module_basename_start: 0,
-            line: Some(frame.location.lineno),
-            col: (frame.location.column >= 0).then_some(frame.location.column),
-            offset: None,
-            kind: FrameKind::Python,
-        });
-        self.cache.insert(key, idx);
-        idx
+        let frames = &mut self.frames;
+        intern_frame(
+            &mut self.cache,
+            &mut self.string_hashes,
+            &FrameKeyRef::from_python(frame),
+            || {
+                let idx = u32::try_from(frames.len()).expect("frame interner overflow");
+                frames.push(FrameMeta {
+                    name: frame.func_name.clone(),
+                    file: Some(frame.file_name.clone()),
+                    module: None,
+                    // Python frames in chrometrace emit the full file path regardless
+                    // of --full-filenames; offset 0 makes the writer's slice a no-op.
+                    file_basename_start: 0,
+                    module_basename_start: 0,
+                    line: Some(frame.location.lineno),
+                    col: (frame.location.column >= 0).then_some(frame.location.column),
+                    offset: None,
+                    kind: FrameKind::Python,
+                });
+                idx
+            },
+        )
     }
 
     #[inline]
     fn get_or_create_native_frame(&mut self, frame: &NativeFrame) -> u32 {
-        if let Some(ref sym) = frame.symbol {
-            let key = FrameKey::NativeSymbol {
-                name: Rc::clone(&sym.name),
-                module: Rc::clone(&sym.module),
-                file: sym.file.as_ref().map(Rc::clone),
-                line: sym.line.map_or(-1, |line| line as i32),
-                col: sym.column.map_or(-1, |col| col as i32),
+        let frames = &mut self.frames;
+        let key = FrameKeyRef::from_native_frame(frame);
+        intern_frame(&mut self.cache, &mut self.string_hashes, &key, || {
+            let idx = u32::try_from(frames.len()).expect("frame interner overflow");
+            let meta = match frame.symbol.as_ref() {
+                Some(sym) => {
+                    let module = sym.module.clone();
+                    let (file, file_basename_start) = match sym.file.as_ref() {
+                        Some(file) => (Some(file.clone()), sym.file_basename_start),
+                        None => (Some(Rc::clone(&module)), sym.module_basename_start),
+                    };
+                    FrameMeta {
+                        name: sym.name.clone(),
+                        file,
+                        module: Some(module),
+                        file_basename_start,
+                        module_basename_start: sym.module_basename_start,
+                        line: sym.line.map(|line| line as i32),
+                        col: sym.column.map(|col| col as i32),
+                        offset: Some(sym.offset),
+                        kind: FrameKind::Native,
+                    }
+                }
+                None => FrameMeta {
+                    name: Rc::from(unknown_pc_name(frame.pc)),
+                    file: None,
+                    module: None,
+                    file_basename_start: 0,
+                    module_basename_start: 0,
+                    line: None,
+                    col: None,
+                    offset: None,
+                    kind: FrameKind::Native,
+                },
             };
-            if let Some(&idx) = self.cache.get(&key) {
-                return idx;
-            }
-
-            let idx = u32::try_from(self.frames.len()).expect("frame interner overflow");
-            let module = sym.module.clone();
-            let (file, file_basename_start) = if let Some(ref file) = sym.file {
-                (Some(file.clone()), sym.file_basename_start)
-            } else {
-                (Some(Rc::clone(&module)), sym.module_basename_start)
-            };
-            self.frames.push(FrameMeta {
-                name: sym.name.clone(),
-                file,
-                module: Some(module),
-                file_basename_start,
-                module_basename_start: sym.module_basename_start,
-                line: sym.line.map(|line| line as i32),
-                col: sym.column.map(|col| col as i32),
-                offset: Some(sym.offset),
-                kind: FrameKind::Native,
-            });
-            self.cache.insert(key, idx);
+            frames.push(meta);
             idx
-        } else {
-            let key = FrameKey::NativeAddress { pc: frame.pc };
-            if let Some(&idx) = self.cache.get(&key) {
-                return idx;
-            }
-
-            let idx = u32::try_from(self.frames.len()).expect("frame interner overflow");
-            self.frames.push(FrameMeta {
-                name: Rc::from(format!("<0x{:x}>", frame.pc)),
-                file: None,
-                module: None,
-                file_basename_start: 0,
-                module_basename_start: 0,
-                line: None,
-                col: None,
-                offset: None,
-                kind: FrameKind::Native,
-            });
-            self.cache.insert(key, idx);
-            idx
-        }
+        })
     }
 
     fn get_or_create_gil_state_frame(&mut self, has_gil: bool) -> u32 {

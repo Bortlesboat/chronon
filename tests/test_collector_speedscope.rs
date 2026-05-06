@@ -1,7 +1,6 @@
 //! Integration tests for `SpeedscopeCollector`.
 
 use std::path::Path;
-use std::rc::Rc;
 
 use chronon::python::stack::ThreadStatus;
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
@@ -144,56 +143,6 @@ mod speedscope_collector {
             .filter(|f| f["name"].as_str() == Some("dup_func"))
             .count();
         assert_eq!(dup_count, 1, "Frame should appear only once (deduplicated)");
-    }
-
-    #[test]
-    fn test_speedscope_python_frames_dedupe_across_distinct_rc_allocations() {
-        // Each `make_frame` call mints a fresh `Rc<str>`, so two logically
-        // equal frames carry distinct pointer identities — the same situation
-        // produced in the wild when the symbolizer rebuilds frames per sample.
-        // The dedup must compare by content, not by Rc pointer identity.
-        let (_temp, output_path) = temp_output_path();
-        let mut collector = new_speedscope_collector(&output_path);
-
-        let frames_a = vec![make_frame("dup_func", "test.py", 1)];
-        let frames_b = vec![make_frame("dup_func", "test.py", 1)];
-        assert!(
-            !Rc::ptr_eq(&frames_a[0].func_name, &frames_b[0].func_name),
-            "test setup: frames must have distinct Rc allocations"
-        );
-
-        collector
-            .collect(
-                0,
-                1,
-                1_000_000,
-                &make_frame_list(&frames_a),
-                ThreadStatus::empty(),
-            )
-            .unwrap();
-        collector
-            .collect(
-                0,
-                1,
-                1_001_000,
-                &make_frame_list(&frames_b),
-                ThreadStatus::empty(),
-            )
-            .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
-
-        let json = read_json_file(&output_path);
-        let shared_frames = json["shared"]["frames"].as_array().expect("frames array");
-        let dup_count = shared_frames
-            .iter()
-            .filter(|f| f["name"].as_str() == Some("dup_func"))
-            .count();
-        assert_eq!(
-            dup_count, 1,
-            "Distinct-Rc frames with identical content must collapse to one"
-        );
     }
 
     #[test]

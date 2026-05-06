@@ -1,10 +1,10 @@
 //! Binary collector for Chronon's binary sample format (`.chronon` or `.bin`).
 
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::BufWriter;
 
 use super::binary_format::{ProfileFramePosition, ProfileWriter, StatusFlags, WriteOptions};
+use super::utils::write_unknown_pc_name;
 use chronon_unwind::types::{FrameList, FrameRef};
 
 use super::Collector;
@@ -111,7 +111,7 @@ impl BinaryCollector {
                         )
                     } else {
                         self.unknown_pc_scratch.clear();
-                        let _ = write!(self.unknown_pc_scratch, "<0x{:x}>", nf.pc);
+                        let _ = write_unknown_pc_name(&mut self.unknown_pc_scratch, nf.pc);
                         self.writer.intern_native_frame_with_position(
                             "<unknown>",
                             &self.unknown_pc_scratch,

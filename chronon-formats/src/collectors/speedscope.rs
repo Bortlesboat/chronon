@@ -11,9 +11,9 @@ use chronon_unwind::native::NativeFrame;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::utils::{
-    insert_process_name, process_thread_key, read_and_validate_magic, read_u32, read_u64_opt,
-    remove_file_quiet, sidecar_path, stream_file, write_escaped_json, FrameKey, FNV_OFFSET_BASIS,
-    FNV_PRIME,
+    insert_process_name, intern_frame, process_thread_key, read_and_validate_magic, read_u32,
+    read_u64_opt, remove_file_quiet, sidecar_path, stream_file, unknown_pc_name,
+    write_escaped_json, FrameKeyRef, FrameKeyTable, StringHashCache, FNV_OFFSET_BASIS, FNV_PRIME,
 };
 use super::{Collector, OpcodeLabels, DEFAULT_SAMPLE_INTERVAL_US};
 const THREAD_SPOOL_MAGIC: &[u8] = b"CHSSTSPL2";
@@ -133,7 +133,8 @@ pub struct SpeedscopeCollector {
     spool_dir: PathBuf,
 
     frames: Vec<SpeedscopeFrame>,
-    frame_cache: FxHashMap<FrameKey, u32>,
+    frame_cache: FrameKeyTable,
+    string_hashes: StringHashCache,
     profiles: FxHashMap<u128, ProfileData>,
 
     sample_interval_us: u64,
@@ -175,7 +176,8 @@ impl SpeedscopeCollector {
             output_path,
             spool_dir,
             frames: Vec::with_capacity(256),
-            frame_cache: FxHashMap::default(),
+            frame_cache: FrameKeyTable::new(),
+            string_hashes: StringHashCache::default(),
             profiles: FxHashMap::default(),
             sample_interval_us: if sample_interval_us == 0 {
                 DEFAULT_SAMPLE_INTERVAL_US
@@ -246,114 +248,73 @@ impl SpeedscopeCollector {
         let _ = std::fs::remove_dir_all(&self.spool_dir);
     }
 
-    /// Get or create a frame index for a Python frame.
     #[inline]
     fn get_or_create_python_frame(&mut self, frame: &FrameInfo) -> u32 {
-        let key = FrameKey::Python {
-            func: Rc::clone(&frame.func_name),
-            file: Rc::clone(&frame.file_name),
-            line: frame.location.lineno,
-            col: frame.location.column,
-        };
-
-        if let Some(&idx) = self.frame_cache.get(&key) {
-            return idx;
-        }
-
-        // Frame count fits in u32
-        let idx = self.frames.len() as u32;
-
-        let (file, file_basename_start) = if frame.is_synthetic() {
-            (None, 0)
-        } else {
-            (Some(frame.file_name.clone()), frame.basename_start)
-        };
-
-        self.frames.push(SpeedscopeFrame {
-            name: frame.func_name.clone(),
-            file,
-            module: None,
-            file_basename_start,
-            module_basename_start: 0,
-            line: Some(frame.location.lineno),
-            col: if frame.location.column >= 0 {
-                Some(frame.location.column)
-            } else {
-                None
+        let frames = &mut self.frames;
+        intern_frame(
+            &mut self.frame_cache,
+            &mut self.string_hashes,
+            &FrameKeyRef::from_python(frame),
+            || {
+                let idx = frames.len() as u32;
+                let (file, file_basename_start) = if frame.is_synthetic() {
+                    (None, 0)
+                } else {
+                    (Some(frame.file_name.clone()), frame.basename_start)
+                };
+                frames.push(SpeedscopeFrame {
+                    name: frame.func_name.clone(),
+                    file,
+                    module: None,
+                    file_basename_start,
+                    module_basename_start: 0,
+                    line: Some(frame.location.lineno),
+                    col: (frame.location.column >= 0).then_some(frame.location.column),
+                    offset: None,
+                });
+                idx
             },
-            offset: None,
-        });
-
-        self.frame_cache.insert(key, idx);
-        idx
+        )
     }
 
-    /// Get or create a frame index for a native frame.
     #[inline]
     fn get_or_create_native_frame(&mut self, frame: &NativeFrame) -> u32 {
-        if let Some(ref sym) = frame.symbol {
-            let key = FrameKey::NativeSymbol {
-                name: Rc::clone(&sym.name),
-                module: Rc::clone(&sym.module),
-                file: sym.file.as_ref().map(Rc::clone),
-                // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX
-                line: sym.line.map_or(-1, |l| l as i32),
-                col: sym.column.map_or(-1, |c| c as i32),
+        let frames = &mut self.frames;
+        let key = FrameKeyRef::from_native_frame(frame);
+        intern_frame(&mut self.frame_cache, &mut self.string_hashes, &key, || {
+            let idx = frames.len() as u32;
+            let speedscope_frame = match frame.symbol.as_ref() {
+                Some(sym) => {
+                    let module = sym.module.clone();
+                    let (file, file_basename_start) = match sym.file.as_ref() {
+                        Some(file) => (file.clone(), sym.file_basename_start),
+                        None => (Rc::clone(&module), sym.module_basename_start),
+                    };
+                    SpeedscopeFrame {
+                        name: sym.name.clone(),
+                        file: Some(file),
+                        module: Some(module),
+                        file_basename_start,
+                        module_basename_start: sym.module_basename_start,
+                        line: sym.line.map(|l| l as i32),
+                        col: sym.column.map(|c| c as i32),
+                        offset: Some(sym.offset),
+                    }
+                }
+                None => SpeedscopeFrame {
+                    name: Rc::from(unknown_pc_name(frame.pc).as_str()),
+                    file: None,
+                    module: None,
+                    file_basename_start: 0,
+                    module_basename_start: 0,
+                    line: None,
+                    col: None,
+                    offset: None,
+                },
             };
-
-            if let Some(&idx) = self.frame_cache.get(&key) {
-                return idx;
-            }
-
-            // Frame count fits in u32
-            let idx = self.frames.len() as u32;
-
-            let module = sym.module.clone();
-            let (file, file_basename_start) = if let Some(ref file) = sym.file {
-                (file.clone(), sym.file_basename_start)
-            } else {
-                (Rc::clone(&module), sym.module_basename_start)
-            };
-
-            self.frames.push(SpeedscopeFrame {
-                name: sym.name.clone(),
-                file: Some(file),
-                module: Some(module),
-                file_basename_start,
-                module_basename_start: sym.module_basename_start,
-                // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX
-                line: sym.line.map(|l| l as i32),
-                col: sym.column.map(|c| c as i32),
-                offset: Some(sym.offset),
-            });
-
-            self.frame_cache.insert(key, idx);
+            frames.push(speedscope_frame);
             idx
-        } else {
-            let key = FrameKey::NativeAddress { pc: frame.pc };
-
-            if let Some(&idx) = self.frame_cache.get(&key) {
-                return idx;
-            }
-
-            // Frame count fits in u32
-            let idx = self.frames.len() as u32;
-            let name = format!("<0x{:x}>", frame.pc);
-
-            self.frames.push(SpeedscopeFrame {
-                name: Rc::from(name.as_str()),
-                file: None,
-                module: None,
-                file_basename_start: 0,
-                module_basename_start: 0,
-                line: None,
-                col: None,
-                offset: None,
-            });
-
-            self.frame_cache.insert(key, idx);
-            idx
-        }
+        })
     }
 
     /// Process frames into the sample buffer.

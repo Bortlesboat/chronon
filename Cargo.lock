@@ -315,6 +315,7 @@ version = "0.3.1"
 dependencies = [
  "bitflags",
  "chronon-unwind",
+ "hashbrown 0.15.5",
  "inferno",
  "itoa",
  "memchr",
