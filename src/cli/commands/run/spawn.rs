@@ -23,7 +23,7 @@ use crate::cli::unwinder::{InitializedAnyUnwinder, UninitUnwinder};
 
 use super::config::{
     classify_executable, create_unwinder_config, ensure_native_only_mode_valid, get_profiling_mode,
-    resolve_executable, should_use_traced_spawn_startup,
+    resolve_executable, SpawnStartup,
 };
 #[cfg(feature = "native")]
 use super::lifecycle::check_early_exit;
@@ -37,7 +37,7 @@ struct SpawnRequest {
     args: Vec<String>,
     launch_kind: ExecutableKind,
     direct_binary_launch: bool,
-    use_traced_startup: bool,
+    startup: SpawnStartup,
 }
 
 impl SpawnRequest {
@@ -48,21 +48,21 @@ impl SpawnRequest {
         );
         let executable = command[0].clone();
         let args = command[1..].to_vec();
-        let launch_kind = if config.opts.capture.native_only {
+        let direct_binary_launch = args.is_empty();
+        let startup = SpawnStartup::from_config(config);
+        let launch_kind = if matches!(startup, SpawnStartup::Direct) {
             ExecutableKind::Unknown
         } else {
             resolve_executable(&executable)
                 .map_or(ExecutableKind::Unknown, |path| classify_executable(&path))
         };
-        let direct_binary_launch = args.is_empty();
-        let use_traced_startup = should_use_traced_spawn_startup(&config.opts);
 
         Self {
             executable,
             args,
             launch_kind,
             direct_binary_launch,
-            use_traced_startup,
+            startup,
         }
     }
 
@@ -143,7 +143,7 @@ fn bootstrap_spawn_target(
         .stderr(Stdio::inherit());
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if request.use_traced_startup {
+    if matches!(request.startup, SpawnStartup::TraceExec) {
         chronon_suspend::spawn_tracing::prepare_command_for_traced_startup(&mut cmd);
     }
 
@@ -179,7 +179,7 @@ fn bootstrap_spawn_target(
         "spawn profiling mode resolved"
     );
 
-    let uninit_unwinder = if config.opts.capture.native_only {
+    let uninit_unwinder = if matches!(request.startup, SpawnStartup::Direct) {
         #[cfg(feature = "native")]
         {
             std::thread::sleep(Duration::from_millis(50));
@@ -226,7 +226,7 @@ fn bootstrap_spawn_target(
             unwinder_config,
             startup_timeout,
         );
-        let startup_result = if request.use_traced_startup {
+        let startup_result = if matches!(request.startup, SpawnStartup::TraceExec) {
             tracing::debug!(
                 target: "chronon::startup::spawn",
                 pid,

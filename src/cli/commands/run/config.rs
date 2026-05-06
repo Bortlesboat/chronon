@@ -8,7 +8,7 @@ use std::time::Duration;
 use chronon_process::startup::ExecutableKind;
 
 use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
-use crate::cli::{CaptureOptions, OutputFormat};
+use crate::cli::{CaptureOptions, OutputFormat, StartupMethod};
 
 /// Options for run command.
 #[derive(Default)]
@@ -84,6 +84,30 @@ impl BundleConfig {
     }
 }
 
+/// Resolution of `--startup-method` and `--native-only` into the actual
+/// spawn-startup behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpawnStartup {
+    /// Wait via ptrace through exec, then attach a Python-aware unwinder.
+    TraceExec,
+    /// Wait via polling for Python readiness, then attach a Python-aware unwinder.
+    Poll,
+    /// Don't wait — attach a native-only unwinder by pid.
+    Direct,
+}
+
+impl SpawnStartup {
+    pub(super) fn from_config(config: &RunConfig) -> Self {
+        if config.opts.capture.native_only {
+            return Self::Direct;
+        }
+        match config.startup_method {
+            StartupMethod::TraceExec => Self::TraceExec,
+            StartupMethod::Poll => Self::Poll,
+        }
+    }
+}
+
 /// Full configuration for a profiling run, combining output settings with runtime options.
 pub struct RunConfig {
     /// Output file path (e.g. `profile.json`).
@@ -111,6 +135,8 @@ pub struct RunConfig {
     /// Bundle participation: present for root `--merge` runs and child subprocess
     /// profilers, absent for plain runs.
     pub bundle: Option<BundleConfig>,
+    /// User-selected startup-probe technique; resolved into [`SpawnStartup`].
+    pub startup_method: StartupMethod,
 }
 
 /// Nanoseconds per second for rate calculations.
@@ -208,14 +234,6 @@ pub(super) fn resolve_executable(name: &str) -> Option<std::path::PathBuf> {
     std::env::split_paths(&path_var)
         .map(|dir| dir.join(name))
         .find(|path| path.is_file())
-}
-
-/// Decide whether to use ptrace-based startup tracing for a spawned target.
-///
-/// Traced startup is used for every spawned run except `--native-only`, which
-/// skips Python probing entirely.
-pub(super) fn should_use_traced_spawn_startup(opts: &RunOptions) -> bool {
-    opts.capture.should_use_traced_spawn_startup()
 }
 
 /// Validate that `--native-only` is not combined with a Python-only profiling mode.
@@ -332,7 +350,7 @@ pub(super) fn format_rate(rate: u64) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{high_overhead_warning, parse_rate, should_use_traced_spawn_startup, RunOptions};
+    use super::{high_overhead_warning, parse_rate, RunOptions};
 
     fn run_options() -> RunOptions {
         RunOptions::default()
@@ -361,26 +379,6 @@ mod tests {
             super::calculate_sample_interval(1_000_000_001),
             Some(Duration::from_nanos(1))
         );
-    }
-
-    #[test]
-    fn traced_spawn_startup_is_enabled_by_default() {
-        let opts = run_options();
-        assert!(should_use_traced_spawn_startup(&opts));
-    }
-
-    #[test]
-    fn traced_spawn_startup_remains_enabled_for_native_mode() {
-        let mut opts = run_options();
-        opts.capture.native = true;
-        assert!(should_use_traced_spawn_startup(&opts));
-    }
-
-    #[test]
-    fn traced_spawn_startup_is_disabled_for_native_only() {
-        let mut opts = run_options();
-        opts.capture.native_only = true;
-        assert!(!should_use_traced_spawn_startup(&opts));
     }
 
     #[test]

@@ -278,11 +278,26 @@ pub(crate) struct RunArgs {
     #[arg(long, default_value_t = chronon::children::DEFAULT_POLL_INTERVAL_MS, help_heading = "Advanced", value_name = "MS")]
     poll_interval: u64,
 
-    /// Startup probe timeout in milliseconds after initial traced attach.
+    /// Startup probe timeout in milliseconds.
     #[arg(long, default_value_t = commands::run::DEFAULT_STARTUP_TIMEOUT_MS,
           value_parser = clap::value_parser!(u64).range(1..),
           help_heading = "Advanced", value_name = "MS")]
     startup_timeout: u64,
+
+    /// How to wait for the spawned target to become ready for profiling
+    #[arg(long, value_enum, default_value_t = StartupMethod::TraceExec, help_heading = "Advanced", value_name = "METHOD")]
+    startup_method: StartupMethod,
+}
+
+/// User-facing startup-probe technique for spawned targets.
+///
+/// `--native-only` overrides this and skips startup probing entirely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum StartupMethod {
+    /// Trace exec transitions to attach at the earliest Python-ready point.
+    TraceExec,
+    /// Poll the target for Python readiness without intercepting exec.
+    Poll,
 }
 
 #[derive(Args)]
@@ -769,11 +784,6 @@ impl CaptureOptions {
         }
     }
 
-    #[must_use]
-    pub(crate) fn should_use_traced_spawn_startup(self) -> bool {
-        !self.native_only
-    }
-
     pub(crate) fn validate_native_only(self) -> Result<(), String> {
         if self.native_only && self.mode.requires_python() {
             return Err(format!(
@@ -907,6 +917,7 @@ impl RunArgs {
             },
             startup_timeout_ms: self.startup_timeout,
             bundle,
+            startup_method: self.startup_method,
         };
         (self.pid, self.command, config)
     }
@@ -955,7 +966,7 @@ mod tests {
     use chronon::ThreadSelection;
     use clap::{error::ErrorKind, Parser};
 
-    use super::{CaptureOptions, Cli, Commands, ProfileMode};
+    use super::{CaptureOptions, Cli, Commands, ProfileMode, StartupMethod};
 
     #[test]
     fn native_only_marks_native_unwinding_enabled() {
@@ -1113,6 +1124,20 @@ mod tests {
                 .python
                 .cache_frames
         );
+    }
+
+    #[test]
+    fn run_cli_accepts_poll_startup_method() {
+        let cli =
+            Cli::try_parse_from(["chronon", "run", "--startup-method", "poll", "--", "python"])
+                .expect("run CLI should accept --startup-method poll");
+
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        let (_, _, config) = args.into_parts();
+
+        assert_eq!(config.startup_method, StartupMethod::Poll);
     }
 
     #[test]
