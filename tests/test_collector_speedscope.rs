@@ -1,6 +1,7 @@
 //! Integration tests for `SpeedscopeCollector`.
 
 use std::path::Path;
+use std::rc::Rc;
 
 use chronon::python::stack::ThreadStatus;
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
@@ -143,6 +144,56 @@ mod speedscope_collector {
             .filter(|f| f["name"].as_str() == Some("dup_func"))
             .count();
         assert_eq!(dup_count, 1, "Frame should appear only once (deduplicated)");
+    }
+
+    #[test]
+    fn test_speedscope_python_frames_dedupe_across_distinct_rc_allocations() {
+        // Each `make_frame` call mints a fresh `Rc<str>`, so two logically
+        // equal frames carry distinct pointer identities — the same situation
+        // produced in the wild when the symbolizer rebuilds frames per sample.
+        // The dedup must compare by content, not by Rc pointer identity.
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+
+        let frames_a = vec![make_frame("dup_func", "test.py", 1)];
+        let frames_b = vec![make_frame("dup_func", "test.py", 1)];
+        assert!(
+            !Rc::ptr_eq(&frames_a[0].func_name, &frames_b[0].func_name),
+            "test setup: frames must have distinct Rc allocations"
+        );
+
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames_a),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        collector
+            .collect(
+                0,
+                1,
+                1_001_000,
+                &make_frame_list(&frames_b),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        let json = read_json_file(&output_path);
+        let shared_frames = json["shared"]["frames"].as_array().expect("frames array");
+        let dup_count = shared_frames
+            .iter()
+            .filter(|f| f["name"].as_str() == Some("dup_func"))
+            .count();
+        assert_eq!(
+            dup_count, 1,
+            "Distinct-Rc frames with identical content must collapse to one"
+        );
     }
 
     #[test]
@@ -518,6 +569,68 @@ mod speedscope_collector {
         assert_eq!(frame["col"].as_i64(), Some(7));
         assert_eq!(frame["module"].as_str(), Some("libnative.so"));
         assert_eq!(frame["offset"].as_u64(), Some(0x123));
+    }
+
+    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn test_speedscope_native_frames_collapse_distinct_pcs_and_rcs() {
+        // Regression: previously the dedup key included `sym.offset` and used
+        // `Rc` pointer identity, so two samples landing on different return
+        // addresses inside the same function (or with separately-allocated
+        // name/module Rcs) showed up as parallel sibling frames in the flame
+        // graph instead of merging into one node.
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+
+        let make = |pc: u64, offset: u64| {
+            HybridStack::with_frames(vec![make_hybrid_native_frame_with_details(
+                NativeFrameDetails {
+                    name: "dgemm_otcopy_ZEN",
+                    module: "/usr/lib/libopenblas.so",
+                    file: None,
+                    line: None,
+                    column: None,
+                    function_start_line: None,
+                    function_start_column: None,
+                    offset,
+                    pc,
+                },
+            )])
+        };
+
+        for (i, (pc, offset)) in [
+            (0x1000_0000, 0x100),
+            (0x1000_0050, 0x150),
+            (0x1000_0123, 0x223),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let frame_list = FrameList::from_hybrid(make(*pc, *offset));
+            collector
+                .collect(
+                    0,
+                    1,
+                    1_000_000 + (i as u64) * 1000,
+                    &frame_list,
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
+        }
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        let json = read_json_file(&output_path);
+        let shared_frames = json["shared"]["frames"].as_array().expect("frames array");
+        let dup_count = shared_frames
+            .iter()
+            .filter(|f| f["name"].as_str() == Some("dgemm_otcopy_ZEN"))
+            .count();
+        assert_eq!(
+            dup_count, 1,
+            "Distinct PCs / Rc allocations within the same function must collapse to one frame"
+        );
     }
 
     #[test]

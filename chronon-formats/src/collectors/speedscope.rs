@@ -12,7 +12,8 @@ use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::utils::{
     insert_process_name, process_thread_key, read_and_validate_magic, read_u32, read_u64_opt,
-    remove_file_quiet, sidecar_path, stream_file, write_escaped_json, FNV_OFFSET_BASIS, FNV_PRIME,
+    remove_file_quiet, sidecar_path, stream_file, write_escaped_json, FrameKey, FNV_OFFSET_BASIS,
+    FNV_PRIME,
 };
 use super::{Collector, OpcodeLabels, DEFAULT_SAMPLE_INTERVAL_US};
 const THREAD_SPOOL_MAGIC: &[u8] = b"CHSSTSPL2";
@@ -132,7 +133,7 @@ pub struct SpeedscopeCollector {
     spool_dir: PathBuf,
 
     frames: Vec<SpeedscopeFrame>,
-    frame_cache: FxHashMap<(usize, usize, usize, i32, i32, u64), u32>,
+    frame_cache: FxHashMap<FrameKey, u32>,
     profiles: FxHashMap<u128, ProfileData>,
 
     sample_interval_us: u64,
@@ -248,14 +249,12 @@ impl SpeedscopeCollector {
     /// Get or create a frame index for a Python frame.
     #[inline]
     fn get_or_create_python_frame(&mut self, frame: &FrameInfo) -> u32 {
-        let key = (
-            frame.func_name.as_ptr() as usize,
-            0usize,
-            frame.file_name.as_ptr() as usize,
-            frame.location.lineno,
-            frame.location.column,
-            u64::MAX,
-        );
+        let key = FrameKey::Python {
+            func: Rc::clone(&frame.func_name),
+            file: Rc::clone(&frame.file_name),
+            line: frame.location.lineno,
+            col: frame.location.column,
+        };
 
         if let Some(&idx) = self.frame_cache.get(&key) {
             return idx;
@@ -293,15 +292,14 @@ impl SpeedscopeCollector {
     #[inline]
     fn get_or_create_native_frame(&mut self, frame: &NativeFrame) -> u32 {
         if let Some(ref sym) = frame.symbol {
-            let key = (
-                sym.name.as_ptr() as usize,
-                sym.module.as_ptr() as usize,
-                sym.file.as_ref().map_or(0, |file| file.as_ptr() as usize),
+            let key = FrameKey::NativeSymbol {
+                name: Rc::clone(&sym.name),
+                module: Rc::clone(&sym.module),
+                file: sym.file.as_ref().map(Rc::clone),
                 // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX
-                sym.line.map_or(-1, |l| l as i32),
-                sym.column.map_or(-1, |c| c as i32),
-                sym.offset,
-            );
+                line: sym.line.map_or(-1, |l| l as i32),
+                col: sym.column.map_or(-1, |c| c as i32),
+            };
 
             if let Some(&idx) = self.frame_cache.get(&key) {
                 return idx;
@@ -332,8 +330,7 @@ impl SpeedscopeCollector {
             self.frame_cache.insert(key, idx);
             idx
         } else {
-            // 64-bit platform: u64 fits in usize
-            let key = (frame.pc as usize, 0usize, 0usize, -1i32, -1i32, 0);
+            let key = FrameKey::NativeAddress { pc: frame.pc };
 
             if let Some(&idx) = self.frame_cache.get(&key) {
                 return idx;

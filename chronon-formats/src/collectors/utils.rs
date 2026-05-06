@@ -3,6 +3,35 @@
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Read, Write as IoWrite};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+/// Dedup key for frame interners.
+///
+/// Hashes by string contents (`Rc<str>` derefs to `str` for `Hash` + `Eq`),
+/// not by `Rc` pointer identity, so logically-equal frames produced by
+/// separate symbolizer invocations collapse to one entry. Native frames
+/// deliberately omit the per-PC byte offset: two samples landing on
+/// different return addresses inside the same function are one flame node,
+/// not siblings.
+#[derive(Hash, Eq, PartialEq, Clone)]
+pub enum FrameKey {
+    Python {
+        func: Rc<str>,
+        file: Rc<str>,
+        line: i32,
+        col: i32,
+    },
+    NativeSymbol {
+        name: Rc<str>,
+        module: Rc<str>,
+        file: Option<Rc<str>>,
+        line: i32,
+        col: i32,
+    },
+    NativeAddress {
+        pc: u64,
+    },
+}
 
 /// 64-bit FNV-1a prime for stack fingerprinting.
 pub const FNV_PRIME: u64 = 0x0100_0000_01b3;

@@ -12,32 +12,11 @@ use chronon_unwind::native::NativeFrame;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
-use super::utils::{process_thread_key, remove_file_quiet, write_escaped_json};
+use super::utils::{process_thread_key, remove_file_quiet, write_escaped_json, FrameKey};
 use super::{Collector, OpcodeLabels, DEFAULT_SAMPLE_INTERVAL_US};
 
 const OUTPUT_BUF_CAPACITY: usize = 256 * 1024;
 const THREAD_IDS_SCRATCH_CAPACITY: usize = 64;
-
-#[derive(Hash, Eq, PartialEq, Clone, Copy)]
-enum FrameKey {
-    Python {
-        func_ptr: usize,
-        file_ptr: usize,
-        line: i32,
-        col: i32,
-    },
-    NativeSymbol {
-        name_ptr: usize,
-        module_ptr: usize,
-        file_ptr: usize,
-        line: i32,
-        col: i32,
-        offset: u64,
-    },
-    NativeAddress {
-        pc: u64,
-    },
-}
 
 #[derive(Clone, Copy)]
 enum FrameKind {
@@ -83,8 +62,8 @@ impl FrameInterner {
     #[inline]
     fn get_or_create_python_frame(&mut self, frame: &FrameInfo) -> u32 {
         let key = FrameKey::Python {
-            func_ptr: frame.func_name.as_ptr() as usize,
-            file_ptr: frame.file_name.as_ptr() as usize,
+            func: Rc::clone(&frame.func_name),
+            file: Rc::clone(&frame.file_name),
             line: frame.location.lineno,
             col: frame.location.column,
         };
@@ -115,12 +94,11 @@ impl FrameInterner {
     fn get_or_create_native_frame(&mut self, frame: &NativeFrame) -> u32 {
         if let Some(ref sym) = frame.symbol {
             let key = FrameKey::NativeSymbol {
-                name_ptr: sym.name.as_ptr() as usize,
-                module_ptr: sym.module.as_ptr() as usize,
-                file_ptr: sym.file.as_ref().map_or(0, |file| file.as_ptr() as usize),
+                name: Rc::clone(&sym.name),
+                module: Rc::clone(&sym.module),
+                file: sym.file.as_ref().map(Rc::clone),
                 line: sym.line.map_or(-1, |line| line as i32),
                 col: sym.column.map_or(-1, |col| col as i32),
-                offset: sym.offset,
             };
             if let Some(&idx) = self.cache.get(&key) {
                 return idx;
