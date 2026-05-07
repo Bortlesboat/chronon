@@ -29,28 +29,28 @@ This file records the changes in each release.
 - **`--no-cache`** for `run` and `dump`, disabling the Python frame
   cache for A/B comparison or reproducing cache-only bugs. Subprocess
   captures inherit the setting from their parent.
+
+### Changed
+
 - **Activity-sorted `chronon dump`.** Threads are now ordered GIL
   holder → on-CPU → GIL waiters → exception → idle, so `dump | head`
   shows the thread doing the work instead of half a dozen idle Jupyter
   workers.
-- **`libpython` frames in `--native-only`.** The runtime-frame filter
-  was meant for hybrid mode and was leaving native-only stacks empty;
-  it is now restricted to plain `--native`.
-
-### Changed
-
-- **First sample fires on entry.** The sample loop used to wait one
-  full sampling interval before its first read — at the 25 Hz default
-  that was a 40 ms head start, long enough to miss instant Jupyter
-  cells or sub-interval scripts entirely. The first deadline is now
-  the start time itself; cadence from the second sample onward is
-  unchanged.
 - **Quieter live progress line.** "errors" is now reported as "failed
   samples" to match the wording used elsewhere, and the `@ <rate>`
   fragment is hidden unless `--show-stats` is passed.
 
 ### Fixed
 
+- **`libpython` frames in `--native-only`.** The runtime-frame filter
+  was meant for hybrid mode and was leaving native-only stacks empty;
+  it is now restricted to plain `--native`.
+- **First sample fires on entry.** The sample loop used to wait one
+  full sampling interval before its first read — at the 25 Hz default
+  that was a 40 ms head start, long enough to miss instant Jupyter
+  cells or sub-interval scripts entirely. The first deadline is now
+  the start time itself; cadence from the second sample onward is
+  unchanged.
 - Speedscope `endValue` was being truncated, distorting timeline
   scaling.
 - Native flame graphs no longer split a single function across every
@@ -80,7 +80,6 @@ This file records the changes in each release.
 
 ### Performance
 
-- Frame cache probes no longer clone `Rc`s.
 - Live native unwinding loads modules on demand, reuses ELF metadata
   across module refreshes, avoids copying Linux unwind sections, and
   uses binary lookup for core-file modules. Module symbol metadata is
