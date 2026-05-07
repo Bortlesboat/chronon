@@ -212,6 +212,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
         &config.opts,
         unwinder_config,
         Duration::from_millis(config.startup_timeout_ms),
+        startup::ForkedChildPolicy::Ignore,
     );
 
     let unwinder = if internal_subprocess {

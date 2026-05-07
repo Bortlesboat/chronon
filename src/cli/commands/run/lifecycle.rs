@@ -10,10 +10,12 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chronon_process::children::discover_children;
 use chronon_process::state::{
-    confirm_exit_immediate, poll_exit_watcher, process_exists, process_image_changed,
+    confirm_exit_immediate, kill_process, poll_exit_watcher, process_exists, process_image_changed,
     process_image_identity, try_new_exit_watcher, ProcessExitWatcher, ProcessImageIdentity,
 };
+use chronon_process::Error as ProcessError;
 use colored::Colorize;
 
 use crate::cli::merge_bundle::ensure_bundle_dir;
@@ -183,27 +185,88 @@ pub(super) fn kill_child(child: &mut Child) {
 ///
 /// Give the child a short grace period to exit naturally (for example, from
 /// terminal-delivered SIGINT). If it is still alive, force-kill it and reap it
-/// as a normal child.
-pub(super) fn shutdown_profiled_child(child: &mut Child) {
-    if wait_for_child_exit(child, CHILD_EXIT_GRACE_PERIOD) {
-        return;
+/// as a normal child. If profiling followed a forked Python child, kill the
+/// wrapper's direct children first so the wrapper can reap them and exit; if
+/// the wrapper has already exited on its own, the promoted Python child has
+/// been reparented to init and must be killed by PID directly.
+pub(super) fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) {
+    let root_pid = child.id() as i32;
+    let following_forked_child = root_pid != profiled_pid;
+
+    'shutdown: {
+        if wait_for_child_exit(child, CHILD_EXIT_GRACE_PERIOD) {
+            break 'shutdown;
+        }
+
+        if following_forked_child {
+            tracing::debug!(
+                target: "chronon::session",
+                root_pid,
+                profiled_pid,
+                "wrapper outlived grace period; killing its direct children so it can reap them and exit"
+            );
+            kill_direct_children_best_effort(root_pid);
+            if wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT) {
+                break 'shutdown;
+            }
+        } else {
+            // Bare-Python target: the wrapper *is* the profiled process, so
+            // its descendants are subprocesses the script itself spawned
+            // (multiprocessing pools, subprocess.Popen, os.fork). Killing the
+            // wrapper alone reparents them to init and leaks them.
+            tracing::debug!(
+                target: "chronon::session",
+                root_pid,
+                "profiled child outlived grace period; killing descendant tree before forced kill"
+            );
+            kill_descendants(root_pid);
+        }
+
+        if let Err(err) = child.kill() {
+            tracing::debug!(
+                target: "chronon::session",
+                error = %err,
+                "failed to kill profiled child"
+            );
+        }
+        if !wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT) {
+            let pid = child.id() as i32;
+            tracing::warn!(
+                target: "chronon::session",
+                pid,
+                "profiled child did not exit promptly after forced kill"
+            );
+        }
     }
 
-    kill_descendants(child.id() as i32);
-    if let Err(err) = child.kill() {
+    // The wrapper's death does not propagate to a promoted Python child that
+    // got reparented to init (e.g. `python script.py &` then wrapper exit).
+    // The existence check is for log accuracy.
+    if following_forked_child && process_exists(profiled_pid) {
         tracing::debug!(
             target: "chronon::session",
-            error = %err,
-            "failed to kill profiled child"
+            profiled_pid,
+            "wrapper exited but promoted Python child still alive; killing directly"
         );
+        kill_pid_best_effort(profiled_pid);
     }
-    if !wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT) {
-        let pid = child.id() as i32;
-        tracing::warn!(
+}
+
+pub(super) fn kill_direct_children_best_effort(root_pid: i32) {
+    for child_pid in discover_children(root_pid) {
+        kill_pid_best_effort(child_pid);
+    }
+}
+
+fn kill_pid_best_effort(pid: i32) {
+    match kill_process(pid) {
+        Ok(()) | Err(ProcessError::ProcessNotFound(_)) => {}
+        Err(err) => tracing::debug!(
             target: "chronon::session",
             pid,
-            "profiled child did not exit promptly after forced kill"
-        );
+            error = %err,
+            "failed to force-kill wrapper child"
+        ),
     }
 }
 
@@ -512,49 +575,139 @@ fn reap_child(child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
-    use super::{kill_descendants, ProcessWatch};
+    use super::{
+        kill_direct_children_best_effort, kill_pid_best_effort, shutdown_profiled_child,
+        ProcessWatch,
+    };
     use chronon_process::state::process_exists;
     use std::process::{Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    #[cfg(target_os = "linux")]
+    fn wait_until_all_gone(pids: &[i32], timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline && pids.iter().any(|&pid| process_exists(pid)) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
-    fn kill_descendants_kills_grandchild_orphans() {
-        // Wrapper forks a grandchild instead of exec'ing it (mirrors the
-        // `./wrapper.py` shape that motivated this helper).
+    fn kill_pid_best_effort_swallows_already_gone_process() {
+        // PID well above any plausibly-allocated value.
+        kill_pid_best_effort(999_999_999);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kill_pid_best_effort_kills_live_process() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+        let pid = child.id() as i32;
+        assert!(process_exists(pid));
+
+        kill_pid_best_effort(pid);
+        wait_until_all_gone(&[pid], Duration::from_secs(5));
+
+        assert!(
+            !process_exists(pid),
+            "kill_pid_best_effort should kill {pid}"
+        );
+        let _ = child.wait();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn kill_direct_children_best_effort_kills_wrapper_children() {
+        use std::io::{BufRead, BufReader};
+
+        // A wrapper that forks two children, prints both PIDs in a single
+        // line, then waits for them. Killing direct children of the wrapper
+        // should take both down.
         let mut wrapper = Command::new("sh")
             .arg("-c")
-            .arg("( sh -c 'echo $$; exec sleep 30' ) & wait")
+            .arg("sleep 30 & C1=$! ; sleep 30 & C2=$! ; printf '%d %d\\n' \"$C1\" \"$C2\" ; wait")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn wrapper");
 
-        let mut stdout = wrapper.stdout.take().expect("wrapper stdout");
-        let mut buf = [0u8; 32];
-        let n = std::io::Read::read(&mut stdout, &mut buf).expect("read grandchild pid");
-        let grandchild_pid: i32 = std::str::from_utf8(&buf[..n])
-            .expect("utf8")
-            .trim()
-            .parse()
-            .expect("parse grandchild pid");
-        assert!(process_exists(grandchild_pid), "grandchild should be alive");
-
-        kill_descendants(wrapper.id() as i32);
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && process_exists(grandchild_pid) {
-            thread::sleep(Duration::from_millis(10));
+        let stdout = wrapper.stdout.take().expect("wrapper stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read child pids line");
+        let child_pids: Vec<i32> = line
+            .split_whitespace()
+            .map(|s| s.parse::<i32>().expect("parse child pid"))
+            .collect();
+        assert_eq!(child_pids.len(), 2, "expected two child pids, got {line:?}");
+        for &pid in &child_pids {
+            assert!(process_exists(pid), "child {pid} should be alive");
         }
-        assert!(
-            !process_exists(grandchild_pid),
-            "grandchild {grandchild_pid} should be killed by kill_descendants"
-        );
+
+        kill_direct_children_best_effort(wrapper.id() as i32);
+        wait_until_all_gone(&child_pids, Duration::from_secs(5));
+
+        for pid in child_pids {
+            assert!(
+                !process_exists(pid),
+                "child {pid} should have been killed by kill_direct_children_best_effort"
+            );
+        }
 
         let _ = wrapper.kill();
         let _ = wrapper.wait();
+    }
+
+    #[test]
+    fn kill_direct_children_best_effort_no_op_for_dead_root() {
+        kill_direct_children_best_effort(999_999_999);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn shutdown_profiled_child_kills_reparented_python_child() {
+        use std::io::{BufRead, BufReader};
+
+        // Wrapper backgrounds a long-lived child and exits without waiting.
+        // The child gets reparented to init, mirroring `python script.py &`
+        // wrappers in the wild. The integration tests can't reach this
+        // branch because their wrappers all `wait`.
+        let mut wrapper = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60 & C=$! ; printf '%d\\n' \"$C\"")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn wrapper");
+
+        let stdout = wrapper.stdout.take().expect("wrapper stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read child pid");
+        let child_pid: i32 = line.trim().parse().expect("parse child pid");
+
+        wrapper.wait().expect("wrapper exits on its own");
+        assert!(
+            process_exists(child_pid),
+            "backgrounded child {child_pid} should outlive the wrapper"
+        );
+
+        shutdown_profiled_child(&mut wrapper, child_pid);
+        // SIGKILL delivery to the reparented child is async, so poll briefly.
+        wait_until_all_gone(&[child_pid], Duration::from_secs(5));
+
+        assert!(
+            !process_exists(child_pid),
+            "shutdown_profiled_child should kill the reparented child {child_pid}"
+        );
     }
 
     #[test]

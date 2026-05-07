@@ -5,7 +5,7 @@
 //! startup probe: it polls for exec transitions and periodically attempts
 //! unwinder creation, timing out with a user-facing error when the requested
 //! profiling mode never becomes ready.
-use super::lifecycle::kill_descendants;
+use super::lifecycle::{kill_descendants, kill_direct_children_best_effort};
 use super::RunOptions;
 use crate::cli::output::{
     detected_unsupported_python_runtime, unsupported_python_runtime_message,
@@ -15,6 +15,7 @@ use crate::cli::unwinder::AnyUnwinder;
 use chronon::error_messages::program_display_name;
 use chronon::Error as ChrononError;
 use chronon::UnwinderConfig;
+use chronon_process::children::discover_children;
 use chronon_process::startup::ExecutableKind;
 use chronon_process::state::{process_exists, process_image_identity};
 use chronon_python_engine::runtime::detect_python_version_from_executable;
@@ -69,6 +70,43 @@ pub(super) const FAILED_SPAWN_CLEANUP_RETRY_INTERVAL: Duration = Duration::ZERO;
 
 /// Convenience alias for startup-probing operations.
 pub(super) type StartupResult<T> = Result<T, StartupError>;
+
+pub(super) struct StartupTarget {
+    pub(super) pid: i32,
+    pub(super) unwinder: AnyUnwinder,
+}
+
+impl StartupTarget {
+    pub(super) fn new(pid: i32, unwinder: AnyUnwinder) -> Self {
+        Self { pid, unwinder }
+    }
+}
+
+/// Whether to follow into a forked Python child of a non-Python wrapper.
+///
+/// Chronon supports the obvious case only: the wrapper has exactly one Python
+/// child. Multi-child wrappers error out (see `multiple_python_children_error`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForkedChildPolicy {
+    Ignore,
+    Follow,
+}
+
+impl ForkedChildPolicy {
+    /// Spawn-mode default: follow forked children unless the spawned target was
+    /// already classified as Python (no wrapper to fork through).
+    pub(super) fn for_launch_kind(launch_kind: ExecutableKind) -> Self {
+        if matches!(launch_kind, ExecutableKind::PythonBinary) {
+            Self::Ignore
+        } else {
+            Self::Follow
+        }
+    }
+
+    pub(super) fn should_follow(self) -> bool {
+        matches!(self, Self::Follow)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartupReadinessReason {
@@ -388,6 +426,7 @@ pub(super) struct StartupProbeContext<'a> {
     opts: &'a RunOptions,
     unwinder_config: UnwinderConfig,
     startup_timeout: Duration,
+    forked_child_policy: ForkedChildPolicy,
 }
 
 impl<'a> StartupProbeContext<'a> {
@@ -399,6 +438,7 @@ impl<'a> StartupProbeContext<'a> {
         opts: &'a RunOptions,
         unwinder_config: UnwinderConfig,
         startup_timeout: Duration,
+        forked_child_policy: ForkedChildPolicy,
     ) -> Self {
         Self {
             executable,
@@ -407,10 +447,15 @@ impl<'a> StartupProbeContext<'a> {
             opts,
             unwinder_config,
             startup_timeout,
+            forked_child_policy,
         }
     }
     pub(super) fn startup_timeout(self) -> Duration {
         self.startup_timeout
+    }
+
+    pub(super) fn forked_child_policy(self) -> ForkedChildPolicy {
+        self.forked_child_policy
     }
 
     pub(super) fn initial_attach_timeout(self) -> Duration {
@@ -756,8 +801,129 @@ enum StartupLoopAction {
 
 struct StartupProbeResult {
     outcome: StartupLoopOutcome,
-    unwinder: Option<AnyUnwinder>,
+    target: Option<StartupTarget>,
     last_python_err: Option<String>,
+}
+
+/// Look for a single obvious Python child of `root_pid`. Three outcomes:
+///
+/// - exactly one Python child and we can build an unwinder for it → use it
+/// - more than one Python child → error (chronon profiles one process per run)
+/// - zero Python children, or the one we found isn't ready yet → return None
+///   so the caller retries on the next probe iteration
+fn try_create_direct_child_target(
+    root_pid: i32,
+    candidates: &[i32],
+    context: StartupProbeContext<'_>,
+) -> StartupResult<Option<StartupTarget>> {
+    match candidates {
+        [] => Ok(None),
+        &[child_pid] => match context.create_unwinder(child_pid) {
+            Ok(unwinder) => Ok(Some(StartupTarget::new(child_pid, unwinder))),
+            // The child was here when we scanned /proc but has already
+            // exited. Surface that directly instead of grinding on through
+            // the deadline and reporting a generic timeout.
+            Err(_) if !process_exists(child_pid) => {
+                tracing::debug!(
+                    target: "chronon::startup::children",
+                    root_pid,
+                    child_pid,
+                    "single Python child exited before unwinder creation; reporting process_gone"
+                );
+                Err(StartupError::process_gone(ProcessExit::Disappeared))
+            }
+            Err(_) => Ok(None),
+        },
+        _ => Err(multiple_python_children_error(context, candidates)),
+    }
+}
+
+fn python_child_pids(root_pid: i32) -> Vec<i32> {
+    discover_children(root_pid)
+        .into_iter()
+        .filter(|pid| direct_child_looks_like_python(*pid))
+        .collect()
+}
+
+/// Throttle interval for forked-child probing inside the startup loop.
+///
+/// `python_child_pids` reads `/proc/<root>/task/<root>/children` and then,
+/// for every candidate, reads `/proc/<pid>/exe` and `/proc/<pid>/maps` to
+/// classify it. Calling this every 1 ms (the startup-probe interval) burns
+/// roughly an order of magnitude more syscalls than needed during the typical
+/// ~100-200 ms wrapper-fork window.
+const CHILD_PROBE_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Number of consecutive child probes that must observe the same Python
+/// candidate set before the startup loop acts on it.
+///
+/// A wrapper that forks N Python children does so back-to-back, but each
+/// child's `execve` completes a few milliseconds apart. The first probe
+/// after the earliest `execve` sees just one Python child even though more
+/// are about to appear; committing on that probe attaches to one of N
+/// siblings and the multi-fork rejection at
+/// [`multiple_python_children_error`] never fires. Requiring the set to
+/// repeat across `STABILITY_PROBES * CHILD_PROBE_INTERVAL` (~30 ms) gives
+/// late siblings time to show up, at the cost of an extra probe of
+/// startup latency on the legitimate single-Python-child path.
+const PYTHON_CHILDREN_STABILITY_PROBES: usize = 3;
+
+/// Records consecutive observations of identical Python-child candidate
+/// sets so the startup loop only commits to a child after the wrapper's
+/// fork+execve window has settled.
+struct CandidateStability {
+    last_set: Vec<i32>,
+    consecutive_runs: usize,
+    required_runs: usize,
+}
+
+impl CandidateStability {
+    fn new(required_runs: usize) -> Self {
+        Self {
+            last_set: Vec::new(),
+            consecutive_runs: 0,
+            required_runs,
+        }
+    }
+
+    /// Record `candidates` and return true once the same set has been
+    /// observed `required_runs` times in a row.
+    fn observe(&mut self, candidates: &[i32]) -> bool {
+        if self.last_set.as_slice() == candidates {
+            self.consecutive_runs = self.consecutive_runs.saturating_add(1);
+        } else {
+            self.last_set.clear();
+            self.last_set.extend_from_slice(candidates);
+            self.consecutive_runs = 1;
+        }
+        self.consecutive_runs >= self.required_runs
+    }
+}
+
+fn direct_child_looks_like_python(pid: i32) -> bool {
+    classify_process_executable(pid).is_python_binary() || process_has_loaded_libpython(pid)
+}
+
+fn multiple_python_children_error(context: StartupProbeContext<'_>, pids: &[i32]) -> StartupError {
+    let pid_list = pids
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::debug!(
+        target: "chronon::startup::children",
+        ?pids,
+        executable = context.executable,
+        "rejecting wrapper: multiple Python children found"
+    );
+    StartupError::direct(
+        "The spawned wrapper started multiple Python child processes.",
+        format!(
+            "Chronon found Python child processes [{pid_list}] under `{}`. Chronon profiles one process per `run` invocation, so it can't pick one for you.",
+            context.executable
+        ),
+        "Restructure the wrapper to start exactly one Python process, or start it separately and attach with `chronon run --pid <pid>`.",
+    )
 }
 
 fn transition_for_event(event: StartupEvent) -> StartupLoopAction {
@@ -792,7 +958,7 @@ fn run_startup_loop_core(
     source: &mut impl StartupEventSource,
     retry_interval: Duration,
     deadlines: &StartupProbeDeadline,
-    mut try_create: impl FnMut(i32, usize) -> bool,
+    mut try_create: impl FnMut(i32, usize) -> StartupResult<bool>,
 ) -> StartupResult<StartupLoopOutcome> {
     let pid = source.pid_raw();
     let mut attempts = 0usize;
@@ -817,7 +983,7 @@ fn run_startup_loop_core(
             attempt = attempts,
             "startup probe attempt"
         );
-        if try_create(pid, attempts) {
+        if try_create(pid, attempts)? {
             tracing::debug!(
                 target: "chronon::startup::probe",
                 pid,
@@ -877,6 +1043,7 @@ fn probe_startup(
     deadlines: &StartupProbeDeadline,
 ) -> StartupResult<StartupProbeResult> {
     let pid = source.pid_raw();
+    let forked_child_policy = context.forked_child_policy();
     tracing::debug!(
         target: "chronon::startup::probe",
         pid,
@@ -888,40 +1055,89 @@ fn probe_startup(
         retry_interval = ?STARTUP_PROBE_RETRY_INTERVAL,
         "startup probing configured"
     );
-    let mut unwinder = None;
+    if forked_child_policy.should_follow() {
+        tracing::debug!(
+            target: "chronon::startup::children",
+            root_pid = pid,
+            probe_interval_ms = CHILD_PROBE_INTERVAL.as_millis() as u64,
+            "fork-following enabled; scanning wrapper's direct children for a Python target"
+        );
+    }
+    let mut target = None;
     let mut last_python_err = None;
     let mut progress = StartupDebugProgress::new();
+    let mut last_child_probe: Option<Instant> = None;
+    let mut last_logged_candidates: Option<Vec<i32>> = None;
+    let mut candidate_stability = CandidateStability::new(PYTHON_CHILDREN_STABILITY_PROBES);
     let outcome = run_startup_loop_core(
         source,
         STARTUP_PROBE_RETRY_INTERVAL,
         deadlines,
-        |pid, attempt| match context.create_unwinder(pid) {
-            Ok(u) => {
-                tracing::debug!(
-                    target: "chronon::startup::probe",
-                    pid,
-                    "startup unwinder creation succeeded"
-                );
-                unwinder = Some(u);
-                true
+        |pid, attempt| {
+            match context.create_unwinder(pid) {
+                Ok(unwinder) => {
+                    tracing::debug!(
+                        target: "chronon::startup::probe",
+                        pid,
+                        "startup unwinder creation succeeded"
+                    );
+                    target = Some(StartupTarget::new(pid, unwinder));
+                    return Ok(true);
+                }
+                Err(e) => {
+                    progress.record_not_ready(pid, attempt, &e);
+                    let error = e.to_string();
+                    tracing::trace!(
+                        target: "chronon::startup::probe",
+                        pid,
+                        error = %error,
+                        "startup unwinder creation not ready yet"
+                    );
+                    last_python_err = Some(error);
+                }
             }
-            Err(e) => {
-                progress.record_not_ready(pid, attempt, &e);
-                let error = e.to_string();
-                tracing::trace!(
-                    target: "chronon::startup::probe",
-                    pid,
-                    error = %error,
-                    "startup unwinder creation not ready yet"
-                );
-                last_python_err = Some(error);
-                false
+
+            let now = Instant::now();
+            let should_probe_children = forked_child_policy.should_follow()
+                && last_child_probe.is_none_or(|t| now.duration_since(t) >= CHILD_PROBE_INTERVAL);
+            if should_probe_children {
+                last_child_probe = Some(now);
+                let candidates = python_child_pids(pid);
+                // Log only on transitions so the debug stream tells the
+                // story (saw nothing → saw [123] → promoted) without
+                // re-firing every CHILD_PROBE_INTERVAL on a steady state.
+                if last_logged_candidates.as_deref() != Some(candidates.as_slice()) {
+                    tracing::debug!(
+                        target: "chronon::startup::children",
+                        root_pid = pid,
+                        candidates = ?candidates,
+                        "wrapper Python candidate set changed"
+                    );
+                    last_logged_candidates = Some(candidates.clone());
+                }
+                let stable = candidate_stability.observe(&candidates);
+                if stable && !candidates.is_empty() {
+                    if let Some(child_target) =
+                        try_create_direct_child_target(pid, &candidates, context)?
+                    {
+                        tracing::debug!(
+                            target: "chronon::startup::children",
+                            root_pid = pid,
+                            child_pid = child_target.pid,
+                            "startup selected forked Python child"
+                        );
+                        target = Some(child_target);
+                        return Ok(true);
+                    }
+                }
             }
+
+            Ok(false)
         },
     )?;
     Ok(StartupProbeResult {
         outcome,
-        unwinder,
+        target,
         last_python_err,
     })
 }
@@ -930,7 +1146,7 @@ fn finish_startup_probe(
     pid: i32,
     context: StartupProbeContext<'_>,
     probe: StartupProbeResult,
-) -> StartupResult<AnyUnwinder> {
+) -> StartupResult<StartupTarget> {
     match probe.outcome {
         StartupLoopOutcome::Created => {
             tracing::debug!(
@@ -938,15 +1154,28 @@ fn finish_startup_probe(
                 pid,
                 "startup probing completed successfully"
             );
-            Ok(probe.unwinder.expect(
+            Ok(probe.target.expect(
                 "run_startup_loop_core returned Created but unwinder closure was never called",
             ))
         }
         StartupLoopOutcome::TimedOut => {
-            let libpython_loaded = process_has_loaded_libpython(pid);
+            // For wrapper-following runs, the wrapper itself is by definition
+            // not Python — diagnosing against its PID just tells the user
+            // "/bin/sh is not a Python interpreter" and hides the actual
+            // child that timed out. Prefer the discovered Python child if
+            // there is exactly one.
+            let diagnostic_pid = match context.forked_child_policy() {
+                ForkedChildPolicy::Follow => match python_child_pids(pid).as_slice() {
+                    &[child_pid] => child_pid,
+                    _ => pid,
+                },
+                ForkedChildPolicy::Ignore => pid,
+            };
+            let libpython_loaded = process_has_loaded_libpython(diagnostic_pid);
             tracing::debug!(
                 target: "chronon::startup::probe",
                 pid,
+                diagnostic_pid,
                 libpython_loaded,
                 last_python_error = probe.last_python_err.as_deref().unwrap_or("<none>"),
                 "startup probe timed out; evaluating fallback"
@@ -958,7 +1187,9 @@ fn finish_startup_probe(
                 ),
                 (None, false) => None,
             };
-            let fallback = context.fallback(pid, timeout_err);
+            let fallback = context
+                .fallback(diagnostic_pid, timeout_err)
+                .map(|unwinder| StartupTarget::new(diagnostic_pid, unwinder));
             match &fallback {
                 Ok(_) => tracing::debug!(
                     target: "chronon::startup::probe",
@@ -983,7 +1214,7 @@ fn run_startup_loop(
     source: &mut impl StartupEventSource,
     context: StartupProbeContext<'_>,
     deadlines: &StartupProbeDeadline,
-) -> StartupResult<AnyUnwinder> {
+) -> StartupResult<StartupTarget> {
     let pid = source.pid_raw();
     let probe = probe_startup(source, context, deadlines)?;
     finish_startup_probe(pid, context, probe)
@@ -1039,7 +1270,7 @@ fn classify_process_executable(pid: i32) -> ExecutableKind {
 pub(super) fn run_spawn_startup(
     child: &mut Child,
     context: StartupProbeContext<'_>,
-) -> StartupResult<AnyUnwinder> {
+) -> StartupResult<StartupTarget> {
     let pid = child.id() as i32;
     tracing::debug!(
         target: "chronon::startup::probe",
@@ -1059,14 +1290,17 @@ pub(super) fn run_spawn_startup(
                 if is_initial_attach_timeout(&err) {
                     if let Some(recovered) = context.recover_initial_attach_timeout(pid) {
                         return match recovered {
-                            Ok(unwinder) => Ok(unwinder),
-                            Err(recovered_err) => {
-                                cleanup_failed_spawn_startup_child(child, pid, recovered_err)
-                            }
+                            Ok(unwinder) => Ok(StartupTarget::new(pid, unwinder)),
+                            Err(recovered_err) => cleanup_failed_spawn_startup_child(
+                                child,
+                                pid,
+                                recovered_err,
+                                context,
+                            ),
                         };
                     }
                 }
-                return cleanup_failed_spawn_startup_child(child, pid, err);
+                return cleanup_failed_spawn_startup_child(child, pid, err, context);
             }
         };
     // The PTRACE_TRACEME relationship (owned by the adapter/session) must be
@@ -1088,7 +1322,7 @@ pub(super) fn run_spawn_startup(
             );
             Ok(unwinder)
         }
-        Err(err) => cleanup_failed_spawn_startup_child(child, pid, err),
+        Err(err) => cleanup_failed_spawn_startup_child(child, pid, err, context),
     }
 }
 
@@ -1104,7 +1338,7 @@ pub(super) fn run_spawn_startup(
 pub(super) fn run_untraced_spawn_startup(
     child: &mut Child,
     context: StartupProbeContext<'_>,
-) -> StartupResult<AnyUnwinder> {
+) -> StartupResult<StartupTarget> {
     let pid = child.id() as i32;
     let deadlines = StartupProbeDeadline::from_deadline(Instant::now() + context.startup_timeout());
     let mut adapter = UntracedStartupAdapter { child, pid };
@@ -1171,7 +1405,7 @@ pub(super) fn run_attached_pid_startup_raw(
 
     let deadlines = StartupProbeDeadline::from_deadline(Instant::now() + context.startup_timeout());
     let mut adapter = AttachedPidStartupAdapter { pid };
-    run_startup_loop(&mut adapter, context, &deadlines)
+    run_startup_loop(&mut adapter, context, &deadlines).map(|target| target.unwinder)
 }
 
 pub(super) fn run_attached_pid_startup(
@@ -1300,13 +1534,29 @@ fn cleanup_failed_spawn_startup_child(
     child: &mut Child,
     pid: i32,
     err: StartupError,
-) -> StartupResult<AnyUnwinder> {
+    context: StartupProbeContext<'_>,
+) -> StartupResult<StartupTarget> {
     if matches!(err, StartupError::ProcessGone(_)) {
-        tracing::debug!(
-            target: "chronon::startup::cleanup",
-            pid,
-            "spawn startup already observed target exit; skipping redundant child cleanup"
-        );
+        // A wrapper that backgrounded Python and then exited (`python … &`
+        // with no `wait`) hits this branch before the throttled child probe
+        // had a chance to promote the Python child. Best-effort kill any
+        // direct children we can still see — by the time we get here the
+        // wrapper may already be reaped and its children reparented to init,
+        // in which case this is a no-op.
+        if context.forked_child_policy().should_follow() {
+            tracing::debug!(
+                target: "chronon::startup::cleanup",
+                pid,
+                "wrapper exited before child probe promoted; sweeping any remaining direct children before bailing"
+            );
+            kill_direct_children_best_effort(pid);
+        } else {
+            tracing::debug!(
+                target: "chronon::startup::cleanup",
+                pid,
+                "spawn startup already observed target exit; skipping redundant child cleanup"
+            );
+        }
         return Err(err);
     }
 
@@ -1316,6 +1566,12 @@ fn cleanup_failed_spawn_startup_child(
         error = %err,
         "spawn startup probing failed; cleaning up child"
     );
+    if context.forked_child_policy().should_follow() {
+        // Only wrappers have grandchildren we need to mop up. For a bare
+        // Python target, those "children" are subprocesses Python itself
+        // launched and are not ours to kill.
+        kill_direct_children_best_effort(pid);
+    }
     match cleanup_failed_spawn_child_with_retries(
         child,
         FAILED_SPAWN_CLEANUP_MAX_RETRIES,
@@ -1439,6 +1695,30 @@ mod tests {
     }
 
     #[test]
+    fn forked_child_policy_for_launch_kind_disables_for_python_binary() {
+        assert_eq!(
+            ForkedChildPolicy::for_launch_kind(ExecutableKind::PythonBinary),
+            ForkedChildPolicy::Ignore,
+        );
+    }
+
+    #[test]
+    fn forked_child_policy_for_launch_kind_follows_for_non_python() {
+        for kind in [ExecutableKind::NativeBinary, ExecutableKind::Unknown] {
+            assert_eq!(
+                ForkedChildPolicy::for_launch_kind(kind),
+                ForkedChildPolicy::Follow,
+            );
+        }
+    }
+
+    #[test]
+    fn forked_child_policy_should_follow_only_when_following() {
+        assert!(!ForkedChildPolicy::Ignore.should_follow());
+        assert!(ForkedChildPolicy::Follow.should_follow());
+    }
+
+    #[test]
     fn benign_child_cleanup_errors_are_suppressed() {
         assert!(is_benign_child_cleanup_error(
             &std::io::Error::from_raw_os_error(libc::ESRCH,)
@@ -1473,6 +1753,7 @@ mod tests {
             &opts,
             chronon::UnwinderConfig::default(),
             Duration::from_millis(500),
+            ForkedChildPolicy::Ignore,
         );
 
         assert_eq!(context.initial_attach_timeout(), Duration::from_secs(2));
@@ -1489,6 +1770,7 @@ mod tests {
             &opts,
             chronon::UnwinderConfig::default(),
             Duration::from_secs(5),
+            ForkedChildPolicy::Ignore,
         );
 
         assert_eq!(context.initial_attach_timeout(), Duration::from_secs(5));
@@ -1504,6 +1786,7 @@ mod tests {
             &opts,
             chronon::UnwinderConfig::default(),
             Duration::from_millis(120),
+            ForkedChildPolicy::Ignore,
         );
 
         let (_token, deadlines) = attach_traced_startup(42, context, |_pid, config| {
@@ -1532,6 +1815,7 @@ mod tests {
             &opts,
             chronon::UnwinderConfig::default(),
             Duration::from_millis(500),
+            ForkedChildPolicy::Ignore,
         );
 
         let err = match context.fallback_with_kind(42, ExecutableKind::NativeBinary, None) {
@@ -1565,7 +1849,7 @@ mod tests {
             &deadlines,
             |_pid, _| {
                 attempts += 1;
-                attempts >= 3 // succeed on 3rd attempt
+                Ok(attempts >= 3) // succeed on 3rd attempt
             },
         );
 
@@ -1585,7 +1869,7 @@ mod tests {
             &deadlines,
             |_pid, _| {
                 attempts += 1;
-                false
+                Ok(false)
             },
         );
 
@@ -1603,7 +1887,7 @@ mod tests {
             &mut source,
             Duration::from_millis(1),
             &deadlines,
-            |_pid, _| false,
+            |_pid, _| Ok(false),
         );
         assert_eq!(
             result.unwrap_err(),
@@ -1636,7 +1920,7 @@ mod tests {
             &deadlines,
             |_pid, _| {
                 attempts += 1;
-                attempts >= 5
+                Ok(attempts >= 5)
             },
         );
 
@@ -1654,7 +1938,7 @@ mod tests {
             &mut source,
             Duration::from_millis(1),
             &deadlines,
-            |_pid, _| false, // create always fails
+            |_pid, _| Ok(false), // create always fails
         );
 
         assert_eq!(result.unwrap(), StartupLoopOutcome::TimedOut);
@@ -1684,7 +1968,7 @@ mod tests {
             &mut source,
             Duration::from_millis(1),
             &deadlines,
-            |_pid, _| false,
+            |_pid, _| Ok(false),
         );
 
         assert_eq!(

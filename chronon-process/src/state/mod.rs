@@ -233,6 +233,16 @@ pub fn interrupt_process(pid: i32) -> Result<()> {
     send_signal(pid, libc::SIGINT)
 }
 
+/// Send `SIGKILL` to a process.
+///
+/// # Errors
+///
+/// Returns [`Error::ProcessNotFound`] if the process does not exist, or
+/// [`Error::PermissionDenied`] if the caller lacks permission.
+pub fn kill_process(pid: i32) -> Result<()> {
+    send_signal(pid, libc::SIGKILL)
+}
+
 fn send_signal(pid: i32, signal: libc::c_int) -> Result<()> {
     // SAFETY: `kill` is the OS API for signaling another process. The caller
     // supplies the PID and signal number; this function only forwards them.

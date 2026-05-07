@@ -1977,6 +1977,126 @@ mod run_spawn_process {
         );
     }
 
+    fn assert_spawn_forking_shell_wrapper(context: &str) {
+        let Some(shell) = require_executable("sh", context) else {
+            return;
+        };
+
+        let python = common::python_path();
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let wrapper_path = temp_dir.path().join("wrapper.sh");
+        let script_path = temp_dir.path().join("test_script.py");
+        std::fs::write(&script_path, socket_ready_profiled_sleep_script(port, 30))
+            .expect("Failed to write wrapped Python script");
+
+        // `& wait` forces a real fork even on dash, which would otherwise
+        // exec-optimize the last command in the script and short-circuit the
+        // fork-following code path under test.
+        let wrapper =
+            "#!/bin/sh\nPYTHON_BIN=\"$1\"\nSCRIPT_PATH=\"$2\"\n\"$PYTHON_BIN\" \"$SCRIPT_PATH\" &\nwait\n";
+        write_script(&wrapper_path, wrapper);
+
+        run_spawn_test(
+            &[],
+            context,
+            &temp_dir,
+            &listener,
+            &[
+                shell.to_str().unwrap(),
+                wrapper_path.to_str().unwrap(),
+                &python,
+                script_path.to_str().unwrap(),
+            ],
+            "Forked wrapper Python process did not connect",
+            "Forked wrapper Python process did not send ready",
+        );
+    }
+
+    struct MultiForkingShellWrapper {
+        // Held to keep the scripts on disk for the duration of the test.
+        _temp_dir: TempDir,
+        output_path: PathBuf,
+        command: Vec<String>,
+    }
+
+    impl MultiForkingShellWrapper {
+        fn output_path_string(&self) -> String {
+            self.output_path.to_string_lossy().into_owned()
+        }
+
+        fn command_args(&self) -> Vec<&str> {
+            self.command.iter().map(String::as_str).collect()
+        }
+    }
+
+    fn multi_forking_shell_wrapper(context: &str) -> Option<MultiForkingShellWrapper> {
+        let shell = require_executable("sh", context)?;
+
+        let python = common::python_path();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let output_path = temp_dir.path().join("profile.svg");
+        let wrapper_path = temp_dir.path().join("wrapper.sh");
+        let script_path = temp_dir.path().join("child.py");
+
+        std::fs::write(
+            &script_path,
+            r"
+import time
+
+def profiled_sleep():
+    time.sleep(5)
+
+profiled_sleep()
+",
+        )
+        .expect("Failed to write child script");
+
+        let wrapper = "#!/bin/sh\nPYTHON_BIN=\"$1\"\nSCRIPT_PATH=\"$2\"\n\"$PYTHON_BIN\" \"$SCRIPT_PATH\" &\n\"$PYTHON_BIN\" \"$SCRIPT_PATH\" &\n\"$PYTHON_BIN\" \"$SCRIPT_PATH\" &\nwait\n";
+        write_script(&wrapper_path, wrapper);
+
+        Some(MultiForkingShellWrapper {
+            command: vec![
+                shell.to_string_lossy().into_owned(),
+                wrapper_path.to_string_lossy().into_owned(),
+                python,
+                script_path.to_string_lossy().into_owned(),
+            ],
+            _temp_dir: temp_dir,
+            output_path,
+        })
+    }
+
+    fn assert_multi_forking_shell_wrapper_always_errors(context: &str) {
+        let Some(fixture) = multi_forking_shell_wrapper(context) else {
+            return;
+        };
+
+        let output_path_str = fixture.output_path_string();
+        let command = fixture.command_args();
+        let child = spawn_chronon_run_with_options(&[], &output_path_str, "2", &command);
+        let output = child
+            .wait_with_output()
+            .expect("Failed to wait for chronon");
+
+        assert!(
+            !output.status.success(),
+            "{context}: expected chronon to reject ambiguous Python children\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_stderr_contains(
+            &output,
+            "multiple Python child processes",
+            "multi-child wrapper should always error",
+        );
+        assert_stderr_contains(
+            &output,
+            "Restructure the wrapper",
+            "multi-child wrapper error should tell the user how to recover",
+        );
+    }
+
     fn assert_subprocess_wrapper_exec_chain_with_delay(
         delay_secs: &str,
         extra_run_args: &[&str],
@@ -2334,6 +2454,18 @@ profiled_sleep()
         assert_spawn_trampoline_exec_chain_with_options(
             &[],
             "Spawn Python via trampoline exec chain",
+        );
+    }
+
+    #[test]
+    fn test_run_spawn_follows_forked_python_shell_wrapper() {
+        assert_spawn_forking_shell_wrapper("Spawn Python through non-exec shell wrapper");
+    }
+
+    #[test]
+    fn test_run_rejects_multi_forking_shell_wrapper() {
+        assert_multi_forking_shell_wrapper_always_errors(
+            "Reject ambiguous multi-fork shell wrapper",
         );
     }
 

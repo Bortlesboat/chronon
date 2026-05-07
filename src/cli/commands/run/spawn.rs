@@ -29,7 +29,7 @@ use super::config::{
 use super::lifecycle::check_early_exit;
 use super::lifecycle::{ensure_exception_detection_supported, kill_child, shutdown_profiled_child};
 use super::session::{run_profiling_session, ProfilingSession};
-use super::startup;
+use super::startup::{self, ForkedChildPolicy, StartupTarget};
 use super::RunConfig;
 
 struct SpawnRequest {
@@ -104,7 +104,7 @@ pub(super) fn run_spawn(
     let result = run_profiling_session(&mut target.unwinder, &session);
 
     drop(target.unwinder);
-    shutdown_profiled_child(&mut target.child);
+    shutdown_profiled_child(&mut target.child, target.pid);
 
     if let Err(err) = result {
         fatal_with(err);
@@ -178,7 +178,7 @@ fn bootstrap_spawn_target(
         "spawn profiling mode resolved"
     );
 
-    let uninit_unwinder = if matches!(request.startup, SpawnStartup::Direct) {
+    let startup_target = if matches!(request.startup, SpawnStartup::Direct) {
         #[cfg(feature = "native")]
         {
             std::thread::sleep(Duration::from_millis(50));
@@ -189,7 +189,7 @@ fn bootstrap_spawn_target(
                 "creating native-only unwinder for spawned process"
             );
 
-            match AnyUnwinder::create_native_only(
+            let unwinder = match AnyUnwinder::create_native_only(
                 pid,
                 mode,
                 unwinder_config.native,
@@ -207,7 +207,8 @@ fn bootstrap_spawn_target(
                         ),
                     );
                 }
-            }
+            };
+            StartupTarget::new(pid, unwinder)
         }
 
         #[cfg(not(feature = "native"))]
@@ -217,6 +218,7 @@ fn bootstrap_spawn_target(
         }
     } else {
         let startup_timeout = Duration::from_millis(config.startup_timeout_ms);
+        let forked_child_policy = ForkedChildPolicy::for_launch_kind(request.launch_kind);
         let startup_context = startup::StartupProbeContext::new(
             &request.executable,
             request.launch_kind,
@@ -224,6 +226,7 @@ fn bootstrap_spawn_target(
             &config.opts,
             unwinder_config,
             startup_timeout,
+            forked_child_policy,
         );
         let startup_result = if matches!(request.startup, SpawnStartup::TraceExec) {
             tracing::debug!(
@@ -244,9 +247,22 @@ fn bootstrap_spawn_target(
             fatal_with(err.into_diagnostic(&request.display_cmd(), &request.executable))
         })
     };
+    let StartupTarget {
+        pid: target_pid,
+        unwinder: uninit_unwinder,
+    } = startup_target;
+    if target_pid != pid {
+        write_status_line(format_args!(
+            "{} Following Python child {} from wrapper {}...",
+            symbols::BULLET.cyan(),
+            target_pid.to_string().yellow().bold(),
+            pid.to_string().yellow().bold()
+        ));
+    }
     tracing::debug!(
         target: "chronon::startup::spawn",
-        pid,
+        pid = target_pid,
+        root_pid = child.id() as i32,
         "spawn startup returned an unwinder"
     );
     let thread_selection = config.opts.capture.thread_selection();
@@ -254,7 +270,7 @@ fn bootstrap_spawn_target(
         Ok(unwinder) => {
             tracing::debug!(
                 target: "chronon::startup::spawn",
-                pid,
+                pid = target_pid,
                 ?thread_selection,
                 "spawn startup unwinder initialized"
             );
@@ -269,12 +285,12 @@ fn bootstrap_spawn_target(
                 }
                 _ => target_error_diagnostic(
                     format!(
-                        "Chronon attached to process {pid}, but profiling could not be initialized."
+                        "Chronon attached to process {target_pid}, but profiling could not be initialized."
                     ),
                     &err,
                 ),
             };
-            kill_child(&mut child);
+            shutdown_profiled_child(&mut child, target_pid);
             fatal_with(diagnostic);
         }
     };
@@ -282,19 +298,19 @@ fn bootstrap_spawn_target(
     if let Err(err) = ensure_exception_detection_supported(&config.opts.capture.mode, &unwinder) {
         tracing::debug!(
             target: "chronon::startup::spawn",
-            pid,
+            pid = target_pid,
             "spawn startup unwinder does not support requested exception mode"
         );
-        kill_child(&mut child);
+        shutdown_profiled_child(&mut child, target_pid);
         fatal_with(err);
     }
     tracing::debug!(
         target: "chronon::startup::spawn",
-        pid,
+        pid = target_pid,
         "spawn startup complete; entering profiling loop"
     );
     BootstrappedTarget {
-        pid,
+        pid: target_pid,
         unwinder,
         child,
     }
