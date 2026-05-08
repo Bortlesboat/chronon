@@ -1,0 +1,218 @@
+//! Value enums shared across CLI subcommand definitions.
+//!
+//! Most of these are clap `ValueEnum` types that show up as `--foo` choices
+//! in `--help`; their `impl` blocks provide the conversions used by the
+//! runtime side of each command.
+
+use clap::ValueEnum;
+
+/// User-facing startup-probe technique for spawned targets.
+///
+/// `--native-only` overrides this and skips startup probing entirely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum StartupMethod {
+    /// Trace exec transitions to attach at the earliest Python-ready point.
+    TraceExec,
+    /// Poll the target for Python readiness without intercepting exec.
+    Poll,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ThreadMode {
+    /// Profile all threads
+    All,
+    /// Profile only the main thread
+    Main,
+    /// Profile only the active Python thread (GIL holder)
+    Active,
+}
+
+impl ThreadMode {
+    #[must_use]
+    pub fn thread_selection(self) -> chronon::ThreadSelection {
+        match self {
+            ThreadMode::All => chronon::ThreadSelection::AllThreads,
+            ThreadMode::Main => chronon::ThreadSelection::MainThread,
+            ThreadMode::Active => chronon::ThreadSelection::OnlyActive,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ProfileMode {
+    /// All threads, no CPU status check (fastest)
+    Wall,
+    /// Only threads on CPU
+    Cpu,
+    /// Only threads holding GIL
+    Gil,
+    /// All threads with full status
+    All,
+    /// Only threads with active exceptions (requires Python 3.15+)
+    Exception,
+}
+
+impl ProfileMode {
+    pub fn to_profiling_mode(self) -> chronon::ProfilingMode {
+        match self {
+            ProfileMode::Wall => chronon::ProfilingMode::Wall,
+            ProfileMode::Cpu => chronon::ProfilingMode::Cpu,
+            ProfileMode::Gil => chronon::ProfilingMode::Gil,
+            ProfileMode::All => chronon::ProfilingMode::All,
+            ProfileMode::Exception => chronon::ProfilingMode::Exception,
+        }
+    }
+
+    #[must_use]
+    pub fn thread_selection(self) -> chronon::ThreadSelection {
+        match self {
+            ProfileMode::Gil => chronon::ThreadSelection::OnlyActive,
+            ProfileMode::Wall | ProfileMode::Cpu | ProfileMode::All | ProfileMode::Exception => {
+                chronon::ThreadSelection::AllThreads
+            }
+        }
+    }
+
+    /// Returns true if this mode requires Python 3.15+ for exception detection.
+    pub fn requires_exception_detection(&self) -> bool {
+        matches!(self, ProfileMode::Exception)
+    }
+
+    /// Returns true if this mode requires a Python process.
+    ///
+    /// GIL and Exception modes are Python-specific concepts that have no
+    /// meaning for native-only profiling.
+    pub fn requires_python(&self) -> bool {
+        matches!(self, ProfileMode::Gil | ProfileMode::Exception)
+    }
+
+    /// Returns the CLI name of this mode for use in error messages.
+    #[inline]
+    pub fn name(&self) -> &'static str {
+        match self {
+            ProfileMode::Wall => "wall",
+            ProfileMode::Cpu => "cpu",
+            ProfileMode::Gil => "gil",
+            ProfileMode::All => "all",
+            ProfileMode::Exception => "exception",
+        }
+    }
+}
+
+#[derive(Clone, ValueEnum, Default)]
+pub enum CoreLibMethod {
+    /// Try rendezvous first, fall back to `NT_FILE`
+    #[default]
+    Auto,
+    /// Use rendezvous structure (`r_debug` via `DT_DEBUG`)
+    Rendezvous,
+    /// Use `NT_FILE` note
+    NtFile,
+}
+
+#[derive(Clone, Copy, ValueEnum, Default)]
+pub enum OutputFormat {
+    /// Flamegraph SVG output
+    #[default]
+    Flamegraph,
+    /// Binary profile format (for post-processing)
+    Binary,
+    /// Firefox Profiler JSON format (<https://profiler.firefox.com/>)
+    Gecko,
+    /// Speedscope JSON format (<https://www.speedscope.app/>)
+    Speedscope,
+    /// Chrome Trace Event JSON format (<https://ui.perfetto.dev/>)
+    Chrometrace,
+    /// Collapsed/folded stack format (for FlameGraph tools)
+    Stackcollapse,
+}
+
+impl OutputFormat {
+    /// Returns the default output filename for this format.
+    pub fn default_filename(&self) -> &'static str {
+        match self {
+            OutputFormat::Flamegraph => "profile.svg",
+            OutputFormat::Binary => "profile.bin",
+            OutputFormat::Gecko => "profile.gecko.json",
+            OutputFormat::Speedscope => "profile.speedscope.json",
+            OutputFormat::Chrometrace => "profile.chrometrace.json",
+            OutputFormat::Stackcollapse => "profile.folded",
+        }
+    }
+
+    /// Returns the CLI value name used with `--format`.
+    pub fn cli_name(&self) -> &'static str {
+        match self {
+            OutputFormat::Flamegraph => "flamegraph",
+            OutputFormat::Binary => "binary",
+            OutputFormat::Gecko => "gecko",
+            OutputFormat::Speedscope => "speedscope",
+            OutputFormat::Chrometrace => "chrometrace",
+            OutputFormat::Stackcollapse => "stackcollapse",
+        }
+    }
+
+    /// Returns a human-readable description of the format.
+    pub fn label(&self) -> &'static str {
+        match self {
+            OutputFormat::Flamegraph => "flamegraph SVG",
+            OutputFormat::Binary => "binary profile",
+            OutputFormat::Gecko => "Firefox Profiler JSON",
+            OutputFormat::Speedscope => "speedscope JSON",
+            OutputFormat::Chrometrace => "Chrome Trace Event JSON (Perfetto)",
+            OutputFormat::Stackcollapse => "collapsed stacks",
+        }
+    }
+
+    /// Returns the URL of an interactive viewer for this format, if any.
+    #[must_use]
+    pub fn viewer_url(self) -> Option<&'static str> {
+        match self {
+            OutputFormat::Speedscope => {
+                Some("https://www.speedscope.app/")
+            }
+            OutputFormat::Gecko => Some("https://profiler.firefox.com/"),
+            OutputFormat::Chrometrace => Some("https://ui.perfetto.dev/"),
+            OutputFormat::Flamegraph | OutputFormat::Binary | OutputFormat::Stackcollapse => None,
+        }
+    }
+
+    /// Whether this format can be produced by replaying a merged bundle.
+    #[must_use]
+    pub fn supports_merge(self) -> bool {
+        matches!(self, Self::Gecko | Self::Speedscope | Self::Chrometrace)
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum, Default)]
+pub enum ReplayOutputFormat {
+    /// Flamegraph SVG output
+    #[default]
+    Flamegraph,
+    /// Firefox Profiler JSON format (<https://profiler.firefox.com/>)
+    Gecko,
+    /// Speedscope JSON format (<https://www.speedscope.app/>)
+    Speedscope,
+    /// Chrome Trace Event JSON format (<https://ui.perfetto.dev/>)
+    Chrometrace,
+    /// Collapsed/folded stack format (for FlameGraph tools)
+    Stackcollapse,
+}
+
+impl ReplayOutputFormat {
+    #[must_use]
+    pub fn as_output_format(self) -> OutputFormat {
+        match self {
+            Self::Flamegraph => OutputFormat::Flamegraph,
+            Self::Gecko => OutputFormat::Gecko,
+            Self::Speedscope => OutputFormat::Speedscope,
+            Self::Chrometrace => OutputFormat::Chrometrace,
+            Self::Stackcollapse => OutputFormat::Stackcollapse,
+        }
+    }
+
+    #[must_use]
+    pub fn supports_merge(self) -> bool {
+        matches!(self, Self::Gecko | Self::Speedscope | Self::Chrometrace)
+    }
+}
