@@ -87,7 +87,7 @@ impl PendingPythonSubprocesses {
         now: Instant,
         grace_timeout: Duration,
         mut pid_exists: impl FnMut(i32) -> bool,
-        mut is_python_process: impl FnMut(i32) -> bool,
+        mut is_python_process: impl FnMut(i32) -> chronon_process::Result<()>,
     ) -> PendingPythonPollOutcome {
         let mut outcome = PendingPythonPollOutcome::default();
 
@@ -102,15 +102,26 @@ impl PendingPythonSubprocesses {
                 return false;
             }
 
-            if is_python_process(pending.pid) {
-                tracing::debug!(
-                    target: "chronon::subprocess",
-                    child_pid = pending.pid,
-                    elapsed_ms = now.saturating_duration_since(pending.first_seen_at).as_millis(),
-                    "subprocess became Python within grace window"
-                );
-                outcome.ready.push(pending.pid);
-                return false;
+            match is_python_process(pending.pid) {
+                Ok(()) => {
+                    tracing::debug!(
+                        target: "chronon::subprocess",
+                        child_pid = pending.pid,
+                        elapsed_ms = now.saturating_duration_since(pending.first_seen_at).as_millis(),
+                        "subprocess became Python within grace window"
+                    );
+                    outcome.ready.push(pending.pid);
+                    return false;
+                }
+                Err(err) if !err.is_not_python() => {
+                    tracing::warn!(
+                        target: "chronon::subprocess",
+                        child_pid = pending.pid,
+                        error = %err,
+                        "could not probe subprocess for Python readiness"
+                    );
+                }
+                Err(_) => {}
             }
 
             if now.saturating_duration_since(pending.first_seen_at) >= grace_timeout {
@@ -336,7 +347,7 @@ fn finalize_pending_python(
         Instant::now(),
         grace_timeout,
         chronon_process::state::process_exists,
-        chronon::is_python_process,
+        chronon::try_is_python_process,
     );
     let ready = record_pre_attach_outcome(run, drained, grace_timeout, config.capture);
     let ready_on_shutdown = ready.len();
@@ -524,7 +535,7 @@ pub fn spawn_tracker(
                     now,
                     subprocess_startup_timeout,
                     chronon_process::state::process_exists,
-                    chronon::is_python_process,
+                    chronon::try_is_python_process,
                 );
                 record_python_poll_outcome(&mut run, outcome, &config, subprocess_startup_timeout);
 
@@ -764,7 +775,13 @@ mod tests {
             now + Duration::from_millis(500),
             Duration::from_millis(1_500),
             |_pid| true,
-            |pid| pid == 42,
+            |pid| {
+                if pid == 42 {
+                    Ok(())
+                } else {
+                    Err(chronon_process::Error::NotPython("test".into()))
+                }
+            },
         );
         assert_eq!(ready.ready, vec![42]);
         assert!(ready.disappeared.is_empty());
@@ -774,7 +791,7 @@ mod tests {
             now + Duration::from_millis(600),
             Duration::from_millis(1_500),
             |_pid| true,
-            |_pid| true,
+            |_pid| Ok(()),
         );
         assert!(
             second.ready.is_empty(),
@@ -792,7 +809,7 @@ mod tests {
             now + Duration::from_millis(250),
             Duration::from_millis(1_500),
             |_pid| false,
-            |_pid| false,
+            |_pid| Err(chronon_process::Error::NotPython("test".into())),
         );
 
         assert!(ready.ready.is_empty());
@@ -810,12 +827,35 @@ mod tests {
             now + Duration::from_millis(1_500),
             Duration::from_millis(1_500),
             |_pid| true,
-            |_pid| false,
+            |_pid| Err(chronon_process::Error::NotPython("test".into())),
         );
 
         assert!(ready.ready.is_empty());
         assert_eq!(ready.timed_out, vec![9]);
         assert!(pending.subprocesses.is_empty());
+    }
+
+    #[test]
+    fn pending_python_subprocess_survives_probe_failure() {
+        let now = Instant::now();
+        let mut pending = PendingPythonSubprocesses::default();
+        pending.observe(13, now);
+
+        let outcome = pending.take_ready(
+            now + Duration::from_millis(500),
+            Duration::from_millis(1_500),
+            |_pid| true,
+            |_pid| Err(chronon_process::Error::PermissionDenied("EACCES".into())),
+        );
+
+        assert!(outcome.ready.is_empty());
+        assert!(outcome.disappeared.is_empty());
+        assert!(outcome.timed_out.is_empty());
+        assert_eq!(
+            pending.subprocesses.len(),
+            1,
+            "probe failure inside grace window must keep the pid pending for re-poll",
+        );
     }
 
     #[test]

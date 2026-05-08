@@ -179,9 +179,19 @@ pub fn validate_debug_offsets(
 }
 
 /// Check if a process is a Python process by looking for `PyRuntime`.
+///
+/// Returns `false` for any error including EACCES; use
+/// [`try_is_python_process`] to distinguish "not Python" from "couldn't tell".
 #[must_use]
 pub fn is_python_process(pid: libc::pid_t) -> bool {
-    matches!(runtime::search::get_py_runtime_address(pid), Ok(addr) if addr != 0)
+    try_is_python_process(pid).is_ok()
+}
+
+/// Fallible variant of [`is_python_process`]: `Ok(())` is Python,
+/// `Err(_)` with `is_not_python()` is genuinely not Python, any other
+/// `Err(_)` is a probe failure (typically EACCES on `/proc/<pid>/maps`).
+pub fn try_is_python_process(pid: libc::pid_t) -> chronon_process::Result<()> {
+    runtime::search::get_py_runtime_address(pid).map(|_| ())
 }
 
 pub use chronon_process::startup::is_python_module;

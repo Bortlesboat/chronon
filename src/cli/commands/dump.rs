@@ -270,17 +270,25 @@ fn dispatch_dump(
             }
         }
 
-        if !chronon::is_python_process(p) {
-            #[cfg(feature = "native")]
-            if opts.capture.native {
-                return run_live_native_only_dump(out, p, config.native, opts);
-            }
+        match chronon::try_is_python_process(p) {
+            Ok(()) => {}
+            Err(err) if err.is_not_python() => {
+                #[cfg(feature = "native")]
+                if opts.capture.native {
+                    return run_live_native_only_dump(out, p, config.native, opts);
+                }
 
-            fatal_with(
-                CliDiagnostic::error(non_python_summary(p))
-                    .detail("Chronon's default dump mode reads Python frames. This target only exposes native stacks.")
-                    .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely."),
-            );
+                fatal_with(
+                    CliDiagnostic::error(non_python_summary(p))
+                        .detail("Chronon's default dump mode reads Python frames. This target only exposes native stacks.")
+                        .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely."),
+                );
+            }
+            Err(err) => fatal_with(target_pid_diagnostic(
+                format!("Chronon couldn't determine whether process {p} is running Python."),
+                &err,
+                p,
+            )),
         }
 
         let unwinder = AnyUnwinder::create(p, config).unwrap_or_else(|err| {

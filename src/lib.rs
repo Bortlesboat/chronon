@@ -280,19 +280,19 @@ pub use api::{sample, sample_with};
 
 pub use chronon_unwind::{
     attach, get_member_address, get_member_i32, get_member_i64, get_member_u32, get_member_u64,
-    is_prerelease_version, is_python_process, validate_debug_offsets, ActivityRank, CodeObjectAddr,
-    CodeObjectCache, DebugConfig, Error, ErrorContext, ErrorStatsFormatter, FrameAddr, FrameCache,
-    FrameCacheConfig, FrameInfo, FrameList, FrameListAllIter, FrameListAllStackIter,
-    FrameListFlamegraphIter, FrameListIter, FrameRef, FrameWalkContext, Initialized,
-    InitializedPythonUnwinder, InterpreterResult, InterpreterStateAddr, LocationInfo, MockProcess,
-    NativeFrameInfo, NativeThreadId, NativeUnwindConfig, NoNativeCapture, NodeKind, ObjectAddr,
-    ObjectType, PhaseTimingStats, Process, ProcessMemory, ProfilingConfig, ProfilingMode,
-    PyDebugOffsets, PythonRuntime, PythonThreadId, PythonUnwindConfig, PythonUnwinder,
-    RemoteAddress, RemoteUnwinder, Result, SampleErrorKind, SampleErrorStats, Stack,
-    StackChunkInfo, StackChunkList, StackFrame, StackFrameRef, StructOffset, TLBCIndex, ThreadInfo,
-    ThreadSelection, ThreadState, ThreadStateAddr, ThreadStatus, UnwinderConfig, UnwinderStats,
-    DEFAULT_NATIVE_STACK_SIZE, FRAME_CACHE_MAX_FRAMES, INTERP_STATE_BUFFER_SIZE, MAX_PYLONG_DIGITS,
-    SYNTHETIC_FILENAME,
+    is_prerelease_version, is_python_process, try_is_python_process, validate_debug_offsets,
+    ActivityRank, CodeObjectAddr, CodeObjectCache, DebugConfig, Error, ErrorContext,
+    ErrorStatsFormatter, FrameAddr, FrameCache, FrameCacheConfig, FrameInfo, FrameList,
+    FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter, FrameListIter, FrameRef,
+    FrameWalkContext, Initialized, InitializedPythonUnwinder, InterpreterResult,
+    InterpreterStateAddr, LocationInfo, MockProcess, NativeFrameInfo, NativeThreadId,
+    NativeUnwindConfig, NoNativeCapture, NodeKind, ObjectAddr, ObjectType, PhaseTimingStats,
+    Process, ProcessMemory, ProfilingConfig, ProfilingMode, PyDebugOffsets, PythonRuntime,
+    PythonThreadId, PythonUnwindConfig, PythonUnwinder, RemoteAddress, RemoteUnwinder, Result,
+    SampleErrorKind, SampleErrorStats, Stack, StackChunkInfo, StackChunkList, StackFrame,
+    StackFrameRef, StructOffset, TLBCIndex, ThreadInfo, ThreadSelection, ThreadState,
+    ThreadStateAddr, ThreadStatus, UnwinderConfig, UnwinderStats, DEFAULT_NATIVE_STACK_SIZE,
+    FRAME_CACHE_MAX_FRAMES, INTERP_STATE_BUFFER_SIZE, MAX_PYLONG_DIGITS, SYNTHETIC_FILENAME,
 };
 
 #[cfg(target_os = "linux")]

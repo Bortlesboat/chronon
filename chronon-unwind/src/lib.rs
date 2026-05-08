@@ -373,7 +373,8 @@ macro_rules! debug_log {
 }
 
 pub use chronon_python_engine::{
-    is_prerelease_version, is_python_module, is_python_process, validate_debug_offsets,
+    is_prerelease_version, is_python_module, is_python_process, try_is_python_process,
+    validate_debug_offsets,
 };
 
 /// Result of unwinding all threads in an interpreter.
