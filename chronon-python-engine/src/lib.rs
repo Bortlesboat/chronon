@@ -30,7 +30,7 @@
 //! // 3.12 runtime) also tells us the byte offset of every internal field we
 //! // need for frame walking.
 //! let handle = attach(pid)?;
-//! let size = offsets::debug_offsets_size_for_version(13);
+//! let size = offsets::debug_offsets_size_for_version(3, 13).unwrap();
 //! let raw = handle.read_memory(RemoteAddress::new(runtime_addr), size)?;
 //! if let Some(parsed) = offsets::parse_debug_offsets(&raw) {
 //!     println!("Python {}.{}.{}",

@@ -356,20 +356,27 @@ fn discover_debug_offsets<P: crate::ProcessMemory>(
 
     if header.validate_cookie() {
         // Standard Python 3.13+
+        let major = header.major_version();
         let minor = header.minor_version();
-        let full_size = chronon_python_engine::offsets::debug_offsets_size_for_version(minor);
+        let full_size =
+            chronon_python_engine::offsets::debug_offsets_size_for_version(major, minor)
+                .ok_or_else(|| {
+                    Error::NotPython(format!(
+                        "Unsupported CPython {major}.{minor} debug-offset layout"
+                    ))
+                })?;
         let data = process
             .read_memory(runtime_start_address, full_size)
             .with_context(|| {
                 format!(
-                    "while reading the full CPython 3.{minor} debug-offset table from PyRuntime at 0x{:x}",
+                    "while reading the full CPython {major}.{minor} debug-offset table from PyRuntime at 0x{:x}",
                     runtime_start_address.as_usize()
                 )
             })?;
         let offsets =
             chronon_python_engine::offsets::parse_debug_offsets(&data).ok_or_else(|| {
                 Error::NotPython(format!(
-                    "Failed to parse debug offsets for Python 3.{minor}"
+                    "Failed to parse debug offsets for Python {major}.{minor}"
                 ))
             })?;
 

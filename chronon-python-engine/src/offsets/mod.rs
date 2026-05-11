@@ -34,6 +34,11 @@ impl PyDebugOffsetsHeader {
     }
 
     #[must_use]
+    pub fn major_version(&self) -> u32 {
+        ((self.version >> 24) & 0xFF) as u32
+    }
+
+    #[must_use]
     pub fn minor_version(&self) -> u32 {
         ((self.version >> 16) & 0xFF) as u32
     }
@@ -59,6 +64,7 @@ pub fn parse_debug_offsets(data: &[u8]) -> Option<PyDebugOffsets> {
         cookie = %format!("{:02x?}", header.cookie),
         cookie_str = %String::from_utf8_lossy(&header.cookie),
         version_raw = %format!("0x{:016x}", header.version),
+        major = header.major_version(),
         minor = header.minor_version(),
         cookie_valid = header.validate_cookie(),
         "parse_debug_offsets: parsed header"
@@ -67,20 +73,26 @@ pub fn parse_debug_offsets(data: &[u8]) -> Option<PyDebugOffsets> {
         return None;
     }
 
+    let major = header.major_version();
     let minor = header.minor_version();
+    if major != 3 {
+        return None;
+    }
+
     tracing::trace!(
+        major = major,
         minor = minor,
         data_len = data.len(),
-        "parse_debug_offsets: dispatching to version-specific parser for 3.{}",
+        "parse_debug_offsets: dispatching to version-specific parser for {}.{}",
+        major,
         minor
     );
 
     match minor {
         13 => v313::parse(data),
         14 => v314::parse(data),
-        // 3.15+ uses the 3.15 wire layout and is then converted to the
-        // canonical in-memory representation.
-        _ => v315::parse(data),
+        15 | 16 => v315::parse(data),
+        _ => None,
     }
 }
 
@@ -90,18 +102,20 @@ pub fn parse_debug_offsets_312(data: &[u8]) -> Option<PyDebugOffsets> {
     v312::parse(data)
 }
 
-/// Get the expected debug offsets size for a given Python minor version
+/// Get the expected debug offsets size for a given Python version.
 #[must_use]
-pub fn debug_offsets_size_for_version(minor: u32) -> usize {
-    match minor {
+pub fn debug_offsets_size_for_version(major: u32, minor: u32) -> Option<usize> {
+    if major != 3 {
+        return None;
+    }
+
+    Some(match minor {
         12 => std::mem::size_of::<v312::PyDebugOffsets312>(),
         13 => std::mem::size_of::<v313::PyDebugOffsets313>(),
         14 => std::mem::size_of::<v314::PyDebugOffsets314>(),
-        // 3.15+ is parsed from the raw 3.15 wire layout, which is smaller than
-        // the canonical Rust representation because the latter includes
-        // `thread_state.gc_frame` for older-version normalization.
-        _ => std::mem::size_of::<v315::PyDebugOffsets315>(),
-    }
+        15 | 16 => std::mem::size_of::<v315::PyDebugOffsets315>(),
+        _ => return None,
+    })
 }
 
 /// Validates that all debug offset sizes fit within our fixed buffer sizes.
@@ -299,13 +313,67 @@ mod tests {
     }
 
     #[test]
-    fn test_debug_offsets_size_for_version_uses_raw_315_layout() {
+    fn test_debug_offsets_size_for_version_uses_versioned_wire_layouts() {
         assert_eq!(
-            debug_offsets_size_for_version(15),
+            debug_offsets_size_for_version(3, 15).unwrap(),
             std::mem::size_of::<v315::PyDebugOffsets315>()
         );
-        assert!(
-            std::mem::size_of::<PyDebugOffsets>() > std::mem::size_of::<v315::PyDebugOffsets315>()
+        assert_eq!(
+            debug_offsets_size_for_version(3, 16).unwrap(),
+            std::mem::size_of::<v315::PyDebugOffsets315>()
         );
+        assert_eq!(debug_offsets_size_for_version(3, 17), None);
+        assert_eq!(debug_offsets_size_for_version(4, 15), None);
+    }
+
+    #[test]
+    fn parse_debug_offsets_rejects_non_cpython_3_major_version() {
+        let raw = v315::PyDebugOffsets315 {
+            cookie: *PY_DEBUG_COOKIE,
+            version: (4 << 24) | (15 << 16) | 0xF0,
+            ..v315::PyDebugOffsets315::default()
+        };
+
+        assert!(parse_debug_offsets(bytemuck::bytes_of(&raw)).is_none());
+    }
+
+    #[test]
+    fn parse_debug_offsets_keeps_315_tail_groups_aligned() {
+        assert_eq!(
+            std::mem::offset_of!(v315::PyDebugOffsets315, tuple_object),
+            std::mem::offset_of!(v315::PyDebugOffsets315, heap_type_object)
+                + std::mem::size_of::<v315::HeapTypeObjectOffsets315>()
+        );
+        assert_eq!(
+            std::mem::offset_of!(v315::PyDebugOffsets315, gc),
+            std::mem::offset_of!(v315::PyDebugOffsets315, unicode_object)
+                + std::mem::size_of::<v315::UnicodeObjectOffsets315>()
+        );
+
+        const TYPE_BASICSIZE_SENTINEL: u64 = 0x3160_0001;
+        const TYPE_DICTOFFSET_SENTINEL: u64 = 0x3160_0002;
+        const HEAP_CACHED_KEYS_SENTINEL: u64 = 0x3160_0003;
+        const TUPLE_SIZE_SENTINEL: u64 = 0x3160_0004;
+        const UNICODE_COMPACT_SIZE_SENTINEL: u64 = 0x3160_0005;
+        const GC_SIZE_SENTINEL: u64 = 0x3160_0006;
+
+        let mut raw = v315::PyDebugOffsets315 {
+            cookie: *PY_DEBUG_COOKIE,
+            version: (3 << 24) | (15 << 16) | 0xB1,
+            ..v315::PyDebugOffsets315::default()
+        };
+
+        raw.type_object.tp_basicsize = TYPE_BASICSIZE_SENTINEL;
+        raw.type_object.tp_dictoffset = TYPE_DICTOFFSET_SENTINEL;
+        raw.heap_type_object.ht_cached_keys = HEAP_CACHED_KEYS_SENTINEL;
+        raw.tuple_object.size = TUPLE_SIZE_SENTINEL;
+        raw.unicode_object.compactunicodeobject_size = UNICODE_COMPACT_SIZE_SENTINEL;
+        raw.gc.size = GC_SIZE_SENTINEL;
+
+        let parsed = parse_debug_offsets(bytemuck::bytes_of(&raw)).unwrap();
+
+        assert_eq!(parsed.tuple_object.size, raw.tuple_object.size);
+        assert_eq!(parsed.gc.size, raw.gc.size);
+        assert_ne!(parsed.gc.size, raw.unicode_object.compactunicodeobject_size);
     }
 }

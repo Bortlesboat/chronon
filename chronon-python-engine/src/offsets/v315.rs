@@ -95,6 +95,58 @@ pub struct GCOffsets315 {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub struct TypeObjectOffsets315 {
+    pub size: u64,
+    pub tp_name: u64,
+    pub tp_repr: u64,
+    pub tp_flags: u64,
+    pub tp_basicsize: u64,
+    pub tp_dictoffset: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub struct HeapTypeObjectOffsets315 {
+    pub size: u64,
+    pub ht_cached_keys: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub struct UnicodeObjectOffsets315 {
+    pub size: u64,
+    pub state: u64,
+    pub length: u64,
+    pub asciiobject_size: u64,
+    pub compactunicodeobject_size: u64,
+}
+
+impl TypeObjectOffsets315 {
+    #[must_use]
+    fn canonical(self) -> TypeObjectOffsets {
+        TypeObjectOffsets {
+            size: self.size,
+            tp_name: self.tp_name,
+            tp_repr: self.tp_repr,
+            tp_flags: self.tp_flags,
+        }
+    }
+}
+
+impl UnicodeObjectOffsets315 {
+    #[must_use]
+    fn canonical(self) -> UnicodeObjectOffsets {
+        UnicodeObjectOffsets {
+            size: self.size,
+            state: self.state,
+            length: self.length,
+            asciiobject_size: self.asciiobject_size,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct PyDebugOffsets315 {
     pub cookie: [u8; 8],
     pub version: u64,
@@ -106,7 +158,8 @@ pub struct PyDebugOffsets315 {
     pub interpreter_frame: InterpreterFrameOffsets315,
     pub code_object: CodeObjectOffsets315,
     pub pyobject: PyObjectOffsets,
-    pub type_object: TypeObjectOffsets,
+    pub type_object: TypeObjectOffsets315,
+    pub heap_type_object: HeapTypeObjectOffsets315,
     pub tuple_object: TupleObjectOffsets,
     pub list_object: ListObjectOffsets,
     pub set_object: SetObjectOffsets,
@@ -114,7 +167,7 @@ pub struct PyDebugOffsets315 {
     pub float_object: FloatObjectOffsets,
     pub long_object: LongObjectOffsets,
     pub bytes_object: BytesObjectOffsets,
-    pub unicode_object: UnicodeObjectOffsets,
+    pub unicode_object: UnicodeObjectOffsets315,
     pub gc: GCOffsets315,
     pub gen_object: GenObjectOffsets,
     pub llist_node: LlistNodeOffsets,
@@ -190,7 +243,7 @@ pub fn convert_to_canonical(src: &PyDebugOffsets315) -> PyDebugOffsets {
             co_tlbc: src.code_object.co_tlbc,
         },
         pyobject: src.pyobject,
-        type_object: src.type_object,
+        type_object: src.type_object.canonical(),
         tuple_object: src.tuple_object,
         list_object: src.list_object,
         set_object: src.set_object,
@@ -198,7 +251,7 @@ pub fn convert_to_canonical(src: &PyDebugOffsets315) -> PyDebugOffsets {
         float_object: src.float_object,
         long_object: src.long_object,
         bytes_object: src.bytes_object,
-        unicode_object: src.unicode_object,
+        unicode_object: src.unicode_object.canonical(),
         gc: GCOffsets {
             size: src.gc.size,
             collecting: src.gc.collecting,
