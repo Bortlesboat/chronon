@@ -516,7 +516,7 @@ fn collect_frames_for_thread<
         // CPython offset values fit in usize on 64-bit platforms
         let lpf_addr = current_tstate.as_remote()
             + unwinder.debug_offsets.thread_state.last_profiled_frame as usize;
-        if interp_matches {
+        if interp_matches && frame_addr != last_profiled_frame {
             if let Err(write_err) = unwinder
                 .handle
                 .write_memory(lpf_addr, &frame_addr.as_usize().to_ne_bytes())
