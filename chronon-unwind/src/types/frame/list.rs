@@ -6,11 +6,18 @@ use std::rc::Rc;
 use crate::native::{HybridFrame, HybridStack, NativeFrame};
 use chronon_python_engine::FrameInfo;
 
+#[inline]
+fn add_size_hints(a: (usize, Option<usize>), b: (usize, Option<usize>)) -> (usize, Option<usize>) {
+    let lo = a.0 + b.0;
+    let hi = a.1.zip(b.1).map(|(x, y)| x + y);
+    (lo, hi)
+}
+
 /// Private inner representation of a frame list.
 ///
 /// This enum is not exposed to users - they interact only through the
 /// opaque `FrameList` struct and its iteration methods.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum FrameListInner {
     /// Owned vector of frames (no caching)
     Owned(Vec<FrameInfo>),
@@ -36,7 +43,7 @@ enum FrameListInner {
 ///
 /// Users iterate over frames using the provided methods rather than
 /// pattern matching on internal representation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FrameList {
     inner: FrameListInner,
 }
@@ -207,6 +214,26 @@ impl FrameList {
                 start_idx,
             } if fresh.is_empty() && *start_idx == 0 => Some(Rc::as_ptr(tail) as usize),
             _ => None,
+        }
+    }
+
+    /// Get the first (top-of-stack) Python frame, if any.
+    ///
+    /// For hybrid stacks, returns the first Python frame (leading native frames are skipped).
+    #[inline]
+    #[must_use]
+    pub fn first(&self) -> Option<&FrameInfo> {
+        match &self.inner {
+            FrameListInner::Owned(v) => v.first(),
+            FrameListInner::Cached {
+                fresh,
+                tail,
+                start_idx,
+            } => fresh.first().or_else(|| tail.get(*start_idx)),
+            FrameListInner::Hybrid(h) => h.frames.iter().find_map(|f| match f {
+                HybridFrame::Python(pf) => Some(pf),
+                HybridFrame::Native(_) => None,
+            }),
         }
     }
 
@@ -401,16 +428,7 @@ impl<'a> Iterator for FrameListIter<'a> {
             FrameListIter::Cached {
                 fresh_iter,
                 cached_iter,
-            } => {
-                let (fresh_lo, fresh_hi) = fresh_iter.size_hint();
-                let (cached_lo, cached_hi) = cached_iter.size_hint();
-                let lo = fresh_lo + cached_lo;
-                let hi = match (fresh_hi, cached_hi) {
-                    (Some(a), Some(b)) => Some(a + b),
-                    _ => None,
-                };
-                (lo, hi)
-            }
+            } => add_size_hints(fresh_iter.size_hint(), cached_iter.size_hint()),
             FrameListIter::Hybrid(iter) => {
                 // Can't know exact count without iterating (some may be native)
                 let (_, hi) = iter.size_hint();
@@ -491,6 +509,21 @@ impl<'a> Iterator for FrameListFlamegraphIter<'a> {
             }
         }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            FrameListFlamegraphIter::Owned(iter) => iter.size_hint(),
+            FrameListFlamegraphIter::Cached {
+                cached_iter,
+                fresh_iter,
+                ..
+            } => add_size_hints(cached_iter.size_hint(), fresh_iter.size_hint()),
+            FrameListFlamegraphIter::Hybrid(iter) => {
+                let (_, hi) = iter.size_hint();
+                (0, hi)
+            }
+        }
+    }
 }
 
 /// Iterator over all frames (Python + Native) in flamegraph order.
@@ -529,6 +562,18 @@ impl<'a> Iterator for FrameListAllIter<'a> {
             }),
         }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            FrameListAllIter::Owned(iter) => iter.size_hint(),
+            FrameListAllIter::Cached {
+                cached_iter,
+                fresh_iter,
+                ..
+            } => add_size_hints(cached_iter.size_hint(), fresh_iter.size_hint()),
+            FrameListAllIter::Hybrid(iter) => iter.size_hint(),
+        }
+    }
 }
 
 /// Iterator over all frames (Python + Native) in stack order (top to bottom).
@@ -565,6 +610,18 @@ impl<'a> Iterator for FrameListAllStackIter<'a> {
                 HybridFrame::Python(pf) => FrameRef::Python(pf),
                 HybridFrame::Native(nf) => FrameRef::Native(nf),
             }),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            FrameListAllStackIter::Owned(iter) => iter.size_hint(),
+            FrameListAllStackIter::Cached {
+                fresh_iter,
+                cached_iter,
+                ..
+            } => add_size_hints(fresh_iter.size_hint(), cached_iter.size_hint()),
+            FrameListAllStackIter::Hybrid(iter) => iter.size_hint(),
         }
     }
 }
@@ -834,6 +891,19 @@ mod tests {
         // Check names in flamegraph order
         assert_eq!(refs[0].func_name(), "bottom");
         assert_eq!(refs[1].func_name(), "top");
+    }
+
+    #[test]
+    fn test_frame_list_all_iter_size_hint_for_chain() {
+        let fresh = vec![make_frame("fresh", "new.py", 1)];
+        let cached = Rc::new(vec![
+            make_frame("cached1", "cache.py", 10),
+            make_frame("cached2", "cache.py", 20),
+        ]);
+        let list = FrameList::chain(fresh, cached, 0);
+
+        assert_eq!(list.iter_all_flamegraph_order().size_hint(), (3, Some(3)));
+        assert_eq!(list.iter_all().size_hint(), (3, Some(3)));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 
 use std::rc::Rc;
 
-use crate::types::{FrameInfo, FrameList};
+use crate::types::{FrameInfo, FrameList, FrameListFlamegraphIter, FrameListIter};
 
 /// A single frame in a stack trace.
 ///
@@ -186,16 +186,13 @@ impl StackFrame {
 ///
 /// This enum allows Stack to hold either:
 /// - Hybrid frames (Vec<StackFrame>) for native unwinding mode
-/// - Cached Python frames (Rc<Vec<FrameInfo>>) for zero-copy cache hits
-/// - Owned Python frames (Vec<FrameInfo>) for uncached Python-only mode
+/// - Python frame lists, which can preserve cached tails without flattening
 #[derive(Debug, Clone)]
 enum StackRepr {
     /// Hybrid mode or converted frames
     Hybrid(Vec<StackFrame>),
-    /// Python-only mode with cached reference (zero-copy on cache hit)
-    CachedPython(Rc<Vec<FrameInfo>>),
-    /// Python-only mode with owned frames
-    OwnedPython(Vec<FrameInfo>),
+    /// Python-only mode backed by `FrameList`, preserving cached tails without cloning.
+    Python(FrameList),
 }
 
 impl Default for StackRepr {
@@ -210,8 +207,8 @@ impl Default for StackRepr {
 /// When native unwinding is disabled, stacks contain only `StackFrame::Python`.
 /// When enabled, stacks may contain both Python and Native frames.
 ///
-/// For Python-only mode with cache hits, frames are stored as `Rc<Vec<FrameInfo>>`
-/// to avoid cloning the entire frame list on every sample.
+/// For Python-only mode with cache hits, frames remain in `FrameList` form to
+/// avoid cloning cached callers on every sample.
 #[derive(Debug, Clone, Default)]
 pub struct Stack {
     repr: StackRepr,
@@ -248,13 +245,8 @@ impl Stack {
                     .expect("hybrid frame list should yield a hybrid stack"),
             );
         }
-        if let Some(cached_rc) = frame_list.as_cached_rc() {
-            return Self {
-                repr: StackRepr::CachedPython(cached_rc.clone()),
-            };
-        }
         Self {
-            repr: StackRepr::OwnedPython(frame_list.into_vec()),
+            repr: StackRepr::Python(frame_list),
         }
     }
 
@@ -263,7 +255,7 @@ impl Stack {
     #[must_use]
     pub fn from_python_frames(frames: Vec<FrameInfo>) -> Self {
         Self {
-            repr: StackRepr::OwnedPython(frames),
+            repr: StackRepr::Python(FrameList::owned(frames)),
         }
     }
 
@@ -272,8 +264,7 @@ impl Stack {
     pub fn len(&self) -> usize {
         match &self.repr {
             StackRepr::Hybrid(frames) => frames.len(),
-            StackRepr::CachedPython(frames) => frames.len(),
-            StackRepr::OwnedPython(frames) => frames.len(),
+            StackRepr::Python(frames) => frames.len(),
         }
     }
 
@@ -288,8 +279,7 @@ impl Stack {
     pub fn iter(&self) -> StackIter<'_> {
         match &self.repr {
             StackRepr::Hybrid(frames) => StackIter::Hybrid(frames.iter()),
-            StackRepr::CachedPython(frames) => StackIter::Python(frames.iter()),
-            StackRepr::OwnedPython(frames) => StackIter::Python(frames.iter()),
+            StackRepr::Python(frames) => StackIter::Python(frames.iter()),
         }
     }
 
@@ -298,8 +288,7 @@ impl Stack {
     pub fn iter_flamegraph_order(&self) -> StackIterRev<'_> {
         match &self.repr {
             StackRepr::Hybrid(frames) => StackIterRev::Hybrid(frames.iter().rev()),
-            StackRepr::CachedPython(frames) => StackIterRev::Python(frames.iter().rev()),
-            StackRepr::OwnedPython(frames) => StackIterRev::Python(frames.iter().rev()),
+            StackRepr::Python(frames) => StackIterRev::Python(frames.iter_flamegraph_order()),
         }
     }
 
@@ -308,8 +297,7 @@ impl Stack {
     pub fn python_frame_count(&self) -> usize {
         match &self.repr {
             StackRepr::Hybrid(frames) => frames.iter().filter(|f| f.is_python()).count(),
-            StackRepr::CachedPython(frames) => frames.len(),
-            StackRepr::OwnedPython(frames) => frames.len(),
+            StackRepr::Python(frames) => frames.len(),
         }
     }
 
@@ -318,7 +306,7 @@ impl Stack {
     pub fn native_frame_count(&self) -> usize {
         match &self.repr {
             StackRepr::Hybrid(frames) => frames.iter().filter(|f| f.is_native()).count(),
-            StackRepr::CachedPython(_) | StackRepr::OwnedPython(_) => 0,
+            StackRepr::Python(_) => 0,
         }
     }
 
@@ -326,7 +314,7 @@ impl Stack {
     pub fn has_native_frames(&self) -> bool {
         match &self.repr {
             StackRepr::Hybrid(frames) => frames.iter().any(StackFrame::is_native),
-            StackRepr::CachedPython(_) | StackRepr::OwnedPython(_) => false,
+            StackRepr::Python(_) => false,
         }
     }
 
@@ -334,8 +322,7 @@ impl Stack {
     pub fn top(&self) -> Option<StackFrameRef<'_>> {
         match &self.repr {
             StackRepr::Hybrid(frames) => frames.first().map(StackFrameRef::Hybrid),
-            StackRepr::CachedPython(frames) => frames.first().map(StackFrameRef::Python),
-            StackRepr::OwnedPython(frames) => frames.first().map(StackFrameRef::Python),
+            StackRepr::Python(frames) => frames.first().map(StackFrameRef::Python),
         }
     }
 
@@ -344,8 +331,7 @@ impl Stack {
     pub fn any_func_contains(&self, pattern: &str) -> bool {
         match &self.repr {
             StackRepr::Hybrid(frames) => frames.iter().any(|f| f.func_name().contains(pattern)),
-            StackRepr::CachedPython(frames) => frames.iter().any(|f| f.func_name.contains(pattern)),
-            StackRepr::OwnedPython(frames) => frames.iter().any(|f| f.func_name.contains(pattern)),
+            StackRepr::Python(frames) => frames.iter().any(|f| f.func_name.contains(pattern)),
         }
     }
 
@@ -365,11 +351,7 @@ impl Stack {
     pub fn to_stack_frames(&self) -> Vec<StackFrame> {
         match &self.repr {
             StackRepr::Hybrid(frames) => frames.clone(),
-            StackRepr::CachedPython(frames) => frames
-                .iter()
-                .map(|f| StackFrame::Python(f.clone()))
-                .collect(),
-            StackRepr::OwnedPython(frames) => frames
+            StackRepr::Python(frames) => frames
                 .iter()
                 .map(|f| StackFrame::Python(f.clone()))
                 .collect(),
@@ -382,8 +364,7 @@ impl Stack {
     pub fn frames(&self) -> StackFrameIter<'_> {
         match &self.repr {
             StackRepr::Hybrid(frames) => StackFrameIter::Hybrid(frames.iter()),
-            StackRepr::CachedPython(frames) => StackFrameIter::Python(frames.iter()),
-            StackRepr::OwnedPython(frames) => StackFrameIter::Python(frames.iter()),
+            StackRepr::Python(frames) => StackFrameIter::Python(frames.iter()),
         }
     }
 }
@@ -391,7 +372,7 @@ impl Stack {
 /// Iterator that yields `StackFrame` references.
 pub enum StackFrameIter<'a> {
     Hybrid(std::slice::Iter<'a, StackFrame>),
-    Python(std::slice::Iter<'a, FrameInfo>),
+    Python(FrameListIter<'a>),
 }
 
 impl<'a> Iterator for StackFrameIter<'a> {
@@ -411,8 +392,6 @@ impl<'a> Iterator for StackFrameIter<'a> {
         }
     }
 }
-
-impl ExactSizeIterator for StackFrameIter<'_> {}
 
 /// A view into a frame that provides StackFrame-like interface.
 #[derive(Debug, Clone)]
@@ -512,7 +491,7 @@ impl StackFrameRef<'_> {
 /// Iterator over stack frames.
 pub enum StackIter<'a> {
     Hybrid(std::slice::Iter<'a, StackFrame>),
-    Python(std::slice::Iter<'a, FrameInfo>),
+    Python(FrameListIter<'a>),
 }
 
 impl<'a> Iterator for StackIter<'a> {
@@ -533,8 +512,6 @@ impl<'a> Iterator for StackIter<'a> {
     }
 }
 
-impl ExactSizeIterator for StackIter<'_> {}
-
 impl<'a> IntoIterator for &'a Stack {
     type Item = StackFrameRef<'a>;
     type IntoIter = StackIter<'a>;
@@ -547,7 +524,7 @@ impl<'a> IntoIterator for &'a Stack {
 /// Reverse iterator over stack frames (flamegraph order).
 pub enum StackIterRev<'a> {
     Hybrid(std::iter::Rev<std::slice::Iter<'a, StackFrame>>),
-    Python(std::iter::Rev<std::slice::Iter<'a, FrameInfo>>),
+    Python(FrameListFlamegraphIter<'a>),
 }
 
 impl<'a> Iterator for StackIterRev<'a> {
@@ -567,8 +544,6 @@ impl<'a> Iterator for StackIterRev<'a> {
         }
     }
 }
-
-impl ExactSizeIterator for StackIterRev<'_> {}
 
 /// Convert from `HybridStack` (used by `native_unwinding::hybrid::merge_stacks`).
 impl From<crate::native::HybridStack> for Stack {
@@ -809,17 +784,74 @@ mod tests {
     }
 
     #[test]
-    fn test_stack_iter_exact_size() {
+    fn test_stack_from_frame_list_preserves_cached_tail_order() {
+        let cached = Rc::new(vec![
+            make_python_frame("cached_parent", "cache.py", 10),
+            make_python_frame("cached_root", "cache.py", 20),
+        ]);
+        let frame_list = FrameList::chain(
+            vec![make_python_frame("fresh_leaf", "new.py", 1)],
+            cached,
+            0,
+        );
+
+        let stack = Stack::from_frame_list(frame_list);
+
+        assert_eq!(stack.len(), 3);
+        let stack_order: Vec<_> = stack.iter().map(|f| f.func_name().to_string()).collect();
+        assert_eq!(
+            stack_order,
+            vec!["fresh_leaf", "cached_parent", "cached_root"]
+        );
+        let flamegraph_order: Vec<_> = stack
+            .iter_flamegraph_order()
+            .map(|f| f.func_name().to_string())
+            .collect();
+        assert_eq!(
+            flamegraph_order,
+            vec!["cached_root", "cached_parent", "fresh_leaf"]
+        );
+    }
+
+    #[test]
+    fn test_stack_from_frame_list_preserves_cached_tail_sharing() {
+        let cached = Rc::new(vec![
+            make_python_frame("cached_parent", "cache.py", 10),
+            make_python_frame("cached_root", "cache.py", 20),
+        ]);
+        assert_eq!(Rc::strong_count(&cached), 1);
+
+        let frame_list = FrameList::chain(
+            vec![make_python_frame("fresh_leaf", "new.py", 1)],
+            Rc::clone(&cached),
+            0,
+        );
+        assert_eq!(Rc::strong_count(&cached), 2);
+
+        let stack = Stack::from_frame_list(frame_list);
+        assert_eq!(Rc::strong_count(&cached), 2);
+
+        let stack_clone = stack.clone();
+        assert_eq!(Rc::strong_count(&cached), 3);
+
+        drop(stack);
+        assert_eq!(Rc::strong_count(&cached), 2);
+        drop(stack_clone);
+        assert_eq!(Rc::strong_count(&cached), 1);
+    }
+
+    #[test]
+    fn test_stack_iter_size_hint() {
         let stack = Stack::from_python_frames(vec![
             make_python_frame("a", "test.py", 1),
             make_python_frame("b", "test.py", 2),
         ]);
 
         let iter = stack.iter();
-        assert_eq!(iter.len(), 2);
+        assert_eq!(iter.size_hint(), (2, Some(2)));
 
         let iter_rev = stack.iter_flamegraph_order();
-        assert_eq!(iter_rev.len(), 2);
+        assert_eq!(iter_rev.size_hint(), (2, Some(2)));
     }
 
     #[test]
