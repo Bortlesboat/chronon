@@ -252,43 +252,114 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
     let maps_content = std::fs::read_to_string(&maps_file_path)
         .map_err(|e| map_proc_maps_read_error(pid, &maps_file_path, e))?;
 
+    // libpython can show up many times in /proc/PID/maps and a filename match
+    // alone isn't enough to pick the live load:
+    //   - `ctypes` (and anything else that calls `dlopen()` on libpython)
+    //     causes the dynamic linker to materialise a SECOND PT_LOAD chain for
+    //     the same .so. Its `_PyRuntime` is never initialised; if we accept
+    //     that copy we read garbage. (CPython gh-144563.)
+    //   - Application code may `mmap()` the libpython file directly to
+    //     inspect it; those windows live at non-zero file offsets and don't
+    //     correspond to a live runtime at all.
+    // Iterate every plausible candidate and read 8 bytes at the would-be
+    // `_PyRuntime` address; only the live load contains the b"xdebugpy"
+    // cookie that CPython writes during runtime initialisation. Skip the
+    // others and keep scanning. Mirrors the upstream CPython fix.
+    let process = chronon_process::LinuxProcess::new(pid)?;
+
+    // Same .so often shows up many times in /proc/PID/maps; cache the
+    // section's load-relative offset so we ELF-parse each unique file once.
+    let mut section_offset_by_path: std::collections::HashMap<String, Option<usize>> =
+        std::collections::HashMap::new();
+
+    let mut candidates_examined = 0usize;
+    let mut cookie_mismatches = 0usize;
+
     for entry in parse_proc_maps(&maps_content) {
         if entry.path.starts_with('[') && entry.path.ends_with(']') {
             continue;
         }
 
         let filename = entry.path.rsplit('/').next().unwrap_or(&entry.path);
-
-        if filename.contains(substr) {
-            let result = search_elf_file(secname, entry.start_addr, Path::new(&entry.path))?;
-            if result != 0 {
-                tracing::trace!(
-                    target: "chronon::runtime::search",
-                    pid,
-                    section = secname,
-                    runtime_addr = %format!("0x{result:x}"),
-                    path = entry.path,
-                    "found runtime section in mapped image"
-                );
-                return Ok(result);
-            }
+        if !filename.contains(substr) {
+            continue;
         }
+        candidates_examined += 1;
+
+        let section_offset = match section_offset_by_path.get(&entry.path) {
+            Some(cached) => *cached,
+            None => {
+                let computed = elf_section_load_offset(secname, Path::new(&entry.path))?;
+                section_offset_by_path.insert(entry.path.clone(), computed);
+                computed
+            }
+        };
+        let Some(offset) = section_offset else {
+            continue;
+        };
+        let candidate = entry.start_addr + offset;
+
+        if !validate_pyruntime_cookie(&process, candidate) {
+            cookie_mismatches += 1;
+            tracing::trace!(
+                target: "chronon::runtime::search",
+                pid, section = secname,
+                runtime_addr = %format!("0x{candidate:x}"),
+                offset = %format!("0x{:x}", entry.offset),
+                path = %entry.path,
+                "candidate did not contain the PyRuntime cookie; continuing scan"
+            );
+            continue;
+        }
+
+        tracing::trace!(
+            target: "chronon::runtime::search",
+            pid,
+            section = secname,
+            runtime_addr = %format!("0x{candidate:x}"),
+            path = entry.path,
+            "found runtime section in mapped image"
+        );
+        return Ok(candidate);
     }
 
     Err(Error::NotPython(format!(
-        "Failed to find {secname} section in process {pid}"
+        "Failed to find {secname} section in process {pid} ({candidates_examined} matched filename hint '{substr}', {cookie_mismatches} rejected by cookie check)"
     )))
 }
 
+/// Compute the load-relative offset of `secname` inside an ELF file, or
+/// `None` if the section is absent.
 #[cfg(target_os = "linux")]
-fn search_elf_file(secname: &str, start_address: usize, elf_file: &Path) -> Result<usize> {
-    if start_address == 0 {
-        return Ok(0);
-    }
-
+fn elf_section_load_offset(secname: &str, elf_file: &Path) -> Result<Option<usize>> {
     let mmap = map_file_readonly(elf_file, "ELF file")?;
+    // `find_section_in_elf` returns `start_address + (sh_addr - elf_load_addr)`;
+    // pass a zero base so the result IS the load-relative offset. Its `Ok(0)`
+    // sentinel means "section missing", not "offset zero" (which is impossible
+    // for a real ELF section).
+    match find_section_in_elf(&mmap, secname, 0, elf_file)? {
+        0 => Ok(None),
+        offset => Ok(Some(offset)),
+    }
+}
 
-    find_section_in_elf(&mmap, secname, start_address, elf_file)
+/// Probe a candidate `_PyRuntime` address for the `b"xdebugpy"` cookie that
+/// CPython writes during runtime initialisation. The patched 3.12 fork puts
+/// the cookie at `PY312_DEBUG_OFFSETS_OFFSET` instead of offset 0, so we
+/// accept a match at either location. A read failure (candidate not mapped)
+/// counts as a mismatch: exactly the duplicate-mapping case we want to
+/// skip past.
+#[cfg(target_os = "linux")]
+fn validate_pyruntime_cookie<P: chronon_process::ProcessMemory>(process: &P, addr: usize) -> bool {
+    use crate::offsets::{PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE};
+    use chronon_process::RemoteAddress;
+
+    let cookie_at = |off: usize| {
+        process
+            .read_value::<[u8; 8]>(RemoteAddress::new(addr + off))
+            .is_ok_and(|bytes| bytes == *PY_DEBUG_COOKIE)
+    };
+    cookie_at(0) || cookie_at(PY312_DEBUG_OFFSETS_OFFSET)
 }
 
 /// Find a section's runtime address in ELF data.
@@ -1151,5 +1222,79 @@ fffff0103000-fffff0124000 rw-p 00000000 00:00 0                          [stack]
             runtime_addr >= base_addr && runtime_addr < mapping_end,
             "Runtime addr should be within executable mapping"
         );
+    }
+
+    #[test]
+    fn test_validate_pyruntime_cookie_at_offset_zero() {
+        // Standard CPython 3.13+ layout: cookie sits at the start of
+        // `_PyRuntime`.
+        use crate::offsets::PY_DEBUG_COOKIE;
+        use chronon_process::MockProcess;
+
+        let mock = MockProcess::new(1);
+        let runtime_addr: usize = 0x7000_0000_0000;
+        mock.set_memory(runtime_addr, PY_DEBUG_COOKIE);
+
+        assert!(validate_pyruntime_cookie(&mock, runtime_addr));
+    }
+
+    #[test]
+    fn test_validate_pyruntime_cookie_at_312_offset() {
+        // Patched 3.12 fork: cookie sits at `PY312_DEBUG_OFFSETS_OFFSET` bytes
+        // into `_PyRuntime`, not at the start.
+        use crate::offsets::{PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE};
+        use chronon_process::MockProcess;
+
+        let mock = MockProcess::new(1);
+        let runtime_addr: usize = 0x7000_0000_0000;
+        mock.set_memory(runtime_addr + PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE);
+
+        assert!(validate_pyruntime_cookie(&mock, runtime_addr));
+    }
+
+    #[test]
+    fn test_validate_pyruntime_cookie_rejects_unmapped() {
+        // Bogus address: read fails. The helper must report a mismatch
+        // rather than panicking or accidentally succeeding; this is the
+        // failure mode that lets the search loop skip past unhealthy
+        // candidates from `ctypes` dlopen or rogue file mmaps.
+        use chronon_process::MockProcess;
+        let mock = MockProcess::new(1);
+        assert!(!validate_pyruntime_cookie(&mock, 0xdead_beef));
+    }
+
+    #[test]
+    fn test_validate_pyruntime_cookie_rejects_wrong_bytes() {
+        // Address is mapped but contains something else (e.g., we landed in
+        // a duplicate libpython mapping where `_PyRuntime` was never
+        // initialised, so the cookie was never written).
+        use crate::offsets::PY312_DEBUG_OFFSETS_OFFSET;
+        use chronon_process::MockProcess;
+
+        let mock = MockProcess::new(1);
+        let runtime_addr: usize = 0x7000_0000_0000;
+        mock.set_memory(runtime_addr, b"NOTAPYRT");
+        mock.set_memory(runtime_addr + PY312_DEBUG_OFFSETS_OFFSET, b"alsobad!");
+
+        assert!(!validate_pyruntime_cookie(&mock, runtime_addr));
+    }
+
+    #[test]
+    fn test_validate_pyruntime_cookie_accepts_either_offset() {
+        // Defensive: a candidate may have garbage at offset 0 but a valid
+        // cookie at the 3.12 offset, or vice versa. Either is enough.
+        use crate::offsets::{PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE};
+        use chronon_process::MockProcess;
+
+        let mock = MockProcess::new(1);
+        let addr_a: usize = 0x1000_0000;
+        mock.set_memory(addr_a, PY_DEBUG_COOKIE);
+        mock.set_memory(addr_a + PY312_DEBUG_OFFSETS_OFFSET, b"junkjunk");
+        assert!(validate_pyruntime_cookie(&mock, addr_a));
+
+        let addr_b: usize = 0x2000_0000;
+        mock.set_memory(addr_b, b"junkjunk");
+        mock.set_memory(addr_b + PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE);
+        assert!(validate_pyruntime_cookie(&mock, addr_b));
     }
 }

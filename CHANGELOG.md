@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 This file records the changes in each release.
 
+## [Unreleased]
+
+### Fixed
+
+- **Attach to processes with duplicate libpython mappings** (`ctypes`
+  dlopen, or application code mmap'ing the file directly). The runtime
+  search now validates each candidate against the `b"xdebugpy"` cookie
+  and skips uninitialised duplicates instead of latching onto the first
+  filename match. Mirrors CPython gh-144563.
+
 ## [0.4.0] - 2026-05-06
 
 ### Added
