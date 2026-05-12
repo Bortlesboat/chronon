@@ -150,8 +150,16 @@ pub(crate) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo>
     let header = Elf::parse_header(bytes).map_err(&parse_err)?;
     let mut elf = Elf::lazy_parse(header).map_err(&parse_err)?;
 
-    let container = if elf.is_64 { Container::Big } else { Container::Little };
-    let endian = if elf.little_endian { Endian::Little } else { Endian::Big };
+    let container = if elf.is_64 {
+        Container::Big
+    } else {
+        Container::Little
+    };
+    let endian = if elf.little_endian {
+        Endian::Little
+    } else {
+        Endian::Big
+    };
     let ctx = Ctx::new(container, endian);
 
     elf.program_headers =

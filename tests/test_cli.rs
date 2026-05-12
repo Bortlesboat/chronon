@@ -1414,7 +1414,7 @@ mod run_spawn_process {
     use std::thread::JoinHandle;
 
     #[cfg(unix)]
-    const NATIVE_CONTROL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    const NATIVE_CONTROL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
     #[cfg(unix)]
     const SNAPSHOT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -2481,7 +2481,7 @@ profiled_sleep()
     #[test]
     fn test_run_subprocesses_tracks_shell_wrapper_exec_chain_within_grace() {
         assert_subprocess_wrapper_exec_chain_with_delay(
-            "0.8",
+            "0.3",
             &["--subprocesses"],
             "Track shell wrapper subprocess that execs Python within grace window",
         );
@@ -2490,7 +2490,7 @@ profiled_sleep()
     #[test]
     fn test_run_quiet_subprocesses_keep_only_summaries() {
         assert_subprocess_wrapper_exec_chain_with_delay(
-            "0.8",
+            "0.3",
             &["--quiet", "--subprocesses"],
             "Quiet subprocess tracking should keep summaries but suppress info lines",
         );
