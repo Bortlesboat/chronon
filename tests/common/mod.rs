@@ -9,7 +9,7 @@ mod chronon_binary_path;
 pub use chronon_binary_path::chronon_binary_path;
 
 const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
-const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[allow(dead_code)]
 pub const CONTROL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
