@@ -11,8 +11,11 @@ use chronon_process::elf::{
     collect_load_segments, file_ranges_correlate, find_load_contribution_for_file_range,
     LoadSegment,
 };
-use goblin::elf::program_header::PT_LOAD;
+use goblin::container::{Container, Ctx, Endian};
+use goblin::elf::program_header::{ProgramHeader, PT_LOAD};
+use goblin::elf::section_header::SectionHeader;
 use goblin::elf::Elf;
+use goblin::strtab::Strtab;
 use memmap2::Mmap;
 use std::ops::Range;
 use std::path::Path;
@@ -136,9 +139,43 @@ pub(crate) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo>
 
     let file = File::open(path)?;
     let mmap = Arc::new(unsafe { Mmap::map(&file) }?);
-    let elf = Elf::parse(&mmap[..]).map_err(|e| {
+    let bytes = &mmap[..];
+
+    // Use lazy parsing rather than Elf::parse to avoid reading symbol tables
+    // and relocation sections; on a cold page cache those can be several MB per
+    // library and block the sample loop for seconds in CI containers.
+    let parse_err = |e: goblin::error::Error| {
         Error::RuntimeError(format!("Failed to parse ELF {}: {}", path.display(), e))
-    })?;
+    };
+    let header = Elf::parse_header(bytes).map_err(&parse_err)?;
+    let mut elf = Elf::lazy_parse(header).map_err(&parse_err)?;
+
+    let container = if elf.is_64 { Container::Big } else { Container::Little };
+    let endian = if elf.little_endian { Endian::Little } else { Endian::Big };
+    let ctx = Ctx::new(container, endian);
+
+    elf.program_headers =
+        ProgramHeader::parse(bytes, header.e_phoff as usize, header.e_phnum as usize, ctx)
+            .unwrap_or_default();
+    elf.section_headers =
+        SectionHeader::parse(bytes, header.e_shoff as usize, header.e_shnum as usize, ctx)
+            .unwrap_or_default();
+
+    // Resolve the section-name string table, handling the SHN_XINDEX overflow case.
+    let mut strtab_idx = header.e_shstrndx as usize;
+    if strtab_idx == goblin::elf::section_header::SHN_XINDEX as usize {
+        strtab_idx = elf
+            .section_headers
+            .first()
+            .map_or(0, |sh| sh.sh_link as usize);
+    }
+    if let Some(shdr) = elf.section_headers.get(strtab_idx) {
+        if let Ok(strtab) =
+            Strtab::parse(bytes, shdr.sh_offset as usize, shdr.sh_size as usize, 0x0)
+        {
+            elf.shdr_strtab = strtab;
+        }
+    }
 
     let eh_frame = find_section_range_in_file(".eh_frame", &elf).and_then(|(addr, range)| {
         ElfSectionData::mmap(Arc::clone(&mmap), range).map(|data| (addr, data))
