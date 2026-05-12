@@ -10,6 +10,12 @@ This file records the changes in each release.
 
 ### Fixed
 
+- **`RUST_LOG=debug` output silently discarded on `chronon dump`.**
+  The tracing subscriber was writing to stdout, which the dump command
+  wraps in a buffered writer. Because `fatal_with` exits via
+  `process::exit`, the buffer's `Drop` never ran and all log output was
+  lost. Logs now go to stderr.
+
 - **Attach to processes with duplicate libpython mappings** (`ctypes`
   dlopen, or application code mmap'ing the file directly). The runtime
   search now validates each candidate against the `b"xdebugpy"` cookie

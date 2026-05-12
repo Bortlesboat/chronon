@@ -10,6 +10,157 @@ use chronon_process::{Error, Result};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use memmap2::Mmap;
 
+/// Dump a comprehensive snapshot of `pid`'s state to debug logs under target
+/// `chronon::runtime::search`: process identity, /proc/PID/status, /proc/PID/maps,
+/// and full ELF inspection of every mapping whose filename contains `substr`
+/// (or the executable itself if none match).
+///
+/// Safe on a process that has already exited — failed reads emit `<unreadable>`
+/// placeholders instead of panicking. The caller owns when this fires.
+#[cfg(target_os = "linux")]
+pub fn dump_runtime_search_diagnostics(pid: i32, secname: &str, substr: &str) {
+    if !tracing::enabled!(target: "chronon::runtime::search", tracing::Level::DEBUG) {
+        return;
+    }
+    let read = |name: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/{name}"))
+            .unwrap_or_else(|e| format!("<unreadable: {e}>"))
+    };
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"));
+    let maps = read("maps");
+
+    tracing::debug!(
+        target: "chronon::runtime::search",
+        pid,
+        executable = %exe.as_ref().map(|p| p.display().to_string())
+            .unwrap_or_else(|e| format!("<unreadable: {e}>")),
+        comm = %read("comm").trim(),
+        cmdline = %read("cmdline").replace('\0', " ").trim(),
+        section = secname, filename_hint = substr,
+        "diagnostics: process identity",
+    );
+    tracing::debug!(target: "chronon::runtime::search", pid,
+        "diagnostics: /proc/{pid}/status:\n{}", read("status"));
+    tracing::debug!(target: "chronon::runtime::search", pid,
+        "diagnostics: /proc/{pid}/maps:\n{maps}");
+
+    // Inspect every python-named mapping (deduped by path); fall back to the
+    // executable if no mapping matched the filename hint.
+    let mut seen = std::collections::HashSet::new();
+    let candidates: Vec<_> = parse_proc_maps(&maps)
+        .into_iter()
+        .filter(|e| !e.path.starts_with('['))
+        .filter(|e| {
+            e.path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&e.path)
+                .contains(substr)
+        })
+        .filter(|e| seen.insert(e.path.clone()))
+        .map(|e| std::path::PathBuf::from(e.path))
+        .collect();
+    let to_inspect: Vec<_> = if candidates.is_empty() {
+        exe.into_iter().collect()
+    } else {
+        candidates
+    };
+    for path in &to_inspect {
+        tracing::debug!(target: "chronon::runtime::search", pid,
+            "diagnostics: {}", dump_elf_diagnostics(path, secname));
+    }
+}
+
+/// Format a comprehensive ELF inspection (file size, e_type, build ID, every
+/// section, every PT_LOAD/PT_NOTE program header, DT_NEEDED list, and whether
+/// `expected_secname` is present) as a multi-line string for tracing.
+#[cfg(target_os = "linux")]
+pub fn dump_elf_diagnostics(path: &Path, expected_secname: &str) -> String {
+    use goblin::elf::program_header::{PT_LOAD, PT_NOTE};
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "ELF inspection of {}:", path.display());
+
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => return out + &format!("  open failed: {e}\n"),
+    };
+    let _ = writeln!(
+        out,
+        "  file_size: {}",
+        file.metadata().map(|m| m.len()).unwrap_or(0)
+    );
+
+    // SAFETY: read-only mmap of a regular file we just opened — same pattern
+    // as map_file_readonly above.
+    let mmap = match unsafe { Mmap::map(&file) } {
+        Ok(m) => m,
+        Err(e) => return out + &format!("  mmap failed: {e}\n"),
+    };
+    let elf = match goblin::elf::Elf::parse(&mmap) {
+        Ok(e) => e,
+        Err(e) => return out + &format!("  ELF parse failed: {e}\n"),
+    };
+
+    let _ = writeln!(
+        out,
+        "  e_type: {:?} e_machine: {:?} entry: 0x{:x} pie: {}",
+        elf.header.e_type, elf.header.e_machine, elf.entry, elf.is_lib
+    );
+
+    if let Some(id) = elf
+        .iter_note_headers(&mmap)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|n| n.name == "GNU" && n.n_type == 3)
+        .map(|n| {
+            n.desc
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        })
+    {
+        let _ = writeln!(out, "  build_id: {id}");
+    }
+    let _ = writeln!(out, "  dt_needed: {:?}", elf.libraries);
+
+    let _ = writeln!(
+        out,
+        "  program_headers (PT_LOAD/PT_NOTE only, of {} total):",
+        elf.program_headers.len()
+    );
+    for (i, ph) in elf
+        .program_headers
+        .iter()
+        .enumerate()
+        .filter(|(_, ph)| ph.p_type == PT_LOAD || ph.p_type == PT_NOTE)
+    {
+        let _ = writeln!(
+            out,
+            "    [{i}] p_type=0x{:x} vaddr=0x{:x} filesz={} memsz={} flags=0x{:x} align=0x{:x}",
+            ph.p_type, ph.p_vaddr, ph.p_filesz, ph.p_memsz, ph.p_flags, ph.p_align
+        );
+    }
+
+    let mut has_expected = false;
+    let _ = writeln!(out, "  sections ({} total):", elf.section_headers.len());
+    for (i, sh) in elf.section_headers.iter().enumerate() {
+        let name = elf.shdr_strtab.get_at(sh.sh_name).unwrap_or("<no-name>");
+        if name.strip_prefix('.').unwrap_or(name) == expected_secname {
+            has_expected = true;
+        }
+        let _ = writeln!(
+            out,
+            "    [{i:>3}] {name:<32} type=0x{:x} addr=0x{:x} size={} flags=0x{:x}",
+            sh.sh_type, sh.sh_addr, sh.sh_size, sh.sh_flags
+        );
+    }
+    let _ = writeln!(out, "  has_{expected_secname}_section: {has_expected}");
+    out
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn map_file_readonly(path: &Path, file_kind: &str) -> Result<Mmap> {
     let file = File::open(path).map_err(|e| {
@@ -240,14 +391,6 @@ fn map_proc_maps_read_error(pid: i32, maps_file_path: &str, err: std::io::Error)
 
 #[cfg(target_os = "linux")]
 fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
-    tracing::trace!(
-        target: "chronon::runtime::search",
-        pid,
-        section = secname,
-        filename_hint = substr,
-        "searching process maps for runtime section"
-    );
-
     let maps_file_path = format!("/proc/{pid}/maps");
     let maps_content = std::fs::read_to_string(&maps_file_path)
         .map_err(|e| map_proc_maps_read_error(pid, &maps_file_path, e))?;
@@ -272,14 +415,15 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
     let mut section_offset_by_path: std::collections::HashMap<String, Option<usize>> =
         std::collections::HashMap::new();
 
+    let mut total_entries = 0usize;
     let mut candidates_examined = 0usize;
     let mut cookie_mismatches = 0usize;
 
     for entry in parse_proc_maps(&maps_content) {
+        total_entries += 1;
         if entry.path.starts_with('[') && entry.path.ends_with(']') {
             continue;
         }
-
         let filename = entry.path.rsplit('/').next().unwrap_or(&entry.path);
         if !filename.contains(substr) {
             continue;
@@ -324,7 +468,7 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
     }
 
     Err(Error::NotPython(format!(
-        "Failed to find {secname} section in process {pid} ({candidates_examined} matched filename hint '{substr}', {cookie_mismatches} rejected by cookie check)"
+        "Failed to find {secname} section in process {pid} (scanned {total_entries} maps entries, {candidates_examined} matched filename hint '{substr}', {cookie_mismatches} rejected by cookie check)"
     )))
 }
 

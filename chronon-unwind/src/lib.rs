@@ -296,7 +296,7 @@ pub use chronon_process::{NativeThreadId, RemoteAddress, StructOffset};
 pub use chronon_python_engine::constants::*;
 pub use python::stack::{ActivityRank, ThreadInfo, ThreadStatus};
 pub use stack::{NativeFrameInfo, Stack, StackFrame, StackFrameRef};
-pub use stats::{ErrorStatsFormatter, SampleErrorKind, SampleErrorStats};
+pub use stats::{ErrorStatsFormatter, SampleErrorKind, SampleErrorSnapshot, SampleErrorStats};
 pub use types::frame::{
     FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter, FrameListIter,
     FrameRef,

@@ -112,6 +112,7 @@ fn init_tracing() -> Result<(), String> {
     let fmt_filter = load_log_filter();
 
     let fmt_layer = tracing_fmt::layer()
+        .with_writer(std::io::stderr)
         .event_format(ChrononLogFormatter)
         .with_filter(fmt_filter);
 

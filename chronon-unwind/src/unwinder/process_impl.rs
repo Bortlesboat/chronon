@@ -750,7 +750,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         if result.is_none() {
             self.stats
                 .error_stats
-                .record(SampleErrorKind::NativeRegisterCapture);
+                .record_with_log(SampleErrorKind::NativeRegisterCapture, || {
+                    format!("native register capture failed for tid {tid}")
+                });
         }
         result
     }
@@ -936,17 +938,25 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         unwind_result: NativeUnwindResult,
     ) -> ProcessedNativeUnwind {
         match unwind_result {
-            Err(_) => {
+            Err(e) => {
                 self.stats
                     .error_stats
-                    .record(SampleErrorKind::NativeStackRead);
+                    .record_with_log(SampleErrorKind::NativeStackRead, || {
+                        format!("native stack read failed: {e}")
+                    });
                 ProcessedNativeUnwind::ReadError
             }
             Ok(native_stack) => {
                 if let Some(kind) = native_stack.framehop_error_kind() {
-                    self.stats
-                        .error_stats
-                        .record(sample_error_for_framehop(kind));
+                    let truncated = is_fatal_native_truncation(Some(kind));
+                    self.stats.error_stats.record_with_log(
+                        sample_error_for_framehop(kind),
+                        || {
+                            format!(
+                                "framehop error during native unwind: {kind:?} (fatal_truncation={truncated})"
+                            )
+                        },
+                    );
                 }
                 if is_fatal_native_truncation(native_stack.framehop_error_kind()) {
                     ProcessedNativeUnwind::FatalTruncation
@@ -998,15 +1008,29 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                         self.hybrid_buf = hybrid_buf;
                         // Record merge error only when no framehop error explains the failure
                         if framehop_error_kind.is_none() {
-                            let merge_kind = match &err {
+                            let (merge_kind, py_groups, eval_frames) = match &err {
                                 crate::native::hybrid::MergeError::TooManyPythonFrames {
-                                    ..
-                                } => SampleErrorKind::MergeTooManyPythonFrames,
+                                    python_groups,
+                                    eval_frames,
+                                } => (
+                                    SampleErrorKind::MergeTooManyPythonFrames,
+                                    *python_groups,
+                                    *eval_frames,
+                                ),
                                 crate::native::hybrid::MergeError::TooFewPythonFrames {
-                                    ..
-                                } => SampleErrorKind::MergeTooFewPythonFrames,
+                                    python_groups,
+                                    eval_frames,
+                                } => (
+                                    SampleErrorKind::MergeTooFewPythonFrames,
+                                    *python_groups,
+                                    *eval_frames,
+                                ),
                             };
-                            self.stats.error_stats.record(merge_kind);
+                            self.stats.error_stats.record_with_log(merge_kind, || {
+                                format!(
+                                    "stack merge alignment failed: python_groups={py_groups}, native_eval_frames={eval_frames}"
+                                )
+                            });
                         }
                         let cause = match err {
                             crate::native::hybrid::MergeError::TooManyPythonFrames {
@@ -1069,6 +1093,12 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         Ok(&self.stats)
     }
 
+    /// Sample-error counters, available regardless of `collect_stats` since they are
+    /// recorded on every error path and used for rate-limited debug logging.
+    pub fn error_stats(&self) -> &crate::stats::SampleErrorStats {
+        &self.stats.error_stats
+    }
+
     /// Clean up all caches.
     pub fn cleanup(&mut self) {
         self.code_object_cache_mut().clear();
@@ -1091,9 +1121,15 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         thread_count: usize,
     ) -> Result<bool> {
         if current_tstate == prev_tstate {
-            self.stats
-                .error_stats
-                .record(SampleErrorKind::ThreadListCycle);
+            self.stats.error_stats.record_with_log(
+                SampleErrorKind::ThreadListCycle,
+                || {
+                    format!(
+                        "thread list cycle: tstate 0x{:x} self-references at thread #{thread_count}",
+                        current_tstate.as_usize(),
+                    )
+                },
+            );
             return Err(Error::RuntimeError(
                 "Thread list cycle detected (corrupted remote memory)".to_string(),
             ));
@@ -1102,7 +1138,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         if thread_count > MAX_THREADS {
             self.stats
                 .error_stats
-                .record(SampleErrorKind::ThreadListTooMany);
+                .record_with_log(SampleErrorKind::ThreadListTooMany, || {
+                    format!(
+                        "thread list exceeded MAX_THREADS={MAX_THREADS} (observed {thread_count})"
+                    )
+                });
             return Err(Error::RuntimeError(format!(
                 "Too many threads ({thread_count}) - possible corrupted thread list"
             )));

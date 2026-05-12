@@ -61,24 +61,29 @@ fn get_tlbc_bytecode_addr<
             if unwinder.debug_config.collect_stats {
                 unwinder.stats.tlbc_lookup_failures += 1;
             }
+            let code_addr_raw = code_addr.as_usize();
             match e {
                 TlbcError::NullPointer => {
-                    unwinder
-                        .stats
-                        .error_stats
-                        .record(SampleErrorKind::CodeObjectTlbcNull);
+                    unwinder.stats.error_stats.record_with_log(
+                        SampleErrorKind::CodeObjectTlbcNull,
+                        || format!("TLBC array pointer is NULL for code object 0x{code_addr_raw:x} (tlbc_idx={tlbc_idx_usize})"),
+                    );
                 }
                 TlbcError::InvalidSize => {
                     unwinder
                         .stats
                         .error_stats
-                        .record(SampleErrorKind::CodeObjectTlbcInvalidSize);
+                        .record_with_log(SampleErrorKind::CodeObjectTlbcInvalidSize, || {
+                            format!("TLBC array size invalid for code object 0x{code_addr_raw:x}")
+                        });
                 }
                 TlbcError::CodeObjectRead | TlbcError::MemoryRead | TlbcError::ParseError => {
                     unwinder
                         .stats
                         .error_stats
-                        .record(SampleErrorKind::CodeObjectReadFailure);
+                        .record_with_log(SampleErrorKind::CodeObjectReadFailure, || {
+                            format!("TLBC lookup failed for code object 0x{code_addr_raw:x}: {e:?}")
+                        });
                 }
             }
             return None;
@@ -323,14 +328,17 @@ pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
     // In free-threaded builds, code object addresses have low bit set as immortal flag
     let real_address = unwinder.runtime.normalize_code_addr(address);
 
-    let meta = get_or_read_code_metadata(unwinder, address.as_usize(), real_address).inspect_err(
-        |_| {
+    let meta =
+        get_or_read_code_metadata(unwinder, address.as_usize(), real_address).inspect_err(|e| {
+            let raw = address.as_usize();
+            let real = real_address;
             unwinder
                 .stats
                 .error_stats
-                .record(SampleErrorKind::CodeObjectReadFailure);
-        },
-    )?;
+                .record_with_log(SampleErrorKind::CodeObjectReadFailure, || {
+                    format!("code object read failed for 0x{raw:x} (normalized 0x{real:x}): {e}")
+                });
+        })?;
 
     // Calculate bytecode offset for line table lookup (division by 2 converts byte offset
     // to instruction offset since Python 3.11+ uses 16-bit instruction words)

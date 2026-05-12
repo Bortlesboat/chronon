@@ -5,6 +5,8 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Categories of sample failures for statistics tracking.
 ///
@@ -194,6 +196,13 @@ impl fmt::Display for SampleErrorKind {
     }
 }
 
+/// Minimum interval between debug log emissions for the same error kind.
+///
+/// Sampling errors fire on a hot loop (~100 Hz × N threads × M frames),
+/// so we throttle per-kind to roughly one debug log per second per kind.
+/// A new failure of a *different* kind logs immediately.
+const SAMPLE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Atomic counters for sample error statistics.
 ///
 /// Uses a fixed-size array indexed by [`SampleErrorKind`] discriminant
@@ -201,6 +210,8 @@ impl fmt::Display for SampleErrorKind {
 #[derive(Debug)]
 pub struct SampleErrorStats {
     counts: [AtomicU64; ERROR_KIND_COUNT],
+    /// Per-kind throttle for debug log emission.
+    last_logged: Mutex<[Option<Instant>; ERROR_KIND_COUNT]>,
 }
 
 impl SampleErrorStats {
@@ -209,6 +220,7 @@ impl SampleErrorStats {
     pub fn new() -> Self {
         Self {
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            last_logged: Mutex::new([None; ERROR_KIND_COUNT]),
         }
     }
 
@@ -216,6 +228,41 @@ impl SampleErrorStats {
     #[inline]
     pub fn record(&self, kind: SampleErrorKind) {
         self.counts[kind as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record an error occurrence and emit a rate-limited debug log with context.
+    ///
+    /// `context` is a closure invoked only when the throttle allows a log to fire,
+    /// so callers pay the format cost only when the event is emitted. Per-kind
+    /// throttling means a new failure of a different kind logs immediately while
+    /// repeated failures of the same kind collapse to ~1 log per second.
+    pub fn record_with_log(&self, kind: SampleErrorKind, context: impl FnOnce() -> String) {
+        self.record(kind);
+        if self.should_log(kind) {
+            tracing::debug!(
+                target: "chronon::sampler::error",
+                kind = %kind,
+                category = kind.category(),
+                context = %context(),
+                "sample error recorded"
+            );
+        }
+    }
+
+    fn should_log(&self, kind: SampleErrorKind) -> bool {
+        let mut guard = match self.last_logged.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        let slot = &mut guard[kind as usize];
+        match *slot {
+            Some(prev) if now.duration_since(prev) < SAMPLE_ERROR_LOG_INTERVAL => false,
+            _ => {
+                *slot = Some(now);
+                true
+            }
+        }
     }
 
     /// Get count for a specific error kind.
@@ -267,6 +314,54 @@ impl Clone for SampleErrorStats {
             new.counts[i].store(counter.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         new
+    }
+}
+
+/// Snapshot of per-kind counters for emitting periodic delta summaries.
+#[derive(Debug, Clone)]
+pub struct SampleErrorSnapshot {
+    counts: [u64; ERROR_KIND_COUNT],
+}
+
+impl Default for SampleErrorSnapshot {
+    fn default() -> Self {
+        Self {
+            counts: [0u64; ERROR_KIND_COUNT],
+        }
+    }
+}
+
+impl SampleErrorSnapshot {
+    /// Take a snapshot of the current counter state.
+    #[must_use]
+    pub fn capture(stats: &SampleErrorStats) -> Self {
+        let mut counts = [0u64; ERROR_KIND_COUNT];
+        for (i, counter) in stats.counts.iter().enumerate() {
+            counts[i] = counter.load(Ordering::Relaxed);
+        }
+        Self { counts }
+    }
+
+    /// Iterate over kinds whose counter increased since `previous`.
+    pub fn delta_iter<'a>(
+        &'a self,
+        previous: &'a Self,
+    ) -> impl Iterator<Item = (SampleErrorKind, u64)> + 'a {
+        SampleErrorKind::ALL.iter().filter_map(move |&kind| {
+            let cur = self.counts[kind as usize];
+            let prev = previous.counts[kind as usize];
+            if cur > prev {
+                Some((kind, cur - prev))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Total errors across all categories in this snapshot.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.counts.iter().sum()
     }
 }
 

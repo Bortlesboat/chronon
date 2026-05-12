@@ -40,6 +40,8 @@ pub trait InitUnwinder {
         F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>;
     fn frame_cache(&self) -> Option<&FrameCache>;
     fn get_stats(&self) -> Result<&UnwinderStats>;
+    /// Sample-error counters, always available (independent of `collect_stats`).
+    fn error_stats(&self) -> &chronon::SampleErrorStats;
     fn python_version(&self) -> (u8, u8, u8);
     fn supports_exception_detection(&self) -> bool;
     /// Get the target process ID.
@@ -166,6 +168,15 @@ impl InitUnwinder for InitializedAnyUnwinder {
         }
     }
 
+    fn error_stats(&self) -> &chronon::SampleErrorStats {
+        match self {
+            InitializedAnyUnwinder::Python(u) => u.error_stats(),
+            InitializedAnyUnwinder::Hybrid(u) => u.error_stats(),
+            #[cfg(feature = "native")]
+            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::error_stats(u),
+        }
+    }
+
     fn python_version(&self) -> (u8, u8, u8) {
         match self {
             InitializedAnyUnwinder::Python(u) => u.python_version(),
@@ -216,6 +227,10 @@ impl InitUnwinder for InitializedPythonUnwinder {
         InitializedPythonUnwinder::get_stats(self)
     }
 
+    fn error_stats(&self) -> &chronon::SampleErrorStats {
+        InitializedPythonUnwinder::error_stats(self)
+    }
+
     fn python_version(&self) -> (u8, u8, u8) {
         InitializedPythonUnwinder::python_version(self)
     }
@@ -247,6 +262,10 @@ impl InitUnwinder for InitializedHybridUnwinder {
 
     fn get_stats(&self) -> Result<&UnwinderStats> {
         InitializedHybridUnwinder::get_stats(self)
+    }
+
+    fn error_stats(&self) -> &chronon::SampleErrorStats {
+        InitializedHybridUnwinder::error_stats(self)
     }
 
     fn python_version(&self) -> (u8, u8, u8) {
@@ -290,6 +309,10 @@ impl InitUnwinder for InitializedCoreFileUnwinder {
 
     fn get_stats(&self) -> Result<&UnwinderStats> {
         InitializedCoreFileUnwinder::get_stats(self)
+    }
+
+    fn error_stats(&self) -> &chronon::SampleErrorStats {
+        InitializedCoreFileUnwinder::error_stats(self)
     }
 
     fn python_version(&self) -> (u8, u8, u8) {
@@ -336,6 +359,10 @@ impl InitUnwinder for InitializedHybridCoreFileUnwinder {
         InitializedHybridCoreFileUnwinder::get_stats(self)
     }
 
+    fn error_stats(&self) -> &chronon::SampleErrorStats {
+        InitializedHybridCoreFileUnwinder::error_stats(self)
+    }
+
     fn python_version(&self) -> (u8, u8, u8) {
         InitializedHybridCoreFileUnwinder::python_version(self)
     }
@@ -371,6 +398,10 @@ impl InitUnwinder for NativeOnlyUnwinder {
         NativeOnlyUnwinder::get_stats(self)
     }
 
+    fn error_stats(&self) -> &chronon::SampleErrorStats {
+        &self.stats.error_stats
+    }
+
     fn python_version(&self) -> (u8, u8, u8) {
         (0, 0, 0)
     }
@@ -403,6 +434,10 @@ impl InitUnwinder for CoreNativeOnlyUnwinder {
 
     fn get_stats(&self) -> Result<&UnwinderStats> {
         CoreNativeOnlyUnwinder::get_stats(self)
+    }
+
+    fn error_stats(&self) -> &chronon::SampleErrorStats {
+        &self.stats.error_stats
     }
 
     fn python_version(&self) -> (u8, u8, u8) {

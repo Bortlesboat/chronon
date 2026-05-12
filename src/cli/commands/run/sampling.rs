@@ -61,6 +61,11 @@ pub(super) struct SampleLoopContext<'a> {
 
 /// Progress update interval - update every 100ms for smooth display
 const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Cadence for the per-sample-cluster debug summary emitted under
+/// `chronon::sampler::summary`. One log per second is enough granularity to
+/// spot a regime change without flooding even on a degenerate target.
+const SAMPLER_SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
 const STATUS_DOT: &str = "●";
 const ANSI_RESET: &str = "\x1b[0m";
 
@@ -267,6 +272,76 @@ fn handle_control_command(
     }
 }
 
+/// Emits a once-per-`SAMPLER_SUMMARY_INTERVAL` debug log with deltas of
+/// per-kind sample errors and per-loop counters. Quiet on a clean run, loud
+/// the moment a new failure mode shows up.
+struct SamplerSummaryEmitter {
+    last_emit: Instant,
+    prev_snapshot: chronon::SampleErrorSnapshot,
+    prev_total_attempts: u64,
+    prev_successful_attempts: u64,
+}
+
+impl SamplerSummaryEmitter {
+    fn new(start: Instant) -> Self {
+        Self {
+            last_emit: start,
+            prev_snapshot: chronon::SampleErrorSnapshot::default(),
+            prev_total_attempts: 0,
+            prev_successful_attempts: 0,
+        }
+    }
+
+    fn maybe_emit(
+        &mut self,
+        unwinder: &InitializedAnyUnwinder,
+        total_attempts: u64,
+        successful_attempts: u64,
+        thread_count: u32,
+    ) {
+        let now = Instant::now();
+        if now.duration_since(self.last_emit) < SAMPLER_SUMMARY_INTERVAL {
+            return;
+        }
+        self.last_emit = now;
+
+        let snapshot = chronon::SampleErrorSnapshot::capture(unwinder.error_stats());
+        let attempts_delta = total_attempts.saturating_sub(self.prev_total_attempts);
+        let successful_delta = successful_attempts.saturating_sub(self.prev_successful_attempts);
+        let failed_delta = attempts_delta.saturating_sub(successful_delta);
+
+        let mut error_breakdown = String::new();
+        let mut had_errors = false;
+        for (kind, delta) in snapshot.delta_iter(&self.prev_snapshot) {
+            if !error_breakdown.is_empty() {
+                error_breakdown.push_str(", ");
+            }
+            use std::fmt::Write;
+            let _ = write!(error_breakdown, "{kind}={delta}");
+            had_errors = true;
+        }
+        if !had_errors {
+            error_breakdown.push_str("none");
+        }
+
+        tracing::debug!(
+            target: "chronon::sampler::summary",
+            pid = unwinder.pid(),
+            attempts = attempts_delta,
+            successful = successful_delta,
+            failed = failed_delta,
+            threads_last = thread_count,
+            errors = %error_breakdown,
+            "sampler summary (last {}s)",
+            SAMPLER_SUMMARY_INTERVAL.as_secs()
+        );
+
+        self.prev_snapshot = snapshot;
+        self.prev_total_attempts = total_attempts;
+        self.prev_successful_attempts = successful_attempts;
+    }
+}
+
 fn collect_sample_iteration(
     unwinder: &mut InitializedAnyUnwinder,
     collector: &mut dyn Collector,
@@ -348,6 +423,7 @@ pub(super) fn sample_loop(
     let mut stop_via_control = false;
     let interactive = std::io::stderr().is_terminal() && progress_ui_enabled();
     let mut process_watch = ProcessWatch::new(unwinder.pid(), unwinder.allows_exec_transitions());
+    let mut summary_emitter = SamplerSummaryEmitter::new(ctx.timing.start_time);
     // First deadline = start_time (not start_time + interval) so the first
     // sample fires immediately; sub-interval workloads would otherwise finish
     // before any sample is taken.
@@ -442,6 +518,13 @@ pub(super) fn sample_loop(
         if process_watch.should_stop_after_sample_attempt(&result, thread_count, &mut error_count) {
             break;
         }
+
+        summary_emitter.maybe_emit(
+            unwinder,
+            total_attempts,
+            successful_attempts,
+            last_thread_count,
+        );
 
         if interactive && last_progress_update.elapsed() >= PROGRESS_UPDATE_INTERVAL {
             last_progress_update = Instant::now();

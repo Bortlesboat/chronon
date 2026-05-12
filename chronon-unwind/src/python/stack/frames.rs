@@ -142,11 +142,17 @@ fn process_single_stack_chunk<
     let mut this_chunk = unwinder
         .handle
         .read_memory(chunk_addr, current_size)
-        .inspect_err(|_| {
-            unwinder
-                .stats
-                .error_stats
-                .record(SampleErrorKind::StackChunkReadFailure);
+        .inspect_err(|e| {
+            unwinder.stats.error_stats.record_with_log(
+                SampleErrorKind::StackChunkReadFailure,
+                || {
+                    format!(
+                        "read_memory failed for stack chunk at 0x{:x} ({} bytes): {e}",
+                        chunk_addr.as_usize(),
+                        current_size,
+                    )
+                },
+            );
         })
         .with_context(|| {
             format!(
@@ -168,10 +174,15 @@ fn process_single_stack_chunk<
 
     // Sanity check: reject obviously invalid sizes to prevent OOM
     if actual_size == 0 || actual_size > MAX_STACK_CHUNK_SIZE {
-        unwinder
-            .stats
-            .error_stats
-            .record(SampleErrorKind::StackChunkInvalidSize);
+        unwinder.stats.error_stats.record_with_log(
+            SampleErrorKind::StackChunkInvalidSize,
+            || {
+                format!(
+                    "stack chunk at 0x{:x} reports size {actual_size} (0x{actual_size:x}); allowed [1, {MAX_STACK_CHUNK_SIZE}]",
+                    chunk_addr.as_usize(),
+                )
+            },
+        );
         return Err(Error::RuntimeError(format!(
             "invalid stack chunk size {} (0x{:x}) at address 0x{:x} (expected <= {})",
             actual_size,
@@ -186,11 +197,16 @@ fn process_single_stack_chunk<
         this_chunk = unwinder
             .handle
             .read_memory(chunk_addr, actual_size)
-            .inspect_err(|_| {
-                unwinder
-                    .stats
-                    .error_stats
-                    .record(SampleErrorKind::StackChunkReadFailure);
+            .inspect_err(|e| {
+                unwinder.stats.error_stats.record_with_log(
+                    SampleErrorKind::StackChunkReadFailure,
+                    || {
+                        format!(
+                            "re-read of stack chunk at 0x{:x} ({actual_size} bytes after size discovery) failed: {e}",
+                            chunk_addr.as_usize(),
+                        )
+                    },
+                );
             })
             .with_context(|| {
                 format!(
@@ -267,20 +283,31 @@ pub fn copy_stack_chunks<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
             unwinder
                 .stats
                 .error_stats
-                .record(SampleErrorKind::StackChunkCycle);
+                .record_with_log(SampleErrorKind::StackChunkCycle, || {
+                    format!(
+                        "stack chunk at 0x{:x} self-references (chunks already walked: {})",
+                        prev_addr.as_usize(),
+                        chunks.len(),
+                    )
+                });
             return Err(Error::RuntimeError(
                 "Stack chunk cycle detected (corrupted remote memory)".to_string(),
             ));
         }
 
         if chunks.len() > MAX_STACK_CHUNKS {
-            unwinder
-                .stats
-                .error_stats
-                .record(SampleErrorKind::StackChunkTooMany);
+            let count = chunks.len();
+            unwinder.stats.error_stats.record_with_log(
+                SampleErrorKind::StackChunkTooMany,
+                || {
+                    format!(
+                        "stack chunk list exceeded MAX_STACK_CHUNKS={MAX_STACK_CHUNKS} (observed {count}) starting from tstate 0x{:x}",
+                        tstate_addr.as_usize(),
+                    )
+                },
+            );
             return Err(Error::RuntimeError(format!(
-                "Too many stack chunks ({}) - possible corrupted chunk list",
-                chunks.len()
+                "Too many stack chunks ({count}) - possible corrupted chunk list",
             )));
         }
     }
@@ -525,7 +552,12 @@ fn process_interpreter_frame<
             unwinder
                 .stats
                 .error_stats
-                .record(SampleErrorKind::FrameUnknownOwner);
+                .record_with_log(SampleErrorKind::FrameUnknownOwner, || {
+                    format!(
+                        "interpreter frame with code_object=0x{:x} has invalid owner value {owner}",
+                        code_object.as_usize(),
+                    )
+                });
             return Err(Error::RuntimeError(format!(
                 "Invalid frame owner value {owner}"
             )));
@@ -626,7 +658,15 @@ fn validate_and_record_frame(
     recorder: &mut FrameRecorder<'_>,
 ) -> Result<FrameAction> {
     if !prev_frame_addr.is_null() && frame_addr != prev_frame_addr {
-        recorder.stats.record(SampleErrorKind::FrameChainBroken);
+        recorder
+            .stats
+            .record_with_log(SampleErrorKind::FrameChainBroken, || {
+                format!(
+                    "frame chain broken: expected frame at 0x{:x}, got 0x{:x}",
+                    prev_frame_addr.as_usize(),
+                    frame_addr.as_usize(),
+                )
+            });
         return Err(Error::RuntimeError(format!(
             "Broken frame chain: expected frame at 0x{:x}, got 0x{:x}",
             prev_frame_addr.as_usize(),
@@ -704,7 +744,13 @@ fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
                 && *skip_reason != FrameSkipReason::NullCodeObject
             {
                 let error_kind = SampleErrorKind::from(*skip_reason);
-                unwinder.stats.error_stats.record(error_kind);
+                let captured_skip_reason = *skip_reason;
+                unwinder.stats.error_stats.record_with_log(error_kind, || {
+                    format!(
+                        "initial frame at 0x{:x} unparseable ({captured_skip_reason:?})",
+                        frame_addr.as_usize(),
+                    )
+                });
                 return Err(Error::RuntimeError(
                     "Failed to parse initial frame in chain".to_string(),
                 ));
@@ -773,7 +819,13 @@ fn determine_chain_termination<
         unwinder
             .stats
             .error_stats
-            .record(SampleErrorKind::FrameChainIncomplete);
+            .record_with_log(SampleErrorKind::FrameChainIncomplete, || {
+                format!(
+                    "frame walk did not reach base: expected 0x{:x}, got 0x{:x}",
+                    base_frame_addr.as_usize(),
+                    last_frame_addr.as_usize(),
+                )
+            });
         return FrameChainTermination::IncompleteWalk {
             expected_base: base_frame_addr,
             got: last_frame_addr,
@@ -842,10 +894,16 @@ fn process_frame_chain_impl<
 
         frame_count += 1;
         if frame_count > MAX_FRAMES {
-            unwinder
-                .stats
-                .error_stats
-                .record(SampleErrorKind::FrameChainTooMany);
+            unwinder.stats.error_stats.record_with_log(
+                SampleErrorKind::FrameChainTooMany,
+                || {
+                    format!(
+                        "frame chain exceeded MAX_FRAMES={MAX_FRAMES} starting from 0x{:x}, last frame 0x{:x}",
+                        initial_frame_addr.as_usize(),
+                        frame_addr.as_usize(),
+                    )
+                },
+            );
             return Err(Error::RuntimeError(
                 "Too many stack frames (possible infinite loop)".to_string(),
             ));
@@ -1137,10 +1195,15 @@ fn collect_frames_with_cache_impl<
                 "Cache hit validation failed",
                 "collect_frames_with_cache_impl: full cache hit failed"
             );
-            unwinder
-                .stats
-                .error_stats
-                .record(SampleErrorKind::CodeObjectReadFailure);
+            unwinder.stats.error_stats.record_with_log(
+                SampleErrorKind::CodeObjectReadFailure,
+                || {
+                    format!(
+                        "cache validation failed for frame walk starting at 0x{:x}",
+                        frame_addr.as_usize(),
+                    )
+                },
+            );
             return Err(Error::RuntimeError("Full cache hit failed".to_string()));
         }
         None => {

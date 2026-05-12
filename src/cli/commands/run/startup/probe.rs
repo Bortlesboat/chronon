@@ -484,6 +484,14 @@ pub(super) fn finish_startup_probe(
                 last_python_error = probe.last_python_err.as_deref().unwrap_or("<none>"),
                 "startup probe timed out; evaluating fallback"
             );
+            // We're giving up — dump the full runtime-search diagnostics once
+            // so the user can see what state the target was actually in.
+            #[cfg(target_os = "linux")]
+            chronon_python_engine::runtime::search::dump_runtime_search_diagnostics(
+                pid,
+                "PyRuntime",
+                "python",
+            );
             let timeout_err = match (probe.last_python_err, libpython_loaded) {
                 (Some(err), _) => Some(err),
                 (None, true) => Some(

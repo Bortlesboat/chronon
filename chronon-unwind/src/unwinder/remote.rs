@@ -275,8 +275,10 @@ impl UnwinderBuilder {
     pub fn from_pid(pid: libc::pid_t) -> Result<Self> {
         use crate::python::runtime::search::get_py_runtime_address;
 
+        // Trace, not debug: callers retry from_pid() in a tight loop while
+        // waiting for Python readiness; higher layers own debug-level cadence.
         let runtime_start_address_raw = get_py_runtime_address(pid)?;
-        tracing::debug!(
+        tracing::trace!(
             target: "chronon::unwinder::attach",
             pid = pid,
             runtime_addr = %format!("0x{:x}", runtime_start_address_raw),
@@ -290,7 +292,7 @@ impl UnwinderBuilder {
         let runtime_start_address = RemoteAddress::new(runtime_start_address_raw);
 
         let process = crate::attach(pid)?;
-        tracing::debug!(
+        tracing::trace!(
             target: "chronon::unwinder::attach",
             pid = pid,
             "Process attached, discovering debug offsets"
@@ -298,7 +300,7 @@ impl UnwinderBuilder {
 
         let debug_offsets = discover_debug_offsets(&process, runtime_start_address)
             .context("while discovering Python runtime layout information")?;
-        tracing::debug!(
+        tracing::trace!(
             target: "chronon::unwinder::attach",
             major = debug_offsets.major_version(),
             minor = debug_offsets.minor_version(),

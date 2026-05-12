@@ -31,6 +31,12 @@ impl From<(u8, u8, u8)> for PythonVersion {
     }
 }
 
+impl std::fmt::Display for PythonVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.micro)
+    }
+}
+
 /// Shared capture options reused across CLI commands and subprocess replay.
 #[derive(Debug, Clone, Copy)]
 pub struct CaptureOptions {

@@ -186,14 +186,16 @@ fn build_frame_formatter<'a>(
 fn run_with_retries<T, E>(
     mut attempt_dump: impl FnMut() -> std::result::Result<T, E>,
     is_complete: impl Fn(&T) -> bool,
-) -> T
+) -> (T, u32)
 where
     E: Display,
 {
     let mut result = None;
     let mut found_complete = false;
+    let mut attempts_taken = 0u32;
 
-    for attempt in 0..DUMP_MAX_ITERATIONS {
+    for _ in 0..DUMP_MAX_ITERATIONS {
+        attempts_taken += 1;
         match attempt_dump() {
             Ok(value) => {
                 found_complete = is_complete(&value);
@@ -203,7 +205,7 @@ where
                 }
             }
             Err(e) => {
-                if attempt == DUMP_MAX_ITERATIONS - 1 {
+                if attempts_taken == DUMP_MAX_ITERATIONS {
                     fatal_with(
                         CliDiagnostic::error(format!(
                             "Chronon could not obtain a stable stack trace after {DUMP_MAX_ITERATIONS} attempts."
@@ -212,6 +214,12 @@ where
                         .fix("Retry with `--blocking` for more stable snapshots, or target a less transient moment in the process."),
                     );
                 }
+                tracing::trace!(
+                    target: "chronon::dump",
+                    attempt = attempts_taken,
+                    error = %e,
+                    "dump attempt incomplete, retrying"
+                );
             }
         }
     }
@@ -225,7 +233,11 @@ where
         );
     }
 
-    result.expect("dump retry loop should return a successful result or exit on the last error")
+    (
+        result
+            .expect("dump retry loop should return a successful result or exit on the last error"),
+        attempts_taken,
+    )
 }
 
 fn print_dump_header(out: &mut impl Write, source_desc: &str) -> io::Result<()> {
@@ -258,6 +270,14 @@ fn dispatch_dump(
     if let (Some(p), None) = (pid, core.as_ref()) {
         ensure_process_exists(p);
 
+        tracing::debug!(
+            target: "chronon::dump",
+            pid = p,
+            native = opts.capture.native,
+            native_only = opts.capture.native_only,
+            "live process dump requested"
+        );
+
         if opts.capture.native_only {
             #[cfg(feature = "native")]
             {
@@ -270,27 +290,55 @@ fn dispatch_dump(
             }
         }
 
+        tracing::debug!(
+            target: "chronon::dump",
+            pid = p,
+            "probing for Python runtime"
+        );
         match chronon::try_is_python_process(p) {
-            Ok(()) => {}
-            Err(err) if err.is_not_python() => {
-                #[cfg(feature = "native")]
-                if opts.capture.native {
-                    return run_live_native_only_dump(out, p, config.native, opts);
-                }
-
-                fatal_with(
-                    CliDiagnostic::error(non_python_summary(p))
-                        .detail("Chronon's default dump mode reads Python frames. This target only exposes native stacks.")
-                        .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely."),
+            Ok(()) => {
+                tracing::debug!(
+                    target: "chronon::dump",
+                    pid = p,
+                    "target confirmed as Python process"
                 );
             }
-            Err(err) => fatal_with(target_pid_diagnostic(
-                format!("Chronon couldn't determine whether process {p} is running Python."),
-                &err,
-                p,
-            )),
+            Err(err) => {
+                let not_python = err.is_not_python();
+                #[cfg(feature = "native")]
+                if not_python && opts.capture.native {
+                    return run_live_native_only_dump(out, p, config.native, opts);
+                }
+                #[cfg(target_os = "linux")]
+                chronon_python_engine::runtime::search::dump_runtime_search_diagnostics(
+                    p,
+                    "PyRuntime",
+                    "python",
+                );
+                if not_python {
+                    fatal_with(
+                        CliDiagnostic::error(non_python_summary(p))
+                            .detail("Chronon's default dump mode reads Python frames. This target only exposes native stacks.")
+                            .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely."),
+                    );
+                } else {
+                    fatal_with(target_pid_diagnostic(
+                        format!(
+                            "Chronon couldn't determine whether process {p} is running Python."
+                        ),
+                        &err,
+                        p,
+                    ))
+                }
+            }
         }
 
+        tracing::debug!(
+            target: "chronon::dump",
+            pid = p,
+            native = opts.capture.native,
+            "attaching to process for dump"
+        );
         let unwinder = AnyUnwinder::create(p, config).unwrap_or_else(|err| {
             fatal_with(target_pid_diagnostic(
                 format!("Chronon couldn't attach to process {p} for dumping."),
@@ -298,6 +346,11 @@ fn dispatch_dump(
                 p,
             ))
         });
+        tracing::debug!(
+            target: "chronon::dump",
+            pid = p,
+            "process attached, initializing unwinder"
+        );
         let mut unwinder = unwinder
             .init(ThreadSelection::AllThreads)
             .unwrap_or_else(|err| {
@@ -315,6 +368,13 @@ fn dispatch_dump(
 
     match (pid, core) {
         (None, Some(core_path)) => {
+            tracing::debug!(
+                target: "chronon::dump",
+                core = %core_path.display(),
+                native = opts.capture.native,
+                native_only = opts.capture.native_only,
+                "core file dump requested"
+            );
             writeln!(
                 out,
                 "{} Opening core file: {}",
@@ -424,25 +484,40 @@ fn run_dump<U: InitUnwinder>(
     source_desc: &str,
     opts: &DumpOptions,
 ) -> io::Result<()> {
-    let python_version = {
-        let (major, minor, micro) = unwinder.python_version();
-        if major > 0 {
-            Some(PythonVersion {
-                major,
-                minor,
-                micro,
-            })
-        } else {
-            None
-        }
+    let v: PythonVersion = unwinder.python_version().into();
+    let python_version = if v.major > 0 {
+        tracing::debug!(
+            target: "chronon::dump",
+            source = source_desc,
+            python_version = %v,
+            "unwinder initialized"
+        );
+        Some(v)
+    } else {
+        None
     };
-    let result = run_with_retries(
+    let (result, attempts) = run_with_retries(
         || unwinder.get_stack_trace(),
         |trace| {
             trace
                 .iter()
                 .any(|interp| interp.threads.iter().any(|thread| !thread.stack.is_empty()))
         },
+    );
+    let (thread_count, frame_count) = result
+        .iter()
+        .flat_map(|i| i.threads.iter())
+        .fold((0usize, 0usize), |(t, f), thread| {
+            (t + 1, f + thread.stack.len())
+        });
+    tracing::debug!(
+        target: "chronon::dump",
+        source = source_desc,
+        interpreters = result.len(),
+        threads = thread_count,
+        frames = frame_count,
+        attempts,
+        "stack trace collected"
     );
     print_results(out, &result, source_desc, opts, python_version)
 }
@@ -454,13 +529,22 @@ fn run_dump_native_only<U: InitUnwinder>(
     source_desc: &str,
     opts: &DumpOptions,
 ) -> io::Result<()> {
-    let rendered_threads = run_with_retries(
+    let (rendered_threads, attempts) = run_with_retries(
         || {
             let mut rendered_threads = Vec::new();
             collect_native_only_threads(unwinder, opts, &mut rendered_threads)?;
             Ok::<_, chronon::Error>(rendered_threads)
         },
         |threads| threads.iter().any(|thread| !thread.frames.is_empty()),
+    );
+    let frame_count: usize = rendered_threads.iter().map(|t| t.frames.len()).sum();
+    tracing::debug!(
+        target: "chronon::dump",
+        source = source_desc,
+        threads = rendered_threads.len(),
+        frames = frame_count,
+        attempts,
+        "native stack trace collected"
     );
     print_native_only_results(out, &rendered_threads, source_desc)
 }

@@ -558,11 +558,16 @@ pub fn unwind_stack_for_thread<
     );
 
     let ts = RemoteThreadState::read(&unwinder.handle, current_tstate, &unwinder.debug_offsets)
-        .inspect_err(|_| {
-            unwinder
-                .stats
-                .error_stats
-                .record(SampleErrorKind::ThreadStateReadFailure);
+        .inspect_err(|e| {
+            unwinder.stats.error_stats.record_with_log(
+                SampleErrorKind::ThreadStateReadFailure,
+                || {
+                    format!(
+                        "RemoteThreadState::read failed at tstate 0x{:x}: {e}",
+                        current_tstate.as_usize(),
+                    )
+                },
+            );
         })?;
 
     unwinder.stats.memory_reads += 1;
@@ -591,10 +596,11 @@ pub fn unwind_stack_for_thread<
     );
 
     if !has_usable_native_thread_id(tid) {
-        debug_log!(
-            "Thread skipped",
-            "unwind_stack_for_thread: skipping thread with unusable native tid {}",
-            tid
+        tracing::debug!(
+            target: "chronon::sampler::thread",
+            tstate = format_args!("0x{:x}", current_tstate.as_usize()),
+            tid,
+            "skipping thread with unusable native tid"
         );
         return Ok(ThreadUnwindResult {
             thread_info: None,
@@ -707,11 +713,16 @@ pub fn unwind_frames_only<
     let current_tstate = ctx.tstate_addr;
 
     let ts = RemoteThreadState::read(&unwinder.handle, current_tstate, &unwinder.debug_offsets)
-        .inspect_err(|_| {
-            unwinder
-                .stats
-                .error_stats
-                .record(SampleErrorKind::ThreadStateReadFailure);
+        .inspect_err(|e| {
+            unwinder.stats.error_stats.record_with_log(
+                SampleErrorKind::ThreadStateReadFailure,
+                || {
+                    format!(
+                        "RemoteThreadState::read failed at tstate 0x{:x}: {e}",
+                        current_tstate.as_usize(),
+                    )
+                },
+            );
         })?;
     let tid = ts.native_thread_id();
     let next_tstate = ts.next();
