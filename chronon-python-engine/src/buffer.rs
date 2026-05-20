@@ -29,6 +29,49 @@ pub trait BufferReadable: Sized + Default + Copy {
     fn from_ne_slice(bytes: &[u8]) -> Self;
 }
 
+/// Accumulates the prefix length needed to read selected fields from a remote struct.
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteStructReadSize {
+    bytes: usize,
+    limit: usize,
+}
+
+impl RemoteStructReadSize {
+    #[inline]
+    #[must_use]
+    pub fn new(remote_size: u64, local_capacity: usize) -> Self {
+        Self {
+            bytes: 0,
+            limit: (remote_size as usize).min(local_capacity),
+        }
+    }
+
+    #[inline]
+    pub fn include<T>(&mut self, offset: u64) -> &mut Self {
+        self.include_bytes(offset, std::mem::size_of::<T>())
+    }
+
+    #[inline]
+    pub fn include_optional<T>(&mut self, offset: u64) -> &mut Self {
+        if offset != 0 {
+            self.include::<T>(offset);
+        }
+        self
+    }
+
+    #[inline]
+    pub fn include_bytes(&mut self, offset: u64, bytes: usize) -> &mut Self {
+        self.bytes = self.bytes.max(offset as usize + bytes);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn finish(self) -> usize {
+        self.bytes.min(self.limit)
+    }
+}
+
 macro_rules! impl_buffer_readable {
     ($ty:ty, $size:expr) => {
         impl BufferReadable for $ty {

@@ -1,9 +1,10 @@
 //! Linux-specific process memory reading implementation.
 
-use crate::process::ProcessMemory;
+use crate::process::{read_each, ProcessMemory, RemoteRead};
 use crate::types::address::RemoteAddress;
 use crate::types::error::{Error, Result};
 use nix::sys::uio::{process_vm_readv, process_vm_writev, RemoteIoVec};
+use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
@@ -105,6 +106,61 @@ impl LinuxProcess {
         }
 
         Ok(())
+    }
+
+    /// Read several independent ranges using one `process_vm_readv` call.
+    fn read_vectored_via_process_vm_readv(&self, reads: &mut [RemoteRead<'_>]) -> Result<()> {
+        let mut nonempty_count: usize = 0;
+        let mut first_addr: usize = 0;
+        let mut total_len: usize = 0;
+        for read in reads.iter() {
+            if read.is_empty() {
+                continue;
+            }
+            if nonempty_count == 0 {
+                first_addr = read.addr.as_usize();
+            }
+            nonempty_count += 1;
+            total_len += read.len();
+        }
+
+        if nonempty_count == 0 {
+            return Ok(());
+        }
+
+        // Kernel caps iovec count at UIO_MAXIOV; fall back to per-range reads
+        // when callers pass more than the syscall can ingest in one batch.
+        if nonempty_count > libc::UIO_MAXIOV as usize {
+            return read_each(self, reads);
+        }
+
+        let nix_pid = nix::unistd::Pid::from_raw(self.pid);
+        let bytes_read = {
+            let mut local_iov: SmallVec<[IoSliceMut<'_>; 4]> = SmallVec::new();
+            let mut remote_iov: SmallVec<[RemoteIoVec; 4]> = SmallVec::new();
+            for read in reads.iter_mut().filter(|read| !read.is_empty()) {
+                remote_iov.push(RemoteIoVec {
+                    base: read.addr.as_usize(),
+                    len: read.buf.len(),
+                });
+                local_iov.push(IoSliceMut::new(read.buf));
+            }
+            process_vm_readv(nix_pid, local_iov.as_mut_slice(), remote_iov.as_slice()).map_err(
+                |e| Error::MemoryRead {
+                    address: first_addr,
+                    size: total_len,
+                    source: std::io::Error::from(e),
+                },
+            )?
+        };
+
+        if bytes_read == total_len {
+            return Ok(());
+        }
+
+        // process_vm_readv may short-read around an invalid iovec without
+        // surfacing which one failed; re-read individually to expose the bad range.
+        read_each(self, reads)
     }
 
     /// Read using /proc/[pid]/mem (fallback method).
@@ -230,6 +286,23 @@ impl ProcessMemory for LinuxProcess {
         }
     }
 
+    fn read_vectored(&self, reads: &mut [RemoteRead<'_>]) -> Result<()> {
+        if *self.use_fallback.borrow() {
+            return read_each(self, reads);
+        }
+
+        match self.read_vectored_via_process_vm_readv(reads) {
+            Ok(()) => Ok(()),
+            Err(Error::MemoryRead { source, .. })
+                if source.raw_os_error() == Some(libc::ENOSYS) =>
+            {
+                *self.use_fallback.borrow_mut() = true;
+                read_each(self, reads)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn write(&self, addr: RemoteAddress, data: &[u8]) -> Result<()> {
         let addr = addr.as_usize();
         if *self.use_fallback.borrow() {
@@ -288,5 +361,55 @@ mod tests {
 
         let value: u64 = process.read_value(addr).unwrap();
         assert_eq!(value, test_data);
+    }
+
+    #[test]
+    fn test_linux_process_read_vectored_self() {
+        let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
+        let process = LinuxProcess::new(pid).unwrap();
+
+        let first: u64 = 0x0123_4567_89AB_CDEF;
+        let second: u32 = 0xDEAD_BEEF;
+        let mut first_buf = [0u8; std::mem::size_of::<u64>()];
+        let mut empty_buf = [];
+        let mut second_buf = [0u8; std::mem::size_of::<u32>()];
+
+        let mut reads = [
+            RemoteRead::new(
+                RemoteAddress::new((&raw const first) as usize),
+                &mut first_buf,
+            ),
+            RemoteRead::new(RemoteAddress::new(0x1234), &mut empty_buf),
+            RemoteRead::new(
+                RemoteAddress::new((&raw const second) as usize),
+                &mut second_buf,
+            ),
+        ];
+
+        process.read_vectored(&mut reads).unwrap();
+
+        assert_eq!(u64::from_ne_bytes(first_buf), first);
+        assert_eq!(u32::from_ne_bytes(second_buf), second);
+    }
+
+    #[test]
+    fn test_linux_process_read_vectored_invalid_later_range_errors() {
+        let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
+        let process = LinuxProcess::new(pid).unwrap();
+
+        let value: u8 = 0x5A;
+        let mut valid_buf = [0u8; 1];
+        let mut invalid_buf = [0u8; 1];
+        let mut reads = [
+            RemoteRead::new(
+                RemoteAddress::new((&raw const value) as usize),
+                &mut valid_buf,
+            ),
+            RemoteRead::new(RemoteAddress::new(usize::MAX), &mut invalid_buf),
+        ];
+
+        let result = process.read_vectored(&mut reads);
+
+        assert!(matches!(result, Err(Error::MemoryRead { .. })));
     }
 }

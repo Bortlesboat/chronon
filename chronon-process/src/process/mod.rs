@@ -16,6 +16,42 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem;
 
+/// Read each non-empty range with one [`ProcessMemory::read`] call apiece.
+pub(crate) fn read_each<P: ProcessMemory + ?Sized>(
+    handle: &P,
+    reads: &mut [RemoteRead<'_>],
+) -> Result<()> {
+    for read in reads.iter_mut() {
+        if !read.is_empty() {
+            handle.read(read.addr, read.buf)?;
+        }
+    }
+    Ok(())
+}
+
+/// One remote-memory read request for [`ProcessMemory::read_vectored`].
+pub struct RemoteRead<'a> {
+    pub(crate) addr: RemoteAddress,
+    pub(crate) buf: &'a mut [u8],
+}
+
+impl<'a> RemoteRead<'a> {
+    #[must_use]
+    pub fn new(addr: RemoteAddress, buf: &'a mut [u8]) -> Self {
+        Self { addr, buf }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+}
+
 /// Trait for reading memory from a remote process.
 ///
 /// This trait abstracts the platform-specific details of reading memory
@@ -27,6 +63,18 @@ pub trait ProcessMemory {
     /// # Errors
     /// Returns an error if the memory read fails (invalid address, permission denied, etc.).
     fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()>;
+
+    /// Read several independent remote ranges.
+    ///
+    /// Backends may batch these into a single platform call. The default
+    /// implementation preserves the semantics of calling [`Self::read`] for
+    /// each request in order.
+    ///
+    /// # Errors
+    /// Returns an error if any memory read fails.
+    fn read_vectored(&self, reads: &mut [RemoteRead<'_>]) -> Result<()> {
+        read_each(self, reads)
+    }
 
     /// Write bytes to the target process at the given address.
     ///
@@ -269,6 +317,18 @@ impl ProcessMemory for Process {
             #[cfg(target_os = "macos")]
             Process::MacOS(p) => p.read(addr, buf),
             Process::Mock(p) => p.read(addr, buf),
+        }
+    }
+
+    fn read_vectored(&self, reads: &mut [RemoteRead<'_>]) -> Result<()> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Process::Linux(p) => p.read_vectored(reads),
+            #[cfg(target_os = "linux")]
+            Process::CoreFile(p) => p.read_vectored(reads),
+            #[cfg(target_os = "macos")]
+            Process::MacOS(p) => p.read_vectored(reads),
+            Process::Mock(p) => p.read_vectored(reads),
         }
     }
 

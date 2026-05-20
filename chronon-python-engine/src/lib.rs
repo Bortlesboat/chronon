@@ -131,7 +131,7 @@ pub mod types;
 // Re-export key types at crate root for convenience
 pub use buffer::{
     get_member_address, get_member_i32, get_member_i64, get_member_i8, get_member_isize,
-    get_member_u32, get_member_u64, get_member_usize, BufferReadable,
+    get_member_u32, get_member_u64, get_member_usize, BufferReadable, RemoteStructReadSize,
 };
 pub use objects::{
     make_frame_info, make_location_info, parse_linetable, read_frame_locals, read_ptr,

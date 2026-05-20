@@ -7,6 +7,7 @@
 
 use crate::buffer::{
     get_member_i32, get_member_i8, get_member_isize, get_member_u32, get_member_usize,
+    RemoteStructReadSize,
 };
 use crate::constants::{
     SIZEOF_BYTES_OBJ, SIZEOF_CODE_OBJ, SIZEOF_GC_RUNTIME_STATE, SIZEOF_INTERP_FRAME,
@@ -249,7 +250,65 @@ pub struct RemoteThreadState {
     err_stackitem_exc_value_offset: u64,
 }
 
+/// Cached description of the `PyThreadState` bytes Chronon needs to read.
+///
+/// CPython exposes the full structure size, but stack sampling only touches a
+/// fixed subset of fields. Build this once from `PyDebugOffsets` and reuse it
+/// on the hot path to avoid recalculating the minimal read length.
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteThreadStateReadSpec {
+    read_len: usize,
+    offsets: ThreadStateOffsets,
+    err_stackitem_exc_value_offset: u64,
+}
+
+fn required_thread_state_bytes(debug_offsets: &PyDebugOffsets) -> usize {
+    let offsets = debug_offsets.thread_state;
+    let mut read_size = RemoteStructReadSize::new(offsets.size, SIZEOF_THREAD_STATE);
+
+    read_size
+        .include::<isize>(offsets.native_thread_id)
+        .include::<isize>(offsets.thread_id)
+        .include::<usize>(offsets.interp)
+        .include::<usize>(offsets.current_frame)
+        .include::<usize>(offsets.next)
+        .include_optional::<usize>(offsets.base_frame)
+        .include_optional::<usize>(offsets.last_profiled_frame)
+        .include_optional::<i32>(offsets.holds_gil)
+        .include_optional::<i32>(offsets.gil_requested)
+        .include_optional::<usize>(offsets.gc_frame)
+        .include_optional::<usize>(offsets.current_exception)
+        .include_optional::<u32>(offsets.status);
+
+    if offsets.exc_state != 0 {
+        read_size.include::<usize>(offsets.exc_state + debug_offsets.err_stackitem.exc_value);
+    }
+
+    read_size.finish()
+}
+
 impl RemoteThreadState {
+    #[inline]
+    #[must_use]
+    pub fn read_spec(debug_offsets: &PyDebugOffsets) -> RemoteThreadStateReadSpec {
+        RemoteThreadStateReadSpec::new(debug_offsets)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn read_size(debug_offsets: &PyDebugOffsets) -> usize {
+        Self::read_spec(debug_offsets).byte_len()
+    }
+
+    /// Create from an existing buffer slice.
+    ///
+    /// # Errors
+    /// Returns an error if the buffer is too small for the fields Chronon reads.
+    #[inline]
+    pub fn from_slice(data: &[u8], debug_offsets: &PyDebugOffsets) -> Result<Self> {
+        Self::read_spec(debug_offsets).parse(data)
+    }
+
     /// Read from remote process memory.
     ///
     /// # Errors
@@ -260,21 +319,73 @@ impl RemoteThreadState {
         address: ThreadStateAddr,
         debug_offsets: &PyDebugOffsets,
     ) -> Result<Self> {
-        // CPython struct size fits in usize on 64-bit platforms
-        let read_size = (debug_offsets.thread_state.size as usize).min(SIZEOF_THREAD_STATE);
-        let mut buffer = [0u8; SIZEOF_THREAD_STATE];
-        handle
-            .read(address.as_remote(), &mut buffer[..read_size])
-            .with_context(|| {
-                format!("failed to read thread state at 0x{:x}", address.as_usize())
-            })?;
-        Ok(Self {
-            buffer,
+        Self::read_spec(debug_offsets).read(handle, address)
+    }
+}
+
+impl RemoteThreadStateReadSpec {
+    #[inline]
+    #[must_use]
+    pub fn new(debug_offsets: &PyDebugOffsets) -> Self {
+        Self {
+            read_len: required_thread_state_bytes(debug_offsets),
             offsets: debug_offsets.thread_state,
             err_stackitem_exc_value_offset: debug_offsets.err_stackitem.exc_value,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn byte_len(self) -> usize {
+        self.read_len
+    }
+
+    /// Create a thread-state view from an existing buffer.
+    ///
+    /// # Errors
+    /// Returns an error if the buffer is too small for the fields Chronon reads.
+    #[inline]
+    pub fn parse(self, data: &[u8]) -> Result<RemoteThreadState> {
+        if data.len() < self.read_len {
+            return Err(Error::InvalidData(
+                "Buffer too small for thread state".into(),
+            ));
+        }
+
+        let mut buffer = [0u8; SIZEOF_THREAD_STATE];
+        buffer[..self.read_len].copy_from_slice(&data[..self.read_len]);
+        Ok(RemoteThreadState {
+            buffer,
+            offsets: self.offsets,
+            err_stackitem_exc_value_offset: self.err_stackitem_exc_value_offset,
         })
     }
 
+    /// Read a thread-state view from remote process memory.
+    ///
+    /// # Errors
+    /// Returns an error if reading the thread state from remote memory fails.
+    #[inline]
+    pub fn read<P: ProcessMemory>(
+        self,
+        handle: &P,
+        address: ThreadStateAddr,
+    ) -> Result<RemoteThreadState> {
+        let mut buffer = [0u8; SIZEOF_THREAD_STATE];
+        handle
+            .read(address.as_remote(), &mut buffer[..self.read_len])
+            .with_context(|| {
+                format!("failed to read thread state at 0x{:x}", address.as_usize())
+            })?;
+        Ok(RemoteThreadState {
+            buffer,
+            offsets: self.offsets,
+            err_stackitem_exc_value_offset: self.err_stackitem_exc_value_offset,
+        })
+    }
+}
+
+impl RemoteThreadState {
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
     #[must_use]
@@ -605,5 +716,39 @@ impl RemoteBytesObject {
     #[must_use]
     pub const fn ob_sval_offset(&self) -> usize {
         self.offsets.ob_sval as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_state_read_size_includes_high_optional_fields() {
+        let mut debug_offsets = PyDebugOffsets::default();
+        debug_offsets.thread_state.size = SIZEOF_THREAD_STATE as u64;
+        debug_offsets.thread_state.last_profiled_frame = 128;
+        debug_offsets.thread_state.gc_frame = 256;
+        debug_offsets.thread_state.current_exception = 384;
+        debug_offsets.thread_state.status = 512;
+        debug_offsets.thread_state.exc_state = 700;
+        debug_offsets.err_stackitem.exc_value = 24;
+
+        assert_eq!(
+            RemoteThreadState::read_size(&debug_offsets),
+            700 + 24 + std::mem::size_of::<usize>()
+        );
+    }
+
+    #[test]
+    fn thread_state_read_size_clamps_to_local_buffer_size() {
+        let mut debug_offsets = PyDebugOffsets::default();
+        debug_offsets.thread_state.size = (SIZEOF_THREAD_STATE * 2) as u64;
+        debug_offsets.thread_state.last_profiled_frame = SIZEOF_THREAD_STATE as u64 + 128;
+
+        assert_eq!(
+            RemoteThreadState::read_size(&debug_offsets),
+            SIZEOF_THREAD_STATE
+        );
     }
 }

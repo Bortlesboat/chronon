@@ -118,6 +118,55 @@ offset with the code object's `co_linetable`, a compressed table that
 maps bytecode ranges to source locations (line, end line, column, end
 column).
 
+### Why this stays fast
+
+Reading another process is expensive because every independent read is a
+kernel call. Chronon's hot path is built around doing fewer calls first,
+then making each remaining call carry more useful data.
+
+The first optimization is simply not to read bytes that will never be
+looked at. The debug offsets tell Chronon where each CPython field lives,
+so the sampler computes the last byte it can possibly need from
+`InterpreterState` and `PyThreadState` and reads only that prefix. The
+local typed wrappers still use fixed-size buffers, but the remote read is
+as small as the current Python version and profiling mode allow.
+
+On Linux, several unrelated ranges can also be read by one
+`process_vm_readv(2)` call. After one sample, Chronon usually knows the
+first thread state for an interpreter and the cached top frame for that
+thread. The next sample can speculatively read the interpreter state, the
+thread state, and the likely `_PyInterpreterFrame` together. If the
+prediction is right, the frame walker consumes the already-parsed
+snapshot. If it is stale, the snapshot is discarded and the ordinary path
+continues; the optimization never becomes part of the correctness story.
+
+Once the thread state points at a frame, Chronon avoids the classic
+one-syscall-per-frame walk. CPython stores interpreter frames in
+per-thread stack chunks, so Chronon copies each chunk once and then walks
+the frame chain out of local memory. When a stack is stable across
+samples, the frame cache goes further. Chronon writes a
+`last_profiled_frame` bookmark into the thread state; CPython moves that
+bookmark down as frames return. On the next sample, the bookmark tells
+Chronon which cached callers are still valid. A full cache hit only
+re-reads the executing frame for its current line number, while a partial
+hit reads the newly pushed frames and reuses the preserved tail.
+
+The same idea repeats lower in the stack. Code objects and line tables
+are immutable enough to cache behind CPython generation counters.
+Free-threaded bytecode metadata is cached behind the interpreter's TLBC
+generation. Native symbols are cached until the loaded module list
+changes. In native mode, Chronon briefly stops a thread only long enough
+to copy registers and a bounded stack snapshot, then resumes the target
+and unwinds offline in the profiler process.
+
+These layers are intentionally independent. A cold sample, a stale
+prediction, or a changed stack can fall back to conservative remote reads
+and still be correct. A hot, stable stack often collapses to one batched
+read plus cached frame and code metadata. Long sessions then stream or
+deduplicate repeated stacks as they are recorded, so memory grows with
+the number of unique frames rather than with the number of samples. The
+detailed mechanics are covered in [Profiling Fast](profiling-fast.md).
+
 ### Torn stacks
 
 Reading a thread's frame chain requires multiple memory reads: follow the

@@ -357,6 +357,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "nix 0.29.0",
+ "smallvec",
  "tracing",
  "tracing-error",
 ]

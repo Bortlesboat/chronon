@@ -9,19 +9,25 @@ use super::remote::{ControllerState, Initialized, NativeState, RemoteUnwinder};
 use crate::native::{
     CapturedWhileStopped, LiveNativeCapture, NativeFramehopErrorKind, ReadyToUnwind,
 };
+use crate::python::stack::prefetch::{FrameReadBuffer, ThreadStateSnapshot};
 use crate::python::stack::threads;
 use crate::stats::SampleErrorKind;
 use crate::types::frame::FrameList;
 use crate::{InterpreterResult, Process, ProcessMemory, ThreadInfo};
 use chronon_process::capture::ThreadCapture;
-use chronon_process::{Error, ErrorContext, MergeAlignmentCause, NativeThreadId, Result};
+use chronon_process::{
+    Error, ErrorContext, MergeAlignmentCause, NativeThreadId, RemoteRead, Result,
+};
 use chronon_python_engine::buffer::{
     get_member_address, get_member_i32, get_member_i64, get_member_u32, get_member_u64,
+    RemoteStructReadSize,
 };
-use chronon_python_engine::constants::INTERP_STATE_BUFFER_SIZE;
+use chronon_python_engine::constants::{
+    INTERP_STATE_BUFFER_SIZE, SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE,
+};
 use chronon_python_engine::offsets::PyDebugOffsets;
 use chronon_python_engine::{
-    FrameAddr, InterpreterStateAddr, ProfilingMode, ThreadSelection, ThreadStateAddr,
+    FrameAddr, InterpreterStateAddr, ProfilingMode, PythonRuntime, ThreadSelection, ThreadStateAddr,
 };
 
 /// Maximum threads to prevent infinite loops from corrupted thread list.
@@ -119,6 +125,36 @@ fn should_include_thread_by_mode(
     skip_non_matching_threads: bool,
 ) -> bool {
     !skip_non_matching_threads || !status.should_skip(mode)
+}
+
+fn required_interpreter_state_bytes(
+    offsets: &PyDebugOffsets,
+    runtime: PythonRuntime,
+    gc_enabled: bool,
+) -> usize {
+    let interp = offsets.interpreter_state;
+    let mut read_size = RemoteStructReadSize::new(interp.size, INTERP_STATE_BUFFER_SIZE);
+
+    read_size
+        .include::<i64>(interp.id)
+        .include::<i32>(interp.gil_runtime_state_locked)
+        .include::<usize>(interp.gil_runtime_state_holder)
+        .include::<usize>(interp.threads_head)
+        .include::<usize>(interp.next)
+        .include_optional::<u64>(interp.code_object_generation);
+
+    if runtime.should_check_tlbc_generation(offsets) {
+        read_size.include::<u32>(interp.tlbc_generation);
+    }
+
+    if gc_enabled && offsets.gc.frame != 0 {
+        read_size.include::<usize>(interp.gc + offsets.gc.frame);
+    }
+    if offsets.gc.collecting != 0 {
+        read_size.include::<i32>(interp.gc + offsets.gc.collecting);
+    }
+
+    read_size.finish()
 }
 
 /// Parsed interpreter state from memory buffer.
@@ -230,6 +266,25 @@ impl ParsedInterpreterState {
             gc_collecting: self.gc_collecting,
             interp_addr: self.interp_addr,
         }
+    }
+}
+
+struct InterpreterSample {
+    buffer: Vec<u8>,
+    thread_snapshot: Option<ThreadStateSnapshot>,
+}
+
+fn take_matching_thread_snapshot(
+    snapshot: &mut Option<ThreadStateSnapshot>,
+    tstate_addr: ThreadStateAddr,
+) -> Option<ThreadStateSnapshot> {
+    if snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.tstate_addr() == tstate_addr)
+    {
+        snapshot.take()
+    } else {
+        None
     }
 }
 
@@ -364,11 +419,18 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         self.maybe_refresh_native_modules();
         self.seen_thread_ids.clear();
+        self.seen_interpreters.clear();
 
         let mut results: Vec<InterpreterResult> = Vec::new();
         let mut current_interpreter = self.interpreter_addr;
+        // Only track the seen set when sweeping every interpreter; targeted
+        // single-thread profiling visits one and would otherwise prune the rest.
+        let full_sweep = self.tstate_addr.is_null();
 
         while !current_interpreter.is_null() {
+            if full_sweep {
+                self.seen_interpreters.insert(current_interpreter);
+            }
             let (interp_result, next_interp, should_break) =
                 self.process_single_interpreter(current_interpreter)?;
 
@@ -380,6 +442,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 break;
             }
             current_interpreter = next_interp;
+        }
+
+        if full_sweep {
+            self.prune_stale_interpreter_tstates();
         }
 
         if self.native_config.enabled && self.native_config.include_native_threads {
@@ -418,7 +484,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         &mut self,
         interp_addr: InterpreterStateAddr,
     ) -> Result<(Option<InterpreterResult>, InterpreterStateAddr, bool)> {
-        let buffer = self.read_interpreter_buffer(interp_addr)?;
+        let InterpreterSample {
+            buffer,
+            thread_snapshot,
+        } = self.read_interpreter_for_sample(interp_addr)?;
         let parsed = ParsedInterpreterState::from_buffer(
             interp_addr,
             &buffer,
@@ -428,10 +497,13 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         self.update_caches_from_interpreter(&buffer);
 
         let Some(starting_tstate) = parsed.get_starting_tstate(self) else {
+            self.forget_tstate_for_interpreter(parsed.interp_addr);
             return Ok((None, parsed.next_interpreter, false));
         };
+        self.remember_tstate_for_interpreter(parsed.interp_addr, starting_tstate);
 
-        let threads = self.collect_threads_for_interpreter(&parsed, starting_tstate)?;
+        let threads =
+            self.collect_threads_for_interpreter(&parsed, starting_tstate, thread_snapshot)?;
 
         let result = InterpreterResult {
             interpreter_id: parsed.interpreter_id,
@@ -443,16 +515,127 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         Ok((Some(result), parsed.next_interpreter, should_break))
     }
 
-    /// Read interpreter state buffer from remote process.
-    fn read_interpreter_buffer(&self, addr: InterpreterStateAddr) -> Result<Vec<u8>> {
-        self.handle
-            .read_memory(addr.as_remote(), INTERP_STATE_BUFFER_SIZE)
+    fn read_interpreter_for_sample(
+        &mut self,
+        addr: InterpreterStateAddr,
+    ) -> Result<InterpreterSample> {
+        let read_size = required_interpreter_state_bytes(
+            &self.debug_offsets,
+            self.runtime,
+            self.python_config.gc,
+        );
+
+        if let Some((predicted_tstate, predicted_frame)) = self.interpreter_read_prediction(addr) {
+            if let Some(read) = self.try_read_interpreter_with_prediction(
+                addr,
+                read_size,
+                predicted_tstate,
+                predicted_frame,
+            )? {
+                return Ok(read);
+            }
+        }
+
+        let buffer = self
+            .handle
+            .read_memory(addr.as_remote(), read_size)
             .with_context(|| {
                 format!(
                     "failed to read interpreter state at 0x{:x}",
                     addr.as_usize()
                 )
-            })
+            })?;
+        Ok(InterpreterSample {
+            buffer,
+            thread_snapshot: None,
+        })
+    }
+
+    fn interpreter_read_prediction(
+        &self,
+        addr: InterpreterStateAddr,
+    ) -> Option<(ThreadStateAddr, Option<FrameAddr>)> {
+        if !self.is_frame_cache_enabled() || self.needs_thread_suspension() {
+            return None;
+        }
+
+        let predicted_tstate = self.predicted_tstate_for_interpreter(addr)?;
+        let predicted_frame = self
+            .frame_cache()
+            .and_then(|cache| cache.predicted_top_frame(predicted_tstate));
+        Some((predicted_tstate, predicted_frame))
+    }
+
+    fn try_read_interpreter_with_prediction(
+        &mut self,
+        addr: InterpreterStateAddr,
+        read_size: usize,
+        predicted_tstate: ThreadStateAddr,
+        predicted_frame: Option<FrameAddr>,
+    ) -> Result<Option<InterpreterSample>> {
+        let thread_state_read = self.thread_state_read_spec;
+        let thread_read_len = thread_state_read.byte_len();
+        let mut interpreter_buffer = vec![0u8; read_size];
+        let mut thread_buffer = [0u8; SIZEOF_THREAD_STATE];
+
+        if let Some(frame_addr) = predicted_frame {
+            let mut frame_buffer = [0u8; SIZEOF_INTERP_FRAME];
+            let read_succeeded = {
+                let mut reads = [
+                    RemoteRead::new(addr.as_remote(), &mut interpreter_buffer),
+                    RemoteRead::new(
+                        predicted_tstate.as_remote(),
+                        &mut thread_buffer[..thread_read_len],
+                    ),
+                    RemoteRead::new(frame_addr.as_remote(), &mut frame_buffer),
+                ];
+                self.handle.read_vectored(&mut reads).is_ok()
+            };
+            if read_succeeded {
+                self.stats.memory_reads += 3;
+                self.stats.memory_bytes_read +=
+                    (read_size + thread_read_len + SIZEOF_INTERP_FRAME) as u64;
+                let thread_snapshot = ThreadStateSnapshot::from_buffers(
+                    predicted_tstate,
+                    &thread_buffer[..thread_read_len],
+                    thread_state_read,
+                    Some(FrameReadBuffer::new(frame_addr, &frame_buffer)),
+                    &self.debug_offsets,
+                )?;
+                return Ok(Some(InterpreterSample {
+                    buffer: interpreter_buffer,
+                    thread_snapshot: Some(thread_snapshot),
+                }));
+            }
+        }
+
+        let read_succeeded = {
+            let mut reads = [
+                RemoteRead::new(addr.as_remote(), &mut interpreter_buffer),
+                RemoteRead::new(
+                    predicted_tstate.as_remote(),
+                    &mut thread_buffer[..thread_read_len],
+                ),
+            ];
+            self.handle.read_vectored(&mut reads).is_ok()
+        };
+        if !read_succeeded {
+            return Ok(None);
+        }
+
+        self.stats.memory_reads += 2;
+        self.stats.memory_bytes_read += (read_size + thread_read_len) as u64;
+        let thread_snapshot = ThreadStateSnapshot::from_buffers(
+            predicted_tstate,
+            &thread_buffer[..thread_read_len],
+            thread_state_read,
+            None,
+            &self.debug_offsets,
+        )?;
+        Ok(Some(InterpreterSample {
+            buffer: interpreter_buffer,
+            thread_snapshot: Some(thread_snapshot),
+        }))
     }
 
     /// Update code object and TLBC caches based on generation counters.
@@ -480,6 +663,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         &mut self,
         parsed: &ParsedInterpreterState,
         starting_tstate: ThreadStateAddr,
+        mut thread_snapshot: Option<ThreadStateSnapshot>,
     ) -> Result<Vec<ThreadInfo>> {
         let mut threads = Vec::new();
         let mut current_tstate = starting_tstate;
@@ -487,8 +671,12 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         while !current_tstate.is_null() {
             let prev_tstate = current_tstate;
-            let unwind_result =
-                self.unwind_thread_complete(parsed.make_thread_context(current_tstate))?;
+            let thread_snapshot =
+                take_matching_thread_snapshot(&mut thread_snapshot, current_tstate);
+            let unwind_result = self.unwind_thread_complete(
+                parsed.make_thread_context(current_tstate),
+                thread_snapshot,
+            )?;
 
             if let Some(thread_info) = unwind_result.thread_info {
                 self.seen_thread_ids.insert(thread_info.thread_id.as_u64());
@@ -513,12 +701,13 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     fn unwind_thread_complete(
         &mut self,
         ctx: threads::ThreadSampleContext,
+        thread_snapshot: Option<ThreadStateSnapshot>,
     ) -> Result<threads::ThreadUnwindResult> {
         if !self.needs_thread_suspension() {
             return time_phase!(
                 self.debug_config.collect_stats,
                 self.stats.phase_timing.python_unwind,
-                threads::unwind_stack_for_thread(self, ctx, None)
+                threads::unwind_stack_for_thread(self, ctx, None, thread_snapshot)
             );
         }
 
@@ -530,7 +719,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         let unwind_result = time_phase!(
             self.debug_config.collect_stats,
             self.stats.phase_timing.python_unwind,
-            threads::unwind_stack_for_thread(self, ctx, cpu_state)
+            threads::unwind_stack_for_thread(self, ctx, cpu_state, None)
         );
         #[cfg(target_os = "macos")]
         self.unwind_native_while_stopped(&mut state);
@@ -1177,11 +1366,21 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         self.maybe_refresh_native_modules();
 
         self.seen_thread_ids.clear();
+        self.seen_interpreters.clear();
 
         let mut current_interpreter = self.interpreter_addr;
+        // Only track the seen set when sweeping every interpreter; targeted
+        // single-thread profiling visits one and would otherwise prune the rest.
+        let full_sweep = self.tstate_addr.is_null();
 
         while !current_interpreter.is_null() {
-            let buffer = self.read_interpreter_buffer(current_interpreter)?;
+            if full_sweep {
+                self.seen_interpreters.insert(current_interpreter);
+            }
+            let InterpreterSample {
+                buffer,
+                mut thread_snapshot,
+            } = self.read_interpreter_for_sample(current_interpreter)?;
             let parsed = ParsedInterpreterState::from_buffer(
                 current_interpreter,
                 &buffer,
@@ -1192,9 +1391,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             self.update_caches_from_interpreter(&buffer);
 
             let Some(starting_tstate) = parsed.get_starting_tstate(self) else {
+                self.forget_tstate_for_interpreter(parsed.interp_addr);
                 current_interpreter = parsed.next_interpreter;
                 continue;
             };
+            self.remember_tstate_for_interpreter(parsed.interp_addr, starting_tstate);
 
             // Stream threads without collecting into Vec
             let mut current_tstate = starting_tstate;
@@ -1202,9 +1403,13 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
             while !current_tstate.is_null() {
                 let prev_tstate = current_tstate;
+                let thread_snapshot =
+                    take_matching_thread_snapshot(&mut thread_snapshot, current_tstate);
 
-                let (frame_list, next_tstate, thread_id, status) =
-                    self.unwind_thread_frames_only(parsed.make_thread_context(current_tstate))?;
+                let (frame_list, next_tstate, thread_id, status) = self.unwind_thread_frames_only(
+                    parsed.make_thread_context(current_tstate),
+                    thread_snapshot,
+                )?;
 
                 // Track every Python thread we traversed, even if filtered out or frame-less,
                 // so native-only sampling doesn't re-emit it as a pure native thread.
@@ -1243,6 +1448,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             current_interpreter = parsed.next_interpreter;
         }
 
+        if full_sweep {
+            self.prune_stale_interpreter_tstates();
+        }
+
         // Sample pure native threads (not registered with Python) if enabled
         if self.native_config.enabled && self.native_config.include_native_threads {
             self.sample_native_only_threads(&mut |thread_id, frame_list, status| {
@@ -1259,12 +1468,13 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     fn unwind_thread_frames_only(
         &mut self,
         ctx: threads::ThreadSampleContext,
+        thread_snapshot: Option<ThreadStateSnapshot>,
     ) -> Result<(FrameList, ThreadStateAddr, u64, threads::ThreadStatus)> {
         if !self.needs_thread_suspension() {
             return time_phase!(
                 self.debug_config.collect_stats,
                 self.stats.phase_timing.python_unwind,
-                threads::unwind_frames_only(self, ctx, None)
+                threads::unwind_frames_only(self, ctx, None, thread_snapshot)
             );
         }
 
@@ -1276,7 +1486,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         let unwind_result = time_phase!(
             self.debug_config.collect_stats,
             self.stats.phase_timing.python_unwind,
-            threads::unwind_frames_only(self, ctx, cpu_state)
+            threads::unwind_frames_only(self, ctx, cpu_state, None)
         );
         #[cfg(target_os = "macos")]
         self.unwind_native_while_stopped(&mut state);
@@ -1568,6 +1778,44 @@ mod tests {
         assert!(
             !should_include_thread_by_mode(threads::ThreadStatus::UNKNOWN, mode, true),
             "unknown CPU state should be excluded in cpu mode"
+        );
+    }
+
+    #[test]
+    fn interpreter_read_size_includes_generation_and_gc_fields() {
+        let mut debug_offsets = PyDebugOffsets::default();
+        debug_offsets.interpreter_state.size = INTERP_STATE_BUFFER_SIZE as u64;
+        debug_offsets.interpreter_state.id = 8;
+        debug_offsets.interpreter_state.gil_runtime_state_locked = 16;
+        debug_offsets.interpreter_state.gil_runtime_state_holder = 24;
+        debug_offsets.interpreter_state.threads_head = 32;
+        debug_offsets.interpreter_state.next = 40;
+        debug_offsets.interpreter_state.code_object_generation = 128;
+        debug_offsets.interpreter_state.tlbc_generation = 256;
+        debug_offsets.interpreter_state.gc = 400;
+        debug_offsets.gc.frame = 72;
+        debug_offsets.gc.collecting = 120;
+
+        assert_eq!(
+            required_interpreter_state_bytes(
+                &debug_offsets,
+                PythonRuntime::FreeThreaded314Plus,
+                true,
+            ),
+            400 + 120 + std::mem::size_of::<i32>()
+        );
+    }
+
+    #[test]
+    fn interpreter_read_size_clamps_to_local_buffer_size() {
+        let mut debug_offsets = PyDebugOffsets::default();
+        debug_offsets.interpreter_state.size = (INTERP_STATE_BUFFER_SIZE * 2) as u64;
+        debug_offsets.interpreter_state.gc = INTERP_STATE_BUFFER_SIZE as u64 + 64;
+        debug_offsets.gc.frame = 16;
+
+        assert_eq!(
+            required_interpreter_state_bytes(&debug_offsets, PythonRuntime::Gil314Plus, true),
+            INTERP_STATE_BUFFER_SIZE
         );
     }
 }

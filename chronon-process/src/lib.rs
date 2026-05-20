@@ -130,7 +130,7 @@ pub mod state;
 pub mod types;
 
 pub use capture::{CapturedState, StackAccess, ThreadCapture};
-pub use process::{attach, MockProcess, Process, ProcessMemory};
+pub use process::{attach, MockProcess, Process, ProcessMemory, RemoteRead};
 pub use state::{
     confirm_exit_immediate, poll_exit_watcher, try_new_exit_watcher, CpuState, ProcessExitState,
     ProcessExitWatcher, ProcessImageIdentity,

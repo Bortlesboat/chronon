@@ -7,6 +7,7 @@
 use crate::cache::FrameCacheLookup;
 use crate::debug_log;
 use crate::python::objects::code::parse_code_object;
+use crate::python::stack::prefetch::FrameSnapshot;
 use crate::stats::SampleErrorKind;
 use crate::types::frame::FrameList;
 use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
@@ -27,55 +28,56 @@ use chronon_python_engine::{
     StackChunkList, ThreadStateAddr,
 };
 
-/// A frame walker that processes Python stack frames from remote memory.
-///
-/// This is the primary abstraction for frame collection. It encapsulates:
-/// - The unwinder (for memory access and cache)
-/// - Stack chunks (for optimized local access)
-/// - Walk context (addresses, thread info, limits)
-pub struct FrameWalker<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState> {
+/// Walks a Python frame chain, parsing each frame either from a locally copied
+/// stack chunk or via a remote read. Holds borrows on the unwinder (for memory
+/// access and caches) and the stack chunks for the duration of the walk.
+pub(crate) struct FrameWalker<
+    'a,
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+> {
     unwinder: &'a mut RemoteUnwinder<P, C, S, N>,
     chunks: &'a StackChunkList,
     ctx: FrameWalkContext,
+    owner_tstate: ThreadStateAddr,
+    top_frame_snapshot: Option<FrameSnapshot>,
 }
 
 impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     FrameWalker<'a, P, C, S, N>
 {
-    pub fn new(
+    pub(crate) fn new(
         unwinder: &'a mut RemoteUnwinder<P, C, S, N>,
         ctx: FrameWalkContext,
         chunks: &'a StackChunkList,
+        owner_tstate: ThreadStateAddr,
+        top_frame_snapshot: Option<FrameSnapshot>,
     ) -> Self {
         Self {
             unwinder,
             chunks,
             ctx,
+            owner_tstate,
+            top_frame_snapshot,
         }
-    }
-
-    #[must_use]
-    pub fn context(&self) -> &FrameWalkContext {
-        &self.ctx
     }
 
     /// Collect all frames, using cache if available. Returns zero-copy `FrameList` when possible.
     ///
     /// # Errors
     /// Returns an error if reading frame data from remote memory fails.
-    pub fn collect(self) -> Result<FrameList> {
+    pub(crate) fn collect(self) -> Result<FrameList> {
         if self.unwinder.is_frame_cache_enabled() {
-            self.collect_with_cache()
-        } else {
-            self.collect_uncached()
+            return collect_frames_with_cache_impl(
+                self.unwinder,
+                self.chunks,
+                &self.ctx,
+                self.owner_tstate,
+                self.top_frame_snapshot.as_ref(),
+            );
         }
-    }
-
-    /// Collect frames without using the cache.
-    ///
-    /// # Errors
-    /// Returns an error if reading frame data from remote memory fails.
-    pub fn collect_uncached(self) -> Result<FrameList> {
         let (frames, _) = self.collect_uncached_with_status()?;
         Ok(frames)
     }
@@ -84,9 +86,17 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     ///
     /// # Errors
     /// Returns an error if reading frame data from remote memory fails.
-    pub fn collect_uncached_with_status(self) -> Result<(FrameList, Option<String>)> {
+    pub(crate) fn collect_uncached_with_status(self) -> Result<(FrameList, Option<String>)> {
         let mut frames = Vec::new();
-        let result = self.collect_into(&mut frames)?;
+        let mut frame_addrs = Vec::new();
+        let result = process_frame_chain_impl(
+            self.unwinder,
+            self.chunks,
+            &self.ctx,
+            self.top_frame_snapshot.as_ref(),
+            &mut frames,
+            &mut frame_addrs,
+        )?;
         let incomplete_reason = if let FrameChainTermination::IncompleteWalk {
             expected_base,
             got,
@@ -102,25 +112,6 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             None
         };
         Ok((FrameList::owned(frames), incomplete_reason))
-    }
-
-    /// Low-level method that walks the frame chain and returns termination info.
-    ///
-    /// # Errors
-    /// Returns an error if reading frame data from remote memory fails.
-    pub fn collect_into(self, frames: &mut Vec<FrameInfo>) -> Result<FrameChainTermination> {
-        let mut frame_addrs = Vec::new();
-        process_frame_chain_impl(
-            self.unwinder,
-            self.chunks,
-            &self.ctx,
-            frames,
-            &mut frame_addrs,
-        )
-    }
-
-    fn collect_with_cache(self) -> Result<FrameList> {
-        collect_frames_with_cache_impl(self.unwinder, self.chunks, &self.ctx)
     }
 }
 
@@ -484,6 +475,26 @@ pub fn parse_frame_object<
     process_interpreter_frame(unwinder, &frame, is_entry)
 }
 
+fn parse_frame_object_or_snapshot<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    address: FrameAddr,
+    is_entry: bool,
+    frame_snapshot: Option<&FrameSnapshot>,
+) -> Result<ParsedFrame> {
+    if let Some(snapshot) = frame_snapshot {
+        if snapshot.addr == address {
+            return process_interpreter_frame(unwinder, &snapshot.frame, is_entry);
+        }
+    }
+
+    parse_frame_object(unwinder, address, is_entry)
+}
+
 /// Parse a frame from cached stack chunks (faster than remote memory read).
 ///
 /// # Errors
@@ -705,20 +716,26 @@ enum SingleFrameOutcome {
     StoppedAtCache { next_frame_addr: FrameAddr },
 }
 
+struct SingleFrameInput<'a> {
+    frame_addr: FrameAddr,
+    prev_frame_addr: FrameAddr,
+    prev_was_native: bool,
+    frame_snapshot: Option<&'a FrameSnapshot>,
+}
+
 /// Process a single frame during the chain walk: parse, validate, and record it.
 ///
 /// This handles parsing from stack chunks or remote memory, GC frame injection,
 /// and cache-hit detection for a single frame address.
 fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
-    frame_addr: FrameAddr,
-    prev_frame_addr: FrameAddr,
     chunks: &StackChunkList,
     ctx: &FrameWalkContext,
-    prev_was_native: bool,
+    input: SingleFrameInput<'_>,
     output: &mut FrameOutputBuffers,
 ) -> Result<SingleFrameOutcome> {
-    let is_entry = prev_was_native;
+    let frame_addr = input.frame_addr;
+    let is_entry = input.prev_was_native;
     let max_addrs = if ctx.max_addrs == 0 {
         FRAME_CACHE_MAX_FRAMES
     } else {
@@ -727,8 +744,12 @@ fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
 
     let parsed = match parse_frame_from_chunks(unwinder, frame_addr, chunks, is_entry) {
         Ok(result) => result,
-        Err(_) => parse_frame_object(unwinder, frame_addr, is_entry)
-            .with_context(|| format!("failed to parse frame at 0x{:x}", frame_addr.as_usize()))?,
+        Err(_) => {
+            parse_frame_object_or_snapshot(unwinder, frame_addr, is_entry, input.frame_snapshot)
+                .with_context(|| {
+                    format!("failed to parse frame at 0x{:x}", frame_addr.as_usize())
+                })?
+        }
     };
 
     if let Err(ref skip_reason) = parsed.frame_result {
@@ -781,7 +802,7 @@ fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
         match validate_and_record_frame(
             f,
             frame_addr,
-            prev_frame_addr,
+            input.prev_frame_addr,
             ctx.last_profiled_frame,
             &mut recorder,
         )? {
@@ -838,7 +859,6 @@ fn determine_chain_termination<
     }
 }
 
-/// Implementation used by `FrameWalker`. Use `FrameWalker` for the idiomatic API.
 fn process_frame_chain_impl<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -848,6 +868,7 @@ fn process_frame_chain_impl<
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     chunks: &StackChunkList,
     ctx: &FrameWalkContext,
+    frame_snapshot: Option<&FrameSnapshot>,
     frame_info: &mut Vec<FrameInfo>,
     frame_addrs: &mut Vec<FrameAddr>,
 ) -> Result<FrameChainTermination> {
@@ -873,14 +894,6 @@ fn process_frame_chain_impl<
     let mut frame_count: usize = 0;
     let mut cached_walk_resume: Option<FrameAddr> = None;
     let mut prev_was_native = false;
-
-    // Optimization: If the initial frame is already cached, the entire stack is cached.
-    // No frame was pushed here, so a fallback walk must resume at the matched frame.
-    if !last_profiled_frame.is_null() && initial_frame_addr == last_profiled_frame {
-        return Ok(FrameChainTermination::StoppedAtCachedFrame {
-            walk_resume_addr: last_profiled_frame,
-        });
-    }
 
     // Walk the frame chain: each frame's `previous` pointer leads to its caller
     while !frame_addr.is_null() {
@@ -915,11 +928,14 @@ fn process_frame_chain_impl<
         };
         match process_single_frame(
             unwinder,
-            frame_addr,
-            prev_frame_addr,
             chunks,
             ctx,
-            prev_was_native,
+            SingleFrameInput {
+                frame_addr,
+                prev_frame_addr,
+                prev_was_native,
+                frame_snapshot,
+            },
             &mut output,
         )? {
             SingleFrameOutcome::StoppedAtCache { next_frame_addr } => {
@@ -1042,6 +1058,7 @@ fn try_full_cache_hit<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N:
     frame_addr: FrameAddr,
     last_profiled_frame: FrameAddr,
     thread_id: u64,
+    frame_snapshot: Option<&FrameSnapshot>,
 ) -> Option<std::result::Result<FrameList, ()>> {
     let cache_result =
         unwinder
@@ -1053,17 +1070,18 @@ fn try_full_cache_hit<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N:
             let cached_rc = cached_frames.as_cached_rc()?.clone();
 
             // Re-read current frame for updated line numbers (parent frames are stable)
-            let parsed = match parse_frame_object(unwinder, frame_addr, false) {
-                Ok(result) => result,
-                Err(e) => {
-                    debug_log!(
-                        "Cache hit parse failed",
-                        "try_full_cache_hit: parse_frame_object failed: {:?}",
-                        e
-                    );
-                    return Some(Err(()));
-                }
-            };
+            let parsed =
+                match parse_frame_object_or_snapshot(unwinder, frame_addr, false, frame_snapshot) {
+                    Ok(result) => result,
+                    Err(e) => {
+                        debug_log!(
+                            "Cache hit parse failed",
+                            "try_full_cache_hit: parse_frame_object failed: {:?}",
+                            e
+                        );
+                        return Some(Err(()));
+                    }
+                };
 
             unwinder.stats.frames_read_from_memory += 1;
 
@@ -1139,8 +1157,14 @@ fn extend_from_cache_or_walk<
         max_addrs: FRAME_CACHE_MAX_FRAMES,
     };
 
-    let chain_result =
-        process_frame_chain_impl(unwinder, chunks, &continuation_ctx, frame_info, frame_addrs)?;
+    let chain_result = process_frame_chain_impl(
+        unwinder,
+        chunks,
+        &continuation_ctx,
+        None,
+        frame_info,
+        frame_addrs,
+    )?;
 
     if chain_result.is_incomplete() {
         debug_log!(
@@ -1155,7 +1179,6 @@ fn extend_from_cache_or_walk<
     Ok(true)
 }
 
-/// Implementation used by `FrameWalker`. Use `FrameWalker` for the idiomatic API.
 fn collect_frames_with_cache_impl<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -1165,6 +1188,8 @@ fn collect_frames_with_cache_impl<
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     chunks: &StackChunkList,
     ctx: &FrameWalkContext,
+    thread_state: ThreadStateAddr,
+    frame_snapshot: Option<&FrameSnapshot>,
 ) -> Result<FrameList> {
     let frame_addr = ctx.initial_frame;
     let base_frame_addr = ctx.base_frame;
@@ -1182,7 +1207,13 @@ fn collect_frames_with_cache_impl<
         thread_id
     );
 
-    match try_full_cache_hit(unwinder, frame_addr, last_profiled_frame, thread_id) {
+    match try_full_cache_hit(
+        unwinder,
+        frame_addr,
+        last_profiled_frame,
+        thread_id,
+        frame_snapshot,
+    ) {
         Some(Ok(frame_list)) => {
             debug_log!(
                 "Full cache hit",
@@ -1230,6 +1261,7 @@ fn collect_frames_with_cache_impl<
         unwinder,
         chunks,
         &initial_ctx,
+        frame_snapshot,
         &mut frame_info,
         &mut frame_addrs,
     )?;
@@ -1269,7 +1301,7 @@ fn collect_frames_with_cache_impl<
 
     // Store in cache - validation already done above via is_incomplete() check
     if let Some(cache) = unwinder.frame_cache_mut() {
-        let rc = cache.store(thread_id, frame_info, frame_addrs);
+        let rc = cache.store(thread_id, thread_state, frame_info, frame_addrs);
         Ok(FrameList::from_cache(rc))
     } else {
         Ok(FrameList::owned(frame_info))

@@ -46,12 +46,13 @@ pub mod stack {
     //! This module provides frame walking and thread iteration for collecting
     //! Python stack traces from remote processes.
     pub mod frames;
+    pub(crate) mod prefetch;
     pub mod threads;
 
-    pub use frames::{clear_last_profiled_frames, copy_stack_chunks, FrameWalker};
+    pub use frames::{clear_last_profiled_frames, copy_stack_chunks};
     pub use threads::{
-        populate_initial_state_data, unwind_frames_only, unwind_stack_for_thread, ActivityRank,
-        CpuState, ThreadInfo, ThreadSampleContext, ThreadStatus, ThreadUnwindResult,
+        populate_initial_state_data, ActivityRank, CpuState, ThreadInfo, ThreadSampleContext,
+        ThreadStatus, ThreadUnwindResult,
     };
 }
 
@@ -71,7 +72,6 @@ pub use locals::{collect_thread_frame_locals, FrameLocals};
 pub use objects::{parse_code_object, read_py_bytes, read_py_str};
 pub use runtime::{get_py_runtime_address, PythonRuntime};
 pub use stack::{
-    clear_last_profiled_frames, copy_stack_chunks, populate_initial_state_data, unwind_frames_only,
-    unwind_stack_for_thread, ActivityRank, CpuState, FrameWalker, ThreadInfo, ThreadSampleContext,
-    ThreadStatus, ThreadUnwindResult,
+    clear_last_profiled_frames, copy_stack_chunks, populate_initial_state_data, ActivityRank,
+    CpuState, ThreadInfo, ThreadSampleContext, ThreadStatus, ThreadUnwindResult,
 };

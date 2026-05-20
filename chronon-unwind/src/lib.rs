@@ -249,7 +249,7 @@
 //! }
 //! # Ok::<(), chronon_unwind::Error>(())
 //! ```
-pub use chronon_process::{attach, MockProcess, Process, ProcessMemory};
+pub use chronon_process::{attach, MockProcess, Process, ProcessMemory, RemoteRead};
 pub mod cache;
 pub mod python;
 pub mod stack;
@@ -349,7 +349,6 @@ pub mod internal {
     pub use crate::python::objects::code as code_objects;
     pub use crate::python::objects::reading as reading_objects;
     pub use crate::python::stack::frames;
-    pub use crate::python::stack::frames::FrameWalker;
     pub use crate::python::stack::ThreadSampleContext;
     pub use chronon_python_engine::offsets as debug_offsets;
 }

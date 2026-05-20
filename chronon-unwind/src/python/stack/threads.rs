@@ -7,12 +7,15 @@ use bitflags::bitflags;
 
 use crate::debug_log;
 use crate::python::stack::frames::{copy_stack_chunks, FrameWalker};
+use crate::python::stack::prefetch::{FrameReadBuffer, FrameSnapshot, ThreadStateSnapshot};
 use crate::stats::SampleErrorKind;
 use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
-use chronon_process::{Error, ErrorContext, NativeThreadId, RemoteAddress, Result};
-use chronon_python_engine::constants::FRAME_CACHE_MAX_FRAMES;
+use chronon_process::{Error, ErrorContext, NativeThreadId, RemoteAddress, RemoteRead, Result};
+use chronon_python_engine::constants::{
+    FRAME_CACHE_MAX_FRAMES, SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE,
+};
 use chronon_python_engine::objects::remote::RemoteThreadState;
 use chronon_python_engine::{
     FrameAddr, FrameWalkContext, InterpreterStateAddr, ProfilingMode, StackChunkList,
@@ -423,8 +426,93 @@ struct CollectFramesContext {
     base_frame_addr: FrameAddr,
     gc_frame: FrameAddr,
     last_profiled_frame: FrameAddr,
+    frame_snapshot: Option<FrameSnapshot>,
     tid: isize,
     interp_matches: bool,
+}
+
+struct ThreadStateRead {
+    state: RemoteThreadState,
+    frame_snapshot: Option<FrameSnapshot>,
+}
+
+fn read_thread_state_for_sample<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    current_tstate: ThreadStateAddr,
+    snapshot: Option<ThreadStateSnapshot>,
+) -> Result<ThreadStateRead> {
+    if let Some(snapshot) = snapshot {
+        if snapshot.tstate_addr() == current_tstate {
+            let (state, frame_snapshot) = snapshot.into_parts();
+            return Ok(ThreadStateRead {
+                state,
+                frame_snapshot,
+            });
+        }
+    }
+
+    let thread_state_read = unwinder.thread_state_read_spec;
+    let read_len = thread_state_read.byte_len();
+    let predicted_frame = if unwinder.is_frame_cache_enabled() {
+        unwinder
+            .frame_cache()
+            .and_then(|cache| cache.predicted_top_frame(current_tstate))
+    } else {
+        None
+    };
+
+    if let Some(frame_addr) = predicted_frame {
+        let mut thread_buffer = [0u8; SIZEOF_THREAD_STATE];
+        let mut frame_buffer = [0u8; SIZEOF_INTERP_FRAME];
+        let read_result = {
+            let mut reads = [
+                RemoteRead::new(current_tstate.as_remote(), &mut thread_buffer[..read_len]),
+                RemoteRead::new(frame_addr.as_remote(), &mut frame_buffer),
+            ];
+            unwinder.handle.read_vectored(&mut reads)
+        };
+
+        if read_result.is_ok() {
+            unwinder.stats.memory_reads += 2;
+            unwinder.stats.memory_bytes_read += (read_len + SIZEOF_INTERP_FRAME) as u64;
+
+            let snapshot = ThreadStateSnapshot::from_buffers(
+                current_tstate,
+                &thread_buffer[..read_len],
+                thread_state_read,
+                Some(FrameReadBuffer::new(frame_addr, &frame_buffer)),
+                &unwinder.debug_offsets,
+            )?;
+            let (state, frame_snapshot) = snapshot.into_parts();
+
+            return Ok(ThreadStateRead {
+                state,
+                frame_snapshot,
+            });
+        }
+    }
+
+    let state = thread_state_read
+        .read(&unwinder.handle, current_tstate)
+        .inspect_err(|_| {
+            unwinder
+                .stats
+                .error_stats
+                .record(SampleErrorKind::ThreadStateReadFailure);
+        })?;
+
+    unwinder.stats.memory_reads += 1;
+    unwinder.stats.memory_bytes_read += read_len as u64;
+
+    Ok(ThreadStateRead {
+        state,
+        frame_snapshot: None,
+    })
 }
 
 /// Collect frames for a thread, handling cache/uncached branching and error recovery.
@@ -446,6 +534,7 @@ fn collect_frames_for_thread<
         base_frame_addr,
         gc_frame,
         last_profiled_frame,
+        frame_snapshot,
         tid,
         interp_matches,
     } = ctx;
@@ -472,7 +561,9 @@ fn collect_frames_for_thread<
     };
 
     let (frame_list, incomplete_reason) = if unwinder.is_frame_cache_enabled() {
-        match FrameWalker::new(unwinder, walk_ctx, &chunks).collect() {
+        match FrameWalker::new(unwinder, walk_ctx, &chunks, current_tstate, frame_snapshot)
+            .collect()
+        {
             Ok(fl) => (fl, None),
             Err(e) => {
                 // CPython offset values fit in usize on 64-bit platforms
@@ -499,7 +590,9 @@ fn collect_frames_for_thread<
             }
         }
     } else {
-        match FrameWalker::new(unwinder, walk_ctx, &chunks).collect_uncached_with_status() {
+        match FrameWalker::new(unwinder, walk_ctx, &chunks, current_tstate, frame_snapshot)
+            .collect_uncached_with_status()
+        {
             Ok((fl, reason)) => (fl, reason),
             Err(e) => {
                 chunks.clear();
@@ -539,7 +632,7 @@ fn collect_frames_for_thread<
 ///
 /// # Errors
 /// Returns an error if reading thread or frame state from remote memory fails.
-pub fn unwind_stack_for_thread<
+pub(crate) fn unwind_stack_for_thread<
     P: ProcessMemory,
     C: ThreadCapture,
     S: ControllerState,
@@ -548,6 +641,7 @@ pub fn unwind_stack_for_thread<
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     ctx: ThreadSampleContext,
     cpu_state_override: Option<CpuState>,
+    thread_snapshot: Option<ThreadStateSnapshot>,
 ) -> Result<ThreadUnwindResult> {
     let current_tstate = ctx.tstate_addr;
 
@@ -557,21 +651,10 @@ pub fn unwind_stack_for_thread<
         current_tstate.as_usize()
     );
 
-    let ts = RemoteThreadState::read(&unwinder.handle, current_tstate, &unwinder.debug_offsets)
-        .inspect_err(|e| {
-            unwinder.stats.error_stats.record_with_log(
-                SampleErrorKind::ThreadStateReadFailure,
-                || {
-                    format!(
-                        "RemoteThreadState::read failed at tstate 0x{:x}: {e}",
-                        current_tstate.as_usize(),
-                    )
-                },
-            );
-        })?;
-
-    unwinder.stats.memory_reads += 1;
-    unwinder.stats.memory_bytes_read += RemoteThreadState::buffer_size() as u64;
+    let ThreadStateRead {
+        state: ts,
+        frame_snapshot,
+    } = read_thread_state_for_sample(unwinder, current_tstate, thread_snapshot)?;
 
     // Per-thread gc_frame (3.12 fork) takes priority over per-interpreter gc_frame
     let per_thread_gc_frame = ts.gc_frame();
@@ -655,6 +738,7 @@ pub fn unwind_stack_for_thread<
             base_frame_addr,
             gc_frame,
             last_profiled_frame,
+            frame_snapshot,
             tid,
             interp_matches,
         },
@@ -700,7 +784,7 @@ pub fn unwind_stack_for_thread<
 ///
 /// # Errors
 /// Returns an error if reading thread or frame state from remote memory fails.
-pub fn unwind_frames_only<
+pub(crate) fn unwind_frames_only<
     P: ProcessMemory,
     C: ThreadCapture,
     S: ControllerState,
@@ -709,21 +793,14 @@ pub fn unwind_frames_only<
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     ctx: ThreadSampleContext,
     cpu_state_override: Option<CpuState>,
+    thread_snapshot: Option<ThreadStateSnapshot>,
 ) -> Result<(crate::types::FrameList, ThreadStateAddr, u64, ThreadStatus)> {
     let current_tstate = ctx.tstate_addr;
 
-    let ts = RemoteThreadState::read(&unwinder.handle, current_tstate, &unwinder.debug_offsets)
-        .inspect_err(|e| {
-            unwinder.stats.error_stats.record_with_log(
-                SampleErrorKind::ThreadStateReadFailure,
-                || {
-                    format!(
-                        "RemoteThreadState::read failed at tstate 0x{:x}: {e}",
-                        current_tstate.as_usize(),
-                    )
-                },
-            );
-        })?;
+    let ThreadStateRead {
+        state: ts,
+        frame_snapshot,
+    } = read_thread_state_for_sample(unwinder, current_tstate, thread_snapshot)?;
     let tid = ts.native_thread_id();
     let next_tstate = ts.next();
     let interp_matches = ts.interp() == ctx.interp_addr;
@@ -770,6 +847,7 @@ pub fn unwind_frames_only<
             base_frame_addr,
             gc_frame,
             last_profiled_frame,
+            frame_snapshot,
             tid,
             interp_matches,
         },

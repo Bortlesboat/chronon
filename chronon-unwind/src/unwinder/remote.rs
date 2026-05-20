@@ -4,11 +4,12 @@ use crate::cache::{CodeObjectCache, FrameCache, FrameCacheConfig, TLBCCache};
 use crate::{Process, ProcessMemory};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
+use chronon_python_engine::objects::remote::{RemoteThreadState, RemoteThreadStateReadSpec};
 use chronon_python_engine::offsets::PyDebugOffsets;
 use chronon_python_engine::ProfilingMode;
 use chronon_python_engine::PythonRuntime;
 use chronon_python_engine::{InterpreterStateAddr, ThreadStateAddr};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::marker::PhantomData;
 
 use super::config::{UnwinderConfig, UnwinderStats};
@@ -80,13 +81,16 @@ pub struct RemoteUnwinder<
     pub(crate) handle: P,
     pub(crate) runtime_start_address: RemoteAddress,
     pub(crate) debug_offsets: PyDebugOffsets,
+    pub(crate) thread_state_read_spec: RemoteThreadStateReadSpec,
     pub(crate) interpreter_addr: InterpreterStateAddr,
     pub(crate) tstate_addr: ThreadStateAddr,
+    cached_tstates_by_interpreter: FxHashMap<InterpreterStateAddr, ThreadStateAddr>,
 
     frame_cache: Option<FrameCache>,
     code_object_cache: CodeObjectCache,
 
     pub(crate) seen_thread_ids: FxHashSet<u64>,
+    pub(crate) seen_interpreters: FxHashSet<InterpreterStateAddr>,
 
     pub(crate) runtime: PythonRuntime,
 
@@ -178,11 +182,14 @@ impl UnwinderBuilder {
             handle: self.handle,
             runtime_start_address: self.runtime_start_address,
             debug_offsets: self.debug_offsets,
+            thread_state_read_spec: RemoteThreadState::read_spec(&self.debug_offsets),
             interpreter_addr: self.interpreter_addr,
             tstate_addr: ThreadStateAddr::NULL,
+            cached_tstates_by_interpreter: FxHashMap::default(),
             frame_cache: None,
             code_object_cache: CodeObjectCache::new(),
             seen_thread_ids: FxHashSet::default(),
+            seen_interpreters: FxHashSet::default(),
             runtime: self.runtime,
             tlbc_generation: 0,
             tlbc_cache: if self.runtime.is_free_threaded() {
@@ -232,11 +239,14 @@ impl UnwinderBuilder {
             handle: self.handle,
             runtime_start_address: self.runtime_start_address,
             debug_offsets: self.debug_offsets,
+            thread_state_read_spec: RemoteThreadState::read_spec(&self.debug_offsets),
             interpreter_addr: self.interpreter_addr,
             tstate_addr: ThreadStateAddr::NULL,
+            cached_tstates_by_interpreter: FxHashMap::default(),
             frame_cache: None,
             code_object_cache: CodeObjectCache::new(),
             seen_thread_ids: FxHashSet::default(),
+            seen_interpreters: FxHashSet::default(),
             runtime: self.runtime,
             tlbc_generation: 0,
             tlbc_cache: if self.runtime.is_free_threaded() {
@@ -555,11 +565,14 @@ impl CoreFileUnwinder {
             handle: process,
             runtime_start_address,
             debug_offsets,
+            thread_state_read_spec: RemoteThreadState::read_spec(&debug_offsets),
             interpreter_addr,
             tstate_addr: ThreadStateAddr::NULL,
+            cached_tstates_by_interpreter: FxHashMap::default(),
             frame_cache: None,
             code_object_cache: CodeObjectCache::new(),
             seen_thread_ids: FxHashSet::default(),
+            seen_interpreters: FxHashSet::default(),
             runtime,
             tlbc_generation: 0,
             tlbc_cache: if runtime.is_free_threaded() {
@@ -625,11 +638,14 @@ impl CoreFileUnwinder {
             handle: self.handle,
             runtime_start_address: self.runtime_start_address,
             debug_offsets: self.debug_offsets,
+            thread_state_read_spec: self.thread_state_read_spec,
             interpreter_addr: self.interpreter_addr,
             tstate_addr: self.tstate_addr,
+            cached_tstates_by_interpreter: self.cached_tstates_by_interpreter,
             frame_cache: self.frame_cache,
             code_object_cache: self.code_object_cache,
             seen_thread_ids: self.seen_thread_ids,
+            seen_interpreters: self.seen_interpreters,
             runtime: self.runtime,
             tlbc_generation: self.tlbc_generation,
             tlbc_cache: self.tlbc_cache,
@@ -969,6 +985,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
 
     pub fn disable_frame_cache(&mut self) {
         self.frame_cache = None;
+        self.cached_tstates_by_interpreter.clear();
     }
 
     pub fn frame_cache(&self) -> Option<&FrameCache> {
@@ -977,6 +994,43 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
 
     pub fn frame_cache_mut(&mut self) -> Option<&mut FrameCache> {
         self.frame_cache.as_mut()
+    }
+
+    #[must_use]
+    pub(crate) fn predicted_tstate_for_interpreter(
+        &self,
+        interp_addr: InterpreterStateAddr,
+    ) -> Option<ThreadStateAddr> {
+        self.cached_tstates_by_interpreter
+            .get(&interp_addr)
+            .copied()
+            .filter(|tstate_addr| !tstate_addr.is_null())
+    }
+
+    /// Record the starting `tstate` for an interpreter so the next sample can
+    /// batch the interpreter and thread-state reads into a single vectored call.
+    pub(crate) fn remember_tstate_for_interpreter(
+        &mut self,
+        interp_addr: InterpreterStateAddr,
+        tstate_addr: ThreadStateAddr,
+    ) {
+        self.cached_tstates_by_interpreter
+            .insert(interp_addr, tstate_addr);
+    }
+
+    /// Drop the cached prediction for `interp_addr` (e.g. when the interpreter
+    /// has no active GIL holder and the next sample cannot benefit from a guess).
+    pub(crate) fn forget_tstate_for_interpreter(&mut self, interp_addr: InterpreterStateAddr) {
+        self.cached_tstates_by_interpreter.remove(&interp_addr);
+    }
+
+    /// Remove cached predictions for interpreters not observed in the most
+    /// recent full traversal. Bounds map growth when subinterpreters are
+    /// repeatedly created and destroyed. Caller must have populated
+    /// `seen_interpreters` during the traversal.
+    pub(crate) fn prune_stale_interpreter_tstates(&mut self) {
+        self.cached_tstates_by_interpreter
+            .retain(|addr, _| self.seen_interpreters.contains(addr));
     }
 
     pub fn code_object_cache(&self) -> &CodeObjectCache {
@@ -1026,11 +1080,14 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             handle: self.handle,
             runtime_start_address: self.runtime_start_address,
             debug_offsets: self.debug_offsets,
+            thread_state_read_spec: self.thread_state_read_spec,
             interpreter_addr: self.interpreter_addr,
             tstate_addr: self.tstate_addr,
+            cached_tstates_by_interpreter: self.cached_tstates_by_interpreter,
             frame_cache: self.frame_cache,
             code_object_cache: self.code_object_cache,
             seen_thread_ids: self.seen_thread_ids,
+            seen_interpreters: self.seen_interpreters,
             runtime: self.runtime,
             tlbc_generation: self.tlbc_generation,
             tlbc_cache: self.tlbc_cache,
@@ -1064,6 +1121,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         if let Some(cache) = self.frame_cache.as_mut() {
             cache.clear();
         }
+        self.cached_tstates_by_interpreter.clear();
         self.code_object_cache.clear();
         if let Some(cache) = self.tlbc_cache.as_mut() {
             cache.clear();
@@ -1107,11 +1165,14 @@ impl<P: ProcessMemory, C: ThreadCapture> RemoteUnwinder<P, C, Uninitialized, Nat
             handle,
             runtime_start_address: RemoteAddress::new(0x1000),
             debug_offsets,
+            thread_state_read_spec: RemoteThreadState::read_spec(&debug_offsets),
             interpreter_addr: InterpreterStateAddr::new(0x2000),
             tstate_addr: ThreadStateAddr::NULL,
+            cached_tstates_by_interpreter: FxHashMap::default(),
             frame_cache: None,
             code_object_cache: CodeObjectCache::new(),
             seen_thread_ids: FxHashSet::default(),
+            seen_interpreters: FxHashSet::default(),
             runtime,
             tlbc_generation: 0,
             tlbc_cache: None,
@@ -1155,5 +1216,44 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState>
     #[must_use]
     pub fn loaded_module_names(&self) -> Vec<String> {
         self.native_unwinder().loaded_module_names()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unwinder::NoNativeCapture;
+    use chronon_process::MockProcess;
+
+    #[test]
+    fn disabling_frame_cache_clears_tstate_predictions() {
+        let process = MockProcess::new(1);
+        let mut unwinder = RemoteUnwinder::<MockProcess, NoNativeCapture>::new_for_test(
+            process,
+            PyDebugOffsets::default(),
+        );
+        unwinder.enable_frame_cache();
+
+        let interp_a = InterpreterStateAddr::new(0x1000);
+        let interp_b = InterpreterStateAddr::new(0x2000);
+        let tstate_a = ThreadStateAddr::new(0xA000);
+        let tstate_b = ThreadStateAddr::new(0xB000);
+
+        unwinder.remember_tstate_for_interpreter(interp_a, tstate_a);
+        unwinder.remember_tstate_for_interpreter(interp_b, tstate_b);
+
+        assert_eq!(
+            unwinder.predicted_tstate_for_interpreter(interp_a),
+            Some(tstate_a)
+        );
+        assert_eq!(
+            unwinder.predicted_tstate_for_interpreter(interp_b),
+            Some(tstate_b)
+        );
+
+        unwinder.disable_frame_cache();
+
+        assert_eq!(unwinder.predicted_tstate_for_interpreter(interp_a), None);
+        assert_eq!(unwinder.predicted_tstate_for_interpreter(interp_b), None);
     }
 }
