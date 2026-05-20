@@ -7,7 +7,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::cli::output::{fatal_with, init_ui_verbosity, warn_with, CliDiagnostic, UiVerbosity};
+use crate::cli::output::{
+    fatal_with, init_ui_verbosity, output_path_check_error_diagnostic, warn_with, CliDiagnostic,
+    UiVerbosity,
+};
 use crate::cli::{OutputFormat, ProfileMode};
 
 mod attach;
@@ -70,6 +73,15 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
         );
     }
 
+    // Child-spool collectors write to a derived bundle path, not config.output.
+    if !config
+        .bundle
+        .as_ref()
+        .is_some_and(BundleConfig::is_child_spool)
+    {
+        check_output_writable(&config.output);
+    }
+
     let target_rate = match config::parse_rate(&config.rate_str) {
         Ok(rate) => rate,
         Err(err) => {
@@ -114,5 +126,18 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
     match pid {
         Some(target_pid) => attach::run_attach(target_pid, target_rate, running, config),
         None => spawn::run_spawn(command, target_rate, running, config),
+    }
+}
+
+fn check_output_writable(path: &str) {
+    // truncate(false) so the probe doesn't clobber an existing output file
+    // before profiling has had a chance to produce a replacement.
+    if let Err(err) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+    {
+        fatal_with(output_path_check_error_diagnostic(path, &err));
     }
 }

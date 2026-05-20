@@ -420,6 +420,7 @@ fn path_write_error_diagnostic(
     summary: String,
     path: &str,
     err: &io::Error,
+    generic_cause: String,
     generic_fix: &str,
 ) -> CliDiagnostic {
     if matches!(err.kind(), io::ErrorKind::PermissionDenied) {
@@ -447,9 +448,7 @@ fn path_write_error_diagnostic(
     }
 
     CliDiagnostic::new(severity, summary)
-        .cause(format!(
-            "Chronon finished profiling, but finalizing `{path}` failed: {err}"
-        ))
+        .cause(generic_cause)
         .fix(generic_fix)
 }
 
@@ -579,7 +578,19 @@ pub fn output_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnost
         format!("Chronon collected samples, but couldn't write `{path}`."),
         path,
         err,
+        format!("Chronon finished profiling, but finalizing `{path}` failed: {err}"),
         "Check the output path and retry. If this keeps happening, try a simpler output format such as `--format binary` or `--format stackcollapse`.",
+    )
+}
+
+pub fn output_path_check_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnostic {
+    path_write_error_diagnostic(
+        Severity::Error,
+        format!("Chronon cannot write to `{path}` — aborting before profiling starts."),
+        path,
+        err,
+        format!("Chronon could not open `{path}` for writing: {err}"),
+        "Choose a writable output path with `-o`, or fix the directory permissions before retrying.",
     )
 }
 
@@ -589,6 +600,7 @@ pub fn snapshot_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagno
         format!("Chronon couldn't write snapshot `{path}`."),
         path,
         err,
+        format!("Chronon couldn't finalize snapshot `{path}`: {err}"),
         "Check the snapshot output path and ensure Chronon can write there, then request another snapshot.",
     )
 }

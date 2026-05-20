@@ -72,6 +72,13 @@ impl BundleConfig {
         matches!(self, Self::MergeRoot { .. })
     }
 
+    /// Whether this run is a child spool writing into a parent run's bundle directory
+    /// rather than to the user-specified output path.
+    #[must_use]
+    pub fn is_child_spool(&self) -> bool {
+        matches!(self, Self::ChildSpool { .. })
+    }
+
     /// Per-process downsample stride applied during the final replay merge.
     #[must_use]
     pub fn merge_root_downsample(&self) -> Option<NonZeroUsize> {
