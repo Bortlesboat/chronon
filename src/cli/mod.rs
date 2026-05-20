@@ -61,6 +61,18 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
 
 /// 16 MiB upper bound for `--native-stack-size`.
 const MAX_NATIVE_STACK_SIZE: usize = 16 * 1024 * 1024;
+const DEFAULT_DUMP_SOURCE_CONTEXT: usize = 0;
+const MAX_DUMP_SOURCE_CONTEXT: usize = 10;
+
+fn parse_dump_source_context(value: &str) -> Result<usize, String> {
+    let parsed: usize = value
+        .parse()
+        .map_err(|_| format!("invalid non-negative integer: {value}"))?;
+    if parsed > MAX_DUMP_SOURCE_CONTEXT {
+        return Err(format!("value must be at most {MAX_DUMP_SOURCE_CONTEXT}"));
+    }
+    Ok(parsed)
+}
 
 fn parse_stack_size(value: &str) -> Result<usize, String> {
     let parsed = parse_positive_usize(value)?;
@@ -128,6 +140,9 @@ Examples:
 Examples:
   chronon dump --pid 1234                 Dump all threads
   chronon dump --pid 1234 --locals        Dump stack frames with local variables
+  chronon dump --pid 1234 --source-context 4
+                                         Show wider source context
+  chronon dump --pid 1234 --opcodes       Show Python bytecode opcodes
   chronon dump --native --pid 1234        Include native frames
   chronon dump --native --native-all-threads --pid 1234
                                          Include native-only OS threads too

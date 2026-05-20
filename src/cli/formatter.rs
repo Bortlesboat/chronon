@@ -10,8 +10,8 @@ use chronon::NativeFrame;
 use chronon::{FrameInfo, StackFrame, StackFrameRef};
 use colored::Colorize;
 
+use super::commands::dump_locals;
 use super::opcode_names;
-use super::output::symbols;
 use super::source::SourceProvider;
 use super::PythonVersion;
 
@@ -49,7 +49,7 @@ pub fn format_file_path(path: &str, is_synthetic: bool) -> String {
     }
 }
 
-pub fn format_location(lineno: i32, column: i32, end_lineno: i32, end_column: i32) -> String {
+pub fn format_start_location(lineno: i32, column: i32) -> String {
     if lineno < 0 {
         return String::new();
     }
@@ -57,21 +57,34 @@ pub fn format_location(lineno: i32, column: i32, end_lineno: i32, end_column: i3
     if column >= 0 {
         loc += &format!(":{column}").bright_black().to_string();
     }
-    if end_lineno >= 0 && end_lineno != lineno {
-        loc += &format!("-{end_lineno}:{end_column}")
-            .bright_black()
-            .to_string();
-    } else if end_column >= 0 && column >= 0 {
-        loc += &format!("-{end_column}").bright_black().to_string();
-    }
     loc
 }
 
-fn frame_connector(is_last: bool) -> &'static str {
-    if is_last {
-        symbols::FRAME_END
-    } else {
-        symbols::FRAME_CONNECTOR
+fn frame_label(index: usize) -> String {
+    format!("Frame {index}").bright_black().bold().to_string()
+}
+
+pub struct FormattedFrame {
+    text: String,
+    has_source: bool,
+}
+
+impl FormattedFrame {
+    fn new(text: String, has_source: bool) -> Self {
+        Self { text, has_source }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn has_source(&self) -> bool {
+        self.has_source
+    }
+
+    #[cfg(feature = "native")]
+    fn into_text(self) -> String {
+        self.text
     }
 }
 
@@ -81,6 +94,8 @@ pub struct FrameFormatter<'a> {
     filter_python_runtime: bool,
     /// Python (major, minor) version for opcode name resolution.
     python_version: Option<PythonVersion>,
+    show_opcodes: bool,
+    source_context: usize,
 }
 
 impl<'a> FrameFormatter<'a> {
@@ -90,6 +105,8 @@ impl<'a> FrameFormatter<'a> {
             show_source: false,
             filter_python_runtime: false,
             python_version: None,
+            show_opcodes: false,
+            source_context: 0,
         }
     }
 
@@ -109,6 +126,16 @@ impl<'a> FrameFormatter<'a> {
         self
     }
 
+    pub fn with_opcodes(mut self, show: bool) -> Self {
+        self.show_opcodes = show;
+        self
+    }
+
+    pub fn with_source_context(mut self, lines: usize) -> Self {
+        self.source_context = lines;
+        self
+    }
+
     pub fn should_skip_frame_with_filter(frame: &StackFrameRef<'_>, filter: bool) -> bool {
         if !filter {
             return false;
@@ -119,85 +146,83 @@ impl<'a> FrameFormatter<'a> {
         }
     }
 
-    pub fn format_frame_info(&mut self, index: usize, frame: &FrameInfo, is_last: bool) -> String {
-        let base = self.format_frame_info_basic(index, frame, is_last);
+    pub fn format_frame_info_detailed(
+        &mut self,
+        index: usize,
+        frame: &FrameInfo,
+    ) -> FormattedFrame {
+        let base = self.format_frame_info_basic(index, frame);
 
         if self.show_source {
             if let Some(ref mut provider) = self.source_provider {
-                if let Some(source_line) = provider.get_highlighted_line(
+                if let Some(source_line) = provider.get_highlighted_context(
                     frame.file_name.as_ref(),
-                    frame.location.lineno,
-                    frame.location.column,
-                    frame.location.end_column,
+                    &frame.location,
+                    self.source_context,
                 ) {
-                    return format!("{base}\n{source_line}");
+                    return FormattedFrame::new(format!("{base}\n{source_line}"), true);
                 }
             }
         }
 
-        base
+        FormattedFrame::new(base, false)
     }
 
-    fn format_frame_info_basic(&self, index: usize, frame: &FrameInfo, is_last: bool) -> String {
-        let connector = frame_connector(is_last);
+    #[cfg(feature = "native")]
+    fn format_frame_info(&mut self, index: usize, frame: &FrameInfo) -> String {
+        self.format_frame_info_detailed(index, frame).into_text()
+    }
+
+    fn format_frame_info_basic(&self, index: usize, frame: &FrameInfo) -> String {
         let func_display = format_func_name(frame.func_name.as_ref(), false);
         let file_display = format_file_path(frame.file_name.as_ref(), frame.is_synthetic());
         let loc = &frame.location;
-        let loc_display = format_location(loc.lineno, loc.column, loc.end_lineno, loc.end_column);
+        let loc_display = format_start_location(loc.lineno, loc.column);
 
-        let opcode_display = match frame.opcode {
-            Some(op) => {
+        let opcode_display = match (self.show_opcodes, frame.opcode) {
+            (false, _) => String::new(),
+            (true, Some(op)) => {
                 let name = self
                     .python_version
                     .and_then(|v| opcode_names::opcode_name(v.major, v.minor, op))
                     .unwrap_or_default();
                 if name.is_empty() {
-                    format!(" {}", format!("op={op}").bright_black().italic())
+                    format!(" {}", format!("opcode:{op}").bright_black().italic())
                 } else {
-                    format!(" {}", name.to_string().bright_black().italic())
+                    format!(" {}", format!("opcode:{name}").bright_black().italic())
                 }
             }
-            None => String::new(),
+            (true, None) => String::new(),
         };
 
-        let index_display = format!("{index:>3}").bright_black();
-        let separator = symbols::ARROW.bright_black();
+        let index_display = frame_label(index);
+        let separator = "@".bright_black();
 
         if loc_display.is_empty() {
             format!(
-                "      {} {} {} {} {}{}",
-                connector.bright_black(),
-                index_display,
-                func_display,
-                separator,
-                file_display,
-                opcode_display
+                "      {}  {} {} {}{}",
+                index_display, func_display, separator, file_display, opcode_display
             )
         } else {
             format!(
-                "      {} {} {} {} {}:{}{}",
-                connector.bright_black(),
-                index_display,
-                func_display,
-                separator,
-                file_display,
-                loc_display,
-                opcode_display
+                "      {}  {} {} {}:{}{}",
+                index_display, func_display, separator, file_display, loc_display, opcode_display
             )
         }
     }
 
-    pub fn format_stack_frame(
+    pub fn format_stack_frame_detailed(
         &mut self,
         index: usize,
         frame: &StackFrameRef<'_>,
-        is_last: bool,
-    ) -> String {
+    ) -> FormattedFrame {
         match *frame {
-            StackFrameRef::Python(f) => self.format_frame_info(index, f, is_last),
+            StackFrameRef::Python(f) => self.format_frame_info_detailed(index, f),
             StackFrameRef::Hybrid(sf) => match sf {
-                StackFrame::Python(f) => self.format_frame_info(index, f, is_last),
-                StackFrame::Native(f) => Self::format_native_frame(index, f, is_last),
+                StackFrame::Python(f) => self.format_frame_info_detailed(index, f),
+                StackFrame::Native(f) => {
+                    FormattedFrame::new(Self::format_native_frame(index, f), false)
+                }
             },
         }
     }
@@ -216,23 +241,18 @@ impl<'a> FrameFormatter<'a> {
     }
 
     #[cfg(feature = "native")]
-    pub fn format_frame_ref(
-        &mut self,
-        index: usize,
-        frame: &FrameRef<'_>,
-        is_last: bool,
-    ) -> String {
+    pub fn format_frame_ref(&mut self, index: usize, frame: &FrameRef<'_>) -> String {
         match frame {
-            FrameRef::Python(f) => self.format_frame_info(index, f, is_last),
-            FrameRef::Native(f) => Self::format_native_frame_ref(index, f, is_last),
+            FrameRef::Python(f) => self.format_frame_info(index, f),
+            FrameRef::Native(f) => Self::format_native_frame_ref(index, f),
         }
     }
 
-    fn format_native_frame(
-        index: usize,
-        frame: &chronon::NativeFrameInfo,
-        is_last: bool,
-    ) -> String {
+    pub fn format_frame_locals(&self, locals: &chronon::python::FrameLocals) -> Vec<String> {
+        dump_locals::format_frame_locals(locals)
+    }
+
+    fn format_native_frame(index: usize, frame: &chronon::NativeFrameInfo) -> String {
         Self::format_native_parts(
             index,
             NativeFrameDisplay {
@@ -245,12 +265,11 @@ impl<'a> FrameFormatter<'a> {
                 function_start_column: frame.function_start_column,
                 offset: frame.offset,
             },
-            is_last,
         )
     }
 
     #[cfg(feature = "native")]
-    fn format_native_frame_ref(index: usize, frame: &NativeFrame, is_last: bool) -> String {
+    fn format_native_frame_ref(index: usize, frame: &NativeFrame) -> String {
         let func_name = frame.symbol.as_ref().map_or_else(
             || Cow::Owned(format!("<0x{:x}>", frame.pc)),
             |sym| Cow::Borrowed(sym.name.as_ref()),
@@ -277,11 +296,10 @@ impl<'a> FrameFormatter<'a> {
                     .and_then(|sym| sym.function_start_column),
                 offset: frame.symbol.as_ref().map(|sym| sym.offset),
             },
-            is_last,
         )
     }
 
-    fn format_native_parts(index: usize, parts: NativeFrameDisplay<'_>, is_last: bool) -> String {
+    fn format_native_parts(index: usize, parts: NativeFrameDisplay<'_>) -> String {
         let NativeFrameDisplay {
             func_name,
             file,
@@ -292,8 +310,7 @@ impl<'a> FrameFormatter<'a> {
             function_start_column,
             offset,
         } = parts;
-        let connector = frame_connector(is_last);
-        let index_display = format!("{index:>3}").bright_black();
+        let index_display = frame_label(index);
         let func_display = format_func_name(func_name, true);
         let source_display = if let Some(file) = file {
             let file_display = format_file_path(file, false);
@@ -303,7 +320,9 @@ impl<'a> FrameFormatter<'a> {
                     line.to_string().green(),
                     column.to_string().bright_black()
                 ),
-                (Some(line), None) => format!(" ({file_display}:{})", line.to_string().green()),
+                (Some(line), None) => {
+                    format!(" ({file_display}:{})", line.to_string().green())
+                }
                 (None, _) => format!(" ({file_display})"),
             }
         } else {
@@ -324,13 +343,8 @@ impl<'a> FrameFormatter<'a> {
         };
 
         format!(
-            "      {} {} {}{}{}{}",
-            connector.bright_black(),
-            index_display,
-            func_display,
-            source_display,
-            function_start_display,
-            module_display
+            "      {}  {}{}{}{}",
+            index_display, func_display, source_display, function_start_display, module_display
         )
     }
 }
@@ -443,7 +457,7 @@ mod tests {
             is_python_runtime: false,
         };
 
-        let rendered = FrameFormatter::new().format_frame_ref(0, &FrameRef::Native(&frame), true);
+        let rendered = FrameFormatter::new().format_frame_ref(0, &FrameRef::Native(&frame));
 
         assert!(rendered.contains("src/native.c:42:7"));
         assert!(rendered.contains("[start 40:3]"));

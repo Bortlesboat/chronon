@@ -254,6 +254,8 @@ One of these is required:
 | `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native mode |
 | `--no-gc` | off | Exclude garbage collection frames |
 | `--no-source` | off | Don't display source code context alongside frames |
+| `--source-context <LINES>` | `0` | Source lines to show before and after the active line (`0` = active line only) |
+| `--opcodes` | off | Show bytecode opcodes for Python frames |
 | `--blocking` | off | Suspend threads during the dump for consistent snapshots |
 
 
@@ -273,9 +275,10 @@ The dump command prints to stdout. For each thread, it shows:
 
 - Thread ID and status badges (GIL, CPU, ERR, WAIT, IDLE)
 - Complete call stack with function names, filenames, and line numbers
-- Source code context around each frame (unless `--no-source`)
-- Visual connectors between frames
+- Source code context with line numbers around each frame (unless `--no-source`)
+- Blank-line separation between frame blocks
 - Local variables and arguments for each frame (with `--locals`)
+- Bytecode opcodes for Python frames (with `--opcodes`)
 
 
 ### Examples
@@ -295,6 +298,12 @@ chronon dump --pid 12345 --native --show-python-runtime
 
 # Without source context (compact output)
 chronon dump --pid 12345 --no-source
+
+# Show more source context around each frame
+chronon dump --pid 12345 --source-context 4
+
+# Show bytecode opcodes in frame headers
+chronon dump --pid 12345 --opcodes
 
 # Analyze a core dump
 chronon dump --core /tmp/core.12345

@@ -107,6 +107,7 @@ impl CaptureOptions {
         tuning: NativeTuningArgs,
         native_all_threads: bool,
         locals: bool,
+        opcodes: bool,
     ) -> Self {
         Self {
             mode: ProfileMode::All,
@@ -118,7 +119,7 @@ impl CaptureOptions {
             no_gc: python.no_gc,
             blocking: base.blocking,
             native_all_threads,
-            opcodes: true,
+            opcodes,
             cache_frames: !python.no_cache,
             locals,
             collect_stats: false,

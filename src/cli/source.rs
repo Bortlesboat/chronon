@@ -1,5 +1,6 @@
 //! Source file provider with caching.
 
+use chronon::LocationInfo;
 use colored::Colorize;
 use std::collections::HashMap;
 use std::fs::File;
@@ -28,63 +29,45 @@ impl SourceProvider {
         self.cache.get(file_path).map(std::vec::Vec::as_slice)
     }
 
-    pub fn get_line(&mut self, file_path: &str, lineno: i32) -> Option<&str> {
-        if lineno <= 0 {
-            return None;
-        }
-        // Safety: lineno > 0 after the check above, so the cast is lossless.
-        let index = (lineno - 1) as usize;
-        self.get_lines(file_path)
-            .and_then(|lines| lines.get(index))
-            .map(std::string::String::as_str)
-    }
-
-    pub fn get_highlighted_line(
+    pub fn get_highlighted_context(
         &mut self,
         file_path: &str,
-        lineno: i32,
-        column: i32,
-        end_column: i32,
+        location: &LocationInfo,
+        context_lines: usize,
     ) -> Option<String> {
+        let lineno = location.lineno;
         if lineno <= 0 || file_path == "~" || file_path.starts_with('<') {
             return None;
         }
 
-        let line = self.get_line(file_path, lineno)?;
-        let leading_ws = line.len() - line.trim_start().len();
-
-        if column < 0 || end_column < 0 {
-            return Some(format!(
-                "                {}",
-                line.trim_start().bright_black()
-            ));
+        let target_idx = (lineno - 1) as usize;
+        let lines = self.get_lines(file_path)?;
+        if target_idx >= lines.len() {
+            return None;
         }
 
-        // Safety: column >= 0 and end_column >= 0 after the check above.
-        let col_start = (column as usize).saturating_sub(leading_ws);
-        let col_end = (end_column as usize).saturating_sub(leading_ws);
-        let trimmed = line.trim_start();
+        let start = target_idx.saturating_sub(context_lines);
+        let end = target_idx
+            .saturating_add(context_lines)
+            .min(lines.len().saturating_sub(1));
+        let number_width = (end + 1).to_string().len().max(2);
 
-        if col_start >= trimmed.len() || col_end <= col_start {
-            return Some(format!("                {}", trimmed.bright_black()));
-        }
+        let rendered = (start..=end)
+            .zip(&lines[start..=end])
+            .map(|(idx, line)| {
+                format_source_context_line(
+                    idx + 1,
+                    number_width,
+                    line,
+                    idx == target_idx,
+                    location.column,
+                    location.end_column,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
 
-        let actual_end = col_end.min(trimmed.len());
-
-        if col_start > actual_end {
-            return Some(format!("                {}", trimmed.bright_black()));
-        }
-
-        let before = &trimmed[..col_start];
-        let highlight = &trimmed[col_start..actual_end];
-        let after = &trimmed[actual_end..];
-
-        Some(format!(
-            "                {}{}{}",
-            before.bright_black(),
-            highlight.white().bold().underline(),
-            after.bright_black()
-        ))
+        Some(rendered)
     }
 
     fn read_file(path: &str) -> Option<Vec<String>> {
@@ -92,6 +75,73 @@ impl SourceProvider {
         let reader = BufReader::new(file);
         Some(reader.lines().map_while(Result::ok).collect())
     }
+}
+
+fn format_source_context_line(
+    line_number: usize,
+    number_width: usize,
+    line: &str,
+    is_target: bool,
+    column: i32,
+    end_column: i32,
+) -> String {
+    let marker = if is_target {
+        ">".green().bold().to_string()
+    } else {
+        " ".to_string()
+    };
+    let line_number = if is_target {
+        format!("{line_number:>number_width$}")
+            .green()
+            .bold()
+            .to_string()
+    } else {
+        format!("{line_number:>number_width$}")
+            .bright_black()
+            .to_string()
+    };
+
+    let code = if is_target {
+        highlight_source_line(line, column, end_column)
+    } else {
+        line.bright_black().to_string()
+    };
+
+    format!(
+        "          {} {} {} {}",
+        marker,
+        line_number,
+        "|".bright_black(),
+        code
+    )
+}
+
+fn highlight_source_line(line: &str, column: i32, end_column: i32) -> String {
+    if column < 0 || end_column < 0 {
+        return line.white().to_string();
+    }
+
+    let col_start = column as usize;
+    let col_end = end_column as usize;
+    if col_start >= line.len() || col_end <= col_start {
+        return line.white().to_string();
+    }
+
+    let actual_end = col_end.min(line.len());
+    if !line.is_char_boundary(col_start) || !line.is_char_boundary(actual_end) {
+        return line.white().to_string();
+    }
+
+    let before = &line[..col_start];
+    let highlight = &line[col_start..actual_end];
+    let after = &line[actual_end..];
+
+    format!(
+        "{}{}{}",
+        before.white(),
+        highlight.white().bold().underline(),
+        after.white()
+    )
 }
 
 impl Default for SourceProvider {

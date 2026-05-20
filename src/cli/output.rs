@@ -18,11 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 pub mod symbols {
-    pub const ARROW: &str = "→";
     pub const BULLET: &str = "●";
     pub const THREAD_ICON: &str = "◎";
-    pub const FRAME_CONNECTOR: &str = "├";
-    pub const FRAME_END: &str = "╰";
     pub const WARNING: &str = "⚠";
 }
 
@@ -745,12 +742,7 @@ pub fn print_thread_header(
 }
 
 pub fn print_no_frames(out: &mut impl Write) -> io::Result<()> {
-    writeln!(
-        out,
-        "      {} {}",
-        symbols::FRAME_END.bright_black(),
-        "(no frames)".bright_black().italic()
-    )
+    writeln!(out, "      {}", "(no frames)".bright_black().italic())
 }
 
 /// Buffered stdout writer that adapts to its destination: line-buffered when

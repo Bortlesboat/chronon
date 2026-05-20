@@ -11,7 +11,8 @@ use super::enums::{
     CoreLibMethod, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod, ThreadMode,
 };
 use super::{
-    parse_nonzero_usize, parse_positive_usize, parse_stack_size, DEFAULT_BINARY_COMPRESSION,
+    parse_dump_source_context, parse_nonzero_usize, parse_positive_usize, parse_stack_size,
+    DEFAULT_BINARY_COMPRESSION, DEFAULT_DUMP_SOURCE_CONTEXT,
 };
 
 #[derive(Args, Clone, Copy, Debug, Default)]
@@ -234,9 +235,23 @@ pub(crate) struct DumpArgs {
     #[arg(long, help_heading = "Display")]
     pub(crate) no_source: bool,
 
+    /// Source lines to show before and after the active line
+    #[arg(
+        long,
+        default_value_t = DEFAULT_DUMP_SOURCE_CONTEXT,
+        value_parser = parse_dump_source_context,
+        help_heading = "Display",
+        value_name = "LINES"
+    )]
+    pub(crate) source_context: usize,
+
     /// Show local variables for each Python frame
     #[arg(long, help_heading = "Display")]
     pub(crate) locals: bool,
+
+    /// Show bytecode opcodes for Python frames
+    #[arg(long, help_heading = "Display")]
+    pub(crate) opcodes: bool,
 
     #[command(flatten)]
     pub(crate) base: BaseProfileArgs,
@@ -365,7 +380,9 @@ impl DumpArgs {
         let opts = commands::dump::DumpOptions {
             display: commands::dump::DumpDisplayOptions {
                 no_source: self.no_source,
+                source_context: self.source_context,
                 locals: self.locals,
+                opcodes: self.opcodes,
             },
             capture: CaptureOptions::for_dump(
                 self.base,
@@ -373,6 +390,7 @@ impl DumpArgs {
                 self.tuning,
                 self.native_all_threads,
                 self.locals,
+                self.opcodes,
             ),
         };
         (self.pid, self.core, self.lib_method, opts)

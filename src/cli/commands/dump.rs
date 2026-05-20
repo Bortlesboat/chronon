@@ -14,7 +14,6 @@ use chronon::{CoreFileUnwinder, InitializedHybridCoreFileUnwinder, RemoteUnwinde
 use chronon::{FrameList, NativeThreadId, ThreadStatus};
 use chronon::{ProfilingMode, ThreadSelection};
 
-use crate::cli::commands::dump_locals::format_frame_locals;
 use crate::cli::formatter::FrameFormatter;
 #[cfg(all(feature = "native", target_os = "linux"))]
 use crate::cli::native_unwinder::CoreNativeOnlyUnwinder;
@@ -144,8 +143,12 @@ fn run_core_native_only_dump(
 pub struct DumpDisplayOptions {
     /// Disable source code display.
     pub no_source: bool,
+    /// Number of source lines to show before and after the active line.
+    pub source_context: usize,
     /// Show locals for Python frames.
     pub locals: bool,
+    /// Show bytecode opcodes for Python frames.
+    pub opcodes: bool,
 }
 
 pub struct DumpOptions {
@@ -171,8 +174,10 @@ fn build_frame_formatter<'a>(
     source_provider: &'a mut SourceProvider,
     python_version: Option<PythonVersion>,
 ) -> FrameFormatter<'a> {
-    let mut formatter =
-        FrameFormatter::new().with_filter_python_runtime(should_filter_runtime(opts));
+    let mut formatter = FrameFormatter::new()
+        .with_filter_python_runtime(should_filter_runtime(opts))
+        .with_opcodes(opts.display.opcodes)
+        .with_source_context(opts.display.source_context);
     if let Some(version) = python_version {
         formatter = formatter.with_python_version(version);
     }
@@ -577,15 +582,13 @@ fn render_native_only_stack(
     stack: &FrameList,
     filter_runtime: bool,
 ) -> Vec<String> {
-    let mut visible = stack
+    let mut rendered = Vec::with_capacity(stack.len());
+    for frame in stack
         .iter_all()
         .filter(|frame| frame.is_native())
         .filter(|frame| !FrameFormatter::should_skip_frame_ref_with_filter(frame, filter_runtime))
-        .peekable();
-    let mut rendered = Vec::with_capacity(stack.len());
-    while let Some(frame) = visible.next() {
-        let is_last = visible.peek().is_none();
-        rendered.push(formatter.format_frame_ref(rendered.len(), &frame, is_last));
+    {
+        rendered.push(formatter.format_frame_ref(rendered.len(), &frame));
     }
     rendered
 }
@@ -632,7 +635,6 @@ fn print_results(
                     print_no_frames(out)?;
                 } else {
                     let mut rendered_index = 0usize;
-                    let mut remaining_visible = visible_frame_count;
                     let mut python_locals_index = 0usize;
                     let all_python_locals = thread.python_frame_locals.as_ref();
 
@@ -650,16 +652,19 @@ fn print_results(
                             continue;
                         }
 
-                        remaining_visible -= 1;
-                        let is_last = remaining_visible == 0;
-                        writeln!(
-                            out,
-                            "{}",
-                            formatter.format_stack_frame(rendered_index, &frame, is_last)
-                        )?;
+                        if rendered_index > 0 {
+                            writeln!(out)?;
+                        }
+                        let rendered_frame =
+                            formatter.format_stack_frame_detailed(rendered_index, &frame);
+                        writeln!(out, "{}", rendered_frame.text())?;
                         if opts.display.locals {
                             if let Some(frame_locals) = locals_for_frame {
-                                for line in format_frame_locals(frame_locals, is_last) {
+                                let local_lines = formatter.format_frame_locals(frame_locals);
+                                if rendered_frame.has_source() && !local_lines.is_empty() {
+                                    writeln!(out)?;
+                                }
+                                for line in local_lines {
                                     writeln!(out, "{line}")?;
                                 }
                             }
@@ -701,7 +706,10 @@ fn print_native_only_results(
         if thread.frames.is_empty() {
             print_no_frames(out)?;
         } else {
-            for frame in &thread.frames {
+            for (idx, frame) in thread.frames.iter().enumerate() {
+                if idx > 0 {
+                    writeln!(out)?;
+                }
                 writeln!(out, "{frame}")?;
             }
         }
