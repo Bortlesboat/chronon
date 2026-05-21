@@ -863,6 +863,24 @@ mod run_error_cases {
             "Gecko mode incompatibility error",
         );
     }
+
+    #[test]
+    fn test_run_spawn_propagates_child_exit_code() {
+        let python = common::python_path();
+        let output = run_chronon(&[
+            "run",
+            "--",
+            &python,
+            "-c",
+            "import time, sys; time.sleep(0.2); sys.exit(42)",
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "chronon run should propagate the child exit code\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 mod dump_command {

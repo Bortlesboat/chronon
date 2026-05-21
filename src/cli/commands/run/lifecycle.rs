@@ -4,7 +4,7 @@
 //! exec-transition monitoring, and process-gone confirmation used by both the
 //! attach and spawn profiling paths.
 
-use std::process::Child;
+use std::process::{Child, ExitStatus};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -189,12 +189,14 @@ pub(super) fn kill_child(child: &mut Child) {
 /// wrapper's direct children first so the wrapper can reap them and exit; if
 /// the wrapper has already exited on its own, the promoted Python child has
 /// been reparented to init and must be killed by PID directly.
-pub(super) fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) {
+pub(super) fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) -> Option<ExitStatus> {
     let root_pid = child.id() as i32;
     let following_forked_child = root_pid != profiled_pid;
+    let mut exit_status: Option<ExitStatus> = None;
 
     'shutdown: {
-        if wait_for_child_exit(child, CHILD_EXIT_GRACE_PERIOD) {
+        if let Ok(status) = wait_for_child_exit(child, CHILD_EXIT_GRACE_PERIOD) {
+            exit_status = status;
             break 'shutdown;
         }
 
@@ -206,7 +208,7 @@ pub(super) fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) {
                 "wrapper outlived grace period; killing its direct children so it can reap them and exit"
             );
             kill_direct_children_best_effort(root_pid);
-            if wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT) {
+            if wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT).is_ok() {
                 break 'shutdown;
             }
         } else {
@@ -229,7 +231,7 @@ pub(super) fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) {
                 "failed to kill profiled child"
             );
         }
-        if !wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT) {
+        if wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT).is_err() {
             let pid = child.id() as i32;
             tracing::warn!(
                 target: "chronon::session",
@@ -250,6 +252,8 @@ pub(super) fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) {
         );
         kill_pid_best_effort(profiled_pid);
     }
+
+    exit_status
 }
 
 pub(super) fn kill_direct_children_best_effort(root_pid: i32) {
@@ -521,24 +525,26 @@ fn error_needs_exit_confirmation(error: &chronon_process::Error) -> bool {
     error.is_process_gone() || error.os_error_code() == Some(libc::ENOENT)
 }
 
-fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
+// Ok(status) = child definitely exited (status is None when already reaped externally)
+// Err(())    = timed out, child still alive
+fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>, ()> {
     let deadline = Instant::now() + timeout;
 
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return true,
-            Err(err) if is_benign_child_cleanup_error(&err) => return true,
+            Ok(Some(status)) => return Ok(Some(status)),
+            Err(err) if is_benign_child_cleanup_error(&err) => return Ok(None),
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(CHILD_EXIT_POLL_INTERVAL);
             }
-            Ok(None) => return false,
+            Ok(None) => return Err(()),
             Err(err) => {
                 tracing::debug!(
                     target: "chronon::session",
                     error = %err,
                     "child try_wait failed during shutdown"
                 );
-                return false;
+                return Err(());
             }
         }
     }

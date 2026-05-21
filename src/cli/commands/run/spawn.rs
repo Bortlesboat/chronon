@@ -4,7 +4,8 @@
 //! ptrace tracing), waits for startup probing to complete, then enters the
 //! profiling loop.
 
-use std::process::{Child, Command, Stdio};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -88,7 +89,7 @@ pub(super) fn run_spawn(
     target_rate: u64,
     running: Arc<AtomicBool>,
     config: &RunConfig,
-) {
+) -> ExitCode {
     ensure_native_only_mode_valid(&config.opts);
 
     let request = SpawnRequest::new(command, config);
@@ -104,11 +105,22 @@ pub(super) fn run_spawn(
     let result = run_profiling_session(&mut target.unwinder, &session);
 
     drop(target.unwinder);
-    shutdown_profiled_child(&mut target.child, target.pid);
+    let exit_status = shutdown_profiled_child(&mut target.child, target.pid);
 
     if let Err(err) = result {
         fatal_with(err);
     }
+
+    exit_status
+        .and_then(exit_code_from_status)
+        .unwrap_or(ExitCode::SUCCESS)
+}
+
+fn exit_code_from_status(status: ExitStatus) -> Option<ExitCode> {
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .map(|code| ExitCode::from(code as u8))
 }
 
 fn bootstrap_spawn_target(

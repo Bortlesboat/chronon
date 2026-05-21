@@ -124,21 +124,25 @@ fn init_tracing() -> Result<(), String> {
     Ok(())
 }
 
-fn dispatch_command(command: Commands) -> io::Result<()> {
+fn dispatch_command(command: Commands) -> io::Result<ExitCode> {
     match command {
         Commands::Run(args) => {
             let (pid, command, config) = args.into_parts();
-            commands::run::run(pid, &command, &config);
-            Ok(())
+            Ok(commands::run::run(pid, &command, &config))
         }
         Commands::Dump(args) => {
             let (pid, core, lib_method, opts) = args.into_parts();
-            commands::dump::run(pid, core, &lib_method, &opts)
+            commands::dump::run(pid, core, &lib_method, &opts)?;
+            Ok(ExitCode::SUCCESS)
         }
-        Commands::Replay(args) => commands::replay::run(args),
+        Commands::Replay(args) => {
+            commands::replay::run(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Benchmark(args) => {
             let (pid, duration, threads, opts) = args.into_parts();
-            commands::benchmark::run(pid, duration, threads, &opts)
+            commands::benchmark::run(pid, duration, threads, &opts)?;
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -158,9 +162,9 @@ fn main() -> ExitCode {
     }
 
     match dispatch_command(cli.command) {
-        Ok(()) => {
+        Ok(code) => {
             telemetry::emit_completion();
-            ExitCode::SUCCESS
+            code
         }
         // Reader closed the pipe (e.g. `chronon … | head`); exit silently per
         // Unix convention. Rust's runtime ignores SIGPIPE, so the closed pipe

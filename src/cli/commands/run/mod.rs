@@ -4,6 +4,7 @@
 //! one. Static binary inspection is only used as a best-effort startup hint;
 //! live probing still decides whether the target is Python or native.
 
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -28,8 +29,10 @@ pub use startup::DEFAULT_STARTUP_TIMEOUT_MS;
 ///
 /// Validates options, installs a Ctrl-C handler, and dispatches to either
 /// [`attach::run_attach`] (when `--pid` is given) or [`spawn::run_spawn`]
-/// (when a command is given).
-pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
+/// (when a command is given). Returns the spawned child's exit code when
+/// available; falls back to [`ExitCode::SUCCESS`] for attach mode and for
+/// spawned children that Chronon had to force-kill.
+pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode {
     init_ui_verbosity(if config.quiet {
         UiVerbosity::Quiet
     } else {
@@ -124,7 +127,10 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) {
     }
 
     match pid {
-        Some(target_pid) => attach::run_attach(target_pid, target_rate, running, config),
+        Some(target_pid) => {
+            attach::run_attach(target_pid, target_rate, running, config);
+            ExitCode::SUCCESS
+        }
         None => spawn::run_spawn(command, target_rate, running, config),
     }
 }
