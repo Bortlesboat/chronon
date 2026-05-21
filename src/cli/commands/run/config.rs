@@ -283,8 +283,11 @@ pub(super) fn classify_executable(path: &Path) -> ExecutableKind {
 /// Accepted values:
 /// - `0` or `max` for unthrottled sampling
 /// - numeric Hz values like `1000`, `500hz`
-/// - `k`/`khz` suffixes like `10k`, `10khz`
-/// - `m` suffix like `1m`
+/// - `k`/`khz` suffixes like `10k`, `10khz`, `12.3k`
+/// - `m` suffix like `1m`, `1.5m`
+///
+/// Fractional values are allowed with any suffix and rounded down to the
+/// nearest whole Hz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SampleRate(u64);
 
@@ -320,13 +323,27 @@ impl FromStr for SampleRate {
             return Err(format!("Invalid sample rate: '{rate_str}'"));
         }
 
+        // Reject anything that isn't a plain decimal number — f64 parsing
+        // would otherwise accept `inf`, `nan`, and hex floats.
+        if !num_part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            return Err(format!("Invalid sample rate: '{rate_str}'"));
+        }
+
         let value = num_part
-            .parse::<u64>()
+            .parse::<f64>()
             .map_err(|_| format!("Invalid sample rate: '{rate_str}'"))?;
-        value
-            .checked_mul(multiplier)
-            .map(Self)
-            .ok_or_else(|| format!("Sample rate too large: '{rate_str}'"))
+        if !value.is_finite() || value < 0.0 {
+            return Err(format!("Invalid sample rate: '{rate_str}'"));
+        }
+
+        let scaled = value * multiplier as f64;
+        if scaled > u64::MAX as f64 {
+            return Err(format!("Sample rate too large: '{rate_str}'"));
+        }
+        Ok(Self(scaled as u64))
     }
 }
 
@@ -378,6 +395,20 @@ mod tests {
     fn parse_rate_invalid_input_errors() {
         assert!(parse_rate("1O0").is_err());
         assert!(parse_rate("khz").is_err());
+        assert!(parse_rate("inf").is_err());
+        assert!(parse_rate("nankhz").is_err());
+        assert!(parse_rate("-5").is_err());
+        assert!(parse_rate("1e3").is_err());
+    }
+
+    #[test]
+    fn parse_rate_accepts_fractional_values() {
+        assert_eq!(parse_rate("12.3k"), Ok(12_300));
+        assert_eq!(parse_rate("12.3khz"), Ok(12_300));
+        assert_eq!(parse_rate("1.5m"), Ok(1_500_000));
+        assert_eq!(parse_rate("0.5khz"), Ok(500));
+        assert_eq!(parse_rate("100.0"), Ok(100));
+        assert_eq!(parse_rate("100.7hz"), Ok(100));
     }
 
     #[test]

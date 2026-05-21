@@ -91,7 +91,7 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
             fatal_with(
                 CliDiagnostic::error("Chronon couldn't parse the requested sample rate.")
                     .cause(err)
-                    .fix("Use values like `100`, `1000`, `10k`, `100khz`, or `max`."),
+                    .fix("Use values like `100`, `1000`, `10k`, `12.3k`, `100khz`, or `max`."),
             );
         }
     };
