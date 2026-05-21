@@ -1,11 +1,14 @@
 //! Object Reading Functions - Reading Python objects from remote process memory.
 
-use crate::buffer::get_member_usize;
+use crate::buffer::{get_member_u32, get_member_usize};
 use crate::constants::MAX_PYLONG_DIGITS;
 use crate::objects::bounded::DecodeBudget;
 use crate::objects::remote::RemoteBytesObject;
 use crate::objects::unicode::read_py_unicode;
-use crate::offsets::{PyDebugOffsets, PYLONG_BITS_IN_DIGIT};
+use crate::offsets::{
+    PyDebugOffsets, PYLONG_BITS_IN_DIGIT, PYLONG_DIGIT_BYTES, PYLONG_NON_SIZE_BITS,
+    PYLONG_SIGN_MASK, PYLONG_SIGN_NEGATIVE,
+};
 use chronon_process::{Error, ErrorContext, ProcessMemory, RemoteAddress, Result};
 
 /// Read a pointer from remote process memory.
@@ -108,10 +111,9 @@ pub fn read_py_long<P: ProcessMemory>(
     // CPython offset values fit in usize on 64-bit platforms
     let lv_tag = get_member_usize(&long_obj, offsets.long_object.lv_tag as usize);
 
-    // lv_tag format: bits 0-1 = sign (0=positive, 2=negative), bits 3+ = digit count
-    let negative = (lv_tag & 3) == 2;
-    // lv_tag >> 3 yields a small digit count; won't exceed isize::MAX
-    let size = (lv_tag >> 3) as isize;
+    let negative = (lv_tag & PYLONG_SIGN_MASK) == PYLONG_SIGN_NEGATIVE;
+    // Shift past the sign bits to recover the digit count; won't exceed isize::MAX.
+    let size = (lv_tag >> PYLONG_NON_SIZE_BITS) as isize;
 
     if size == 0 {
         return Ok(0);
@@ -128,28 +130,40 @@ pub fn read_py_long<P: ProcessMemory>(
     }
     let size = size as usize;
 
-    // CPython caches small integers [-5, 256] inline. Threshold = 5 + 257 = 262
-    let small_int_threshold: usize = 262;
-
     // CPython offset values fit in usize on 64-bit platforms
     let ob_digit_offset = offsets.long_object.ob_digit as usize;
 
-    let digits: Vec<u32> = if size <= small_int_threshold {
-        // Small integers: digits are stored inline within the PyLongObject structure
-        (0..size)
-            .map(|i| {
-                let offset = ob_digit_offset + i * 4;
-                if offset + 4 <= long_obj.len() {
-                    u32::from_ne_bytes(long_obj[offset..offset + 4].try_into().unwrap_or([0; 4]))
-                } else {
-                    0
-                }
-            })
-            .collect()
+    // ob_digit is an inline flexible array; tp_basicsize only covers the first
+    // digit, so multi-digit longs require a second read past the header.
+    let digits_bytes = size * PYLONG_DIGIT_BYTES;
+    let too_large = |reason: &str| {
+        Error::RuntimeError(format!(
+            "PyLong magnitude does not fit in i64 ({size} digits, {reason}) at 0x{:x}",
+            address.as_usize()
+        ))
+    };
+    // Reconstruct as Σ(digit[i] * 2^(30*i)). Accumulate in u128 so single
+    // digits past 64 bits don't wrap silently mid-loop; per-step `checked_*`
+    // guards a runaway shift, and the final bounds check rejects any merged
+    // value that overflows i64.
+    let accumulate = |bytes: &[u8], base: usize| -> Result<u128> {
+        (0..size).try_fold(0u128, |acc, i| {
+            let digit = get_member_u32(bytes, base + i * PYLONG_DIGIT_BYTES);
+            let shift_amount = shift
+                .checked_mul(i as u32)
+                .ok_or_else(|| too_large(&format!("shift overflow at digit {i}")))?;
+            let factor = u128::from(digit)
+                .checked_shl(shift_amount)
+                .ok_or_else(|| too_large(&format!("digit shift overflow at digit {i}")))?;
+            acc.checked_add(factor)
+                .ok_or_else(|| too_large(&format!("accumulator overflow at digit {i}")))
+        })
+    };
+    let value: u128 = if ob_digit_offset + digits_bytes <= long_obj.len() {
+        accumulate(&long_obj, ob_digit_offset)?
     } else {
-        // Large integers: ob_digit points to separately allocated digit array
-        let digit_data = handle
-            .read_memory(address + ob_digit_offset, size * 4)
+        let extra = handle
+            .read_memory(address + ob_digit_offset, digits_bytes)
             .with_context(|| {
                 format!(
                     "failed to read {} PyLong digits at address 0x{:x}",
@@ -157,64 +171,22 @@ pub fn read_py_long<P: ProcessMemory>(
                     (address + ob_digit_offset).as_usize()
                 )
             })?;
-
-        (0..size)
-            .map(|i| {
-                let offset = i * 4;
-                if offset + 4 <= digit_data.len() {
-                    u32::from_ne_bytes(digit_data[offset..offset + 4].try_into().unwrap_or([0; 4]))
-                } else {
-                    0
-                }
-            })
-            .collect()
+        accumulate(&extra, 0)?
     };
 
-    let mut value: i64 = 0;
-
-    // Reconstruct integer from base-2^30 digits: value = Σ(digit[i] * 2^(30*i)).
-    // Reject values that do not fit in i64 to avoid silent overflow.
-    for (i, &digit) in digits.iter().enumerate() {
-        let shift_amount = shift.checked_mul(i as u32).ok_or_else(|| {
-            Error::RuntimeError(format!(
-                "PyLong shift overflow for digit {} at 0x{:x}",
-                i,
-                address.as_usize()
-            ))
-        })?;
-        if shift_amount >= i64::BITS {
-            return Err(Error::RuntimeError(format!(
-                "PyLong too large for i64 ({} digits) at 0x{:x}",
-                size,
-                address.as_usize()
-            )));
-        }
-        let factor = i64::from(digit).checked_shl(shift_amount).ok_or_else(|| {
-            Error::RuntimeError(format!(
-                "PyLong digit shift overflow (digit {}, shift {}) at 0x{:x}",
-                i,
-                shift_amount,
-                address.as_usize()
-            ))
-        })?;
-        value = value.checked_add(factor).ok_or_else(|| {
-            Error::RuntimeError(format!(
-                "PyLong too large for i64 ({} digits) at 0x{:x}",
-                size,
-                address.as_usize()
-            ))
-        })?;
+    // Positive ints cap at 2^63 - 1 = i64::MAX; negative ints get one extra
+    // bit (i64::MIN = -2^63), so accept magnitudes up to 2^63 when negative.
+    let bound: u128 = if negative { 1u128 << 63 } else { (1u128 << 63) - 1 };
+    if value > bound {
+        return Err(too_large("exceeds i64 range"));
     }
-
-    if negative {
-        value = value.checked_neg().ok_or_else(|| {
-            Error::RuntimeError(format!(
-                "PyLong too small for i64 ({} digits) at 0x{:x}",
-                size,
-                address.as_usize()
-            ))
-        })?;
-    }
+    let value = if negative {
+        // value <= 2^63 here, so the cast to i128 cannot overflow; negate in i128
+        // to keep -2^63 representable (i64::checked_neg would reject i64::MIN).
+        -(value as i128) as i64
+    } else {
+        value as i64
+    };
 
     Ok(value)
 }
@@ -459,20 +431,19 @@ mod tests {
 
         let size = digits.len();
 
-        // Build lv_tag: bits 0-1 = sign, bits 3+ = size
-        let sign_bits: usize = if negative { 2 } else { 0 };
-        let lv_tag: usize = sign_bits | (size << 3);
+        let sign_bits: usize = if negative { PYLONG_SIGN_NEGATIVE } else { 0 };
+        let lv_tag: usize = sign_bits | (size << PYLONG_NON_SIZE_BITS);
 
-        // Create buffer for PyLongObject
-        let buf_size = obj_size.max(ob_digit_off + 4 * digits.len());
+        let buf_size = obj_size.max(ob_digit_off + PYLONG_DIGIT_BYTES * digits.len());
         let mut buffer = vec![0u8; buf_size];
 
         buffer[lv_tag_off..lv_tag_off + 8].copy_from_slice(&lv_tag.to_ne_bytes());
 
         for (i, &digit) in digits.iter().enumerate() {
-            let offset = ob_digit_off + i * 4;
-            if offset + 4 <= buffer.len() {
-                buffer[offset..offset + 4].copy_from_slice(&digit.to_ne_bytes());
+            let offset = ob_digit_off + i * PYLONG_DIGIT_BYTES;
+            if offset + PYLONG_DIGIT_BYTES <= buffer.len() {
+                buffer[offset..offset + PYLONG_DIGIT_BYTES]
+                    .copy_from_slice(&digit.to_ne_bytes());
             }
         }
 

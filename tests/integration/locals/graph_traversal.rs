@@ -152,3 +152,37 @@ fn assert_graph_container_rendering(
         "expected truncation marker in {local}"
     );
 }
+
+#[test]
+fn test_depth_limited_container_shows_truncation_not_empty_process() {
+    let script = r#"
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def first_func():
+    nested = {"a": {"b": {"c": {"d": "real_value"}}}}
+    second_func(nested)
+
+def second_func(the_argument):
+    sock.sendall(b"ready")
+    time.sleep(10_000)
+
+first_func()
+"#;
+    let threads = run_script_and_get_locals(script, true);
+    let frame_map = &threads[0];
+    let first = frame_map.get("first_func").expect("first_func missing");
+    let local = binding_value(first, "nested").expect("nested missing");
+
+    // A non-empty container at the depth limit must render the truncation marker,
+    // not the empty-container marker — `{"a": {"b": {"c": {}}}}` would be
+    // indistinguishable from an actually-empty inner dict.
+    assert!(
+        !local.contains("{}"),
+        "depth-limited non-empty dict leaked as empty: {local}"
+    );
+    assert!(
+        local.contains("..."),
+        "depth-limited dict should show truncation marker: {local}"
+    );
+}

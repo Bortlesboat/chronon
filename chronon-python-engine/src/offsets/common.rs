@@ -24,6 +24,26 @@ pub const PYLONG_BITS_IN_DIGIT: u32 = 30;
 #[cfg(target_pointer_width = "32")]
 pub const PYLONG_BITS_IN_DIGIT: u32 = 15;
 
+/// Width of a single PyLong `digit` in bytes: uint32_t on 64-bit builds,
+/// uint16_t on 32-bit builds — matches the cfg split of `PYLONG_BITS_IN_DIGIT`.
+#[cfg(target_pointer_width = "64")]
+pub const PYLONG_DIGIT_BYTES: usize = 4;
+#[cfg(target_pointer_width = "32")]
+pub const PYLONG_DIGIT_BYTES: usize = 2;
+
+// Fail to compile if a future edit nudges DIGIT_BYTES out of step with
+// BITS_IN_DIGIT — both come from CPython's `Include/cpython/longintrepr.h`
+// and must move together.
+const _: () = assert!(PYLONG_DIGIT_BYTES * 8 >= PYLONG_BITS_IN_DIGIT as usize);
+
+/// PyLong `lv_tag` layout (CPython 3.12+, `Include/cpython/longintrepr.h`):
+/// the low 2 bits are the sign nibble (`_PyLong_SIGN_*`: `ZERO=1`,
+/// `NEGATIVE=2`, else positive); the digit count lives in the bits above
+/// `_PyLong_NON_SIZE_BITS`.
+pub const PYLONG_SIGN_MASK: usize = 3;
+pub const PYLONG_SIGN_NEGATIVE: usize = 2;
+pub const PYLONG_NON_SIZE_BITS: u32 = 3;
+
 pub const PY_CODE_LOCATION_INFO_SHORT0: u8 = 0;
 pub const PY_CODE_LOCATION_INFO_ONE_LINE0: u8 = 10;
 pub const PY_CODE_LOCATION_INFO_ONE_LINE1: u8 = 11;

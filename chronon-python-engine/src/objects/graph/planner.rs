@@ -187,20 +187,27 @@ impl GraphPlanner {
 
     fn enqueue_container_child(
         &self,
-        graph: &PlannedGraph,
+        graph: &mut PlannedGraph,
         frontier: &mut Frontier,
         child_id: NodeId,
         depth: usize,
     ) {
-        if depth >= self.quota.max_depth {
-            return;
-        }
-        let Some(child_node) = graph.nodes.get(&child_id) else {
+        let Some(node) = graph.nodes.get(&child_id) else {
             return;
         };
-        if child_node.summary.kind.is_container() && !child_node.expanded {
-            frontier.enqueue(child_id, depth);
+        if !node.summary.kind.is_container() || node.expanded {
+            return;
         }
+        let child_count_hint = node.summary.child_count_hint;
+        if depth >= self.quota.max_depth {
+            // Container reached the depth limit. Mark it truncated unless we know
+            // it is empty, so the formatter shows "..." instead of an empty marker.
+            if child_count_hint != Some(0) {
+                self.mark_truncated(graph, child_id);
+            }
+            return;
+        }
+        frontier.enqueue(child_id, depth);
     }
 
     fn should_expand_node(&self, graph: &PlannedGraph, node_id: NodeId, depth: usize) -> bool {

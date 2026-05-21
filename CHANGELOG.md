@@ -10,6 +10,17 @@ This file records the changes in each release.
 
 ### Fixed
 
+- **Integers above `2**60` rendered as `0` in `chronon dump`.** The
+  PyLong reader only fetched the first inline digit; multi-digit
+  longs now read the full flexible array.
+- **Floats dropped the trailing `.0` and shouted `NaN`.** Output now
+  follows Python's `repr()` (`1.0`, lowercase `nan`, `inf`).
+- **Non-empty containers at the dump depth limit rendered as `{}`,**
+  indistinguishable from an actually-empty dict. They now show the
+  `...` truncation marker.
+- **String locals could smuggle ANSI escapes, BEL, and NUL into the
+  terminal.** Strings now hex-escape control bytes, matching how
+  `bytes` already rendered.
 - **`RUST_LOG=debug` output silently discarded on `chronon dump`.**
   The tracing subscriber was writing to stdout, which the dump command
   wraps in a buffered writer. Because `fatal_with` exits via
