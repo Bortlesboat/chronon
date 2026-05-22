@@ -141,10 +141,9 @@ fn decode_ucs1(bytes: Vec<u8>, ascii: bool) -> String {
     if ascii {
         String::from_utf8_lossy(&bytes).to_string()
     } else {
-        bytes
-            .into_iter()
-            .map(|b| char::from_u32(b as u32).unwrap_or('\u{FFFD}'))
-            .collect()
+        // Latin-1: every byte 0x00..=0xFF maps to the same-numbered codepoint,
+        // so `char::from(b)` is total — no fallible decode needed.
+        bytes.into_iter().map(char::from).collect()
     }
 }
 
@@ -157,7 +156,9 @@ fn decode_ucs2(raw: Vec<u8>, len: usize) -> String {
 }
 
 fn decode_ucs4(raw: Vec<u8>, len: usize) -> String {
-    let mut out = String::with_capacity(len);
+    // `len` is the codepoint count; UTF-8 needs up to 4 bytes per codepoint,
+    // so size the buffer for the worst case to skip mid-decode reallocations.
+    let mut out = String::with_capacity(len.saturating_mul(4));
     for chunk in raw.chunks_exact(4) {
         let cp = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));

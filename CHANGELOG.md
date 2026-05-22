@@ -21,6 +21,11 @@ This file records the changes in each release.
 - **String locals could smuggle ANSI escapes, BEL, and NUL into the
   terminal.** Strings now hex-escape control bytes, matching how
   `bytes` already rendered.
+- **String locals still smuggled non-ASCII evil codepoints into the
+  terminal** — C1 controls (U+009B = 8-bit CSI), BiDi overrides
+  (Trojan source), line/paragraph separators, zero-width chars, and
+  BOM all rendered raw. Now escaped as `\xNN` / `\uNNNN` /
+  `\UNNNNNNNN`, matching `repr()` in the profiled Python.
 - **`RUST_LOG=debug` output silently discarded on `chronon dump`.**
   The tracing subscriber was writing to stdout, which the dump command
   wraps in a buffered writer. Because `fatal_with` exits via

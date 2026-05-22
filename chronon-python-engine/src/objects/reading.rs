@@ -176,7 +176,11 @@ pub fn read_py_long<P: ProcessMemory>(
 
     // Positive ints cap at 2^63 - 1 = i64::MAX; negative ints get one extra
     // bit (i64::MIN = -2^63), so accept magnitudes up to 2^63 when negative.
-    let bound: u128 = if negative { 1u128 << 63 } else { (1u128 << 63) - 1 };
+    let bound: u128 = if negative {
+        1u128 << 63
+    } else {
+        (1u128 << 63) - 1
+    };
     if value > bound {
         return Err(too_large("exceeds i64 range"));
     }
@@ -442,8 +446,7 @@ mod tests {
         for (i, &digit) in digits.iter().enumerate() {
             let offset = ob_digit_off + i * PYLONG_DIGIT_BYTES;
             if offset + PYLONG_DIGIT_BYTES <= buffer.len() {
-                buffer[offset..offset + PYLONG_DIGIT_BYTES]
-                    .copy_from_slice(&digit.to_ne_bytes());
+                buffer[offset..offset + PYLONG_DIGIT_BYTES].copy_from_slice(&digit.to_ne_bytes());
             }
         }
 
