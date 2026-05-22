@@ -8,6 +8,25 @@ This file records the changes in each release.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-05-21
+
+### Added
+
+- **Follow Python forked from non-Python wrappers.** Shell scripts that
+  background Python with `python & wait` instead of `exec python` used
+  to leave `chronon run` staring at `/bin/sh` and giving up with "not
+  a Python interpreter." The startup probe now scans the wrapper's
+  direct children every 10 ms and promotes the lone Python child as
+  the real target. Wrappers that fork more than one Python child are
+  rejected loudly with a pointer to `chronon run --pid`, since picking
+  one heuristically would be silently wrong half the time. Shutdown
+  handles the three ways the wrapper might leave: still waiting on the
+  child, already exited and orphaned Python to init, or dying with the
+  child.
+- **`--source-context N`** on `chronon dump`, showing up to 10 numbered
+  source lines around each frame's active line, with `>` on the
+  executing line and the targeted column span underlined.
+
 ### Changed
 
 - **CLI duration flags now accept time units.** `--duration`,
@@ -18,9 +37,32 @@ This file records the changes in each release.
   wants milliseconds. Bare numbers keep their old meaning (`-d 30` is
   seconds, `--poll-interval 500` is milliseconds), so existing
   invocations don't need to change.
+- **`--rate` accepts decimals.** `chronon run -r 12.3k` now lands
+  between 10k and 100k Hz without making you do the arithmetic. The
+  parser still rejects `inf`/`nan`/`1e9` so f64's looser grammar
+  doesn't slip through, and the final value is floored to whole Hz.
+- **`chronon dump` output rework.** The tree connectors are gone —
+  frames are separated by blank lines with an explicit `Frame N`
+  header. The `→` between function and file is now `@`, and the
+  `:9-21` column range no longer dominates the location. `--opcodes`
+  is opt-in (was always on) and the marker is now `opcode:CALL`
+  instead of bare `CALL`. Locals are token-colored (strings green,
+  numbers yellow, `None`/`True`/`False` magenta, dict keys cyan,
+  brackets blue, `<Type at 0x...>` italic-dim) and short argument
+  lists collapse to one line.
 
 ### Fixed
 
+- **`chronon run` reported exit 0 for crashed children.** The wrapper
+  was confidently claiming success while the profiled process died.
+  CI pipelines now get the real exit status: natural exits propagate
+  the child's code, signals map to 128+signum per shell convention,
+  and force-killed children stay silent because that mess is ours.
+- **Unwritable output paths failed after 30 seconds of profiling**
+  instead of up front. The writability check now runs before the
+  sampling loop, so a typo in `-o` fails immediately with a clear
+  diagnostic. Subprocess-spool mode is exempt since the collector
+  writes to a derived path.
 - **Integers above `2**60` rendered as `0` in `chronon dump`.** The
   PyLong reader only fetched the first inline digit; multi-digit
   longs now read the full flexible array.
@@ -41,13 +83,53 @@ This file records the changes in each release.
   The tracing subscriber was writing to stdout, which the dump command
   wraps in a buffered writer. Because `fatal_with` exits via
   `process::exit`, the buffer's `Drop` never ran and all log output was
-  lost. Logs now go to stderr.
-
+  lost. Logs now go to stderr. Both the run and dump paths gained
+  real debug coverage at the same time: rate-limited per-kind errors,
+  a 1 Hz sampling heartbeat, attach-sequence stage logs, and a one-shot
+  `/proc` + ELF diagnostic snapshot on probe timeouts.
+- **`chronon dump -p <pid>` against a process you don't own reported
+  "not running Python — retry with --native"** when the real problem
+  was `EACCES`. The Python check now surfaces permission errors
+  through the existing target-pid diagnostic, which already knew to
+  suggest `sudo`.
 - **Attach to processes with duplicate libpython mappings** (`ctypes`
   dlopen, or application code mmap'ing the file directly). The runtime
   search now validates each candidate against the `b"xdebugpy"` cookie
   and skips uninitialised duplicates instead of latching onto the first
   filename match. Mirrors CPython gh-144563.
+- **Python 3.15 debug-offset wire layout** updated to match current
+  CPython 3.15 (and 3.16, which reuses it). The debug-offset table is
+  parsed before any frame walking, so a mismatch there poisons every
+  later remote read; tuple, unicode, and gc offsets were all decoding
+  from the wrong bytes.
+
+### Performance
+
+- **Vectored remote reads on the live-process Python hot path.** A
+  warm sample needs the same small set of remote data — interpreter
+  state, the first `PyThreadState`, and the likely current
+  `_PyInterpreterFrame` — and used to issue a separate
+  `process_vm_readv` for each. The sampler now predicts those ranges
+  from the previous sample and reads them in a single vectored call,
+  falling back to individual reads on stale predictions or short
+  reads. The typed thread-state and interpreter-state readers also
+  only request the bytes Chronon actually consumes.
+- **Lazy ELF parsing on module load.** Module discovery was reading
+  `.symtab`, `.dynsym`, and every relocation section just to get
+  program and section headers, which on a cold page cache meant
+  paging in tens of MB of symbol tables across CPython's ~40 native
+  extensions. Switching to `Elf::lazy_parse` cuts per-library I/O
+  from several MB to a few KB.
+- **Partial Python frame-cache hits reuse the cached tail.** A
+  partial hit used to clone the cached caller frames into a fresh
+  `Vec` for every sample. Python-only stacks are now backed directly
+  by the `FrameList`, so cached tails stay shared through their
+  existing `Rc` whether the hit is full or partial.
+- **Skip redundant `last_profiled_frame` writes.** When the cache
+  marker on the target thread already matches the current frame
+  address, the per-sample `process_vm_writev` is now skipped. Pure
+  optimization — cache semantics, frame parsing, and fallback
+  behavior are unchanged.
 
 ## [0.4.0] - 2026-05-06
 
@@ -195,6 +277,7 @@ First stable release.
 
 Initial release.
 
+[0.5.0]: https://github.com/hudson-trading/chronon/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hudson-trading/chronon/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/hudson-trading/chronon/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/hudson-trading/chronon/compare/v0.2.1...v0.3.0
