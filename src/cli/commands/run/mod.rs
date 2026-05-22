@@ -22,8 +22,8 @@ mod session;
 mod spawn;
 mod startup;
 
+pub(crate) use config::parse_rate_arg;
 pub use config::{BundleConfig, RunConfig, RunOptions};
-pub use startup::DEFAULT_STARTUP_TIMEOUT_MS;
 
 /// Entry point for the `run` subcommand.
 ///
@@ -85,18 +85,7 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
         check_output_writable(&config.output);
     }
 
-    let target_rate = match config::parse_rate(&config.rate_str) {
-        Ok(rate) => rate,
-        Err(err) => {
-            fatal_with(
-                CliDiagnostic::error("Chronon couldn't parse the requested sample rate.")
-                    .cause(err)
-                    .fix("Use values like `100`, `1000`, `10k`, `12.3k`, `100khz`, or `max`."),
-            );
-        }
-    };
-
-    config::warn_high_overhead_config(target_rate, &config.opts);
+    config::warn_high_overhead_config(config.rate, &config.opts);
 
     if pid.is_none() && command.is_empty() {
         fatal_with(
@@ -128,10 +117,10 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
 
     match pid {
         Some(target_pid) => {
-            attach::run_attach(target_pid, target_rate, running, config);
+            attach::run_attach(target_pid, config.rate, running, config);
             ExitCode::SUCCESS
         }
-        None => spawn::run_spawn(command, target_rate, running, config),
+        None => spawn::run_spawn(command, config.rate, running, config),
     }
 }
 

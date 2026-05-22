@@ -8,6 +8,17 @@ This file records the changes in each release.
 
 ## [Unreleased]
 
+### Changed
+
+- **CLI duration flags now accept time units.** `--duration`,
+  `--poll-interval`, `--startup-timeout`, and `benchmark --duration`
+  understand suffixes like `ms`, `s`, `m`, `h` (plus `us`/`ns` for the
+  curious), so `chronon run -d 1.5m --poll-interval 250ms ...` does the
+  obvious thing instead of guessing which flag wants seconds and which
+  wants milliseconds. Bare numbers keep their old meaning (`-d 30` is
+  seconds, `--poll-interval 500` is milliseconds), so existing
+  invocations don't need to change.
+
 ### Fixed
 
 - **Integers above `2**60` rendered as `0` in `chronon dump`.** The

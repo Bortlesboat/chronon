@@ -2221,7 +2221,7 @@ profiled_sleep()
         } else {
             assert_stderr_contains(
                 &output,
-                "Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 1500 ms)",
+                "Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 1.5s)",
                 "stderr should describe subprocess tracking mode",
             );
             assert_stderr_contains(

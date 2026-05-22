@@ -21,9 +21,6 @@ use super::discovery::classify_process_executable;
 use super::error::StartupError;
 use super::RunOptions;
 
-/// Default startup probe timeout in milliseconds.
-pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 500;
-
 const FIX_RETRY_PYTHON_OR_NATIVE: &str = "Retry with a Python process that stays alive long enough to sample, or use `--mode wall` / `--mode cpu` with `--native` for non-Python targets.";
 const FIX_USE_NATIVE_MODE: &str =
     "Use `--mode wall` or `--mode cpu` with `--native`, or point Chronon at a Python process.";

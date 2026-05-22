@@ -122,7 +122,7 @@ fn run_body(args: &RunArgs) -> String {
     };
     let native = args.capture.base.native || args.capture.python.native_only;
     let mut body = format!(
-        "target={target} duration={} rate={} mode={} format={} native={} subprocesses={}",
+        "target={target} duration={:?} rate={} mode={} format={} native={} subprocesses={}",
         args.duration,
         args.rate,
         args.mode.name(),

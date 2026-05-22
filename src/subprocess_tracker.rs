@@ -24,8 +24,8 @@ use chronon::children::{self, ChildProcessMonitor};
 
 const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CHILD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-const PYTHON_GRACE_WINDOW_MULTIPLIER: u64 = 3;
-const PYTHON_GRACE_WINDOW_FLOOR_MS: u64 = 1_500;
+const PYTHON_GRACE_WINDOW_MULTIPLIER: u32 = 3;
+const PYTHON_GRACE_WINDOW_FLOOR: Duration = Duration::from_millis(1_500);
 
 pub(crate) const SUBPROCESS_EXIT_TARGET_GONE: i32 = 40;
 pub(crate) const SUBPROCESS_EXIT_ATTACH_FAILED: i32 = 42;
@@ -142,10 +142,10 @@ impl PendingPythonSubprocesses {
     }
 }
 
-pub(crate) fn python_readiness_grace_window_ms(startup_timeout_ms: u64) -> u64 {
-    startup_timeout_ms
+pub(crate) fn python_readiness_grace_window(startup_timeout: Duration) -> Duration {
+    startup_timeout
         .saturating_mul(PYTHON_GRACE_WINDOW_MULTIPLIER)
-        .max(PYTHON_GRACE_WINDOW_FLOOR_MS)
+        .max(PYTHON_GRACE_WINDOW_FLOOR)
 }
 
 /// Configuration for subprocess tracking, mirroring the parent's CLI flags.
@@ -154,8 +154,8 @@ pub struct SubprocessConfig {
     pub output: String,
     /// Output format for child profiles.
     pub format: OutputFormat,
-    /// Sample rate string (e.g., `0`, `10k`).
-    pub rate: String,
+    /// Target sample rate in Hz (0 = max speed).
+    pub rate: u64,
     /// Shared capture options copied from the parent profiling session.
     pub capture: CaptureOptions,
     /// Compress binary output with zstd (`--format binary` only).
@@ -166,10 +166,10 @@ pub struct SubprocessConfig {
     pub quiet: bool,
     /// Show full file paths instead of basenames in output.
     pub full_filenames: bool,
-    /// Polling interval for subprocess discovery in milliseconds.
-    pub poll_interval_ms: u64,
-    /// Startup attach/probe timeout in milliseconds.
-    pub startup_timeout_ms: u64,
+    /// Polling interval for subprocess discovery.
+    pub poll_interval: Duration,
+    /// Startup attach/probe timeout.
+    pub startup_timeout: Duration,
     /// Optional bundle directory for merged binary subprocess spools.
     pub bundle_dir: Option<std::path::PathBuf>,
 }
@@ -204,10 +204,10 @@ pub(crate) fn subprocess_tracking_enabled_message(config: &SubprocessConfig) -> 
         )
     } else {
         format!(
-            "Subprocess tracking enabled ({}; --mode {}; Python children only; grace {} ms)",
+            "Subprocess tracking enabled ({}; --mode {}; Python children only; grace {:?})",
             subprocess_tracker_mode_label(config.capture),
             mode_name,
-            python_readiness_grace_window_ms(config.startup_timeout_ms)
+            python_readiness_grace_window(config.startup_timeout)
         )
     }
 }
@@ -401,12 +401,16 @@ fn build_profiler_command(
         .arg("--format")
         .arg(child_format.cli_name())
         .arg("--rate")
-        .arg(&config.rate)
+        .arg(config.rate.to_string())
         .arg("--subprocesses")
         .arg("--poll-interval")
-        .arg(config.poll_interval_ms.to_string())
+        .arg(crate::cli::duration::format_for_round_trip(
+            config.poll_interval,
+        ))
         .arg("--startup-timeout")
-        .arg(config.startup_timeout_ms.to_string());
+        .arg(crate::cli::duration::format_for_round_trip(
+            config.startup_timeout,
+        ));
 
     child_capture.append_run_flags(&mut cmd);
 
@@ -497,9 +501,8 @@ pub fn spawn_tracker(
     shutdown_rx: Receiver<()>,
     config: SubprocessConfig,
 ) -> std::io::Result<JoinHandle<TrackerRun>> {
-    let poll_interval = Duration::from_millis(config.poll_interval_ms);
-    let subprocess_startup_timeout =
-        Duration::from_millis(python_readiness_grace_window_ms(config.startup_timeout_ms));
+    let poll_interval = config.poll_interval;
+    let subprocess_startup_timeout = python_readiness_grace_window(config.startup_timeout);
     let mut monitor = ChildProcessMonitor::new(root_pid, poll_interval);
 
     std::thread::Builder::new()
@@ -753,14 +756,14 @@ mod tests {
         SubprocessConfig {
             output: format.default_filename().to_string(),
             format,
-            rate: "150".to_string(),
+            rate: 150,
             capture: CaptureOptions::default(),
             binary_compression: false,
             gecko_skip_idle: false,
             quiet: false,
             full_filenames: false,
-            poll_interval_ms: 100,
-            startup_timeout_ms: 500,
+            poll_interval: Duration::from_millis(100),
+            startup_timeout: Duration::from_millis(500),
             bundle_dir: None,
         }
     }
@@ -861,11 +864,17 @@ mod tests {
     #[test]
     fn python_readiness_grace_window_respects_floor() {
         assert_eq!(
-            python_readiness_grace_window_ms(500),
-            PYTHON_GRACE_WINDOW_FLOOR_MS
+            python_readiness_grace_window(Duration::from_millis(500)),
+            PYTHON_GRACE_WINDOW_FLOOR
         );
-        assert_eq!(python_readiness_grace_window_ms(1_000), 3_000);
-        assert_eq!(python_readiness_grace_window_ms(2_500), 7_500);
+        assert_eq!(
+            python_readiness_grace_window(Duration::from_millis(1_000)),
+            Duration::from_millis(3_000)
+        );
+        assert_eq!(
+            python_readiness_grace_window(Duration::from_millis(2_500)),
+            Duration::from_millis(7_500)
+        );
     }
 
     #[test]
@@ -874,14 +883,14 @@ mod tests {
 
         assert_eq!(
             subprocess_tracking_enabled_message(&config),
-            "Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 1500 ms)"
+            "Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 1.5s)"
         );
     }
 
     #[test]
     fn tracking_enabled_message_describes_native_only_mode() {
         let mut config = subprocess_config(OutputFormat::Binary);
-        config.rate = "1k".to_string();
+        config.rate = 1_000;
         config.capture.native_only = true;
         config.binary_compression = true;
 

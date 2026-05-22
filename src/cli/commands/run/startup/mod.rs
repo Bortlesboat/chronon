@@ -21,8 +21,6 @@ use super::RunOptions;
 use crate::cli::output::CliDiagnostic;
 use crate::cli::unwinder::AnyUnwinder;
 
-pub use types::DEFAULT_STARTUP_TIMEOUT_MS;
-
 pub(super) use discovery::{attached_pid_executable, is_benign_child_cleanup_error};
 pub(super) use error::StartupError;
 pub(super) use types::{ForkedChildPolicy, StartupProbeContext, StartupTarget};

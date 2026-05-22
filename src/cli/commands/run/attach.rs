@@ -66,7 +66,7 @@ fn short_subprocess_attach_reason(pid: i32, err: &chronon::Error) -> String {
 
 fn short_subprocess_startup_reason(
     error: &startup::StartupError,
-    startup_timeout_ms: u64,
+    startup_timeout: Duration,
 ) -> (i32, String) {
     match error {
         startup::StartupError::ProcessGone(_) => (
@@ -75,7 +75,7 @@ fn short_subprocess_startup_reason(
         ),
         startup::StartupError::TimedOut { .. } => (
             SUBPROCESS_EXIT_ATTACH_FAILED,
-            format!("attach failed: startup timed out after {startup_timeout_ms} ms"),
+            format!("attach failed: startup timed out after {startup_timeout:?}"),
         ),
         startup::StartupError::Operation { step, detail } => (
             SUBPROCESS_EXIT_ATTACH_FAILED,
@@ -104,7 +104,7 @@ fn short_subprocess_startup_reason(
             )
         }
         startup::StartupError::Cleanup { startup, .. } => {
-            short_subprocess_startup_reason(startup, startup_timeout_ms)
+            short_subprocess_startup_reason(startup, startup_timeout)
         }
     }
 }
@@ -211,7 +211,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
         false,
         &config.opts,
         unwinder_config,
-        Duration::from_millis(config.startup_timeout_ms),
+        config.startup_timeout,
         startup::ForkedChildPolicy::Ignore,
     );
 
@@ -219,8 +219,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
         match startup::run_attached_pid_startup_raw(pid, startup_context) {
             Ok(unwinder) => unwinder,
             Err(err) => {
-                let (code, message) =
-                    short_subprocess_startup_reason(&err, config.startup_timeout_ms);
+                let (code, message) = short_subprocess_startup_reason(&err, config.startup_timeout);
                 exit_internal_subprocess(pid, config.opts.capture, code, message);
             }
         }

@@ -64,7 +64,7 @@ impl<'a> ProfilingSession<'a> {
 }
 
 /// Print a one-line banner showing the profiling duration and sample rate.
-pub(super) fn print_profiling_banner(duration: u64, target_rate: u64) {
+pub(super) fn print_profiling_banner(duration: Duration, target_rate: u64) {
     if internal_subprocess_profiler_active() {
         return;
     }
@@ -75,11 +75,11 @@ pub(super) fn print_profiling_banner(duration: u64, target_rate: u64) {
         " at max speed".to_string()
     };
 
-    if duration > 0 {
+    if !duration.is_zero() {
         write_status_line(format_args!(
-            "{} Profiling for {} seconds{} (Ctrl-C to stop early)...",
+            "{} Profiling for {}{} (Ctrl-C to stop early)...",
             symbols::BULLET.blue(),
-            duration.to_string().yellow().bold(),
+            format!("{duration:?}").yellow().bold(),
             rate_msg.cyan()
         ));
     } else {
@@ -206,11 +206,7 @@ pub(super) fn run_profiling_loop(
 
     write_process_bundle_metadata_if_needed(session, &collector_output)?;
 
-    let end_duration = if session.config.duration > 0 {
-        Some(Duration::from_secs(session.config.duration))
-    } else {
-        None
-    };
+    let end_duration = (!session.config.duration.is_zero()).then_some(session.config.duration);
 
     let timing = SampleTiming {
         start_time,

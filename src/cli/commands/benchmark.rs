@@ -31,7 +31,7 @@ pub struct BenchmarkOptions {
 
 pub fn run(
     pid: i32,
-    duration: u64,
+    duration: Duration,
     threads: ThreadMode,
     opts: &BenchmarkOptions,
 ) -> io::Result<()> {
@@ -41,7 +41,7 @@ pub fn run(
 fn run_inner(
     out: &mut impl Write,
     pid: i32,
-    duration: u64,
+    duration: Duration,
     threads: ThreadMode,
     opts: &BenchmarkOptions,
 ) -> io::Result<()> {
@@ -52,9 +52,9 @@ fn run_inner(
     writeln!(out, "{} {}", "Target PID:".cyan(), format!("{pid}").bold())?;
     writeln!(
         out,
-        "{} {} seconds",
+        "{} {}",
         "Duration:".cyan(),
-        format!("{duration}").yellow()
+        format!("{duration:?}").yellow()
     )?;
     writeln!(
         out,
@@ -135,7 +135,7 @@ fn run_inner(
 fn run_benchmark(
     out: &mut impl Write,
     unwinder: &mut InitializedAnyUnwinder,
-    duration_seconds: u64,
+    duration: Duration,
     show_stats: bool,
 ) -> io::Result<BenchmarkResults> {
     let mut sample_count: u64 = 0;
@@ -144,17 +144,16 @@ fn run_benchmark(
     let mut total_attempts: u64 = 0;
 
     let start_time = Instant::now();
-    let end_duration = Duration::from_secs(duration_seconds);
 
     writeln!(
         out,
         "{}",
-        format!("Benchmarking sampling speed for {duration_seconds} seconds...")
+        format!("Benchmarking sampling speed for {duration:?}...")
             .cyan()
             .bold()
     )?;
 
-    while start_time.elapsed() < end_duration {
+    while start_time.elapsed() < duration {
         total_attempts += 1;
         let work_start = Instant::now();
 

@@ -110,14 +110,14 @@ pub(super) fn start_subprocess_tracker(
     let sub_config = subprocess_tracker::SubprocessConfig {
         output: config.output.clone(),
         format: config.format,
-        rate: config.rate_str.clone(),
+        rate: config.rate,
         capture: config.opts.capture,
         binary_compression: config.opts.binary_compression,
         gecko_skip_idle: config.opts.gecko_skip_idle,
         quiet: config.quiet,
         full_filenames: config.opts.full_filenames,
-        poll_interval_ms: config.poll_interval_ms,
-        startup_timeout_ms: config.startup_timeout_ms,
+        poll_interval: config.poll_interval,
+        startup_timeout: config.startup_timeout,
         bundle_dir: config
             .bundle
             .as_ref()

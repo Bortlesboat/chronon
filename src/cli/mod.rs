@@ -7,6 +7,7 @@ mod args;
 pub mod collector_factory;
 pub mod commands;
 mod config;
+pub(crate) mod duration;
 mod enums;
 pub mod formatter;
 pub(crate) mod merge_bundle;

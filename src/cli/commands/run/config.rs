@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use chronon_process::startup::ExecutableKind;
 
+use crate::cli::duration::{parse_plain_decimal, split_suffix, NANOS_PER_SECOND};
 use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
 use crate::cli::{CaptureOptions, OutputFormat, StartupMethod};
 
@@ -121,10 +122,10 @@ pub struct RunConfig {
     pub output: String,
     /// Output format (flamegraph, binary, gecko, speedscope, chrometrace, etc.).
     pub format: OutputFormat,
-    /// Maximum profiling duration in seconds (0 = unlimited).
-    pub duration: u64,
-    /// Sample rate as provided on the CLI (e.g. `"10k"`, `"1m"`, `"100"`).
-    pub rate_str: String,
+    /// Maximum profiling duration (zero means until exit or Ctrl-C).
+    pub duration: Duration,
+    /// Target sample rate in Hz (0 = max speed).
+    pub rate: u64,
     /// Control channel spec (e.g. "fifo:/tmp/chronon-ctl").
     pub control: Option<String>,
     /// Show unwinder and failed-sample statistics after profiling.
@@ -133,21 +134,18 @@ pub struct RunConfig {
     pub quiet: bool,
     /// Track subprocesses recursively.
     pub subprocesses: bool,
-    /// Subprocess discovery polling interval in milliseconds.
-    pub poll_interval_ms: u64,
+    /// Subprocess discovery polling interval.
+    pub poll_interval: Duration,
     /// Runtime profiling options (mode, native, blocking, etc.).
     pub opts: RunOptions,
-    /// Maximum time (in milliseconds) for the startup attach/probe sequence.
-    pub startup_timeout_ms: u64,
+    /// Maximum time for the startup attach/probe sequence.
+    pub startup_timeout: Duration,
     /// Bundle participation: present for root `--merge` runs and child subprocess
     /// profilers, absent for plain runs.
     pub bundle: Option<BundleConfig>,
     /// User-selected startup-probe technique; resolved into [`SpawnStartup`].
     pub startup_method: StartupMethod,
 }
-
-/// Nanoseconds per second for rate calculations.
-const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 /// Threshold above which we warn about overhead (100 kHz)
 const HIGH_RATE_THRESHOLD: u64 = 100_000;
@@ -302,43 +300,22 @@ impl FromStr for SampleRate {
     type Err = String;
 
     fn from_str(rate_str: &str) -> Result<Self, Self::Err> {
-        let rate_str = rate_str.trim().to_lowercase();
-        if rate_str == "0" || rate_str == "max" || rate_str.is_empty() {
+        let trimmed = rate_str.trim();
+        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("max") {
             return Ok(Self(0));
         }
 
-        let (num_part, multiplier) = if rate_str.ends_with("khz") {
-            (&rate_str[..rate_str.len() - 3], 1000u64)
-        } else if rate_str.ends_with("hz") {
-            (&rate_str[..rate_str.len() - 2], 1u64)
-        } else if rate_str.ends_with('k') {
-            (&rate_str[..rate_str.len() - 1], 1000u64)
-        } else if rate_str.ends_with('m') {
-            (&rate_str[..rate_str.len() - 1], 1_000_000u64)
-        } else {
-            (rate_str.as_str(), 1u64)
-        };
+        // Longest suffix first — `khz` must beat `hz` and `k`.
+        const SUFFIXES: &[(&[u8], u64)] = &[
+            (b"khz", 1_000),
+            (b"hz", 1),
+            (b"k", 1_000),
+            (b"m", 1_000_000),
+        ];
+        let invalid = || format!("Invalid sample rate: '{rate_str}'");
+        let (num_part, multiplier) = split_suffix(trimmed, SUFFIXES).unwrap_or((trimmed, 1u64));
 
-        if num_part.is_empty() {
-            return Err(format!("Invalid sample rate: '{rate_str}'"));
-        }
-
-        // Reject anything that isn't a plain decimal number — f64 parsing
-        // would otherwise accept `inf`, `nan`, and hex floats.
-        if !num_part
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'.')
-        {
-            return Err(format!("Invalid sample rate: '{rate_str}'"));
-        }
-
-        let value = num_part
-            .parse::<f64>()
-            .map_err(|_| format!("Invalid sample rate: '{rate_str}'"))?;
-        if !value.is_finite() || value < 0.0 {
-            return Err(format!("Invalid sample rate: '{rate_str}'"));
-        }
-
+        let value = parse_plain_decimal(num_part).ok_or_else(invalid)?;
         let scaled = value * multiplier as f64;
         if scaled > u64::MAX as f64 {
             return Err(format!("Sample rate too large: '{rate_str}'"));
@@ -347,9 +324,13 @@ impl FromStr for SampleRate {
     }
 }
 
-/// Parse rate string like "100", "1k", "10k", "100k", "1m"
-pub(super) fn parse_rate(rate_str: &str) -> Result<u64, String> {
-    SampleRate::from_str(rate_str).map(SampleRate::hz)
+/// clap `value_parser`: parse a sample-rate string, appending a fix hint on
+/// failure so users get the same guidance the old hand-written `CliDiagnostic`
+/// provided.
+pub(crate) fn parse_rate_arg(rate_str: &str) -> Result<u64, String> {
+    SampleRate::from_str(rate_str)
+        .map(SampleRate::hz)
+        .map_err(|err| format!("{err} (try `100`, `1000`, `10k`, `12.3k`, `100khz`, or `max`)"))
 }
 
 /// Calculate the sample interval from the target rate.
@@ -374,7 +355,7 @@ pub(super) fn format_rate(rate: u64) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{high_overhead_warning, parse_rate, RunOptions};
+    use super::{high_overhead_warning, parse_rate_arg, RunOptions};
 
     fn run_options() -> RunOptions {
         RunOptions::default()
@@ -382,33 +363,40 @@ mod tests {
 
     #[test]
     fn parse_rate_khz_suffix_works() {
-        assert_eq!(parse_rate("10khz"), Ok(10_000));
-        assert_eq!(parse_rate("1kHz"), Ok(1_000));
+        assert_eq!(parse_rate_arg("10khz"), Ok(10_000));
+        assert_eq!(parse_rate_arg("1kHz"), Ok(1_000));
     }
 
     #[test]
     fn parse_rate_hz_suffix_works() {
-        assert_eq!(parse_rate("100hz"), Ok(100));
+        assert_eq!(parse_rate_arg("100hz"), Ok(100));
     }
 
     #[test]
     fn parse_rate_invalid_input_errors() {
-        assert!(parse_rate("1O0").is_err());
-        assert!(parse_rate("khz").is_err());
-        assert!(parse_rate("inf").is_err());
-        assert!(parse_rate("nankhz").is_err());
-        assert!(parse_rate("-5").is_err());
-        assert!(parse_rate("1e3").is_err());
+        assert!(parse_rate_arg("1O0").is_err());
+        assert!(parse_rate_arg("khz").is_err());
+        assert!(parse_rate_arg("inf").is_err());
+        assert!(parse_rate_arg("nankhz").is_err());
+        assert!(parse_rate_arg("-5").is_err());
+        assert!(parse_rate_arg("1e3").is_err());
     }
 
     #[test]
     fn parse_rate_accepts_fractional_values() {
-        assert_eq!(parse_rate("12.3k"), Ok(12_300));
-        assert_eq!(parse_rate("12.3khz"), Ok(12_300));
-        assert_eq!(parse_rate("1.5m"), Ok(1_500_000));
-        assert_eq!(parse_rate("0.5khz"), Ok(500));
-        assert_eq!(parse_rate("100.0"), Ok(100));
-        assert_eq!(parse_rate("100.7hz"), Ok(100));
+        assert_eq!(parse_rate_arg("12.3k"), Ok(12_300));
+        assert_eq!(parse_rate_arg("12.3khz"), Ok(12_300));
+        assert_eq!(parse_rate_arg("1.5m"), Ok(1_500_000));
+        assert_eq!(parse_rate_arg("0.5khz"), Ok(500));
+        assert_eq!(parse_rate_arg("100.0"), Ok(100));
+        assert_eq!(parse_rate_arg("100.7hz"), Ok(100));
+    }
+
+    #[test]
+    fn parse_rate_arg_error_includes_fix_hint() {
+        let err = parse_rate_arg("bogus").unwrap_err();
+        assert!(err.contains("Invalid sample rate"), "got: {err}");
+        assert!(err.contains("100khz"), "got: {err}");
     }
 
     #[test]

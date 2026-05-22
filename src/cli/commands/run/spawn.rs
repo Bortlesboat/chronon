@@ -229,7 +229,6 @@ fn bootstrap_spawn_target(
             fatal_with(native_feature_required_diagnostic());
         }
     } else {
-        let startup_timeout = Duration::from_millis(config.startup_timeout_ms);
         let forked_child_policy = ForkedChildPolicy::for_launch_kind(request.launch_kind);
         let startup_context = startup::StartupProbeContext::new(
             &request.executable,
@@ -237,7 +236,7 @@ fn bootstrap_spawn_target(
             request.direct_binary_launch,
             &config.opts,
             unwinder_config,
-            startup_timeout,
+            config.startup_timeout,
             forked_child_policy,
         );
         let startup_result = if matches!(request.startup, SpawnStartup::TraceExec) {

@@ -3,9 +3,6 @@
 use std::path::Path;
 use std::time::Duration;
 
-/// Default polling interval for subprocess discovery (milliseconds).
-pub const DEFAULT_POLL_INTERVAL_MS: u64 = 500;
-
 /// Maximum number of child profilers to track simultaneously.
 pub const MAX_CHILD_PROFILERS: usize = 100;
 

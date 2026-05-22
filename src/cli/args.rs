@@ -2,11 +2,13 @@
 //! groups they reuse.
 
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
 use clap::{Args, ValueHint};
 
 use super::commands;
 use super::config::CaptureOptions;
+use super::duration::{parse_millis_default, parse_positive_millis_default, parse_seconds_default};
 use super::enums::{
     CoreLibMethod, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod, ThreadMode,
 };
@@ -125,25 +127,27 @@ pub(crate) struct RunArgs {
     )]
     binary_compression: bool,
 
-    /// Profiling duration in seconds (0 = until exit or Ctrl-C)
+    /// Profiling duration (e.g. `30`, `30s`, `1.5m`, `250ms`). 0 = until exit or Ctrl-C
     #[arg(
         short = 'd',
         long,
-        default_value_t = 0,
+        default_value = "0",
+        value_parser = parse_seconds_default,
         help_heading = "Sampling",
-        value_name = "SECONDS"
+        value_name = "DURATION"
     )]
-    pub(crate) duration: u64,
+    pub(crate) duration: Duration,
 
-    /// Target sample rate (e.g., 100, 1000, 10k, 100k). 0 = max speed
+    /// Target sample rate in Hz (e.g. `100`, `10k`, `12.3k`, `100khz`). 0 or `max` = max speed
     #[arg(
         short = 'r',
         long,
         default_value = "100",
+        value_parser = commands::run::parse_rate_arg,
         help_heading = "Sampling",
         value_name = "RATE"
     )]
-    pub(crate) rate: String,
+    pub(crate) rate: u64,
 
     /// Profiling mode
     #[arg(long, value_enum, default_value_t = ProfileMode::Wall, help_heading = "Sampling")]
@@ -202,15 +206,25 @@ pub(crate) struct RunArgs {
     )]
     merge_downsample: Option<NonZeroUsize>,
 
-    /// Subprocess discovery polling interval
-    #[arg(long, default_value_t = chronon::children::DEFAULT_POLL_INTERVAL_MS, help_heading = "Advanced", value_name = "MS")]
-    poll_interval: u64,
+    /// Subprocess discovery polling interval (e.g. `500ms`, `1s`, `100`)
+    #[arg(
+        long,
+        default_value = "500ms",
+        value_parser = parse_millis_default,
+        help_heading = "Advanced",
+        value_name = "DURATION"
+    )]
+    poll_interval: Duration,
 
-    /// Startup probe timeout in milliseconds.
-    #[arg(long, default_value_t = commands::run::DEFAULT_STARTUP_TIMEOUT_MS,
-          value_parser = clap::value_parser!(u64).range(1..),
-          help_heading = "Advanced", value_name = "MS")]
-    startup_timeout: u64,
+    /// Startup probe timeout (e.g. `500ms`, `2s`, `500`)
+    #[arg(
+        long,
+        default_value = "500ms",
+        value_parser = parse_positive_millis_default,
+        help_heading = "Advanced",
+        value_name = "DURATION"
+    )]
+    startup_timeout: Duration,
 
     /// How to wait for the spawned target to become ready for profiling
     #[arg(long, value_enum, default_value_t = StartupMethod::TraceExec, help_heading = "Advanced", value_name = "METHOD")]
@@ -303,9 +317,15 @@ pub(crate) struct BenchmarkArgs {
     /// Process ID to benchmark
     pid: i32,
 
-    /// Benchmark duration
-    #[arg(short, long, default_value_t = 10, value_name = "SECONDS")]
-    duration: u64,
+    /// Benchmark duration (e.g. `10`, `10s`, `1.5m`, `500ms`)
+    #[arg(
+        short,
+        long,
+        default_value = "10s",
+        value_parser = parse_seconds_default,
+        value_name = "DURATION"
+    )]
+    duration: Duration,
 
     /// Thread selection mode
     #[arg(long, value_enum, default_value_t = ThreadMode::All)]
@@ -348,19 +368,19 @@ impl RunArgs {
             output,
             format: self.format,
             duration: self.duration,
-            rate_str: self.rate,
+            rate: self.rate,
             control: self.control,
             show_stats,
             quiet: self.quiet,
             subprocesses: self.subprocesses,
-            poll_interval_ms: self.poll_interval,
+            poll_interval: self.poll_interval,
             opts: commands::run::RunOptions {
                 capture,
                 binary_compression: self.binary_compression,
                 gecko_skip_idle: self.gecko_skip_idle,
                 full_filenames: self.full_filenames,
             },
-            startup_timeout_ms: self.startup_timeout,
+            startup_timeout: self.startup_timeout,
             bundle,
             startup_method: self.startup_method,
         };
@@ -400,7 +420,12 @@ impl DumpArgs {
 impl BenchmarkArgs {
     pub(crate) fn into_parts(
         self,
-    ) -> (i32, u64, ThreadMode, commands::benchmark::BenchmarkOptions) {
+    ) -> (
+        i32,
+        Duration,
+        ThreadMode,
+        commands::benchmark::BenchmarkOptions,
+    ) {
         let opts = commands::benchmark::BenchmarkOptions {
             capture: CaptureOptions::for_benchmark(self.base, !self.no_cache, self.show_stats),
             show_stats: self.show_stats,
