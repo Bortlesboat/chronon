@@ -81,12 +81,8 @@ This file records the changes in each release.
   `\UNNNNNNNN`, matching `repr()` in the profiled Python.
 - **`RUST_LOG=debug` output silently discarded on `chronon dump`.**
   The tracing subscriber was writing to stdout, which the dump command
-  wraps in a buffered writer. Because `fatal_with` exits via
-  `process::exit`, the buffer's `Drop` never ran and all log output was
-  lost. Logs now go to stderr. Both the run and dump paths gained
-  real debug coverage at the same time: rate-limited per-kind errors,
-  a 1 Hz sampling heartbeat, attach-sequence stage logs, and a one-shot
-  `/proc` + ELF diagnostic snapshot on probe timeouts.
+  wraps in a buffered writer that never flushed before
+  `process::exit`. Logs now go to stderr.
 - **`chronon dump -p <pid>` against a process you don't own reported
   "not running Python — retry with --native"** when the real problem
   was `EACCES`. The Python check now surfaces permission errors
@@ -97,39 +93,22 @@ This file records the changes in each release.
   search now validates each candidate against the `b"xdebugpy"` cookie
   and skips uninitialised duplicates instead of latching onto the first
   filename match. Mirrors CPython gh-144563.
-- **Python 3.15 debug-offset wire layout** updated to match current
-  CPython 3.15 (and 3.16, which reuses it). The debug-offset table is
-  parsed before any frame walking, so a mismatch there poisons every
-  later remote read; tuple, unicode, and gc offsets were all decoding
-  from the wrong bytes.
-
 ### Performance
 
-- **Vectored remote reads on the live-process Python hot path.** A
-  warm sample needs the same small set of remote data — interpreter
-  state, the first `PyThreadState`, and the likely current
-  `_PyInterpreterFrame` — and used to issue a separate
-  `process_vm_readv` for each. The sampler now predicts those ranges
-  from the previous sample and reads them in a single vectored call,
-  falling back to individual reads on stale predictions or short
-  reads. The typed thread-state and interpreter-state readers also
-  only request the bytes Chronon actually consumes.
-- **Lazy ELF parsing on module load.** Module discovery was reading
-  `.symtab`, `.dynsym`, and every relocation section just to get
-  program and section headers, which on a cold page cache meant
-  paging in tens of MB of symbol tables across CPython's ~40 native
-  extensions. Switching to `Elf::lazy_parse` cuts per-library I/O
-  from several MB to a few KB.
-- **Partial Python frame-cache hits reuse the cached tail.** A
-  partial hit used to clone the cached caller frames into a fresh
-  `Vec` for every sample. Python-only stacks are now backed directly
-  by the `FrameList`, so cached tails stay shared through their
-  existing `Rc` whether the hit is full or partial.
-- **Skip redundant `last_profiled_frame` writes.** When the cache
-  marker on the target thread already matches the current frame
-  address, the per-sample `process_vm_writev` is now skipped. Pure
-  optimization — cache semantics, frame parsing, and fallback
-  behavior are unchanged.
+- Live Python sampling reads interpreter state, thread state, and the
+  predicted current frame in a single vectored call per sample
+  instead of one syscall apiece, and asks for only the bytes it
+  actually consumes.
+- Cold-start module discovery skips reading symbol and relocation
+  sections, cutting per-library I/O from megabytes to kilobytes —
+  large native dependency trees (CPython's ~40 extensions, scientific
+  Python stacks) attach noticeably faster.
+- Partial Python frame-cache hits no longer clone the cached caller
+  frames into a fresh `Vec` every sample; the cached tail stays
+  shared.
+- Redundant per-sample writes back to the target's
+  `last_profiled_frame` are skipped when the cache marker already
+  matches.
 
 ## [0.4.0] - 2026-05-06
 
