@@ -435,14 +435,13 @@ impl SpeedscopeCollector {
 
     fn write_profiles_json(
         profiles: &FxHashMap<u128, ProfileData>,
+        thread_ids: &[u128],
         writer: &mut impl Write,
     ) -> io::Result<()> {
         write!(writer, r#""profiles":["#)?;
-        let mut thread_ids: Vec<u128> = profiles.keys().copied().collect();
-        thread_ids.sort_unstable();
 
         let mut first_profile = true;
-        for thread_id in thread_ids {
+        for &thread_id in thread_ids {
             let profile = profiles.get(&thread_id).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing thread profile")
             })?;
@@ -505,14 +504,25 @@ impl SpeedscopeCollector {
         full_filenames: bool,
         writer: &mut impl Write,
     ) -> io::Result<()> {
+        let mut thread_ids: Vec<u128> = profiles.keys().copied().collect();
+        thread_ids.sort_unstable();
+        let active_profile_index = thread_ids
+            .iter()
+            .position(|&thread_key| {
+                let process_id = u64::from((thread_key >> 64) as u32);
+                let thread_id = thread_key as u64;
+                thread_id == process_id
+            })
+            .unwrap_or(0);
+
         write!(writer, r#"{{"exporter":"chronon","#)?;
         write!(
             writer,
             r#""$schema":"https://www.speedscope.app/file-format-schema.json","#
         )?;
         write!(writer, r#""name":"Python Profile","#)?;
-        write!(writer, r#""activeProfileIndex":0,"#)?;
-        Self::write_profiles_json(profiles, writer)?;
+        write!(writer, r#""activeProfileIndex":{active_profile_index},"#)?;
+        Self::write_profiles_json(profiles, &thread_ids, writer)?;
         write!(writer, ",")?;
         Self::write_frames_json(frames, full_filenames, writer)?;
         write!(writer, "}}")?;

@@ -213,6 +213,39 @@ mod chrometrace_collector {
     }
 
     #[test]
+    fn test_chrometrace_prefers_tid_equal_pid_for_thread_sort_index() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let list = make_frame_list(&[make_frame("func", "test.py", 1)]);
+
+        // WHEN
+        collector
+            .collect(111, 22, 1_000_000, &list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        collector
+            .collect(111, 111, 1_001_000, &list, ThreadStatus::HAS_GIL)
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+        let main_sort = events
+            .iter()
+            .find(|e| {
+                e["ph"].as_str() == Some("M")
+                    && e["name"].as_str() == Some("thread_sort_index")
+                    && e["pid"].as_i64() == Some(111)
+                    && e["tid"].as_u64() == Some(111)
+            })
+            .expect("main thread sort metadata");
+        assert_eq!(main_sort["args"]["sort_index"].as_u64(), Some(0));
+    }
+
+    #[test]
     fn test_chrometrace_partial_stack_transition() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();

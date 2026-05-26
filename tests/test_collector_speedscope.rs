@@ -349,6 +349,35 @@ mod speedscope_collector {
     }
 
     #[test]
+    fn test_speedscope_prefers_tid_equal_pid_for_active_profile() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path);
+        let worker_frames = vec![make_frame("worker_func", "worker.py", 1)];
+        let main_frames = vec![make_frame("main_func", "main.py", 1)];
+        let worker_list = make_frame_list(&worker_frames);
+        let main_list = make_frame_list(&main_frames);
+
+        // WHEN: a lower-numbered worker is observed before the true Linux main thread
+        collector
+            .collect(111, 22, 1_000_000, &worker_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(111, 111, 1_001_000, &main_list, ThreadStatus::empty())
+            .unwrap();
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let profiles = json["profiles"].as_array().expect("profiles array");
+        assert_eq!(profiles[0]["name"].as_str(), Some("PID 111 / Thread-22"));
+        assert_eq!(profiles[1]["name"].as_str(), Some("PID 111 / Thread-111"));
+        assert_eq!(json["activeProfileIndex"].as_u64(), Some(1));
+    }
+
+    #[test]
     fn test_speedscope_chain_frame_list() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();

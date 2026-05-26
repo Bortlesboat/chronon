@@ -273,10 +273,15 @@ impl TraceWriter {
         )?;
 
         self.begin_event()?;
+        let sort_index = if thread_id == u64::from(process_id as u32) {
+            0
+        } else {
+            thread_id
+        };
         write!(
             self.writer,
             r#"{{"name":"thread_sort_index","ph":"M","pid":{},"tid":{},"args":{{"sort_index":{}}}}}"#,
-            process_id, thread_id, thread_id
+            process_id, thread_id, sort_index
         )
     }
 
