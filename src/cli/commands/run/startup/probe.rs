@@ -15,7 +15,8 @@ use super::discovery::{
 use super::error::StartupError;
 use super::event::{StartupEvent, StartupEventSource};
 use super::types::{
-    ForkedChildPolicy, StartupProbeContext, StartupProbeDeadline, StartupResult, StartupTarget,
+    ForkedChildPolicy, StartupProbeContext, StartupProbeDeadline, StartupProbeFailure,
+    StartupResult, StartupTarget,
 };
 
 /// Interval between unwinder-creation attempts during startup probing.
@@ -175,6 +176,7 @@ pub(super) struct StartupProbeResult {
     outcome: StartupLoopOutcome,
     target: Option<StartupTarget>,
     last_python_err: Option<String>,
+    last_permission_err: Option<String>,
 }
 
 /// Records consecutive observations of identical Python-child candidate
@@ -369,6 +371,7 @@ pub(super) fn probe_startup(
     }
     let mut target = None;
     let mut last_python_err = None;
+    let mut last_permission_err = None;
     let mut progress = StartupDebugProgress::new();
     let mut last_child_probe: Option<Instant> = None;
     let mut last_logged_candidates: Option<Vec<i32>> = None;
@@ -391,6 +394,9 @@ pub(super) fn probe_startup(
                 Err(e) => {
                     progress.record_not_ready(pid, attempt, &e);
                     let error = e.to_string();
+                    if e.is_permission_denied() && last_permission_err.is_none() {
+                        last_permission_err = Some(error.clone());
+                    }
                     tracing::trace!(
                         target: "chronon::startup::probe",
                         pid,
@@ -443,6 +449,7 @@ pub(super) fn probe_startup(
         outcome,
         target,
         last_python_err,
+        last_permission_err,
     })
 }
 
@@ -482,6 +489,7 @@ pub(super) fn finish_startup_probe(
                 diagnostic_pid,
                 libpython_loaded,
                 last_python_error = probe.last_python_err.as_deref().unwrap_or("<none>"),
+                last_permission_error = probe.last_permission_err.as_deref().unwrap_or("<none>"),
                 "startup probe timed out; evaluating fallback"
             );
             // We're giving up — dump the full runtime-search diagnostics once
@@ -492,12 +500,13 @@ pub(super) fn finish_startup_probe(
                 "PyRuntime",
                 "python",
             );
-            let timeout_err = match (probe.last_python_err, libpython_loaded) {
-                (Some(err), _) => Some(err),
-                (None, true) => Some(
+            let timeout_err = match (probe.last_permission_err, probe.last_python_err, libpython_loaded) {
+                (Some(err), _, _) => Some(StartupProbeFailure::PermissionDenied(err)),
+                (None, Some(err), _) => Some(StartupProbeFailure::Other(err)),
+                (None, None, true) => Some(StartupProbeFailure::Other(
                     "detected loaded libpython, but Python unwinder initialization did not succeed before startup timeout".to_string(),
-                ),
-                (None, false) => None,
+                )),
+                (None, None, false) => None,
             };
             let fallback = context
                 .fallback(diagnostic_pid, timeout_err)
@@ -564,7 +573,8 @@ mod tests {
     use super::super::error::StartupError;
     use super::super::event::{StartupEvent, StartupEventSource};
     use super::super::types::{
-        ForkedChildPolicy, StartupProbeContext, StartupProbeDeadline, StartupResult,
+        ForkedChildPolicy, StartupProbeContext, StartupProbeDeadline, StartupProbeFailure,
+        StartupResult,
     };
     use super::{attach_traced_startup, run_startup_loop_core, StartupLoopOutcome};
 
@@ -774,6 +784,62 @@ mod tests {
         assert!(summary.contains("`--native` requires a Python process"));
         assert!(detail.contains("never loaded a Python runtime"));
         assert!(fix.contains("--native-only"));
+    }
+
+    fn assert_permission_fallback(opts: &RunOptions, mode: &str) {
+        let context = StartupProbeContext::new(
+            "/usr/bin/python3",
+            ExecutableKind::PythonBinary,
+            true,
+            opts,
+            chronon::UnwinderConfig::default(),
+            Duration::from_millis(500),
+            ForkedChildPolicy::Ignore,
+        );
+
+        let err = match context.fallback_with_kind(
+            -1,
+            ExecutableKind::PythonBinary,
+            Some(StartupProbeFailure::PermissionDenied(
+                "Permission denied: task_for_pid failed".to_string(),
+            )),
+        ) {
+            Ok(_) => panic!("permission failures must not downgrade to a Python-readiness error"),
+            Err(err) => err,
+        };
+
+        let rendered = err
+            .into_diagnostic("chronon top -- python3", "/usr/bin/python3")
+            .render();
+        assert!(
+            rendered.contains("permission") || rendered.contains("Permission"),
+            "{mode} diagnostic should mention permission: {rendered}"
+        );
+        assert!(
+            rendered.contains("sudo") || rendered.contains("elevated privileges"),
+            "{mode} diagnostic should include permission guidance: {rendered}"
+        );
+        assert!(
+            !rendered.contains("did not expose a supported Python runtime"),
+            "{mode} diagnostic must not pretend permission denied is missing Python runtime: {rendered}"
+        );
+        assert!(
+            !rendered.contains("never exposed the Python runtime debug offsets"),
+            "{mode} diagnostic must not pretend permission denied is missing debug offsets: {rendered}"
+        );
+    }
+
+    #[test]
+    fn python_startup_permission_denied_stays_permission_denied() {
+        let opts = run_options();
+        assert_permission_fallback(&opts, "python");
+    }
+
+    #[test]
+    fn native_startup_permission_denied_stays_permission_denied() {
+        let mut opts = run_options();
+        opts.capture.native = true;
+        assert_permission_fallback(&opts, "native");
     }
 
     #[test]

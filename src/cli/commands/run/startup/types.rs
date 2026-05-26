@@ -35,6 +35,23 @@ const MIN_INITIAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Convenience alias for startup-probing operations.
 pub(super) type StartupResult<T> = Result<T, StartupError>;
 
+pub(super) enum StartupProbeFailure {
+    Other(String),
+    PermissionDenied(String),
+}
+
+impl StartupProbeFailure {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Other(error) | Self::PermissionDenied(error) => error,
+        }
+    }
+
+    fn is_permission_denied(&self) -> bool {
+        matches!(self, Self::PermissionDenied(_))
+    }
+}
+
 pub(crate) struct StartupTarget {
     pub(crate) pid: i32,
     pub(crate) unwinder: AnyUnwinder,
@@ -162,7 +179,7 @@ impl<'a> StartupProbeContext<'a> {
     pub(super) fn fallback(
         self,
         pid: i32,
-        last_python_err: Option<String>,
+        last_python_err: Option<StartupProbeFailure>,
     ) -> StartupResult<AnyUnwinder> {
         let executable_kind = self.effective_executable_kind(pid);
         self.fallback_with_kind(pid, executable_kind, last_python_err)
@@ -172,11 +189,21 @@ impl<'a> StartupProbeContext<'a> {
         self,
         pid: i32,
         executable_kind: ExecutableKind,
-        last_python_err: Option<String>,
+        last_python_err: Option<StartupProbeFailure>,
     ) -> StartupResult<AnyUnwinder> {
-        // Probe once and reuse across all branches.
+        if let Some(err) = last_python_err
+            .as_ref()
+            .filter(|err| err.is_permission_denied())
+        {
+            return Err(StartupError::permission_denied(
+                "Chronon did not have permission to inspect the target process.",
+                err.as_str(),
+            ));
+        }
+        let last_python_err = last_python_err.as_ref().map(StartupProbeFailure::as_str);
+        // Probe once and reuse across all branches. Permission failures seen
+        // during startup probing must win over follow-up runtime checks.
         let unsupported = detected_unsupported_python_runtime(pid);
-        let last_python_err = last_python_err.as_deref();
 
         if self.opts.capture.mode.requires_python() {
             if let Some(message) = unsupported {

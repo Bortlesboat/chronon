@@ -103,6 +103,10 @@ fn short_subprocess_startup_reason(
                 format!("attach failed: {summary}"),
             )
         }
+        startup::StartupError::PermissionDenied { .. } => (
+            SUBPROCESS_EXIT_ATTACH_FAILED,
+            "attach failed: permission denied".to_string(),
+        ),
         startup::StartupError::Cleanup { startup, .. } => {
             short_subprocess_startup_reason(startup, startup_timeout)
         }

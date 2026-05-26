@@ -10,7 +10,9 @@ use std::time::Duration;
 use chronon::error_messages::program_display_name;
 use chronon_suspend::spawn_tracing::{ProcessExit, SpawnTraceError, SpawnTraceWait};
 
-use crate::cli::output::{CliDiagnostic, UnsupportedPythonRuntimeMessage};
+use crate::cli::output::{
+    permission_error_diagnostic, CliDiagnostic, UnsupportedPythonRuntimeMessage,
+};
 
 use super::types::{detect_unsupported_python_runtime_from_executable, StartupProbeContext};
 
@@ -31,6 +33,8 @@ pub(crate) enum StartupError {
         detail: String,
         fix: String,
     },
+    /// The OS denied access while probing the target process.
+    PermissionDenied { summary: String, detail: String },
     /// The original startup error, plus a secondary error from child cleanup.
     Cleanup {
         startup: Box<StartupError>,
@@ -75,6 +79,14 @@ impl StartupError {
         }
     }
 
+    /// Create a permission-denied startup error.
+    pub(super) fn permission_denied(summary: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::PermissionDenied {
+            summary: summary.into(),
+            detail: detail.into(),
+        }
+    }
+
     /// Create an unsupported-Python startup error.
     pub(super) fn unsupported_python(message: UnsupportedPythonRuntimeMessage) -> Self {
         Self::Direct {
@@ -101,6 +113,7 @@ impl fmt::Display for StartupError {
             Self::Operation { step, detail } => write!(f, "{step} failed: {detail}"),
             Self::TimedOut { wait } => write!(f, "timed out waiting for {}", wait.description()),
             Self::Direct { detail, .. } => f.write_str(detail),
+            Self::PermissionDenied { detail, .. } => f.write_str(detail),
             Self::Cleanup { startup, cleanup } => {
                 write!(f, "{startup}; cleanup failed: {cleanup}")
             }
@@ -132,6 +145,10 @@ impl StartupError {
                 detail,
                 fix,
             } => CliDiagnostic::error(summary).cause(detail).fix(fix),
+            Self::PermissionDenied { summary, detail } => permission_error_diagnostic(
+                CliDiagnostic::error(summary),
+                &chronon::Error::PermissionDenied(detail),
+            ),
             Self::Operation { step, detail } => CliDiagnostic::error(
                 "Chronon hit an operating-system error while preparing the spawned process for profiling.",
             )
@@ -267,6 +284,10 @@ pub(super) fn attached_pid_startup_diagnostic(
             detail,
             fix,
         } => CliDiagnostic::error(summary).cause(detail).fix(fix),
+        StartupError::PermissionDenied { summary, detail } => permission_error_diagnostic(
+            CliDiagnostic::error(summary),
+            &chronon::Error::PermissionDenied(detail),
+        ),
         StartupError::Operation { step, detail } => CliDiagnostic::error(
             "Chronon hit an operating-system error while probing the target process for startup readiness.",
         )
