@@ -23,12 +23,13 @@ profiler spends nearly all of its time.
 
 The loop is straightforward. On each iteration, the profiler checks
 whether it should stop (duration expired, target exited, user pressed
-Ctrl-C), then collects one sample, then passes the results to the output
-collector. If a target sample rate is configured (e.g. `--rate 1k` for
-1000 samples per second), the profiler sleeps for the remainder of the
-interval between samples, adjusted each iteration to maintain a steady
-rate despite variable collection times. A rate of 0 means sample as fast
-as possible with no sleep.
+Ctrl-C), then runs one sampling pass, then passes the per-thread records
+to the output collector. If a per-thread target sample rate is configured
+(e.g. `--rate 1k` for 1000 samples per second per captured thread), the
+profiler sleeps for the remainder of the interval between passes,
+adjusted each iteration to maintain a steady rate despite variable
+collection times. A rate of 0 means sample as fast as possible with no
+sleep.
 
 When subprocess tracking is enabled (`--subprocesses`), a background
 thread periodically polls for new child processes spawned by the target.

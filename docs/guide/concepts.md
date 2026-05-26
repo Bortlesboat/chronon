@@ -463,12 +463,13 @@ Two options control how much data Chronon collects, regardless of format.
 
 ### Sampling rate
 
-`--rate` sets how frequently samples are collected. The value is
-specified in samples per second and accepts shorthand suffixes (`1k` for
-1,000, `10k` for 10,000, and so on). The default is `1000` (1k
-samples/sec), which provides good statistical resolution with low
-overhead for most workloads. Set to `0` for maximum rate: Chronon
-collects as fast as it can with no sleeping between samples.
+`--rate` sets how frequently each captured thread is sampled. The value
+is specified in samples per second per thread and accepts shorthand
+suffixes (`1k` for 1,000, `10k` for 10,000, and so on). The default is
+`100` (100 samples/sec/thread), which provides good statistical
+resolution with low overhead for most workloads. Set to `0` for maximum
+rate: Chronon collects as fast as it can with no sleeping between
+sampling passes.
 
 Higher sample counts provide finer-grained statistical resolution, which
 matters when you need to distinguish events that happen within a few

@@ -48,7 +48,7 @@ For practical guidance on choosing `wall`, `cpu`, `gil`, `all`, and
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--rate <RATE>`, `-r <RATE>` | `1000` | Sample rate. Values: `100`, `1k`, `10k`, `100k`, `1m`, or `0` for maximum |
+| `--rate <RATE>`, `-r <RATE>` | `100` | Sample rate per captured thread. Values: `100`, `1k`, `10k`, `100k`, `1m`, or `0` for maximum |
 | `--duration <SECONDS>`, `-d <SECONDS>` | `0` | Profiling duration. `0` means until exit or Ctrl+C |
 | `--mode <MODE>` | `wall` | Sampling mode: `wall`, `cpu`, `gil`, `all`, `exception` |
 | `--blocking` | off | Suspend threads during each sample for consistent snapshots |
@@ -190,7 +190,7 @@ chronon run --pid 12345 --duration 60
 # CPU mode with hybrid stacks, output to Firefox Profiler
 chronon run --pid 12345 --mode cpu --native --format gecko -o profile.gecko.json
 
-# Profile at 10k samples/sec for 30 seconds
+# Profile at 10k samples/sec per captured thread for 30 seconds
 chronon run --pid 12345 --rate 10k --duration 30
 
 # Profile a module with arguments

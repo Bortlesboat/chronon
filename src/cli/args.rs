@@ -138,7 +138,7 @@ pub(crate) struct RunArgs {
     )]
     pub(crate) duration: Duration,
 
-    /// Target sample rate in Hz (e.g. `100`, `10k`, `12.3k`, `100khz`). 0 or `max` = max speed
+    /// Target sample rate per captured thread in Hz (e.g. `100`, `10k`, `12.3k`, `100khz`). 0 or `max` = max speed
     #[arg(
         short = 'r',
         long,

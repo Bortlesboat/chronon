@@ -169,7 +169,7 @@ Options:
   -o, --output <FILE>         Output file (default profile.<ext> based on --format: .svg/.bin/.gecko.json/.speedscope.json/.chrometrace.json/.folded)
   -f, --format <FORMAT>       Output format: flamegraph|binary|gecko|speedscope|chrometrace|stackcollapse [default: flamegraph]
   -d, --duration <SECONDS>    Profiling duration (0 = until exit or Ctrl-C) [default: 0]
-  -r, --rate <RATE>           Sample rate (e.g., 100, 1k, 10k, 0 = max) [default: 1000]
+  -r, --rate <RATE>           Sample rate per captured thread (e.g., 100, 1k, 10k, 0 = max) [default: 100]
       --mode <MODE>           Sampling mode: wall|cpu|gil|all|exception [default: wall]
       --native                Include native stack frames (hybrid Python + C)
       --native-only           Profile as native-only (skip Python detection entirely)

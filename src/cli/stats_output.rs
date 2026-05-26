@@ -203,7 +203,7 @@ impl SamplingStatsSummary {
         match self.kind {
             SamplingStatsKind::Benchmark => None,
             SamplingStatsKind::ProfilingRun { collected_samples } => {
-                Some(("Collected samples:", collected_samples))
+                Some(("Collected records:", collected_samples))
             }
         }
     }
@@ -244,6 +244,13 @@ impl SamplingStatsSummary {
             self.sample_count_for_rate() as f64 / self.wall_time_secs
         } else {
             0.0
+        }
+    }
+
+    fn sample_rate_display_parts(&self) -> (&'static str, &'static str) {
+        match self.kind {
+            SamplingStatsKind::Benchmark => ("Sample rate:", "samples/sec"),
+            SamplingStatsKind::ProfilingRun { .. } => ("Sample record rate:", "records/sec"),
         }
     }
 
@@ -399,6 +406,7 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     let average_call_time_us = stats.average_call_time_us();
     let work_rate_hz = stats.work_rate_hz();
     let sample_rate_hz = stats.sample_rate_hz();
+    let (sample_rate_label, sample_rate_unit) = stats.sample_rate_display_parts();
     let work_efficiency = stats.work_efficiency();
     let efficiency_color = if work_efficiency >= 80.0 {
         Color::Green
@@ -420,8 +428,8 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
         Color::Magenta,
     );
     print_stat(
-        "Sample rate:",
-        &format!("{sample_rate_hz:.1} samples/sec"),
+        sample_rate_label,
+        &format!("{sample_rate_hz:.1} {sample_rate_unit}"),
         Color::Magenta,
     );
     print_stat(
@@ -660,7 +668,7 @@ mod tests {
         assert_eq!(summary.success_label(), "Successful attempts:");
         assert_eq!(summary.failure_label(), "Failed attempts:");
         assert_eq!(summary.sample_count_for_rate(), 20);
-        assert_eq!(summary.extra_basic_stat(), Some(("Collected samples:", 20)));
+        assert_eq!(summary.extra_basic_stat(), Some(("Collected records:", 20)));
         assert_eq!(summary.success_rate(), 70.0);
     }
 
@@ -688,10 +696,14 @@ mod tests {
         );
 
         assert_eq!(summary.sample_rate_hz(), 1800.0);
+        assert_eq!(
+            summary.sample_rate_display_parts(),
+            ("Sample record rate:", "records/sec")
+        );
     }
 
     #[test]
-    fn profiling_run_still_reports_collected_samples_separately() {
+    fn profiling_run_still_reports_collected_records_separately() {
         let summary = SamplingStatsSummary::profiling_run(
             "Profiling Statistics",
             2.0,
@@ -703,7 +715,7 @@ mod tests {
 
         assert_eq!(
             summary.extra_basic_stat(),
-            Some(("Collected samples:", 3600))
+            Some(("Collected records:", 3600))
         );
     }
 

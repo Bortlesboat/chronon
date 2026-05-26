@@ -124,7 +124,7 @@ pub struct RunConfig {
     pub format: OutputFormat,
     /// Maximum profiling duration (zero means until exit or Ctrl-C).
     pub duration: Duration,
-    /// Target sample rate in Hz (0 = max speed).
+    /// Target sample rate per captured thread in Hz (0 = max speed).
     pub rate: u64,
     /// Control channel spec (e.g. "fifo:/tmp/chronon-ctl").
     pub control: Option<String>,
@@ -333,10 +333,14 @@ pub(crate) fn parse_rate_arg(rate_str: &str) -> Result<u64, String> {
         .map_err(|err| format!("{err} (try `100`, `1000`, `10k`, `12.3k`, `100khz`, or `max`)"))
 }
 
-/// Calculate the sample interval from the target rate.
-pub(super) fn calculate_sample_interval(target_rate: u64) -> Option<Duration> {
+/// Calculate the sample interval from the target per-thread rate.
+///
+/// One sampling pass captures every eligible thread, so this interval is not
+/// divided by the live thread count. `--rate 100` means each captured thread is
+/// sampled at 100 Hz when the profiler can keep up.
+pub(super) fn calculate_sample_interval(target_per_thread_rate: u64) -> Option<Duration> {
     NANOS_PER_SECOND
-        .checked_div(target_rate)
+        .checked_div(target_per_thread_rate)
         .map(|nanos| Duration::from_nanos(nanos.max(1)))
 }
 

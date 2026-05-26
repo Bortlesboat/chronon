@@ -27,6 +27,9 @@ pub(super) struct SampleTiming {
     pub(super) start_time: Instant,
     pub(super) start_timestamp_us: u64,
     pub(super) end_duration: Option<Duration>,
+    /// Interval between sampling passes. Each pass captures every eligible
+    /// thread, so this is the per-thread cadence, not an aggregate-process
+    /// record budget divided by thread count.
     pub(super) sample_interval: Option<Duration>,
 }
 
@@ -68,6 +71,8 @@ const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 const SAMPLER_SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
 const STATUS_DOT: &str = "●";
 const ANSI_RESET: &str = "\x1b[0m";
+const KHZ_DISPLAY_THRESHOLD: f64 = 999.95;
+const MHZ_DISPLAY_THRESHOLD: f64 = 999_999.5;
 
 #[derive(Clone, Copy)]
 enum ProgressStyle {
@@ -106,12 +111,12 @@ struct SampleRateDisplay(f64);
 impl fmt::Display for SampleRateDisplay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let rate = self.0;
-        if rate >= 1_000_000.0 {
-            write!(f, "{:.1} MHz", rate / 1_000_000.0)
-        } else if rate >= 1_000.0 {
-            write!(f, "{:.1} kHz", rate / 1_000.0)
+        if rate >= MHZ_DISPLAY_THRESHOLD {
+            write!(f, "{:.3} MHz", rate / 1_000_000.0)
+        } else if rate >= KHZ_DISPLAY_THRESHOLD {
+            write!(f, "{:.3} kHz", rate / 1_000.0)
         } else {
-            write!(f, "{rate:.0} Hz")
+            write!(f, "{rate:.1} Hz")
         }
     }
 }
@@ -424,9 +429,12 @@ pub(super) fn sample_loop(
     let interactive = std::io::stderr().is_terminal() && progress_ui_enabled();
     let mut process_watch = ProcessWatch::new(unwinder.pid(), unwinder.allows_exec_transitions());
     let mut summary_emitter = SamplerSummaryEmitter::new(ctx.timing.start_time);
-    // First deadline = start_time (not start_time + interval) so the first
-    // sample fires immediately; sub-interval workloads would otherwise finish
-    // before any sample is taken.
+    // Deadlines are absolute, not "sleep after work" delays. Sampling work
+    // eats into the next sleep, which keeps the achieved cadence close to the
+    // requested rate whenever the profiler can keep up. First deadline =
+    // start_time (not start_time + interval) so the first sample fires
+    // immediately; sub-interval workloads would otherwise finish before any
+    // sample is taken.
     let mut next_sample_deadline = ctx.timing.sample_interval.map(|_| ctx.timing.start_time);
 
     loop {
@@ -581,7 +589,7 @@ fn maybe_print_progress(
     let _ = write_labeled_segment(
         &mut stderr,
         colorize,
-        "samples",
+        "records",
         ProgressStyle::Cyan,
         sample_count,
     );
@@ -605,7 +613,7 @@ fn maybe_print_progress(
         let _ = write_labeled_segment(
             &mut stderr,
             colorize,
-            "iterations",
+            "passes",
             ProgressStyle::Cyan,
             loop_stats.total_attempts,
         );
@@ -630,7 +638,7 @@ fn maybe_print_progress(
         let _ = write_labeled_segment(
             &mut stderr,
             colorize,
-            "failed samples",
+            "failed attempts",
             ProgressStyle::Yellow,
             loop_stats.error_count,
         );
@@ -654,7 +662,7 @@ fn maybe_print_progress(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::advance_sample_deadline;
+    use super::{advance_sample_deadline, SampleRateDisplay};
 
     #[test]
     fn advance_sample_deadline_moves_to_next_interval_after_small_overshoot() {
@@ -689,5 +697,13 @@ mod tests {
         let next = advance_sample_deadline(deadline, now, Duration::ZERO);
 
         assert_eq!(next, now);
+    }
+
+    #[test]
+    fn sample_rate_display_keeps_precision_for_progress() {
+        assert_eq!(SampleRateDisplay(999.95).to_string(), "1.000 kHz");
+        assert_eq!(SampleRateDisplay(10_001.8).to_string(), "10.002 kHz");
+        assert_eq!(SampleRateDisplay(999_999.5).to_string(), "1.000 MHz");
+        assert_eq!(SampleRateDisplay(1_234_567.8).to_string(), "1.235 MHz");
     }
 }

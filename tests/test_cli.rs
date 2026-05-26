@@ -16,6 +16,7 @@ use chronon::python::stack::ThreadStatus;
 use chronon::types::{FrameInfo, FrameList, LocationInfo};
 use chronon_formats::binary_format::{LendingIterator, ProfileReader};
 use chronon_formats::collectors::{BinaryCollector, Collector};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -232,6 +233,25 @@ struct ProfileSummary {
     preview: String,
 }
 
+struct ThreadSampleCounts {
+    sample_interval_us: u64,
+    counts_by_thread: HashMap<u64, usize>,
+    total_samples: u32,
+}
+
+fn binary_sample_has_function(
+    reader: &ProfileReader,
+    sample: &chronon_formats::binary_format::SampleRef<'_>,
+    expected_func: &str,
+) -> bool {
+    sample.frames.iter().any(|&idx| {
+        reader
+            .get_frame(idx)
+            .and_then(|frame| reader.get_string(frame.func_name_idx))
+            == Some(expected_func)
+    })
+}
+
 fn binary_profile_summary(
     path: impl AsRef<std::path::Path>,
     expected_func: &str,
@@ -245,12 +265,7 @@ fn binary_profile_summary(
 
     while let Some(sample) = cursor.next() {
         let sample = sample.expect("Failed to decode binary sample");
-        if sample.frames.iter().any(|&idx| {
-            reader
-                .get_frame(idx)
-                .and_then(|frame| reader.get_string(frame.func_name_idx))
-                == Some(expected_func)
-        }) {
+        if binary_sample_has_function(&reader, &sample, expected_func) {
             matching_samples += 1;
         }
     }
@@ -281,6 +296,32 @@ fn assert_binary_output_has_function(path: impl AsRef<std::path::Path>, expected
             summary.total_samples,
             summary.preview,
         );
+    }
+}
+
+fn binary_sample_counts_by_thread_for_function(
+    path: impl AsRef<std::path::Path>,
+    expected_func: &str,
+) -> ThreadSampleCounts {
+    let path = path.as_ref();
+    let reader = ProfileReader::open(path)
+        .unwrap_or_else(|e| panic!("Failed to open binary profile '{}': {e}", path.display()));
+    let sample_interval_us = reader.sample_interval();
+    let total_samples = reader.sample_count();
+    let mut counts = HashMap::new();
+    let mut cursor = reader.samples();
+
+    while let Some(sample) = cursor.next() {
+        let sample = sample.expect("Failed to decode binary sample");
+        if binary_sample_has_function(&reader, &sample, expected_func) {
+            *counts.entry(sample.thread_id).or_insert(0) += 1;
+        }
+    }
+
+    ThreadSampleCounts {
+        sample_interval_us,
+        counts_by_thread: counts,
+        total_samples,
     }
 }
 
@@ -390,6 +431,92 @@ mod run_output_formats {
             bytes.len() > 100,
             "Binary output should contain actual profiling data, got only {} bytes",
             bytes.len()
+        );
+    }
+
+    #[test]
+    fn test_run_rate_is_per_captured_thread() {
+        const WORKER_COUNT: usize = 10;
+        const RATE_HZ: &str = "50";
+        const EXPECTED_INTERVAL_US: u64 = 20_000;
+        const MIN_WORKER_THREADS_WITH_RATE: usize = 8;
+        const MIN_SAMPLES_PER_WORKER: usize = 40;
+
+        let (listener, port) = create_server_socket_ephemeral();
+        let script = format!(
+            r#"
+import socket
+import threading
+import time
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(("localhost", {port}))
+
+ready = threading.Barrier({worker_count_plus_main})
+
+def worker():
+    ready.wait()
+    time.sleep(10)
+
+threads = [threading.Thread(target=worker) for _ in range({worker_count})]
+for thread in threads:
+    thread.start()
+
+ready.wait()
+sock.sendall(b"ready\n")
+
+for thread in threads:
+    thread.join()
+"#,
+            worker_count = WORKER_COUNT,
+            worker_count_plus_main = WORKER_COUNT + 1,
+        );
+        let fixture = PythonFixture::spawn_script(&script);
+        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon(&[
+            "run",
+            "-p",
+            &fixture.pid().to_string(),
+            "-f",
+            "binary",
+            "-o",
+            &output_path,
+            "-d",
+            "2",
+            "-r",
+            RATE_HZ,
+            "-q",
+        ]);
+
+        assert_chronon_success(&output, "Binary profiling with per-thread rate");
+
+        let counts = binary_sample_counts_by_thread_for_function(&output_path, "worker");
+        assert_eq!(
+            counts.sample_interval_us, EXPECTED_INTERVAL_US,
+            "`-r {RATE_HZ}` should store the per-thread interval"
+        );
+
+        let mut worker_counts = counts
+            .counts_by_thread
+            .values()
+            .copied()
+            .collect::<Vec<_>>();
+        worker_counts.sort_unstable();
+        let threads_with_expected_rate = worker_counts
+            .iter()
+            .filter(|&&count| count >= MIN_SAMPLES_PER_WORKER)
+            .count();
+
+        assert!(
+            threads_with_expected_rate >= MIN_WORKER_THREADS_WITH_RATE,
+            "`-r {RATE_HZ}` should sample each captured worker near the requested rate, \
+             not divide the rate across threads. counts={worker_counts:?}, total_samples={}",
+            counts.total_samples
         );
     }
 

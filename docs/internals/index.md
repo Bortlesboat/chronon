@@ -70,8 +70,8 @@ reachable from here.
 
 ## Phase 2: Sampling
 
-The sampling loop runs at the configured rate until the duration expires,
-the target exits, or the user presses Ctrl-C.
+The sampling loop runs at the configured per-thread rate until the duration
+expires, the target exits, or the user presses Ctrl-C.
 
 Each iteration:
 
@@ -79,8 +79,9 @@ Each iteration:
    expired? Did the user press Ctrl-C?
 
 2. **Rate limit.** If a target rate is set (e.g. `--rate 10k`), sleep
-   for `1/rate` seconds since the last sample. Rate 0 means sample as
-   fast as possible with no sleep.
+   for `1/rate` seconds since the last sampling pass. A pass captures every
+   eligible thread, so the interval is not divided by thread count. Rate 0
+   means sample as fast as possible with no sleep.
 
 3. **Collect a sample.** Read all thread stacks from the target (see
    below).

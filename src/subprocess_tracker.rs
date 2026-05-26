@@ -154,7 +154,7 @@ pub struct SubprocessConfig {
     pub output: String,
     /// Output format for child profiles.
     pub format: OutputFormat,
-    /// Target sample rate in Hz (0 = max speed).
+    /// Target sample rate per captured thread in Hz (0 = max speed).
     pub rate: u64,
     /// Shared capture options copied from the parent profiling session.
     pub capture: CaptureOptions,

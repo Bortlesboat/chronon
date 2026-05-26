@@ -63,14 +63,14 @@ impl<'a> ProfilingSession<'a> {
     }
 }
 
-/// Print a one-line banner showing the profiling duration and sample rate.
+/// Print a one-line banner showing the profiling duration and per-thread sample rate.
 pub(super) fn print_profiling_banner(duration: Duration, target_rate: u64) {
     if internal_subprocess_profiler_active() {
         return;
     }
 
     let rate_msg = if target_rate > 0 {
-        format!(" at {}", format_rate(target_rate))
+        format!(" at {}/thread", format_rate(target_rate))
     } else {
         " at max speed".to_string()
     };
@@ -309,7 +309,7 @@ fn finalize_output(
         write_status_line(format_args!(""));
         if show_stats {
             write_status_line(format_args!(
-                "{} Collected {} samples over {} iterations ({} errors, {:.1}%) in {:.1}s",
+                "{} Collected {} sample records over {} iterations ({} errors, {:.1}%) in {:.1}s",
                 symbols::BULLET.green(),
                 sample_count.to_string().cyan().bold(),
                 loop_result.total_attempts.to_string().cyan(),
@@ -319,7 +319,7 @@ fn finalize_output(
             ));
         } else {
             write_status_line(format_args!(
-                "{} Collected {} samples in {:.1}s",
+                "{} Collected {} sample records in {:.1}s",
                 symbols::BULLET.green(),
                 sample_count.to_string().cyan().bold(),
                 elapsed_secs
