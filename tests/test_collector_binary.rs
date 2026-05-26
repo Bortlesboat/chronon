@@ -283,6 +283,87 @@ mod binary_collector {
     }
 
     #[test]
+    fn test_binary_hide_importlib_drops_importlib_frames() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path).with_hide_importlib(true);
+        let frames = importlib_mixed_frames();
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN
+        let funcnames = read_sample_funcnames(&output_path);
+        assert!(
+            funcnames.contains(&"user_func".to_string()),
+            "{funcnames:?}"
+        );
+        assert!(
+            funcnames.contains(&"<import foo.bar>".to_string()),
+            "{funcnames:?}"
+        );
+        assert!(
+            !funcnames.contains(&"_find_and_load_unlocked".to_string()),
+            "{funcnames:?}"
+        );
+        assert!(
+            !funcnames.contains(&"find_spec".to_string()),
+            "{funcnames:?}"
+        );
+        assert_eq!(funcnames.len(), 2);
+    }
+
+    #[test]
+    fn test_binary_all_importlib_filtered_emits_no_sample() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path).with_hide_importlib(true);
+        let frames = importlib_only_frames();
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        assert_eq!(collector.sample_count(), 0);
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN
+        let reader = ProfileReader::open(&output_path).unwrap();
+        let mut cursor = reader.samples();
+        assert!(cursor.next().is_none());
+    }
+
+    /// Read the first sample's frame func names from a binary profile.
+    fn read_sample_funcnames(path: &str) -> Vec<String> {
+        let reader = ProfileReader::open(path).unwrap();
+        let mut cursor = reader.samples();
+        let sample = cursor.next().unwrap().unwrap();
+        sample
+            .frames
+            .iter()
+            .map(|&fidx| {
+                let frame = reader.get_frame(fidx).unwrap();
+                reader.get_string(frame.func_name_idx).unwrap().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
     fn test_binary_chain_frame_list() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
@@ -782,7 +863,7 @@ mod binary_collector {
         }
 
         #[test]
-        fn test_binary_hybrid_empty_stack() {
+        fn test_binary_hybrid_empty_stack_records_nothing() {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
@@ -794,15 +875,16 @@ mod binary_collector {
             collector
                 .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
+            assert_eq!(collector.sample_count(), 0);
             Box::new(collector)
                 .finish(&output_path)
                 .expect("Failed to finish");
 
-            // THEN
+            // THEN — empty stack must not produce a phantom zero-frame entry
+            // in the spool. Replay would otherwise see meaningless samples.
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples();
-            let sample = cursor.next().unwrap().unwrap();
-            assert_eq!(sample.frames.len(), 0);
+            assert!(cursor.next().is_none());
         }
 
         #[test]

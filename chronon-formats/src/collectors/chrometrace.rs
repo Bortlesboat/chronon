@@ -47,6 +47,7 @@ struct FrameInterner {
     has_gil_frame_idx: Option<u32>,
     waiting_gil_frame_idx: Option<u32>,
     filter_python_runtime: bool,
+    hide_importlib: bool,
     /// Reused scratch storage for each incoming sample's canonicalized stack.
     sample_buf: Vec<u32>,
 }
@@ -60,6 +61,7 @@ impl FrameInterner {
             has_gil_frame_idx: None,
             waiting_gil_frame_idx: None,
             filter_python_runtime: false,
+            hide_importlib: false,
             sample_buf: Vec::with_capacity(64),
         }
     }
@@ -180,23 +182,26 @@ impl FrameInterner {
     ) {
         self.sample_buf.clear();
 
+        let filters = super::stacks::FrameFilters {
+            python_runtime: self.filter_python_runtime,
+            importlib: self.hide_importlib,
+        };
         for frame_ref in frames {
+            if filters.skip_frame(&frame_ref) {
+                continue;
+            }
             let idx = match frame_ref {
                 FrameRef::Python(pf) => self.get_or_create_python_frame(pf),
-                FrameRef::Native(nf) => {
-                    if self.filter_python_runtime
-                        && matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore)
-                    {
-                        continue;
-                    }
-                    self.get_or_create_native_frame(nf)
-                }
+                FrameRef::Native(nf) => self.get_or_create_native_frame(nf),
             };
             self.sample_buf.push(idx);
         }
 
-        // Append explicit state frame as innermost frame so it renders at the
-        // visual bottom of the stack in Perfetto flame-style views.
+        // Skip the GIL-state push when nothing survived filtering — the
+        // caller closes any open stack and advances the timestamp instead.
+        if self.sample_buf.is_empty() {
+            return;
+        }
         let gil_state_idx =
             self.get_or_create_gil_state_frame(status.contains(ThreadStatus::HAS_GIL));
         self.sample_buf.push(gil_state_idx);
@@ -510,6 +515,13 @@ impl ChrometraceCollector {
         self
     }
 
+    /// Drop importlib bootstrap frames from collected stacks.
+    #[must_use]
+    pub fn with_hide_importlib(mut self, hide: bool) -> Self {
+        self.interner.hide_importlib = hide;
+        self
+    }
+
     /// Enable opcode frame expansion.
     #[must_use]
     pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
@@ -580,10 +592,8 @@ impl Collector for ChrometraceCollector {
                 .process_frames(frame_list.iter_all_flamegraph_order(), status);
         }
 
-        if self.interner.sample_buf.is_empty() {
-            return Ok(());
-        }
-
+        // Create the thread record even when the sample is fully filtered so
+        // the thread stays visible in Perfetto's swimlane.
         let thread_key = process_thread_key(process_id, thread_id);
         let state = match self.threads.entry(thread_key) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -594,6 +604,22 @@ impl Collector for ChrometraceCollector {
                 entry.insert(ThreadState::new(process_id, thread_id))
             }
         };
+
+        // Close any open frames at the gap timestamp so the next surviving
+        // sample doesn't draw a flow-pair connector spanning the gap.
+        if self.interner.sample_buf.is_empty() {
+            if !state.current_stack.is_empty() {
+                self.trace.write_stack_transition(
+                    &self.interner.frames,
+                    state,
+                    timestamp_us,
+                    &[],
+                    status,
+                )?;
+            }
+            state.last_sample_ts_us = timestamp_us;
+            return Ok(());
+        }
 
         if !state.current_stack.is_empty() && timestamp_us > state.last_sample_ts_us {
             self.trace.write_flow_pair(

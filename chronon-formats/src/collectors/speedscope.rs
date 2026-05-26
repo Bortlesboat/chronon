@@ -141,6 +141,7 @@ pub struct SpeedscopeCollector {
     sample_count: u64,
     sample_buf: Vec<u32>,
     filter_python_runtime: bool,
+    hide_importlib: bool,
     opcode_labels: Option<Box<OpcodeLabels>>,
     full_filenames: bool,
     process_names: FxHashMap<i32, String>,
@@ -187,6 +188,7 @@ impl SpeedscopeCollector {
             sample_count: 0,
             sample_buf: Vec::with_capacity(64),
             filter_python_runtime: false,
+            hide_importlib: false,
             opcode_labels: None,
             full_filenames: false,
             process_names: FxHashMap::default(),
@@ -197,6 +199,13 @@ impl SpeedscopeCollector {
     #[must_use]
     pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
         self.filter_python_runtime = filter;
+        self
+    }
+
+    /// Drop importlib bootstrap frames from collected stacks.
+    #[must_use]
+    pub fn with_hide_importlib(mut self, hide: bool) -> Self {
+        self.hide_importlib = hide;
         self
     }
 
@@ -325,17 +334,17 @@ impl SpeedscopeCollector {
         self.sample_buf.reserve(lower_bound);
         let mut hash = FNV_OFFSET_BASIS;
 
+        let filters = super::stacks::FrameFilters {
+            python_runtime: self.filter_python_runtime,
+            importlib: self.hide_importlib,
+        };
         for frame_ref in frames {
+            if filters.skip_frame(&frame_ref) {
+                continue;
+            }
             let idx = match frame_ref {
                 FrameRef::Python(pf) => self.get_or_create_python_frame(pf),
-                FrameRef::Native(nf) => {
-                    if self.filter_python_runtime
-                        && matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore)
-                    {
-                        continue;
-                    }
-                    self.get_or_create_native_frame(nf)
-                }
+                FrameRef::Native(nf) => self.get_or_create_native_frame(nf),
             };
             self.sample_buf.push(idx);
             hash ^= idx as u64;

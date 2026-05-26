@@ -1256,6 +1256,187 @@ t2.join()
     }
 }
 
+mod importlib_filters {
+    use super::*;
+
+    /// Unique func name in the imported module. Assertions key on this rather
+    /// than `slow_init` so the filename substring can't satisfy the check.
+    const PARK_MARKER: &str = "park_inside_import_test_marker";
+
+    /// Spawn a Python process parked inside `import slow_init` so the parent
+    /// thread stays in `_find_and_load_unlocked`. `slow_init.py` lives in the
+    /// PythonFixture-owned tempdir so cleanup happens on Drop even on SIGKILL.
+    fn setup_python_blocked_in_import(sleep_secs: u64) -> (PythonFixture, TcpStream) {
+        let (listener, port) = create_server_socket_ephemeral();
+        // Python builds can enable lazy imports by default, which turns
+        // `import slow_init` into a no-op until something touches an
+        // attribute — and then the body runs outside the importlib
+        // bootstrap. Disable it so the module body actually executes
+        // under `_find_and_load_unlocked` where the test expects it.
+        let script = format!(
+            r#"
+try:
+    import _imp
+    _imp._disable_lazy_imports()
+except (ImportError, AttributeError):
+    pass
+
+import sys, os
+
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, here)
+with open(os.path.join(here, 'slow_init.py'), 'w') as f:
+    f.write(
+        "import socket, time\n"
+        "def {marker}():\n"
+        "    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "    sock.connect(('localhost', {port}))\n"
+        "    sock.sendall(b'ready\\n')\n"
+        "    time.sleep({sleep_secs})\n"
+        "{marker}()\n"
+    )
+
+import slow_init
+"#,
+            port = port,
+            sleep_secs = sleep_secs,
+            marker = PARK_MARKER,
+        );
+        let fixture = PythonFixture::spawn_script(&script);
+        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+        (fixture, stream)
+    }
+
+    fn combined_output(output: &Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    #[test]
+    fn test_dump_baseline_shows_importlib_frames() {
+        // GIVEN
+        let (fixture, _stream) = setup_python_blocked_in_import(30);
+
+        // WHEN
+        let output = run_chronon(&["dump", "-p", &fixture.pid().to_string()]);
+
+        // THEN
+        assert_chronon_success(&output, "Baseline dump");
+        let combined = combined_output(&output);
+        assert!(combined.contains("_find_and_load_unlocked"), "{combined}");
+        assert!(!combined.contains("<import slow_init>"), "{combined}");
+    }
+
+    #[test]
+    fn test_dump_hide_importlib_drops_bootstrap_frames() {
+        // GIVEN
+        let (fixture, _stream) = setup_python_blocked_in_import(30);
+
+        // WHEN
+        let output = run_chronon(&["dump", "-p", &fixture.pid().to_string(), "--hide-importlib"]);
+
+        // THEN
+        assert_chronon_success(&output, "Dump --hide-importlib");
+        let combined = combined_output(&output);
+        assert!(combined.contains(PARK_MARKER), "{combined}");
+        assert!(!combined.contains("_find_and_load_unlocked"), "{combined}");
+    }
+
+    #[test]
+    fn test_dump_track_imports_inserts_synthetic_marker() {
+        // GIVEN
+        let (fixture, _stream) = setup_python_blocked_in_import(30);
+
+        // WHEN
+        let output = run_chronon(&["dump", "-p", &fixture.pid().to_string(), "--track-imports"]);
+
+        // THEN — --track-imports implies --hide-importlib.
+        assert_chronon_success(&output, "Dump --track-imports");
+        let combined = combined_output(&output);
+        assert!(combined.contains("<import slow_init>"), "{combined}");
+        assert!(combined.contains(PARK_MARKER), "{combined}");
+        assert!(!combined.contains("_find_and_load_unlocked"), "{combined}");
+    }
+
+    #[test]
+    fn test_track_imports_synthetic_survives_capture_replay_round_trip() {
+        // GIVEN
+        let (fixture, _stream) = setup_python_blocked_in_import(30);
+        let binary_file = NamedTempFile::new().expect("binary tempfile");
+        let binary_path = binary_file.path().to_string_lossy().to_string();
+        let folded_file = NamedTempFile::new().expect("folded tempfile");
+        let folded_path = folded_file.path().to_string_lossy().to_string();
+
+        // WHEN
+        let run_output = run_chronon(&[
+            "run",
+            "-p",
+            &fixture.pid().to_string(),
+            "-f",
+            "binary",
+            "-o",
+            &binary_path,
+            "-d",
+            "2",
+            "--track-imports",
+        ]);
+        assert_chronon_success(&run_output, "Capture --track-imports to binary");
+        let replay_output = run_chronon(&[
+            "replay",
+            &binary_path,
+            "-f",
+            "stackcollapse",
+            "-o",
+            &folded_path,
+            "--hide-importlib",
+        ]);
+        assert_chronon_success(&replay_output, "Replay --hide-importlib");
+
+        // THEN — synthetic must survive capture → spool → replay even though
+        // replay's --hide-importlib drops every real importlib frame.
+        let content = std::fs::read_to_string(&folded_path).expect("read folded");
+        assert!(!content.is_empty(), "{content}");
+        assert!(content.contains("<import slow_init>"), "{content}");
+        assert!(!content.contains("_find_and_load_unlocked"), "{content}");
+    }
+
+    #[test]
+    fn test_run_hide_importlib_strips_bootstrap_from_stackcollapse() {
+        // GIVEN
+        let (fixture, _stream) = setup_python_blocked_in_import(30);
+        let temp_file = NamedTempFile::new().expect("temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        // WHEN
+        let output = run_chronon(&[
+            "run",
+            "-p",
+            &fixture.pid().to_string(),
+            "-f",
+            "stackcollapse",
+            "-o",
+            &output_path,
+            "-d",
+            "2",
+            "--hide-importlib",
+        ]);
+
+        // THEN — PARK_MARKER must be present so the negative assertion below
+        // isn't vacuous against an empty file.
+        assert_chronon_success(&output, "Run --hide-importlib");
+        let content = std::fs::read_to_string(&output_path).expect("read");
+        assert!(content.contains(PARK_MARKER), "{content}");
+        assert!(
+            !content.contains("_find_and_load_unlocked"),
+            "importlib bootstrap must be dropped from stackcollapse: {content}"
+        );
+    }
+}
+
 mod benchmark_command {
     use super::*;
 

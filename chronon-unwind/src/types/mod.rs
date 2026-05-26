@@ -77,6 +77,7 @@ mod tests {
                 opcodes: false,
                 cache_frames: false,
                 locals: false,
+                track_imports: false,
             },
             debug: DebugConfig {
                 debug: false,

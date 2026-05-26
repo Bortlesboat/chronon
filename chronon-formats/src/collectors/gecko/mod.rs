@@ -45,6 +45,16 @@ struct SampleRecord {
     weight: u64,
 }
 
+/// Frame slice paired with its precomputed stack hash.
+///
+/// The hash is derived from the frame contents, so the two values are always
+/// produced and consumed together — bundling them keeps callers from passing
+/// a mismatched pair.
+struct StackData<'a> {
+    frames: &'a [FrameData],
+    hash: u64,
+}
+
 struct ThreadSampleSpool {
     path: PathBuf,
     writer: BufWriter<File>,
@@ -258,6 +268,7 @@ pub struct GeckoCollector {
     sample_count: u64,
     options: GeckoOptions,
     filter_python_runtime: bool,
+    hide_importlib: bool,
     opcode_labels: Option<Box<OpcodeLabels>>,
 }
 
@@ -312,6 +323,7 @@ impl GeckoCollector {
             sample_count: 0,
             options,
             filter_python_runtime: false,
+            hide_importlib: false,
             opcode_labels: None,
         })
     }
@@ -406,6 +418,13 @@ impl GeckoCollector {
         self
     }
 
+    /// Drop importlib bootstrap frames from collected stacks.
+    #[must_use]
+    pub fn with_hide_importlib(mut self, hide: bool) -> Self {
+        self.hide_importlib = hide;
+        self
+    }
+
     /// Enable opcode frame expansion.
     #[must_use]
     pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
@@ -457,6 +476,10 @@ impl GeckoCollector {
         frames: impl Iterator<Item = FrameRef<'a>>,
         status: ThreadStatus,
     ) -> io::Result<()> {
+        // Create the thread entry before track_thread_status so its markers
+        // (and finalize_markers' end-of-run markers) have somewhere to attach
+        // even when every sample on this thread is filtered out.
+        self.ensure_thread_entry(process_id, tid);
         self.track_thread_status(process_id, tid, status, time_ms);
 
         if self.should_skip_sample(status) {
@@ -469,23 +492,21 @@ impl GeckoCollector {
             process_id,
             tid,
             timestamp_us,
-            &frame_data,
-            stack_hash,
+            time_ms,
+            StackData {
+                frames: &frame_data,
+                hash: stack_hash,
+            },
             status,
         );
         self.frame_data_buf = frame_data;
         result
     }
 
-    fn add_sample_with_stack_data(
-        &mut self,
-        process_id: i32,
-        tid: u64,
-        timestamp_us: u64,
-        frame_data: &[FrameData],
-        stack_hash: u64,
-        status: ThreadStatus,
-    ) -> io::Result<()> {
+    /// Insert the per-thread record if missing. Markers and Profiler swimlane
+    /// visibility both require an entry, so we create it before any filter
+    /// can decide to drop the sample.
+    fn ensure_thread_entry(&mut self, process_id: i32, tid: u64) {
         let thread_key = process_thread_key(process_id, tid);
         let is_main = self.resolve_main_thread(process_id, tid, thread_key);
         let thread = self
@@ -495,15 +516,41 @@ impl GeckoCollector {
         if is_main {
             thread.is_main = true;
         }
-        let stack_idx = Self::build_stack_idx(thread, frame_data, stack_hash);
+    }
+
+    fn add_sample_with_stack_data(
+        &mut self,
+        process_id: i32,
+        tid: u64,
+        timestamp_us: u64,
+        time_ms: f64,
+        stack: StackData<'_>,
+        status: ThreadStatus,
+    ) -> io::Result<()> {
+        // Drop fully-filtered samples here: skipping last_sample_time_ms
+        // along with sample_count keeps `interval = last/count` aligned, and
+        // the thread entry is already in place so markers still attach.
+        if stack.frames.is_empty() {
+            return Ok(());
+        }
+
+        let thread_key = process_thread_key(process_id, tid);
+        let thread = self
+            .threads
+            .get_mut(&thread_key)
+            .expect("thread entry created by ensure_thread_entry");
+        let stack_idx = Self::build_stack_idx(thread, stack.frames, stack.hash);
 
         let created_sample =
             self.record_thread_sample(process_id, tid, timestamp_us, stack_idx, status)?;
         if created_sample {
-            // The thread was just inserted via entry() above, so this cannot fail.
+            // ensure_thread_entry guarantees the entry exists.
             self.threads.get_mut(&thread_key).unwrap().sample_len += 1;
         }
 
+        // Advance the meta clock in lockstep with sample_count so dropped
+        // samples don't stretch `interval = last_sample_time_ms / sample_count`.
+        self.last_sample_time_ms = self.last_sample_time_ms.max(time_ms);
         self.sample_count += 1;
         Ok(())
     }
@@ -517,13 +564,9 @@ impl GeckoCollector {
     ) -> bool {
         let elapsed_us = timestamp_us.saturating_sub(self.start_timestamp_us);
         let time_ms = elapsed_us as f64 / 1000.0;
-        // last_sample_time_ms is advanced in replay_collect_prepared_samples so
-        // it tracks only samples that survive downsampling/idle skipping. The
-        // meta interval is computed as last_sample_time_ms / sample_count, so
-        // advancing here for dropped samples would inflate the interval and
-        // stretch the timeline by the drop ratio. (track_thread_status advances
-        // last_seen_time_ms for every sample so finalize_markers gets the true
-        // run end.)
+        // Pre-create the thread entry so markers from track_thread_status
+        // attach even when every surviving sample comes from a later batch.
+        self.ensure_thread_entry(process_id, tid);
         self.track_thread_status(process_id, tid, status, time_ms);
         !self.should_skip_sample(status)
     }
@@ -554,13 +597,15 @@ impl GeckoCollector {
         let result = samples.iter().try_for_each(|sample| {
             let elapsed_us = sample.timestamp_us.saturating_sub(self.start_timestamp_us);
             let time_ms = elapsed_us as f64 / 1000.0;
-            self.last_sample_time_ms = self.last_sample_time_ms.max(time_ms);
             self.add_sample_with_stack_data(
                 process_id,
                 tid,
                 elapsed_us,
-                &frame_data,
-                stack_hash,
+                time_ms,
+                StackData {
+                    frames: &frame_data,
+                    hash: stack_hash,
+                },
                 sample.status,
             )
         });
@@ -700,24 +745,20 @@ impl GeckoCollector {
         out.reserve(lower_bound);
         let mut stack_hash = FNV_OFFSET_BASIS;
 
+        let filters = crate::collectors::FrameFilters {
+            python_runtime: self.filter_python_runtime,
+            importlib: self.hide_importlib,
+        };
         for frame_ref in frames {
-            match frame_ref {
-                FrameRef::Python(pf) => {
-                    let frame_data = self.python_frame_data(pf);
-                    Self::update_stack_hash(&mut stack_hash, frame_data);
-                    out.push(frame_data);
-                }
-                FrameRef::Native(nf) => {
-                    if self.filter_python_runtime
-                        && matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore)
-                    {
-                        continue;
-                    }
-                    let frame_data = self.native_frame_data(nf);
-                    Self::update_stack_hash(&mut stack_hash, frame_data);
-                    out.push(frame_data);
-                }
+            if filters.skip_frame(&frame_ref) {
+                continue;
             }
+            let frame_data = match frame_ref {
+                FrameRef::Python(pf) => self.python_frame_data(pf),
+                FrameRef::Native(nf) => self.native_frame_data(nf),
+            };
+            Self::update_stack_hash(&mut stack_hash, frame_data);
+            out.push(frame_data);
         }
         stack_hash
     }
@@ -1338,7 +1379,6 @@ impl Collector for GeckoCollector {
         let elapsed_us = timestamp_us.saturating_sub(self.start_timestamp_us);
         // Microsecond timestamps converted to millisecond f64 for Gecko metadata and markers.
         let time_ms = elapsed_us as f64 / 1000.0;
-        self.last_sample_time_ms = self.last_sample_time_ms.max(time_ms);
         let labels = self.opcode_labels.take();
         let result = if let Some(ref labels) = labels {
             self.process_and_add_sample(

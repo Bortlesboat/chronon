@@ -99,6 +99,8 @@ pub struct PythonUnwindConfig {
     pub cache_frames: bool,
     /// Collect Python local variables for dump-style output.
     pub locals: bool,
+    /// Synthesize `<import foo.bar>` frames around importlib bootstrap regions.
+    pub track_imports: bool,
 }
 
 /// Debug and statistics options.

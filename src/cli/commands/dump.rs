@@ -14,7 +14,7 @@ use chronon::{CoreFileUnwinder, InitializedHybridCoreFileUnwinder, RemoteUnwinde
 use chronon::{FrameList, NativeThreadId, ThreadStatus};
 use chronon::{ProfilingMode, ThreadSelection};
 
-use crate::cli::formatter::FrameFormatter;
+use crate::cli::formatter::{DisplayFilters, FrameFormatter};
 #[cfg(all(feature = "native", target_os = "linux"))]
 use crate::cli::native_unwinder::CoreNativeOnlyUnwinder;
 #[cfg(not(feature = "native"))]
@@ -169,13 +169,16 @@ fn should_filter_runtime(opts: &DumpOptions) -> bool {
     !opts.capture.show_python_runtime && opts.capture.native
 }
 
+fn display_filters(opts: &DumpOptions) -> DisplayFilters {
+    DisplayFilters::new(should_filter_runtime(opts), opts.capture.hide_importlib)
+}
+
 fn build_frame_formatter<'a>(
     opts: &DumpOptions,
     source_provider: &'a mut SourceProvider,
     python_version: Option<PythonVersion>,
 ) -> FrameFormatter<'a> {
     let mut formatter = FrameFormatter::new()
-        .with_filter_python_runtime(should_filter_runtime(opts))
         .with_opcodes(opts.display.opcodes)
         .with_source_context(opts.display.source_context);
     if let Some(version) = python_version {
@@ -561,14 +564,14 @@ fn collect_native_only_threads<U: InitUnwinder>(
     rendered_threads: &mut Vec<RenderedThread>,
 ) -> chronon::Result<()> {
     let mut source_provider = SourceProvider::new();
-    let filter_runtime = should_filter_runtime(opts);
+    let filters = display_filters(opts).for_native_only();
     let mut formatter = build_frame_formatter(opts, &mut source_provider, None);
 
     unwinder.for_each_thread_stack(|tid, stack, status| {
         rendered_threads.push(RenderedThread {
             thread_id: NativeThreadId::new(tid),
             status,
-            frames: render_native_only_stack(&mut formatter, stack, filter_runtime),
+            frames: render_native_only_stack(&mut formatter, stack, filters),
         });
         Ok(())
     })?;
@@ -580,13 +583,13 @@ fn collect_native_only_threads<U: InitUnwinder>(
 fn render_native_only_stack(
     formatter: &mut FrameFormatter<'_>,
     stack: &FrameList,
-    filter_runtime: bool,
+    filters: DisplayFilters,
 ) -> Vec<String> {
     let mut rendered = Vec::with_capacity(stack.len());
     for frame in stack
         .iter_all()
         .filter(|frame| frame.is_native())
-        .filter(|frame| !FrameFormatter::should_skip_frame_ref_with_filter(frame, filter_runtime))
+        .filter(|frame| !FrameFormatter::should_skip_frame_ref_with_filter(frame, filters))
     {
         rendered.push(formatter.format_frame_ref(rendered.len(), &frame));
     }
@@ -602,7 +605,7 @@ fn print_results(
 ) -> io::Result<()> {
     print_dump_header(out, source_desc)?;
 
-    let filter_runtime = should_filter_runtime(opts);
+    let filters = display_filters(opts);
     let mut source_provider = SourceProvider::new();
     let mut formatter = build_frame_formatter(opts, &mut source_provider, python_version);
 
@@ -626,9 +629,7 @@ fn print_results(
                 let visible_frame_count = thread
                     .stack
                     .iter()
-                    .filter(|frame| {
-                        !FrameFormatter::should_skip_frame_with_filter(frame, filter_runtime)
-                    })
+                    .filter(|frame| !FrameFormatter::should_skip_frame_with_filter(frame, filters))
                     .count();
 
                 if visible_frame_count == 0 {
@@ -638,6 +639,10 @@ fn print_results(
                     let mut python_locals_index = 0usize;
                     let all_python_locals = thread.python_frame_locals.as_ref();
 
+                    // python_locals_index advances for every non-synthetic Python
+                    // frame even when --hide-importlib is about to skip it, because
+                    // collect_thread_frame_locals pairs locals 1:1 with non-synthetic
+                    // Python frames regardless of display filters.
                     for frame in thread.stack.iter() {
                         let mut locals_for_frame = None;
                         if let Some(py_frame) = frame.as_python() {
@@ -648,7 +653,7 @@ fn print_results(
                             }
                         }
 
-                        if FrameFormatter::should_skip_frame_with_filter(&frame, filter_runtime) {
+                        if FrameFormatter::should_skip_frame_with_filter(&frame, filters) {
                             continue;
                         }
 
@@ -720,8 +725,26 @@ fn print_native_only_results(
 
 #[cfg(test)]
 mod tests {
-    use super::{should_filter_runtime, DumpDisplayOptions, DumpOptions};
+    use super::{display_filters, should_filter_runtime, DumpDisplayOptions, DumpOptions};
+    use crate::cli::args::{BaseProfileArgs, NativeTuningArgs, PythonAwareArgs};
     use crate::cli::CaptureOptions;
+
+    fn dump_opts_from_flags(python: PythonAwareArgs) -> DumpOptions {
+        // Route the args through CaptureOptions::for_dump so the
+        // `--track-imports` → `--hide-importlib` implication is exercised
+        // end-to-end, not bypassed by setting both flags directly.
+        DumpOptions {
+            display: DumpDisplayOptions::default(),
+            capture: CaptureOptions::for_dump(
+                BaseProfileArgs::default(),
+                python,
+                NativeTuningArgs::default(),
+                false,
+                false,
+                false,
+            ),
+        }
+    }
 
     #[test]
     fn runtime_filter_applies_in_native_mode() {
@@ -761,5 +784,27 @@ mod tests {
         };
 
         assert!(!should_filter_runtime(&opts));
+    }
+
+    #[test]
+    fn display_filters_propagates_importlib_through_for_dump() {
+        // for_dump must (a) propagate --hide-importlib straight through and
+        // (b) imply it from --track-imports; (c) leave the flag off when
+        // neither was requested. All three flow into display_filters.importlib.
+        let hide = dump_opts_from_flags(PythonAwareArgs {
+            hide_importlib: true,
+            ..Default::default()
+        });
+        let track = dump_opts_from_flags(PythonAwareArgs {
+            track_imports: true,
+            ..Default::default()
+        });
+        let none = dump_opts_from_flags(PythonAwareArgs::default());
+
+        assert!(display_filters(&hide).importlib);
+        assert!(display_filters(&track).importlib);
+        assert!(!display_filters(&none).importlib);
+        // Sanity-check the implication that lives in for_dump itself.
+        assert!(track.capture.hide_importlib);
     }
 }

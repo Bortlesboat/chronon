@@ -31,6 +31,7 @@ fn run_inner(out: &mut impl Write, args: ReplayArgs) -> io::Result<()> {
         merge,
         merge_downsample,
         full_filenames,
+        hide_importlib,
     } = args;
     if merge {
         self::merge::run_merged_cli(
@@ -40,6 +41,7 @@ fn run_inner(out: &mut impl Write, args: ReplayArgs) -> io::Result<()> {
             opcodes,
             merge_downsample,
             full_filenames,
+            hide_importlib,
         );
         Ok(())
     } else {
@@ -49,6 +51,14 @@ fn run_inner(out: &mut impl Write, args: ReplayArgs) -> io::Result<()> {
                     .fix("Pass a single `.bin` or `.chronon` file, or add `--merge` to replay multiple files/directories."),
             );
         };
-        single::run_single(out, input, format, output, opcodes, full_filenames)
+        single::run_single(
+            out,
+            input,
+            format,
+            output,
+            opcodes,
+            full_filenames,
+            hide_importlib,
+        )
     }
 }

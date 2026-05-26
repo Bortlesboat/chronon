@@ -53,6 +53,8 @@ pub struct CaptureOptions {
     pub cache_frames: bool,
     pub locals: bool,
     pub collect_stats: bool,
+    pub track_imports: bool,
+    pub hide_importlib: bool,
 }
 
 impl Default for CaptureOptions {
@@ -71,6 +73,8 @@ impl Default for CaptureOptions {
             cache_frames: true,
             locals: false,
             collect_stats: false,
+            track_imports: false,
+            hide_importlib: false,
         }
     }
 }
@@ -97,6 +101,10 @@ impl CaptureOptions {
             cache_frames: !args.python.no_cache,
             locals: false,
             collect_stats,
+            track_imports: args.python.track_imports,
+            // --track-imports replaces importlib noise with synthetic frames,
+            // so always strip the originals when it's on.
+            hide_importlib: args.python.hide_importlib || args.python.track_imports,
         }
     }
 
@@ -123,6 +131,8 @@ impl CaptureOptions {
             cache_frames: !python.no_cache,
             locals,
             collect_stats: false,
+            track_imports: python.track_imports,
+            hide_importlib: python.hide_importlib || python.track_imports,
         }
     }
 
@@ -192,6 +202,7 @@ impl CaptureOptions {
                 opcodes: self.opcodes,
                 cache_frames: self.cache_frames,
                 locals: self.locals,
+                track_imports: self.track_imports,
             },
             debug: DebugConfig {
                 collect_stats: self.collect_stats,
@@ -243,6 +254,14 @@ impl CaptureOptions {
         }
         if self.opcodes {
             cmd.arg("--opcodes");
+        }
+        if self.track_imports {
+            cmd.arg("--track-imports");
+        }
+        // --track-imports already implies hiding, so only re-emit when it
+        // was requested standalone.
+        if self.hide_importlib && !self.track_imports {
+            cmd.arg("--hide-importlib");
         }
     }
 }

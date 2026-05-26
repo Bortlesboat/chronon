@@ -44,6 +44,7 @@ pub(crate) struct MergeReplayOptions {
     pub downsample_stride: Option<NonZeroUsize>,
     pub gecko_skip_idle: bool,
     pub full_filenames: bool,
+    pub hide_importlib: bool,
 }
 
 /// Stable tie-break key for ordering merged sources at equal timestamps.

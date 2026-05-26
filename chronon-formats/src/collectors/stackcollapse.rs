@@ -16,14 +16,14 @@ use std::io::{self, BufWriter, Write};
 
 use chronon_unwind::types::FrameList;
 
-use super::stacks::PointerHashedCounts;
+use super::stacks::{FrameFilters, PointerHashedCounts};
 use super::{Collector, OpcodeLabels};
 
 /// Collector that writes collapsed/folded stack traces as plain text.
 pub struct StackCollapseCollector {
     stack_counts: PointerHashedCounts,
     sample_count: u64,
-    filter_python_runtime: bool,
+    filters: FrameFilters,
     opcode_labels: Option<OpcodeLabels>,
 }
 
@@ -40,7 +40,7 @@ impl StackCollapseCollector {
         Self {
             stack_counts: PointerHashedCounts::new(),
             sample_count: 0,
-            filter_python_runtime: false,
+            filters: FrameFilters::default(),
             opcode_labels: None,
         }
     }
@@ -48,7 +48,14 @@ impl StackCollapseCollector {
     /// Set whether to filter Python runtime frames.
     #[must_use]
     pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
-        self.filter_python_runtime = filter;
+        self.filters.python_runtime = filter;
+        self
+    }
+
+    /// Drop importlib bootstrap frames from collected stacks.
+    #[must_use]
+    pub fn with_hide_importlib(mut self, hide: bool) -> Self {
+        self.filters.importlib = hide;
         self
     }
 
@@ -105,12 +112,13 @@ impl Collector for StackCollapseCollector {
         frame_list: &FrameList,
         _status: chronon_unwind::python::stack::ThreadStatus,
     ) -> io::Result<()> {
-        self.stack_counts.record_frame_list(
+        if self.stack_counts.record_frame_list(
             frame_list,
-            self.filter_python_runtime,
+            self.filters,
             self.opcode_labels.as_ref(),
-        );
-        self.sample_count += 1;
+        ) {
+            self.sample_count += 1;
+        }
         Ok(())
     }
 

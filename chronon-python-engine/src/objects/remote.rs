@@ -213,6 +213,22 @@ impl RemoteInterpreterFrame {
         get_member_i8(&self.buffer, self.offsets.owner as usize) as u8
     }
 
+    /// Read `localsplus[0]` (the first local slot) directly from the cached buffer.
+    ///
+    /// Returns `RemoteAddress::NULL` if the offset is unknown or the slot would
+    /// fall outside `SIZEOF_INTERP_FRAME`. Tag bits are stripped so the result
+    /// is a clean object pointer (free-threaded `_PyStackRef` compatible).
+    #[inline]
+    #[must_use]
+    pub fn localsplus0(&self) -> RemoteAddress {
+        let offset = self.offsets.localsplus as usize;
+        if offset == 0 || offset.saturating_add(std::mem::size_of::<usize>()) > self.buffer.len() {
+            return RemoteAddress::NULL;
+        }
+        let raw = get_member_usize(&self.buffer, offset);
+        RemoteAddress::new(raw).clear_low_bits(PY_TAG_BITS)
+    }
+
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
     #[must_use]

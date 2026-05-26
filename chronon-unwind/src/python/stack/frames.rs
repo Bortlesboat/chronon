@@ -16,7 +16,7 @@ use chronon_process::capture::ThreadCapture;
 use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
 use chronon_python_engine::buffer::get_member_usize;
 use chronon_python_engine::constants::FRAME_CACHE_MAX_FRAMES;
-use chronon_python_engine::objects::reading::read_ptr;
+use chronon_python_engine::objects::reading::{read_ptr, read_py_str};
 use chronon_python_engine::objects::remote::RemoteInterpreterFrame;
 use chronon_python_engine::offsets::{
     FRAME_OWNED_BY_FRAME_OBJECT, FRAME_OWNED_BY_GENERATOR, FRAME_OWNED_BY_INTERPRETER,
@@ -379,6 +379,10 @@ pub struct ParsedFrame {
     pub frame_result: std::result::Result<FrameInfo, FrameSkipReason>,
     /// Address of the next (caller) frame in the chain
     pub next_frame_addr: FrameAddr,
+    /// `localsplus[0]` (first local slot, e.g. argument 0) read from the frame
+    /// buffer. Used by import tracking to grab the `name` arg of
+    /// `_find_and_load_unlocked` without an extra remote read.
+    pub localsplus0: RemoteAddress,
 }
 
 /// Result of frame validation.
@@ -538,6 +542,7 @@ fn process_interpreter_frame<
 ) -> Result<ParsedFrame> {
     let previous_frame = frame.previous();
     let code_object = frame.executable();
+    let localsplus0 = frame.localsplus0();
 
     match validate_frame(frame, code_object) {
         FrameValidation::Valid => {}
@@ -545,18 +550,21 @@ fn process_interpreter_frame<
             return Ok(ParsedFrame {
                 frame_result: Err(FrameSkipReason::NullCodeObject),
                 next_frame_addr: previous_frame,
+                localsplus0,
             });
         }
         FrameValidation::InterpreterOwned => {
             return Ok(ParsedFrame {
                 frame_result: Err(FrameSkipReason::InterpreterOwned),
                 next_frame_addr: previous_frame,
+                localsplus0,
             });
         }
         FrameValidation::FrameObjectOwned => {
             return Ok(ParsedFrame {
                 frame_result: Err(FrameSkipReason::FrameObjectOwned),
                 next_frame_addr: previous_frame,
+                localsplus0,
             });
         }
         FrameValidation::GarbageOwner(owner) => {
@@ -598,6 +606,7 @@ fn process_interpreter_frame<
     Ok(ParsedFrame {
         frame_result: Ok(frame_info),
         next_frame_addr: previous_frame,
+        localsplus0,
     })
 }
 
@@ -647,6 +656,98 @@ enum FrameAction {
 struct FrameOutputBuffers<'a> {
     info: &'a mut Vec<FrameInfo>,
     addrs: &'a mut Vec<FrameAddr>,
+}
+
+/// Module name length cap when reading an import name from a remote process.
+///
+/// 256 bytes covers any sane dotted module name; anything beyond that is
+/// almost certainly garbage memory or a hostile target trying to make us
+/// allocate a lot. `read_py_str` will truncate with an ellipsis past the cap.
+const MAX_IMPORT_NAME_LEN: isize = 256;
+
+const FROZEN_IMPORTLIB_BOOTSTRAP: &str = "<frozen importlib._bootstrap>";
+const FIND_AND_LOAD_UNLOCKED: &str = "_find_and_load_unlocked";
+
+#[inline]
+fn is_find_and_load_unlocked(frame: &FrameInfo) -> bool {
+    frame.is_func(FIND_AND_LOAD_UNLOCKED) && frame.is_file(FROZEN_IMPORTLIB_BOOTSTRAP)
+}
+
+#[inline]
+fn is_in_frozen_importlib_bootstrap(frame: &FrameInfo) -> bool {
+    frame.is_file(FROZEN_IMPORTLIB_BOOTSTRAP)
+}
+
+/// Tracks the in-flight import name across a frame chain walk and emits
+/// `<import foo.bar>` synthetic frames at region boundaries.
+///
+/// The walk runs leaf -> base. The tracker watches for `_find_and_load_unlocked`
+/// frames in `<frozen importlib._bootstrap>` (start of an import region) and
+/// for the first non-importlib frame after one (end of the region). Synthetic
+/// frames are pushed BEFORE the current frame so they end up on the base side
+/// of the importlib block, which renders as the parent in flamegraphs.
+struct ImportTracker {
+    enabled: bool,
+    pending_name: Option<String>,
+}
+
+impl ImportTracker {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            pending_name: None,
+        }
+    }
+
+    /// Inspect a successfully-parsed frame and emit a synthetic import frame
+    /// when crossing a region boundary. Must be called BEFORE the frame itself
+    /// is appended to the output.
+    fn observe<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
+        &mut self,
+        unwinder: &RemoteUnwinder<P, C, S, N>,
+        frame: &FrameInfo,
+        localsplus0: RemoteAddress,
+        max_addrs: usize,
+        output: &mut FrameOutputBuffers<'_>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+
+        if is_find_and_load_unlocked(frame) {
+            // New importlib region begins — flush any prior region first.
+            self.flush(max_addrs, output);
+            if !localsplus0.is_null() {
+                if let Ok(name) = read_py_str(
+                    &unwinder.handle,
+                    &unwinder.debug_offsets,
+                    localsplus0,
+                    MAX_IMPORT_NAME_LEN,
+                ) {
+                    self.pending_name = Some(name);
+                }
+            }
+        } else if !is_in_frozen_importlib_bootstrap(frame) {
+            // Walked past the importlib region into normal code; emit the
+            // synthetic so it sits on the base side of the importlib stack.
+            self.flush(max_addrs, output);
+        }
+    }
+
+    /// Push the pending `<import ...>` synthetic into the output, if any.
+    fn flush(&mut self, max_addrs: usize, output: &mut FrameOutputBuffers<'_>) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(name) = self.pending_name.take() {
+            output
+                .info
+                .push(FrameInfo::synthetic(&format!("<import {name}>")));
+            if output.addrs.len() < max_addrs {
+                output.addrs.push(FrameAddr::NULL);
+            }
+        }
+    }
 }
 
 /// Mutable state accumulated while recording frames during a chain walk.
@@ -727,11 +828,13 @@ struct SingleFrameInput<'a> {
 ///
 /// This handles parsing from stack chunks or remote memory, GC frame injection,
 /// and cache-hit detection for a single frame address.
+#[allow(clippy::too_many_arguments)]
 fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     chunks: &StackChunkList,
     ctx: &FrameWalkContext,
     input: SingleFrameInput<'_>,
+    import_tracker: &mut ImportTracker,
     output: &mut FrameOutputBuffers,
 ) -> Result<SingleFrameOutcome> {
     let frame_addr = input.frame_addr;
@@ -793,6 +896,11 @@ fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
     }
 
     if let Ok(f) = parsed.frame_result {
+        // Inject `<import foo.bar>` frames at importlib region boundaries
+        // before the real frame is recorded. The synthetic ends up on the
+        // base side of the importlib stack — i.e. the parent in flamegraphs.
+        import_tracker.observe(unwinder, &f, parsed.localsplus0, max_addrs, output);
+
         let mut recorder = FrameRecorder {
             frame_info: output.info,
             frame_addrs: output.addrs,
@@ -894,6 +1002,7 @@ fn process_frame_chain_impl<
     let mut frame_count: usize = 0;
     let mut cached_walk_resume: Option<FrameAddr> = None;
     let mut prev_was_native = false;
+    let mut import_tracker = ImportTracker::new(unwinder.python_config.track_imports);
 
     // Walk the frame chain: each frame's `previous` pointer leads to its caller
     while !frame_addr.is_null() {
@@ -936,6 +1045,7 @@ fn process_frame_chain_impl<
                 prev_was_native,
                 frame_snapshot,
             },
+            &mut import_tracker,
             &mut output,
         )? {
             SingleFrameOutcome::StoppedAtCache { next_frame_addr } => {
@@ -952,6 +1062,19 @@ fn process_frame_chain_impl<
             }
         }
     }
+
+    // The walk reached the base of the chain inside an importlib region — flush
+    // so the synthetic still appears (even if there is no user code above it).
+    let max_addrs = if ctx.max_addrs == 0 {
+        FRAME_CACHE_MAX_FRAMES
+    } else {
+        ctx.max_addrs
+    };
+    let mut output = FrameOutputBuffers {
+        info: frame_info,
+        addrs: frame_addrs,
+    };
+    import_tracker.flush(max_addrs, &mut output);
 
     debug_log!(
         "Frame chain complete",
@@ -1332,6 +1455,96 @@ mod tests {
     /// Create a chunk list with the specified chunks
     fn create_chunk_list(chunks: Vec<StackChunkInfo>) -> StackChunkList {
         chunks
+    }
+
+    fn make_frame(file: &str, func: &str) -> FrameInfo {
+        FrameInfo::new(
+            file,
+            chronon_python_engine::LocationInfo::default(),
+            func,
+            None,
+            false,
+        )
+    }
+
+    #[test]
+    fn import_predicates_match_frozen_importlib() {
+        let f = make_frame("<frozen importlib._bootstrap>", "_find_and_load_unlocked");
+        assert!(is_find_and_load_unlocked(&f));
+        assert!(is_in_frozen_importlib_bootstrap(&f));
+
+        let other = make_frame("<frozen importlib._bootstrap>", "_handle_fromlist");
+        assert!(!is_find_and_load_unlocked(&other));
+        assert!(is_in_frozen_importlib_bootstrap(&other));
+
+        let user = make_frame("/app/main.py", "main");
+        assert!(!is_find_and_load_unlocked(&user));
+        assert!(!is_in_frozen_importlib_bootstrap(&user));
+    }
+
+    #[test]
+    fn import_tracker_disabled_is_a_noop() {
+        let mut tracker = ImportTracker::new(false);
+        // Even with a queued name, a disabled tracker should never emit anything.
+        tracker.pending_name = Some("foo".into());
+        let mut info = Vec::new();
+        let mut addrs = Vec::new();
+        let mut output = FrameOutputBuffers {
+            info: &mut info,
+            addrs: &mut addrs,
+        };
+        tracker.flush(64, &mut output);
+        assert!(info.is_empty());
+        assert!(addrs.is_empty());
+    }
+
+    #[test]
+    fn import_tracker_flush_emits_synthetic_with_module_name() {
+        let mut tracker = ImportTracker::new(true);
+        tracker.pending_name = Some("foo.bar".into());
+
+        let mut info = Vec::new();
+        let mut addrs = Vec::new();
+        {
+            let mut output = FrameOutputBuffers {
+                info: &mut info,
+                addrs: &mut addrs,
+            };
+            tracker.flush(64, &mut output);
+        }
+
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].func_name.as_ref(), "<import foo.bar>");
+        assert!(info[0].is_synthetic());
+        assert_eq!(addrs, vec![FrameAddr::NULL]);
+
+        // Pending should be cleared after a flush so a second call is a no-op.
+        let info_len = info.len();
+        {
+            let mut output = FrameOutputBuffers {
+                info: &mut info,
+                addrs: &mut addrs,
+            };
+            tracker.flush(64, &mut output);
+        }
+        assert_eq!(info.len(), info_len);
+    }
+
+    #[test]
+    fn import_tracker_flush_respects_max_addrs() {
+        let mut tracker = ImportTracker::new(true);
+        tracker.pending_name = Some("os".into());
+
+        let mut info = Vec::new();
+        let mut addrs = vec![FrameAddr::new(0x1); 4];
+        let mut output = FrameOutputBuffers {
+            info: &mut info,
+            addrs: &mut addrs,
+        };
+        // addrs is already at the cap — info still grows but addrs must not.
+        tracker.flush(4, &mut output);
+        assert_eq!(info.len(), 1);
+        assert_eq!(addrs.len(), 4);
     }
 
     #[test]

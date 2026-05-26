@@ -3,7 +3,7 @@
 use crate::output::write_flamegraph_svg;
 use chronon_unwind::types::FrameList;
 
-use super::stacks::PointerHashedCounts;
+use super::stacks::{FrameFilters, PointerHashedCounts};
 use super::{Collector, OpcodeLabels};
 
 /// Flamegraph collector - aggregates identical stacks and writes SVG output.
@@ -11,7 +11,7 @@ pub struct FlamegraphCollector {
     stack_counts: PointerHashedCounts,
     sample_count: u64,
     pid: i32,
-    filter_python_runtime: bool,
+    filters: FrameFilters,
     opcode_labels: Option<OpcodeLabels>,
 }
 
@@ -23,7 +23,7 @@ impl FlamegraphCollector {
             stack_counts: PointerHashedCounts::new(),
             sample_count: 0,
             pid,
-            filter_python_runtime: false,
+            filters: FrameFilters::default(),
             opcode_labels: None,
         }
     }
@@ -31,7 +31,14 @@ impl FlamegraphCollector {
     /// Set whether to filter Python runtime frames.
     #[must_use]
     pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
-        self.filter_python_runtime = filter;
+        self.filters.python_runtime = filter;
+        self
+    }
+
+    /// Drop importlib bootstrap frames from collected stacks.
+    #[must_use]
+    pub fn with_hide_importlib(mut self, hide: bool) -> Self {
+        self.filters.importlib = hide;
         self
     }
 
@@ -59,12 +66,13 @@ impl Collector for FlamegraphCollector {
         frame_list: &FrameList,
         _status: chronon_unwind::python::stack::ThreadStatus,
     ) -> std::io::Result<()> {
-        self.stack_counts.record_frame_list(
+        if self.stack_counts.record_frame_list(
             frame_list,
-            self.filter_python_runtime,
+            self.filters,
             self.opcode_labels.as_ref(),
-        );
-        self.sample_count += 1;
+        ) {
+            self.sample_count += 1;
+        }
         Ok(())
     }
 

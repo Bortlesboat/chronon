@@ -535,6 +535,125 @@ mod chrometrace_collector {
     }
 
     #[test]
+    fn test_chrometrace_thread_metadata_emitted_when_first_sample_is_filtered() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path).with_hide_importlib(true);
+        let filtered = make_frame_list(&importlib_only_frames());
+        let surviving = make_frame_list(&[make_frame("user_func", "app.py", 10)]);
+        let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
+
+        // WHEN
+        collector
+            .collect(0, 7, 1_000_000, &filtered, status)
+            .unwrap();
+        collector
+            .collect(0, 8, 1_001_000, &surviving, status)
+            .unwrap();
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let tids: std::collections::HashSet<u64> = json["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["ph"].as_str() == Some("M") && e["name"].as_str() == Some("thread_name"))
+            .filter_map(|e| e["tid"].as_u64())
+            .collect();
+        assert!(tids.contains(&7), "{tids:?}");
+        assert!(tids.contains(&8), "{tids:?}");
+    }
+
+    #[test]
+    fn test_chrometrace_filtered_gap_does_not_extend_prior_stack() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path).with_hide_importlib(true);
+        let user_a = make_frame_list(&[make_frame("user_a", "app.py", 10)]);
+        let filtered = make_frame_list(&importlib_only_frames());
+        let user_b = make_frame_list(&[make_frame("user_b", "app.py", 20)]);
+        let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
+
+        // WHEN
+        collector.collect(0, 1, 1_000_000, &user_a, status).unwrap();
+        collector
+            .collect(0, 1, 1_001_000, &filtered, status)
+            .unwrap();
+        collector.collect(0, 1, 1_002_000, &user_b, status).unwrap();
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let user_a_close = json["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["tid"].as_u64() == Some(1) && e["ph"].as_str() == Some("E"))
+            .filter_map(|e| e["ts"].as_u64())
+            .min()
+            .expect("user_a must close");
+        assert!(user_a_close <= 1_001_000, "got E ts={user_a_close}");
+    }
+
+    #[test]
+    fn test_chrometrace_all_importlib_filtered_emits_no_events() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path).with_hide_importlib(true);
+        let frames = importlib_only_frames();
+        let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
+
+        // WHEN
+        collector
+            .collect(0, 1, 1_000_000, &make_frame_list(&frames), status)
+            .unwrap();
+        assert_eq!(collector.sample_count(), 0);
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN — finish() must delete the output when sample_count is 0, so
+        // Perfetto isn't handed a phantom-event trace.
+        assert!(
+            !std::path::Path::new(&output_path).exists(),
+            "output file must be removed when no samples were recorded"
+        );
+    }
+
+    #[test]
+    fn test_chrometrace_hide_importlib_drops_importlib_frames() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path).with_hide_importlib(true);
+        let frames = importlib_mixed_frames();
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU,
+            )
+            .unwrap();
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let b_names: Vec<&str> = json["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["ph"].as_str() == Some("B"))
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(b_names.contains(&"user_func"), "{b_names:?}");
+        assert!(b_names.contains(&"<import foo.bar>"), "{b_names:?}");
+        assert!(!b_names.contains(&"_find_and_load_unlocked"), "{b_names:?}");
+        assert!(!b_names.contains(&"find_spec"), "{b_names:?}");
+    }
+
+    #[test]
     fn test_chrometrace_multi_process_names_and_isolation() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();

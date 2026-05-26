@@ -32,6 +32,7 @@ pub(super) fn run_single(
     output: Option<String>,
     opcodes: bool,
     full_filenames: bool,
+    hide_importlib: bool,
 ) -> io::Result<()> {
     let format = format
         .unwrap_or(ReplayOutputFormat::Flamegraph)
@@ -60,6 +61,7 @@ pub(super) fn run_single(
 
     let replay_options = collector_factory::ReplayOptions {
         full_filenames,
+        hide_importlib,
         ..Default::default()
     };
     let mut collector = match collector_factory::build_replay_collector_with_options(

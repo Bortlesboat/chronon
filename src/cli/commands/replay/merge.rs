@@ -102,6 +102,7 @@ pub(super) fn run_merged_cli(
     opcodes: bool,
     merge_downsample: Option<std::num::NonZeroUsize>,
     full_filenames: bool,
+    hide_importlib: bool,
 ) {
     let format = format.expect("clap enforces --merge requires --format");
     let format = if format.supports_merge() {
@@ -124,6 +125,7 @@ pub(super) fn run_merged_cli(
         downsample_stride: merge_downsample,
         gecko_skip_idle: false,
         full_filenames,
+        hide_importlib,
     };
 
     run_merged_sources(sources, format, &output, &options, "merged replay");
@@ -224,6 +226,7 @@ fn run_merged_sources(
             filter_python_runtime: false,
             gecko_skip_idle: options.gecko_skip_idle,
             full_filenames: options.full_filenames,
+            hide_importlib: options.hide_importlib,
         },
     ) {
         Ok(collector) => collector,

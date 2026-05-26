@@ -1,9 +1,15 @@
 //! Binary collector for Chronon's binary sample format (`.chronon` or `.bin`).
+//!
+//! `--hide-importlib` and runtime filtering are applied at write time. The
+//! binary frame record does not carry `should_ignore`, so the runtime filter
+//! can't be reapplied on replay — applying it here keeps capture and replay
+//! in agreement.
 
 use std::fs::File;
 use std::io::BufWriter;
 
 use super::binary_format::{ProfileFramePosition, ProfileWriter, StatusFlags, WriteOptions};
+use super::stacks::FrameFilters;
 use super::utils::write_unknown_pc_name;
 use chronon_unwind::types::{FrameList, FrameRef};
 
@@ -15,7 +21,7 @@ pub struct BinaryCollector {
     frame_indices: Vec<u32>,
     unknown_pc_scratch: String,
     sample_count: u64,
-    filter_python_runtime: bool,
+    filters: FrameFilters,
 }
 
 impl BinaryCollector {
@@ -59,17 +65,26 @@ impl BinaryCollector {
             frame_indices: Vec::with_capacity(128),
             unknown_pc_scratch: String::with_capacity(32),
             sample_count: 0,
-            filter_python_runtime: false,
+            filters: FrameFilters::default(),
         })
     }
 
-    /// Set whether to filter Python runtime frames.
+    /// Drop native frames marked as Python runtime internals.
     #[must_use]
     pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
-        self.filter_python_runtime = filter;
+        self.filters.python_runtime = filter;
         self
     }
 
+    /// Drop importlib bootstrap frames from collected stacks.
+    #[must_use]
+    pub fn with_hide_importlib(mut self, hide: bool) -> Self {
+        self.filters.importlib = hide;
+        self
+    }
+
+    /// Returns true if a sample was actually written; empty (or fully filtered)
+    /// stacks are dropped to keep the spool free of zero-frame entries.
     fn write_frame_list(
         &mut self,
         process_id: i32,
@@ -77,18 +92,13 @@ impl BinaryCollector {
         timestamp_us: u64,
         frame_list: &FrameList,
         status: StatusFlags,
-    ) {
+    ) -> bool {
         self.frame_indices.clear();
 
         for frame_ref in frame_list.iter_all_flamegraph_order() {
-            if self.filter_python_runtime {
-                if let FrameRef::Native(nf) = frame_ref {
-                    if matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore) {
-                        continue;
-                    }
-                }
+            if self.filters.skip_frame(&frame_ref) {
+                continue;
             }
-
             let frame_idx = match frame_ref {
                 FrameRef::Python(pf) => self.writer.intern_frame_with_opcode(
                     pf.file_name.as_ref(),
@@ -123,6 +133,10 @@ impl BinaryCollector {
             self.frame_indices.push(frame_idx);
         }
 
+        if self.frame_indices.is_empty() {
+            return false;
+        }
+
         self.writer.write_sample_raw(
             thread_id,
             process_id as u32,
@@ -130,6 +144,7 @@ impl BinaryCollector {
             status,
             &self.frame_indices,
         );
+        true
     }
 }
 
@@ -142,14 +157,15 @@ impl Collector for BinaryCollector {
         frame_list: &FrameList,
         status: chronon_unwind::python::stack::ThreadStatus,
     ) -> std::io::Result<()> {
-        self.write_frame_list(
+        if self.write_frame_list(
             process_id,
             thread_id,
             timestamp_us,
             frame_list,
             status.into(),
-        );
-        self.sample_count += 1;
+        ) {
+            self.sample_count += 1;
+        }
         Ok(())
     }
 

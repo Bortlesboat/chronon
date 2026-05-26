@@ -122,6 +122,39 @@ mod speedscope_collector {
     }
 
     #[test]
+    fn test_speedscope_hide_importlib_drops_importlib_frames() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_speedscope_collector(&output_path).with_hide_importlib(true);
+        let frames = importlib_mixed_frames();
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let names: Vec<&str> = json["shared"]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .collect();
+        assert!(names.contains(&"user_func"), "{names:?}");
+        assert!(names.contains(&"<import foo.bar>"), "{names:?}");
+        assert!(!names.contains(&"_find_and_load_unlocked"), "{names:?}");
+        assert!(!names.contains(&"find_spec"), "{names:?}");
+    }
+
+    #[test]
     fn test_speedscope_frame_deduplication() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();

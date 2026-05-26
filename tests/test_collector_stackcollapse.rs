@@ -443,6 +443,67 @@ mod stackcollapse_collector {
     }
 
     #[test]
+    fn test_stackcollapse_hide_importlib_drops_importlib_frames() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = StackCollapseCollector::new().with_hide_importlib(true);
+        let frames = importlib_mixed_frames();
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).unwrap();
+        assert!(content.contains("user_func"), "{content}");
+        assert!(content.contains("<import foo.bar>"), "{content}");
+        assert!(!content.contains("_find_and_load_unlocked"), "{content}");
+        assert!(!content.contains("find_spec"), "{content}");
+        // Survivors must keep flamegraph (root→leaf) order: user_func is at index 0
+        // in the input (the leaf), <import foo.bar> at index 2. Flamegraph order
+        // reverses to root→leaf, so user_func must render AFTER <import foo.bar>.
+        let user_idx = content.find("user_func").unwrap();
+        let import_idx = content.find("<import foo.bar>").unwrap();
+        assert!(
+            import_idx < user_idx,
+            "frames must keep flamegraph (root→leaf) order after filtering: {content}"
+        );
+    }
+
+    #[test]
+    fn test_stackcollapse_all_importlib_filtered_records_nothing() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = StackCollapseCollector::new().with_hide_importlib(true);
+        let frames = importlib_only_frames();
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+
+        // THEN — sample is dropped, count must not be inflated.
+        assert_eq!(collector.sample_count(), 0);
+        Box::new(collector).finish(&output_path).unwrap();
+        let content = std::fs::read_to_string(&output_path).unwrap_or_default();
+        assert!(content.is_empty(), "no lines should be written: {content}");
+    }
+
+    #[test]
     fn test_stackcollapse_full_filenames() {
         // GIVEN -- same paths, but with full_filenames enabled
         let (_temp, output_path) = temp_output_path();

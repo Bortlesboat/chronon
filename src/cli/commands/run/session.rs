@@ -437,6 +437,7 @@ fn finalize_merged_output(
             downsample_stride: bundle.merge_root_downsample(),
             gecko_skip_idle: session.config.opts.gecko_skip_idle,
             full_filenames: session.config.opts.full_filenames,
+            hide_importlib: session.config.opts.hide_importlib,
         },
     );
 

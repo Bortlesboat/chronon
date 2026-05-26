@@ -118,9 +118,16 @@ pub fn python_path() -> String {
 
 /// Check if the Python interpreter supports concurrent.interpreters (Python 3.14+)
 pub fn supports_concurrent_interpreters() -> bool {
+    // Python builds can enable lazy imports by default, so a bare `from concurrent
+    // import interpreters` binds a proxy and always succeeds. Touch an
+    // attribute to force the real import and surface the ImportError on
+    // interpreters (3.13 and earlier) that don't ship the submodule.
     let python = python_path();
     let output = std::process::Command::new(&python)
-        .args(["-c", "from concurrent import interpreters"])
+        .args([
+            "-c",
+            "from concurrent import interpreters; interpreters.create",
+        ])
         .output();
     matches!(output, Ok(o) if o.status.success())
 }

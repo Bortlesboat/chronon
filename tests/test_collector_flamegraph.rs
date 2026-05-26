@@ -252,6 +252,34 @@ mod flamegraph_collector {
     }
 
     #[test]
+    fn test_flamegraph_hide_importlib_drops_importlib_frames() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = FlamegraphCollector::new(1234).with_hide_importlib(true);
+        let frames = importlib_mixed_frames();
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN
+        let content = std::fs::read_to_string(&output_path).unwrap();
+        assert!(content.contains("user_func"), "{content}");
+        // inferno HTML-escapes < and > in the SVG payload.
+        assert!(content.contains("&lt;import foo.bar&gt;"), "{content}");
+        assert!(!content.contains("_find_and_load_unlocked"), "{content}");
+        assert!(!content.contains("find_spec"), "{content}");
+    }
+
+    #[test]
     fn test_flamegraph_synthetic_frame() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
@@ -441,7 +469,7 @@ mod flamegraph_collector {
         }
 
         #[test]
-        fn test_flamegraph_hybrid_empty_stack() {
+        fn test_flamegraph_hybrid_empty_stack_is_not_counted() {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
             let mut collector = FlamegraphCollector::new(1234);
@@ -453,11 +481,11 @@ mod flamegraph_collector {
                 .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
 
-            // THEN
+            // THEN — empty input must not inflate the sample count.
             assert_eq!(
                 collector.sample_count(),
-                1,
-                "Sample should be counted even with empty stack"
+                0,
+                "empty stack must not be counted as a recorded sample"
             );
             Box::new(collector)
                 .finish(&output_path)

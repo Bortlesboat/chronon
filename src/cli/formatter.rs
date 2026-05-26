@@ -8,12 +8,35 @@ use chronon::FrameRef;
 #[cfg(feature = "native")]
 use chronon::NativeFrame;
 use chronon::{FrameInfo, StackFrame, StackFrameRef};
+use chronon_formats::collectors::is_importlib_frame;
 use colored::Colorize;
 
 use super::commands::dump_locals;
 use super::opcode_names;
 use super::source::SourceProvider;
 use super::PythonVersion;
+
+/// Filters applied while rendering frames for the `dump` command.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct DisplayFilters {
+    pub runtime: bool,
+    pub importlib: bool,
+}
+
+impl DisplayFilters {
+    #[must_use]
+    pub fn new(runtime: bool, importlib: bool) -> Self {
+        Self { runtime, importlib }
+    }
+
+    /// Clear filters that only act on Python frames — they're dead weight in
+    /// native-only mode and would silently drift if new ones get added.
+    #[must_use]
+    pub fn for_native_only(mut self) -> Self {
+        self.importlib = false;
+        self
+    }
+}
 
 struct NativeFrameDisplay<'a> {
     func_name: &'a str,
@@ -91,7 +114,6 @@ impl FormattedFrame {
 pub struct FrameFormatter<'a> {
     source_provider: Option<&'a mut SourceProvider>,
     show_source: bool,
-    filter_python_runtime: bool,
     /// Python (major, minor) version for opcode name resolution.
     python_version: Option<PythonVersion>,
     show_opcodes: bool,
@@ -103,7 +125,6 @@ impl<'a> FrameFormatter<'a> {
         Self {
             source_provider: None,
             show_source: false,
-            filter_python_runtime: false,
             python_version: None,
             show_opcodes: false,
             source_context: 0,
@@ -113,11 +134,6 @@ impl<'a> FrameFormatter<'a> {
     pub fn with_source(mut self, provider: &'a mut SourceProvider) -> Self {
         self.source_provider = Some(provider);
         self.show_source = true;
-        self
-    }
-
-    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
-        self.filter_python_runtime = filter;
         self
     }
 
@@ -136,14 +152,25 @@ impl<'a> FrameFormatter<'a> {
         self
     }
 
-    pub fn should_skip_frame_with_filter(frame: &StackFrameRef<'_>, filter: bool) -> bool {
-        if !filter {
-            return false;
+    pub fn should_skip_frame_with_filter(
+        frame: &StackFrameRef<'_>,
+        filters: DisplayFilters,
+    ) -> bool {
+        if filters.runtime {
+            if let StackFrameRef::Hybrid(StackFrame::Native(nf)) = frame {
+                if nf.should_ignore {
+                    return true;
+                }
+            }
         }
-        match frame {
-            StackFrameRef::Hybrid(StackFrame::Native(nf)) => nf.should_ignore,
-            _ => false,
+        if filters.importlib {
+            if let Some(py) = frame.as_python() {
+                if !py.is_synthetic() && is_importlib_frame(py.file_name.as_ref()) {
+                    return true;
+                }
+            }
         }
+        false
     }
 
     pub fn format_frame_info_detailed(
@@ -228,15 +255,19 @@ impl<'a> FrameFormatter<'a> {
     }
 
     #[cfg(any(feature = "native", test))]
-    pub fn should_skip_frame_ref_with_filter(frame: &FrameRef<'_>, filter: bool) -> bool {
-        if !filter {
-            return false;
-        }
+    pub fn should_skip_frame_ref_with_filter(
+        frame: &FrameRef<'_>,
+        filters: DisplayFilters,
+    ) -> bool {
         match frame {
             FrameRef::Native(nf) => {
-                nf.is_python_runtime || nf.symbol.as_ref().is_some_and(|sym| sym.should_ignore)
+                filters.runtime
+                    && (nf.is_python_runtime
+                        || nf.symbol.as_ref().is_some_and(|sym| sym.should_ignore))
             }
-            FrameRef::Python(_) => false,
+            FrameRef::Python(pf) => {
+                filters.importlib && !pf.is_synthetic() && is_importlib_frame(pf.file_name.as_ref())
+            }
         }
     }
 
@@ -385,12 +416,20 @@ mod tests {
         FrameInfo::new("test.py", LocationInfo::default(), "worker", None, false)
     }
 
+    fn runtime_only() -> DisplayFilters {
+        DisplayFilters::new(true, false)
+    }
+
+    fn importlib_only() -> DisplayFilters {
+        DisplayFilters::new(false, true)
+    }
+
     #[test]
     fn should_skip_native_frame_ref_for_python_runtime_without_symbol() {
         let frame = make_native_frame(true, None);
         assert!(FrameFormatter::should_skip_frame_ref_with_filter(
             &FrameRef::Native(&frame),
-            true,
+            runtime_only(),
         ));
     }
 
@@ -399,7 +438,7 @@ mod tests {
         let frame = make_native_frame(false, Some(true));
         assert!(FrameFormatter::should_skip_frame_ref_with_filter(
             &FrameRef::Native(&frame),
-            true,
+            runtime_only(),
         ));
     }
 
@@ -410,11 +449,11 @@ mod tests {
 
         assert!(!FrameFormatter::should_skip_frame_ref_with_filter(
             &FrameRef::Native(&native),
-            true,
+            runtime_only(),
         ));
         assert!(!FrameFormatter::should_skip_frame_ref_with_filter(
             &FrameRef::Python(&python),
-            true,
+            runtime_only(),
         ));
     }
 
@@ -425,11 +464,62 @@ mod tests {
 
         assert!(!FrameFormatter::should_skip_frame_ref_with_filter(
             &FrameRef::Native(&runtime_native),
-            false,
+            DisplayFilters::default(),
         ));
         assert!(!FrameFormatter::should_skip_frame_ref_with_filter(
             &FrameRef::Python(&python),
+            DisplayFilters::default(),
+        ));
+    }
+
+    fn make_importlib_frame() -> FrameInfo {
+        FrameInfo::new(
+            "<frozen importlib._bootstrap>",
+            LocationInfo::default(),
+            "_find_and_load_unlocked",
+            None,
             false,
+        )
+    }
+
+    #[test]
+    fn importlib_filter_drops_real_and_preserves_synthetic_for_frame_ref() {
+        let real = make_importlib_frame();
+        let synth = FrameInfo::synthetic("<import foo.bar>");
+        assert!(FrameFormatter::should_skip_frame_ref_with_filter(
+            &FrameRef::Python(&real),
+            importlib_only(),
+        ));
+        assert!(!FrameFormatter::should_skip_frame_ref_with_filter(
+            &FrameRef::Python(&synth),
+            importlib_only(),
+        ));
+    }
+
+    #[test]
+    fn importlib_filter_drops_real_and_preserves_synthetic_for_stack_frame_ref() {
+        // Exercise both Python and Hybrid(Python) — the Hybrid arm is the only
+        // one that goes through StackFrame::as_python, so a regression there
+        // would only be caught by the Hybrid case.
+        let real = make_importlib_frame();
+        let synth = FrameInfo::synthetic("<import foo.bar>");
+        let real_hybrid = StackFrame::Python(make_importlib_frame());
+        let synth_hybrid = StackFrame::Python(FrameInfo::synthetic("<import baz>"));
+        assert!(FrameFormatter::should_skip_frame_with_filter(
+            &StackFrameRef::Python(&real),
+            importlib_only(),
+        ));
+        assert!(!FrameFormatter::should_skip_frame_with_filter(
+            &StackFrameRef::Python(&synth),
+            importlib_only(),
+        ));
+        assert!(FrameFormatter::should_skip_frame_with_filter(
+            &StackFrameRef::Hybrid(&real_hybrid),
+            importlib_only(),
+        ));
+        assert!(!FrameFormatter::should_skip_frame_with_filter(
+            &StackFrameRef::Hybrid(&synth_hybrid),
+            importlib_only(),
         ));
     }
 

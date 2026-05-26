@@ -50,6 +50,27 @@ pub(crate) struct PythonAwareArgs {
     /// Disable the Python frame cache
     #[arg(long, help_heading = "Stack Unwinding")]
     pub no_cache: bool,
+
+    /// Synthesize `<import foo.bar>` frames around `_find_and_load_unlocked` regions.
+    ///
+    /// Without this, importlib bootstrap shows up as a generic stack of
+    /// `_find_and_load_unlocked`/`_gcd_import`/etc. frames; with it, each
+    /// import region is bracketed by a synthetic frame naming the module
+    /// being loaded, so the flamegraph shows which import is responsible.
+    ///
+    /// Implies `--hide-importlib` — the synthetic frames replace the
+    /// importlib bootstrap noise rather than sitting on top of it.
+    #[arg(long, help_heading = "Stack Unwinding")]
+    pub track_imports: bool,
+
+    /// Hide importlib bootstrap frames from collected stacks.
+    ///
+    /// Drops any frame whose file is in the `importlib` package
+    /// (`<frozen importlib._bootstrap>`, `<frozen importlib._bootstrap_external>`,
+    /// or any path under an `importlib/` directory). Synthetic
+    /// `<import foo.bar>` frames from `--track-imports` are preserved.
+    #[arg(long, help_heading = "Stack Unwinding")]
+    pub hide_importlib: bool,
 }
 
 #[derive(Args, Clone, Copy, Debug, Default)]
@@ -310,6 +331,10 @@ pub(crate) struct ReplayArgs {
     /// Show full file paths instead of basenames in output
     #[arg(long)]
     pub(crate) full_filenames: bool,
+
+    /// Drop importlib bootstrap frames from the replayed output.
+    #[arg(long)]
+    pub(crate) hide_importlib: bool,
 }
 
 #[derive(Args)]
@@ -379,6 +404,7 @@ impl RunArgs {
                 binary_compression: self.binary_compression,
                 gecko_skip_idle: self.gecko_skip_idle,
                 full_filenames: self.full_filenames,
+                hide_importlib: capture.hide_importlib,
             },
             startup_timeout: self.startup_timeout,
             bundle,

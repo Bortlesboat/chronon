@@ -16,6 +16,66 @@ use super::utils::FNV_PRIME;
 
 const FRAME_BUF_CAPACITY: usize = 32;
 
+/// Returns true for any frame whose file is part of the stdlib importlib package.
+///
+/// Matches the frozen `importlib` bootstrap modules
+/// (`<frozen importlib._bootstrap>`, `<frozen importlib._bootstrap_external>`)
+/// and any path that lives inside an `importlib/` directory. Both checks use
+/// word boundaries: unrelated names like `<frozen importlib_resources>`,
+/// `<frozen importlib.user_module>`, or `/home/me/importlibrary/foo.py` are
+/// preserved. Synthetic frames (`file_name == "~"`) never match, so
+/// `<import …>` frames emitted by `--track-imports` survive this filter.
+#[inline]
+#[must_use]
+pub fn is_importlib_frame(file: &str) -> bool {
+    if let Some(rest) = file.strip_prefix("<frozen importlib") {
+        // CPython only emits two frozen submodules under this prefix:
+        // `_bootstrap` and `_bootstrap_external`. Restrict the dotted-branch
+        // to those exact names so future or third-party freezes named like
+        // `<frozen importlib.user_module>` aren't silently dropped. The bare
+        // `<frozen importlib>` form (closing `>`) also matches.
+        return rest == ">"
+            || rest.starts_with("._bootstrap>")
+            || rest.starts_with("._bootstrap_external>");
+    }
+    // Match path components rather than substrings to avoid hitting things
+    // like `/home/me/importlibrary/foo.py`.
+    let bytes = file.as_bytes();
+    let needle = b"importlib/";
+    bytes
+        .windows(needle.len())
+        .enumerate()
+        .any(|(i, w)| w == needle && (i == 0 || bytes[i - 1] == b'/'))
+}
+
+/// Per-collector filter knobs applied while iterating frames.
+///
+/// `Default` is "filter nothing"; collectors flip individual fields based on
+/// CLI flags before recording.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrameFilters {
+    /// Drop native frames marked as Python runtime internals.
+    pub python_runtime: bool,
+    /// Drop importlib bootstrap frames (synthetic `<import …>` frames pass through).
+    pub importlib: bool,
+}
+
+impl FrameFilters {
+    /// True iff this frame should be dropped under the current filter set.
+    /// Synthetic frames (e.g. `<import …>`) always pass through.
+    #[inline]
+    pub fn skip_frame(&self, frame: &FrameRef<'_>) -> bool {
+        match frame {
+            FrameRef::Python(pf) => {
+                self.importlib && !pf.is_synthetic() && is_importlib_frame(pf.file_name.as_ref())
+            }
+            FrameRef::Native(nf) => {
+                self.python_runtime && matches!(nf.symbol.as_ref(), Some(s) if s.should_ignore)
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum FrameData {
     Python {
@@ -187,25 +247,18 @@ impl PointerHashedCounts {
     fn hash_frames<'a>(
         &mut self,
         frames: impl Iterator<Item = FrameRef<'a>>,
-        filter_python_runtime: bool,
+        filters: FrameFilters,
     ) -> bool {
         let mut seen_visible = false;
         for frame_ref in frames {
-            match frame_ref {
-                FrameRef::Python(pf) => {
-                    self.hash_python_frame(pf);
-                    seen_visible = true;
-                }
-                FrameRef::Native(nf) => {
-                    if filter_python_runtime
-                        && matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore)
-                    {
-                        continue;
-                    }
-                    self.hash_native_frame(nf);
-                    seen_visible = true;
-                }
+            if filters.skip_frame(&frame_ref) {
+                continue;
             }
+            match frame_ref {
+                FrameRef::Python(pf) => self.hash_python_frame(pf),
+                FrameRef::Native(nf) => self.hash_native_frame(nf),
+            }
+            seen_visible = true;
         }
         seen_visible
     }
@@ -214,33 +267,33 @@ impl PointerHashedCounts {
     fn collect_frames<'a>(
         &mut self,
         frames: impl Iterator<Item = FrameRef<'a>>,
-        filter_python_runtime: bool,
+        filters: FrameFilters,
     ) {
         self.frame_buf.clear();
         for frame_ref in frames {
+            if filters.skip_frame(&frame_ref) {
+                continue;
+            }
             match frame_ref {
                 FrameRef::Python(pf) => self.push_python_frame(pf),
-                FrameRef::Native(nf) => {
-                    if filter_python_runtime
-                        && matches!(nf.symbol.as_ref(), Some(sym) if sym.should_ignore)
-                    {
-                        continue;
-                    }
-                    self.push_native_frame(nf);
-                }
+                FrameRef::Native(nf) => self.push_native_frame(nf),
             }
         }
     }
 
+    /// Returns true if the sample was recorded (or aggregated into an
+    /// existing entry). Returns false when every frame was filtered out, so
+    /// callers can avoid inflating their `sample_count` with empty samples.
     #[inline]
+    #[must_use]
     pub(crate) fn record_frame_list(
         &mut self,
         frame_list: &FrameList,
-        filter_python_runtime: bool,
+        filters: FrameFilters,
         opcode_labels: Option<&OpcodeLabels>,
-    ) {
+    ) -> bool {
         if frame_list.is_empty() {
-            return;
+            return false;
         }
 
         self.hash_buf = 0;
@@ -249,39 +302,34 @@ impl PointerHashedCounts {
         let seen = if let Some(labels) = opcode_labels {
             self.hash_frames(
                 labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
-                filter_python_runtime,
+                filters,
             )
         } else {
-            self.hash_frames(
-                frame_list.iter_all_flamegraph_order(),
-                filter_python_runtime,
-            )
+            self.hash_frames(frame_list.iter_all_flamegraph_order(), filters)
         };
         if !seen {
-            return;
+            return false;
         }
 
         // Check if we've seen this stack before
         if self.try_increment_existing() {
-            return;
+            return true;
         }
 
         // Second pass: collect frame data
         if let Some(labels) = opcode_labels {
             self.collect_frames(
                 labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
-                filter_python_runtime,
+                filters,
             );
         } else {
-            self.collect_frames(
-                frame_list.iter_all_flamegraph_order(),
-                filter_python_runtime,
-            );
+            self.collect_frames(frame_list.iter_all_flamegraph_order(), filters);
         }
         if self.frame_buf.is_empty() {
-            return;
+            return false;
         }
         self.insert_and_reset_buffer();
+        true
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -337,6 +385,40 @@ mod tests {
     }
 
     #[test]
+    fn is_importlib_frame_matches_expected_inputs() {
+        for matches in [
+            "<frozen importlib._bootstrap>",
+            "<frozen importlib._bootstrap_external>",
+            "<frozen importlib>",
+            "importlib/_bootstrap.py",
+            "/usr/lib/python3.15/importlib/_bootstrap_external.py",
+            "/srv/py/importlib/util.py",
+        ] {
+            assert!(is_importlib_frame(matches), "expected match: {matches}");
+        }
+    }
+
+    #[test]
+    fn is_importlib_frame_preserves_lookalikes_and_synthetics() {
+        // Synthetic frames (`~`), lookalike frozen prefixes (importlib_resources),
+        // non-bootstrap dotted frozen modules, and lookalike paths must survive
+        // so `<import …>` markers and user code aren't accidentally dropped.
+        for preserved in [
+            "~",
+            "<frozen importlib_resources>",
+            "<frozen importlib_metadata>",
+            "<frozen importlibrary>",
+            "<frozen importlib.util>",
+            "<frozen importlib.user_module>",
+            "/home/me/importlibrary/foo.py",
+            "/srv/myimportlib/x.py",
+            "app/main.py",
+        ] {
+            assert!(!is_importlib_frame(preserved), "must preserve: {preserved}");
+        }
+    }
+
+    #[test]
     fn test_new_is_empty() {
         // GIVEN
         let counts = PointerHashedCounts::new();
@@ -353,7 +435,7 @@ mod tests {
         let frame_list = make_frame_list(&frames);
 
         // WHEN
-        counts.record_frame_list(&frame_list, false, None);
+        assert!(counts.record_frame_list(&frame_list, FrameFilters::default(), None));
 
         // THEN
         assert!(!counts.is_empty());
@@ -373,7 +455,7 @@ mod tests {
 
         // WHEN
         for _ in 0..50 {
-            counts.record_frame_list(&frame_list, false, None);
+            assert!(counts.record_frame_list(&frame_list, FrameFilters::default(), None));
         }
 
         // THEN
@@ -391,8 +473,16 @@ mod tests {
         let frames_b = vec![make_frame("func_b", "b.py", 2)];
 
         // WHEN
-        counts.record_frame_list(&make_frame_list(&frames_a), false, None);
-        counts.record_frame_list(&make_frame_list(&frames_b), false, None);
+        assert!(counts.record_frame_list(
+            &make_frame_list(&frames_a),
+            FrameFilters::default(),
+            None
+        ));
+        assert!(counts.record_frame_list(
+            &make_frame_list(&frames_b),
+            FrameFilters::default(),
+            None
+        ));
 
         // THEN
         let collapsed = counts.into_collapsed_counts();
@@ -413,7 +503,7 @@ mod tests {
         ];
 
         // WHEN
-        counts.record_frame_list(&make_frame_list(&frames), false, None);
+        assert!(counts.record_frame_list(&make_frame_list(&frames), FrameFilters::default(), None));
 
         // THEN
         let collapsed = counts.into_collapsed_counts();
@@ -429,7 +519,7 @@ mod tests {
         let frame_list = make_frame_list(&[]);
 
         // WHEN
-        counts.record_frame_list(&frame_list, false, None);
+        assert!(!counts.record_frame_list(&frame_list, FrameFilters::default(), None));
 
         // THEN
         assert!(counts.is_empty());
@@ -451,8 +541,8 @@ mod tests {
         );
 
         // WHEN
-        counts.record_frame_list(&frame_list_a, false, None);
-        counts.record_frame_list(&frame_list_b, false, None);
+        assert!(counts.record_frame_list(&frame_list_a, FrameFilters::default(), None));
+        assert!(counts.record_frame_list(&frame_list_b, FrameFilters::default(), None));
 
         // THEN
         let collapsed = counts.into_collapsed_counts();

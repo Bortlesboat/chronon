@@ -386,6 +386,147 @@ mod gecko_collector {
     }
 
     #[test]
+    fn test_gecko_all_importlib_filtered_emits_no_samples() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path).with_hide_importlib(true);
+        let frames = importlib_only_frames();
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        assert_eq!(collector.sample_count(), 0);
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN — gecko removes the output entirely when sample_count is 0.
+        assert!(
+            !std::path::Path::new(&output_path).exists(),
+            "output file must be removed when no samples were recorded"
+        );
+    }
+
+    #[test]
+    fn test_gecko_thread_survives_when_first_sample_is_fully_filtered() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path).with_hide_importlib(true);
+        let filtered = make_frame_list(&importlib_only_frames());
+        let surviving = make_frame_list(&[make_frame("user_func", "app.py", 10)]);
+
+        // WHEN
+        collector
+            .collect(0, 7, 1_000_000, &filtered, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(0, 7, 1_001_000, &surviving, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(0, 8, 1_002_000, &surviving, ThreadStatus::empty())
+            .unwrap();
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let tids: std::collections::HashSet<u64> = json["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["tid"].as_u64())
+            .collect();
+        assert!(tids.contains(&7), "{tids:?}");
+        assert!(tids.contains(&8), "{tids:?}");
+    }
+
+    #[test]
+    fn test_gecko_meta_interval_not_inflated_by_trailing_filtered_samples() {
+        // GIVEN — 5 surviving samples 1 ms apart, then 100 trailing filtered
+        // samples. interval = last_sample_time_ms / sample_count, so without
+        // the fix last_sample_time_ms jumps to 104 ms while sample_count stays
+        // at 5 (interval ≈ 21 ms).
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = GeckoCollector::new(&output_path, 1_000_000, 1000)
+            .expect("collector")
+            .with_hide_importlib(true);
+        let filtered = make_frame_list(&importlib_only_frames());
+        let surviving = make_frame_list(&[make_frame("user_func", "app.py", 10)]);
+
+        // WHEN
+        for i in 0..5 {
+            collector
+                .collect(
+                    0,
+                    1,
+                    1_000_000 + i * 1000,
+                    &surviving,
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
+        }
+        for i in 5..105 {
+            collector
+                .collect(0, 1, 1_000_000 + i * 1000, &filtered, ThreadStatus::empty())
+                .unwrap();
+        }
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let interval_ms = json["meta"]["interval"].as_f64().expect("interval");
+        assert!(interval_ms < 5.0, "got {interval_ms} ms");
+    }
+
+    #[test]
+    fn test_gecko_hide_importlib_drops_importlib_frames() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path).with_hide_importlib(true);
+        let frames = importlib_mixed_frames();
+
+        // WHEN
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+        Box::new(collector).finish(&output_path).unwrap();
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let strings: Vec<&str> = json["shared"]["stringArray"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.as_str())
+            .collect();
+        assert!(
+            strings.iter().any(|s| s.contains("user_func")),
+            "{strings:?}"
+        );
+        assert!(strings.contains(&"<import foo.bar>"), "{strings:?}");
+        assert!(
+            !strings
+                .iter()
+                .any(|s| s.contains("_find_and_load_unlocked")),
+            "{strings:?}"
+        );
+        assert!(
+            !strings.iter().any(|s| s.contains("find_spec")),
+            "{strings:?}"
+        );
+    }
+
+    #[test]
     fn test_gecko_gil_markers() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();

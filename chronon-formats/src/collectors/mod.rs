@@ -17,6 +17,7 @@ pub use gecko::{GeckoCollector, GeckoOptions};
 pub use opcode_labels::{OpcodeLabels, OpcodeNameTable};
 pub use speedscope::SpeedscopeCollector;
 pub use stackcollapse::StackCollapseCollector;
+pub use stacks::{is_importlib_frame, FrameFilters};
 
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::FrameList;

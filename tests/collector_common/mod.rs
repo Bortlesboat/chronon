@@ -39,6 +39,48 @@ pub fn make_frame_list(frames: &[FrameInfo]) -> FrameList {
     FrameList::owned(frames.to_vec())
 }
 
+/// User code + frozen importlib + synthetic `<import …>` + importlib/ path frame.
+/// Used by every collector's `hide_importlib` test.
+pub fn importlib_mixed_frames() -> Vec<FrameInfo> {
+    vec![
+        make_frame("user_func", "app.py", 10),
+        make_frame(
+            "_find_and_load_unlocked",
+            "<frozen importlib._bootstrap>",
+            1170,
+        ),
+        FrameInfo::synthetic("<import foo.bar>"),
+        make_frame(
+            "find_spec",
+            "/usr/lib/python3.15/importlib/_bootstrap_external.py",
+            1604,
+        ),
+    ]
+}
+
+/// Stack made entirely of frames that `hide_importlib` will drop. Used to
+/// verify collectors don't emit phantom empty/state-only samples when every
+/// frame is filtered out.
+pub fn importlib_only_frames() -> Vec<FrameInfo> {
+    vec![
+        make_frame(
+            "_find_and_load_unlocked",
+            "<frozen importlib._bootstrap>",
+            1170,
+        ),
+        make_frame(
+            "_call_with_frames_removed",
+            "<frozen importlib._bootstrap>",
+            488,
+        ),
+        make_frame(
+            "find_spec",
+            "/usr/lib/python3.15/importlib/_bootstrap_external.py",
+            1604,
+        ),
+    ]
+}
+
 pub fn make_chain_frame_list(
     fresh: Vec<FrameInfo>,
     cached: Vec<FrameInfo>,

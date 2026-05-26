@@ -22,6 +22,8 @@ pub struct RunOptions {
     pub gecko_skip_idle: bool,
     /// Show full file paths instead of basenames in output.
     pub full_filenames: bool,
+    /// Drop importlib bootstrap frames from collected stacks.
+    pub hide_importlib: bool,
 }
 
 /// How a profiling run participates in the merged-subprocess bundle pipeline.
