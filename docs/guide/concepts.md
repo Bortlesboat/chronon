@@ -465,11 +465,11 @@ Two options control how much data Chronon collects, regardless of format.
 
 `--rate` sets how frequently each captured thread is sampled. The value
 is specified in samples per second per thread and accepts shorthand
-suffixes (`1k` for 1,000, `10k` for 10,000, and so on). The default is
-`100` (100 samples/sec/thread), which provides good statistical
-resolution with low overhead for most workloads. Set to `0` for maximum
-rate: Chronon collects as fast as it can with no sleeping between
-sampling passes.
+suffixes (`1k` for 1,000, `10k` for 10,000, and so on), including
+decimals like `12.3k`. The default is `100` (100 samples/sec/thread),
+which provides good statistical resolution with low overhead for most
+workloads. Set to `0` (or `max`) for maximum rate: Chronon collects as
+fast as it can with no sleeping between sampling passes.
 
 Higher sample counts provide finer-grained statistical resolution, which
 matters when you need to distinguish events that happen within a few
@@ -479,8 +479,9 @@ and you do not want the profiler competing for cores.
 
 ### Duration
 
-`--duration` sets how long to profile, in seconds. The default is `0`,
-which means:
+`--duration` sets how long to profile. It accepts unit suffixes —
+`30`, `30s`, `1.5m`, `250ms`, `2h` — and bare numbers are treated as
+seconds. The default is `0`, which means:
 
 - **When launching a command** (`run -- python3 pipeline.py`): profile until
   the process exits.

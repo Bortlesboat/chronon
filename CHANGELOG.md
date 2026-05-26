@@ -8,6 +8,23 @@ This file records the changes in each release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Startup flamegraphs now show which import is slow by default.**
+  `chronon run` and `chronon dump` now bracket each importlib region
+  with a synthetic `<import foo.bar>` frame naming the module being
+  loaded, and drop the underlying `_find_and_load_unlocked` /
+  `_gcd_import` / `_call_with_frames_removed` tower. A startup-heavy
+  flamegraph that used to be an indistinguishable wall of identical
+  bootstrap stacks is now collapsed into one labelled frame per
+  import, so the slow import is immediately obvious. Pass
+  `--show-importlib` for the raw bootstrap view if you are debugging
+  the import machinery itself.
+- **`chronon replay --hide-importlib`** drops importlib bootstrap
+  frames from a binary capture at replay time. Useful when the binary
+  was captured with `--show-importlib`; under the default capture,
+  the bootstrap frames are already gone and this flag is a no-op.
+
 ## [0.5.0] - 2026-05-21
 
 ### Added

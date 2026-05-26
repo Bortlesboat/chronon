@@ -107,6 +107,42 @@ chronon run --mode gil --duration 60 --format gecko -o gil.gecko.json --pid 1234
 
 ---
 
+## How to find slow imports
+
+You are profiling a startup-heavy script. Chronon shows you the slow
+import directly: by default, each importlib region is collapsed into
+a single `<import foo.bar>` synthetic frame naming the module being
+loaded, and the underlying bootstrap tower is hidden.
+
+```bash
+chronon run -- python3 startup.py
+```
+
+A fat `<import torch>` in the resulting flamegraph immediately tells
+you where startup time went, where the same workload used to show an
+indistinguishable wall of `_find_and_load_unlocked` / `_gcd_import` /
+`_call_with_frames_removed` stacks.
+
+If you need the raw bootstrap tower back, for example to debug the
+import machinery itself, pass `--show-importlib`:
+
+```bash
+chronon run --show-importlib -- python3 startup.py
+```
+
+If you captured a binary with `--show-importlib` and later decide you
+want the noise stripped, `chronon replay --hide-importlib` filters it
+out at replay time:
+
+```bash
+chronon replay profile.bin --hide-importlib -o profile.svg
+```
+
+Under the default capture, the bootstrap frames are already gone, so
+`replay --hide-importlib` is a no-op in that case.
+
+---
+
 ## How to find exception-handling hotspots
 
 _(This mode requires **Python 3.15+** in order to read the per-thread exception state.)_
@@ -421,13 +457,14 @@ PID inserted before the extension:
 ### Poll interval
 
 The `--poll-interval` flag controls how frequently Chronon checks for
-new children, in milliseconds:
+new children. It accepts unit suffixes (`100ms`, `1s`); a bare number
+is treated as milliseconds:
 
 ```bash
-chronon run --subprocesses --poll-interval 100 -- python3 parallel_etl.py
+chronon run --subprocesses --poll-interval 100ms -- python3 parallel_etl.py
 ```
 
-The default is 500 ms. Lower values detect children faster but consume
+The default is `500ms`. Lower values detect children faster but consume
 more resources. Higher values reduce overhead but may miss very
 short-lived processes.
 

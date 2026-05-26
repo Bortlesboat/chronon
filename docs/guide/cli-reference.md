@@ -48,8 +48,8 @@ For practical guidance on choosing `wall`, `cpu`, `gil`, `all`, and
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--rate <RATE>`, `-r <RATE>` | `100` | Sample rate per captured thread. Values: `100`, `1k`, `10k`, `100k`, `1m`, or `0` for maximum |
-| `--duration <SECONDS>`, `-d <SECONDS>` | `0` | Profiling duration. `0` means until exit or Ctrl+C |
+| `--rate <RATE>`, `-r <RATE>` | `100` | Sample rate per captured thread. Values: `100`, `1k`, `10k`, `100k`, `1m`, decimals like `12.3k`, or `0`/`max` for maximum |
+| `--duration <DURATION>`, `-d <DURATION>` | `0` | Profiling duration. Accepts unit suffixes: `30`, `30s`, `1.5m`, `250ms`, `2h`. Bare numbers are seconds. `0` means until exit or Ctrl+C |
 | `--mode <MODE>` | `wall` | Sampling mode: `wall`, `cpu`, `gil`, `all`, `exception` |
 | `--blocking` | off | Suspend threads during each sample for consistent snapshots |
 
@@ -74,6 +74,7 @@ For hybrid Python + native stack behavior and trade-offs, see
 | `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native mode |
 | `--no-gc` | off | Exclude garbage collection frames |
 | `--opcodes` | off | Insert synthetic per-frame opcode markers into the captured stacks (works best with `--format stackcollapse`) |
+| `--show-importlib` | off | Show the raw `_find_and_load_unlocked` bootstrap tower instead of the default `<import foo.bar>` synthetic frames. Useful when debugging the import machinery itself. See [How-To: Find slow imports](how-to.md#how-to-find-slow-imports). |
 
 !!! note "Option interactions"
 
@@ -111,8 +112,8 @@ For recursive child-process behavior and output naming, see
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--subprocesses` | off | Track and profile child processes recursively |
-| `--poll-interval <MS>` | `500` | How often to scan for new child processes (milliseconds) |
-| `--startup-timeout <MS>` | `500` | How long to wait after the initial traced attach for the target's Python runtime to become ready. Increase for targets with heavy import paths (large ML stacks). |
+| `--poll-interval <DURATION>` | `500ms` | How often to scan for new child processes. Accepts unit suffixes (`500ms`, `1s`); bare numbers are milliseconds. |
+| `--startup-timeout <DURATION>` | `500ms` | How long to wait after the initial traced attach for the target's Python runtime to become ready. Accepts unit suffixes; bare numbers are milliseconds. Increase for targets with heavy import paths (large ML stacks). |
 
 
 ### Control channel options
@@ -256,6 +257,7 @@ One of these is required:
 | `--no-source` | off | Don't display source code context alongside frames |
 | `--source-context <LINES>` | `0` | Source lines to show before and after the active line (`0` = active line only) |
 | `--opcodes` | off | Show bytecode opcodes for Python frames |
+| `--show-importlib` | off | Show the raw `_find_and_load_unlocked` bootstrap tower instead of the default `<import foo.bar>` synthetic frames. |
 | `--blocking` | off | Suspend threads during the dump for consistent snapshots |
 
 
@@ -337,7 +339,7 @@ chronon benchmark <PID> [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--duration <SECONDS>`, `-d <SECONDS>` | `10` | Benchmark duration |
+| `--duration <DURATION>`, `-d <DURATION>` | `10s` | Benchmark duration. Accepts unit suffixes (`10s`, `1.5m`, `500ms`); bare numbers are seconds. |
 | `--threads <MODE>` | `all` | Which threads to sample: `all`, `main`, `active` |
 | `--no-cache` | off | Disable frame caching (for comparison) |
 | `--native` | off | Include native stack unwinding |
@@ -400,6 +402,7 @@ chronon replay <INPUT> [OPTIONS]
 | `--output <FILE>`, `-o <FILE>` | auto | Output file path |
 | `--opcodes` | off | Insert synthetic per-frame opcode markers into the replayed output (requires the original profile to have been captured with `--opcodes`) |
 | `--full-filenames` | off | Show full file paths instead of basenames in output |
+| `--hide-importlib` | off | Drop importlib bootstrap frames from the replayed output. Useful when the binary was captured with `--show-importlib`; under the default capture, the bootstrap frames are already gone and this flag is a no-op. |
 
 !!! note "Progress and intermediate files"
 

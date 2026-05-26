@@ -731,8 +731,9 @@ mod tests {
 
     fn dump_opts_from_flags(python: PythonAwareArgs) -> DumpOptions {
         // Route the args through CaptureOptions::for_dump so the
-        // `--track-imports` → `--hide-importlib` implication is exercised
-        // end-to-end, not bypassed by setting both flags directly.
+        // mapping from `show_importlib` to `track_imports` and
+        // `hide_importlib` is exercised end-to-end, not bypassed by
+        // setting fields directly.
         DumpOptions {
             display: DumpDisplayOptions::default(),
             capture: CaptureOptions::for_dump(
@@ -787,24 +788,28 @@ mod tests {
     }
 
     #[test]
-    fn display_filters_propagates_importlib_through_for_dump() {
-        // for_dump must (a) propagate --hide-importlib straight through and
-        // (b) imply it from --track-imports; (c) leave the flag off when
-        // neither was requested. All three flow into display_filters.importlib.
-        let hide = dump_opts_from_flags(PythonAwareArgs {
-            hide_importlib: true,
-            ..Default::default()
-        });
-        let track = dump_opts_from_flags(PythonAwareArgs {
-            track_imports: true,
-            ..Default::default()
-        });
-        let none = dump_opts_from_flags(PythonAwareArgs::default());
+    fn display_filters_default_hides_importlib() {
+        // Default behavior: tracking and hiding both on, so the bootstrap
+        // tower is filtered out and `<import foo.bar>` synthetics take its place.
+        let default = dump_opts_from_flags(PythonAwareArgs::default());
 
-        assert!(display_filters(&hide).importlib);
-        assert!(display_filters(&track).importlib);
-        assert!(!display_filters(&none).importlib);
-        // Sanity-check the implication that lives in for_dump itself.
-        assert!(track.capture.hide_importlib);
+        assert!(display_filters(&default).importlib);
+        assert!(default.capture.track_imports);
+        assert!(default.capture.hide_importlib);
+    }
+
+    #[test]
+    fn display_filters_show_importlib_disables_both_tracking_and_hiding() {
+        // --show-importlib is a single opt-out that turns off both
+        // synthetic frames and the importlib hiding, giving the raw
+        // `_find_and_load_unlocked` tower.
+        let raw = dump_opts_from_flags(PythonAwareArgs {
+            show_importlib: true,
+            ..Default::default()
+        });
+
+        assert!(!display_filters(&raw).importlib);
+        assert!(!raw.capture.track_imports);
+        assert!(!raw.capture.hide_importlib);
     }
 }

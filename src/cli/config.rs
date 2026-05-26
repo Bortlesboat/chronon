@@ -73,8 +73,8 @@ impl Default for CaptureOptions {
             cache_frames: true,
             locals: false,
             collect_stats: false,
-            track_imports: false,
-            hide_importlib: false,
+            track_imports: true,
+            hide_importlib: true,
         }
     }
 }
@@ -101,10 +101,11 @@ impl CaptureOptions {
             cache_frames: !args.python.no_cache,
             locals: false,
             collect_stats,
-            track_imports: args.python.track_imports,
-            // --track-imports replaces importlib noise with synthetic frames,
-            // so always strip the originals when it's on.
-            hide_importlib: args.python.hide_importlib || args.python.track_imports,
+            // Tracking and hiding move together: synthetics replace the
+            // bootstrap tower (rather than sit on top of it), and
+            // --show-importlib opts out of both at once for a raw view.
+            track_imports: !args.python.show_importlib,
+            hide_importlib: !args.python.show_importlib,
         }
     }
 
@@ -131,8 +132,8 @@ impl CaptureOptions {
             cache_frames: !python.no_cache,
             locals,
             collect_stats: false,
-            track_imports: python.track_imports,
-            hide_importlib: python.hide_importlib || python.track_imports,
+            track_imports: !python.show_importlib,
+            hide_importlib: !python.show_importlib,
         }
     }
 
@@ -148,6 +149,11 @@ impl CaptureOptions {
             blocking: base.blocking,
             cache_frames,
             collect_stats,
+            // Benchmark measures raw sampling throughput — keep the
+            // unwinder lean and skip the import-tracking machinery even
+            // though the run/dump defaults turn it on.
+            track_imports: false,
+            hide_importlib: false,
             ..Self::default()
         }
     }
@@ -255,13 +261,10 @@ impl CaptureOptions {
         if self.opcodes {
             cmd.arg("--opcodes");
         }
-        if self.track_imports {
-            cmd.arg("--track-imports");
-        }
-        // --track-imports already implies hiding, so only re-emit when it
-        // was requested standalone.
-        if self.hide_importlib && !self.track_imports {
-            cmd.arg("--hide-importlib");
+        // Tracking and hiding move together on the run/dump side; one
+        // --show-importlib flag opts out of both for a raw bootstrap view.
+        if !self.track_imports {
+            cmd.arg("--show-importlib");
         }
     }
 }
