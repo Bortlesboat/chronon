@@ -16,7 +16,7 @@ use super::types::{StartupProbeContext, StartupResult, StartupTarget};
 /// Maximum retry attempts when killing a child after a failed startup probe.
 ///
 /// Linux needs retries because ptrace-exit zombies can delay `waitpid`
-/// reaping; macOS does not need retries.
+/// reaping.
 #[cfg(target_os = "linux")]
 const FAILED_SPAWN_CLEANUP_MAX_RETRIES: usize = 25;
 /// Delay between child-cleanup retry attempts on Linux.
@@ -24,12 +24,14 @@ const FAILED_SPAWN_CLEANUP_MAX_RETRIES: usize = 25;
 const FAILED_SPAWN_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 /// Maximum retry attempts when killing a child after a failed startup probe.
 ///
-/// macOS does not need retries (no ptrace-exit zombie issue).
+/// macOS does not have Linux's ptrace-exit zombie issue, but SIGKILL delivery
+/// is still asynchronous. A short poll avoids false cleanup notes without
+/// adding the larger Linux retry budget to every failed startup.
 #[cfg(target_os = "macos")]
-const FAILED_SPAWN_CLEANUP_MAX_RETRIES: usize = 0;
-/// Delay between child-cleanup retry attempts (unused on macOS).
+const FAILED_SPAWN_CLEANUP_MAX_RETRIES: usize = 5;
+/// Delay between child-cleanup retry attempts on macOS.
 #[cfg(target_os = "macos")]
-const FAILED_SPAWN_CLEANUP_RETRY_INTERVAL: Duration = Duration::ZERO;
+const FAILED_SPAWN_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 #[cfg(target_os = "linux")]
 pub(super) fn process_has_loaded_libpython(pid: i32) -> bool {
@@ -64,8 +66,10 @@ pub(super) fn direct_child_looks_like_python(pid: i32) -> bool {
 
 /// Outcome of probing a wrapper's direct children for an unwinder target.
 pub(super) enum DirectChildProbe {
-    /// Single Python child whose unwinder built successfully.
-    Selected(StartupTarget),
+    /// Single Python child whose unwinder built successfully. Boxed because
+    /// [`StartupTarget`] carries an [`AnyUnwinder`] that dwarfs the other
+    /// variants.
+    Selected(Box<StartupTarget>),
     /// Single Python child found, but unwinder creation failed (e.g. runtime
     /// not initialised yet, or the kernel denied memory access). The caller
     /// records the error so timeout-fallback classification matches the
@@ -92,9 +96,9 @@ pub(super) fn try_create_direct_child_target(
     match candidates {
         [] => Ok(DirectChildProbe::NoCandidates),
         &[child_pid] => match context.create_unwinder(child_pid) {
-            Ok(unwinder) => Ok(DirectChildProbe::Selected(StartupTarget::new(
+            Ok(unwinder) => Ok(DirectChildProbe::Selected(Box::new(StartupTarget::new(
                 child_pid, unwinder,
-            ))),
+            )))),
             // The child was here when we scanned /proc but has already
             // exited. Surface that directly instead of grinding on through
             // the deadline and reporting a generic timeout.

@@ -649,12 +649,12 @@ fn search_process_maps_macos(
 
     match result {
         ControlFlow::Break(r) => r,
-        ControlFlow::Continue(()) if header_reads_denied > 0 => Err(macos_permission_denied(
-            format!(
+        ControlFlow::Continue(()) if header_reads_denied > 0 => {
+            Err(macos_permission_denied(format!(
                 "Cannot read memory from PID {pid} via mach_vm_read_overwrite \
                  ({header_reads_denied} candidate {substr} region read(s) denied by the kernel)"
-            ),
-        )),
+            )))
+        }
         ControlFlow::Continue(()) => Ok(0),
     }
 }

@@ -4,7 +4,8 @@ use crate::process::ProcessMemory;
 use crate::types::address::RemoteAddress;
 use crate::types::error::{Error, Result};
 use mach2::kern_return::{
-    KERN_INVALID_ADDRESS, KERN_INVALID_ARGUMENT, KERN_PROTECTION_FAILURE, KERN_SUCCESS,
+    KERN_CODESIGN_ERROR, KERN_FAILURE, KERN_INVALID_ADDRESS, KERN_INVALID_ARGUMENT,
+    KERN_INVALID_TASK, KERN_NO_ACCESS, KERN_PROTECTION_FAILURE, KERN_SUCCESS, KERN_TERMINATED,
 };
 use mach2::mach_types::task_t;
 use mach2::message::mach_msg_type_number_t;
@@ -76,6 +77,24 @@ fn raw_proc_pidpath(pid: i32, buf: &mut [u8]) -> i32 {
             buf.len() as u32,
         )
     }
+}
+
+fn mach_vm_error(operation: &str, kr: i32) -> std::io::Error {
+    let errno = match kr {
+        KERN_PROTECTION_FAILURE
+        | KERN_NO_ACCESS
+        | KERN_CODESIGN_ERROR
+        | KERN_FAILURE
+        | KERN_INVALID_TASK => Some(libc::EACCES),
+        KERN_TERMINATED => Some(libc::ESRCH),
+        KERN_INVALID_ADDRESS | KERN_INVALID_ARGUMENT => Some(libc::EFAULT),
+        _ => None,
+    };
+
+    errno.map_or_else(
+        || std::io::Error::other(format!("{operation} failed: kern_return {kr}")),
+        std::io::Error::from_raw_os_error,
+    )
 }
 
 /// Check whether a process is still alive.
@@ -320,17 +339,11 @@ impl MacOSProcess {
         };
 
         if kr != KERN_SUCCESS {
-            let source = match kr {
-                KERN_PROTECTION_FAILURE => std::io::Error::from_raw_os_error(libc::EACCES),
-                KERN_INVALID_ARGUMENT => std::io::Error::from_raw_os_error(libc::EFAULT),
-                _ => std::io::Error::other(format!("mach_vm_write failed: kern_return {kr}")),
-            };
-
-            return Err(Error::MemoryWrite {
-                address: addr,
-                size: data.len(),
-                source,
-            });
+            return Err(Error::memory_write(
+                addr,
+                data.len(),
+                mach_vm_error("mach_vm_write", kr),
+            ));
         }
 
         Ok(())
@@ -353,31 +366,23 @@ impl ProcessMemory for MacOSProcess {
         };
 
         if kr != KERN_SUCCESS {
-            let source = match kr {
-                KERN_PROTECTION_FAILURE => std::io::Error::from_raw_os_error(libc::EACCES),
-                KERN_INVALID_ARGUMENT => std::io::Error::from_raw_os_error(libc::EFAULT),
-                _ => std::io::Error::other(format!(
-                    "mach_vm_read_overwrite failed: kern_return {kr}"
-                )),
-            };
-
-            return Err(Error::MemoryRead {
-                address: addr_usize,
-                size: buf.len(),
-                source,
-            });
+            return Err(Error::memory_read(
+                addr_usize,
+                buf.len(),
+                mach_vm_error("mach_vm_read_overwrite", kr),
+            ));
         }
 
         // mach_vm_size_t (u64) to usize: lossless on 64-bit platform
         if size as usize != buf.len() {
-            return Err(Error::MemoryRead {
-                address: addr_usize,
-                size: buf.len(),
-                source: std::io::Error::new(
+            return Err(Error::memory_read(
+                addr_usize,
+                buf.len(),
+                std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     format!("short read: {} of {} bytes", size, buf.len()),
                 ),
-            });
+            ));
         }
 
         Ok(())
@@ -429,5 +434,37 @@ mod tests {
             "invalid pid should map to ProcessNotFound, got: {:?}",
             result
         );
+    }
+
+    #[test]
+    fn test_mach_vm_error_maps_kern_returns_to_errno() {
+        for (kr, errno) in [
+            (KERN_PROTECTION_FAILURE, libc::EACCES),
+            (KERN_NO_ACCESS, libc::EACCES),
+            (KERN_FAILURE, libc::EACCES),
+            (KERN_INVALID_TASK, libc::EACCES),
+            (KERN_CODESIGN_ERROR, libc::EACCES),
+            (KERN_INVALID_ADDRESS, libc::EFAULT),
+            (KERN_INVALID_ARGUMENT, libc::EFAULT),
+            (KERN_TERMINATED, libc::ESRCH),
+        ] {
+            let err = mach_vm_error("mach_vm_read_overwrite", kr);
+            assert_eq!(
+                err.raw_os_error(),
+                Some(errno),
+                "kern_return {kr} should map to errno {errno}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mach_vm_permission_errno_surfaces_through_process_error() {
+        let err = Error::memory_read(
+            0x1234,
+            8,
+            mach_vm_error("mach_vm_read_overwrite", KERN_INVALID_TASK),
+        );
+
+        assert!(err.is_permission_denied());
     }
 }

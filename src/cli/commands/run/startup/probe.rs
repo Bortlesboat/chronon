@@ -451,7 +451,7 @@ pub(super) fn probe_startup(
                                 child_pid = child_target.pid,
                                 "startup selected forked Python child"
                             );
-                            target = Some(child_target);
+                            target = Some(*child_target);
                             return Ok(true);
                         }
                         DirectChildProbe::NotReady(err) => errors.record(&err),
