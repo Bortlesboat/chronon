@@ -12,16 +12,8 @@ integration effectively, from first setup to advanced workflows.
 
 ## Setup and installation
 
-Install Chronon with the Jupyter extra to pull in IPython as a
-dependency:
-
-```bash
-pip install chronon[jupyter]
-```
-
-If you already have IPython or Jupyter installed in your environment,
-plain `pip install chronon` is sufficient; the extension only
-requires IPython's magic system, which you already have.
+Install Chronon and IPython in the notebook kernel environment.
+Load the extension to use the `%%profile` magic.
 
 !!! tip "Virtual environments"
 

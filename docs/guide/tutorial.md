@@ -13,12 +13,8 @@ Start here if you have never used Chronon before.
 
 ## Installation
 
-Install a pre-built binary from the
-[releases page](https://github.com/pablogsal/chronon/releases), or via pip:
-
-```bash
-pip install chronon
-```
+Install Chronon as described in the project README.
+The [source repository](https://github.com/hudson-trading/chronon) contains the code and issue tracker.
 
 Verify the installation:
 
