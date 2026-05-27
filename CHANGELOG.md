@@ -8,6 +8,8 @@ This file records the changes in each release.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-05-27
+
 ### Changed
 
 - **Startup flamegraphs now show which import is slow by default.**
@@ -24,6 +26,36 @@ This file records the changes in each release.
   frames from a binary capture at replay time. Useful when the binary
   was captured with `--show-importlib`; under the default capture,
   the bootstrap frames are already gone and this flag is a no-op.
+- **`--rate` is per captured thread, not aggregated across the
+  process.** This was always the implementation behaviour; the help
+  text, README, and concept docs now say so, and the live progress
+  line speaks the same language: `samples` is now `records`,
+  `iterations` is `passes`, `failed samples` is `failed attempts`.
+  Achieved-rate readouts gain a decimal place (`12.345 kHz`) so
+  sub-Hz drift around the requested rate is actually visible.
+
+### Fixed
+
+- **`chronon run` swallowed the child exit code on traced-startup
+  and native flows.** The 0.5.0 fix only covered the
+  `std::process::Child::wait` path; under ptrace-based startup (the
+  default for `chronon run`) the wait status was reaped by the
+  unwinder's detach and never made it back to the wrapper. The
+  terminal status is now recorded on the process controller and
+  handed back through detach, so spawned runs return the child's real
+  exit code across plain, blocking, `--native`, and `--native-only`
+  modes.
+- **`chronon run` on a permission-denied target reported a generic
+  startup timeout.** The startup probe now remembers the first
+  `EACCES` it sees while polling for Python, and on timeout surfaces
+  the same permission-denied diagnostic (with the `sudo` /
+  `ptrace_scope` hint) that the attach path already used.
+- **Speedscope opened the wrong profile by default for multi-threaded
+  captures.** The viewer now lands on the Linux main thread (matched
+  by `tid == pid`) instead of whichever profile sorted first,
+  matching what Gecko already did. Chrometrace gives the main thread
+  the same sort priority so trace viewers place it above worker
+  threads.
 
 ## [0.5.0] - 2026-05-21
 
@@ -273,6 +305,7 @@ First stable release.
 
 Initial release.
 
+[0.6.0]: https://github.com/hudson-trading/chronon/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hudson-trading/chronon/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hudson-trading/chronon/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/hudson-trading/chronon/compare/v0.3.0...v0.3.1
