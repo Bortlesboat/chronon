@@ -62,21 +62,39 @@ pub(super) fn direct_child_looks_like_python(pid: i32) -> bool {
     classify_process_executable(pid).is_python_binary() || process_has_loaded_libpython(pid)
 }
 
-/// Look for a single obvious Python child of `root_pid`. Three outcomes:
+/// Outcome of probing a wrapper's direct children for an unwinder target.
+pub(super) enum DirectChildProbe {
+    /// Single Python child whose unwinder built successfully.
+    Selected(StartupTarget),
+    /// Single Python child found, but unwinder creation failed (e.g. runtime
+    /// not initialised yet, or the kernel denied memory access). The caller
+    /// records the error so timeout-fallback classification matches the
+    /// non-wrapper path, and retries on the next probe iteration.
+    NotReady(chronon::Error),
+    /// No Python child to commit to yet — keep probing.
+    NoCandidates,
+}
+
+/// Look for a single obvious Python child of `root_pid`. Outcomes:
 ///
-/// - exactly one Python child and we can build an unwinder for it → use it
-/// - more than one Python child → error (chronon profiles one process per run)
-/// - zero Python children, or the one we found isn't ready yet → return None
-///   so the caller retries on the next probe iteration
+/// - exactly one Python child and we can build an unwinder for it →
+///   [`DirectChildProbe::Selected`]
+/// - exactly one Python child but unwinder creation failed →
+///   [`DirectChildProbe::NotReady`] carrying the underlying error
+/// - zero candidates → [`DirectChildProbe::NoCandidates`]
+/// - more than one Python child → `Err` (chronon profiles one process per run)
+/// - the single candidate vanished mid-probe → `Err(StartupError::ProcessGone)`
 pub(super) fn try_create_direct_child_target(
     root_pid: i32,
     candidates: &[i32],
     context: StartupProbeContext<'_>,
-) -> StartupResult<Option<StartupTarget>> {
+) -> StartupResult<DirectChildProbe> {
     match candidates {
-        [] => Ok(None),
+        [] => Ok(DirectChildProbe::NoCandidates),
         &[child_pid] => match context.create_unwinder(child_pid) {
-            Ok(unwinder) => Ok(Some(StartupTarget::new(child_pid, unwinder))),
+            Ok(unwinder) => Ok(DirectChildProbe::Selected(StartupTarget::new(
+                child_pid, unwinder,
+            ))),
             // The child was here when we scanned /proc but has already
             // exited. Surface that directly instead of grinding on through
             // the deadline and reporting a generic timeout.
@@ -89,7 +107,7 @@ pub(super) fn try_create_direct_child_target(
                 );
                 Err(StartupError::process_gone(ProcessExit::Disappeared))
             }
-            Err(_) => Ok(None),
+            Err(err) => Ok(DirectChildProbe::NotReady(err)),
         },
         _ => Err(multiple_python_children_error(context, candidates)),
     }

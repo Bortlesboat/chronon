@@ -3,7 +3,9 @@
 use crate::process::ProcessMemory;
 use crate::types::address::RemoteAddress;
 use crate::types::error::{Error, Result};
-use mach2::kern_return::{KERN_INVALID_ARGUMENT, KERN_PROTECTION_FAILURE, KERN_SUCCESS};
+use mach2::kern_return::{
+    KERN_INVALID_ADDRESS, KERN_INVALID_ARGUMENT, KERN_PROTECTION_FAILURE, KERN_SUCCESS,
+};
 use mach2::mach_types::task_t;
 use mach2::message::mach_msg_type_number_t;
 use mach2::port::{mach_port_t, MACH_PORT_NULL};
@@ -185,14 +187,21 @@ impl MappedRegion<'_> {
 /// Enumerate memory-mapped file regions of a process.
 ///
 /// Uses `mach_vm_region` + `proc_regionfilename` to iterate regions.
-/// Calls `f` for each region that has a mapped file. Returns `Break(T)` if the
-/// callback breaks early, or `Continue(())` if all regions were visited.
+/// Calls `f` for each region that has a mapped file.
+///
+/// # Errors
+///
+/// Returns [`Error::PermissionDenied`] when `mach_vm_region` fails with
+/// anything other than `KERN_INVALID_ADDRESS` (the normal end-of-walk
+/// sentinel) — typical of restricted task ports on hardened-runtime
+/// processes without the debugger entitlement.
 pub fn for_each_mapped_region<T>(
     pid: i32,
     task: &OwnedMachPort,
     mut f: impl FnMut(&MappedRegion<'_>) -> std::ops::ControlFlow<T>,
-) -> std::ops::ControlFlow<T> {
+) -> Result<std::ops::ControlFlow<T>> {
     use mach2::vm::mach_vm_region;
+    use std::ops::ControlFlow;
 
     let mut address: u64 = 0;
     let mut path_buf = [0u8; libc::MAXPATHLEN as usize + 1];
@@ -217,7 +226,16 @@ pub fn for_each_mapped_region<T>(
             )
         };
 
-        if kr != KERN_SUCCESS || size == 0 {
+        if kr == KERN_INVALID_ADDRESS {
+            // Walked past the last region — normal termination.
+            break;
+        }
+        if kr != KERN_SUCCESS {
+            return Err(Error::PermissionDenied(format!(
+                "mach_vm_region failed for pid {pid} at 0x{address:x}: kern_return {kr}"
+            )));
+        }
+        if size == 0 {
             break;
         }
 
@@ -239,14 +257,16 @@ pub fn for_each_mapped_region<T>(
                     address,
                     protection: region_info.protection,
                 };
-                f(&region)?;
+                if let ControlFlow::Break(value) = f(&region) {
+                    return Ok(ControlFlow::Break(value));
+                }
             }
         }
 
         address += size;
     }
 
-    std::ops::ControlFlow::Continue(())
+    Ok(ControlFlow::Continue(()))
 }
 
 /// A handle to a macOS process for memory reading.

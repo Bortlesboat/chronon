@@ -48,6 +48,9 @@ pub fn process_has_loaded_libpython(pid: i32) -> bool {
         }
     };
 
+    // Advisory only — if region enumeration fails (e.g. restricted task
+    // port), report "not seen" and let the runtime-search path produce
+    // the authoritative permission diagnostic.
     crate::process::macos::for_each_mapped_region(pid, &task, |region| {
         if lib_name_matches_libpython(region.filename()) {
             std::ops::ControlFlow::Break(())
@@ -55,7 +58,7 @@ pub fn process_has_loaded_libpython(pid: i32) -> bool {
             std::ops::ControlFlow::Continue(())
         }
     })
-    .is_break()
+    .is_ok_and(|flow| flow.is_break())
 }
 
 /// Check whether a file on disk is a Python binary.

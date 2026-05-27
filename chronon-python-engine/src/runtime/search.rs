@@ -443,7 +443,7 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
         };
         let candidate = entry.start_addr + offset;
 
-        if !validate_pyruntime_cookie(&process, candidate) {
+        if !validate_pyruntime_cookie(&process, candidate)? {
             cookie_mismatches += 1;
             tracing::trace!(
                 target: "chronon::runtime::search",
@@ -490,20 +490,26 @@ fn elf_section_load_offset(secname: &str, elf_file: &Path) -> Result<Option<usiz
 /// Probe a candidate `_PyRuntime` address for the `b"xdebugpy"` cookie that
 /// CPython writes during runtime initialisation. The patched 3.12 fork puts
 /// the cookie at `PY312_DEBUG_OFFSETS_OFFSET` instead of offset 0, so we
-/// accept a match at either location. A read failure (candidate not mapped)
-/// counts as a mismatch: exactly the duplicate-mapping case we want to
-/// skip past.
+/// accept a match at either location. A non-permission read failure
+/// (candidate not mapped) counts as a mismatch: exactly the
+/// duplicate-mapping case we want to skip past. Permission errors, on the
+/// other hand, are process-wide (ptrace_scope, YAMA, seccomp) and must
+/// surface so the caller can stop scanning.
 #[cfg(target_os = "linux")]
-fn validate_pyruntime_cookie<P: chronon_process::ProcessMemory>(process: &P, addr: usize) -> bool {
+fn validate_pyruntime_cookie<P: chronon_process::ProcessMemory>(
+    process: &P,
+    addr: usize,
+) -> Result<bool> {
     use crate::offsets::{PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE};
     use chronon_process::RemoteAddress;
 
-    let cookie_at = |off: usize| {
-        process
-            .read_value::<[u8; 8]>(RemoteAddress::new(addr + off))
-            .is_ok_and(|bytes| bytes == *PY_DEBUG_COOKIE)
+    let cookie_at = |off: usize| match process.read_value::<[u8; 8]>(RemoteAddress::new(addr + off))
+    {
+        Ok(bytes) => Ok(bytes == *PY_DEBUG_COOKIE),
+        Err(err) if err.is_permission_denied() => Err(err),
+        Err(_) => Ok(false),
     };
-    cookie_at(0) || cookie_at(PY312_DEBUG_OFFSETS_OFFSET)
+    Ok(cookie_at(0)? || cookie_at(PY312_DEBUG_OFFSETS_OFFSET)?)
 }
 
 /// Find a section's runtime address in ELF data.
@@ -558,15 +564,22 @@ pub fn find_section_in_elf(
     Ok(result)
 }
 
+/// Wrap a macOS permission failure in [`Error::PermissionDenied`] with the
+/// shared entitlement guidance, so log/cause chains for `task_for_pid` and
+/// `mach_vm_read_overwrite` failures all read the same way.
+#[cfg(target_os = "macos")]
+fn macos_permission_denied(detail: impl std::fmt::Display) -> Error {
+    Error::PermissionDenied(format!(
+        "{detail}. This typically requires running as root or having the \
+         'com.apple.system-task-ports' entitlement."
+    ))
+}
+
 #[cfg(target_os = "macos")]
 fn pid_to_task(pid: i32) -> Result<chronon_process::process::macos::OwnedMachPort> {
     chronon_process::process::macos::get_task_for_pid(pid).map_err(|e| match e {
         Error::ProcessNotFound(_) => e,
-        _ => Error::PermissionDenied(format!(
-            "Cannot get task port for PID {pid}. \
-             This typically requires running as root or having the \
-             'com.apple.system-task-ports' entitlement."
-        )),
+        _ => macos_permission_denied(format!("Cannot get task port for PID {pid}")),
     })
 }
 
@@ -581,6 +594,14 @@ fn search_process_maps_macos(
     use mach2::vm::mach_vm_read_overwrite;
     use mach2::vm_types::mach_vm_size_t;
     use std::ops::ControlFlow;
+
+    // Count any non-success read (KERN_PROTECTION_FAILURE / KERN_INVALID_TASK /
+    // KERN_FAILURE depending on macOS version) as a denial. If we walk off
+    // the end without finding the section but saw at least one denial,
+    // surface a permission failure instead of "not Python". Any-denial
+    // matters here because the arm64 stub pages noted below can read as
+    // garbage and would have defeated a strict all-denied gate.
+    let mut header_reads_denied = 0usize;
 
     let result = chronon_process::process::macos::for_each_mapped_region(pid, task, |region| {
         if !region.is_readable() || !region.is_executable() {
@@ -607,9 +628,12 @@ fn search_process_maps_macos(
                 &raw mut read_size,
             )
         };
+        if kr != KERN_SUCCESS {
+            header_reads_denied += 1;
+            return ControlFlow::Continue(());
+        }
         let magic = u32::from_le_bytes(magic_bytes);
-        let is_macho_header = kr == KERN_SUCCESS
-            && read_size == 4
+        let is_macho_header = read_size == 4
             && (magic == goblin::mach::header::MH_MAGIC_64
                 || magic == goblin::mach::header::MH_MAGIC);
         if !is_macho_header {
@@ -621,10 +645,16 @@ fn search_process_maps_macos(
             Ok(_) => ControlFlow::Continue(()),
             Err(e) => ControlFlow::Break(Err(e)),
         }
-    });
+    })?;
 
     match result {
         ControlFlow::Break(r) => r,
+        ControlFlow::Continue(()) if header_reads_denied > 0 => Err(macos_permission_denied(
+            format!(
+                "Cannot read memory from PID {pid} via mach_vm_read_overwrite \
+                 ({header_reads_denied} candidate {substr} region read(s) denied by the kernel)"
+            ),
+        )),
         ControlFlow::Continue(()) => Ok(0),
     }
 }
@@ -1379,7 +1409,7 @@ fffff0103000-fffff0124000 rw-p 00000000 00:00 0                          [stack]
         let runtime_addr: usize = 0x7000_0000_0000;
         mock.set_memory(runtime_addr, PY_DEBUG_COOKIE);
 
-        assert!(validate_pyruntime_cookie(&mock, runtime_addr));
+        assert!(validate_pyruntime_cookie(&mock, runtime_addr).unwrap());
     }
 
     #[test]
@@ -1393,7 +1423,7 @@ fffff0103000-fffff0124000 rw-p 00000000 00:00 0                          [stack]
         let runtime_addr: usize = 0x7000_0000_0000;
         mock.set_memory(runtime_addr + PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE);
 
-        assert!(validate_pyruntime_cookie(&mock, runtime_addr));
+        assert!(validate_pyruntime_cookie(&mock, runtime_addr).unwrap());
     }
 
     #[test]
@@ -1404,7 +1434,7 @@ fffff0103000-fffff0124000 rw-p 00000000 00:00 0                          [stack]
         // candidates from `ctypes` dlopen or rogue file mmaps.
         use chronon_process::MockProcess;
         let mock = MockProcess::new(1);
-        assert!(!validate_pyruntime_cookie(&mock, 0xdead_beef));
+        assert!(!validate_pyruntime_cookie(&mock, 0xdead_beef).unwrap());
     }
 
     #[test]
@@ -1420,7 +1450,36 @@ fffff0103000-fffff0124000 rw-p 00000000 00:00 0                          [stack]
         mock.set_memory(runtime_addr, b"NOTAPYRT");
         mock.set_memory(runtime_addr + PY312_DEBUG_OFFSETS_OFFSET, b"alsobad!");
 
-        assert!(!validate_pyruntime_cookie(&mock, runtime_addr));
+        assert!(!validate_pyruntime_cookie(&mock, runtime_addr).unwrap());
+    }
+
+    #[test]
+    fn test_validate_pyruntime_cookie_propagates_permission_denied() {
+        // EPERM/EACCES is process-wide (ptrace_scope, YAMA, seccomp) — the
+        // helper must surface it, not pretend it's a cookie mismatch. That
+        // misclassification is what turned permission errors into a
+        // confusing "not Python" message.
+        use chronon_process::{ProcessMemory, RemoteAddress};
+
+        struct DeniedProcess;
+        impl ProcessMemory for DeniedProcess {
+            fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()> {
+                Err(Error::memory_read(
+                    addr.as_usize(),
+                    buf.len(),
+                    std::io::Error::from_raw_os_error(libc::EPERM),
+                ))
+            }
+            fn write(&self, _: RemoteAddress, _: &[u8]) -> Result<()> {
+                unreachable!("validate_pyruntime_cookie does not write")
+            }
+            fn pid(&self) -> i32 {
+                1
+            }
+        }
+
+        let err = validate_pyruntime_cookie(&DeniedProcess, 0x7000_0000_0000).unwrap_err();
+        assert!(err.is_permission_denied(), "got {err:?}");
     }
 
     #[test]
@@ -1434,11 +1493,11 @@ fffff0103000-fffff0124000 rw-p 00000000 00:00 0                          [stack]
         let addr_a: usize = 0x1000_0000;
         mock.set_memory(addr_a, PY_DEBUG_COOKIE);
         mock.set_memory(addr_a + PY312_DEBUG_OFFSETS_OFFSET, b"junkjunk");
-        assert!(validate_pyruntime_cookie(&mock, addr_a));
+        assert!(validate_pyruntime_cookie(&mock, addr_a).unwrap());
 
         let addr_b: usize = 0x2000_0000;
         mock.set_memory(addr_b, b"junkjunk");
         mock.set_memory(addr_b + PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE);
-        assert!(validate_pyruntime_cookie(&mock, addr_b));
+        assert!(validate_pyruntime_cookie(&mock, addr_b).unwrap());
     }
 }

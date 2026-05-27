@@ -150,6 +150,8 @@ fn detect_live_python_version_macos(pid: i32) -> Option<DetectedPythonVersion> {
     let task = chronon_process::process::macos::get_task_for_pid(pid).ok()?;
     let mut fallback = None;
 
+    // Best-effort: a region-enumeration failure just leaves no fallback
+    // version; the runtime-search path produces the real diagnostic.
     let _ = chronon_process::process::macos::for_each_mapped_region(pid, &task, |region| {
         if !path_is_python_module(region.path) {
             return ControlFlow::Continue(());

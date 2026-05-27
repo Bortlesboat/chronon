@@ -11,6 +11,7 @@ use chronon_suspend::spawn_tracing::{SpawnTraceConfig, SpawnTraceError};
 
 use super::discovery::{
     process_has_loaded_libpython, python_child_pids, try_create_direct_child_target,
+    DirectChildProbe,
 };
 use super::error::StartupError;
 use super::event::{StartupEvent, StartupEventSource};
@@ -177,6 +178,26 @@ pub(super) struct StartupProbeResult {
     target: Option<StartupTarget>,
     last_python_err: Option<String>,
     last_permission_err: Option<String>,
+}
+
+/// Accumulates the most recent unwinder-creation failure seen during probing,
+/// keeping the first permission-denied error sticky so the timeout fallback can
+/// classify it correctly. Shared between the root-pid and forked-child paths
+/// so both produce identically-shaped diagnostics.
+#[derive(Default)]
+struct ProbeErrors {
+    last_python: Option<String>,
+    last_permission: Option<String>,
+}
+
+impl ProbeErrors {
+    fn record(&mut self, err: &ChrononError) {
+        let rendered = err.to_string();
+        if err.is_permission_denied() && self.last_permission.is_none() {
+            self.last_permission = Some(rendered.clone());
+        }
+        self.last_python = Some(rendered);
+    }
 }
 
 /// Records consecutive observations of identical Python-child candidate
@@ -370,8 +391,7 @@ pub(super) fn probe_startup(
         );
     }
     let mut target = None;
-    let mut last_python_err = None;
-    let mut last_permission_err = None;
+    let mut errors = ProbeErrors::default();
     let mut progress = StartupDebugProgress::new();
     let mut last_child_probe: Option<Instant> = None;
     let mut last_logged_candidates: Option<Vec<i32>> = None;
@@ -393,17 +413,13 @@ pub(super) fn probe_startup(
                 }
                 Err(e) => {
                     progress.record_not_ready(pid, attempt, &e);
-                    let error = e.to_string();
-                    if e.is_permission_denied() && last_permission_err.is_none() {
-                        last_permission_err = Some(error.clone());
-                    }
                     tracing::trace!(
                         target: "chronon::startup::probe",
                         pid,
-                        error = %error,
+                        error = %e,
                         "startup unwinder creation not ready yet"
                     );
-                    last_python_err = Some(error);
+                    errors.record(&e);
                 }
             }
 
@@ -427,17 +443,19 @@ pub(super) fn probe_startup(
                 }
                 let stable = candidate_stability.observe(&candidates);
                 if stable && !candidates.is_empty() {
-                    if let Some(child_target) =
-                        try_create_direct_child_target(pid, &candidates, context)?
-                    {
-                        tracing::debug!(
-                            target: "chronon::startup::children",
-                            root_pid = pid,
-                            child_pid = child_target.pid,
-                            "startup selected forked Python child"
-                        );
-                        target = Some(child_target);
-                        return Ok(true);
+                    match try_create_direct_child_target(pid, &candidates, context)? {
+                        DirectChildProbe::Selected(child_target) => {
+                            tracing::debug!(
+                                target: "chronon::startup::children",
+                                root_pid = pid,
+                                child_pid = child_target.pid,
+                                "startup selected forked Python child"
+                            );
+                            target = Some(child_target);
+                            return Ok(true);
+                        }
+                        DirectChildProbe::NotReady(err) => errors.record(&err),
+                        DirectChildProbe::NoCandidates => {}
                     }
                 }
             }
@@ -448,8 +466,8 @@ pub(super) fn probe_startup(
     Ok(StartupProbeResult {
         outcome,
         target,
-        last_python_err,
-        last_permission_err,
+        last_python_err: errors.last_python,
+        last_permission_err: errors.last_permission,
     })
 }
 
