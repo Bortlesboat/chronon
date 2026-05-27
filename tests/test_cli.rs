@@ -837,6 +837,10 @@ target()
 mod run_error_cases {
     use super::*;
 
+    const PYTHON_EXIT_7_AFTER_DELAY: &str = "import time, sys; time.sleep(0.15); sys.exit(7)";
+    const PYTHON_EXIT_42_AFTER_DELAY: &str = "import time, sys; time.sleep(0.15); sys.exit(42)";
+    const SHELL_EXIT_7_AFTER_DELAY: &str = "sleep 0.15; exit 7";
+
     #[test]
     fn test_run_invalid_pid() {
         let output = run_chronon(&["run", "-p", "999999999", "-d", "1"]);
@@ -994,17 +998,78 @@ mod run_error_cases {
     #[test]
     fn test_run_spawn_propagates_child_exit_code() {
         let python = common::python_path();
-        let output = run_chronon(&[
-            "run",
-            "--",
-            &python,
-            "-c",
-            "import time, sys; time.sleep(0.2); sys.exit(42)",
-        ]);
+        assert_run_spawn_exit_code(
+            &[],
+            &[&python, "-c", PYTHON_EXIT_42_AFTER_DELAY],
+            42,
+            "chronon run should propagate the child exit code",
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_run_spawn_blocking_propagates_child_exit_code() {
+        let python = common::python_path();
+        assert_run_spawn_exit_code(
+            &["--blocking"],
+            &[&python, "-c", PYTHON_EXIT_7_AFTER_DELAY],
+            7,
+            "chronon run --blocking should propagate the child exit code",
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    fn test_run_spawn_native_propagates_child_exit_code() {
+        let python = common::python_path();
+        assert_run_spawn_exit_code(
+            &["--native"],
+            &[&python, "-c", PYTHON_EXIT_7_AFTER_DELAY],
+            7,
+            "chronon run --native should propagate the child exit code",
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    fn test_run_spawn_blocking_native_propagates_child_exit_code() {
+        let python = common::python_path();
+        assert_run_spawn_exit_code(
+            &["--blocking", "--native"],
+            &[&python, "-c", PYTHON_EXIT_7_AFTER_DELAY],
+            7,
+            "chronon run --blocking --native should propagate the child exit code",
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    fn test_run_spawn_native_only_propagates_child_exit_code() {
+        assert_run_spawn_exit_code(
+            &["--native-only"],
+            &["sh", "-c", SHELL_EXIT_7_AFTER_DELAY],
+            7,
+            "chronon run --native-only should propagate the child exit code",
+        );
+    }
+
+    fn assert_run_spawn_exit_code(
+        extra_run_args: &[&str],
+        command: &[&str],
+        expected: i32,
+        context: &str,
+    ) {
+        let mut args = vec!["run"];
+        args.extend_from_slice(extra_run_args);
+        args.push("--");
+        args.extend_from_slice(command);
+
+        let output = run_chronon(&args);
         assert_eq!(
             output.status.code(),
-            Some(42),
-            "chronon run should propagate the child exit code\nstderr: {}",
+            Some(expected),
+            "{context}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
