@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use chronon::error_messages::program_display_name;
 use chronon::UnwinderConfig;
 use chronon_process::startup::ExecutableKind;
+use chronon_suspend::ProcessExit;
 
 use crate::cli::output::{
     detected_unsupported_python_runtime, unsupported_python_runtime_message,
@@ -55,11 +56,17 @@ impl StartupProbeFailure {
 pub(crate) struct StartupTarget {
     pub(crate) pid: i32,
     pub(crate) unwinder: AnyUnwinder,
+    /// Exit status consumed by traced-startup cleanup, if any.
+    pub(crate) recorded_startup_exit: Option<ProcessExit>,
 }
 
 impl StartupTarget {
     pub(crate) fn new(pid: i32, unwinder: AnyUnwinder) -> Self {
-        Self { pid, unwinder }
+        Self {
+            pid,
+            unwinder,
+            recorded_startup_exit: None,
+        }
     }
 }
 

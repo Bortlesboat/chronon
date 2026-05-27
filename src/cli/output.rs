@@ -317,7 +317,7 @@ fn write_ui_message(kind: UiEventKind, _scope: UiScope, newline: bool, args: fmt
     }
 }
 
-fn emit_diagnostic(message: &CliDiagnostic) {
+pub(crate) fn emit_diagnostic(message: &CliDiagnostic) {
     let kind = match message.severity {
         Severity::Warning => UiEventKind::Warning,
         _ => UiEventKind::Error,

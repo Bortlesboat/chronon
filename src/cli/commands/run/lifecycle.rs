@@ -4,7 +4,7 @@
 //! exec-transition monitoring, and process-gone confirmation used by both the
 //! attach and spawn profiling paths.
 
-use std::process::{Child, ExitStatus};
+use std::process::Child;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -16,11 +16,10 @@ use chronon_process::state::{
     process_image_identity, try_new_exit_watcher, ProcessExitWatcher, ProcessImageIdentity,
 };
 use chronon_process::Error as ProcessError;
+use chronon_suspend::ProcessExit;
 use colored::Colorize;
 
 use crate::cli::merge_bundle::ensure_bundle_dir;
-#[cfg(feature = "native")]
-use crate::cli::output::fatal_with;
 use crate::cli::output::{
     internal_subprocess_profiler_active, warn_with, write_status_line, CliDiagnostic,
 };
@@ -189,14 +188,26 @@ pub(super) fn kill_child(child: &mut Child) {
 /// wrapper's direct children first so the wrapper can reap them and exit; if
 /// the wrapper has already exited on its own, the promoted Python child has
 /// been reparented to init and must be killed by PID directly.
-pub(super) fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) -> Option<ExitStatus> {
+pub(super) fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) -> Option<ProcessExit> {
+    shutdown_profiled_child_with_reaped_root_exit(child, profiled_pid, None)
+}
+
+pub(super) fn shutdown_profiled_child_with_reaped_root_exit(
+    child: &mut Child,
+    profiled_pid: i32,
+    reaped_root_exit: Option<ProcessExit>,
+) -> Option<ProcessExit> {
     let root_pid = child.id() as i32;
     let following_forked_child = root_pid != profiled_pid;
-    let mut exit_status: Option<ExitStatus> = None;
+    let mut exit_status: Option<ProcessExit> = if following_forked_child {
+        None
+    } else {
+        reaped_root_exit
+    };
 
     'shutdown: {
-        if let Ok(status) = wait_for_child_exit(child, CHILD_EXIT_GRACE_PERIOD) {
-            exit_status = status;
+        if let Ok(waited_exit) = wait_for_child_exit(child, CHILD_EXIT_GRACE_PERIOD) {
+            exit_status = waited_exit.or(exit_status);
             break 'shutdown;
         }
 
@@ -274,30 +285,47 @@ fn kill_pid_best_effort(pid: i32) {
     }
 }
 
-/// Abort with a fatal message if the child has already exited.
-///
-/// `context` is spliced into the error message (e.g. `"immediately"`,
-/// `"during startup"`).
+/// Bootstrap failure plus any child exit status recovered while unwinding it.
+pub(super) struct BootstrapFailure {
+    pub(super) diagnostic: CliDiagnostic,
+    pub(super) exit: Option<ProcessExit>,
+}
+
+impl BootstrapFailure {
+    pub(super) fn new(diagnostic: CliDiagnostic) -> Self {
+        Self {
+            diagnostic,
+            exit: None,
+        }
+    }
+
+    pub(super) fn with_exit(diagnostic: CliDiagnostic, exit: Option<ProcessExit>) -> Self {
+        Self { diagnostic, exit }
+    }
+}
+
+/// Detect a spawned child that exited before profiling could start.
 #[cfg(feature = "native")]
-pub(super) fn check_early_exit(child: &mut Child, context: &str) {
+pub(super) fn check_early_exit(child: &mut Child, context: &str) -> Result<(), BootstrapFailure> {
     let pid = child.id() as i32;
     if process_exists(pid) {
-        return;
+        return Ok(());
     }
 
     let status = child.try_wait().ok().flatten();
+    let exit = status.map(ProcessExit::from_exit_status);
     reap_child(child);
     let cause = match status {
         Some(status) => format!("The process exited {context} with status {status}."),
         None => format!("The process exited {context}."),
     };
-    fatal_with(
+    let diagnostic =
         CliDiagnostic::error("The spawned process exited before profiling could start.")
             .cause(cause)
             .fix(
                 "Run a longer-lived command, or attach to an already-running process with `--pid`.",
-            ),
-    )
+            );
+    Err(BootstrapFailure::with_exit(diagnostic, exit))
 }
 
 /// Verify that the unwinder supports exception detection when the profiling
@@ -525,14 +553,12 @@ fn error_needs_exit_confirmation(error: &chronon_process::Error) -> bool {
     error.is_process_gone() || error.os_error_code() == Some(libc::ENOENT)
 }
 
-// Ok(status) = child definitely exited (status is None when already reaped externally)
-// Err(())    = timed out, child still alive
-fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>, ()> {
+fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> Result<Option<ProcessExit>, ()> {
     let deadline = Instant::now() + timeout;
 
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(Some(status)) => return Ok(Some(ProcessExit::from_exit_status(status))),
             Err(err) if is_benign_child_cleanup_error(&err) => return Ok(None),
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(CHILD_EXIT_POLL_INTERVAL);

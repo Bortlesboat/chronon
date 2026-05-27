@@ -20,6 +20,7 @@ use chronon_suspend::spawn_tracing::SpawnTraceSession;
 use super::RunOptions;
 use crate::cli::output::CliDiagnostic;
 use crate::cli::unwinder::AnyUnwinder;
+use chronon_suspend::ProcessExit;
 
 pub(super) use discovery::{attached_pid_executable, is_benign_child_cleanup_error};
 pub(super) use error::StartupError;
@@ -77,27 +78,41 @@ pub(super) fn run_spawn_startup(
                 return cleanup_failed_spawn_startup_child(child, pid, err, context);
             }
         };
-    // The PTRACE_TRACEME relationship (owned by the adapter/session) must be
-    // fully released before the profiling loop's PTRACE_SEIZE can attach.
-    // The explicit drop(adapter) below ensures this ordering.
+    // Detach before the profiling loop tries to seize the same process.
     let mut adapter = TracedStartupAdapter { session };
     let probe = probe_startup(&mut adapter, context, &deadlines);
-    drop(adapter);
+    let TracedStartupAdapter { session } = adapter;
+    let recorded_exit = session.detach_and_take_exit();
     let result = match probe {
         Ok(probe) => finish_startup_probe(pid, context, probe),
         Err(err) => Err(err),
     };
     match result {
-        Ok(unwinder) => {
+        Ok(mut target) => {
             tracing::debug!(
                 target: "chronon::startup::probe",
                 pid,
+                ?recorded_exit,
                 "spawn startup probing finished successfully"
             );
-            Ok(unwinder)
+            target.recorded_startup_exit = recorded_exit;
+            Ok(target)
         }
-        Err(err) => cleanup_failed_spawn_startup_child(child, pid, err, context),
+        Err(err) => {
+            let err = upgrade_err_with_recorded_exit(err, recorded_exit);
+            cleanup_failed_spawn_startup_child(child, pid, err, context)
+        }
     }
+}
+
+fn upgrade_err_with_recorded_exit(
+    err: StartupError,
+    recorded_exit: Option<ProcessExit>,
+) -> StartupError {
+    if err.process_exit().is_some() {
+        return err;
+    }
+    recorded_exit.map(StartupError::process_gone).unwrap_or(err)
 }
 
 /// Run untraced startup probing: poll for Python readiness without ptrace,
