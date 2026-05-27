@@ -565,7 +565,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use chronon_process::startup::ExecutableKind;
-    use chronon_suspend::spawn_tracing::{ProcessExit, SpawnTraceError};
+    use chronon_suspend::spawn_tracing::SpawnTraceError;
+    use chronon_suspend::ProcessExit;
 
     use crate::cli::commands::run::RunOptions;
 

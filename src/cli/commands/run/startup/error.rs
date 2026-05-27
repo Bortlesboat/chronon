@@ -2,13 +2,11 @@
 //! [`CliDiagnostic`].
 
 use std::fmt;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::os::unix::process::ExitStatusExt;
-use std::process::ExitStatus;
 use std::time::Duration;
 
 use chronon::error_messages::program_display_name;
-use chronon_suspend::spawn_tracing::{ProcessExit, SpawnTraceError, SpawnTraceWait};
+use chronon_suspend::spawn_tracing::{SpawnTraceError, SpawnTraceWait};
+use chronon_suspend::ProcessExit;
 
 use crate::cli::output::{
     permission_error_diagnostic, CliDiagnostic, UnsupportedPythonRuntimeMessage,
@@ -101,6 +99,15 @@ impl StartupError {
         Self::Cleanup {
             startup: Box::new(self),
             cleanup: cleanup.into(),
+        }
+    }
+
+    /// Return the child's exit status if this error observed one.
+    pub(crate) fn process_exit(&self) -> Option<ProcessExit> {
+        match self {
+            Self::ProcessGone(exit) => Some(*exit),
+            Self::Cleanup { startup, .. } => startup.process_exit(),
+            _ => None,
         }
     }
 }
@@ -205,23 +212,11 @@ fn process_gone_diagnostic(command: &str, executable: &str, exit: ProcessExit) -
     }
 }
 
-pub(super) fn exit_status_to_process_exit(status: ExitStatus) -> ProcessExit {
-    if let Some(code) = status.code() {
-        return ProcessExit::Exited(code);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(signal) = status.signal() {
-        return ProcessExit::Signaled(signal);
-    }
-
-    ProcessExit::Disappeared
-}
-
 pub(super) fn map_spawn_trace_error(error: SpawnTraceError) -> StartupError {
     match error {
         SpawnTraceError::Operation { step, detail } => StartupError::operation(step, detail),
         SpawnTraceError::TimedOut { wait } => StartupError::timed_out(wait),
+        SpawnTraceError::ProcessGone(exit) => StartupError::process_gone(exit),
     }
 }
 

@@ -10,6 +10,8 @@ use std::fmt;
 use std::process::Command;
 use std::time::Duration;
 
+use crate::ProcessExit;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -55,6 +57,8 @@ pub enum SpawnTraceError {
     Operation { step: &'static str, detail: String },
     /// A deadline expired while waiting for a trace event.
     TimedOut { wait: SpawnTraceWait },
+    /// The traced child exited before startup tracing finished.
+    ProcessGone(ProcessExit),
 }
 
 impl SpawnTraceError {
@@ -70,6 +74,11 @@ impl SpawnTraceError {
     pub fn timed_out(wait: SpawnTraceWait) -> Self {
         Self::TimedOut { wait }
     }
+
+    /// Create a [`ProcessGone`](Self::ProcessGone) error.
+    pub fn process_gone(exit: ProcessExit) -> Self {
+        Self::ProcessGone(exit)
+    }
 }
 
 impl fmt::Display for SpawnTraceError {
@@ -79,6 +88,7 @@ impl fmt::Display for SpawnTraceError {
             Self::TimedOut { wait } => {
                 write!(f, "timed out waiting for {}", wait.description())
             }
+            Self::ProcessGone(exit) => write!(f, "process {exit} during startup tracing"),
         }
     }
 }
@@ -94,32 +104,6 @@ pub enum SpawnTraceEvent {
     ProcessGone(ProcessExit),
     /// No interesting event occurred since the last poll.
     Idle,
-}
-
-/// How a traced child terminated during startup probing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProcessExit {
-    /// The process exited normally with a numeric status code.
-    Exited(i32),
-    /// The process was terminated by a signal (raw signal number).
-    Signaled(i32),
-    /// The process disappeared before we could recover a concrete exit status.
-    Disappeared,
-}
-
-impl fmt::Display for ProcessExit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Exited(code) => write!(f, "exited with code {code}"),
-            Self::Signaled(signum) => {
-                let name = nix::sys::signal::Signal::try_from(*signum)
-                    .map(|sig| format!("{sig:?}"))
-                    .unwrap_or_else(|_| format!("signal {signum}"));
-                write!(f, "was terminated by {name}")
-            }
-            Self::Disappeared => write!(f, "disappeared while startup tracing was active"),
-        }
-    }
 }
 
 /// Check whether a detach errno is benign (process already gone).
@@ -171,6 +155,12 @@ impl SpawnTraceSession {
     /// Returns an error if the ptrace continue call fails.
     pub fn resume(&self) -> Result<()> {
         self.inner.resume()
+    }
+
+    /// Detach and return any terminal wait status consumed during cleanup.
+    #[must_use]
+    pub fn detach_and_take_exit(mut self) -> Option<ProcessExit> {
+        self.inner.detach_and_take_exit()
     }
 }
 

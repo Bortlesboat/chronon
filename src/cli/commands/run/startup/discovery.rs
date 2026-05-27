@@ -7,7 +7,7 @@ use std::time::Duration;
 use chronon_process::children::discover_children;
 use chronon_process::startup::ExecutableKind;
 use chronon_process::state::{process_exists, process_image_identity};
-use chronon_suspend::spawn_tracing::ProcessExit;
+use chronon_suspend::ProcessExit;
 
 use super::super::lifecycle::{kill_descendants, kill_direct_children_best_effort};
 use super::error::{multiple_python_children_error, StartupError};

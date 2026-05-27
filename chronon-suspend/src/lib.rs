@@ -125,9 +125,11 @@
 //! after `StopReason::Signal(sig)` re-delivers that pending signal; pass
 //! `Some(other_sig)` to override it. Signal suppression is not currently
 //! supported by this API.
+mod process_exit;
 pub mod spawn_tracing;
 pub mod suspension;
 
+pub use process_exit::ProcessExit;
 pub use suspension::drain_and_confirm_exit;
 pub use suspension::{
     ControllerEvent, ControllerLivenessHint, DetachReport, EventKind, EventQueue,

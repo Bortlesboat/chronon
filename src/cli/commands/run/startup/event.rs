@@ -7,9 +7,10 @@
 use std::process::Child;
 
 use chronon_process::state::process_exists;
-use chronon_suspend::spawn_tracing::{ProcessExit, SpawnTraceEvent, SpawnTraceSession};
+use chronon_suspend::spawn_tracing::{SpawnTraceEvent, SpawnTraceSession};
+use chronon_suspend::ProcessExit;
 
-use super::error::{exit_status_to_process_exit, map_spawn_trace_error, StartupError};
+use super::error::{map_spawn_trace_error, StartupError};
 use super::types::StartupResult;
 
 /// Result of polling for the next process event.
@@ -46,7 +47,7 @@ impl StartupEventSource for UntracedStartupAdapter<'_> {
     fn poll_event(&mut self) -> StartupResult<StartupEvent> {
         match self.child.try_wait() {
             Ok(Some(status)) => Ok(StartupEvent::ProcessGone(StartupError::process_gone(
-                exit_status_to_process_exit(status),
+                ProcessExit::from_exit_status(status),
             ))),
             Ok(None) => Ok(StartupEvent::Idle),
             Err(err) => Err(StartupError::message(format!(
