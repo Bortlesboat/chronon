@@ -164,6 +164,10 @@ impl NativeOnlyUnwinder {
         get_stats_gated(self.collect_stats, &self.stats)
     }
 
+    pub fn detach_and_take_root_process_exit(&mut self) -> Option<chronon_suspend::ProcessExit> {
+        self.controller.detach_and_take_root_process_exit()
+    }
+
     pub fn init(&mut self) -> Result<()> {
         self.native_unwinder.refresh_modules()?;
         self.setup_process_controller()?;
@@ -514,6 +518,10 @@ impl NativeOnlyUnwinder {
 
     pub fn get_stats(&self) -> Result<&UnwinderStats> {
         get_stats_gated(self.collect_stats, &self.stats)
+    }
+
+    pub fn detach_and_take_root_process_exit(&mut self) -> Option<chronon_suspend::ProcessExit> {
+        self.controller.detach_and_take_root_process_exit()
     }
 
     pub fn init(&mut self) -> Result<()> {

@@ -19,6 +19,7 @@
 //! instead of `PTRACE_CONT` for seized threads. We detect them via `getsiginfo`
 //! returning `EINVAL` (per ptrace(2): group-stop has no siginfo).
 
+use crate::ProcessExit;
 use chronon_process::{Error, Result};
 use nix::libc;
 use nix::sys::ptrace;
@@ -169,6 +170,34 @@ fn waitpid_tid_stop_with_timeout(tid: Pid, timeout: Duration) -> nix::Result<Opt
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+enum ReapWaitResult {
+    #[default]
+    NotReaped,
+    Reaped(Option<(i32, ProcessExit)>),
+}
+
+impl ReapWaitResult {
+    const fn reaped_without_status() -> Self {
+        Self::Reaped(None)
+    }
+
+    const fn reaped_with(tid: i32, exit: ProcessExit) -> Self {
+        Self::Reaped(Some((tid, exit)))
+    }
+
+    const fn is_reaped(self) -> bool {
+        matches!(self, Self::Reaped(_))
+    }
+
+    const fn process_exit(self) -> Option<(i32, ProcessExit)> {
+        match self {
+            Self::Reaped(exit) => exit,
+            Self::NotReaped => None,
+        }
+    }
+}
+
 /// Check if signal is a group-stop (requires `PTRACE_LISTEN` to resume).
 fn is_group_stop(tid: i32, sig: Signal) -> bool {
     let is_stopping_signal = matches!(
@@ -200,28 +229,28 @@ fn resume_after_exit_event(pid: Pid, context: &str) -> nix::Result<()> {
 }
 
 /// Resume from `PTRACE_EVENT_EXIT` and wait for the terminal exit status.
-fn handle_exit_and_reap(pid: Pid, timeout: Duration, context: &str) -> bool {
-    resume_after_exit_event(pid, context).is_ok()
-        && reap_waitpid_loop(pid, timeout, EXIT_REAP_POLL_INTERVAL)
+fn handle_exit_and_reap(pid: Pid, timeout: Duration, context: &str) -> ReapWaitResult {
+    if resume_after_exit_event(pid, context).is_err() {
+        return ReapWaitResult::default();
+    }
+    reap_waitpid_loop(pid, timeout, EXIT_REAP_POLL_INTERVAL)
 }
 
 /// Shared poll loop for reaping a ptraced thread/process.
 ///
 /// Handles `PTRACE_EVENT_EXIT` transparently, sleeping `poll_interval` between
-/// non-blocking `waitpid` probes. Returns `true` once a terminal status
-/// (`Exited` / `Signaled` / `ECHILD`) is observed.
-fn reap_waitpid_loop(pid: Pid, timeout: Duration, poll_interval: Duration) -> bool {
+/// non-blocking `waitpid` probes. Reports the terminal status when one is observed.
+fn reap_waitpid_loop(pid: Pid, timeout: Duration, poll_interval: Duration) -> ReapWaitResult {
     let deadline = Instant::now() + timeout;
 
     loop {
         match waitpid_tid_only(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
             Ok(WaitStatus::PtraceEvent(_, _, event)) if event == PTRACE_EVENT_EXIT => {
                 if resume_after_exit_event(pid, "failed to resume exiting tracee").is_err() {
-                    return false;
+                    return ReapWaitResult::default();
                 }
             }
-            Ok(WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)) => return true,
-            Err(nix::errno::Errno::ECHILD) => return true,
+            Err(nix::errno::Errno::ECHILD) => return ReapWaitResult::reaped_without_status(),
             Ok(WaitStatus::StillAlive) => {
                 if Instant::now() >= deadline {
                     debug!(
@@ -229,19 +258,22 @@ fn reap_waitpid_loop(pid: Pid, timeout: Duration, poll_interval: Duration) -> bo
                         tid = pid.as_raw(),
                         "timed out reaping tracee"
                     );
-                    return false;
+                    return ReapWaitResult::default();
                 }
                 std::thread::sleep(poll_interval);
             }
             Err(nix::errno::Errno::EINTR) => {}
             Ok(status) => {
+                if let Some((tid, exit)) = ProcessExit::from_wait_status_with_pid(status) {
+                    return ReapWaitResult::reaped_with(tid, exit);
+                }
                 debug!(
                     target: "chronon::ptrace::reap",
                     tid = pid.as_raw(),
                     ?status,
                     "unexpected wait status while reaping tracee"
                 );
-                return false;
+                return ReapWaitResult::default();
             }
             Err(err) => {
                 debug!(
@@ -250,7 +282,7 @@ fn reap_waitpid_loop(pid: Pid, timeout: Duration, poll_interval: Duration) -> bo
                     error = %err,
                     "waitpid failed while reaping tracee"
                 );
-                return false;
+                return ReapWaitResult::default();
             }
         }
     }
@@ -353,6 +385,7 @@ pub struct ProcessController {
     event_queue: Option<EventQueue>,
     detach_in_progress: bool,
     detach_timed_out: bool,
+    root_process_exit: Option<ProcessExit>,
     #[cfg(test)]
     test_detach_errno: BTreeMap<i32, nix::errno::Errno>,
     #[cfg(test)]
@@ -368,6 +401,7 @@ impl ProcessController {
             event_queue: None,
             detach_in_progress: false,
             detach_timed_out: false,
+            root_process_exit: None,
             #[cfg(test)]
             test_detach_errno: BTreeMap::new(),
             #[cfg(test)]
@@ -390,6 +424,23 @@ impl ProcessController {
         if let Some(ref queue) = self.event_queue {
             queue.record(thread_id, kind);
         }
+    }
+
+    fn record_root_process_exit(&mut self, tid: i32, exit: ProcessExit) {
+        if tid == self.pid && self.root_process_exit.is_none() {
+            self.root_process_exit = Some(exit);
+        }
+    }
+
+    fn record_terminal_wait_status(&mut self, status: WaitStatus) -> Option<(i32, ProcessExit)> {
+        let (tid, exit) = ProcessExit::from_wait_status_with_pid(status)?;
+        self.record_root_process_exit(tid, exit);
+        Some((tid, exit))
+    }
+
+    pub fn detach_and_take_root_process_exit(&mut self) -> Option<ProcessExit> {
+        self.detach_all();
+        self.root_process_exit.take()
     }
 
     fn waitpid_observed_tid(
@@ -828,19 +879,15 @@ impl ProcessController {
                 DrainAction::Done(DrainSummary::default())
             }
 
-            WaitStatus::Exited(_, code) => {
-                trace!(target: "chronon::ptrace::drain", tid, code, "thread exited");
-                self.threads.remove(&tid);
-                DrainAction::Done(DrainSummary::reaped())
+            status => {
+                if let Some((exited_tid, _)) = self.record_terminal_wait_status(status) {
+                    trace!(target: "chronon::ptrace::drain", tid = exited_tid, ?status, "thread exited");
+                    self.threads.remove(&exited_tid);
+                    DrainAction::Done(DrainSummary::reaped())
+                } else {
+                    DrainAction::Done(DrainSummary::default())
+                }
             }
-
-            WaitStatus::Signaled(_, sig, _) => {
-                trace!(target: "chronon::ptrace::drain", tid, ?sig, "thread killed by signal");
-                self.threads.remove(&tid);
-                DrainAction::Done(DrainSummary::reaped())
-            }
-
-            _ => DrainAction::Done(DrainSummary::default()),
         }
     }
 
@@ -912,11 +959,15 @@ impl ProcessController {
                     parent_tid,
                     "clone child hit PTRACE_EVENT_EXIT before tracking"
                 );
-                if handle_exit_and_reap(
+                let reap = handle_exit_and_reap(
                     new_nix_tid,
                     CLONE_CHILD_WAIT_TIMEOUT,
                     "failed to resume exiting clone child in drain path",
-                ) {
+                );
+                if let Some((exited_tid, exit)) = reap.process_exit() {
+                    self.record_root_process_exit(exited_tid, exit);
+                }
+                if reap.is_reaped() {
                     DrainAction::Done(DrainSummary::reaped())
                 } else if detach_clone_child {
                     self.detach_or_track_clone_child(
@@ -928,29 +979,30 @@ impl ProcessController {
                     DrainAction::Done(DrainSummary::default())
                 }
             }
-            Ok(Some(WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _))) => {
-                debug!(target: "chronon::ptrace::drain", new_tid, "child exited before we could resume");
-                DrainAction::Done(DrainSummary::reaped())
-            }
-            Ok(Some(_)) => {
-                if detach_clone_child {
-                    self.detach_or_track_clone_child(
-                        new_tid,
-                        parent_tid,
-                        ThreadState::Stopped {
-                            reason: StopReason::Interrupted,
-                            generation: 0,
-                        },
-                    )
+            Ok(Some(status)) => {
+                if let Some((exited_tid, _)) = self.record_terminal_wait_status(status) {
+                    debug!(target: "chronon::ptrace::drain", new_tid = exited_tid, ?status, "child exited before we could resume");
+                    DrainAction::Done(DrainSummary::reaped())
                 } else {
-                    if let Err(e) = ptrace::cont(new_nix_tid, None) {
-                        debug!(target: "chronon::ptrace::drain", new_tid, "failed to resume clone child: {}", e);
+                    if detach_clone_child {
+                        self.detach_or_track_clone_child(
+                            new_tid,
+                            parent_tid,
+                            ThreadState::Stopped {
+                                reason: StopReason::Interrupted,
+                                generation: 0,
+                            },
+                        )
+                    } else {
+                        if let Err(e) = ptrace::cont(new_nix_tid, None) {
+                            debug!(target: "chronon::ptrace::drain", new_tid, "failed to resume clone child: {}", e);
+                        }
+                        self.track_clone_child(
+                            new_tid,
+                            parent_tid,
+                            ThreadState::Running { generation: 0 },
+                        )
                     }
-                    self.track_clone_child(
-                        new_tid,
-                        parent_tid,
-                        ThreadState::Running { generation: 0 },
-                    )
                 }
             }
             Ok(None) => {
@@ -1233,13 +1285,19 @@ impl ProcessController {
         let nix_tid = Pid::from_raw(tid);
         match waitpid_tid_only(nix_tid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::PtraceEvent(_, _, event)) if event == PTRACE_EVENT_EXIT => {
-                let _ = handle_exit_and_reap(
+                let reap = handle_exit_and_reap(
                     nix_tid,
                     DETACH_WAIT_TIMEOUT,
                     "failed to reap tracee after detach race",
                 );
+                if let Some((exited_tid, exit)) = reap.process_exit() {
+                    self.record_root_process_exit(exited_tid, exit);
+                }
             }
-            Ok(_) | Err(_) => {}
+            Ok(status) => {
+                self.record_terminal_wait_status(status);
+            }
+            Err(_) => {}
         }
     }
 
@@ -1325,11 +1383,12 @@ impl ProcessController {
                     };
                     return Ok(self.transition_to_stopped(target, generation, reason));
                 }
-                WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => {
-                    self.threads.remove(&target);
-                    return Err(Error::ProcessNotFound(format!("{target} exited")));
+                status => {
+                    if let Some((exited_tid, _)) = self.record_terminal_wait_status(status) {
+                        self.threads.remove(&exited_tid);
+                        return Err(Error::ProcessNotFound(format!("{exited_tid} exited")));
+                    }
                 }
-                _ => {}
             }
         }
     }
@@ -1363,7 +1422,9 @@ impl ProcessController {
 
 impl Drop for ProcessController {
     fn drop(&mut self) {
-        self.detach_all();
+        if !self.threads.is_empty() {
+            self.detach_all();
+        }
     }
 }
 
@@ -1373,7 +1434,7 @@ impl Drop for ProcessController {
 /// Non-blocking with a bounded timeout. Returns `true` if the process was
 /// reaped, `false` on timeout or error.
 pub fn reap_process(pid: i32, timeout: Duration) -> bool {
-    reap_waitpid_loop(Pid::from_raw(pid), timeout, PROCESS_REAP_POLL_INTERVAL)
+    reap_waitpid_loop(Pid::from_raw(pid), timeout, PROCESS_REAP_POLL_INTERVAL).is_reaped()
 }
 
 #[cfg(test)]

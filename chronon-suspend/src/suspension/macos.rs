@@ -284,11 +284,18 @@ impl ProcessController {
             );
         }
     }
+
+    pub fn detach_and_take_root_process_exit(&mut self) -> Option<crate::ProcessExit> {
+        self.detach_all();
+        None
+    }
 }
 
 impl Drop for ProcessController {
     fn drop(&mut self) {
-        self.detach_all();
+        if !self.threads.is_empty() {
+            self.detach_all();
+        }
     }
 }
 

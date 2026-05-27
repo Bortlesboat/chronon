@@ -77,6 +77,17 @@ impl InitializedAnyUnwinder {
             false
         }
     }
+
+    pub(crate) fn detach_and_take_root_process_exit(
+        &mut self,
+    ) -> Option<chronon_suspend::ProcessExit> {
+        match self {
+            InitializedAnyUnwinder::Python(u) => u.detach_and_take_root_process_exit(),
+            InitializedAnyUnwinder::Hybrid(u) => u.detach_and_take_root_process_exit(),
+            #[cfg(feature = "native")]
+            InitializedAnyUnwinder::NativeOnly(u) => u.detach_and_take_root_process_exit(),
+        }
+    }
 }
 
 impl AnyUnwinder {

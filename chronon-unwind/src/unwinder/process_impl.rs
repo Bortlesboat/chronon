@@ -395,6 +395,21 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         ))
     }
 
+    /// Detach any Linux ptrace controller and return a root exit status it consumed.
+    #[cfg(target_os = "linux")]
+    pub fn detach_and_take_root_process_exit(&mut self) -> Option<chronon_suspend::ProcessExit> {
+        let controller = self.process_controller.as_mut()?;
+        controller.detach_and_take_root_process_exit()
+    }
+
+    /// macOS does not consume spawned child wait statuses through this unwinder.
+    #[cfg(not(target_os = "linux"))]
+    pub fn detach_and_take_root_process_exit(&mut self) -> Option<chronon_suspend::ProcessExit> {
+        self.process_controller
+            .as_mut()
+            .and_then(chronon_suspend::ProcessController::detach_and_take_root_process_exit)
+    }
+
     /// Collect stack traces from all Python threads.
     ///
     /// # Errors
