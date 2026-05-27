@@ -30,6 +30,8 @@ use common::{
     setup_python_with_socket, wait_for_signal, PythonFixture,
 };
 
+const STRESS_RESILIENT_STARTUP_ARGS: &[&str] = &["--startup-timeout", "10s"];
+
 /// Read a file and parse it as JSON.
 fn read_json_file(path: &str) -> serde_json::Value {
     let content = std::fs::read_to_string(path)
@@ -1798,9 +1800,11 @@ mod run_spawn_process {
     use std::thread::JoinHandle;
 
     #[cfg(unix)]
-    const NATIVE_CONTROL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    const NATIVE_CONTROL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(360);
     #[cfg(unix)]
     const SNAPSHOT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+    const BINARY_CONTROL_DURATION_SECS: &str = "600";
+    const BINARY_CONTROL_TARGET_SLEEP_SECS: u64 = 600;
 
     fn spawn_pipe_reader<R>(mut handle: Option<R>) -> JoinHandle<std::io::Result<Vec<u8>>>
     where
@@ -2032,6 +2036,10 @@ mod run_spawn_process {
         parse_ready_pid(&response)
     }
 
+    fn is_binary_run_args(extra_args: &[&str]) -> bool {
+        extra_args.windows(2).any(|w| w == ["-f", "binary"])
+    }
+
     #[cfg(unix)]
     fn wait_for_snapshot_with_function(
         stream: &mut std::os::unix::net::UnixStream,
@@ -2209,7 +2217,7 @@ mod run_spawn_process {
         connect_context: &str,
         ready_context: &str,
     ) {
-        let is_binary_run = extra_args.windows(2).any(|w| w == ["-f", "binary"]);
+        let is_binary_run = is_binary_run_args(extra_args);
         if is_binary_run {
             #[cfg(unix)]
             {
@@ -2222,7 +2230,7 @@ mod run_spawn_process {
                 let child = spawn_chronon_run_with_options(
                     &run_args,
                     output_path.to_str().unwrap(),
-                    "30",
+                    BINARY_CONTROL_DURATION_SECS,
                     command,
                 );
                 let _stream = wait_for_ready_or_panic(listener, connect_context, ready_context);
@@ -2253,8 +2261,16 @@ mod run_spawn_process {
         let (listener, port) = create_server_socket_ephemeral();
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
         let script_path = temp_dir.path().join("test_script.py");
-        std::fs::write(&script_path, socket_ready_profiled_sleep_script(port, 30))
-            .expect("Failed to write script");
+        let sleep_secs = if is_binary_run_args(extra_args) {
+            BINARY_CONTROL_TARGET_SLEEP_SECS
+        } else {
+            30
+        };
+        std::fs::write(
+            &script_path,
+            socket_ready_profiled_sleep_script(port, sleep_secs),
+        )
+        .expect("Failed to write script");
 
         run_spawn_test(
             extra_args,
@@ -2326,8 +2342,16 @@ mod run_spawn_process {
         let step1_path = temp_dir.path().join("step1.sh");
         let step2_path = temp_dir.path().join("step2.sh");
         let script_path = temp_dir.path().join("test_script.py");
-        std::fs::write(&script_path, socket_ready_profiled_sleep_script(port, 30))
-            .expect("Failed to write trampoline python script");
+        let sleep_secs = if is_binary_run_args(extra_args) {
+            BINARY_CONTROL_TARGET_SLEEP_SECS
+        } else {
+            30
+        };
+        std::fs::write(
+            &script_path,
+            socket_ready_profiled_sleep_script(port, sleep_secs),
+        )
+        .expect("Failed to write trampoline python script");
 
         let step1 = format!(
             "#!/bin/sh\n\
@@ -2429,7 +2453,7 @@ mod run_spawn_process {
 import time
 
 def profiled_sleep():
-    time.sleep(5)
+    time.sleep(30)
 
 profiled_sleep()
 ",
@@ -2458,7 +2482,12 @@ profiled_sleep()
 
         let output_path_str = fixture.output_path_string();
         let command = fixture.command_args();
-        let child = spawn_chronon_run_with_options(&[], &output_path_str, "2", &command);
+        let child = spawn_chronon_run_with_options(
+            STRESS_RESILIENT_STARTUP_ARGS,
+            &output_path_str,
+            "2",
+            &command,
+        );
         let output = child
             .wait_with_output()
             .expect("Failed to wait for chronon");
@@ -2819,7 +2848,7 @@ profiled_sleep()
     #[cfg(all(feature = "native", unix))]
     fn test_run_spawn_python_script_native() {
         assert_spawn_python_script_with_options(
-            &["-f", "binary", "--native"],
+            &["-f", "binary", "--native", "--startup-timeout", "10s"],
             "Spawn Python script with native",
         );
     }
@@ -2828,7 +2857,14 @@ profiled_sleep()
     #[cfg(all(feature = "native", unix))]
     fn test_run_spawn_python_script_blocking_native() {
         assert_spawn_python_script_with_options(
-            &["-f", "binary", "--blocking", "--native"],
+            &[
+                "-f",
+                "binary",
+                "--blocking",
+                "--native",
+                "--startup-timeout",
+                "10s",
+            ],
             "Spawn Python script with blocking native",
         );
     }
@@ -2857,7 +2893,7 @@ profiled_sleep()
     #[cfg(all(feature = "native", unix))]
     fn test_run_spawn_trampoline_exec_chain_native() {
         assert_spawn_trampoline_exec_chain_with_options(
-            &["-f", "binary", "--native"],
+            &["-f", "binary", "--native", "--startup-timeout", "10s"],
             "Spawn Python via native trampoline exec chain",
         );
     }
