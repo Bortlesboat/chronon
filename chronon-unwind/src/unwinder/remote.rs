@@ -520,7 +520,7 @@ impl CoreFileUnwinder {
 
         let thread_states = match core.parse_thread_states() {
             Ok(states) => {
-                crate::debug_log!(
+                chronon_process::debug_log!(
                     "Core thread states parsed",
                     "from_core_file_with_native: Parsed {} thread states from NT_PRSTATUS",
                     states.len()
@@ -528,7 +528,7 @@ impl CoreFileUnwinder {
                 states
             }
             Err(e) => {
-                crate::debug_log!(
+                chronon_process::debug_log!(
                     "Core thread parse failed",
                     "from_core_file_with_native: Failed to parse thread states: {}",
                     e
@@ -836,18 +836,6 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             self.frame_cache = Some(FrameCache::new(FrameCacheConfig::default()));
         } else if !config.python.cache_frames {
             self.frame_cache = None;
-        }
-    }
-
-    pub fn config(&self) -> UnwinderConfig {
-        UnwinderConfig {
-            profiling: self.profiling_config,
-            native: self.native_config,
-            python: super::config::PythonUnwindConfig {
-                cache_frames: self.frame_cache.is_some(),
-                ..self.python_config
-            },
-            debug: self.debug_config,
         }
     }
 

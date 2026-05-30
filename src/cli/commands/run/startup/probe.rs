@@ -51,76 +51,11 @@ const CHILD_PROBE_INTERVAL: Duration = Duration::from_millis(10);
 /// probe of startup latency on the legitimate single-Python-child path.
 const PYTHON_CHILDREN_STABILITY_PROBES: usize = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StartupReadinessReason {
-    NotPython,
-    PermissionDenied,
-    ProcessGone,
-    InvalidData,
-    RuntimeError,
-    OsError,
-    MemoryRead,
-    MemoryWrite,
-    BufferBounds,
-    MergeAlignment,
-    Io,
-}
-
-impl StartupReadinessReason {
-    fn classify(err: &ChrononError) -> Self {
-        fn root_cause(err: &ChrononError) -> &ChrononError {
-            match err {
-                ChrononError::WithContext { source, .. } => root_cause(source.as_ref()),
-                other => other,
-            }
-        }
-
-        match root_cause(err) {
-            ChrononError::NotPython(_) => Self::NotPython,
-            ChrononError::PermissionDenied(_) => Self::PermissionDenied,
-            ChrononError::ProcessNotFound(_) => Self::ProcessGone,
-            ChrononError::InvalidData(_) => Self::InvalidData,
-            ChrononError::RuntimeError(_) => Self::RuntimeError,
-            ChrononError::OsError(_) => Self::OsError,
-            ChrononError::MemoryRead { .. } => Self::MemoryRead,
-            ChrononError::MemoryWrite { .. } => Self::MemoryWrite,
-            ChrononError::BufferBoundsError { .. } => Self::BufferBounds,
-            ChrononError::NativePythonMergeAlignmentFailed { .. } => Self::MergeAlignment,
-            ChrononError::Io(_) => {
-                if err.is_process_gone() {
-                    Self::ProcessGone
-                } else if err.is_permission_denied() {
-                    Self::PermissionDenied
-                } else {
-                    Self::Io
-                }
-            }
-            ChrononError::WithContext { .. } => unreachable!("root_cause removes context"),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::NotPython => "not_python",
-            Self::PermissionDenied => "permission_denied",
-            Self::ProcessGone => "process_gone",
-            Self::InvalidData => "invalid_data",
-            Self::RuntimeError => "runtime_error",
-            Self::OsError => "os_error",
-            Self::MemoryRead => "memory_read",
-            Self::MemoryWrite => "memory_write",
-            Self::BufferBounds => "buffer_bounds",
-            Self::MergeAlignment => "merge_alignment",
-            Self::Io => "io",
-        }
-    }
-}
-
 #[derive(Debug)]
 struct StartupDebugProgress {
     started_at: Instant,
     last_reported_at: Option<Instant>,
-    last_reason: Option<StartupReadinessReason>,
+    last_error: Option<String>,
 }
 
 impl StartupDebugProgress {
@@ -128,15 +63,15 @@ impl StartupDebugProgress {
         Self {
             started_at: Instant::now(),
             last_reported_at: None,
-            last_reason: None,
+            last_error: None,
         }
     }
 
     fn record_not_ready(&mut self, pid: i32, attempt: usize, err: &ChrononError) {
         let now = Instant::now();
-        let reason = StartupReadinessReason::classify(err);
+        let rendered = err.to_string();
         let should_report = attempt == 1
-            || self.last_reason != Some(reason)
+            || self.last_error.as_deref() != Some(rendered.as_str())
             || self
                 .last_reported_at
                 .is_none_or(|last| now.duration_since(last) >= STARTUP_DEBUG_PROGRESS_INTERVAL);
@@ -147,12 +82,11 @@ impl StartupDebugProgress {
                 pid,
                 attempt,
                 elapsed_ms = now.duration_since(self.started_at).as_millis(),
-                reason = reason.as_str(),
                 error = %err,
                 "startup still waiting for Python readiness"
             );
             self.last_reported_at = Some(now);
-            self.last_reason = Some(reason);
+            self.last_error = Some(rendered);
         }
     }
 }

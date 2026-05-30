@@ -13,63 +13,6 @@ use std::ops::{Add, Sub};
 
 use chronon_process::{AddressDiff, RemoteAddress};
 
-/// Python's internal thread ID from `PyThreadState`.
-///
-/// This is conceptually different from the OS-level native thread ID.
-/// Python assigns its own thread identifiers which may not match the OS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(transparent)]
-pub struct PythonThreadId(u64);
-
-impl PythonThreadId {
-    pub const INVALID: Self = Self(0);
-
-    #[inline]
-    #[must_use]
-    pub const fn new(id: u64) -> Self {
-        Self(id)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn as_u64(self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_valid(self) -> bool {
-        self.0 != 0
-    }
-}
-
-impl fmt::Display for PythonThreadId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl From<u64> for PythonThreadId {
-    #[inline]
-    fn from(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-impl From<i64> for PythonThreadId {
-    #[inline]
-    fn from(id: i64) -> Self {
-        Self(id as u64)
-    }
-}
-
-impl From<PythonThreadId> for u64 {
-    #[inline]
-    fn from(id: PythonThreadId) -> Self {
-        id.0
-    }
-}
-
 /// Marker trait for Python object types.
 ///
 /// This trait is used with `ObjectAddr<T>` to create type-safe addresses
@@ -241,34 +184,6 @@ pub type InterpreterStateAddr = ObjectAddr<InterpreterStateMarker>;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_python_thread_id_basic() {
-        // GIVEN
-        let tid = PythonThreadId::new(99999);
-
-        // WHEN / THEN
-        assert_eq!(tid.as_u64(), 99999);
-        assert!(tid.is_valid());
-
-        // GIVEN
-        let invalid = PythonThreadId::INVALID;
-
-        // WHEN / THEN
-        assert!(!invalid.is_valid());
-
-        // GIVEN
-        let from_u64: PythonThreadId = 12345u64.into();
-
-        // WHEN / THEN
-        assert_eq!(from_u64.as_u64(), 12345);
-
-        // GIVEN
-        let from_signed: PythonThreadId = 67_890_i64.into();
-
-        // WHEN / THEN
-        assert_eq!(from_signed.as_u64(), 67_890);
-    }
 
     #[test]
     fn test_object_addr_basic() {

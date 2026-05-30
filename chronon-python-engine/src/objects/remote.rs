@@ -11,11 +11,11 @@ use crate::buffer::{
 };
 use crate::constants::{
     SIZEOF_BYTES_OBJ, SIZEOF_CODE_OBJ, SIZEOF_GC_RUNTIME_STATE, SIZEOF_INTERP_FRAME,
-    SIZEOF_THREAD_STATE, SIZEOF_UNICODE_OBJ,
+    SIZEOF_THREAD_STATE,
 };
 use crate::offsets::{
     BytesObjectOffsets, CodeObjectOffsets, GCOffsets, InterpreterFrameOffsets, PyDebugOffsets,
-    ThreadStateOffsets, UnicodeObjectOffsets, PY_TAG_BITS,
+    ThreadStateOffsets, PY_TAG_BITS,
 };
 use crate::types::address::{CodeObjectAddr, FrameAddr, InterpreterStateAddr, ThreadStateAddr};
 use chronon_process::ProcessMemory;
@@ -308,21 +308,6 @@ impl RemoteThreadState {
     #[must_use]
     pub fn read_spec(debug_offsets: &PyDebugOffsets) -> RemoteThreadStateReadSpec {
         RemoteThreadStateReadSpec::new(debug_offsets)
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn read_size(debug_offsets: &PyDebugOffsets) -> usize {
-        Self::read_spec(debug_offsets).byte_len()
-    }
-
-    /// Create from an existing buffer slice.
-    ///
-    /// # Errors
-    /// Returns an error if the buffer is too small for the fields Chronon reads.
-    #[inline]
-    pub fn from_slice(data: &[u8], debug_offsets: &PyDebugOffsets) -> Result<Self> {
-        Self::read_spec(debug_offsets).parse(data)
     }
 
     /// Read from remote process memory.
@@ -677,35 +662,6 @@ impl RemoteCodeObject {
     }
 }
 
-/// Typed wrapper for reading `PyUnicodeObject` from remote memory.
-pub struct RemoteUnicodeObject {
-    buffer: [u8; SIZEOF_UNICODE_OBJ],
-    offsets: UnicodeObjectOffsets,
-}
-
-impl_remote_read!(
-    RemoteUnicodeObject,
-    SIZEOF_UNICODE_OBJ,
-    unicode_object,
-    "PyUnicodeObject"
-);
-
-impl RemoteUnicodeObject {
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub fn length(&self) -> isize {
-        get_member_isize(&self.buffer, self.offsets.length as usize)
-    }
-
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub const fn asciiobject_size(&self) -> usize {
-        self.offsets.asciiobject_size as usize
-    }
-}
-
 /// Typed wrapper for reading `PyBytesObject` from remote memory.
 pub struct RemoteBytesObject {
     buffer: [u8; SIZEOF_BYTES_OBJ],
@@ -751,7 +707,7 @@ mod tests {
         debug_offsets.err_stackitem.exc_value = 24;
 
         assert_eq!(
-            RemoteThreadState::read_size(&debug_offsets),
+            RemoteThreadState::read_spec(&debug_offsets).byte_len(),
             700 + 24 + std::mem::size_of::<usize>()
         );
     }
@@ -763,7 +719,7 @@ mod tests {
         debug_offsets.thread_state.last_profiled_frame = SIZEOF_THREAD_STATE as u64 + 128;
 
         assert_eq!(
-            RemoteThreadState::read_size(&debug_offsets),
+            RemoteThreadState::read_spec(&debug_offsets).byte_len(),
             SIZEOF_THREAD_STATE
         );
     }

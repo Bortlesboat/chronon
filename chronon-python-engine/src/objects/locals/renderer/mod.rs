@@ -3,18 +3,15 @@
 //! This module classifies remote Python objects, plans bounded traversals for
 //! container values, and renders repr-like summaries for `read_frame_locals()`.
 //!
-mod bool;
-mod bytes;
 mod dict;
 mod float;
-mod int;
 mod list;
-mod none;
 mod set;
-mod string;
 mod tuple;
 
 use crate::buffer::{get_member_u64, get_member_usize};
+use crate::objects::locals::utils::{escape_and_quote_string, format_bytes};
+use crate::objects::reading::{read_py_bytes, read_py_long, read_py_str};
 use crate::objects::graph::{
     ChildCursor, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind, NodeSummary,
     TraversalQuota, TraversalQuotaState,
@@ -199,12 +196,16 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
         max_chars: usize,
     ) -> chronon_process::Result<String> {
         match summary.kind {
-            NodeKind::None => Ok(none::render_scalar()),
-            NodeKind::Bool => bool::render_scalar(handle, self.offsets, addr),
-            NodeKind::Int => int::render_scalar(handle, self.offsets, addr),
+            NodeKind::None => Ok("None".to_string()),
+            NodeKind::Bool => read_py_long(handle, self.offsets, addr)
+                .map(|v| if v != 0 { "True" } else { "False" }.to_string()),
+            NodeKind::Int => read_py_long(handle, self.offsets, addr).map(|v| v.to_string()),
             NodeKind::Float => float::render_scalar(handle, self.offsets, addr),
-            NodeKind::String => string::render_scalar(handle, self.offsets, addr, max_chars),
-            NodeKind::Bytes => bytes::render_scalar(handle, self.offsets, addr, max_chars),
+            NodeKind::String => read_py_str(handle, self.offsets, addr, max_chars as isize)
+                .map(|s| escape_and_quote_string(&s)),
+            NodeKind::Bytes => {
+                read_py_bytes(handle, self.offsets, addr, max_chars as isize).map(format_bytes)
+            }
             NodeKind::Generic
             | NodeKind::List
             | NodeKind::Tuple

@@ -13,7 +13,7 @@ pub use renderer::LocalBinding;
 use renderer::{RenderLimits, Renderer};
 
 const MAX_LOCALS: usize = 1024;
-const MAX_TYPE_NAME: usize = 96;
+const MAX_LOCAL_NAME_LEN: usize = 96;
 
 /// Read local variables for a frame using `localsplus` and `localsplusnames`.
 ///
@@ -103,9 +103,11 @@ fn read_localsplus_names<P: ProcessMemory>(
     let ptr_size = std::mem::size_of::<usize>();
     let items_addr = names_tuple_addr + debug_offsets.tuple_object.ob_item as usize;
 
+    let items_buf = handle.read_memory(items_addr, count.saturating_mul(ptr_size))?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let item_ptr = handle.read_ptr(items_addr + i * ptr_size)?;
+        let item_ptr =
+            RemoteAddress::new(crate::buffer::get_member_usize(&items_buf, i * ptr_size));
         let name = if item_ptr.is_null() {
             format!("local_{i}")
         } else {
@@ -113,7 +115,7 @@ fn read_localsplus_names<P: ProcessMemory>(
                 handle,
                 debug_offsets,
                 item_ptr,
-                MAX_TYPE_NAME as isize,
+                MAX_LOCAL_NAME_LEN as isize,
             )
             .unwrap_or_else(|_| format!("local_{i}"))
         };

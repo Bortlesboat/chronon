@@ -35,10 +35,6 @@ pub(super) type FrameTable = Box<[ReplayFrame]>;
 /// thread-local and we don't want to pay for atomic refcounts on the hot path.
 pub(super) type CachedPythonFrames = Rc<Vec<FrameInfo>>;
 
-/// Lexicographic ordering key used to schedule merged sources at every step:
-/// the source with the smallest `(timestamp, process_rank, idx)` tuple wins.
-pub(super) type MergeKey = (u64, ProcessRank, usize);
-
 #[derive(Default)]
 pub(crate) struct MergeReplayOptions {
     pub downsample_stride: Option<NonZeroUsize>,
@@ -46,10 +42,6 @@ pub(crate) struct MergeReplayOptions {
     pub full_filenames: bool,
     pub hide_importlib: bool,
 }
-
-/// Stable tie-break key for ordering merged sources at equal timestamps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(super) struct ProcessRank(pub(super) usize);
 
 /// Identifies a group of sources that share a real PID namespace; sources from
 /// different groups get synthetic PIDs assigned to keep collisions out of the
@@ -88,16 +80,6 @@ pub(super) struct OwnedRepeatRecord {
 pub(super) enum OwnedReplayRecord {
     Sample(OwnedSampleRecord),
     Repeat(OwnedRepeatRecord),
-}
-
-impl OwnedReplayRecord {
-    #[inline]
-    pub(super) fn next_timestamp(&self) -> u64 {
-        match self {
-            Self::Sample(sample) => sample.timestamp_us,
-            Self::Repeat(run) => run.entries[run.next_entry].timestamp_us,
-        }
-    }
 }
 
 pub(super) struct CachedReplayFrameList {

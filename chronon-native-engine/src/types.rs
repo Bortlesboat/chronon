@@ -12,16 +12,6 @@ pub struct NativeFrame {
 
 impl NativeFrame {
     #[must_use]
-    pub fn from_address(pc: u64) -> Self {
-        Self {
-            pc,
-            sp: 0,
-            symbol: None,
-            is_python_runtime: false,
-        }
-    }
-
-    #[must_use]
     pub fn func_name(&self) -> String {
         self.symbol
             .as_ref()
@@ -179,19 +169,6 @@ impl NativeStack {
     }
 
     #[must_use]
-    pub fn stop_reason(&self) -> &NativeUnwindStopReason {
-        &self.stop_reason
-    }
-
-    #[must_use]
-    pub fn framehop_error(&self) -> Option<framehop::Error> {
-        match self.stop_reason {
-            NativeUnwindStopReason::FramehopError(err) => Some(err),
-            _ => None,
-        }
-    }
-
-    #[must_use]
     pub fn framehop_error_kind(&self) -> Option<NativeFramehopErrorKind> {
         match self.stop_reason {
             NativeUnwindStopReason::FramehopError(framehop::Error::CouldNotReadStack(_)) => {
@@ -212,14 +189,6 @@ impl NativeStack {
             _ => None,
         }
     }
-
-    #[must_use]
-    pub fn truncated_by_stack_read(&self) -> bool {
-        matches!(
-            self.framehop_error_kind(),
-            Some(NativeFramehopErrorKind::CouldNotReadStack)
-        )
-    }
 }
 
 impl Default for NativeStack {
@@ -233,7 +202,6 @@ pub struct NativeUnwinderStats {
     samples_captured: u64,
     frames_unwound: u64,
     symbols_resolved: u64,
-    unwind_failures: u64,
     symbol_failures: u64,
     module_refreshes: u64,
 }
@@ -277,11 +245,6 @@ impl NativeUnwinderStats {
     #[must_use]
     pub fn symbols_resolved(&self) -> u64 {
         self.symbols_resolved
-    }
-
-    #[must_use]
-    pub fn unwind_failures(&self) -> u64 {
-        self.unwind_failures
     }
 
     #[must_use]

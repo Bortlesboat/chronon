@@ -12,8 +12,6 @@ use std::hash::BuildHasher;
 use std::io;
 use std::path::Path;
 
-pub const PROGRESS_INDICATOR_MASK: u64 = 0xFFF;
-
 /// Write collapsed stack format to the output file and generate SVG.
 ///
 /// # Errors

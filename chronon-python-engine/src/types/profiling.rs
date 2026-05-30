@@ -11,15 +11,6 @@ pub enum ProfilingMode {
     Exception = 4,
 }
 
-/// Thread execution state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreadState {
-    Running,
-    Idle,
-    GilWait,
-    Unknown,
-}
-
 /// Specifies which threads to profile during stack unwinding.
 ///
 /// This enum replaces the confusing `(all_threads: bool, only_active_thread: bool)`

@@ -5,7 +5,6 @@ use crate::offsets::PyDebugOffsets;
 const PY_MINOR_WITH_DICTKEYS_MUTEX_LAYOUT: u32 = 13;
 // CPython 3.13 changed the split-dict values header layout.
 const PY_MINOR_WITH_COMPACT_UNICODE_DICT_VALUES_LAYOUT: u32 = 13;
-const DICT_KEYS_GENERAL: u8 = 0;
 const DICT_KEYS_UNICODE: u8 = 1;
 const DICT_KEYS_SPLIT: u8 = 2;
 
@@ -142,12 +141,6 @@ pub(crate) fn dict_values_values_offset(offsets: &PyDebugOffsets) -> usize {
 
 pub(crate) fn dict_entry_layout(kind: u8) -> DictEntryLayout {
     match kind {
-        // DICT_KEYS_GENERAL
-        DICT_KEYS_GENERAL => DictEntryLayout {
-            key: std::mem::offset_of!(DictEntryGeneral, me_key),
-            value: std::mem::offset_of!(DictEntryGeneral, me_value),
-            size: std::mem::size_of::<DictEntryGeneral>(),
-        },
         // DICT_KEYS_UNICODE / DICT_KEYS_SPLIT
         // For split dicts value comes from ma_values; `value` offset here is
         // only used for combined dicts.
@@ -156,7 +149,7 @@ pub(crate) fn dict_entry_layout(kind: u8) -> DictEntryLayout {
             value: std::mem::offset_of!(DictEntryUnicode, me_value),
             size: std::mem::size_of::<DictEntryUnicode>(),
         },
-        // Unknown kinds: prefer conservative general layout.
+        // DICT_KEYS_GENERAL (0) and unknown kinds: conservative general layout.
         _ => DictEntryLayout {
             key: std::mem::offset_of!(DictEntryGeneral, me_key),
             value: std::mem::offset_of!(DictEntryGeneral, me_value),

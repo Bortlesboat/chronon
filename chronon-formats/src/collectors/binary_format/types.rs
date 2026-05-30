@@ -254,26 +254,6 @@ pub struct ProfileSample {
     pub frames: Arc<[u32]>,
 }
 
-impl ProfileSample {
-    /// Create a new sample.
-    #[must_use]
-    pub fn new(
-        thread_id: u64,
-        process_id: u32,
-        timestamp_us: u64,
-        status: StatusFlags,
-        frames: Vec<u32>,
-    ) -> Self {
-        Self {
-            thread_id,
-            process_id,
-            timestamp_us,
-            status,
-            frames: frames.into(),
-        }
-    }
-}
-
 /// Borrowed view of a decoded sample, used by the lending cursor.
 ///
 /// Frame indices reference internal decoder state and are valid until

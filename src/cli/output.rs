@@ -42,12 +42,6 @@ pub enum UiEventKind {
     Summary,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiScope {
-    Root,
-    Subprocess { pid: i32 },
-}
-
 /// Contributor rule for user-facing diagnostics:
 /// lead with the concrete problem, then include only the most useful cause,
 /// note, and fix lines. Avoid stacking vague wrappers like "failed to fail".
@@ -295,7 +289,7 @@ pub fn progress_ui_enabled() -> bool {
     should_render_ui_event(UiEventKind::Progress, current_ui_verbosity())
 }
 
-fn write_ui_message(kind: UiEventKind, _scope: UiScope, newline: bool, args: fmt::Arguments<'_>) {
+fn write_ui_message(kind: UiEventKind, newline: bool, args: fmt::Arguments<'_>) {
     if !should_render_ui_event(kind, current_ui_verbosity()) {
         return;
     }
@@ -341,23 +335,23 @@ pub(crate) fn emit_diagnostic(message: &CliDiagnostic) {
 }
 
 pub fn write_status_line(args: fmt::Arguments<'_>) {
-    write_ui_message(UiEventKind::Info, UiScope::Root, true, args);
+    write_ui_message(UiEventKind::Info, true, args);
 }
 
 pub fn write_status(args: fmt::Arguments<'_>) {
-    write_ui_message(UiEventKind::Info, UiScope::Root, false, args);
+    write_ui_message(UiEventKind::Info, false, args);
 }
 
-pub fn write_ui_line(kind: UiEventKind, scope: UiScope, args: fmt::Arguments<'_>) {
-    write_ui_message(kind, scope, true, args);
+pub fn write_ui_line(kind: UiEventKind, args: fmt::Arguments<'_>) {
+    write_ui_message(kind, true, args);
 }
 
 pub fn write_warning_line(args: fmt::Arguments<'_>) {
-    write_ui_message(UiEventKind::Warning, UiScope::Root, true, args);
+    write_ui_message(UiEventKind::Warning, true, args);
 }
 
 pub fn write_summary_line(args: fmt::Arguments<'_>) {
-    write_ui_message(UiEventKind::Summary, UiScope::Root, true, args);
+    write_ui_message(UiEventKind::Summary, true, args);
 }
 
 /// Emit the canonical "wrote a profile" summary. Summary-level so it survives

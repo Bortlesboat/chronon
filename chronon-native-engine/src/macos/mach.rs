@@ -74,11 +74,6 @@ impl MachCapture {
         self
     }
 
-    #[must_use]
-    pub fn stack_size(&self) -> usize {
-        self.stack_size
-    }
-
     pub fn set_stack_size(&mut self, size: usize) {
         self.stack_size = if size == 0 {
             DEFAULT_NATIVE_STACK_SIZE

@@ -625,32 +625,18 @@ pub fn stream_process(
 ///     `ValueError`: If the pid is not a positive integer.
 #[pyfunction]
 pub fn is_python_process(pid: i32) -> PyResult<bool> {
-    validate_pid(pid)?;
-    check_maps_permission(pid)?;
-    Ok(chronon::is_python_process(pid))
-}
-
-/// Check if `/proc/{pid}/maps` is readable, raising `PermissionError` on
-/// EPERM / EACCES so that callers get a clear diagnostic instead of a
-/// silent `False` from `is_python_process`.
-#[cfg(target_os = "linux")]
-fn check_maps_permission(pid: i32) -> PyResult<()> {
     use pyo3::exceptions::PyPermissionError;
-    use std::io::ErrorKind;
 
-    match std::fs::File::open(format!("/proc/{pid}/maps")) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => Err(PyPermissionError::new_err(
+    validate_pid(pid)?;
+    match chronon::try_is_python_process(pid) {
+        Ok(()) => Ok(true),
+        // EPERM / EACCES (e.g. ptrace_scope restrictions): surface a clear
+        // diagnostic instead of a silent `False`.
+        Err(e) if e.is_permission_denied() => Err(PyPermissionError::new_err(
             "Permission denied - cannot read process memory map. \
              Try running with elevated privileges or check /proc/sys/kernel/yama/ptrace_scope",
         )),
-        // Any other error (process not found, etc.) — let the downstream
-        // `is_python_process` handle it and return False.
-        Err(_) => Ok(()),
+        // Genuinely not Python, or the process is gone.
+        Err(_) => Ok(false),
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn check_maps_permission(_pid: i32) -> PyResult<()> {
-    Ok(())
 }

@@ -66,7 +66,6 @@ pub fn read_py_bytes<P: ProcessMemory>(
         return Ok(budget.ellipsis_bytes());
     }
 
-    let mut buf = vec![0u8; budget.read_len];
     let offset = bytes_obj.ob_sval_offset();
 
     let bytes_data = handle
@@ -79,8 +78,7 @@ pub fn read_py_bytes<P: ProcessMemory>(
             )
         })?;
 
-    buf.copy_from_slice(&bytes_data);
-    Ok(budget.finish_bytes(buf))
+    Ok(budget.finish_bytes(bytes_data))
 }
 
 /// Read a Python integer (`PyLongObject`) from remote memory.

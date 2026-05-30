@@ -200,6 +200,7 @@ outer_function()
         // THEN
         assert!(!trace.is_empty(), "StackTrace should have threads");
         let has_deep = trace
+            .threads()
             .iter()
             .any(|t| t.frames().iter().any(|f| f.func_name() == "deep_function"));
         assert!(has_deep, "Should find deep_function in stack trace");
@@ -480,7 +481,7 @@ time.sleep(10)
         let trace = sampler.sample().expect("Sample failed");
         let is_empty = trace.is_empty();
         let len = trace.len();
-        let iter_count = trace.iter().count();
+        let iter_count = trace.threads().iter().count();
         let threads = trace.threads();
         let display = format!("{trace}");
         let collapsed = trace.to_collapsed();

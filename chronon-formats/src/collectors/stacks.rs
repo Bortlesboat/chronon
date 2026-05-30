@@ -128,7 +128,7 @@ impl FrameData {
                 );
             }
             FrameData::Unsymbolized { pc } => {
-                crate::output::formatting::write_unsymbolized_frame(*pc, buf);
+                let _ = crate::collectors::utils::write_unknown_pc_name(buf, *pc);
             }
         }
     }

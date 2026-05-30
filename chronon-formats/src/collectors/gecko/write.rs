@@ -2,8 +2,12 @@
 
 use std::io::Write;
 
+/// Write a comma-separated JSON array of `Display` values (no surrounding brackets).
 #[inline]
-pub fn write_u32_array(writer: &mut impl Write, arr: &[u32]) -> std::io::Result<()> {
+pub fn write_display_array<T: std::fmt::Display>(
+    writer: &mut impl Write,
+    arr: &[T],
+) -> std::io::Result<()> {
     for (i, v) in arr.iter().enumerate() {
         if i > 0 {
             write!(writer, ",")?;
@@ -13,55 +17,13 @@ pub fn write_u32_array(writer: &mut impl Write, arr: &[u32]) -> std::io::Result<
     Ok(())
 }
 
+/// Write a comma-separated JSON array of optional `Display` values, emitting
+/// `null` for `None` (no surrounding brackets).
 #[inline]
-pub fn write_i32_array(writer: &mut impl Write, arr: &[i32]) -> std::io::Result<()> {
-    for (i, v) in arr.iter().enumerate() {
-        if i > 0 {
-            write!(writer, ",")?;
-        }
-        write!(writer, "{v}")?;
-    }
-    Ok(())
-}
-
-#[inline]
-pub fn write_f64_array(writer: &mut impl Write, arr: &[f64]) -> std::io::Result<()> {
-    for (i, v) in arr.iter().enumerate() {
-        if i > 0 {
-            write!(writer, ",")?;
-        }
-        write!(writer, "{v}")?;
-    }
-    Ok(())
-}
-
-#[inline]
-pub fn write_bool_array(writer: &mut impl Write, arr: &[bool]) -> std::io::Result<()> {
-    for (i, v) in arr.iter().enumerate() {
-        if i > 0 {
-            write!(writer, ",")?;
-        }
-        write!(writer, "{v}")?;
-    }
-    Ok(())
-}
-
-#[inline]
-pub fn write_option_u32_array(writer: &mut impl Write, arr: &[Option<u32>]) -> std::io::Result<()> {
-    for (i, v) in arr.iter().enumerate() {
-        if i > 0 {
-            write!(writer, ",")?;
-        }
-        match v {
-            Some(n) => write!(writer, "{n}")?,
-            None => write!(writer, "null")?,
-        }
-    }
-    Ok(())
-}
-
-#[inline]
-pub fn write_option_i32_array(writer: &mut impl Write, arr: &[Option<i32>]) -> std::io::Result<()> {
+pub fn write_option_display_array<T: std::fmt::Display>(
+    writer: &mut impl Write,
+    arr: &[Option<T>],
+) -> std::io::Result<()> {
     for (i, v) in arr.iter().enumerate() {
         if i > 0 {
             write!(writer, ",")?;

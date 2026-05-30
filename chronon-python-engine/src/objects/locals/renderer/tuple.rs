@@ -11,10 +11,12 @@
 //! This inline layout makes tuple iteration a single contiguous region walk
 //! once `ob_size` and the `ob_item` start offset are known.
 
-use crate::buffer::get_member_usize;
+use crate::buffer::get_member_isize;
 use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
+
+const PTR_BYTES: usize = std::mem::size_of::<usize>();
 
 pub(super) fn container_style() -> ContainerStyle {
     ContainerStyle {
@@ -35,17 +37,13 @@ pub(super) fn read_tuple_len<P: ProcessMemory>(
 ) -> chronon_process::Result<usize> {
     let obj_size = offsets.tuple_object.size as usize;
     let buf = handle.read_memory(addr, obj_size)?;
-    Ok(get_member_usize(
-        &buf,
-        offsets.tuple_object.ob_size as usize,
-    ))
+    Ok(get_member_isize(&buf, offsets.tuple_object.ob_size as usize).max(0) as usize)
 }
 
 pub(super) struct TupleCursor {
     items_base: RemoteAddress,
     len: usize,
     idx: usize,
-    ptr_size: usize,
 }
 
 impl TupleCursor {
@@ -56,12 +54,11 @@ impl TupleCursor {
     ) -> chronon_process::Result<Self> {
         let obj_size = offsets.tuple_object.size as usize;
         let buf = handle.read_memory(addr, obj_size)?;
-        let len = get_member_usize(&buf, offsets.tuple_object.ob_size as usize);
+        let len = get_member_isize(&buf, offsets.tuple_object.ob_size as usize).max(0) as usize;
         Ok(Self {
             items_base: addr + offsets.tuple_object.ob_item as usize,
             len,
             idx: 0,
-            ptr_size: std::mem::size_of::<usize>(),
         })
     }
 }
@@ -71,7 +68,7 @@ impl<P: ProcessMemory> ChildCursor<P> for TupleCursor {
         if self.idx >= self.len {
             return Ok(None);
         }
-        let addr = handle.read_ptr(self.items_base + self.idx * self.ptr_size)?;
+        let addr = handle.read_ptr(self.items_base + self.idx * PTR_BYTES)?;
         self.idx += 1;
         Ok(Some(CursorItem::single(addr)))
     }

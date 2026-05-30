@@ -22,8 +22,6 @@ pub struct RunOptions {
     pub gecko_skip_idle: bool,
     /// Show full file paths instead of basenames in output.
     pub full_filenames: bool,
-    /// Drop importlib bootstrap frames from collected stacks.
-    pub hide_importlib: bool,
 }
 
 /// How a profiling run participates in the merged-subprocess bundle pipeline.
@@ -152,22 +150,6 @@ pub struct RunConfig {
 /// Threshold above which we warn about overhead (100 kHz)
 const HIGH_RATE_THRESHOLD: u64 = 100_000;
 
-/// Get the profiling mode, using `ProfilingMode::All` for Gecko format to capture thread status.
-pub(super) fn get_profiling_mode(
-    format: &OutputFormat,
-    opts: &RunOptions,
-) -> chronon::ProfilingMode {
-    opts.capture.profiling_mode_for_output(*format)
-}
-
-/// Create unwinder configuration with standard settings.
-pub(super) fn create_unwinder_config(
-    mode: chronon::ProfilingMode,
-    opts: &RunOptions,
-) -> chronon::UnwinderConfig {
-    opts.capture.to_unwinder_config(mode)
-}
-
 /// Warn users about high overhead configurations
 pub(super) fn warn_high_overhead_config(target_rate: u64, opts: &RunOptions) {
     let Some((flags, overhead_pct, safe_rate)) = high_overhead_warning(target_rate, opts) else {
@@ -249,13 +231,9 @@ pub(super) fn resolve_executable(name: &str) -> Option<std::path::PathBuf> {
 ///
 /// Returns an error message if `--native-only` is used with a mode that
 /// requires Python (e.g. GIL, exception).
-fn validate_native_only_mode(opts: &RunOptions) -> Result<(), String> {
-    opts.capture.validate_native_only()
-}
-
 /// Validate `--native-only` mode and abort with a diagnostic on conflict.
 pub(super) fn ensure_native_only_mode_valid(opts: &RunOptions) {
-    if let Err(err) = validate_native_only_mode(opts) {
+    if let Err(err) = opts.capture.validate_native_only() {
         fatal_with(
             CliDiagnostic::error(
                 "`--native-only` cannot be combined with the requested profiling mode.",

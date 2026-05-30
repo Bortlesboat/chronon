@@ -317,7 +317,6 @@ mod tests {
                 file_idx: 2,
                 lineno: 10,
                 column: 0,
-                is_python: true,
             },
             FrameData::Native {
                 name_idx: 3,
@@ -343,7 +342,6 @@ mod tests {
             file_idx: 2,
             lineno: 11,
             column: 0,
-            is_python: true,
         }];
         thread.cache_stack_idx(&changed, 123, Some(11));
 

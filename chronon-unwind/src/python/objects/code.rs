@@ -4,13 +4,13 @@
 //! In free-threaded Python, each thread may have its own bytecode copy via `co_tlbc`.
 
 use crate::cache::CachedCodeMetadata;
-use crate::debug_log;
 use crate::stats::SampleErrorKind;
 use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
+use chronon_process::debug_log;
 use chronon_process::{ErrorContext, RemoteAddress, Result};
-pub use chronon_python_engine::objects::code::{make_location_info, parse_linetable};
+pub use chronon_python_engine::objects::code::parse_linetable;
 use chronon_python_engine::objects::reading::{read_py_bytes, read_py_str};
 use chronon_python_engine::objects::remote::RemoteCodeObject;
 use chronon_python_engine::{CodeObjectAddr, FrameInfo, LocationInfo, TLBCIndex};
@@ -383,8 +383,7 @@ pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
             info.end_column = -1;
         }
 
-        let location =
-            make_location_info(info.lineno, info.end_lineno, info.column, info.end_column);
+        let location = info;
 
         unwinder
             .code_object_cache_mut()

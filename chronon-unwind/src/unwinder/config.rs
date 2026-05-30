@@ -132,25 +132,11 @@ pub struct UnwinderConfig {
 }
 
 impl UnwinderConfig {
-    /// Get the profiling mode.
-    #[inline]
-    #[must_use]
-    pub fn mode(&self) -> ProfilingMode {
-        self.profiling.mode
-    }
-
     /// Check if native unwinding is enabled.
     #[inline]
     #[must_use]
     pub fn native_enabled(&self) -> bool {
         self.native.enabled
-    }
-
-    /// Check if blocking mode is enabled.
-    #[inline]
-    #[must_use]
-    pub fn blocking(&self) -> bool {
-        self.profiling.blocking
     }
 
     /// Check if frame caching is enabled.

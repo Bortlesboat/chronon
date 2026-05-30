@@ -274,8 +274,6 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 name = "chronon"
 version = "0.6.0"
 dependencies = [
- "bitflags",
- "bytemuck",
  "chronon-formats",
  "chronon-process",
  "chronon-python-engine",
@@ -286,16 +284,11 @@ dependencies = [
  "core-foundation",
  "ctrlc",
  "divan",
- "goblin",
  "indicatif",
  "libc",
  "mach2",
- "memchr",
- "memmap2",
  "miette",
  "nix 0.29.0",
- "object 0.37.3",
- "once_cell",
  "reqwest",
  "rustc-hash",
  "scopeguard",
@@ -320,7 +313,6 @@ dependencies = [
  "itoa",
  "memchr",
  "rustc-hash",
- "serde",
  "zstd",
 ]
 
@@ -368,7 +360,6 @@ version = "0.6.0"
 dependencies = [
  "chronon",
  "chronon-formats",
- "nix 0.29.0",
  "pyo3",
 ]
 
@@ -410,16 +401,10 @@ dependencies = [
  "chronon-python-engine",
  "chronon-suspend",
  "core-foundation",
- "framehop",
- "goblin",
  "libc",
  "mach2",
  "memchr",
- "memmap2",
- "nix 0.29.0",
- "object 0.37.3",
  "rustc-hash",
- "smallvec",
  "tracing",
 ]
 

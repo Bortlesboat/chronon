@@ -276,11 +276,6 @@ impl FrameCache {
     }
 
     #[must_use]
-    pub fn config(&self) -> &FrameCacheConfig {
-        &self.config
-    }
-
-    #[must_use]
     pub fn stats(&self) -> &FrameCacheStats {
         &self.stats
     }

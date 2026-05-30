@@ -116,7 +116,6 @@ pub(super) struct DictCursor {
     entry_value_off: usize,
     nentries: usize,
     idx: usize,
-    ptr_size: usize,
 }
 
 impl DictCursor {
@@ -153,7 +152,6 @@ impl DictCursor {
             entry_value_off: entry_layout.value,
             nentries,
             idx: 0,
-            ptr_size: PTR_BYTES,
         })
     }
 }
@@ -179,7 +177,7 @@ impl<P: ProcessMemory> ChildCursor<P> for DictCursor {
             }
 
             let value_addr = if !self.values_addr.is_null() {
-                let slot = self.values_addr + self.values_offset + i * self.ptr_size;
+                let slot = self.values_addr + self.values_offset + i * PTR_BYTES;
                 let value_addr = handle.read_ptr(slot)?;
                 // Split dicts store values out-of-line; null value means a deleted entry.
                 if value_addr.is_null() {

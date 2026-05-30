@@ -43,23 +43,16 @@ chronon-formats = { path = "chronon-formats" }
 
 # Core dependencies
 libc = "0.2"
-nix = { version = "0.29", features = ["process", "fs", "mman", "uio", "ptrace", "signal"] }
-memmap2 = "0.9"
-goblin = "0.9"
-object = { version = "0.37", default-features = false, features = ["std", "read_core", "elf", "macho", "unaligned"] }
-bitflags = "2.4"
+nix = { version = "0.29", features = ["process", "fs", "signal"] }
 # NOTE: release_max_level_debug compiles debug!() into release builds. Avoid adding debug!() on hot paths.
 tracing = { version = "0.1", features = ["release_max_level_debug"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-error = "0.2"
 colored = "2.1"
 indicatif = "0.17"
-once_cell = "1.19"
 clap = { version = "4", features = ["derive", "wrap_help", "suggestions", "error-context"] }
 ctrlc = "3.4"
-bytemuck = { version = "1.14", features = ["derive"] }
 rustc-hash = "2.1"
-memchr = "2.7"
 miette = { version = "7", default-features = false, features = ["fancy-no-backtrace"] }
 syslog = "7"
 

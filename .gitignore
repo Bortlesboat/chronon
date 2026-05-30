@@ -68,3 +68,6 @@ test_dlopen.py
 
 # Docs
 /site/
+
+# Claude Code local artifacts
+.claude/

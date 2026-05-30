@@ -21,7 +21,7 @@ use crate::cli::output::write_status_line;
 use crate::cli::output::{
     detected_unsupported_python_runtime, ensure_process_exists, fatal_with,
     internal_subprocess_profiler_active, symbols, target_pid_diagnostic, write_ui_line,
-    UiEventKind, UiScope,
+    UiEventKind,
 };
 use crate::cli::unwinder::{AnyUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 use crate::subprocess_tracker::{
@@ -31,7 +31,7 @@ use crate::subprocess_tracker::{
 #[cfg(feature = "native")]
 use chronon::ProfilingMode;
 
-use super::config::{create_unwinder_config, ensure_native_only_mode_valid, get_profiling_mode};
+use super::config::ensure_native_only_mode_valid;
 use super::lifecycle::ensure_exception_detection_supported;
 use super::session::{print_profiling_banner, run_profiling_session, ProfilingSession};
 use super::startup;
@@ -143,7 +143,6 @@ fn write_internal_subprocess_attached(pid: i32, capture: crate::cli::CaptureOpti
     );
     write_ui_line(
         UiEventKind::Info,
-        UiScope::Subprocess { pid },
         format_args!(
             "{} Attached subprocess {} ({})",
             symbols::BULLET.green(),
@@ -165,8 +164,8 @@ fn internal_native_only_capture() -> crate::cli::CaptureOptions {
 /// Probes the target until it becomes ready for the requested profiling mode,
 /// then runs the profiling session until interrupted or the duration elapses.
 pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
-    let mode = get_profiling_mode(&config.format, &config.opts);
-    let unwinder_config = create_unwinder_config(mode, &config.opts);
+    let mode = config.opts.capture.profiling_mode_for_output(config.format);
+    let unwinder_config = config.opts.capture.to_unwinder_config(mode);
     let internal_subprocess = internal_subprocess_profiler_active();
 
     if internal_subprocess && !process_exists(pid) {

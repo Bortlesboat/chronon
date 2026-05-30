@@ -152,11 +152,6 @@ mod linux_live {
             }
         }
 
-        #[must_use]
-        pub fn stack_size(&self) -> usize {
-            self.stack_size
-        }
-
         pub fn set_stack_size(&mut self, stack_size: usize) {
             self.stack_size = if stack_size == 0 {
                 chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE
@@ -278,11 +273,6 @@ mod macos_live {
                 mach_capture: MachCapture::new(task).with_stack_size(stack_size),
                 foreign_memory_by_tid: Mutex::new(HashMap::new()),
             }
-        }
-
-        #[must_use]
-        pub fn stack_size(&self) -> usize {
-            self.mach_capture.stack_size()
         }
 
         pub fn set_stack_size(&mut self, stack_size: usize) {

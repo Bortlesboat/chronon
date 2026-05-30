@@ -27,8 +27,7 @@ pub use state::{PendingMarker, StateTracker};
 pub use strings::StringTable;
 pub use thread::{MarkerData, ThreadData};
 use write::{
-    write_bool_array, write_f64_array, write_i32_array, write_null_array, write_option_i32_array,
-    write_option_u32_array, write_repeated_u32, write_u32_array,
+    write_display_array, write_null_array, write_option_display_array, write_repeated_u32,
 };
 
 const GECKO_FORMAT_VERSION: u32 = 32;
@@ -173,7 +172,6 @@ struct PythonSymbolCacheKey {
 struct CachedPythonSymbolValue {
     name_idx: u32,
     file_idx: u32,
-    is_python: bool,
 }
 
 struct CachedPythonSymbolData {
@@ -686,7 +684,6 @@ impl GeckoCollector {
                     file_idx,
                     lineno,
                     column,
-                    is_python,
                 } => {
                     let col = (*column >= 0).then_some(*column);
                     thread.add_frame(
@@ -699,7 +696,7 @@ impl GeckoCollector {
                             func_line: Some(*lineno),
                             func_column: None,
                             address: -1,
-                            is_python: *is_python,
+                            is_python: true,
                         },
                         prefix,
                     )
@@ -771,14 +768,12 @@ impl GeckoCollector {
                 file_idx,
                 lineno,
                 column,
-                is_python,
             } => {
                 Self::hash_u64(hash, 0);
                 Self::hash_u64(hash, u64::from(name_idx));
                 Self::hash_u64(hash, u64::from(file_idx));
                 Self::hash_i32(hash, lineno);
                 Self::hash_i32(hash, column);
-                Self::hash_u64(hash, u64::from(is_python));
             }
             FrameData::Native {
                 name_idx,
@@ -854,7 +849,6 @@ impl GeckoCollector {
             file_idx: cached_symbol.file_idx,
             lineno: frame.location.lineno,
             column: frame.location.column,
-            is_python: cached_symbol.is_python,
         };
         self.python_frame_cache.insert(key, frame_data);
         self.last_python_frame = Some((key, frame_data));
@@ -873,13 +867,7 @@ impl GeckoCollector {
             self.strings.intern_str(frame.basename())
         };
 
-        let value = CachedPythonSymbolValue {
-            name_idx,
-            file_idx,
-            // Any FrameRef::Python should retain Python categorization in Gecko,
-            // including synthetic filenames like <frozen ...> and <string>.
-            is_python: true,
-        };
+        let value = CachedPythonSymbolValue { name_idx, file_idx };
         self.python_symbol_cache.insert(
             symbol_key,
             CachedPythonSymbolData {
@@ -1225,13 +1213,13 @@ impl GeckoCollector {
 
     fn write_stack_table(writer: &mut impl Write, thread: &ThreadData) -> std::io::Result<()> {
         write!(writer, r#""stackTable":{{"frame":["#)?;
-        write_u32_array(writer, &thread.stack_frames)?;
+        write_display_array(writer, &thread.stack_frames)?;
         write!(writer, r#"],"category":["#)?;
-        write_u32_array(writer, &thread.stack_categories)?;
+        write_display_array(writer, &thread.stack_categories)?;
         write!(writer, r#"],"subcategory":["#)?;
         write_repeated_u32(writer, DEFAULT_SUBCATEGORY, thread.stack_frames.len())?;
         write!(writer, r#"],"prefix":["#)?;
-        write_option_u32_array(writer, &thread.stack_prefixes)?;
+        write_option_display_array(writer, &thread.stack_prefixes)?;
         write!(writer, r#"],"length":{}}},"#, thread.stack_frames.len())?;
         Ok(())
     }
@@ -1239,15 +1227,15 @@ impl GeckoCollector {
     fn write_frame_table(writer: &mut impl Write, thread: &ThreadData) -> std::io::Result<()> {
         let frame_count = thread.frame_funcs.len();
         write!(writer, r#""frameTable":{{"address":["#)?;
-        write_i32_array(writer, &thread.frame_addresses)?;
+        write_display_array(writer, &thread.frame_addresses)?;
         write!(writer, r#"],"inlineDepth":["#)?;
         write_repeated_u32(writer, 0, frame_count)?;
         write!(writer, r#"],"category":["#)?;
-        write_u32_array(writer, &thread.frame_categories)?;
+        write_display_array(writer, &thread.frame_categories)?;
         write!(writer, r#"],"subcategory":["#)?;
         write_repeated_u32(writer, DEFAULT_SUBCATEGORY, frame_count)?;
         write!(writer, r#"],"func":["#)?;
-        write_u32_array(writer, &thread.frame_funcs)?;
+        write_display_array(writer, &thread.frame_funcs)?;
         write!(writer, r#"],"nativeSymbol":["#)?;
         write_null_array(writer, frame_count)?;
         write!(writer, r#"],"innerWindowID":["#)?;
@@ -1255,9 +1243,9 @@ impl GeckoCollector {
         write!(writer, r#"],"implementation":["#)?;
         write_null_array(writer, frame_count)?;
         write!(writer, r#"],"line":["#)?;
-        write_option_i32_array(writer, &thread.frame_lines)?;
+        write_option_display_array(writer, &thread.frame_lines)?;
         write!(writer, r#"],"column":["#)?;
-        write_option_i32_array(writer, &thread.frame_columns)?;
+        write_option_display_array(writer, &thread.frame_columns)?;
         write!(writer, r#"],"optimizations":["#)?;
         write_null_array(writer, frame_count)?;
         write!(writer, r#"],"length":{frame_count}}},"#)?;
@@ -1267,19 +1255,19 @@ impl GeckoCollector {
     fn write_func_table(writer: &mut impl Write, thread: &ThreadData) -> std::io::Result<()> {
         let func_count = thread.func_names.len();
         write!(writer, r#""funcTable":{{"name":["#)?;
-        write_u32_array(writer, &thread.func_names)?;
+        write_display_array(writer, &thread.func_names)?;
         write!(writer, r#"],"isJS":["#)?;
-        write_bool_array(writer, &thread.func_is_js)?;
+        write_display_array(writer, &thread.func_is_js)?;
         write!(writer, r#"],"relevantForJS":["#)?;
-        write_bool_array(writer, &thread.func_is_js)?;
+        write_display_array(writer, &thread.func_is_js)?;
         write!(writer, r#"],"resource":["#)?;
-        write_option_u32_array(writer, &thread.func_resources)?;
+        write_option_display_array(writer, &thread.func_resources)?;
         write!(writer, r#"],"fileName":["#)?;
-        write_option_u32_array(writer, &thread.func_filenames)?;
+        write_option_display_array(writer, &thread.func_filenames)?;
         write!(writer, r#"],"lineNumber":["#)?;
-        write_option_i32_array(writer, &thread.func_line_numbers)?;
+        write_option_display_array(writer, &thread.func_line_numbers)?;
         write!(writer, r#"],"columnNumber":["#)?;
-        write_option_i32_array(writer, &thread.func_column_numbers)?;
+        write_option_display_array(writer, &thread.func_column_numbers)?;
         write!(writer, r#"],"length":{func_count}}},"#)?;
         Ok(())
     }
@@ -1289,26 +1277,26 @@ impl GeckoCollector {
         write!(writer, r#""resourceTable":{{"lib":["#)?;
         write_null_array(writer, resource_count)?;
         write!(writer, r#"],"name":["#)?;
-        write_u32_array(writer, &thread.resource_names)?;
+        write_display_array(writer, &thread.resource_names)?;
         write!(writer, r#"],"host":["#)?;
         write_null_array(writer, resource_count)?;
         write!(writer, r#"],"type":["#)?;
-        write_u32_array(writer, &thread.resource_types)?;
+        write_display_array(writer, &thread.resource_types)?;
         write!(writer, r#"],"length":{resource_count}}},"#)?;
         Ok(())
     }
 
     fn write_markers_table(writer: &mut impl Write, thread: &ThreadData) -> std::io::Result<()> {
         write!(writer, r#""markers":{{"name":["#)?;
-        write_u32_array(writer, &thread.marker_names)?;
+        write_display_array(writer, &thread.marker_names)?;
         write!(writer, r#"],"startTime":["#)?;
-        write_f64_array(writer, &thread.marker_start_times)?;
+        write_display_array(writer, &thread.marker_start_times)?;
         write!(writer, r#"],"endTime":["#)?;
-        write_f64_array(writer, &thread.marker_end_times)?;
+        write_display_array(writer, &thread.marker_end_times)?;
         write!(writer, r#"],"phase":["#)?;
-        write_u32_array(writer, &thread.marker_phases)?;
+        write_display_array(writer, &thread.marker_phases)?;
         write!(writer, r#"],"category":["#)?;
-        write_u32_array(writer, &thread.marker_categories)?;
+        write_display_array(writer, &thread.marker_categories)?;
         write!(writer, r#"],"data":["#)?;
         for (i, data) in thread.marker_data.iter().enumerate() {
             if i > 0 {
@@ -1353,7 +1341,6 @@ enum FrameData {
         file_idx: u32,
         lineno: i32,
         column: i32,
-        is_python: bool,
     },
     Native {
         name_idx: u32,

@@ -18,26 +18,17 @@ use crate::{
     UnwinderConfig,
 };
 
-/// Profiling feature toggles for a `SamplerBuilder`.
-///
-/// Groups the boolean profiling options (native unwinding, blocking mode,
-/// opcode collection) into a single sub-struct to keep `SamplerBuilder` flat.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SamplerFeatures {
-    /// Enable native (C/C++/Rust) stack unwinding.
-    pub native: bool,
-    /// Include pure native threads when native unwinding is enabled.
-    pub include_native_threads: bool,
-    /// Enable blocking mode: suspend all threads during sampling.
-    pub blocking: bool,
-    /// Enable bytecode opcode collection.
-    pub opcodes: bool,
-}
-
 /// Builder for configuring a `Sampler`.
 #[derive(Debug, Clone, Copy)]
 pub struct SamplerBuilder {
-    features: SamplerFeatures,
+    /// Enable native (C/C++/Rust) stack unwinding.
+    native: bool,
+    /// Include pure native threads when native unwinding is enabled.
+    include_native_threads: bool,
+    /// Enable blocking mode: suspend all threads during sampling.
+    blocking: bool,
+    /// Enable bytecode opcode collection.
+    opcodes: bool,
     mode: SamplingMode,
     cache: bool,
 }
@@ -45,7 +36,10 @@ pub struct SamplerBuilder {
 impl Default for SamplerBuilder {
     fn default() -> Self {
         Self {
-            features: SamplerFeatures::default(),
+            native: false,
+            include_native_threads: false,
+            blocking: false,
+            opcodes: false,
             mode: SamplingMode::All,
             cache: true, // Cache enabled by default
         }
@@ -66,18 +60,18 @@ impl SamplerBuilder {
         UnwinderConfig {
             profiling: ProfilingConfig {
                 mode: self.mode.into(),
-                blocking: self.features.blocking,
+                blocking: self.blocking,
                 skip_non_matching_threads: should_filter,
                 ..Default::default()
             },
             native: NativeUnwindConfig {
-                enabled: self.features.native,
-                include_native_threads: self.features.include_native_threads,
+                enabled: self.native,
+                include_native_threads: self.include_native_threads,
                 ..Default::default()
             },
             python: PythonUnwindConfig {
                 cache_frames: self.cache,
-                opcodes: self.features.opcodes,
+                opcodes: self.opcodes,
                 ..Default::default()
             },
             debug: DebugConfig::default(),
@@ -87,7 +81,7 @@ impl SamplerBuilder {
     /// Enable native (C/C++/Rust) stack unwinding.
     #[must_use]
     pub fn native(mut self) -> Self {
-        self.features.native = true;
+        self.native = true;
         self
     }
 
@@ -98,7 +92,7 @@ impl SamplerBuilder {
     /// in Rust or C/C++ code.
     #[must_use]
     pub fn include_native_threads(mut self) -> Self {
-        self.features.include_native_threads = true;
+        self.include_native_threads = true;
         self
     }
 
@@ -149,7 +143,7 @@ impl SamplerBuilder {
     /// ```
     #[must_use]
     pub fn blocking(mut self) -> Self {
-        self.features.blocking = true;
+        self.blocking = true;
         self
     }
 
@@ -162,7 +156,7 @@ impl SamplerBuilder {
     /// supported CPython versions using hardcoded per-version tables.
     #[must_use]
     pub fn opcodes(mut self) -> Self {
-        self.features.opcodes = true;
+        self.opcodes = true;
         self
     }
 
@@ -236,7 +230,7 @@ impl Sampler {
     /// Attach with custom configuration.
     fn attach_with_config(pid: i32, config: SamplerBuilder) -> Result<Self> {
         // --native and --blocking are mutually exclusive
-        if config.features.native && config.features.blocking {
+        if config.native && config.blocking {
             return Err(Error::Attach(
                 "--native and --blocking cannot be used together. \
                  Native mode already includes thread suspension."
@@ -299,16 +293,6 @@ impl Sampler {
     #[inline]
     pub fn python_version(&self) -> (u8, u8, u8) {
         self.unwinder.python_version()
-    }
-
-    /// Sample into user-provided buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the sampling operation fails.
-    #[inline]
-    pub fn sample_into(&mut self, out: &mut StackTrace) -> Result<()> {
-        self.fill_stack_trace(out)
     }
 
     /// Convert internal `ThreadInfo` to public Thread.

@@ -5,7 +5,6 @@
 //! to local memory to avoid per-frame syscalls.
 
 use crate::cache::FrameCacheLookup;
-use crate::debug_log;
 use crate::python::objects::code::parse_code_object;
 use crate::python::stack::prefetch::FrameSnapshot;
 use crate::stats::SampleErrorKind;
@@ -13,6 +12,7 @@ use crate::types::frame::FrameList;
 use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
+use chronon_process::debug_log;
 use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
 use chronon_python_engine::buffer::get_member_usize;
 use chronon_python_engine::constants::FRAME_CACHE_MAX_FRAMES;

@@ -4,6 +4,7 @@ use chronon_process::ProcessMemory;
 use std::collections::HashSet;
 
 const ELLIPSIS: &str = "...";
+const EDGE_SEP: &str = ", ";
 const MIN_ANY_CHILD_BUDGET: usize = 6;
 const MIN_CONTAINER_CHILD_BUDGET: usize = 8;
 
@@ -109,7 +110,7 @@ impl GraphFormatter {
                 break;
             }
 
-            let comma = if first_edge { "" } else { ", " };
+            let comma = if first_edge { "" } else { EDGE_SEP };
             let comma_len = chars_count(comma);
             if remaining <= comma_len {
                 omitted_for_budget = true;
@@ -154,7 +155,7 @@ impl GraphFormatter {
             }
 
             if !first_edge {
-                out.push_str(", ");
+                out.push_str(EDGE_SEP);
             }
             out.push_str(&rendered);
             remaining = remaining.saturating_sub(comma_len + rendered_len);
@@ -164,8 +165,8 @@ impl GraphFormatter {
 
         let omitted = node.truncated || omitted_for_budget || rendered_items < total_items;
         if omitted && remaining > ELLIPSIS.len() {
-            if !first_edge && remaining >= 5 {
-                out.push_str(", ");
+            if !first_edge && remaining >= EDGE_SEP.len() + ELLIPSIS.len() {
+                out.push_str(EDGE_SEP);
             }
             out.push_str(ELLIPSIS);
         } else if style.trailing_comma_singleton && rendered_items == 1 && !omitted {

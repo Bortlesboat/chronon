@@ -39,46 +39,6 @@ pub const COMPRESSION_NONE: u32 = 0;
 /// Compression type: zstd compression.
 pub const COMPRESSION_ZSTD: u32 = 1;
 
-/// Compression type enum for type-safe handling.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum CompressionType {
-    /// No compression
-    None = 0,
-    /// Zstd compression
-    Zstd = 1,
-}
-
-impl CompressionType {
-    /// Convert from u32 format code.
-    #[inline]
-    #[must_use]
-    pub fn from_u32(value: u32) -> Option<Self> {
-        match value {
-            COMPRESSION_NONE => Some(Self::None),
-            COMPRESSION_ZSTD => Some(Self::Zstd),
-            _ => None,
-        }
-    }
-
-    /// Convert to u32 format code.
-    #[inline]
-    #[must_use]
-    pub fn to_u32(self) -> u32 {
-        self as u32
-    }
-
-    /// Get string representation.
-    #[inline]
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Zstd => "zstd",
-        }
-    }
-}
-
 /// File header (64 bytes, packed layout).
 ///
 /// Layout (all little-endian):

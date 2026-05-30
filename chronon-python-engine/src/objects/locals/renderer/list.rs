@@ -12,10 +12,12 @@
 //! slots. The object holds metadata and a pointer to a resizable external
 //! buffer, so iteration is a second memory walk after the initial object read.
 
-use crate::buffer::get_member_usize;
+use crate::buffer::{get_member_isize, get_member_usize};
 use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
+
+const PTR_BYTES: usize = std::mem::size_of::<usize>();
 
 pub(super) fn container_style() -> ContainerStyle {
     ContainerStyle {
@@ -37,14 +39,13 @@ pub(super) fn read_list_len<P: ProcessMemory>(
     let size_off = offsets.list_object.ob_size as usize;
     let obj_size = offsets.list_object.size as usize;
     let buf = handle.read_memory(addr, obj_size)?;
-    Ok(get_member_usize(&buf, size_off))
+    Ok(get_member_isize(&buf, size_off).max(0) as usize)
 }
 
 pub(super) struct ListCursor {
     items_ptr: RemoteAddress,
     len: usize,
     idx: usize,
-    ptr_size: usize,
 }
 
 impl ListCursor {
@@ -55,14 +56,13 @@ impl ListCursor {
     ) -> chronon_process::Result<Self> {
         let obj_size = offsets.list_object.size as usize;
         let buf = handle.read_memory(addr, obj_size)?;
-        let len = get_member_usize(&buf, offsets.list_object.ob_size as usize);
+        let len = get_member_isize(&buf, offsets.list_object.ob_size as usize).max(0) as usize;
         let items_ptr =
             RemoteAddress::new(get_member_usize(&buf, offsets.list_object.ob_item as usize));
         Ok(Self {
             items_ptr,
             len,
             idx: 0,
-            ptr_size: std::mem::size_of::<usize>(),
         })
     }
 }
@@ -72,7 +72,7 @@ impl<P: ProcessMemory> ChildCursor<P> for ListCursor {
         if self.items_ptr.is_null() || self.idx >= self.len {
             return Ok(None);
         }
-        let addr = handle.read_ptr(self.items_ptr + self.idx * self.ptr_size)?;
+        let addr = handle.read_ptr(self.items_ptr + self.idx * PTR_BYTES)?;
         self.idx += 1;
         Ok(Some(CursorItem::single(addr)))
     }

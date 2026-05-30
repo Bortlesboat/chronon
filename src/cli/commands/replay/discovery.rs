@@ -18,7 +18,7 @@ use super::merge::{
     load_or_build_manifest, next_owned_record, preview_with_remainder, MergeSource,
 };
 use super::single::replay_open_diagnostic;
-use super::types::{IdentityGroup, ProcessRank};
+use super::types::IdentityGroup;
 
 pub(super) fn discover_merge_sources(
     inputs: &[String],
@@ -26,7 +26,6 @@ pub(super) fn discover_merge_sources(
     opcodes: bool,
 ) -> Result<Vec<MergeSource>, CliDiagnostic> {
     let mut source_specs = Vec::new();
-    let mut next_rank = ProcessRank(0);
     let mut next_identity_group = IdentityGroup(0);
 
     for raw in inputs {
@@ -39,13 +38,7 @@ pub(super) fn discover_merge_sources(
 
         if file_type.is_file() {
             if merge_bundle::is_binary_profile_path(&path) {
-                source_specs.push(load_source_spec(
-                    path,
-                    None,
-                    next_rank,
-                    next_identity_group,
-                )?);
-                next_rank.0 += 1;
+                source_specs.push(load_source_spec(path, None, next_identity_group)?);
                 next_identity_group.0 += 1;
                 continue;
             }
@@ -73,8 +66,7 @@ pub(super) fn discover_merge_sources(
         }
 
         if let Some(bundle_dir) = bundle_dirs.into_iter().next() {
-            let bundle_specs = load_bundle_specs(&bundle_dir, next_rank, next_identity_group)?;
-            next_rank.0 += bundle_specs.len();
+            let bundle_specs = load_bundle_specs(&bundle_dir, next_identity_group)?;
             next_identity_group.0 += 1;
             source_specs.extend(bundle_specs);
             continue;
@@ -94,13 +86,7 @@ pub(super) fn discover_merge_sources(
         }
 
         for spool in loose_spools {
-            source_specs.push(load_source_spec(
-                spool,
-                None,
-                next_rank,
-                next_identity_group,
-            )?);
-            next_rank.0 += 1;
+            source_specs.push(load_source_spec(spool, None, next_identity_group)?);
             next_identity_group.0 += 1;
         }
     }
@@ -142,7 +128,6 @@ pub(super) fn discover_merge_sources(
             cursor,
             next_record,
             cached_frame_list: None,
-            process_rank: spec.process_rank,
             identity_group: spec.identity_group,
             process_name: spec.display_name,
             pid_fallback: spec.pid_fallback,
@@ -172,7 +157,6 @@ fn empty_merge_spools_diagnostic(paths: &[PathBuf]) -> CliDiagnostic {
 
 struct SourceSpec {
     path: PathBuf,
-    process_rank: ProcessRank,
     identity_group: IdentityGroup,
     display_name: Option<String>,
     pid_fallback: i32,
@@ -180,7 +164,6 @@ struct SourceSpec {
 
 fn load_bundle_specs(
     bundle_dir: &Path,
-    start_rank: ProcessRank,
     identity_group: IdentityGroup,
 ) -> Result<Vec<SourceSpec>, CliDiagnostic> {
     let manifest = load_or_build_manifest(bundle_dir)?;
@@ -188,12 +171,10 @@ fn load_bundle_specs(
     manifest
         .processes
         .into_iter()
-        .enumerate()
-        .map(|(idx, process)| {
+        .map(|process| {
             load_source_spec(
                 bundle_dir.join(&process.spool),
                 Some(process),
-                ProcessRank(start_rank.0 + idx),
                 identity_group,
             )
         })
@@ -203,7 +184,6 @@ fn load_bundle_specs(
 fn load_source_spec(
     path: PathBuf,
     process: Option<MergeManifestProcess>,
-    process_rank: ProcessRank,
     identity_group: IdentityGroup,
 ) -> Result<SourceSpec, CliDiagnostic> {
     let metadata = match process {
@@ -228,7 +208,6 @@ fn load_source_spec(
     let display_name = metadata.and_then(|meta| meta.display_name);
     Ok(SourceSpec {
         path,
-        process_rank,
         identity_group,
         display_name,
         pid_fallback,

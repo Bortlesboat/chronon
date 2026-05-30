@@ -36,12 +36,6 @@ impl X86_64Regs {
     pub fn sp(&self) -> u64 {
         self.rsp
     }
-
-    /// Get base/frame pointer
-    #[must_use]
-    pub fn bp(&self) -> u64 {
-        self.rbp
-    }
 }
 
 /// aarch64 registers captured via `PTRACE_GETREGS`
@@ -75,18 +69,6 @@ impl Aarch64Regs {
     #[must_use]
     pub fn sp(&self) -> u64 {
         self.sp
-    }
-
-    /// Get frame pointer
-    #[must_use]
-    pub fn fp(&self) -> u64 {
-        self.fp
-    }
-
-    /// Get link register (return address)
-    #[must_use]
-    pub fn lr(&self) -> u64 {
-        self.lr
     }
 }
 

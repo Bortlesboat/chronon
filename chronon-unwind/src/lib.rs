@@ -260,7 +260,10 @@ pub mod unwinder;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod native;
 
-pub use cache::{CodeObjectCache, FrameCache, FrameCacheConfig};
+pub use cache::{
+    CodeObjectCache, CodeObjectCacheStats, FrameCache, FrameCacheConfig, FrameCacheStats,
+    TLBCCacheStats,
+};
 
 pub use chronon_python_engine::offsets::PyDebugOffsets;
 pub use chronon_python_engine::NodeKind;
@@ -270,22 +273,20 @@ pub use chronon_python_engine::{
     get_member_u32, get_member_u64, get_member_usize,
 };
 pub use chronon_python_engine::{
-    make_frame_info, make_location_info, parse_linetable, read_ptr, read_py_bytes, read_py_long,
-    read_py_str,
+    parse_linetable, read_ptr, read_py_bytes, read_py_long, read_py_str,
 };
 pub use chronon_python_engine::{BufferReadable, TLBCIndex};
 pub use chronon_python_engine::{
     CodeObjectAddr, CodeObjectMarker, FrameAddr, FrameMarker, InterpreterStateAddr,
-    InterpreterStateMarker, ObjectAddr, ObjectType, PythonThreadId, ThreadStateAddr,
-    ThreadStateMarker,
+    InterpreterStateMarker, ObjectAddr, ObjectType, ThreadStateAddr, ThreadStateMarker,
 };
 pub use chronon_python_engine::{
     FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList, SYNTHETIC_FILENAME,
 };
-pub use chronon_python_engine::{ProfilingMode, ThreadSelection, ThreadState};
+pub use chronon_python_engine::{ProfilingMode, ThreadSelection};
 pub use chronon_python_engine::{
     RemoteBytesObject, RemoteCodeObject, RemoteGcRuntimeState, RemoteInterpreterFrame,
-    RemoteThreadState, RemoteUnicodeObject,
+    RemoteThreadState,
 };
 
 // Re-export process types
@@ -340,36 +341,6 @@ pub use chronon_process::{CoreFileProcess, CoreThreadState, LibDiscoveryMethod, 
 
 #[cfg(target_os = "macos")]
 pub use chronon_process::MacOSProcess;
-
-/// Internal APIs for advanced use cases (debugging, custom profilers).
-/// Not covered by semver guarantees.
-#[cfg(feature = "internal")]
-pub mod internal {
-    pub use crate::cache::TLBCCache;
-    pub use crate::python::objects::code as code_objects;
-    pub use crate::python::objects::reading as reading_objects;
-    pub use crate::python::stack::frames;
-    pub use crate::python::stack::ThreadSampleContext;
-    pub use chronon_python_engine::offsets as debug_offsets;
-}
-
-pub mod prelude {
-    pub use crate::{
-        DebugConfig, Error, FrameInfo, FrameList, HybridUnwinder, InterpreterResult, LocationInfo,
-        NativeUnwindConfig, ProfilingConfig, ProfilingMode, PythonUnwindConfig, PythonUnwinder,
-        RemoteUnwinder, Result, ThreadInfo, ThreadSelection, UnwinderConfig, UnwinderStats,
-    };
-}
-
-#[macro_export]
-macro_rules! debug_log {
-    ($name:literal, $fmt:literal) => {
-        tracing::event!(name: $name, tracing::Level::TRACE, $fmt)
-    };
-    ($name:literal, $fmt:literal, $($arg:tt)*) => {
-        tracing::event!(name: $name, tracing::Level::TRACE, $fmt, $($arg)*)
-    };
-}
 
 pub use chronon_python_engine::{
     is_prerelease_version, is_python_module, is_python_process, try_is_python_process,

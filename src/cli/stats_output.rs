@@ -493,11 +493,6 @@ pub(crate) fn print_unwinder_stats_summary(unwinder: &InitializedAnyUnwinder) {
     if let Some(frame_cache) = unwinder.frame_cache() {
         let fc_stats = frame_cache.stats();
         let total_cache_attempts = fc_stats.hits + fc_stats.partial_hits + fc_stats.misses;
-        let hit_rate = if total_cache_attempts > 0 {
-            (fc_stats.hits as f64 / total_cache_attempts as f64) * 100.0
-        } else {
-            0.0
-        };
 
         print_stat("Cache hits:", &format!("{}", fc_stats.hits), Color::Green);
         print_stat(
@@ -506,9 +501,105 @@ pub(crate) fn print_unwinder_stats_summary(unwinder: &InitializedAnyUnwinder) {
             Color::Yellow,
         );
         print_stat("Cache misses:", &format!("{}", fc_stats.misses), Color::Red);
-        print_stat("Hit rate:", &format!("{hit_rate:.1}%"), Color::Green);
+        print_stat(
+            "Hit rate:",
+            &format!("{:.1}%", percent(fc_stats.hits, total_cache_attempts)),
+            Color::Green,
+        );
+        print_stat(
+            "Frames served from cache:",
+            &format!("{}", fc_stats.frames_from_cache),
+            Color::Magenta,
+        );
+        print_stat(
+            "Stale invalidations:",
+            &format!("{}", fc_stats.stale_invalidations),
+            Color::Yellow,
+        );
     } else {
         statusln!("  {} disabled", "Cache:".cyan());
+    }
+
+    if let Some(co_stats) = unwinder.code_object_cache_stats() {
+        let attempts = co_stats.hits + co_stats.misses;
+        statusln!("\n{}", "Code Object Cache:".bold());
+        print_stat("Cache hits:", &format!("{}", co_stats.hits), Color::Green);
+        print_stat("Cache misses:", &format!("{}", co_stats.misses), Color::Red);
+        print_stat(
+            "Hit rate:",
+            &format!("{:.1}%", percent(co_stats.hits, attempts)),
+            Color::Green,
+        );
+        print_stat(
+            "Invalidations:",
+            &format!("{}", co_stats.invalidations),
+            Color::Yellow,
+        );
+    }
+
+    if let Some(tlbc_stats) = unwinder.tlbc_cache_stats() {
+        let attempts = tlbc_stats.hits + tlbc_stats.misses;
+        statusln!("\n{}", "TLBC Cache (free-threaded):".bold());
+        print_stat("Cache hits:", &format!("{}", tlbc_stats.hits), Color::Green);
+        print_stat(
+            "Cache misses:",
+            &format!("{}", tlbc_stats.misses),
+            Color::Red,
+        );
+        print_stat(
+            "Hit rate:",
+            &format!("{:.1}%", percent(tlbc_stats.hits, attempts)),
+            Color::Green,
+        );
+        print_stat(
+            "Invalidations:",
+            &format!("{}", tlbc_stats.invalidations),
+            Color::Yellow,
+        );
+        print_stat(
+            "Stale removals:",
+            &format!("{}", tlbc_stats.stale_removals),
+            Color::Yellow,
+        );
+        print_stat(
+            "Lookup failures:",
+            &format!("{}", stats.tlbc_lookup_failures),
+            Color::Red,
+        );
+    }
+
+    if let Some(native) = unwinder.native_unwinder_stats() {
+        statusln!("\n{}", "Native Unwinding:".bold());
+        print_stat(
+            "Samples captured:",
+            &format!("{}", native.samples_captured()),
+            Color::Magenta,
+        );
+        print_stat(
+            "Frames unwound:",
+            &format!("{}", native.frames_unwound()),
+            Color::Green,
+        );
+        print_stat(
+            "Symbols resolved:",
+            &format!("{}", native.symbols_resolved()),
+            Color::Green,
+        );
+        print_stat(
+            "Symbol failures:",
+            &format!("{}", native.symbol_failures()),
+            Color::Red,
+        );
+        print_stat(
+            "Symbol success rate:",
+            &format!("{:.1}%", native.symbol_success_rate() * 100.0),
+            Color::Green,
+        );
+        print_stat(
+            "Module refreshes:",
+            &format!("{}", native.module_refreshes()),
+            Color::Yellow,
+        );
     }
 
     statusln!("\n{}", "Memory:".bold());
@@ -519,6 +610,15 @@ pub(crate) fn print_unwinder_stats_summary(unwinder: &InitializedAnyUnwinder) {
         format!("{}", stats.memory_reads).magenta(),
         format!("{bytes_mb:.1} MB").yellow()
     );
+}
+
+/// Percentage of `hits` out of `total`, returning 0.0 when `total` is zero.
+fn percent(hits: u64, total: u64) -> f64 {
+    if total > 0 {
+        (hits as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    }
 }
 
 pub(crate) fn print_failed_sample_stats(stats: &chronon::UnwinderStats, sample_count: u64) {

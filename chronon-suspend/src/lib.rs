@@ -45,7 +45,8 @@
 //!         let mut captured = captured
 //!             .after_resume(resumed)
 //!             .expect("resume token must match stopped capture");
-//!         let stack = unwinder.unwind_live(&mut captured, |_| false)?;
+//!         let raw = unwinder.unwind_live_raw(&mut captured, |_| false)?;
+//!         let stack = unwinder.symbolize_stack(raw);
 //!         println!("  {} frames", stack.len());
 //!     } else {
 //!         let _ = ctl.continue_thread(stop_token, None)?;
@@ -113,9 +114,7 @@
 //! events.record(Some(42), EventKind::ThreadResumed);
 //!
 //! assert_eq!(events.len(), 3);
-//! assert_eq!(events.count_by_kind(|k| matches!(k, EventKind::ThreadSeized)), 1);
 //! assert_eq!(events.events_for_thread(42).len(), 3);
-//! assert!(events.has_event(|k| matches!(k, EventKind::ThreadResumed)));
 //! ```
 //!
 //! When a thread is stopped, the controller reports why via [`StopReason`]:

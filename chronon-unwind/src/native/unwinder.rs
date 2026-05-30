@@ -5,9 +5,7 @@
 
 #[cfg(target_os = "macos")]
 use crate::native::CapturedWhileStopped;
-use crate::native::{
-    LiveNativeCapture, NativeConfig, NativeStack, NativeUnwinderStats, ReadyToUnwind,
-};
+use crate::native::{LiveNativeCapture, NativeConfig, NativeStack, NativeUnwinderStats};
 use chronon_native_engine::error::Error as NativeError;
 use chronon_native_engine::{ModuleSource, NativeUnwinderCore, SymModule};
 use chronon_process::{Error, Result};
@@ -132,11 +130,6 @@ impl NativeUnwinder {
     }
 
     #[must_use]
-    pub fn config(&self) -> &NativeConfig {
-        self.core.config()
-    }
-
-    #[must_use]
     pub fn stats(&self) -> &NativeUnwinderStats {
         self.core.stats()
     }
@@ -253,6 +246,9 @@ impl NativeUnwinder {
                 .replace_framehop_modules(self.module_manager.build_framehop_modules());
         }
 
+        // Reached only when an actual refresh occurred (both platforms early-return
+        // above when nothing changed), so this counts real module-map refreshes.
+        self.core.record_module_refresh();
         self.sync_symbol_modules();
         Ok(())
     }
@@ -304,18 +300,6 @@ impl NativeUnwinder {
                 .unwind_live_raw(captured, |addr| self.module_manager.is_python_address(addr))
                 .map_err(Error::RuntimeError)
         }
-    }
-
-    /// Unwind native frames from post-resume live captured state.
-    ///
-    /// # Errors
-    /// Returns an error when unwinding fails.
-    pub fn unwind_live(
-        &mut self,
-        captured: &mut LiveNativeCapture<ReadyToUnwind>,
-    ) -> Result<NativeStack> {
-        let raw_stack = self.unwind_live_raw(captured)?;
-        Ok(self.symbolize_stack(raw_stack))
     }
 
     #[cfg(target_os = "macos")]
@@ -378,25 +362,6 @@ impl NativeUnwinder {
         self.sync_symbol_modules_for_paths(&paths);
         self.lazy_metadata_paths = paths;
         raw_result.map(|stack| self.symbolize_stack(stack))
-    }
-
-    #[must_use]
-    pub fn is_python_address(&self, addr: u64) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(ref loader) = self.core_module_loader {
-                return loader.is_python_address(addr);
-            }
-            self.python_ranges.iter().any(|range| range.contains(&addr))
-        }
-
-        #[cfg(target_os = "macos")]
-        self.module_manager.is_python_address(addr)
-    }
-
-    #[must_use]
-    pub fn pid(&self) -> i32 {
-        self.core.pid()
     }
 
     #[must_use]

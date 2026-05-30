@@ -59,7 +59,8 @@ pub fn parse_debug_offsets(data: &[u8]) -> Option<PyDebugOffsets> {
         return None;
     }
 
-    let header: &PyDebugOffsetsHeader = bytemuck::from_bytes(&data[..16]);
+    let header: &PyDebugOffsetsHeader =
+        bytemuck::from_bytes(&data[..std::mem::size_of::<PyDebugOffsetsHeader>()]);
     tracing::trace!(
         cookie = %format!("{:02x?}", header.cookie),
         cookie_str = %String::from_utf8_lossy(&header.cookie),

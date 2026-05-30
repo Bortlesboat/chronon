@@ -11,7 +11,6 @@ use chronon::{FrameInfo, StackFrame, StackFrameRef};
 use chronon_formats::collectors::is_importlib_frame;
 use colored::Colorize;
 
-use super::commands::dump_locals;
 use super::opcode_names;
 use super::source::SourceProvider;
 use super::PythonVersion;
@@ -277,10 +276,6 @@ impl<'a> FrameFormatter<'a> {
             FrameRef::Python(f) => self.format_frame_info(index, f),
             FrameRef::Native(f) => Self::format_native_frame_ref(index, f),
         }
-    }
-
-    pub fn format_frame_locals(&self, locals: &chronon::python::FrameLocals) -> Vec<String> {
-        dump_locals::format_frame_locals(locals)
     }
 
     fn format_native_frame(index: usize, frame: &chronon::NativeFrameInfo) -> String {

@@ -380,26 +380,6 @@ pub const FNV_PRIME: u64 = 0x0100_0000_01b3;
 pub const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
 #[inline]
-#[must_use]
-pub fn escape_json_string(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => result.push_str("\\\""),
-            '\\' => result.push_str("\\\\"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(result, "\\u{:04x}", c as u32);
-            }
-            c => result.push(c),
-        }
-    }
-    result
-}
-
-#[inline]
 pub fn write_escaped_json(writer: &mut impl IoWrite, s: &str) -> io::Result<()> {
     let bytes = s.as_bytes();
     let mut start = 0usize;
@@ -519,13 +499,6 @@ pub fn read_i32(reader: &mut impl Read) -> io::Result<i32> {
 }
 
 #[inline]
-pub fn read_f64(reader: &mut impl Read) -> io::Result<f64> {
-    let mut bytes = [0u8; 8];
-    reader.read_exact(&mut bytes)?;
-    Ok(f64::from_le_bytes(bytes))
-}
-
-#[inline]
 pub fn read_and_validate_magic(
     reader: &mut impl Read,
     expected: &[u8],
@@ -563,20 +536,6 @@ pub fn insert_process_name<S: std::hash::BuildHasher>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_escape_json_string_basic() {
-        assert_eq!(escape_json_string("hello"), "hello");
-        assert_eq!(escape_json_string("hello\"world"), "hello\\\"world");
-        assert_eq!(escape_json_string("path\\to\\file"), "path\\\\to\\\\file");
-    }
-
-    #[test]
-    fn test_escape_json_string_control_chars() {
-        assert_eq!(escape_json_string("line1\nline2"), "line1\\nline2");
-        assert_eq!(escape_json_string("col1\tcol2"), "col1\\tcol2");
-        assert_eq!(escape_json_string("text\rmore"), "text\\rmore");
-    }
 
     #[test]
     fn test_process_thread_key_basic() {

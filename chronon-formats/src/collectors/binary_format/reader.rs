@@ -223,8 +223,11 @@ impl ProfileReader {
 
     /// Get compression type name.
     pub fn compression_type(&self) -> &'static str {
-        super::header::CompressionType::from_u32(self.header.compression)
-            .map_or("unknown", super::header::CompressionType::as_str)
+        match self.header.compression {
+            super::header::COMPRESSION_NONE => "none",
+            super::header::COMPRESSION_ZSTD => "zstd",
+            _ => "unknown",
+        }
     }
 
     /// Get statistics about the file.

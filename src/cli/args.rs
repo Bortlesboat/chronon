@@ -400,7 +400,6 @@ impl RunArgs {
                 binary_compression: self.binary_compression,
                 gecko_skip_idle: self.gecko_skip_idle,
                 full_filenames: self.full_filenames,
-                hide_importlib: capture.hide_importlib,
             },
             startup_timeout: self.startup_timeout,
             bundle,

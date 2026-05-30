@@ -6,8 +6,6 @@ use crate::thread_flags::ThreadFlags;
 use chronon_formats::collectors::binary_format::{
     FramePosition, ProfileWriter, StatusFlags, WriteOptions,
 };
-use nix::sys::signal::kill;
-use nix::unistd::Pid;
 use pyo3::exceptions::{PyRuntimeError, PyTimeoutError};
 use pyo3::prelude::*;
 use std::collections::HashMap;
@@ -162,7 +160,7 @@ fn sampling_loop_tick(
     if duration.is_some_and(|d| start.elapsed() >= d) {
         return false;
     }
-    if kill(Pid::from_raw(pid), None).is_err() {
+    if !chronon::process_exists(pid) {
         return false;
     }
     if *needs_sleep {

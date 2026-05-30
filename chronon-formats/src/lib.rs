@@ -145,44 +145,8 @@
 //! }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
-//!
-//! # In-memory collection
-//!
-//! [`ProfileCollector`](profiling::ProfileCollector) accumulates samples with
-//! string interning and stack deduplication:
-//!
-//! ```rust,no_run
-//! use chronon_formats::profiling::{self, StoredFrame};
-//! use chronon_unwind::FrameInfo;
-//!
-//! let mut collector = profiling::ProfileCollector::new();
-//! collector.record_sample_raw(9001, &[FrameInfo::synthetic("<idle>")], &[], 0);
-//!
-//! let profile = profiling::FinalizedProfile::from_collector(collector);
-//!
-//! for sample in &profile.samples {
-//!     let frame_ids = profile
-//!         .python_stacks
-//!         .reconstruct_stack_flamegraph_order(sample.python_stack_id);
-//!     for frame_id in frame_ids {
-//!         if let Some(StoredFrame::Python {
-//!             file_name_id,
-//!             func_name_id,
-//!             lineno,
-//!             ..
-//!         }) = profile.frames.get(frame_id)
-//!         {
-//!             let file = profile.strings.get(*file_name_id).unwrap_or("<unknown>");
-//!             let func = profile.strings.get(*func_name_id).unwrap_or("<unknown>");
-//!             println!("{file}:{lineno} {func}");
-//!         }
-//!     }
-//! }
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
 pub mod collectors;
 pub mod output;
-pub mod profiling;
 
 pub use collectors::binary_format;
 pub use output::formatting;

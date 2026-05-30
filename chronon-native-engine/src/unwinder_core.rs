@@ -143,6 +143,11 @@ impl NativeUnwinderCore {
         &self.stats
     }
 
+    /// Record that the native module map was refreshed (mappings changed).
+    pub fn record_module_refresh(&mut self) {
+        self.stats.record_module_refresh();
+    }
+
     #[must_use]
     pub fn pid(&self) -> i32 {
         self.pid
@@ -278,22 +283,6 @@ impl NativeUnwinderCore {
             &mut inject_modules,
             &mut is_python_runtime,
         ))
-    }
-
-    /// Unwind frames from post-resume live captured state.
-    ///
-    /// # Errors
-    /// Returns an error when register conversion fails for the host architecture.
-    pub fn unwind_live<State, F>(
-        &mut self,
-        captured: &mut LiveNativeCapture<State>,
-        mut is_python_runtime: F,
-    ) -> std::result::Result<NativeStack, String>
-    where
-        F: FnMut(u64) -> bool,
-    {
-        let raw_stack = self.unwind_live_raw(captured, &mut is_python_runtime)?;
-        Ok(self.symbolize_stack(raw_stack))
     }
 
     pub fn unwind_with_memory_reader<R, F>(

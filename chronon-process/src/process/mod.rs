@@ -366,15 +366,6 @@ impl ProcessMemory for Process {
 }
 
 impl Process {
-    /// Get the Mach task port for the process (macOS only).
-    #[cfg(target_os = "macos")]
-    pub fn task(&self) -> mach2::mach_types::task_t {
-        match self {
-            Process::MacOS(p) => p.task(),
-            Process::Mock(_) => 0, // Mock doesn't have a real task port
-        }
-    }
-
     /// Get a shared reference to the owned Mach task port (macOS only).
     ///
     /// Returns `None` for mock processes.

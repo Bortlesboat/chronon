@@ -63,26 +63,103 @@ pub(crate) fn plan_opcode_labels(
     }
 }
 
+/// Resolved per-format flags shared by the run and replay collector builders.
+struct FormatCollectorParams<'a> {
+    pid: i32,
+    output: &'a str,
+    start_timestamp_us: u64,
+    sample_interval_us: u64,
+    filter_python_runtime: bool,
+    hide_importlib: bool,
+    full_filenames: bool,
+    gecko_skip_idle: bool,
+    opcode_labels: Option<OpcodeLabels>,
+}
+
+/// Build any non-binary collector. The run and replay entry points resolve
+/// their flags from different option structs, then share this builder.
+fn build_format_collector(
+    format: OutputFormat,
+    p: FormatCollectorParams,
+) -> Result<Box<dyn Collector>, String> {
+    match format {
+        OutputFormat::Flamegraph => {
+            let mut c = FlamegraphCollector::new(p.pid)
+                .with_filter_python_runtime(p.filter_python_runtime)
+                .with_hide_importlib(p.hide_importlib)
+                .with_full_filenames(p.full_filenames);
+            if let Some(l) = p.opcode_labels {
+                c = c.with_opcode_names(l);
+            }
+            Ok(Box::new(c))
+        }
+        OutputFormat::Gecko => {
+            let mut c = GeckoCollector::with_options(
+                p.output,
+                p.start_timestamp_us,
+                p.sample_interval_us,
+                GeckoOptions {
+                    skip_idle: p.gecko_skip_idle,
+                    full_filenames: p.full_filenames,
+                },
+            )
+            .map_err(|e| format!("Failed to create gecko collector: {e}"))?
+            .with_filter_python_runtime(p.filter_python_runtime)
+            .with_hide_importlib(p.hide_importlib);
+            if let Some(l) = p.opcode_labels {
+                c = c.with_opcode_names(l);
+            }
+            Ok(Box::new(c))
+        }
+        OutputFormat::Speedscope => {
+            let mut c =
+                SpeedscopeCollector::new(p.output, p.start_timestamp_us, p.sample_interval_us)
+                    .map_err(|e| format!("Failed to create speedscope collector: {e}"))?
+                    .with_filter_python_runtime(p.filter_python_runtime)
+                    .with_hide_importlib(p.hide_importlib)
+                    .with_full_filenames(p.full_filenames);
+            if let Some(l) = p.opcode_labels {
+                c = c.with_opcode_names(l);
+            }
+            Ok(Box::new(c))
+        }
+        OutputFormat::Chrometrace => {
+            let mut c =
+                ChrometraceCollector::new(p.output, p.start_timestamp_us, p.sample_interval_us)
+                    .map_err(|e| format!("Failed to create chrometrace collector: {e}"))?
+                    .with_filter_python_runtime(p.filter_python_runtime)
+                    .with_hide_importlib(p.hide_importlib)
+                    .with_full_filenames(p.full_filenames);
+            if let Some(l) = p.opcode_labels {
+                c = c.with_opcode_names(l);
+            }
+            Ok(Box::new(c))
+        }
+        OutputFormat::Stackcollapse => {
+            let mut c = StackCollapseCollector::new()
+                .with_filter_python_runtime(p.filter_python_runtime)
+                .with_hide_importlib(p.hide_importlib)
+                .with_full_filenames(p.full_filenames);
+            if let Some(l) = p.opcode_labels {
+                c = c.with_opcode_names(l);
+            }
+            Ok(Box::new(c))
+        }
+        OutputFormat::Binary => {
+            Err("binary format is not handled by build_format_collector".to_string())
+        }
+    }
+}
+
 pub fn build_run_collector(
     ctx: &CollectorContext,
     opts: &RunOptions,
     opcode_labels: Option<OpcodeLabels>,
 ) -> Result<Box<dyn Collector>, String> {
     let filter_runtime = !opts.capture.show_python_runtime && opts.capture.native;
-
-    let hide_importlib = opts.hide_importlib;
+    let hide_importlib = opts.capture.hide_importlib;
 
     match ctx.format {
-        OutputFormat::Flamegraph => {
-            let mut c = FlamegraphCollector::new(ctx.pid)
-                .with_filter_python_runtime(filter_runtime)
-                .with_hide_importlib(hide_importlib)
-                .with_full_filenames(opts.full_filenames);
-            if let Some(l) = opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
         OutputFormat::Binary => {
             let c = BinaryCollector::new(
                 ctx.output,
@@ -96,64 +173,20 @@ pub fn build_run_collector(
             .with_hide_importlib(hide_importlib);
             Ok(Box::new(c))
         }
-        OutputFormat::Gecko => {
-            let mut c = GeckoCollector::with_options(
-                ctx.output,
-                ctx.start_timestamp_us,
-                ctx.sample_interval_us,
-                GeckoOptions {
-                    skip_idle: opts.gecko_skip_idle,
-                    full_filenames: opts.full_filenames,
-                },
-            )
-            .map_err(|e| format!("Failed to create gecko collector: {e}"))?
-            .with_filter_python_runtime(filter_runtime)
-            .with_hide_importlib(hide_importlib);
-            if let Some(l) = opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Speedscope => {
-            let mut c = SpeedscopeCollector::new(
-                ctx.output,
-                ctx.start_timestamp_us,
-                ctx.sample_interval_us,
-            )
-            .map_err(|e| format!("Failed to create speedscope collector: {e}"))?
-            .with_filter_python_runtime(filter_runtime)
-            .with_hide_importlib(hide_importlib)
-            .with_full_filenames(opts.full_filenames);
-            if let Some(l) = opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Chrometrace => {
-            let mut c = ChrometraceCollector::new(
-                ctx.output,
-                ctx.start_timestamp_us,
-                ctx.sample_interval_us,
-            )
-            .map_err(|e| format!("Failed to create chrometrace collector: {e}"))?
-            .with_filter_python_runtime(filter_runtime)
-            .with_hide_importlib(hide_importlib)
-            .with_full_filenames(opts.full_filenames);
-            if let Some(l) = opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Stackcollapse => {
-            let mut c = StackCollapseCollector::new()
-                .with_filter_python_runtime(filter_runtime)
-                .with_hide_importlib(hide_importlib)
-                .with_full_filenames(opts.full_filenames);
-            if let Some(l) = opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
+        format => build_format_collector(
+            format,
+            FormatCollectorParams {
+                pid: ctx.pid,
+                output: ctx.output,
+                start_timestamp_us: ctx.start_timestamp_us,
+                sample_interval_us: ctx.sample_interval_us,
+                filter_python_runtime: filter_runtime,
+                hide_importlib,
+                full_filenames: opts.full_filenames,
+                gecko_skip_idle: opts.gecko_skip_idle,
+                opcode_labels,
+            },
+        ),
     }
 }
 
@@ -168,67 +201,21 @@ pub fn build_replay_collector_with_options(
     const REPLAY_PID: i32 = 0;
 
     match format {
-        OutputFormat::Flamegraph => {
-            let mut c = FlamegraphCollector::new(REPLAY_PID)
-                .with_filter_python_runtime(options.filter_python_runtime)
-                .with_hide_importlib(options.hide_importlib)
-                .with_full_filenames(options.full_filenames);
-            if let Some(l) = opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Gecko => {
-            let mut c = GeckoCollector::with_options(
+        OutputFormat::Binary => Err("replay does not support --format binary".to_string()),
+        format => build_format_collector(
+            format,
+            FormatCollectorParams {
+                pid: REPLAY_PID,
                 output,
                 start_timestamp_us,
                 sample_interval_us,
-                GeckoOptions {
-                    skip_idle: options.gecko_skip_idle,
-                    full_filenames: options.full_filenames,
-                },
-            )
-            .map_err(|e| format!("Failed to create gecko collector: {e}"))?
-            .with_filter_python_runtime(options.filter_python_runtime)
-            .with_hide_importlib(options.hide_importlib);
-            if let Some(l) = opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Speedscope => {
-            let mut c = SpeedscopeCollector::new(output, start_timestamp_us, sample_interval_us)
-                .map_err(|e| format!("Failed to create speedscope collector: {e}"))?
-                .with_filter_python_runtime(options.filter_python_runtime)
-                .with_hide_importlib(options.hide_importlib)
-                .with_full_filenames(options.full_filenames);
-            if let Some(l) = opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Chrometrace => {
-            let mut c = ChrometraceCollector::new(output, start_timestamp_us, sample_interval_us)
-                .map_err(|e| format!("Failed to create chrometrace collector: {e}"))?
-                .with_filter_python_runtime(options.filter_python_runtime)
-                .with_hide_importlib(options.hide_importlib)
-                .with_full_filenames(options.full_filenames);
-            if let Some(l) = opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Stackcollapse => {
-            let mut c = StackCollapseCollector::new()
-                .with_filter_python_runtime(options.filter_python_runtime)
-                .with_hide_importlib(options.hide_importlib)
-                .with_full_filenames(options.full_filenames);
-            if let Some(l) = opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Binary => Err("replay does not support --format binary".to_string()),
+                filter_python_runtime: options.filter_python_runtime,
+                hide_importlib: options.hide_importlib,
+                full_filenames: options.full_filenames,
+                gecko_skip_idle: options.gecko_skip_idle,
+                opcode_labels,
+            },
+        ),
     }
 }
 

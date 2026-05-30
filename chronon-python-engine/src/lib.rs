@@ -90,7 +90,7 @@
 //! offsets and provides methods like `is_free_threaded()`,
 //! `normalize_code_addr()`, and `is_thread_active()` that abstract over
 //! version differences. The typed readers ([`RemoteInterpreterFrame`],
-//! [`RemoteCodeObject`], [`RemoteThreadState`], [`RemoteUnicodeObject`])
+//! [`RemoteCodeObject`], [`RemoteThreadState`])
 //! know how to read their respective CPython structs from process memory
 //! given the debug offsets.
 //!
@@ -134,23 +134,22 @@ pub use buffer::{
     get_member_u32, get_member_u64, get_member_usize, BufferReadable, RemoteStructReadSize,
 };
 pub use objects::{
-    make_frame_info, make_location_info, parse_linetable, read_frame_locals, read_ptr,
-    read_py_bytes, read_py_long, read_py_str, LocalBinding, NodeKind,
+    parse_linetable, read_frame_locals, read_ptr, read_py_bytes, read_py_long, read_py_str,
+    LocalBinding, NodeKind,
 };
 pub use objects::{
     RemoteBytesObject, RemoteCodeObject, RemoteGcRuntimeState, RemoteInterpreterFrame,
-    RemoteThreadState, RemoteUnicodeObject,
+    RemoteThreadState,
 };
 pub use runtime::PythonRuntime;
 pub use types::address::{
     CodeObjectAddr, CodeObjectMarker, FrameAddr, FrameMarker, InterpreterStateAddr,
-    InterpreterStateMarker, ObjectAddr, ObjectType, PythonThreadId, ThreadStateAddr,
-    ThreadStateMarker,
+    InterpreterStateMarker, ObjectAddr, ObjectType, ThreadStateAddr, ThreadStateMarker,
 };
 pub use types::frame::{
     FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList, SYNTHETIC_FILENAME,
 };
-pub use types::profiling::{ProfilingMode, ThreadSelection, ThreadState};
+pub use types::profiling::{ProfilingMode, ThreadSelection};
 pub use types::tlbc::TLBCIndex;
 
 use chronon_process::Error;
@@ -195,16 +194,6 @@ pub fn try_is_python_process(pid: libc::pid_t) -> chronon_process::Result<()> {
 }
 
 pub use chronon_process::startup::is_python_module;
-
-#[macro_export]
-macro_rules! debug_log {
-    ($name:literal, $fmt:literal) => {
-        tracing::event!(name: $name, tracing::Level::TRACE, $fmt)
-    };
-    ($name:literal, $fmt:literal, $($arg:tt)*) => {
-        tracing::event!(name: $name, tracing::Level::TRACE, $fmt, $($arg)*)
-    };
-}
 
 #[cfg(test)]
 mod tests {

@@ -221,29 +221,11 @@ impl EventQueue {
     }
 
     #[must_use]
-    pub fn filter_by_kind(&self, kind_match: impl Fn(&EventKind) -> bool) -> Vec<ControllerEvent> {
-        self.events()
-            .into_iter()
-            .filter(|e| kind_match(&e.kind))
-            .collect()
-    }
-
-    #[must_use]
-    pub fn count_by_kind(&self, kind_match: impl Fn(&EventKind) -> bool) -> usize {
-        self.filter_by_kind(kind_match).len()
-    }
-
-    #[must_use]
     pub fn events_for_thread(&self, tid: ThreadId) -> Vec<ControllerEvent> {
         self.events()
             .into_iter()
             .filter(|e| e.thread_id == Some(tid))
             .collect()
-    }
-
-    #[must_use]
-    pub fn has_event(&self, kind_match: impl Fn(&EventKind) -> bool) -> bool {
-        self.count_by_kind(kind_match) > 0
     }
 }
 

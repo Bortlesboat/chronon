@@ -329,8 +329,6 @@ pub struct ProcMapsEntry {
     pub end_addr: usize,
     pub perms: String,
     pub offset: usize,
-    pub dev: String,
-    pub inode: u64,
     pub path: String,
 }
 
@@ -360,15 +358,12 @@ pub fn parse_proc_maps(content: &str) -> Vec<ProcMapsEntry> {
         };
 
         let offset = usize::from_str_radix(parts[2], 16).unwrap_or(0);
-        let inode = parts[4].parse().unwrap_or(0);
 
         entries.push(ProcMapsEntry {
             start_addr: start,
             end_addr: end,
             perms: parts[1].to_string(),
             offset,
-            dev: parts[3].to_string(),
-            inode,
             path: parts[5].to_string(),
         });
     }
@@ -477,14 +472,7 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
 #[cfg(target_os = "linux")]
 fn elf_section_load_offset(secname: &str, elf_file: &Path) -> Result<Option<usize>> {
     let mmap = map_file_readonly(elf_file, "ELF file")?;
-    // `find_section_in_elf` returns `start_address + (sh_addr - elf_load_addr)`;
-    // pass a zero base so the result IS the load-relative offset. Its `Ok(0)`
-    // sentinel means "section missing", not "offset zero" (which is impossible
-    // for a real ELF section).
-    match find_section_in_elf(&mmap, secname, 0, elf_file)? {
-        0 => Ok(None),
-        offset => Ok(Some(offset)),
-    }
+    find_section_in_elf(&mmap, secname, elf_file)
 }
 
 /// Probe a candidate `_PyRuntime` address for the `b"xdebugpy"` cookie that
@@ -517,12 +505,7 @@ fn validate_pyruntime_cookie<P: chronon_process::ProcessMemory>(
 /// # Errors
 /// Returns an error if the ELF cannot be parsed or has no `PT_LOAD` segment.
 #[cfg(target_os = "linux")]
-pub fn find_section_in_elf(
-    data: &[u8],
-    secname: &str,
-    start_address: usize,
-    elf_file: &Path,
-) -> Result<usize> {
+pub fn find_section_in_elf(data: &[u8], secname: &str, elf_file: &Path) -> Result<Option<usize>> {
     use goblin::elf::{program_header::PT_LOAD, Elf};
 
     let elf = Elf::parse(data).map_err(|e| {
@@ -543,7 +526,7 @@ pub fn find_section_in_elf(
     });
 
     let Some(section) = section else {
-        return Ok(0);
+        return Ok(None);
     };
 
     let Some(load_segment) = elf
@@ -559,9 +542,9 @@ pub fn find_section_in_elf(
 
     let elf_load_addr = load_segment.p_vaddr - (load_segment.p_vaddr % load_segment.p_align);
     // 64-bit only target: ELF u64 addresses fit in usize
-    let result = start_address + section.sh_addr as usize - elf_load_addr as usize;
+    let result = section.sh_addr as usize - elf_load_addr as usize;
 
-    Ok(result)
+    Ok(Some(result))
 }
 
 /// Wrap a macOS permission failure in [`Error::PermissionDenied`] with the
@@ -758,8 +741,6 @@ mod tests {
             end_addr: 0x7f12_3456_8000,
             perms: "r-xp".to_string(),
             offset: 0x1000,
-            dev: "08:01".to_string(),
-            inode: 123_456,
             path: "/usr/bin/python3.12".to_string(),
         }];
         assert_eq!(entries, expected);
@@ -781,8 +762,6 @@ mod tests {
                 end_addr: 0x5600_0000_1000,
                 perms: "r--p".to_string(),
                 offset: 0,
-                dev: "08:01".to_string(),
-                inode: 1234,
                 path: "/usr/bin/python3".to_string(),
             },
             ProcMapsEntry {
@@ -790,8 +769,6 @@ mod tests {
                 end_addr: 0x5600_0010_0000,
                 perms: "r-xp".to_string(),
                 offset: 0x1000,
-                dev: "08:01".to_string(),
-                inode: 1234,
                 path: "/usr/bin/python3".to_string(),
             },
             ProcMapsEntry {
@@ -799,8 +776,6 @@ mod tests {
                 end_addr: 0x7f00_0000_1000,
                 perms: "r--p".to_string(),
                 offset: 0,
-                dev: "08:01".to_string(),
-                inode: 5678,
                 path: "/usr/lib/libpython3.so".to_string(),
             },
             ProcMapsEntry {
@@ -808,8 +783,6 @@ mod tests {
                 end_addr: 0x7fff_ffff_f000,
                 perms: "r-xp".to_string(),
                 offset: 0,
-                dev: "00:00".to_string(),
-                inode: 0,
                 path: "[vdso]".to_string(),
             },
         ];

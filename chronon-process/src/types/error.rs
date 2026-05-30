@@ -353,15 +353,6 @@ impl Error {
         )
     }
 
-    /// Check if this error (or any in chain) indicates an invalid memory address.
-    #[must_use]
-    pub fn is_invalid_address(&self) -> bool {
-        self.find_in_chain(
-            |e| e.has_os_error(libc::EFAULT),
-            |io| io.raw_os_error() == Some(libc::EFAULT),
-        )
-    }
-
     /// Get the underlying OS error code from anywhere in the chain.
     pub fn os_error_code(&self) -> Option<i32> {
         self.find_value_in_chain(Error::extract_os_error, std::io::Error::raw_os_error)
@@ -528,30 +519,6 @@ mod tests {
         }
         .with_context("wrapped error");
         assert!(err.is_permission_denied()); // Should traverse chain
-    }
-
-    #[test]
-    fn test_is_invalid_address() {
-        let efault_err = io::Error::from_raw_os_error(libc::EFAULT);
-        let err = Error::MemoryRead {
-            address: 0x1000,
-            size: 8,
-            source: efault_err,
-        };
-        assert!(err.is_invalid_address());
-
-        let err = Error::RuntimeError("other".to_string());
-        assert!(!err.is_invalid_address());
-
-        // Test wrapped in context
-        let efault_err = io::Error::from_raw_os_error(libc::EFAULT);
-        let err = Error::MemoryRead {
-            address: 0x1000,
-            size: 8,
-            source: efault_err,
-        }
-        .with_context("wrapped");
-        assert!(err.is_invalid_address()); // Should traverse chain
     }
 
     #[test]

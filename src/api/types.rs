@@ -471,12 +471,6 @@ impl StackTrace {
         self.threads.is_empty()
     }
 
-    /// Iterate over threads.
-    #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = &Thread> {
-        self.threads.iter()
-    }
-
     /// Get threads as slice.
     #[inline]
     #[must_use]
@@ -503,15 +497,6 @@ impl StackTrace {
     #[inline]
     pub(super) fn push_thread(&mut self, thread: Thread) {
         self.threads.push(thread);
-    }
-}
-
-impl<'a> IntoIterator for &'a StackTrace {
-    type Item = &'a Thread;
-    type IntoIter = std::slice::Iter<'a, Thread>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.threads.iter()
     }
 }
 

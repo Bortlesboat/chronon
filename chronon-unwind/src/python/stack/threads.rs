@@ -5,13 +5,13 @@
 
 use bitflags::bitflags;
 
-use crate::debug_log;
 use crate::python::stack::frames::{copy_stack_chunks, FrameWalker};
 use crate::python::stack::prefetch::{FrameReadBuffer, FrameSnapshot, ThreadStateSnapshot};
 use crate::stats::SampleErrorKind;
 use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
+use chronon_process::debug_log;
 use chronon_process::{Error, ErrorContext, NativeThreadId, RemoteAddress, RemoteRead, Result};
 use chronon_python_engine::constants::{
     FRAME_CACHE_MAX_FRAMES, SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE,

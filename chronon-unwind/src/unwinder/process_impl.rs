@@ -426,7 +426,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             )));
         }
 
-        crate::debug_log!(
+        chronon_process::debug_log!(
             "Interpreter address",
             "interpreter_addr = 0x{:x}",
             self.interpreter_addr.as_usize()

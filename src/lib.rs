@@ -134,9 +134,6 @@
 //! # Ok::<(), chronon::SamplerError>(())
 //! ```
 //!
-//! [`Sampler::sample_into`] fills a caller-owned [`StackTrace`] instead of
-//! allocating a new one.
-//!
 //! # Lower-level unwinder API
 //!
 //! [`PythonUnwinder`] gives full control over profiling configuration, frame
@@ -270,10 +267,11 @@
 pub mod api;
 pub mod error_messages;
 pub use chronon_process::children;
+pub use chronon_process::state::process_exists;
 
 pub use api::{
-    Error as SamplerError, Frame, Result as SamplerResult, Sampler, SamplerBuilder,
-    SamplerFeatures, SamplingMode, StackTrace, Thread, ThreadStatus as ApiThreadStatus,
+    Error as SamplerError, Frame, Sampler, SamplerBuilder, SamplingMode, StackTrace, Thread,
+    ThreadStatus as ApiThreadStatus,
 };
 
 pub use api::{sample, sample_with};
@@ -281,17 +279,17 @@ pub use api::{sample, sample_with};
 pub use chronon_unwind::{
     attach, get_member_address, get_member_i32, get_member_i64, get_member_u32, get_member_u64,
     is_prerelease_version, is_python_process, try_is_python_process, validate_debug_offsets,
-    ActivityRank, CodeObjectAddr, CodeObjectCache, DebugConfig, Error, ErrorContext,
-    ErrorStatsFormatter, FrameAddr, FrameCache, FrameCacheConfig, FrameInfo, FrameList,
-    FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter, FrameListIter, FrameRef,
-    FrameWalkContext, Initialized, InitializedPythonUnwinder, InterpreterResult,
-    InterpreterStateAddr, LocationInfo, MockProcess, NativeFrameInfo, NativeThreadId,
-    NativeUnwindConfig, NoNativeCapture, NodeKind, ObjectAddr, ObjectType, PhaseTimingStats,
-    Process, ProcessMemory, ProfilingConfig, ProfilingMode, PyDebugOffsets, PythonRuntime,
-    PythonThreadId, PythonUnwindConfig, PythonUnwinder, RemoteAddress, RemoteRead, RemoteUnwinder,
+    ActivityRank, CodeObjectAddr, CodeObjectCache, CodeObjectCacheStats, DebugConfig, Error,
+    ErrorContext, ErrorStatsFormatter, FrameAddr, FrameCache, FrameCacheConfig, FrameCacheStats,
+    FrameInfo, FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter,
+    FrameListIter, FrameRef, FrameWalkContext, Initialized, InitializedPythonUnwinder,
+    InterpreterResult, InterpreterStateAddr, LocationInfo, MockProcess, NativeFrameInfo,
+    NativeThreadId, NativeUnwindConfig, NoNativeCapture, NodeKind, ObjectAddr, ObjectType,
+    PhaseTimingStats, Process, ProcessMemory, ProfilingConfig, ProfilingMode, PyDebugOffsets,
+    PythonRuntime, PythonUnwindConfig, PythonUnwinder, RemoteAddress, RemoteRead, RemoteUnwinder,
     Result, SampleErrorKind, SampleErrorSnapshot, SampleErrorStats, Stack, StackChunkInfo,
-    StackChunkList, StackFrame, StackFrameRef, StructOffset, TLBCIndex, ThreadInfo,
-    ThreadSelection, ThreadState, ThreadStateAddr, ThreadStatus, UnwinderConfig, UnwinderStats,
+    StackChunkList, StackFrame, StackFrameRef, StructOffset, TLBCCacheStats, TLBCIndex, ThreadInfo,
+    ThreadSelection, ThreadStateAddr, ThreadStatus, UnwinderConfig, UnwinderStats,
     DEFAULT_NATIVE_STACK_SIZE, FRAME_CACHE_MAX_FRAMES, INTERP_STATE_BUFFER_SIZE, MAX_PYLONG_DIGITS,
     SYNTHETIC_FILENAME,
 };
@@ -329,13 +327,4 @@ pub use chronon_unwind::stack;
 pub use chronon_unwind::stats;
 pub use chronon_unwind::types;
 
-pub use chronon_unwind::debug_log;
-
-pub mod prelude {
-    pub use crate::{
-        sample, sample_with, DebugConfig, Error, FrameInfo, FrameList, HybridUnwinder,
-        InterpreterResult, LocationInfo, NativeUnwindConfig, ProfilingConfig, ProfilingMode,
-        PythonUnwindConfig, PythonUnwinder, RemoteUnwinder, Result, Sampler, SamplerBuilder,
-        SamplingMode, ThreadInfo, ThreadSelection, UnwinderConfig, UnwinderStats,
-    };
-}
+pub use chronon_process::debug_log;

@@ -10,7 +10,7 @@ use chronon::python::stack::ThreadStatus;
 use chronon::types::FrameList;
 use chronon::{
     CapturedWhileStopped, HybridFrame, HybridStack, LiveNativeCapture, NativeUnwindConfig,
-    NativeUnwinder, ProfilingMode, Result, UnwinderStats,
+    NativeUnwinder, NativeUnwinderStats, ProfilingMode, Result, UnwinderStats,
 };
 use chronon_process::state::CpuState;
 
@@ -162,6 +162,11 @@ impl NativeOnlyUnwinder {
 
     pub fn get_stats(&self) -> Result<&UnwinderStats> {
         get_stats_gated(self.collect_stats, &self.stats)
+    }
+
+    /// Native unwinder statistics (frames unwound, symbols resolved, etc.).
+    pub fn native_unwinder_stats(&self) -> &NativeUnwinderStats {
+        self.native_unwinder.stats()
     }
 
     pub fn detach_and_take_root_process_exit(&mut self) -> Option<chronon_suspend::ProcessExit> {
@@ -518,6 +523,11 @@ impl NativeOnlyUnwinder {
 
     pub fn get_stats(&self) -> Result<&UnwinderStats> {
         get_stats_gated(self.collect_stats, &self.stats)
+    }
+
+    /// Native unwinder statistics (frames unwound, symbols resolved, etc.).
+    pub fn native_unwinder_stats(&self) -> &NativeUnwinderStats {
+        self.native_unwinder.stats()
     }
 
     pub fn detach_and_take_root_process_exit(&mut self) -> Option<chronon_suspend::ProcessExit> {

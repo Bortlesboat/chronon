@@ -12,7 +12,7 @@ pub mod writer;
 
 pub use error::{Error, Result};
 pub use header::{
-    CompressionType, Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, MAGIC, VERSION,
+    Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, MAGIC, VERSION,
 };
 pub use reader::{LendingIterator, ProfileReader, ReaderStats, ReplayCursor, SampleCursor};
 pub use types::{

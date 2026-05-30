@@ -10,6 +10,6 @@ pub mod code_object;
 pub mod frame;
 pub mod tlbc;
 
-pub use code_object::{CachedCodeMetadata, CodeObjectCache};
-pub use frame::{FrameCache, FrameCacheConfig, FrameCacheLookup};
-pub use tlbc::{TLBCCache, TLBCCacheEntry, MAX_TLBC_SIZE};
+pub use code_object::{CachedCodeMetadata, CodeObjectCache, CodeObjectCacheStats};
+pub use frame::{FrameCache, FrameCacheConfig, FrameCacheLookup, FrameCacheStats};
+pub use tlbc::{TLBCCache, TLBCCacheEntry, TLBCCacheStats, MAX_TLBC_SIZE};

@@ -7,7 +7,7 @@ use crate::offsets::{
     PY_CODE_LOCATION_INFO_ONE_LINE0, PY_CODE_LOCATION_INFO_ONE_LINE1,
     PY_CODE_LOCATION_INFO_ONE_LINE2,
 };
-use crate::types::frame::{FrameInfo, LocationInfo};
+use crate::types::frame::LocationInfo;
 
 const VARINT_DATA_BITS: u32 = 6;
 const VARINT_DATA_MASK: u32 = 0x3F;
@@ -82,7 +82,7 @@ pub fn parse_linetable(
     firstlineno: i32,
     info: &mut LocationInfo,
 ) -> bool {
-    crate::debug_log!(
+    chronon_process::debug_log!(
         "Line table parse start",
         "parse_linetable: addrq={}, firstlineno={}, linetable_len={}",
         addrq,
@@ -175,7 +175,7 @@ pub fn parse_linetable(
         }
 
         if addr <= addrq && end_addr > addrq {
-            crate::debug_log!("Line table entry found",
+            chronon_process::debug_log!("Line table entry found",
                        "parse_linetable: found location - lineno={}, end_lineno={}, column={}, end_column={}",
                        info.lineno, info.end_lineno, info.column, info.end_column);
             return true;
@@ -183,41 +183,6 @@ pub fn parse_linetable(
         addr = end_addr;
     }
     false
-}
-
-#[must_use]
-pub fn make_location_info(
-    lineno: i32,
-    end_lineno: i32,
-    col_offset: i32,
-    end_col_offset: i32,
-) -> LocationInfo {
-    LocationInfo {
-        lineno,
-        end_lineno,
-        column: col_offset,
-        end_column: end_col_offset,
-    }
-}
-
-#[must_use]
-pub fn make_frame_info(
-    file: std::rc::Rc<str>,
-    location: LocationInfo,
-    func: std::rc::Rc<str>,
-    opcode: Option<u8>,
-    is_entry: bool,
-) -> FrameInfo {
-    // File paths are short; index+1 fits in u16
-    let basename_start = memchr::memrchr(b'/', file.as_bytes()).map_or(0, |i| (i + 1) as u16);
-    FrameInfo {
-        file_name: file,
-        location,
-        func_name: func,
-        opcode,
-        is_entry,
-        basename_start,
-    }
 }
 
 #[cfg(test)]

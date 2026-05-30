@@ -16,7 +16,7 @@ use colored::Colorize;
 
 use crate::cli::output::{
     symbols, write_status_line, write_summary_line, write_ui_line, write_warning_line, UiEventKind,
-    UiScope, INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV,
+    INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV,
 };
 use crate::cli::{merge_bundle, CaptureOptions, OutputFormat, ProfileMode};
 
@@ -250,7 +250,6 @@ pub(crate) fn log_subprocess_warning(
 ) {
     write_ui_line(
         UiEventKind::Warning,
-        UiScope::Subprocess { pid: child_pid },
         format_args!(
             "{} Subprocess {} {} ({})",
             symbols::WARNING.yellow(),
@@ -457,7 +456,6 @@ fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Result<Child, St
     );
     write_ui_line(
         UiEventKind::Info,
-        UiScope::Subprocess { pid: child_pid },
         format_args!(
             "{} Tracking subprocess {} {} {}",
             symbols::BULLET.magenta(),
@@ -642,48 +640,22 @@ pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
     let mut exited_with_errors = 0usize;
     let mut wait_failures = 0usize;
 
-    pending.retain_mut(|profiler| match profiler.child.try_wait() {
-        Ok(Some(status)) => {
-            record_child_exit(
-                &mut run,
-                profiler.target_pid,
-                status,
-                &mut exited_with_errors,
-            );
-            false
-        }
-        Ok(None) => true,
-        Err(error) => {
-            wait_failures += 1;
-            tracing::debug!(
-                target: "chronon::subprocess::shutdown",
-                target_pid = profiler.target_pid,
-                error = %error,
-                "error waiting for subprocess profiler before shutdown"
-            );
-            false
-        }
-    });
-
-    for profiler in &pending {
-        send_sigint(&profiler.child, profiler.target_pid);
-    }
-
-    let deadline = std::time::Instant::now() + CHILD_SHUTDOWN_TIMEOUT;
-    while !pending.is_empty() && std::time::Instant::now() < deadline {
+    // Reap any already-exited profilers, recording their status and dropping
+    // them from `pending`; live ones are retained.
+    fn reap_exited(
+        pending: &mut Vec<PendingProfiler>,
+        run: &mut TrackerRun,
+        exited_with_errors: &mut usize,
+        wait_failures: &mut usize,
+    ) {
         pending.retain_mut(|profiler| match profiler.child.try_wait() {
             Ok(Some(status)) => {
-                record_child_exit(
-                    &mut run,
-                    profiler.target_pid,
-                    status,
-                    &mut exited_with_errors,
-                );
+                record_child_exit(run, profiler.target_pid, status, exited_with_errors);
                 false
             }
             Ok(None) => true,
             Err(error) => {
-                wait_failures += 1;
+                *wait_failures += 1;
                 tracing::debug!(
                     target: "chronon::subprocess::shutdown",
                     target_pid = profiler.target_pid,
@@ -693,6 +665,27 @@ pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
                 false
             }
         });
+    }
+
+    reap_exited(
+        &mut pending,
+        &mut run,
+        &mut exited_with_errors,
+        &mut wait_failures,
+    );
+
+    for profiler in &pending {
+        send_sigint(&profiler.child, profiler.target_pid);
+    }
+
+    let deadline = std::time::Instant::now() + CHILD_SHUTDOWN_TIMEOUT;
+    while !pending.is_empty() && std::time::Instant::now() < deadline {
+        reap_exited(
+            &mut pending,
+            &mut run,
+            &mut exited_with_errors,
+            &mut wait_failures,
+        );
 
         if !pending.is_empty() {
             std::thread::sleep(CHILD_EXIT_POLL_INTERVAL);

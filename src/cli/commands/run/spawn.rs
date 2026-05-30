@@ -23,8 +23,7 @@ use crate::cli::unwinder::AnyUnwinder;
 use crate::cli::unwinder::{InitializedAnyUnwinder, UninitUnwinder};
 
 use super::config::{
-    classify_executable, create_unwinder_config, ensure_native_only_mode_valid, get_profiling_mode,
-    resolve_executable, SpawnStartup,
+    classify_executable, ensure_native_only_mode_valid, resolve_executable, SpawnStartup,
 };
 #[cfg(feature = "native")]
 use super::lifecycle::check_early_exit;
@@ -207,8 +206,8 @@ fn bootstrap_spawn_target(
         pid.to_string().yellow().bold()
     ));
 
-    let mode = get_profiling_mode(&config.format, &config.opts);
-    let unwinder_config = create_unwinder_config(mode, &config.opts);
+    let mode = config.opts.capture.profiling_mode_for_output(config.format);
+    let unwinder_config = config.opts.capture.to_unwinder_config(mode);
     tracing::debug!(
         target: "chronon::startup::spawn",
         pid,

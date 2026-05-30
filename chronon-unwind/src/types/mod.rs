@@ -12,13 +12,12 @@ pub use chronon_python_engine::buffer::{
 pub use chronon_python_engine::constants::*;
 pub use chronon_python_engine::TLBCIndex;
 pub use chronon_python_engine::{
-    CodeObjectAddr, FrameAddr, InterpreterStateAddr, ObjectAddr, ObjectType, PythonThreadId,
-    ThreadStateAddr,
+    CodeObjectAddr, FrameAddr, InterpreterStateAddr, ObjectAddr, ObjectType, ThreadStateAddr,
 };
 pub use chronon_python_engine::{
     FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList, SYNTHETIC_FILENAME,
 };
-pub use chronon_python_engine::{ProfilingMode, ThreadSelection, ThreadState};
+pub use chronon_python_engine::{ProfilingMode, ThreadSelection};
 pub use frame::{
     FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter, FrameListIter,
     FrameRef,

@@ -46,12 +46,6 @@ pub fn write_native_frame_collapsed(
     buf.push(']');
 }
 
-/// Write an unsymbolized native frame (just the address).
-#[inline]
-pub fn write_unsymbolized_frame(pc: u64, buf: &mut String) {
-    use std::fmt::Write;
-    let _ = write!(buf, "<0x{pc:x}>");
-}
 
 /// Extract basename from a path (everything after the last '/').
 ///
@@ -106,20 +100,6 @@ mod tests {
         let mut buf = String::new();
         write_native_frame_collapsed("main", "myapp", Some(42), &mut buf);
         assert_eq!(buf, "main [myapp:42]");
-    }
-
-    #[test]
-    fn test_unsymbolized_frame_normal() {
-        let mut buf = String::new();
-        write_unsymbolized_frame(0x7fff_1234_5678, &mut buf);
-        assert_eq!(buf, "<0x7fff12345678>");
-    }
-
-    #[test]
-    fn test_unsymbolized_frame_zero() {
-        let mut buf = String::new();
-        write_unsymbolized_frame(0, &mut buf);
-        assert_eq!(buf, "<0x0>");
     }
 
     #[test]

@@ -277,11 +277,6 @@ impl ChildProcessMonitor {
     }
 
     #[inline]
-    pub fn root_pid(&self) -> i32 {
-        self.root_pid
-    }
-
-    #[inline]
     pub fn poll_interval(&self) -> Duration {
         self.poll_interval
     }

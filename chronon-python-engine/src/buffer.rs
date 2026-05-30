@@ -3,9 +3,8 @@
 //! This module provides a generic trait and helper functions for reading
 //! typed values from byte buffers in native-endian format.
 
-use crate::debug_log;
+use chronon_process::debug_log;
 use chronon_process::RemoteAddress;
-use chronon_process::{Error, Result};
 
 fn hex_dump_slice(data: &[u8], start: usize, len: usize) -> String {
     let end = std::cmp::min(start + len, data.len());
@@ -89,8 +88,6 @@ impl_buffer_readable!(u64, 8);
 impl_buffer_readable!(i64, 8);
 impl_buffer_readable!(u32, 4);
 impl_buffer_readable!(i32, 4);
-impl_buffer_readable!(u16, 2);
-impl_buffer_readable!(i16, 2);
 
 // usize/isize need special handling since size varies by platform
 impl BufferReadable for usize {
@@ -134,9 +131,7 @@ impl BufferReadable for i8 {
     const NAME: &'static str = "i8";
     #[inline]
     fn from_ne_slice(bytes: &[u8]) -> Self {
-        // Intentional bit reinterpretation from u8 to i8
-        let val = bytes.first().copied().unwrap_or(0) as i8;
-        val
+        bytes.first().copied().unwrap_or(0) as i8
     }
 }
 
@@ -152,27 +147,6 @@ pub fn read_member<T: BufferReadable>(obj: &[u8], offset: usize) -> T {
         return T::default();
     }
     T::from_ne_slice(&obj[offset..offset + T::SIZE])
-}
-
-/// Generic fallible member read. Returns Error on bounds error.
-///
-/// # Errors
-/// Returns an error if the offset and size exceed the buffer length.
-#[inline]
-pub fn try_read_member<T: BufferReadable>(
-    obj: &[u8],
-    offset: usize,
-    context: &'static str,
-) -> Result<T> {
-    if offset + T::SIZE > obj.len() {
-        return Err(Error::BufferBoundsError {
-            offset,
-            size: T::SIZE,
-            buffer_len: obj.len(),
-            context,
-        });
-    }
-    Ok(T::from_ne_slice(&obj[offset..offset + T::SIZE]))
 }
 
 #[inline]

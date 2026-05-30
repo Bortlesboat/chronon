@@ -88,6 +88,38 @@ impl InitializedAnyUnwinder {
             InitializedAnyUnwinder::NativeOnly(u) => u.detach_and_take_root_process_exit(),
         }
     }
+
+    /// Code-object cache statistics, when Python unwinding is active.
+    pub(crate) fn code_object_cache_stats(&self) -> Option<&chronon::CodeObjectCacheStats> {
+        match self {
+            InitializedAnyUnwinder::Python(u) => Some(u.code_object_cache().stats()),
+            InitializedAnyUnwinder::Hybrid(u) => Some(u.code_object_cache().stats()),
+            #[cfg(feature = "native")]
+            InitializedAnyUnwinder::NativeOnly(_) => None,
+        }
+    }
+
+    /// TLBC cache statistics, present only for free-threaded Python runtimes.
+    pub(crate) fn tlbc_cache_stats(&self) -> Option<&chronon::TLBCCacheStats> {
+        match self {
+            InitializedAnyUnwinder::Python(u) => u.tlbc_cache().map(|c| c.stats()),
+            InitializedAnyUnwinder::Hybrid(u) => u.tlbc_cache().map(|c| c.stats()),
+            #[cfg(feature = "native")]
+            InitializedAnyUnwinder::NativeOnly(_) => None,
+        }
+    }
+
+    /// Native unwinder statistics, when native unwinding is active.
+    pub(crate) fn native_unwinder_stats(&self) -> Option<&chronon::NativeUnwinderStats> {
+        match self {
+            InitializedAnyUnwinder::Python(_) => None,
+            InitializedAnyUnwinder::Hybrid(u) => {
+                u.native_unwinder_opt().map(chronon::NativeUnwinder::stats)
+            }
+            #[cfg(feature = "native")]
+            InitializedAnyUnwinder::NativeOnly(u) => Some(u.native_unwinder_stats()),
+        }
+    }
 }
 
 impl AnyUnwinder {
@@ -244,43 +276,6 @@ impl InitUnwinder for InitializedPythonUnwinder {
 
     fn python_version(&self) -> (u8, u8, u8) {
         InitializedPythonUnwinder::python_version(self)
-    }
-
-    fn supports_exception_detection(&self) -> bool {
-        self.debug_offsets().supports_exception_detection()
-    }
-
-    fn pid(&self) -> i32 {
-        self.pid()
-    }
-}
-
-impl InitUnwinder for InitializedHybridUnwinder {
-    fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
-        InitializedHybridUnwinder::get_stack_trace(self)
-    }
-
-    fn for_each_thread_stack<F>(&mut self, callback: F) -> Result<()>
-    where
-        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
-    {
-        InitializedHybridUnwinder::for_each_thread_stack(self, callback)
-    }
-
-    fn frame_cache(&self) -> Option<&FrameCache> {
-        InitializedHybridUnwinder::frame_cache(self)
-    }
-
-    fn get_stats(&self) -> Result<&UnwinderStats> {
-        InitializedHybridUnwinder::get_stats(self)
-    }
-
-    fn error_stats(&self) -> &chronon::SampleErrorStats {
-        InitializedHybridUnwinder::error_stats(self)
-    }
-
-    fn python_version(&self) -> (u8, u8, u8) {
-        InitializedHybridUnwinder::python_version(self)
     }
 
     fn supports_exception_detection(&self) -> bool {

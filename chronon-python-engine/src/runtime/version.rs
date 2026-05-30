@@ -51,35 +51,6 @@ impl PythonRuntime {
         matches!(self, Self::FreeThreaded313 | Self::FreeThreaded314Plus)
     }
 
-    /// Does this version have TLBC (Thread-Local Bytecode Cache) support?
-    ///
-    /// TLBC is only available in free-threaded Python 3.14+.
-    /// Python 3.13t exists but doesn't have the TLBC offset fields.
-    #[inline]
-    #[must_use]
-    pub const fn has_tlbc(self) -> bool {
-        matches!(self, Self::FreeThreaded314Plus)
-    }
-
-    /// Does this version have code generation tracking for cache invalidation?
-    ///
-    /// Added in Python 3.14 for both GIL and free-threaded builds.
-    #[inline]
-    #[must_use]
-    pub const fn has_code_generation(self) -> bool {
-        matches!(self, Self::Gil314Plus | Self::FreeThreaded314Plus)
-    }
-
-    /// Does this version use pointer tagging for code objects?
-    ///
-    /// Free-threaded builds tag code object pointers with an immortal flag
-    /// in the low bits that must be cleared before dereferencing.
-    #[inline]
-    #[must_use]
-    pub const fn has_pointer_tagging(self) -> bool {
-        matches!(self, Self::FreeThreaded313 | Self::FreeThreaded314Plus)
-    }
-
     /// Normalize a code object address by clearing tag bits.
     ///
     /// In free-threaded Python, code object pointers have low bits set as an
@@ -163,33 +134,6 @@ mod tests {
         assert!(PythonRuntime::FreeThreaded313.is_free_threaded());
         assert!(!PythonRuntime::Gil314Plus.is_free_threaded());
         assert!(PythonRuntime::FreeThreaded314Plus.is_free_threaded());
-    }
-
-    #[test]
-    fn test_has_tlbc() {
-        // GIVEN / WHEN / THEN
-        assert!(!PythonRuntime::Gil313.has_tlbc());
-        assert!(!PythonRuntime::FreeThreaded313.has_tlbc());
-        assert!(!PythonRuntime::Gil314Plus.has_tlbc());
-        assert!(PythonRuntime::FreeThreaded314Plus.has_tlbc());
-    }
-
-    #[test]
-    fn test_has_code_generation() {
-        // GIVEN / WHEN / THEN
-        assert!(!PythonRuntime::Gil313.has_code_generation());
-        assert!(!PythonRuntime::FreeThreaded313.has_code_generation());
-        assert!(PythonRuntime::Gil314Plus.has_code_generation());
-        assert!(PythonRuntime::FreeThreaded314Plus.has_code_generation());
-    }
-
-    #[test]
-    fn test_has_pointer_tagging() {
-        // GIVEN / WHEN / THEN
-        assert!(!PythonRuntime::Gil313.has_pointer_tagging());
-        assert!(PythonRuntime::FreeThreaded313.has_pointer_tagging());
-        assert!(!PythonRuntime::Gil314Plus.has_pointer_tagging());
-        assert!(PythonRuntime::FreeThreaded314Plus.has_pointer_tagging());
     }
 
     #[test]

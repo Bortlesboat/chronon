@@ -25,9 +25,9 @@ use super::discovery::discover_merge_sources;
 use super::single::finish_replay_output;
 use super::types::{
     new_replay_progress_bar, replay_effective_pid, statusflags_to_threadstatus,
-    CachedReplayFrameData, CachedReplayFrameList, FrameTable, IdentityGroup, MergeKey,
+    CachedReplayFrameData, CachedReplayFrameList, FrameTable, IdentityGroup,
     MergeReplayOptions, OutputPid, OwnedRepeatRecord, OwnedReplayRecord, OwnedSampleRecord,
-    ProcessRank, ReplayFrame, ReplayNativeFrame, ReplayProgress, SharedFrames,
+    ReplayFrame, ReplayNativeFrame, ReplayProgress, SharedFrames,
     REPLAY_PREPARED_BATCH_LIMIT,
 };
 
@@ -40,7 +40,6 @@ pub(super) struct MergeSource {
     pub(super) cursor: ReplayCursor,
     pub(super) next_record: Option<OwnedReplayRecord>,
     pub(super) cached_frame_list: Option<CachedReplayFrameList>,
-    pub(super) process_rank: ProcessRank,
     pub(super) identity_group: IdentityGroup,
     pub(super) process_name: Option<String>,
     pub(super) pid_fallback: i32,
@@ -266,11 +265,21 @@ pub(super) fn replay_merged_sources(
     total_samples: u64,
     flush_between_records: bool,
 ) -> Result<(), String> {
+    debug_assert!(
+        {
+            let mut seen = FxHashSet::default();
+            sources
+                .iter()
+                .all(|source| seen.insert((source.identity_group, source.pid_fallback)))
+        },
+        "merged replay sources must map to disjoint (identity group, pid) buckets; \
+         concat replay relies on each (pid, thread) being fed by a single spool",
+    );
+
     let mut identity_namespaces = MergeIdentityNamespaces::new(sources);
     let mut registered_named_pids = FxHashSet::<OutputPid>::default();
     let pb = new_replay_progress_bar(total_samples);
     let mut progress = ReplayProgress::new(Some(&pb));
-    let mut current_opcode_source = None::<usize>;
     let mut downsample_counters = FxHashMap::<OutputPid, usize>::default();
     let mut batch = MergeBatchState::new();
     let mut state = MergeReplayState {
@@ -284,20 +293,20 @@ pub(super) fn replay_merged_sources(
         registered_named_pids: &mut registered_named_pids,
     };
 
-    while let Some((source_idx, runner_up_key)) = select_next_source_with_competing(sources) {
-        if current_opcode_source != Some(source_idx) {
-            state
-                .collector
-                .set_opcode_labels(sources[source_idx].opcode_labels.clone());
-            current_opcode_source = Some(source_idx);
-        }
-
-        replay_merged_source_burst(
-            &mut sources[source_idx],
-            source_idx,
-            &mut state,
-            runner_up_key,
-        )?;
+    // Concat replay: drain each source spool fully, one after another, rather
+    // than weaving them by global timestamp. Each merged output `(pid, thread)`
+    // bucket is fed by exactly one source — every spool carries a single PID and
+    // `MergeIdentityNamespaces` rewrites PIDs that collide across inputs to
+    // distinct synthetic PIDs — and every collector keeps only per-thread
+    // ordered state (gecko/speedscope delta weights, chrometrace B/E nesting).
+    // Sequential draining therefore preserves the per-thread monotonic
+    // timestamps each format needs; the Chrome Trace format explicitly allows
+    // B/E events from different threads to be globally out of order.
+    for source in sources.iter_mut() {
+        state
+            .collector
+            .set_opcode_labels(source.opcode_labels.clone());
+        drain_source_fully(source, &mut state)?;
     }
 
     progress.flush();
@@ -375,22 +384,16 @@ struct MergeReplayState<'a, 'p> {
     registered_named_pids: &'a mut FxHashSet<OutputPid>,
 }
 
-/// Stable per-burst view of a `MergeSource`: the fields that don't change
-/// while we're draining records and that the inner drain code needs to label
-/// samples and compare keys.
+/// Stable per-source view of a `MergeSource`: the fields that don't change
+/// while we're draining its records and that the inner drain code needs to
+/// label samples.
 struct MergeSourceIdentity<'a> {
-    source_idx: usize,
-    process_rank: ProcessRank,
     identity_group: IdentityGroup,
     pid_fallback: i32,
     process_name: Option<&'a str>,
 }
 
 impl MergeSourceIdentity<'_> {
-    fn merge_key_at(&self, timestamp_us: u64) -> MergeKey {
-        (timestamp_us, self.process_rank, self.source_idx)
-    }
-
     /// Map a record's raw `(process_id, thread_id)` into the merged output's
     /// PID/TID space and register the source's process name on first sight.
     fn resolve_pid_and_thread(
@@ -410,25 +413,18 @@ impl MergeSourceIdentity<'_> {
     }
 }
 
-fn replay_merged_source_burst(
+fn drain_source_fully(
     source: &mut MergeSource,
-    source_idx: usize,
     state: &mut MergeReplayState<'_, '_>,
-    runner_up_key: Option<MergeKey>,
 ) -> Result<(), String> {
     let identity = MergeSourceIdentity {
-        source_idx,
-        process_rank: source.process_rank,
         identity_group: source.identity_group,
         pid_fallback: source.pid_fallback,
         process_name: source.process_name.as_deref(),
     };
 
-    loop {
-        let exhausted = {
-            let Some(record) = source.next_record.as_mut() else {
-                break;
-            };
+    while let Some(record) = source.next_record.as_mut() {
+        {
             let mut ctx = MergeDrainCtx {
                 collector: &mut *state.collector,
                 frame_table: &source.frame_table,
@@ -440,28 +436,17 @@ fn replay_merged_source_burst(
                 identity_namespaces: &mut *state.identity_namespaces,
                 registered_named_pids: &mut *state.registered_named_pids,
             };
-            drain_merged_record(&mut ctx, record, &identity, runner_up_key)?
-        };
-
-        if exhausted {
-            if state.flush_between_records {
-                state.batch.flush(
-                    &mut *state.collector,
-                    &source.frame_table,
-                    &mut source.cached_frame_list,
-                )?;
-            }
-            source.next_record = next_owned_record(&mut source.cursor)?;
-            let should_continue = source.next_record.as_ref().is_some_and(|record| {
-                let own_key = identity.merge_key_at(record.next_timestamp());
-                runner_up_key.is_none_or(|runner_up| own_key < runner_up)
-            });
-            if should_continue {
-                continue;
-            }
+            drain_merged_record(&mut ctx, record, &identity)?;
         }
 
-        break;
+        if state.flush_between_records {
+            state.batch.flush(
+                &mut *state.collector,
+                &source.frame_table,
+                &mut source.cached_frame_list,
+            )?;
+        }
+        source.next_record = next_owned_record(&mut source.cursor)?;
     }
 
     state.batch.flush(
@@ -487,8 +472,7 @@ fn drain_merged_record(
     ctx: &mut MergeDrainCtx<'_, '_>,
     record: &mut OwnedReplayRecord,
     identity: &MergeSourceIdentity<'_>,
-    runner_up_key: Option<MergeKey>,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     match record {
         OwnedReplayRecord::Sample(sample) => {
             let (process_id, thread_id) =
@@ -502,16 +486,11 @@ fn drain_merged_record(
                 sample.status,
             )?;
             ctx.progress.inc(1);
-            Ok(true)
         }
         OwnedReplayRecord::Repeat(run) => {
             let (process_id, thread_id) =
                 identity.resolve_pid_and_thread(ctx, run.process_id, run.thread_id)?;
             while let Some(entry) = run.entries.get(run.next_entry).copied() {
-                let entry_key = identity.merge_key_at(entry.timestamp_us);
-                if runner_up_key.is_some_and(|runner_up| entry_key >= runner_up) {
-                    return Ok(false);
-                }
                 prepare_merged_sample(
                     ctx,
                     process_id,
@@ -523,9 +502,9 @@ fn drain_merged_record(
                 run.next_entry += 1;
                 ctx.progress.inc(1);
             }
-            Ok(true)
         }
     }
+    Ok(())
 }
 
 fn register_source_process_name(
@@ -674,35 +653,6 @@ pub(super) fn replay_native_frame_to_hybrid(frame: ReplayNativeFrame) -> HybridF
     })
 }
 
-/// Returns `(best_source_idx, runner_up_key)` in a single pass. `runner_up_key`
-/// is the full `MergeKey` of the second-best source, so callers can keep
-/// emitting from the best source as long as their next key stays strictly
-/// below the runner-up — including the tie-break dimensions, not just the
-/// timestamp.
-fn select_next_source_with_competing(sources: &[MergeSource]) -> Option<(usize, Option<MergeKey>)> {
-    let mut best: Option<MergeKey> = None;
-    let mut runner_up: Option<MergeKey> = None;
-
-    for (idx, source) in sources.iter().enumerate() {
-        let Some(record) = source.next_record.as_ref() else {
-            continue;
-        };
-        let key: MergeKey = (record.next_timestamp(), source.process_rank, idx);
-        match best {
-            Some(prev) if key < prev => {
-                runner_up = Some(runner_up.map_or(prev, |existing| existing.min(prev)));
-                best = Some(key);
-            }
-            Some(_) => {
-                runner_up = Some(runner_up.map_or(key, |existing| existing.min(key)));
-            }
-            None => best = Some(key),
-        }
-    }
-
-    best.map(|(_, _, idx)| (idx, runner_up))
-}
-
 impl From<ReplayRecordRef<'_>> for OwnedReplayRecord {
     fn from(record: ReplayRecordRef<'_>) -> Self {
         match record {
@@ -815,7 +765,7 @@ mod tests {
 
     use super::super::frame_table::build_frame_table;
     use super::super::single::tests::write_binary_spool;
-    use super::super::types::{IdentityGroup, MergeReplayOptions, ProcessRank};
+    use super::super::types::{IdentityGroup, MergeReplayOptions};
     use super::{next_owned_record, replay_merged_sources, run_merge_from_bundle_dir, MergeSource};
     use crate::cli::merge_bundle;
     use crate::cli::OutputFormat;
@@ -882,7 +832,6 @@ mod tests {
 
     fn merge_source_from_spool(
         path: &Path,
-        process_rank: ProcessRank,
         pid_fallback: i32,
         process_name: Option<&str>,
     ) -> MergeSource {
@@ -905,7 +854,6 @@ mod tests {
             cursor,
             next_record: Some(next_record),
             cached_frame_list: None,
-            process_rank,
             identity_group: IdentityGroup(0),
             process_name: process_name.map(ToOwned::to_owned),
             pid_fallback,
@@ -951,7 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn merged_replay_orders_samples_globally_and_splits_interleaved_repeat_runs() {
+    fn merged_replay_concatenates_sources_preserving_per_thread_order() {
         let temp_dir = TempDir::new().expect("tempdir");
         let spool_a = temp_dir.path().join("a.bin");
         let spool_b = temp_dir.path().join("b.bin");
@@ -971,8 +919,8 @@ mod tests {
         .expect("write spool b");
 
         let mut sources = vec![
-            merge_source_from_spool(&spool_a, ProcessRank(0), 101, Some("parent")),
-            merge_source_from_spool(&spool_b, ProcessRank(1), 202, Some("child")),
+            merge_source_from_spool(&spool_a, 101, Some("parent")),
+            merge_source_from_spool(&spool_b, 202, Some("child")),
         ];
         let mut collector = MergeRecordingCollector::default();
 
@@ -994,16 +942,15 @@ mod tests {
             vec![
                 (101, 1_001_000),
                 (101, 1_001_100),
-                (202, 1_002_000),
                 (101, 1_003_000),
+                (202, 1_002_000),
             ]
         );
         assert_eq!(
             collector.batches,
             vec![
-                (101, 101, vec![1_001_000, 1_001_100]),
+                (101, 101, vec![1_001_000, 1_001_100, 1_003_000]),
                 (202, 202, vec![1_002_000]),
-                (101, 101, vec![1_003_000]),
             ]
         );
     }
@@ -1034,8 +981,8 @@ mod tests {
         .expect("write spool b");
 
         let mut sources = vec![
-            merge_source_from_spool(&spool_a, ProcessRank(0), 101, Some("parent")),
-            merge_source_from_spool(&spool_b, ProcessRank(1), 202, Some("child")),
+            merge_source_from_spool(&spool_a, 101, Some("parent")),
+            merge_source_from_spool(&spool_b, 202, Some("child")),
         ];
         let mut collector = MergeRecordingCollector::default();
 
@@ -1060,8 +1007,8 @@ mod tests {
             collected,
             vec![
                 (101, 1_001_000),
-                (202, 1_001_100),
                 (101, 1_002_000),
+                (202, 1_001_100),
                 (202, 1_002_100),
             ]
         );

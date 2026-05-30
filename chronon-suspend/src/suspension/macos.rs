@@ -69,11 +69,6 @@ impl ProcessController {
         queue
     }
 
-    #[must_use]
-    pub fn event_queue(&self) -> Option<&EventQueue> {
-        self.event_queue.as_ref()
-    }
-
     fn record_event(&self, thread_id: Option<u32>, kind: EventKind) {
         if let Some(ref queue) = self.event_queue {
             queue.record(thread_id, kind);

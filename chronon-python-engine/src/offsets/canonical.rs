@@ -128,13 +128,6 @@ impl PyDebugOffsets {
         self.cookie == *PY_DEBUG_COOKIE
     }
 
-    /// Check if this is a pre-release version (alpha/beta/rc).
-    #[must_use]
-    pub fn is_prerelease(&self) -> bool {
-        let release_level = (self.version >> 4) & 0xF;
-        release_level != 0xF // 0xF = final release
-    }
-
     #[must_use]
     pub fn major_version(&self) -> u32 {
         ((self.version >> 24) & 0xFF) as u32
@@ -181,40 +174,5 @@ impl PyDebugOffsets {
     #[must_use]
     pub fn supports_exc_state_detection(&self) -> bool {
         self.thread_state.exc_state != 0 && self.minor_version() != 12
-    }
-
-    /// Check if code object generation tracking is available
-    #[must_use]
-    pub fn supports_code_object_generation(&self) -> bool {
-        self.interpreter_state.code_object_generation != 0
-    }
-
-    /// Check if `base_frame` is available (3.15+ only)
-    #[must_use]
-    pub fn supports_base_frame(&self) -> bool {
-        self.thread_state.base_frame != 0
-    }
-}
-
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameOwner {
-    Thread = 0,
-    Generator = 1,
-    Coroutine = 2,
-    Interpreter = 3,
-}
-
-impl TryFrom<u8> for FrameOwner {
-    type Error = ();
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::Thread),
-            1 => Ok(Self::Generator),
-            2 => Ok(Self::Coroutine),
-            3 => Ok(Self::Interpreter),
-            _ => Err(()),
-        }
     }
 }

@@ -47,7 +47,8 @@
 //! // chronon-unwind can splice in Python frames later.  Pass |_| false
 //! // if you don't care about Python.
 //! let mut unwinder = NativeUnwinderCore::new(pid, NativeConfig::default());
-//! let native_stack = unwinder.unwind_live(&mut ready, |_pc| false)?;
+//! let raw = unwinder.unwind_live_raw(&mut ready, |_pc| false)?;
+//! let native_stack = unwinder.symbolize_stack(raw);
 //!
 //! // Step 5 — inspect the result.
 //! // NativeStack is ordered innermost (top of stack) to outermost (main).
@@ -87,11 +88,12 @@
 //!
 //! # Unwind methods
 //!
-//! [`NativeUnwinderCore::unwind_live`] is the public live-process entry point.
-//! It takes a
-//! `&mut LiveNativeCapture<ReadyToUnwind>`. Use this for live-process
-//! profiling -- the typestate ensures you captured while the thread was
-//! stopped and only unwind after resuming it.
+//! [`NativeUnwinderCore::unwind_live_raw`] is the public live-process entry
+//! point. It takes a `&mut LiveNativeCapture<ReadyToUnwind>` and returns the
+//! raw (un-symbolized) stack; pair it with
+//! [`NativeUnwinderCore::symbolize_stack`] to resolve addresses to function
+//! names. Use this for live-process profiling -- the typestate ensures you
+//! captured while the thread was stopped and only unwind after resuming it.
 //!
 //! # Utilities
 //!
