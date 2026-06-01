@@ -248,6 +248,30 @@ where
     )
 }
 
+/// Fire the `chronon::runtime::search` ELF + /proc/PID/maps diagnostics on
+/// every dump-path failure. The diagnostic function self-gates on
+/// `tracing::enabled!(... DEBUG)`, so this is a no-op unless the user opted
+/// into `RUST_LOG=debug`. Once they have, give them everything we know
+/// regardless of the failure flavor: even on permission denials and
+/// vanished processes, the maps/cmdline/ELF data is independent of attach
+/// success and tells the user *which* libpython was loaded and what the
+/// target's identity is.
+///
+/// On non-Linux platforms the diagnostics function is absent, so this is a
+/// no-op build there.
+fn dump_python_runtime_diagnostics_for_failure(pid: i32) {
+    #[cfg(target_os = "linux")]
+    chronon_python_engine::runtime::search::dump_runtime_search_diagnostics(
+        pid,
+        "PyRuntime",
+        "python",
+    );
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+    }
+}
+
 fn print_dump_header(out: &mut impl Write, source_desc: &str) -> io::Result<()> {
     writeln!(
         out,
@@ -317,12 +341,7 @@ fn dispatch_dump(
                 if not_python && opts.capture.native {
                     return run_live_native_only_dump(out, p, config.native, opts);
                 }
-                #[cfg(target_os = "linux")]
-                chronon_python_engine::runtime::search::dump_runtime_search_diagnostics(
-                    p,
-                    "PyRuntime",
-                    "python",
-                );
+                dump_python_runtime_diagnostics_for_failure(p);
                 if not_python {
                     fatal_with(
                         CliDiagnostic::error(non_python_summary(p))
@@ -348,6 +367,7 @@ fn dispatch_dump(
             "attaching to process for dump"
         );
         let unwinder = AnyUnwinder::create(p, config).unwrap_or_else(|err| {
+            dump_python_runtime_diagnostics_for_failure(p);
             fatal_with(target_pid_diagnostic(
                 format!("Chronon couldn't attach to process {p} for dumping."),
                 &err,
@@ -362,6 +382,7 @@ fn dispatch_dump(
         let mut unwinder = unwinder
             .init(ThreadSelection::AllThreads)
             .unwrap_or_else(|err| {
+                dump_python_runtime_diagnostics_for_failure(p);
                 fatal_with(target_pid_diagnostic(
                     format!(
                         "Chronon attached to process {p}, but dumping could not be initialized."

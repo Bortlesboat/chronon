@@ -440,7 +440,11 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
 
         if !validate_pyruntime_cookie(&process, candidate)? {
             cookie_mismatches += 1;
-            tracing::trace!(
+            // debug, not trace: in release builds (`tracing/release_max_level_debug`)
+            // this is the only signal that says *which* libpython mapping chronon
+            // skipped. Without it, an "no PyRuntime found" failure with N
+            // candidates is unfalsifiable from logs.
+            tracing::debug!(
                 target: "chronon::runtime::search",
                 pid, section = secname,
                 runtime_addr = %format!("0x{candidate:x}"),
@@ -451,7 +455,8 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
             continue;
         }
 
-        tracing::trace!(
+        // debug, not trace: same reasoning. Names the mapping chronon committed to.
+        tracing::debug!(
             target: "chronon::runtime::search",
             pid,
             section = secname,

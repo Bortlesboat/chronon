@@ -173,9 +173,16 @@ pub fn populate_initial_state_data<
     );
 
     if interpreter_state_raw.is_null() {
-        return Err(Error::RuntimeError(
-            "No interpreter state found".to_string(),
-        ));
+        // Mirrors the attach-time enrichment in unwinder/remote.rs: name the
+        // address so the user can tell "interpreter finalized mid-profile"
+        // apart from a chronon bug. We don't have the cookie variant at this
+        // layer, so the message is shorter than the attach-time one.
+        return Err(Error::RuntimeError(format!(
+            "No interpreter state found at _PyRuntime=0x{:x}; \
+             `interpreters_head` is null. Most likely the interpreter \
+             finalized between attach and this read, or was never initialized.",
+            runtime_start_address.as_usize()
+        )));
     }
 
     let interpreter_state = InterpreterStateAddr::new(interpreter_state_raw.as_usize());

@@ -308,8 +308,9 @@ impl UnwinderBuilder {
             "Process attached, discovering debug offsets"
         );
 
-        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)
-            .context("while discovering Python runtime layout information")?;
+        let (debug_offsets, cookie_variant) =
+            discover_debug_offsets(&process, runtime_start_address)
+                .context("while discovering Python runtime layout information")?;
         tracing::trace!(
             target: "chronon::unwinder::attach",
             major = debug_offsets.major_version(),
@@ -323,8 +324,11 @@ impl UnwinderBuilder {
         )?;
 
         if interpreter_addr_raw.is_null() {
-            return Err(Error::RuntimeError(
-                "No interpreter state found".to_string(),
+            return Err(no_interpreter_state_error(
+                &process,
+                runtime_start_address,
+                cookie_variant,
+                "",
             ));
         }
 
@@ -342,13 +346,24 @@ impl UnwinderBuilder {
     }
 }
 
+/// Where the `b"xdebugpy"` cookie was found inside `_PyRuntime`. Drives the
+/// "no interpreter state" diagnostics: the patched 3.12 fork has a known
+/// fixed prefix layout (`PyRuntimePrefix312`) before the cookie, so we can
+/// surface its init flags in the error message. The standard 3.13+ layout
+/// puts `_Py_DebugOffsets` at offset 0, so no such prefix is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CookieVariant {
+    Standard,
+    Patched312Fork,
+}
+
 /// Try to discover debug offsets from a process.
 /// First tries offset 0 (standard 3.13+), then offset 72 (patched 3.12 fork).
 /// Validates that buffer sizes are sufficient after parsing.
 fn discover_debug_offsets<P: crate::ProcessMemory>(
     process: &P,
     runtime_start_address: RemoteAddress,
-) -> Result<chronon_python_engine::offsets::PyDebugOffsets> {
+) -> Result<(chronon_python_engine::offsets::PyDebugOffsets, CookieVariant)> {
     use chronon_python_engine::offsets::{
         v312::PyDebugOffsets312, validate_buffer_sizes, PyDebugOffsetsHeader,
         PY312_DEBUG_OFFSETS_OFFSET,
@@ -395,7 +410,7 @@ fn discover_debug_offsets<P: crate::ProcessMemory>(
         // Validate buffer sizes fit the actual Python object sizes
         validate_buffer_sizes(&offsets).map_err(|e| Error::InvalidData(e.to_string()))?;
 
-        return Ok(offsets);
+        return Ok((offsets, CookieVariant::Standard));
     }
 
     // Try patched 3.12 fork (debug_offsets at offset 72)
@@ -419,7 +434,71 @@ fn discover_debug_offsets<P: crate::ProcessMemory>(
     // Validate buffer sizes fit the actual Python object sizes
     validate_buffer_sizes(&offsets).map_err(|e| Error::InvalidData(e.to_string()))?;
 
-    Ok(offsets)
+    Ok((offsets, CookieVariant::Patched312Fork))
+}
+
+/// Build an enriched `RuntimeError` for the "we found `_PyRuntime` and a valid
+/// cookie, but `interpreters_head` is null" case. Includes the runtime address
+/// and, for the patched 3.12 fork (where the prefix layout is statically
+/// known), the relevant fields from `PyRuntimePrefix312`: three init flags
+/// (`inner_initialized`, `core_initialized`, `initialized`) plus the
+/// `finalizing` thread-state pointer. All four being zero is the smoking gun
+/// for "libpython is mapped but `Py_Initialize` has not run", which is
+/// otherwise indistinguishable from a chronon bug.
+///
+/// `context_suffix` is appended after the headline so the live-PID and
+/// core-file callers can disambiguate without each duplicating the body.
+fn no_interpreter_state_error<P: crate::ProcessMemory>(
+    process: &P,
+    runtime_start_address: RemoteAddress,
+    cookie_variant: CookieVariant,
+    context_suffix: &str,
+) -> Error {
+    use chronon_python_engine::offsets::{v312::PyRuntimePrefix312, PY312_DEBUG_OFFSETS_OFFSET};
+
+    let addr = runtime_start_address.as_usize();
+    match cookie_variant {
+        CookieVariant::Standard => Error::RuntimeError(format!(
+            "No interpreter state found{context_suffix} at _PyRuntime=0x{addr:x} \
+             (cookie matched at offset 0, standard 3.13+ layout). The runtime is \
+             mapped but `interpreters_head` is null. Most likely `Py_Initialize` \
+             has not run yet in this process, or the interpreter is mid-finalize."
+        )),
+        CookieVariant::Patched312Fork => {
+            match process.read_value::<PyRuntimePrefix312>(runtime_start_address) {
+                Ok(prefix) => {
+                    let all_zero = prefix.inner_initialized == 0
+                        && prefix.core_initialized == 0
+                        && prefix.initialized == 0
+                        && prefix.finalizing == 0;
+                    let suffix = if all_zero {
+                        ". All four fields are zero: libpython is mapped but \
+                         `Py_Initialize` has not run in this process."
+                    } else {
+                        ""
+                    };
+                    Error::RuntimeError(format!(
+                        "No interpreter state found{context_suffix} at \
+                         _PyRuntime=0x{addr:x} (cookie matched at +{}, patched-3.12 \
+                         layout; inner_initialized={}, core_initialized={}, \
+                         initialized={}, finalizing=0x{:x}){suffix}",
+                        PY312_DEBUG_OFFSETS_OFFSET,
+                        prefix.inner_initialized,
+                        prefix.core_initialized,
+                        prefix.initialized,
+                        prefix.finalizing,
+                    ))
+                }
+                Err(prefix_err) => Error::RuntimeError(format!(
+                    "No interpreter state found{context_suffix} at \
+                     _PyRuntime=0x{addr:x} (cookie matched at +{}, patched-3.12 \
+                     layout). Could not read the runtime prefix to report init \
+                     flags: {prefix_err}",
+                    PY312_DEBUG_OFFSETS_OFFSET,
+                )),
+            }
+        }
+    }
 }
 
 impl RemoteUnwinder<Process, NoNativeCapture, Uninitialized, NativeDisabled> {
@@ -464,8 +543,9 @@ impl RemoteUnwinder<Process, NoNativeCapture, Uninitialized, NativeDisabled> {
 
         let process = Process::CoreFile(core);
 
-        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)
-            .context("while discovering Python runtime layout information in the core file")?;
+        let (debug_offsets, cookie_variant) =
+            discover_debug_offsets(&process, runtime_start_address)
+                .context("while discovering Python runtime layout information in the core file")?;
 
         // CPython offset values fit in usize on 64-bit platforms
         let interpreter_addr_raw = process.read_ptr(
@@ -473,8 +553,11 @@ impl RemoteUnwinder<Process, NoNativeCapture, Uninitialized, NativeDisabled> {
         )?;
 
         if interpreter_addr_raw.is_null() {
-            return Err(Error::RuntimeError(
-                "No interpreter state found in core file".to_string(),
+            return Err(no_interpreter_state_error(
+                &process,
+                runtime_start_address,
+                cookie_variant,
+                " in core file",
             ));
         }
 
@@ -542,8 +625,9 @@ impl CoreFileUnwinder {
 
         let process = Process::CoreFile(core);
 
-        let debug_offsets = discover_debug_offsets(&process, runtime_start_address)
-            .context("while discovering Python runtime layout information in the core file")?;
+        let (debug_offsets, cookie_variant) =
+            discover_debug_offsets(&process, runtime_start_address)
+                .context("while discovering Python runtime layout information in the core file")?;
 
         // CPython offset values fit in usize on 64-bit platforms
         let interpreter_addr_raw = process.read_ptr(
@@ -551,8 +635,11 @@ impl CoreFileUnwinder {
         )?;
 
         if interpreter_addr_raw.is_null() {
-            return Err(Error::RuntimeError(
-                "No interpreter state found in core file".to_string(),
+            return Err(no_interpreter_state_error(
+                &process,
+                runtime_start_address,
+                cookie_variant,
+                " in core file",
             ));
         }
 
