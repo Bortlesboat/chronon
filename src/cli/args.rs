@@ -113,10 +113,14 @@ pub(crate) struct RunArgs {
     #[arg(short = 'p', long)]
     pub(crate) pid: Option<i32>,
 
-    /// Command to run (any executable, passed through as-is)
+    /// Command to run (any executable, passed through as-is).
+    ///
+    /// Use `--` to separate Chronon flags from the target's flags, e.g.
+    /// `chronon run --native -- python -c "..."`. Without `--`, any token
+    /// starting with `-` is parsed as a Chronon flag and unknown flags are
+    /// rejected instead of being silently treated as the command.
     #[arg(
         trailing_var_arg = true,
-        allow_hyphen_values = true,
         value_hint = ValueHint::CommandWithArguments
     )]
     pub(crate) command: Vec<String>,

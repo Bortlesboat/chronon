@@ -346,6 +346,81 @@ mod tests {
     }
 
     #[test]
+    fn run_cli_rejects_unknown_flag_before_command_separator() {
+        // Regression: `allow_hyphen_values = true` used to slurp unknown flags
+        // into the command vector, so `chronon run --bogus -- python` would try
+        // to exec `--bogus` instead of erroring.
+        let err = match Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--bogus",
+            "--native",
+            "--",
+            "python",
+            "-c",
+            "import sys; sys.exit(42)",
+        ]) {
+            Ok(_) => panic!("run CLI should reject unknown flags appearing before `--`"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+        assert!(err.to_string().contains("--bogus"));
+    }
+
+    #[test]
+    fn run_cli_passes_command_flags_after_separator() {
+        // With `--`, every following token (including ones that look like
+        // flags) must reach the spawned command verbatim.
+        let cli = Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--native",
+            "--",
+            "python",
+            "-c",
+            "import sys; sys.exit(42)",
+        ])
+        .expect("run CLI should pass everything after `--` through to the command");
+
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        let (_, command, _) = args.into_parts();
+        assert_eq!(
+            command,
+            vec![
+                "python".to_string(),
+                "-c".to_string(),
+                "import sys; sys.exit(42)".to_string(),
+            ],
+        );
+    }
+
+    #[test]
+    fn run_cli_collects_hyphen_args_after_first_positional() {
+        // No explicit `--`: once a non-flag positional starts the trailing
+        // var-arg, subsequent hyphen tokens belong to the command.
+        let cli = Cli::try_parse_from([
+            "chronon", "run", "python", "-c", "import sys; sys.exit(42)",
+        ])
+        .expect("run CLI should treat hyphen args after the first positional as command");
+
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        let (_, command, _) = args.into_parts();
+        assert_eq!(
+            command,
+            vec![
+                "python".to_string(),
+                "-c".to_string(),
+                "import sys; sys.exit(42)".to_string(),
+            ],
+        );
+    }
+
+    #[test]
     fn run_cli_accepts_poll_startup_method() {
         let cli =
             Cli::try_parse_from(["chronon", "run", "--startup-method", "poll", "--", "python"])
