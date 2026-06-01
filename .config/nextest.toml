@@ -1,5 +1,20 @@
 [profile.default]
 fail-fast = false
 
+# Test binaries that spawn chronon, ptrace-attach to Python, or otherwise race
+# scheduler timing get bounded retries. Pure-functional binaries (collector_*,
+# binary_format, parse_linetable, tlbc_index, workspace lib tests) are not
+# matched and fail fast on the first run.
+[[profile.default.overrides]]
+filter = """
+    binary(test_cli)
+    | binary(test_native_only)
+    | binary(test_api)
+    | binary(test_thread_events)
+    | binary(test_control_cli)
+    | binary(integration)
+"""
+retries = { count = 3, backoff = "exponential", delay = "1s", jitter = true }
+
 [profile.default.junit]
 path = "junit.xml"

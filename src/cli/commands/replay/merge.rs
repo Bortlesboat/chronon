@@ -25,10 +25,9 @@ use super::discovery::discover_merge_sources;
 use super::single::finish_replay_output;
 use super::types::{
     new_replay_progress_bar, replay_effective_pid, statusflags_to_threadstatus,
-    CachedReplayFrameData, CachedReplayFrameList, FrameTable, IdentityGroup,
-    MergeReplayOptions, OutputPid, OwnedRepeatRecord, OwnedReplayRecord, OwnedSampleRecord,
-    ReplayFrame, ReplayNativeFrame, ReplayProgress, SharedFrames,
-    REPLAY_PREPARED_BATCH_LIMIT,
+    CachedReplayFrameData, CachedReplayFrameList, FrameTable, IdentityGroup, MergeReplayOptions,
+    OutputPid, OwnedRepeatRecord, OwnedReplayRecord, OwnedSampleRecord, ReplayFrame,
+    ReplayNativeFrame, ReplayProgress, SharedFrames, REPLAY_PREPARED_BATCH_LIMIT,
 };
 
 pub(super) struct MergeSource {

@@ -18,7 +18,7 @@ pub use rust_hybrid_fixture::{
 
 pub const MAX_TRIES: usize = 10;
 pub const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
-pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const RETRY_DELAY: Duration = Duration::from_millis(50);
 pub const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(1);

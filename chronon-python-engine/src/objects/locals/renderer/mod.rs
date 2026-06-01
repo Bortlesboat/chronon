@@ -10,12 +10,12 @@ mod set;
 mod tuple;
 
 use crate::buffer::{get_member_u64, get_member_usize};
-use crate::objects::locals::utils::{escape_and_quote_string, format_bytes};
-use crate::objects::reading::{read_py_bytes, read_py_long, read_py_str};
 use crate::objects::graph::{
     ChildCursor, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind, NodeSummary,
     TraversalQuota, TraversalQuotaState,
 };
+use crate::objects::locals::utils::{escape_and_quote_string, format_bytes};
+use crate::objects::reading::{read_py_bytes, read_py_long, read_py_str};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 

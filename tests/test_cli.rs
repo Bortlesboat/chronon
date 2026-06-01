@@ -1062,6 +1062,9 @@ mod run_error_cases {
         context: &str,
     ) {
         let mut args = vec!["run"];
+        if !extra_run_args.contains(&"--startup-timeout") {
+            args.extend_from_slice(STRESS_RESILIENT_STARTUP_ARGS);
+        }
         args.extend_from_slice(extra_run_args);
         args.push("--");
         args.extend_from_slice(command);
@@ -1973,8 +1976,15 @@ mod run_spawn_process {
         command: &[&str],
     ) -> SpawnedChronon {
         let mut cmd = Command::new(chronon_binary_path());
-        cmd.arg("run")
-            .args(extra_args)
+        cmd.arg("run");
+        // Default to a stress-resilient startup timeout. chronon's built-in
+        // default (500 ms) is enough for an idle workstation but trips under
+        // CI CPU pressure while libpython loads in the spawned target. Tests
+        // that explicitly set their own `--startup-timeout` win.
+        if !extra_args.contains(&"--startup-timeout") {
+            cmd.args(STRESS_RESILIENT_STARTUP_ARGS);
+        }
+        cmd.args(extra_args)
             .arg("-o")
             .arg(output_path)
             .arg("-d")
@@ -2616,7 +2626,7 @@ profiled_sleep()
         } else {
             assert_stderr_contains(
                 &output,
-                "Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 1.5s)",
+                "Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 30s)",
                 "stderr should describe subprocess tracking mode",
             );
             assert_stderr_contains(

@@ -363,7 +363,10 @@ enum CookieVariant {
 fn discover_debug_offsets<P: crate::ProcessMemory>(
     process: &P,
     runtime_start_address: RemoteAddress,
-) -> Result<(chronon_python_engine::offsets::PyDebugOffsets, CookieVariant)> {
+) -> Result<(
+    chronon_python_engine::offsets::PyDebugOffsets,
+    CookieVariant,
+)> {
     use chronon_python_engine::offsets::{
         v312::PyDebugOffsets312, validate_buffer_sizes, PyDebugOffsetsHeader,
         PY312_DEBUG_OFFSETS_OFFSET,

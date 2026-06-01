@@ -90,6 +90,40 @@ pub fn wait_for_path(path: &std::path::Path, timeout: Duration, context: &str) {
     }
 }
 
+/// Connect to a Unix domain socket at `path`, retrying past `ECONNREFUSED`
+/// and `ENOENT` until `timeout`. Covers the window between `bind()` creating
+/// the socket file and chronon's main loop calling `listen()`, which
+/// `wait_for_path` alone misses under load. Genuine startup failures still
+/// surface at timeout.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn connect_unix_with_retry(
+    path: &std::path::Path,
+    timeout: Duration,
+    context: &str,
+) -> std::os::unix::net::UnixStream {
+    let start = std::time::Instant::now();
+    loop {
+        if path.exists() {
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(stream) => return stream,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) => {}
+                Err(err) => panic!("{context}: failed to connect to {}: {err}", path.display()),
+            }
+        }
+        assert!(
+            start.elapsed() < timeout,
+            "{context}: timed out waiting for Unix socket at {} to accept connections",
+            path.display()
+        );
+        std::thread::sleep(CONTROL_POLL_INTERVAL);
+    }
+}
+
 pub fn python_path() -> String {
     std::env::var("CHRONON_TEST_PYTHON").expect(
         "CHRONON_TEST_PYTHON environment variable must be set to Python 3.12+ interpreter path",

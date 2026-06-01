@@ -401,10 +401,9 @@ mod tests {
     fn run_cli_collects_hyphen_args_after_first_positional() {
         // No explicit `--`: once a non-flag positional starts the trailing
         // var-arg, subsequent hyphen tokens belong to the command.
-        let cli = Cli::try_parse_from([
-            "chronon", "run", "python", "-c", "import sys; sys.exit(42)",
-        ])
-        .expect("run CLI should treat hyphen args after the first positional as command");
+        let cli =
+            Cli::try_parse_from(["chronon", "run", "python", "-c", "import sys; sys.exit(42)"])
+                .expect("run CLI should treat hyphen args after the first positional as command");
 
         let Commands::Run(args) = cli.command else {
             panic!("expected run command");

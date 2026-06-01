@@ -46,7 +46,6 @@ pub fn write_native_frame_collapsed(
     buf.push(']');
 }
 
-
 /// Extract basename from a path (everything after the last '/').
 ///
 /// Uses memchr for fast byte scanning.

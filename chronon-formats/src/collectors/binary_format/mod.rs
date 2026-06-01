@@ -11,9 +11,7 @@ pub mod varint;
 pub mod writer;
 
 pub use error::{Error, Result};
-pub use header::{
-    Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, MAGIC, VERSION,
-};
+pub use header::{Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, MAGIC, VERSION};
 pub use reader::{LendingIterator, ProfileReader, ReaderStats, ReplayCursor, SampleCursor};
 pub use types::{
     FrameKind, ProfileFrame, ProfileFramePosition, ProfileFramePosition as FramePosition,

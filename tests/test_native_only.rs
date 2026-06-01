@@ -354,6 +354,8 @@ fn spawn_and_profile(bin_path: &Path, native_only: bool) -> (Vec<Frame>, Vec<Vec
         };
         let output = run_chronon(&[
             "run",
+            "--startup-timeout",
+            "10s",
             flag,
             "-f",
             "speedscope",

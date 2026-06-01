@@ -3,7 +3,6 @@
 mod common;
 
 use std::io::{BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -16,8 +15,8 @@ use chronon_formats::collectors::binary_format::{MAGIC, VERSION};
 use chronon_formats::output::snapshot_filename;
 
 use common::{
-    chronon_binary_path, read_line_with_timeout, setup_python_with_socket, ChildWaitTimeout,
-    CONTROL_POLL_INTERVAL, CONTROL_WAIT_TIMEOUT,
+    chronon_binary_path, connect_unix_with_retry, read_line_with_timeout, setup_python_with_socket,
+    ChildWaitTimeout, CONTROL_POLL_INTERVAL, CONTROL_WAIT_TIMEOUT,
 };
 
 fn spawn_chronon_with_control(
@@ -121,9 +120,7 @@ fn test_control_disable_still_exits_when_target_dies() {
         },
     );
 
-    common::wait_for_path(&control, CONTROL_WAIT_TIMEOUT, "control path");
-
-    let mut stream = UnixStream::connect(&control).expect("connect unix control");
+    let mut stream = connect_unix_with_retry(&control, CONTROL_WAIT_TIMEOUT, "control path");
     stream
         .set_read_timeout(Some(CONTROL_POLL_INTERVAL))
         .expect("set read timeout");
@@ -270,9 +267,7 @@ fn run_snapshot_test(format: &str, output_filename: &str) {
         },
     );
 
-    common::wait_for_path(&control, CONTROL_WAIT_TIMEOUT, "control path");
-
-    let mut stream = UnixStream::connect(&control).expect("connect unix control");
+    let mut stream = connect_unix_with_retry(&control, CONTROL_WAIT_TIMEOUT, "control path");
     stream
         .set_read_timeout(Some(CONTROL_POLL_INTERVAL))
         .expect("set read timeout");

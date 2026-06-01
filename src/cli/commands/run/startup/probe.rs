@@ -45,11 +45,14 @@ const CHILD_PROBE_INTERVAL: Duration = Duration::from_millis(10);
 /// after the earliest `execve` sees just one Python child even though more
 /// are about to appear; committing on that probe attaches to one of N
 /// siblings and the multi-fork rejection at
-/// [`super::error::multiple_python_children_error`] never fires. Requiring
-/// the set to repeat across `STABILITY_PROBES * CHILD_PROBE_INTERVAL`
-/// (~30 ms) gives late siblings time to show up, at the cost of an extra
-/// probe of startup latency on the legitimate single-Python-child path.
-const PYTHON_CHILDREN_STABILITY_PROBES: usize = 3;
+/// [`super::error::multiple_python_children_error`] never fires.
+///
+/// Requiring the set to repeat across `STABILITY_PROBES * CHILD_PROBE_INTERVAL`
+/// (~200 ms) gives late siblings time to show up even on loaded CI hosts
+/// where the wrapper's `fork` syscalls get spread across multiple scheduling
+/// slots. Costs ~190 ms of one-time startup latency on the legitimate
+/// single-Python-child wrapper path.
+const PYTHON_CHILDREN_STABILITY_PROBES: usize = 20;
 
 #[derive(Debug)]
 struct StartupDebugProgress {
