@@ -1,4 +1,4 @@
-use super::model::{NodeId, NodeSummary, PlannedEdge, PlannedGraph, PlannedNode};
+use super::model::{NodeId, NodeKind, NodeSummary, PlannedEdge, PlannedGraph, PlannedNode};
 use super::quota::{TraversalQuota, TraversalQuotaState};
 use super::traits::GraphAdapter;
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
@@ -104,13 +104,14 @@ impl GraphPlanner {
             return Ok(());
         }
 
-        let summary = graph
+        let summary = &graph
             .nodes
             .get(&parent_id)
-            .map(|n| n.summary.clone())
-            .expect("parent exists when selected from frontier");
+            .expect("parent exists when selected from frontier")
+            .summary;
+        let max_children = self.max_children_for_summary(summary);
 
-        let Some(mut cursor) = adapter.open_children(handle, parent_id.as_remote(), &summary)?
+        let Some(mut cursor) = adapter.open_children(handle, parent_id.as_remote(), summary)?
         else {
             self.mark_expanded(graph, parent_id);
             return Ok(());
@@ -118,12 +119,15 @@ impl GraphPlanner {
 
         let mut emitted_from_parent = 0usize;
         loop {
-            if emitted_from_parent >= self.quota.max_children_per_container {
+            if emitted_from_parent >= max_children {
                 self.mark_truncated(graph, parent_id);
                 break;
             }
 
             let Some(cursor_item) = cursor.next(handle)? else {
+                if cursor.is_incomplete() {
+                    self.mark_truncated(graph, parent_id);
+                }
                 break;
             };
 
@@ -281,6 +285,13 @@ impl GraphPlanner {
 
         best_idx
     }
+
+    fn max_children_for_summary(&self, summary: &NodeSummary) -> usize {
+        match summary.kind {
+            NodeKind::Generic => self.quota.max_children_per_object,
+            _ => self.quota.max_children_per_container,
+        }
+    }
 }
 
 fn salience_score(summary: &NodeSummary, depth: usize) -> i32 {
@@ -302,4 +313,124 @@ fn salience_score(summary: &NodeSummary, depth: usize) -> i32 {
     }
 
     score - depth as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::graph::model::{ContainerStyle, NodeKind, PlannedNode};
+    use crate::objects::graph::traits::{ChildCursor, CursorItem};
+    use chronon_process::{MockProcess, ProcessMemory};
+    use std::borrow::Cow;
+
+    const ROOT_ADDR: usize = 1;
+
+    struct EmptyCursor(bool);
+
+    impl<P: ProcessMemory> ChildCursor<P> for EmptyCursor {
+        fn next(&mut self, _handle: &P) -> chronon_process::Result<Option<CursorItem>> {
+            Ok(None)
+        }
+
+        fn is_incomplete(&self) -> bool {
+            self.0
+        }
+    }
+
+    struct StubAdapter(bool);
+
+    impl<P: ProcessMemory> GraphAdapter<P> for StubAdapter {
+        fn summarize(
+            &self,
+            _handle: &P,
+            addr: RemoteAddress,
+        ) -> chronon_process::Result<NodeSummary> {
+            Ok(if addr.as_usize() == ROOT_ADDR {
+                NodeSummary {
+                    kind: NodeKind::Generic,
+                    type_name: "Object".to_string(),
+                    child_count_hint: Some(1),
+                    container_style: Some(ContainerStyle {
+                        open: "<",
+                        close: ">",
+                        empty: Cow::Borrowed("Object<>"),
+                        prefix: Cow::Borrowed("Object"),
+                        suffix: "",
+                        kv_separator: "=",
+                        trailing_comma_singleton: false,
+                    }),
+                }
+            } else {
+                NodeSummary {
+                    kind: NodeKind::Int,
+                    type_name: String::new(),
+                    child_count_hint: None,
+                    container_style: None,
+                }
+            })
+        }
+
+        fn open_children(
+            &self,
+            _handle: &P,
+            addr: RemoteAddress,
+            _summary: &NodeSummary,
+        ) -> chronon_process::Result<Option<Box<dyn ChildCursor<P>>>> {
+            Ok((addr.as_usize() == ROOT_ADDR)
+                .then(|| Box::new(EmptyCursor(self.0)) as Box<dyn ChildCursor<P>>))
+        }
+
+        fn render_scalar(
+            &self,
+            _handle: &P,
+            _addr: RemoteAddress,
+            _summary: &NodeSummary,
+            _max_chars: usize,
+        ) -> chronon_process::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    fn plan_with_incomplete_cursor(incomplete: bool) -> PlannedGraph {
+        let handle = MockProcess::new(0);
+        let adapter = StubAdapter(incomplete);
+        let quota = TraversalQuota::from_render_limits(16, 16, 3, 256);
+        let mut planner = GraphPlanner::with_state(quota, TraversalQuotaState::new());
+        planner
+            .plan(&handle, &adapter, RemoteAddress::new(ROOT_ADDR))
+            .expect("planner should succeed")
+    }
+
+    fn root_node(graph: &PlannedGraph) -> &PlannedNode {
+        graph
+            .nodes
+            .get(&NodeId(ROOT_ADDR))
+            .expect("root node should exist")
+    }
+
+    #[test]
+    fn incomplete_empty_cursor_marks_parent_truncated() {
+        // GIVEN
+        let incomplete = true;
+
+        // WHEN
+        let graph = plan_with_incomplete_cursor(incomplete);
+
+        // THEN
+        assert!(root_node(&graph).truncated);
+        assert!(root_node(&graph).expanded);
+    }
+
+    #[test]
+    fn clean_empty_cursor_does_not_mark_parent_truncated() {
+        // GIVEN
+        let incomplete = false;
+
+        // WHEN
+        let graph = plan_with_incomplete_cursor(incomplete);
+
+        // THEN
+        assert!(!root_node(&graph).truncated);
+        assert!(root_node(&graph).expanded);
+    }
 }

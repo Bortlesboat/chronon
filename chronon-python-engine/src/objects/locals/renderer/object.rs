@@ -1,7 +1,8 @@
 use super::{
     dict::{read_dict_keys_nentries_hint, read_dict_nentries_hint, DictCursor},
-    object_slots::{read_slot_attrs, SlotAttr},
+    object_slots::{read_slot_attrs_with_limit, SlotAttr, SlotAttrRead},
     type_object::{read_type_name, TypeInfo},
+    LocalRenderMode,
 };
 use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
 use crate::objects::locals::layout::{
@@ -18,6 +19,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 const MAX_ATTR_NAME_CHARS: isize = 128;
+const DUNDER_MARKER: &str = "__";
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 const DICT_VALUES_U8_FIELD_WIDTH: usize = std::mem::size_of::<u8>();
 // CPython 3.13 moved split instance values out of the managed-dict slot and
@@ -106,7 +108,8 @@ pub(super) fn read_attr_count_hint<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
-    slot_attrs_cache: &RefCell<HashMap<RemoteAddress, Vec<SlotAttr>>>,
+    slot_attrs_cache: &RefCell<HashMap<RemoteAddress, SlotAttrRead>>,
+    limits: ObjectAttrLimits,
 ) -> chronon_process::Result<Option<usize>> {
     let source = locate_attribute_source(handle, offsets, addr)?;
     let dict_count = match source {
@@ -122,7 +125,9 @@ pub(super) fn read_attr_count_hint<P: ProcessMemory>(
     if dict_count > 0 {
         return Ok(Some(dict_count));
     }
-    let count = cached_slot_attrs(handle, offsets, addr, slot_attrs_cache)?.len();
+    let count = cached_slot_attrs(handle, offsets, addr, slot_attrs_cache, limits)?
+        .attrs
+        .len();
     Ok((count > 0).then_some(count))
 }
 
@@ -132,6 +137,55 @@ pub(super) struct ObjectAttrCursor {
     slots: Vec<SlotAttr>,
     slot_idx: usize,
     seen_labels: HashSet<String>,
+    policy: ObjectAttrPolicy,
+    scanned_attrs: usize,
+    emitted_attrs: usize,
+    incomplete: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ObjectAttrPolicy {
+    hide_dunder_attrs: bool,
+    max_visible_attrs: Option<usize>,
+    max_scanned_attrs: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ObjectAttrLimits {
+    visible: usize,
+    candidates: usize,
+}
+
+impl ObjectAttrLimits {
+    pub(super) fn new(max_visible_attrs: usize, max_scanned_attrs: usize) -> Self {
+        Self {
+            visible: max_visible_attrs,
+            candidates: max_scanned_attrs.max(max_visible_attrs),
+        }
+    }
+}
+
+enum AttrItem {
+    Emit(CursorItem),
+    Skip,
+    Stop,
+}
+
+impl ObjectAttrPolicy {
+    fn for_render_mode(render_mode: LocalRenderMode, limits: ObjectAttrLimits) -> Self {
+        match render_mode {
+            LocalRenderMode::Normal => Self {
+                hide_dunder_attrs: true,
+                max_visible_attrs: Some(limits.visible),
+                max_scanned_attrs: limits.candidates,
+            },
+            LocalRenderMode::Verbose => Self {
+                hide_dunder_attrs: false,
+                max_visible_attrs: None,
+                max_scanned_attrs: limits.candidates,
+            },
+        }
+    }
 }
 
 impl ObjectAttrCursor {
@@ -139,14 +193,16 @@ impl ObjectAttrCursor {
         handle: &P,
         offsets: &PyDebugOffsets,
         addr: RemoteAddress,
-        slot_attrs_cache: &RefCell<HashMap<RemoteAddress, Vec<SlotAttr>>>,
+        slot_attrs_cache: &RefCell<HashMap<RemoteAddress, SlotAttrRead>>,
+        render_mode: LocalRenderMode,
+        limits: ObjectAttrLimits,
     ) -> chronon_process::Result<Option<Self>> {
         let source = locate_attribute_source(handle, offsets, addr)?;
-        let slots = cached_slot_attrs(handle, offsets, addr, slot_attrs_cache)?;
+        let slot_read = cached_slot_attrs(handle, offsets, addr, slot_attrs_cache, limits)?;
 
-        if source.is_none() && slots.is_empty() {
+        if source.is_none() && slot_read.attrs.is_empty() && !slot_read.incomplete {
             return Ok(None);
-        };
+        }
 
         let dict = match source {
             Some(AttributeSource::Dict(dict_addr)) => {
@@ -167,9 +223,13 @@ impl ObjectAttrCursor {
         Ok(Some(Self {
             offsets: *offsets,
             dict,
-            slots,
+            slots: slot_read.attrs,
             slot_idx: 0,
             seen_labels: HashSet::new(),
+            policy: ObjectAttrPolicy::for_render_mode(render_mode, limits),
+            scanned_attrs: 0,
+            emitted_attrs: 0,
+            incomplete: slot_read.incomplete,
         }))
     }
 }
@@ -178,13 +238,14 @@ fn cached_slot_attrs<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
-    slot_attrs_cache: &RefCell<HashMap<RemoteAddress, Vec<SlotAttr>>>,
-) -> chronon_process::Result<Vec<SlotAttr>> {
+    slot_attrs_cache: &RefCell<HashMap<RemoteAddress, SlotAttrRead>>,
+    limits: ObjectAttrLimits,
+) -> chronon_process::Result<SlotAttrRead> {
     if let Some(attrs) = slot_attrs_cache.borrow().get(&addr).cloned() {
         return Ok(attrs);
     }
 
-    let attrs = read_slot_attrs(handle, offsets, addr)?;
+    let attrs = read_slot_attrs_with_limit(handle, offsets, addr, limits.candidates)?;
     slot_attrs_cache.borrow_mut().insert(addr, attrs.clone());
     Ok(attrs)
 }
@@ -192,32 +253,91 @@ fn cached_slot_attrs<P: ProcessMemory>(
 impl<P: ProcessMemory> ChildCursor<P> for ObjectAttrCursor {
     fn next(&mut self, handle: &P) -> chronon_process::Result<Option<CursorItem>> {
         while let Some(slot) = self.slots.get(self.slot_idx) {
+            let name = slot.name.clone();
+            let value_addr = slot.value_addr;
             self.slot_idx += 1;
-            let label = format_attr_name(slot.name.clone());
-            if !self.seen_labels.insert(label.clone()) {
-                continue;
+            if !self.take_attr_scan_budget() {
+                return Ok(None);
             }
-            return Ok(Some(CursorItem::labeled(label, slot.value_addr)));
+            match self.maybe_emit_attr(name, value_addr) {
+                AttrItem::Emit(item) => return Ok(Some(item)),
+                AttrItem::Skip => {}
+                AttrItem::Stop => return Ok(None),
+            }
         }
 
-        if let Some(dict) = self.dict.as_mut() {
-            while let Some(item) = dict.next(handle)? {
-                let Some(value_addr) = item.second else {
-                    continue;
-                };
-                let Ok(name) = read_py_str(handle, &self.offsets, item.first, MAX_ATTR_NAME_CHARS)
-                else {
-                    continue;
-                };
-                let label = format_attr_name(name);
-                if !self.seen_labels.insert(label.clone()) {
-                    continue;
-                }
-                return Ok(Some(CursorItem::labeled(label, value_addr)));
+        loop {
+            let item = match self.dict.as_mut() {
+                Some(dict) => dict.next(handle)?,
+                None => break,
+            };
+            let Some(item) = item else {
+                self.dict = None;
+                break;
+            };
+            let Some(value_addr) = item.second else {
+                continue;
+            };
+            if !self.take_attr_scan_budget() {
+                return Ok(None);
             }
-            self.dict = None;
+            let Ok(name) = read_py_str(handle, &self.offsets, item.first, MAX_ATTR_NAME_CHARS)
+            else {
+                self.incomplete = true;
+                continue;
+            };
+            match self.maybe_emit_attr(name, value_addr) {
+                AttrItem::Emit(item) => return Ok(Some(item)),
+                AttrItem::Skip => {}
+                AttrItem::Stop => return Ok(None),
+            }
         }
         Ok(None)
+    }
+
+    fn is_incomplete(&self) -> bool {
+        self.incomplete
+    }
+}
+
+impl ObjectAttrCursor {
+    fn take_attr_scan_budget(&mut self) -> bool {
+        if self.scanned_attrs >= self.policy.max_scanned_attrs {
+            self.incomplete = true;
+            return false;
+        }
+        self.scanned_attrs += 1;
+        true
+    }
+
+    fn maybe_emit_attr(&mut self, name: String, value_addr: RemoteAddress) -> AttrItem {
+        let cap_reached = self
+            .policy
+            .max_visible_attrs
+            .is_some_and(|max_visible_attrs| self.emitted_attrs >= max_visible_attrs);
+
+        if self.policy.hide_dunder_attrs && is_dunder_name(&name) {
+            self.incomplete = true;
+            return if cap_reached {
+                AttrItem::Stop
+            } else {
+                AttrItem::Skip
+            };
+        }
+
+        let label = format_attr_name(name);
+        if self.seen_labels.contains(&label) {
+            return AttrItem::Skip;
+        }
+
+        if cap_reached {
+            self.incomplete = true;
+            return AttrItem::Stop;
+        }
+
+        self.seen_labels.insert(label.clone());
+        self.emitted_attrs += 1;
+        AttrItem::Emit(CursorItem::labeled(label, value_addr))
     }
 }
 
@@ -378,4 +498,151 @@ fn is_ascii_identifier(name: &str) -> bool {
         return false;
     }
     bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+fn is_dunder_name(name: &str) -> bool {
+    name.len() > DUNDER_MARKER.len() * 2
+        && name.starts_with(DUNDER_MARKER)
+        && name.ends_with(DUNDER_MARKER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cursor(render_mode: LocalRenderMode, max_visible_attrs: usize) -> ObjectAttrCursor {
+        ObjectAttrCursor {
+            offsets: PyDebugOffsets::default(),
+            dict: None,
+            slots: Vec::new(),
+            slot_idx: 0,
+            seen_labels: HashSet::new(),
+            policy: ObjectAttrPolicy::for_render_mode(
+                render_mode,
+                ObjectAttrLimits::new(max_visible_attrs, max_visible_attrs * 2),
+            ),
+            scanned_attrs: 0,
+            emitted_attrs: 0,
+            incomplete: false,
+        }
+    }
+
+    fn value_addr(id: usize) -> RemoteAddress {
+        RemoteAddress::new(id)
+    }
+
+    fn emitted_label(item: AttrItem) -> Option<String> {
+        match item {
+            AttrItem::Emit(item) => item.label,
+            AttrItem::Skip | AttrItem::Stop => None,
+        }
+    }
+
+    #[test]
+    fn dunder_detection_requires_both_markers_and_a_name() {
+        // GIVEN
+        let names = [
+            ("__module__", true),
+            ("__x__", true),
+            ("____", false),
+            ("__x", false),
+            ("x__", false),
+        ];
+
+        // WHEN / THEN
+        for (name, expected) in names {
+            assert_eq!(is_dunder_name(name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn normal_mode_hides_dunders_and_marks_incomplete() {
+        // GIVEN
+        let mut cursor = test_cursor(LocalRenderMode::Normal, 2);
+
+        // WHEN
+        assert!(cursor.take_attr_scan_budget());
+        let item = cursor.maybe_emit_attr("__module__".to_string(), value_addr(1));
+
+        // THEN
+        assert!(matches!(item, AttrItem::Skip));
+        assert!(cursor.incomplete);
+        assert_eq!(cursor.emitted_attrs, 0);
+    }
+
+    #[test]
+    fn normal_mode_caps_visible_attrs() {
+        // GIVEN
+        let mut cursor = test_cursor(LocalRenderMode::Normal, 1);
+
+        // WHEN
+        let first = cursor.maybe_emit_attr("first".to_string(), value_addr(1));
+        let second = cursor.maybe_emit_attr("second".to_string(), value_addr(2));
+
+        // THEN
+        assert_eq!(emitted_label(first).as_deref(), Some("first"));
+        assert!(matches!(second, AttrItem::Stop));
+        assert!(cursor.incomplete);
+    }
+
+    #[test]
+    fn duplicate_attrs_do_not_consume_visible_cap() {
+        // GIVEN
+        let mut cursor = test_cursor(LocalRenderMode::Normal, 2);
+
+        // WHEN
+        let first = cursor.maybe_emit_attr("first".to_string(), value_addr(1));
+        let duplicate = cursor.maybe_emit_attr("first".to_string(), value_addr(2));
+        let second = cursor.maybe_emit_attr("second".to_string(), value_addr(3));
+
+        // THEN
+        assert!(matches!(first, AttrItem::Emit(_)));
+        assert!(matches!(duplicate, AttrItem::Skip));
+        assert_eq!(emitted_label(second).as_deref(), Some("second"));
+        assert!(!cursor.incomplete);
+    }
+
+    #[test]
+    fn scan_budget_counts_hidden_attrs() {
+        // GIVEN
+        let mut cursor = test_cursor(LocalRenderMode::Normal, 2);
+        cursor.policy.max_scanned_attrs = 1;
+
+        // WHEN
+        assert!(cursor.take_attr_scan_budget());
+        let item = cursor.maybe_emit_attr("__module__".to_string(), value_addr(1));
+
+        // THEN
+        assert!(matches!(item, AttrItem::Skip));
+        assert!(!cursor.take_attr_scan_budget());
+        assert!(cursor.incomplete);
+    }
+
+    #[test]
+    fn normal_policy_never_scans_fewer_attrs_than_visible_cap() {
+        // GIVEN
+        let limits = ObjectAttrLimits::new(3, 1);
+
+        // WHEN
+        let policy = ObjectAttrPolicy::for_render_mode(LocalRenderMode::Normal, limits);
+
+        // THEN
+        assert_eq!(policy.max_visible_attrs, Some(3));
+        assert_eq!(policy.max_scanned_attrs, 3);
+    }
+
+    #[test]
+    fn verbose_mode_emits_dunders_and_ignores_visible_cap() {
+        // GIVEN
+        let mut cursor = test_cursor(LocalRenderMode::Verbose, 1);
+
+        // WHEN
+        let dunder = cursor.maybe_emit_attr("__module__".to_string(), value_addr(1));
+        let plain = cursor.maybe_emit_attr("second".to_string(), value_addr(2));
+
+        // THEN
+        assert_eq!(emitted_label(dunder).as_deref(), Some("__module__"));
+        assert_eq!(emitted_label(plain).as_deref(), Some("second"));
+        assert!(!cursor.incomplete);
+    }
 }

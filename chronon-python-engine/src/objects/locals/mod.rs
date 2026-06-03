@@ -9,7 +9,9 @@ use crate::offsets::{PyDebugOffsets, PY_TAG_BITS};
 use crate::{CodeObjectAddr, FrameAddr};
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 
-pub use renderer::LocalBinding;
+#[doc(hidden)]
+pub use renderer::DEFAULT_MAX_OBJECT_ATTRS;
+pub use renderer::{LocalBinding, LocalRenderMode};
 use renderer::{RenderLimits, Renderer};
 
 const MAX_LOCALS: usize = 1024;
@@ -24,6 +26,23 @@ pub fn read_frame_locals<P: ProcessMemory>(
     frame_addr: FrameAddr,
     code_addr: CodeObjectAddr,
 ) -> Result<Vec<LocalBinding>> {
+    read_frame_locals_with_mode(
+        handle,
+        debug_offsets,
+        frame_addr,
+        code_addr,
+        LocalRenderMode::default(),
+    )
+}
+
+/// Read local variables for a frame with explicit local-value rendering mode.
+pub fn read_frame_locals_with_mode<P: ProcessMemory>(
+    handle: &P,
+    debug_offsets: &PyDebugOffsets,
+    frame_addr: FrameAddr,
+    code_addr: CodeObjectAddr,
+    render_mode: LocalRenderMode,
+) -> Result<Vec<LocalBinding>> {
     let code = RemoteCodeObject::read(handle, code_addr, debug_offsets)?;
     let argcount = code.argcount().max(0) as usize;
     let names = read_localsplus_names(handle, debug_offsets, code.localsplusnames(), MAX_LOCALS)?;
@@ -37,7 +56,7 @@ pub fn read_frame_locals<P: ProcessMemory>(
 
     let limits = RenderLimits::default();
 
-    let mut renderer = Renderer::new(handle, debug_offsets, limits);
+    let mut renderer = Renderer::new(handle, debug_offsets, limits, render_mode);
     for (idx, (name, addr)) in names.into_iter().zip(slots).enumerate() {
         if addr.is_null() {
             continue;

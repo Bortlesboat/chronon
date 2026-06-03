@@ -27,6 +27,12 @@ pub(super) struct SlotAttr {
     pub value_addr: RemoteAddress,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct SlotAttrRead {
+    pub attrs: Vec<SlotAttr>,
+    pub incomplete: bool,
+}
+
 #[derive(Default)]
 struct DescriptorTypeCache {
     type_addr: HashMap<RemoteAddress, Option<RemoteAddress>>,
@@ -39,31 +45,38 @@ struct DescriptorTypeInfo {
     is_member_descriptor: Option<bool>,
 }
 
-pub(super) fn read_slot_attrs<P: ProcessMemory>(
+pub(super) fn read_slot_attrs_with_limit<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
-) -> chronon_process::Result<Vec<SlotAttr>> {
+    max_descriptor_candidates: usize,
+) -> chronon_process::Result<SlotAttrRead> {
     let mut attrs = Vec::new();
-    scan_slot_descriptors(
+    let max_slot_attrs = MAX_SLOT_ATTRS.min(max_descriptor_candidates);
+    let incomplete = scan_slot_descriptors(
         handle,
         offsets,
         obj_addr,
         None,
+        Some(max_descriptor_candidates),
         |name, descr_addr, cache| {
             if let Some(attr) =
                 read_slot_attr_from_descriptor(handle, offsets, obj_addr, name, descr_addr, cache)?
             {
                 attrs.push(attr);
             }
-            Ok(if attrs.len() >= MAX_SLOT_ATTRS {
+            Ok(if attrs.len() >= max_slot_attrs {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
             })
         },
     )?;
-    Ok(attrs)
+    let reached_attr_limit = attrs.len() >= max_slot_attrs;
+    Ok(SlotAttrRead {
+        attrs,
+        incomplete: incomplete || reached_attr_limit,
+    })
 }
 
 pub(super) fn read_slot_values_by_names<P: ProcessMemory>(
@@ -79,6 +92,7 @@ pub(super) fn read_slot_values_by_names<P: ProcessMemory>(
         offsets,
         obj_addr,
         Some(target_names),
+        None,
         |name, descr_addr, cache| {
             let Some(idx) = target_names.iter().position(|target| *target == name) else {
                 return Ok(ControlFlow::Continue(()));
@@ -164,18 +178,20 @@ fn scan_slot_descriptors<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
     name_filter: Option<&[&str]>,
+    max_descriptor_candidates: Option<usize>,
     mut visit: impl FnMut(
         String,
         RemoteAddress,
         &mut DescriptorTypeCache,
     ) -> chronon_process::Result<ControlFlow<()>>,
-) -> chronon_process::Result<()> {
+) -> chronon_process::Result<bool> {
     let Some(type_info) = read_heap_type_info(handle, offsets, obj_addr)? else {
-        return Ok(());
+        return Ok(false);
     };
 
     let mut descriptor_cache = DescriptorTypeCache::default();
     let mut seen_data_descriptor_names = HashSet::new();
+    let mut scanned_candidates = 0usize;
     for class_addr in read_type_mro(handle, offsets, type_info.addr)? {
         let dict_addr = read_type_dict(handle, offsets, class_addr)?;
         if dict_addr.is_null() {
@@ -188,6 +204,12 @@ fn scan_slot_descriptors<P: ProcessMemory>(
         let mut scanned = 0usize;
         while scanned < MAX_CLASS_DICT_SCAN {
             scanned += 1;
+            if max_descriptor_candidates
+                .is_some_and(|max_candidates| scanned_candidates >= max_candidates)
+            {
+                return Ok(true);
+            }
+            scanned_candidates += 1;
             let Some(item) = cursor.next(handle)? else {
                 break;
             };
@@ -207,11 +229,14 @@ fn scan_slot_descriptors<P: ProcessMemory>(
                 continue;
             }
             if visit(name, descr_addr, &mut descriptor_cache)?.is_break() {
-                return Ok(());
+                return Ok(false);
             }
         }
+        if scanned >= MAX_CLASS_DICT_SCAN {
+            return Ok(true);
+        }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn is_member_descriptor<P: ProcessMemory>(

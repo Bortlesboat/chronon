@@ -41,10 +41,27 @@ pub struct LocalBinding {
     pub is_argument: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LocalRenderMode {
+    #[default]
+    Normal,
+    Verbose,
+}
+
+/// Default number of object attributes shown by normal local rendering before
+/// the object is elided with `...`.
+pub const DEFAULT_MAX_OBJECT_ATTRS: usize = 10;
+const OBJECT_ATTR_SCAN_BUDGET_MULTIPLIER: usize = 4;
+const DEFAULT_MAX_OBJECT_ATTR_CANDIDATES: usize =
+    DEFAULT_MAX_OBJECT_ATTRS * OBJECT_ATTR_SCAN_BUDGET_MULTIPLIER;
+
 #[derive(Debug, Clone, Copy)]
 pub struct RenderLimits {
     pub max_value_chars: usize,
     pub max_container_items: usize,
+    pub max_object_attrs: usize,
+    pub max_object_attr_candidates: usize,
     pub max_render_depth: usize,
     pub max_type_name: usize,
 }
@@ -54,9 +71,17 @@ impl Default for RenderLimits {
         Self {
             max_value_chars: 256,
             max_container_items: 16,
+            max_object_attrs: DEFAULT_MAX_OBJECT_ATTRS,
+            max_object_attr_candidates: DEFAULT_MAX_OBJECT_ATTR_CANDIDATES,
             max_render_depth: 3,
             max_type_name: 96,
         }
+    }
+}
+
+impl RenderLimits {
+    fn object_attr_limits(self) -> object::ObjectAttrLimits {
+        object::ObjectAttrLimits::new(self.max_object_attrs, self.max_object_attr_candidates)
     }
 }
 
@@ -72,18 +97,27 @@ pub struct Renderer<'a, P: ProcessMemory> {
     pub handle: &'a P,
     pub offsets: &'a PyDebugOffsets,
     pub limits: RenderLimits,
+    render_mode: LocalRenderMode,
     quota: TraversalQuota,
     quota_state: TraversalQuotaState,
     object_type_cache: RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
     scalar_printer_cache: RefCell<HashMap<RemoteAddress, Option<printers::ScalarPrinter>>>,
     scalar_repr_cache: RefCell<HashMap<RemoteAddress, Option<String>>>,
-    slot_attrs_cache: RefCell<HashMap<RemoteAddress, Vec<object_slots::SlotAttr>>>,
+    slot_attrs_cache: RefCell<HashMap<RemoteAddress, object_slots::SlotAttrRead>>,
 }
 
 impl<'a, P: ProcessMemory> Renderer<'a, P> {
-    pub fn new(handle: &'a P, offsets: &'a PyDebugOffsets, limits: RenderLimits) -> Self {
+    pub fn new(
+        handle: &'a P,
+        offsets: &'a PyDebugOffsets,
+        limits: RenderLimits,
+        render_mode: LocalRenderMode,
+    ) -> Self {
         let quota = TraversalQuota::from_render_limits(
             limits.max_container_items,
+            limits
+                .max_object_attrs
+                .max(limits.max_object_attr_candidates),
             limits.max_render_depth,
             limits.max_value_chars,
         );
@@ -91,6 +125,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             handle,
             offsets,
             limits,
+            render_mode,
             quota,
             quota_state: TraversalQuotaState::new(),
             object_type_cache: RefCell::new(HashMap::new()),
@@ -112,6 +147,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
         let adapter = PythonGraphAdapter {
             offsets: self.offsets,
             limits: self.limits,
+            render_mode: self.render_mode,
             object_type_cache: &self.object_type_cache,
             scalar_printer_cache: &self.scalar_printer_cache,
             scalar_repr_cache: &self.scalar_repr_cache,
@@ -147,10 +183,11 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
 struct PythonGraphAdapter<'a> {
     offsets: &'a PyDebugOffsets,
     limits: RenderLimits,
+    render_mode: LocalRenderMode,
     object_type_cache: &'a RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
     scalar_printer_cache: &'a RefCell<HashMap<RemoteAddress, Option<printers::ScalarPrinter>>>,
     scalar_repr_cache: &'a RefCell<HashMap<RemoteAddress, Option<String>>>,
-    slot_attrs_cache: &'a RefCell<HashMap<RemoteAddress, Vec<object_slots::SlotAttr>>>,
+    slot_attrs_cache: &'a RefCell<HashMap<RemoteAddress, object_slots::SlotAttrRead>>,
 }
 
 impl PythonGraphAdapter<'_> {
@@ -257,11 +294,16 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                     .is_some()
                 {
                     (None, None)
-                } else if let Some(attr_count) =
-                    object::read_attr_count_hint(handle, self.offsets, addr, self.slot_attrs_cache)
-                        .ok()
-                        .flatten()
-                        .filter(|count| *count > 0)
+                } else if let Some(attr_count) = object::read_attr_count_hint(
+                    handle,
+                    self.offsets,
+                    addr,
+                    self.slot_attrs_cache,
+                    self.limits.object_attr_limits(),
+                )
+                .ok()
+                .flatten()
+                .filter(|count| *count > 0)
                 {
                     (
                         Some(attr_count),
@@ -302,10 +344,15 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             NodeKind::Tuple => Some(Box::new(TupleCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Dict => Some(Box::new(DictCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Set => Some(Box::new(SetCursor::new(handle, self.offsets, addr)?)),
-            NodeKind::Generic => {
-                object::ObjectAttrCursor::new(handle, self.offsets, addr, self.slot_attrs_cache)?
-                    .map(|cursor| Box::new(cursor) as Box<dyn ChildCursor<P>>)
-            }
+            NodeKind::Generic => object::ObjectAttrCursor::new(
+                handle,
+                self.offsets,
+                addr,
+                self.slot_attrs_cache,
+                self.render_mode,
+                self.limits.object_attr_limits(),
+            )?
+            .map(|cursor| Box::new(cursor) as Box<dyn ChildCursor<P>>),
             _ => None,
         };
         Ok(cursor)

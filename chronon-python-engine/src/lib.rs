@@ -134,8 +134,8 @@ pub use buffer::{
     get_member_u32, get_member_u64, get_member_usize, BufferReadable, RemoteStructReadSize,
 };
 pub use objects::{
-    parse_linetable, read_frame_locals, read_ptr, read_py_bytes, read_py_long, read_py_str,
-    LocalBinding, NodeKind,
+    parse_linetable, read_frame_locals, read_frame_locals_with_mode, read_ptr, read_py_bytes,
+    read_py_long, read_py_str, LocalBinding, LocalRenderMode, NodeKind,
 };
 pub use objects::{
     RemoteBytesObject, RemoteCodeObject, RemoteGcRuntimeState, RemoteInterpreterFrame,

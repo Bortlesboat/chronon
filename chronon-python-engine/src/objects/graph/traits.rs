@@ -45,6 +45,16 @@ impl CursorItem {
 /// the next child (or key-value pair) from the remote address space.
 pub trait ChildCursor<P: ProcessMemory> {
     fn next(&mut self, handle: &P) -> Result<Option<CursorItem>>;
+
+    /// True when the cursor stopped without enumerating everything it knows may
+    /// exist.
+    ///
+    /// This lets adapters report incomplete enumeration caused by filtering or
+    /// scan limits, so the formatter can show an ellipsis just like it does for
+    /// planner quota limits.
+    fn is_incomplete(&self) -> bool {
+        false
+    }
 }
 
 /// Strategy interface that teaches the graph planner and formatter how to

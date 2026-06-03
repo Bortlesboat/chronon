@@ -109,7 +109,8 @@ pub struct PlannedNode {
     pub summary: NodeSummary,
     /// Child edges discovered during planning (bounded by quota).
     pub edges: Vec<PlannedEdge>,
-    /// True when the planner hit a quota limit before enumerating all children.
+    /// True when not all children are represented, either because the planner
+    /// hit a quota limit or because the cursor intentionally withheld items.
     pub truncated: bool,
     /// True when this node was fully expanded (children were planned).
     pub expanded: bool,

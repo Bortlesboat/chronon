@@ -14,7 +14,7 @@ mod unicode;
 
 pub use code::parse_linetable;
 pub use graph::NodeKind;
-pub use locals::{read_frame_locals, LocalBinding};
+pub use locals::{read_frame_locals, read_frame_locals_with_mode, LocalBinding, LocalRenderMode};
 pub use reading::{read_ptr, read_py_bytes, read_py_long, read_py_str};
 pub use remote::{
     RemoteBytesObject, RemoteCodeObject, RemoteGcRuntimeState, RemoteInterpreterFrame,
