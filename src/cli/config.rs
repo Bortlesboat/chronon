@@ -51,7 +51,7 @@ pub struct CaptureOptions {
     pub native_all_threads: bool,
     pub opcodes: bool,
     pub cache_frames: bool,
-    pub locals: bool,
+    pub locals_mode: Option<chronon::LocalRenderMode>,
     pub collect_stats: bool,
     pub track_imports: bool,
     pub hide_importlib: bool,
@@ -71,7 +71,7 @@ impl Default for CaptureOptions {
             native_all_threads: false,
             opcodes: false,
             cache_frames: true,
-            locals: false,
+            locals_mode: None,
             collect_stats: false,
             track_imports: true,
             hide_importlib: true,
@@ -99,7 +99,7 @@ impl CaptureOptions {
             native_all_threads: args.native_all_threads,
             opcodes: args.opcodes,
             cache_frames: !args.python.no_cache,
-            locals: false,
+            locals_mode: None,
             collect_stats,
             // Tracking and hiding move together: synthetics replace the
             // bootstrap tower (rather than sit on top of it), and
@@ -115,7 +115,7 @@ impl CaptureOptions {
         python: PythonAwareArgs,
         tuning: NativeTuningArgs,
         native_all_threads: bool,
-        locals: bool,
+        locals_mode: Option<chronon::LocalRenderMode>,
         opcodes: bool,
     ) -> Self {
         Self {
@@ -130,7 +130,7 @@ impl CaptureOptions {
             native_all_threads,
             opcodes,
             cache_frames: !python.no_cache,
-            locals,
+            locals_mode,
             collect_stats: false,
             track_imports: !python.show_importlib,
             hide_importlib: !python.show_importlib,
@@ -207,8 +207,9 @@ impl CaptureOptions {
                 gc: !self.no_gc,
                 opcodes: self.opcodes,
                 cache_frames: self.cache_frames,
-                locals: self.locals,
+                locals: self.locals_mode.is_some(),
                 track_imports: self.track_imports,
+                locals_mode: self.locals_mode.unwrap_or_default(),
             },
             debug: DebugConfig {
                 collect_stats: self.collect_stats,

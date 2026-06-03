@@ -757,6 +757,7 @@ pub(crate) fn unwind_stack_for_thread<
             unwinder,
             frame_addr,
             expected_python_frames,
+            unwinder.python_config.locals_mode,
         ))
     } else {
         None

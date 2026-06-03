@@ -145,10 +145,17 @@ fn dump_body(args: &DumpArgs) -> String {
         "?".to_string()
     };
     let native = args.base.native || args.python.native_only;
-    format!(
+    let mut body = format!(
         "target={target} native={native} locals={} opcodes={} no_source={} source_context={}",
-        args.locals, args.opcodes, args.no_source, args.source_context,
-    )
+        args.locals.is_some(),
+        args.opcodes,
+        args.no_source,
+        args.source_context,
+    );
+    if let Some(mode) = args.locals {
+        body.push_str(&format!(" locals_mode={}", mode.cli_name()));
+    }
+    body
 }
 
 fn replay_body(args: &ReplayArgs) -> String {

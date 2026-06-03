@@ -10,7 +10,8 @@ use super::commands;
 use super::config::CaptureOptions;
 use super::duration::{parse_millis_default, parse_positive_millis_default, parse_seconds_default};
 use super::enums::{
-    CoreLibMethod, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod, ThreadMode,
+    CoreLibMethod, LocalsDisplayMode, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod,
+    ThreadMode,
 };
 use super::{
     parse_dump_source_context, parse_nonzero_usize, parse_positive_usize, parse_stack_size,
@@ -276,8 +277,17 @@ pub(crate) struct DumpArgs {
     pub(crate) source_context: usize,
 
     /// Show local variables for each Python frame
-    #[arg(long, help_heading = "Display")]
-    pub(crate) locals: bool,
+    #[arg(
+        long,
+        value_enum,
+        num_args = 0..=1,
+        require_equals = true,
+        // Clap requires a literal for the default missing value.
+        default_missing_value = "normal",
+        help_heading = "Display",
+        value_name = "MODE"
+    )]
+    pub(crate) locals: Option<LocalsDisplayMode>,
 
     /// Show bytecode opcodes for Python frames
     #[arg(long, help_heading = "Display")]
@@ -426,7 +436,7 @@ impl DumpArgs {
             display: commands::dump::DumpDisplayOptions {
                 no_source: self.no_source,
                 source_context: self.source_context,
-                locals: self.locals,
+                locals: self.locals.is_some(),
                 opcodes: self.opcodes,
             },
             capture: CaptureOptions::for_dump(
@@ -434,7 +444,7 @@ impl DumpArgs {
                 self.python,
                 self.tuning,
                 self.native_all_threads,
-                self.locals,
+                self.locals.map(LocalsDisplayMode::render_mode),
                 self.opcodes,
             ),
         };

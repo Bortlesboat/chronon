@@ -5,7 +5,7 @@ use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
 use chronon_python_engine::objects::remote::RemoteInterpreterFrame;
-use chronon_python_engine::{read_frame_locals, FrameAddr};
+use chronon_python_engine::{read_frame_locals_with_mode, FrameAddr, LocalRenderMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameLocals {
@@ -21,6 +21,7 @@ pub fn collect_thread_frame_locals<
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     start_frame: FrameAddr,
     expected_python_frames: usize,
+    render_mode: LocalRenderMode,
 ) -> Vec<FrameLocals> {
     const MAX_FRAMES: usize = 4096;
 
@@ -45,11 +46,12 @@ pub fn collect_thread_frame_locals<
 
         match validate_frame(&frame, code_addr) {
             FrameValidation::Valid => {
-                let bindings = read_frame_locals(
+                let bindings = read_frame_locals_with_mode(
                     &unwinder.handle,
                     &unwinder.debug_offsets,
                     current,
                     code_addr,
+                    render_mode,
                 )
                 .unwrap_or_default();
 

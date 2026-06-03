@@ -99,6 +99,32 @@ impl ProfileMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum LocalsDisplayMode {
+    /// Show user-facing local values and hide interpreter bookkeeping.
+    Normal,
+    /// Include interpreter bookkeeping attributes, still bounded by traversal limits.
+    Verbose,
+}
+
+impl LocalsDisplayMode {
+    #[must_use]
+    pub fn render_mode(self) -> chronon::LocalRenderMode {
+        match self {
+            Self::Normal => chronon::LocalRenderMode::Normal,
+            Self::Verbose => chronon::LocalRenderMode::Verbose,
+        }
+    }
+
+    #[must_use]
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Verbose => "verbose",
+        }
+    }
+}
+
 #[derive(Clone, ValueEnum, Default)]
 pub enum CoreLibMethod {
     /// Try rendezvous first, fall back to `NT_FILE`

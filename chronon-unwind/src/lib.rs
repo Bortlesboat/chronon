@@ -266,7 +266,6 @@ pub use cache::{
 };
 
 pub use chronon_python_engine::offsets::PyDebugOffsets;
-pub use chronon_python_engine::NodeKind;
 pub use chronon_python_engine::PythonRuntime;
 pub use chronon_python_engine::{
     get_member_address, get_member_i32, get_member_i64, get_member_i8, get_member_isize,
@@ -283,6 +282,7 @@ pub use chronon_python_engine::{
 pub use chronon_python_engine::{
     FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList, SYNTHETIC_FILENAME,
 };
+pub use chronon_python_engine::{LocalRenderMode, NodeKind};
 pub use chronon_python_engine::{ProfilingMode, ThreadSelection};
 pub use chronon_python_engine::{
     RemoteBytesObject, RemoteCodeObject, RemoteGcRuntimeState, RemoteInterpreterFrame,

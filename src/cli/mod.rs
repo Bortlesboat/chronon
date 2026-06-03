@@ -183,8 +183,9 @@ Examples:
 #[cfg(test)]
 mod tests {
     use chronon::ThreadSelection;
-    use clap::{error::ErrorKind, Parser};
+    use clap::{error::ErrorKind, Parser, ValueEnum};
 
+    use super::enums::LocalsDisplayMode;
     use super::{CaptureOptions, Cli, Commands, ProfileMode, StartupMethod};
 
     #[test]
@@ -475,6 +476,107 @@ mod tests {
                 .to_unwinder_config(chronon::ProfilingMode::All)
                 .python
                 .cache_frames
+        );
+    }
+
+    #[test]
+    fn dump_cli_accepts_locals_modes() {
+        // GIVEN
+        let cases = [
+            (
+                ["chronon", "dump", "--pid", "1234", "--locals"],
+                LocalsDisplayMode::Normal,
+                chronon::LocalRenderMode::Normal,
+            ),
+            (
+                ["chronon", "dump", "--pid", "1234", "--locals=verbose"],
+                LocalsDisplayMode::Verbose,
+                chronon::LocalRenderMode::Verbose,
+            ),
+            (
+                ["chronon", "dump", "--pid", "1234", "--locals=normal"],
+                LocalsDisplayMode::Normal,
+                chronon::LocalRenderMode::Normal,
+            ),
+        ];
+
+        // WHEN / THEN
+        for (args, expected_cli_mode, expected_render_mode) in cases {
+            let cli = Cli::try_parse_from(args).expect("dump CLI should accept locals mode");
+
+            let Commands::Dump(args) = cli.command else {
+                panic!("expected dump command");
+            };
+            assert_eq!(args.locals, Some(expected_cli_mode));
+
+            let (_, _, _, opts) = args.into_parts();
+            assert!(opts.display.locals);
+            assert_eq!(opts.capture.locals_mode, Some(expected_render_mode));
+            assert_eq!(
+                opts.capture
+                    .to_unwinder_config(chronon::ProfilingMode::All)
+                    .python
+                    .locals_mode,
+                expected_render_mode
+            );
+        }
+
+        for mode in [LocalsDisplayMode::Normal, LocalsDisplayMode::Verbose] {
+            assert_eq!(
+                mode.to_possible_value()
+                    .expect("locals mode has a clap value")
+                    .get_name(),
+                mode.cli_name()
+            );
+        }
+    }
+
+    #[test]
+    fn dump_cli_defaults_locals_to_disabled() {
+        // GIVEN
+        let args = ["chronon", "dump", "--pid", "1234"];
+
+        // WHEN
+        let cli = Cli::try_parse_from(args).expect("dump CLI should accept dump without locals");
+
+        // THEN
+        let Commands::Dump(args) = cli.command else {
+            panic!("expected dump command");
+        };
+        assert_eq!(args.locals, None);
+
+        let (_, _, _, opts) = args.into_parts();
+        assert!(!opts.display.locals);
+        assert_eq!(opts.capture.locals_mode, None);
+        let unwinder_config = opts.capture.to_unwinder_config(chronon::ProfilingMode::All);
+        assert!(!unwinder_config.python.locals);
+        assert_eq!(
+            unwinder_config.python.locals_mode,
+            chronon::LocalRenderMode::Normal
+        );
+    }
+
+    #[test]
+    fn dump_cli_rejects_invalid_locals_modes() {
+        // GIVEN
+        let invalid_value_cases = [
+            ["chronon", "dump", "--pid", "1234", "--locals=everything"],
+            ["chronon", "dump", "--pid", "1234", "--locals=normalish"],
+        ];
+        let unsupported_explicit_args =
+            ["chronon", "dump", "--pid", "1234", "--locals", "verbose"];
+
+        // WHEN / THEN
+        for args in invalid_value_cases {
+            let Err(err) = Cli::try_parse_from(args) else {
+                panic!("invalid locals mode should fail");
+            };
+            assert_eq!(err.kind(), ErrorKind::InvalidValue);
+        }
+
+        assert!(
+            Cli::try_parse_from(unsupported_explicit_args).is_err(),
+            "--locals should require --locals=MODE for explicit modes"
         );
     }
 

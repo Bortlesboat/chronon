@@ -101,6 +101,9 @@ pub struct PythonUnwindConfig {
     pub locals: bool,
     /// Synthesize `<import foo.bar>` frames around importlib bootstrap regions.
     pub track_imports: bool,
+    /// Rendering detail for collected Python local variables. Ignored when
+    /// `locals` is false.
+    pub locals_mode: chronon_python_engine::LocalRenderMode,
 }
 
 /// Debug and statistics options.
