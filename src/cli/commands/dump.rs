@@ -22,54 +22,70 @@ use crate::cli::output::native_feature_required_diagnostic;
 #[cfg(feature = "native")]
 use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::{
-    ensure_process_exists, fatal_with, non_python_summary, print_no_frames, print_thread_header,
-    symbols, target_pid_diagnostic, warn_with, with_buffered_stdout, CliDiagnostic,
+    fatal_with, non_python_summary, print_no_frames, print_thread_header,
+    process_missing_diagnostic, symbols, target_pid_diagnostic, warn_with, with_buffered_stdout,
+    write_summary_line, CliDiagnostic,
 };
 use crate::cli::source::SourceProvider;
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, UninitUnwinder};
 use crate::cli::CoreLibMethod;
 use crate::cli::PythonVersion;
+use crate::subprocess_tracker::log_subprocess_warning;
+use chronon_process::state::process_exists;
 use std::fmt::Display;
 use std::io::{self, Write};
 
 const DUMP_MAX_ITERATIONS: u32 = 1024;
 
 #[cfg(feature = "native")]
-fn create_native_unwinder(
-    pid: i32,
-    native_config: chronon::NativeUnwindConfig,
-) -> impl InitUnwinder {
-    let unwinder = AnyUnwinder::create_native_only(pid, ProfilingMode::All, native_config, false)
-        .unwrap_or_else(|err| {
-            fatal_with(target_error_diagnostic(
-                format!("Chronon couldn't attach to process {pid} for native-only dumping."),
-                &err,
-            ))
-        });
-    unwinder
-        .init(ThreadSelection::AllThreads)
-        .unwrap_or_else(|err| {
-            fatal_with(
-                target_error_diagnostic(
-                    format!(
-                        "Chronon attached to process {pid}, but native-only dumping could not be initialized."
-                    ),
-                    &err,
-                ),
-            )
-        })
-}
-
-#[cfg(feature = "native")]
-fn run_live_native_only_dump(
+fn dump_native_only_live(
     out: &mut impl Write,
     pid: i32,
     native_config: chronon::NativeUnwindConfig,
     opts: &DumpOptions,
-) -> io::Result<()> {
-    let mut unwinder = create_native_unwinder(pid, native_config);
+    role: TargetRole,
+) -> io::Result<LiveDumpOutcome> {
+    let unwinder =
+        match AnyUnwinder::create_native_only(pid, ProfilingMode::All, native_config, false) {
+            Ok(unwinder) => unwinder,
+            Err(err) => {
+                return Ok(warn_or_fatal(
+                    role,
+                    pid,
+                    opts.capture,
+                    &err.to_string(),
+                    || {
+                        target_error_diagnostic(
+                            format!(
+                                "Chronon couldn't attach to process {pid} for native-only dumping."
+                            ),
+                            &err,
+                        )
+                    },
+                ))
+            }
+        };
+    let mut unwinder = match unwinder.init(ThreadSelection::AllThreads) {
+        Ok(unwinder) => unwinder,
+        Err(err) => {
+            return Ok(warn_or_fatal(
+                role,
+                pid,
+                opts.capture,
+                &err.to_string(),
+                || {
+                    target_error_diagnostic(
+                    format!(
+                        "Chronon attached to process {pid}, but native-only dumping could not be initialized."
+                    ),
+                    &err,
+                )
+                },
+            ))
+        }
+    };
     let source_desc = format!("PID {pid}");
-    run_dump_native_only(out, &mut unwinder, &source_desc, opts)
+    run_dump_native_only(out, &mut unwinder, &source_desc, opts, role)
 }
 
 #[cfg(not(feature = "native"))]
@@ -121,7 +137,10 @@ fn run_core_native_only_dump(
     native_config.native.enabled = true;
 
     match try_create_python_aware_core_native_unwinder(core_path, lib_method, native_config) {
-        Ok(mut unwinder) => run_dump_native_only(out, &mut unwinder, source_desc, opts),
+        Ok(mut unwinder) => {
+            run_dump_native_only(out, &mut unwinder, source_desc, opts, TargetRole::Primary)
+                .map(|_| ())
+        }
         Err(err) => {
             if !err.is_not_python() {
                 warn_with(
@@ -133,7 +152,8 @@ fn run_core_native_only_dump(
             }
 
             let mut unwinder = create_core_native_unwinder(core_path, lib_method, config.native);
-            run_dump_native_only(out, &mut unwinder, source_desc, opts)
+            run_dump_native_only(out, &mut unwinder, source_desc, opts, TargetRole::Primary)
+                .map(|_| ())
         }
     }
 }
@@ -154,6 +174,66 @@ pub struct DumpDisplayOptions {
 pub struct DumpOptions {
     pub display: DumpDisplayOptions,
     pub capture: crate::cli::CaptureOptions,
+    /// Also dump every descendant process (one stack dump per process).
+    pub subprocesses: bool,
+}
+
+/// Whether a live-process dump is the user's explicit target or a descendant
+/// swept up by `--subprocesses`. The primary target fails loudly; descendants
+/// are best-effort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetRole {
+    Primary,
+    Subprocess,
+}
+
+/// Result of dumping one live process under `--subprocesses`. The primary
+/// target only ever yields `Dumped` (every miss exits via `fatal_with`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveDumpOutcome {
+    Dumped,
+    Skipped,
+    Failed,
+}
+
+/// Handle an *expected* miss — a descendant that vanished or simply isn't
+/// Python. The primary target still fails with the rich diagnostic; a
+/// descendant is skipped quietly (debug-logged, not warned, since this is
+/// routine when sweeping a process tree). `rich` is built lazily so descendants
+/// never pay to render a diagnostic they don't show.
+fn skip_or_fatal(
+    role: TargetRole,
+    pid: i32,
+    reason: &str,
+    rich: impl FnOnce() -> CliDiagnostic,
+) -> LiveDumpOutcome {
+    match role {
+        TargetRole::Primary => fatal_with(rich()),
+        TargetRole::Subprocess => {
+            tracing::debug!(target: "chronon::dump", pid, reason, "skipping subprocess");
+            LiveDumpOutcome::Skipped
+        }
+    }
+}
+
+/// Handle a genuine attach/probe *failure*. The primary target fails with the
+/// rich diagnostic; a descendant warns through the same per-subprocess UI
+/// channel as `run --subprocesses` (so the mode tag and scope stay consistent)
+/// and the sweep keeps going.
+fn warn_or_fatal(
+    role: TargetRole,
+    pid: i32,
+    capture: crate::cli::CaptureOptions,
+    reason: &str,
+    rich: impl FnOnce() -> CliDiagnostic,
+) -> LiveDumpOutcome {
+    match role {
+        TargetRole::Primary => fatal_with(rich()),
+        TargetRole::Subprocess => {
+            log_subprocess_warning(pid, capture, reason);
+            LiveDumpOutcome::Failed
+        }
+    }
 }
 
 #[cfg(feature = "native")]
@@ -191,14 +271,25 @@ fn build_frame_formatter<'a>(
     }
 }
 
+/// Retry stack collection until it yields a complete trace or the attempt
+/// budget runs out. Pure: it makes no fatal/UI decision, so the caller can
+/// react per [`TargetRole`] (the primary target fails, a descendant warns and
+/// keeps the sweep going). Returns the most recent trace, the attempt count,
+/// and whether a fully stable trace was reached.
+///
+/// The outcome tracks the *final* attempt, not "any attempt ever": each error
+/// clears the retained trace, so `Err` is returned whenever the last attempt
+/// failed (a now-stale earlier partial trace is never shown). This preserves
+/// the original single-pid behavior, which fataled when the final poll errored.
 fn run_with_retries<T, E>(
     mut attempt_dump: impl FnMut() -> std::result::Result<T, E>,
     is_complete: impl Fn(&T) -> bool,
-) -> (T, u32)
+) -> std::result::Result<(T, u32, bool), E>
 where
     E: Display,
 {
     let mut result = None;
+    let mut last_error = None;
     let mut found_complete = false;
     let mut attempts_taken = 0u32;
 
@@ -213,39 +304,61 @@ where
                 }
             }
             Err(e) => {
-                if attempts_taken == DUMP_MAX_ITERATIONS {
-                    fatal_with(
-                        CliDiagnostic::error(format!(
-                            "Chronon could not obtain a stable stack trace after {DUMP_MAX_ITERATIONS} attempts."
-                        ))
-                        .cause(e.to_string())
-                        .fix("Retry with `--blocking` for more stable snapshots, or target a less transient moment in the process."),
-                    );
-                }
                 tracing::trace!(
                     target: "chronon::dump",
                     attempt = attempts_taken,
                     error = %e,
                     "dump attempt incomplete, retrying"
                 );
+                // Drop any earlier partial trace: the most recent attempt
+                // failed, so there is no current snapshot to show.
+                result = None;
+                last_error = Some(e);
             }
         }
     }
 
-    if !found_complete {
-        warn_with(
+    match result {
+        Some(value) => Ok((value, attempts_taken, found_complete)),
+        None => Err(last_error
+            .expect("retry loop runs at least once, so a missing value implies a recorded error")),
+    }
+}
+
+/// Diagnostic for a target whose stack never stabilized across the whole
+/// attempt budget. Shared between live and core dumps.
+fn unstable_trace_diagnostic() -> CliDiagnostic {
+    CliDiagnostic::error(format!(
+        "Chronon could not obtain a stable stack trace after {DUMP_MAX_ITERATIONS} attempts."
+    ))
+    .fix("Retry with `--blocking` for more stable snapshots, or target a less transient moment in the process.")
+}
+
+/// Note a dump that produced frames but never a fully stable trace. Role-scoped
+/// so a descendant's instability is tagged to its PID via the per-subprocess UI
+/// channel rather than emitted as a bare root-level warning.
+fn warn_if_unstable(
+    role: TargetRole,
+    pid: i32,
+    capture: crate::cli::CaptureOptions,
+    found_complete: bool,
+) {
+    if found_complete {
+        return;
+    }
+    match role {
+        TargetRole::Primary => warn_with(
             CliDiagnostic::warning(format!(
                 "Chronon did not find a fully stable stack trace after {DUMP_MAX_ITERATIONS} attempts."
             ))
             .fix("The dump will still be shown, but `--blocking` may produce more consistent frames."),
-        );
+        ),
+        TargetRole::Subprocess => log_subprocess_warning(
+            pid,
+            capture,
+            format!("did not reach a fully stable stack trace after {DUMP_MAX_ITERATIONS} attempts"),
+        ),
     }
-
-    (
-        result
-            .expect("dump retry loop should return a successful result or exit on the last error"),
-        attempts_taken,
-    )
 }
 
 /// Fire the `chronon::runtime::search` ELF + /proc/PID/maps diagnostics on
@@ -300,99 +413,11 @@ fn dispatch_dump(
     let config = opts.capture.to_unwinder_config(ProfilingMode::All);
 
     if let (Some(p), None) = (pid, core.as_ref()) {
-        ensure_process_exists(p);
-
-        tracing::debug!(
-            target: "chronon::dump",
-            pid = p,
-            native = opts.capture.native,
-            native_only = opts.capture.native_only,
-            "live process dump requested"
-        );
-
-        if opts.capture.native_only {
-            #[cfg(feature = "native")]
-            {
-                return run_live_native_only_dump(out, p, config.native, opts);
-            }
-
-            #[cfg(not(feature = "native"))]
-            {
-                fatal_native_feature_required();
-            }
+        dump_live_pid(out, p, opts, &config, TargetRole::Primary)?;
+        if opts.subprocesses {
+            dump_descendants(out, p, opts, &config)?;
         }
-
-        tracing::debug!(
-            target: "chronon::dump",
-            pid = p,
-            "probing for Python runtime"
-        );
-        match chronon::try_is_python_process(p) {
-            Ok(()) => {
-                tracing::debug!(
-                    target: "chronon::dump",
-                    pid = p,
-                    "target confirmed as Python process"
-                );
-            }
-            Err(err) => {
-                let not_python = err.is_not_python();
-                #[cfg(feature = "native")]
-                if not_python && opts.capture.native {
-                    return run_live_native_only_dump(out, p, config.native, opts);
-                }
-                dump_python_runtime_diagnostics_for_failure(p);
-                if not_python {
-                    fatal_with(
-                        CliDiagnostic::error(non_python_summary(p))
-                            .detail("Chronon's default dump mode reads Python frames. This target only exposes native stacks.")
-                            .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely."),
-                    );
-                } else {
-                    fatal_with(target_pid_diagnostic(
-                        format!(
-                            "Chronon couldn't determine whether process {p} is running Python."
-                        ),
-                        &err,
-                        p,
-                    ))
-                }
-            }
-        }
-
-        tracing::debug!(
-            target: "chronon::dump",
-            pid = p,
-            native = opts.capture.native,
-            "attaching to process for dump"
-        );
-        let unwinder = AnyUnwinder::create(p, config).unwrap_or_else(|err| {
-            dump_python_runtime_diagnostics_for_failure(p);
-            fatal_with(target_pid_diagnostic(
-                format!("Chronon couldn't attach to process {p} for dumping."),
-                &err,
-                p,
-            ))
-        });
-        tracing::debug!(
-            target: "chronon::dump",
-            pid = p,
-            "process attached, initializing unwinder"
-        );
-        let mut unwinder = unwinder
-            .init(ThreadSelection::AllThreads)
-            .unwrap_or_else(|err| {
-                dump_python_runtime_diagnostics_for_failure(p);
-                fatal_with(target_pid_diagnostic(
-                    format!(
-                        "Chronon attached to process {p}, but dumping could not be initialized."
-                    ),
-                    &err,
-                    p,
-                ))
-            });
-        let source_desc = format!("PID {p}");
-        return run_dump(out, &mut unwinder, &source_desc, opts);
+        return Ok(());
     }
 
     match (pid, core) {
@@ -455,7 +480,8 @@ fn dispatch_dump(
                                     .fix("Check that the core file and matching binaries are present and readable."),
                                 )
                             });
-                    run_dump(out, &mut unwinder, &source_desc, opts)
+                    run_dump(out, &mut unwinder, &source_desc, opts, TargetRole::Primary)
+                        .map(|_| ())
                 } else {
                     let mut unwinder = RemoteUnwinder::from_core_file(&core_path, method)
                         .unwrap_or_else(|e| {
@@ -481,7 +507,8 @@ fn dispatch_dump(
                                 .fix("Make sure the core file matches the target binaries and Python runtime."),
                             )
                         });
-                    run_dump(out, &mut unwinder, &source_desc, opts)
+                    run_dump(out, &mut unwinder, &source_desc, opts, TargetRole::Primary)
+                        .map(|_| ())
                 }
             }
 
@@ -507,12 +534,229 @@ fn dispatch_dump(
     }
 }
 
+/// Dump a single live process. Behaves strictly for the [`TargetRole::Primary`]
+/// target (every miss exits via `fatal_with`, preserving single-target output)
+/// and best-effort for descendants under `--subprocesses` (misses are skipped
+/// via [`skip_or_fatal`] or warned about via [`warn_or_fatal`] and reported back
+/// as a [`LiveDumpOutcome`]).
+fn dump_live_pid(
+    out: &mut impl Write,
+    p: i32,
+    opts: &DumpOptions,
+    config: &chronon::UnwinderConfig,
+    role: TargetRole,
+) -> io::Result<LiveDumpOutcome> {
+    if !process_exists(p) {
+        return Ok(skip_or_fatal(
+            role,
+            p,
+            "exited before Chronon could attach",
+            || process_missing_diagnostic(p),
+        ));
+    }
+
+    tracing::debug!(
+        target: "chronon::dump",
+        pid = p,
+        native = opts.capture.native,
+        native_only = opts.capture.native_only,
+        "live process dump requested"
+    );
+
+    if opts.capture.native_only {
+        #[cfg(feature = "native")]
+        {
+            return dump_native_only_live(out, p, config.native, opts, role);
+        }
+
+        #[cfg(not(feature = "native"))]
+        {
+            return Ok(warn_or_fatal(
+                role,
+                p,
+                opts.capture,
+                "native unwinding is not built into this Chronon",
+                native_feature_required_diagnostic,
+            ));
+        }
+    }
+
+    tracing::debug!(target: "chronon::dump", pid = p, "probing for Python runtime");
+    match chronon::try_is_python_process(p) {
+        Ok(()) => {
+            tracing::debug!(
+                target: "chronon::dump",
+                pid = p,
+                "target confirmed as Python process"
+            );
+        }
+        Err(err) => {
+            let not_python = err.is_not_python();
+            #[cfg(feature = "native")]
+            if not_python && opts.capture.native {
+                return dump_native_only_live(out, p, config.native, opts, role);
+            }
+            // Primary target only: this verbose runtime-search report helps the
+            // one process the user named, but would be noise if repeated for
+            // every non-Python descendant when sweeping a tree.
+            if matches!(role, TargetRole::Primary) {
+                dump_python_runtime_diagnostics_for_failure(p);
+            }
+            if not_python {
+                // `non_python_summary` reads /proc/<pid>/exe; defer it to the
+                // primary (fatal) path so a sweep over many non-Python
+                // descendants doesn't pay one readlink each just to feed a
+                // debug log.
+                return Ok(skip_or_fatal(role, p, "not a Python process", || {
+                    CliDiagnostic::error(non_python_summary(p))
+                            .detail("Chronon's default dump mode reads Python frames. This target only exposes native stacks.")
+                            .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely.")
+                }));
+            }
+            return Ok(warn_or_fatal(
+                role,
+                p,
+                opts.capture,
+                &err.to_string(),
+                || {
+                    target_pid_diagnostic(
+                        format!(
+                            "Chronon couldn't determine whether process {p} is running Python."
+                        ),
+                        &err,
+                        p,
+                    )
+                },
+            ));
+        }
+    }
+
+    tracing::debug!(
+        target: "chronon::dump",
+        pid = p,
+        native = opts.capture.native,
+        "attaching to process for dump"
+    );
+    let unwinder = match AnyUnwinder::create(p, *config) {
+        Ok(unwinder) => unwinder,
+        Err(err) => {
+            if matches!(role, TargetRole::Primary) {
+                dump_python_runtime_diagnostics_for_failure(p);
+            }
+            return Ok(warn_or_fatal(
+                role,
+                p,
+                opts.capture,
+                &err.to_string(),
+                || {
+                    target_pid_diagnostic(
+                        format!("Chronon couldn't attach to process {p} for dumping."),
+                        &err,
+                        p,
+                    )
+                },
+            ));
+        }
+    };
+    tracing::debug!(
+        target: "chronon::dump",
+        pid = p,
+        "process attached, initializing unwinder"
+    );
+    let mut unwinder = match unwinder.init(ThreadSelection::AllThreads) {
+        Ok(unwinder) => unwinder,
+        Err(err) => {
+            if matches!(role, TargetRole::Primary) {
+                dump_python_runtime_diagnostics_for_failure(p);
+            }
+            return Ok(warn_or_fatal(
+                role,
+                p,
+                opts.capture,
+                &err.to_string(),
+                || {
+                    target_pid_diagnostic(
+                        format!("Chronon attached to process {p}, but dumping could not be initialized."),
+                        &err,
+                        p,
+                    )
+                },
+            ));
+        }
+    };
+    let source_desc = format!("PID {p}");
+    run_dump(out, &mut unwinder, &source_desc, opts, role)
+}
+
+/// Dump every transitive descendant of `root`, one stack dump per process.
+///
+/// Discovery is a single snapshot of the current process tree (a dump is
+/// instantaneous, so there is nothing to poll for). Which descendants are
+/// eligible follows the same rule as `run --subprocesses`: with `--native-only`
+/// or `--native` every process is dumpable, otherwise only Python children are,
+/// and the rest are skipped quietly.
+fn dump_descendants(
+    out: &mut impl Write,
+    root: i32,
+    opts: &DumpOptions,
+    config: &chronon::UnwinderConfig,
+) -> io::Result<()> {
+    let mut descendants = chronon_process::children::discover_all_descendants(root);
+    // Never dump Chronon itself: when the target is an ancestor of this process,
+    // discovery includes our own PID and we'd try to attach to ourselves.
+    let self_pid = std::process::id() as i32;
+    descendants.retain(|&pid| pid != self_pid);
+    // Sort for stable, predictable output regardless of discovery order.
+    descendants.sort_unstable();
+
+    if descendants.is_empty() {
+        write_summary_line(format_args!(
+            "{} No subprocesses found under PID {}",
+            symbols::BULLET.magenta(),
+            root.to_string().yellow().bold()
+        ));
+        return Ok(());
+    }
+
+    // Dump bodies go to the (block-buffered, on a non-tty) stdout writer while
+    // warnings and the summary go straight to stderr. Flush stdout before each
+    // stderr emission so a merged stream (`2>&1 | less`) keeps every dump ahead
+    // of the line that describes it — starting with the already-written primary
+    // dump, which must precede the first subprocess warning or the summary.
+    out.flush()?;
+
+    let mut dumped = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    for child in descendants {
+        let outcome = dump_live_pid(out, child, opts, config, TargetRole::Subprocess)?;
+        // Flush this child's frames before the next child's warning (or, on the
+        // final iteration, before the summary) can reach the merged stream.
+        out.flush()?;
+        match outcome {
+            LiveDumpOutcome::Dumped => dumped += 1,
+            LiveDumpOutcome::Skipped => skipped += 1,
+            LiveDumpOutcome::Failed => failed += 1,
+        }
+    }
+
+    write_summary_line(format_args!(
+        "{} Subprocess dump: {} dumped, {} skipped, {} failed",
+        symbols::BULLET.green(),
+        dumped,
+        skipped,
+        failed
+    ));
+    Ok(())
+}
+
 fn run_dump<U: InitUnwinder>(
     out: &mut impl Write,
     unwinder: &mut U,
     source_desc: &str,
     opts: &DumpOptions,
-) -> io::Result<()> {
+    role: TargetRole,
+) -> io::Result<LiveDumpOutcome> {
     let v: PythonVersion = unwinder.python_version().into();
     let python_version = if v.major > 0 {
         tracing::debug!(
@@ -525,14 +769,25 @@ fn run_dump<U: InitUnwinder>(
     } else {
         None
     };
-    let (result, attempts) = run_with_retries(
+    let (result, attempts, complete) = match run_with_retries(
         || unwinder.get_stack_trace(),
         |trace| {
             trace
                 .iter()
                 .any(|interp| interp.threads.iter().any(|thread| !thread.stack.is_empty()))
         },
-    );
+    ) {
+        Ok(collected) => collected,
+        Err(err) => {
+            return Ok(warn_or_fatal(
+                role,
+                unwinder.pid(),
+                opts.capture,
+                &err.to_string(),
+                || unstable_trace_diagnostic().cause(err.to_string()),
+            ))
+        }
+    };
     let (thread_count, frame_count) = result
         .iter()
         .flat_map(|i| i.threads.iter())
@@ -548,7 +803,12 @@ fn run_dump<U: InitUnwinder>(
         attempts,
         "stack trace collected"
     );
-    print_results(out, &result, source_desc, opts, python_version)
+    print_results(out, &result, source_desc, opts, python_version)?;
+    // Flush the frames before the instability warning (stderr) so the warning
+    // follows the dump it describes on a merged stream, not precedes it.
+    out.flush()?;
+    warn_if_unstable(role, unwinder.pid(), opts.capture, complete);
+    Ok(LiveDumpOutcome::Dumped)
 }
 
 #[cfg(feature = "native")]
@@ -557,15 +817,27 @@ fn run_dump_native_only<U: InitUnwinder>(
     unwinder: &mut U,
     source_desc: &str,
     opts: &DumpOptions,
-) -> io::Result<()> {
-    let (rendered_threads, attempts) = run_with_retries(
+    role: TargetRole,
+) -> io::Result<LiveDumpOutcome> {
+    let (rendered_threads, attempts, complete) = match run_with_retries(
         || {
             let mut rendered_threads = Vec::new();
             collect_native_only_threads(unwinder, opts, &mut rendered_threads)?;
             Ok::<_, chronon::Error>(rendered_threads)
         },
         |threads| threads.iter().any(|thread| !thread.frames.is_empty()),
-    );
+    ) {
+        Ok(collected) => collected,
+        Err(err) => {
+            return Ok(warn_or_fatal(
+                role,
+                unwinder.pid(),
+                opts.capture,
+                &err.to_string(),
+                || unstable_trace_diagnostic().cause(err.to_string()),
+            ))
+        }
+    };
     let frame_count: usize = rendered_threads.iter().map(|t| t.frames.len()).sum();
     tracing::debug!(
         target: "chronon::dump",
@@ -575,7 +847,12 @@ fn run_dump_native_only<U: InitUnwinder>(
         attempts,
         "native stack trace collected"
     );
-    print_native_only_results(out, &rendered_threads, source_desc)
+    print_native_only_results(out, &rendered_threads, source_desc)?;
+    // Flush the frames before the instability warning (stderr) so the warning
+    // follows the dump it describes on a merged stream, not precedes it.
+    out.flush()?;
+    warn_if_unstable(role, unwinder.pid(), opts.capture, complete);
+    Ok(LiveDumpOutcome::Dumped)
 }
 
 #[cfg(feature = "native")]
@@ -769,6 +1046,7 @@ mod tests {
                 None,
                 false,
             ),
+            subprocesses: false,
         }
     }
 
@@ -780,6 +1058,7 @@ mod tests {
                 native: true,
                 ..Default::default()
             },
+            subprocesses: false,
         };
 
         assert!(should_filter_runtime(&opts));
@@ -793,6 +1072,7 @@ mod tests {
                 native_only: true,
                 ..Default::default()
             },
+            subprocesses: false,
         };
 
         assert!(!should_filter_runtime(&opts));
@@ -807,6 +1087,7 @@ mod tests {
                 show_python_runtime: true,
                 ..Default::default()
             },
+            subprocesses: false,
         };
 
         assert!(!should_filter_runtime(&opts));

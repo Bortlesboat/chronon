@@ -261,6 +261,18 @@ One of these is required:
 | `--blocking` | off | Suspend threads during the dump for consistent snapshots |
 
 
+### Subprocess options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--subprocesses` | off | Also dump every descendant of `--pid`, one stack dump per process. By default only Python descendants are dumped; combine with `--native` or `--native-only` to include non-Python processes. Cannot be combined with `--core`. |
+
+A dump is a single instantaneous snapshot, so `--subprocesses` walks the
+target's process tree once (no polling) and emits a `Subprocess dump:`
+summary line reporting how many descendants were dumped, skipped (vanished
+or not Python), and failed to attach.
+
+
 ### Core file options
 
 For core-dump setup and troubleshooting, see
@@ -306,6 +318,12 @@ chronon dump --pid 12345 --source-context 4
 
 # Show bytecode opcodes in frame headers
 chronon dump --pid 12345 --opcodes
+
+# Dump the process and all its descendants (Python children only)
+chronon dump --pid 12345 --subprocesses
+
+# Dump the whole process tree, including non-Python children
+chronon dump --pid 12345 --subprocesses --native-only
 
 # Analyze a core dump
 chronon dump --core /tmp/core.12345

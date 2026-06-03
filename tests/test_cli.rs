@@ -1131,6 +1131,104 @@ outer_function()
     }
 
     #[test]
+    fn test_dump_subprocesses_dumps_child_processes() {
+        // GIVEN a Python parent that spawns a Python child; both connect to the
+        // listener and signal readiness before sleeping in distinctly-named
+        // functions, so the whole tree is live and Python-detectable by the
+        // time we dump.
+        let (listener, port) = create_server_socket_ephemeral();
+        let script = format!(
+            r#"
+import socket, time, subprocess, sys, os
+
+child_code = """
+import socket, time, os
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.connect(("localhost", {port}))
+def child_worker():
+    s.sendall(("child_ready %d\\n" % os.getpid()).encode())
+    time.sleep(60)
+child_worker()
+"""
+
+child = subprocess.Popen([sys.executable, "-c", child_code])
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(("localhost", {port}))
+
+def parent_worker():
+    sock.sendall(("parent_ready %d\n" % os.getpid()).encode())
+    time.sleep(60)
+
+parent_worker()
+"#
+        );
+        let fixture = PythonFixture::spawn_script(&script);
+
+        // Read one line from each of the two connections (order is not
+        // guaranteed), then classify them by their marker.
+        let mut conn_a = accept_with_timeout(&listener).expect("first subprocess connection");
+        let line_a = wait_for_signal(&mut conn_a, b"\n").expect("first ready line");
+        let mut conn_b = accept_with_timeout(&listener).expect("second subprocess connection");
+        let line_b = wait_for_signal(&mut conn_b, b"\n").expect("second ready line");
+        let ready = format!(
+            "{}{}",
+            String::from_utf8_lossy(&line_a),
+            String::from_utf8_lossy(&line_b)
+        );
+        assert!(
+            ready.contains("parent_ready") && ready.contains("child_ready"),
+            "Both processes should report readiness. Got: {ready:?}"
+        );
+        let child_pid: i32 = ready
+            .split_whitespace()
+            .skip_while(|token| *token != "child_ready")
+            .nth(1)
+            .and_then(|token| token.parse().ok())
+            .expect("child pid in child_ready message");
+
+        // The child is spawned by the fixture's process, so the fixture's Drop
+        // (which only kills the parent) would leak it. Reap it explicitly.
+        struct KillOnDrop(i32);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+        let _child_guard = KillOnDrop(child_pid);
+
+        // WHEN
+        let output = run_chronon(&["dump", "-p", &fixture.pid().to_string(), "--subprocesses"]);
+
+        // THEN both the parent and the child stacks appear in one dump.
+        assert_chronon_success(&output, "Dump with --subprocesses");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Truncate by chars, not bytes: the dump output contains multibyte
+        // symbols (●/◎/⚠), so a fixed byte offset can split a char and panic.
+        let preview: String = combined.chars().take(2000).collect();
+        assert!(
+            combined.contains("parent_worker"),
+            "Subprocess dump should contain the parent frame.\nGot: {preview}"
+        );
+        assert!(
+            combined.contains("child_worker"),
+            "Subprocess dump should contain the child frame.\nGot: {preview}"
+        );
+        assert!(
+            combined.contains(&format!("PID {}", fixture.pid())),
+            "Subprocess dump should have a header for the parent PID.\nGot: {preview}"
+        );
+        assert!(
+            combined.contains(&format!("PID {child_pid}")),
+            "Subprocess dump should have a header for the child PID.\nGot: {preview}"
+        );
+    }
+
+    #[test]
     fn test_dump_no_source_flag() {
         // GIVEN
         let (fixture, _stream) = setup_python_with_socket(30);

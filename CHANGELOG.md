@@ -8,6 +8,19 @@ This file records the changes in each release.
 
 ## [Unreleased]
 
+### Added
+
+- **`chronon dump --subprocesses`** dumps a process and every
+  transitive descendant in one shot — one stack dump per process.
+  By default only Python descendants are dumped (non-Python children
+  are skipped quietly); combine with `--native` or `--native-only` to
+  dump every process in the tree. Discovery is a single instantaneous
+  snapshot (no polling), and a trailing `Subprocess dump: N dumped,
+  M skipped, K failed` summary reports the sweep. Best-effort for
+  descendants — a child that has exited or can't be attached is
+  skipped or warned about without aborting the rest. Cannot be
+  combined with `--core`.
+
 ## [0.6.0] - 2026-05-27
 
 ### Changed

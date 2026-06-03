@@ -148,6 +148,7 @@ Examples:
   chronon dump --native --native-all-threads --pid 1234
                                          Include native-only OS threads too
   chronon dump --native-only --pid 1234   Native-only stack dump (samply-style)
+  chronon dump --pid 1234 --subprocesses  Dump the process and its children
   chronon dump --core core.1234           Analyze a Linux core file
   chronon dump --core core --no-source    Frames only, no source"
     )]
@@ -718,6 +719,31 @@ mod tests {
             "16777216", // exactly 16 MiB
         ]);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn dump_cli_accepts_subprocesses() {
+        let cli = Cli::try_parse_from(["chronon", "dump", "--pid", "1234", "--subprocesses"])
+            .expect("dump CLI should accept --subprocesses");
+
+        let Commands::Dump(args) = cli.command else {
+            panic!("expected dump command");
+        };
+        let (_, _, _, opts) = args.into_parts();
+
+        assert!(opts.subprocesses);
+    }
+
+    #[test]
+    fn dump_cli_rejects_subprocesses_with_core() {
+        let err =
+            match Cli::try_parse_from(["chronon", "dump", "--core", "core.1234", "--subprocesses"])
+            {
+                Ok(_) => panic!("dump CLI should reject --subprocesses with --core"),
+                Err(err) => err,
+            };
+
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]

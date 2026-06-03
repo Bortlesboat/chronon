@@ -146,7 +146,8 @@ fn dump_body(args: &DumpArgs) -> String {
     };
     let native = args.base.native || args.python.native_only;
     let mut body = format!(
-        "target={target} native={native} locals={} opcodes={} no_source={} source_context={}",
+        "target={target} native={native} subprocesses={} locals={} opcodes={} no_source={} source_context={}",
+        args.subprocesses,
         args.locals.is_some(),
         args.opcodes,
         args.no_source,

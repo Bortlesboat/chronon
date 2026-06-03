@@ -380,13 +380,18 @@ pub fn warn_with(message: CliDiagnostic) {
     emit_diagnostic(&message);
 }
 
+/// Diagnostic for a PID with no live process behind it. Shared so the strict
+/// single-target path and the best-effort `--subprocesses` sweep word a missing
+/// target identically.
+pub fn process_missing_diagnostic(pid: i32) -> CliDiagnostic {
+    CliDiagnostic::error(format!("Process {pid} does not exist."))
+        .detail("Chronon could not find a live process with that PID.")
+        .fix("Check the PID and retry while the target is still running.")
+}
+
 pub fn ensure_process_exists(pid: i32) {
     if !process_exists(pid) {
-        fatal_with(
-            CliDiagnostic::error(format!("Process {pid} does not exist."))
-                .detail("Chronon could not find a live process with that PID.")
-                .fix("Check the PID and retry while the target is still running."),
-        );
+        fatal_with(process_missing_diagnostic(pid));
     }
 }
 

@@ -305,6 +305,18 @@ pub(crate) struct DumpArgs {
     /// Sample all OS threads, not just Python ones (requires --native or --native-only)
     #[arg(long, requires = "native_mode", help_heading = "Stack Unwinding")]
     native_all_threads: bool,
+
+    /// Also dump every descendant process (one stack dump per process).
+    ///
+    /// By default only Python descendants are dumped; combine with
+    /// --native or --native-only to include non-Python processes.
+    #[arg(
+        long,
+        requires = "pid",
+        conflicts_with = "core",
+        help_heading = "Advanced"
+    )]
+    pub(crate) subprocesses: bool,
 }
 
 #[derive(Args)]
@@ -447,6 +459,7 @@ impl DumpArgs {
                 self.locals.map(LocalsDisplayMode::render_mode),
                 self.opcodes,
             ),
+            subprocesses: self.subprocesses,
         };
         (self.pid, self.core, self.lib_method, opts)
     }
