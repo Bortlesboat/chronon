@@ -1,6 +1,8 @@
-use super::tuple::read_tuple_len;
+use super::{dict::DictCursor, tuple::read_tuple_len};
 use crate::buffer::{get_member_isize, get_member_u64, get_member_usize};
+use crate::objects::graph::ChildCursor;
 use crate::objects::locals::layout::type_object_layout;
+use crate::objects::reading::read_py_str;
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 
@@ -8,6 +10,13 @@ use chronon_process::{ProcessMemory, RemoteAddress};
 // bounded. Real MROs are small; this prevents corrupt targets from driving an
 // unbounded remote read.
 const MAX_MRO_ENTRIES: usize = 64;
+// Maximum entries to scan in a type dict when looking for `__module__`. The
+// scan is only a best-effort classifier for special renderers such as pathlib.
+const MAX_TYPE_DICT_SCAN: usize = 256;
+// Extra module-name characters to read so a prefix match can distinguish
+// `pathlib` from `pathlib._local` without accepting `pathlib2`.
+const MODULE_PREFIX_READ_AHEAD: usize = ".".len() + "...".len();
+// Word sizes used when reading CPython object fields from the target process.
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 const ISIZE_BYTES: usize = std::mem::size_of::<isize>();
 const U64_BYTES: usize = std::mem::size_of::<u64>();
@@ -90,6 +99,27 @@ pub(super) fn read_type_name<P: ProcessMemory>(
     read_c_string(handle, name_addr, max_len)
 }
 
+fn read_c_string<P: ProcessMemory>(
+    handle: &P,
+    addr: RemoteAddress,
+    max_len: usize,
+) -> chronon_process::Result<String> {
+    if addr.is_null() {
+        return Ok(String::new());
+    }
+    let buf = handle.read_memory(addr, max_len)?;
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(String::from_utf8_lossy(&buf[..end]).to_string())
+}
+
+fn read_type_ptr_field<P: ProcessMemory>(
+    handle: &P,
+    type_addr: RemoteAddress,
+    field_offset: usize,
+) -> chronon_process::Result<RemoteAddress> {
+    handle.read_ptr(type_addr + field_offset)
+}
+
 pub(super) fn read_type_dict<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
@@ -97,6 +127,77 @@ pub(super) fn read_type_dict<P: ProcessMemory>(
 ) -> chronon_process::Result<RemoteAddress> {
     let layout = type_object_layout(offsets);
     read_type_ptr_field(handle, type_addr, layout.tp_dict)
+}
+
+pub(super) fn type_module_has_prefix<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    type_addr: RemoteAddress,
+    module_prefix: &str,
+) -> chronon_process::Result<bool> {
+    let dict_addr = read_type_dict(handle, offsets, type_addr)?;
+    if dict_addr.is_null() {
+        return Ok(false);
+    }
+
+    let mut cursor = DictCursor::new(handle, offsets, dict_addr)?;
+    let mut scanned = 0usize;
+    while scanned < MAX_TYPE_DICT_SCAN {
+        scanned += 1;
+        let Some(item) = cursor.next(handle)? else {
+            break;
+        };
+        let Ok(name) = read_py_str(handle, offsets, item.first, "__module__".len() as isize) else {
+            continue;
+        };
+        if name != "__module__" {
+            continue;
+        }
+        let Some(value_addr) = item.second else {
+            return Ok(false);
+        };
+        return Ok(read_py_str(
+            handle,
+            offsets,
+            value_addr,
+            module_prefix_read_chars(module_prefix),
+        )
+        .is_ok_and(|module| module_has_prefix(&module, module_prefix)));
+    }
+
+    Ok(false)
+}
+
+fn module_prefix_read_chars(module_prefix: &str) -> isize {
+    module_prefix.len().saturating_add(MODULE_PREFIX_READ_AHEAD) as isize
+}
+
+fn module_has_prefix(module: &str, module_prefix: &str) -> bool {
+    module == module_prefix
+        || module
+            .strip_prefix(module_prefix)
+            .is_some_and(|suffix| suffix.starts_with('.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{module_has_prefix, module_prefix_read_chars, MODULE_PREFIX_READ_AHEAD};
+
+    #[test]
+    fn module_prefix_matches_exact_or_dotted_child_only() {
+        assert!(module_has_prefix("pathlib", "pathlib"));
+        assert!(module_has_prefix("pathlib._local", "pathlib"));
+        assert!(!module_has_prefix("pathlib2", "pathlib"));
+    }
+
+    #[test]
+    fn module_prefix_read_budget_keeps_one_suffix_char_before_ellipsis() {
+        let module_prefix = "pathlib";
+        assert_eq!(
+            module_prefix_read_chars(module_prefix),
+            module_prefix.len().saturating_add(MODULE_PREFIX_READ_AHEAD) as isize
+        );
+    }
 }
 
 pub(super) fn type_has_descr_set<P: ProcessMemory>(
@@ -139,25 +240,4 @@ pub(super) fn read_type_mro<P: ProcessMemory>(
         out.push(type_addr);
     }
     Ok(out)
-}
-
-fn read_c_string<P: ProcessMemory>(
-    handle: &P,
-    addr: RemoteAddress,
-    max_len: usize,
-) -> chronon_process::Result<String> {
-    if addr.is_null() {
-        return Ok(String::new());
-    }
-    let buf = handle.read_memory(addr, max_len)?;
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    Ok(String::from_utf8_lossy(&buf[..end]).to_string())
-}
-
-fn read_type_ptr_field<P: ProcessMemory>(
-    handle: &P,
-    type_addr: RemoteAddress,
-    field_offset: usize,
-) -> chronon_process::Result<RemoteAddress> {
-    handle.read_ptr(type_addr + field_offset)
 }

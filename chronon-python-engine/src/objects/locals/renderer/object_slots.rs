@@ -45,19 +45,63 @@ pub(super) fn read_slot_attrs<P: ProcessMemory>(
     obj_addr: RemoteAddress,
 ) -> chronon_process::Result<Vec<SlotAttr>> {
     let mut attrs = Vec::new();
-    scan_slot_descriptors(handle, offsets, obj_addr, |name, descr_addr, cache| {
-        if let Some(attr) =
-            read_slot_attr_from_descriptor(handle, offsets, obj_addr, name, descr_addr, cache)?
-        {
-            attrs.push(attr);
-        }
-        Ok(if attrs.len() >= MAX_SLOT_ATTRS {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        })
-    })?;
+    scan_slot_descriptors(
+        handle,
+        offsets,
+        obj_addr,
+        None,
+        |name, descr_addr, cache| {
+            if let Some(attr) =
+                read_slot_attr_from_descriptor(handle, offsets, obj_addr, name, descr_addr, cache)?
+            {
+                attrs.push(attr);
+            }
+            Ok(if attrs.len() >= MAX_SLOT_ATTRS {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        },
+    )?;
     Ok(attrs)
+}
+
+pub(super) fn read_slot_values_by_names<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    obj_addr: RemoteAddress,
+    target_names: &[&str],
+) -> chronon_process::Result<Vec<Option<RemoteAddress>>> {
+    let mut values = vec![None; target_names.len()];
+    let mut found = 0usize;
+    scan_slot_descriptors(
+        handle,
+        offsets,
+        obj_addr,
+        Some(target_names),
+        |name, descr_addr, cache| {
+            let Some(idx) = target_names.iter().position(|target| *target == name) else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            if values[idx].is_some() {
+                return Ok(ControlFlow::Continue(()));
+            }
+
+            if let Some(attr) =
+                read_slot_attr_from_descriptor(handle, offsets, obj_addr, name, descr_addr, cache)?
+            {
+                values[idx] = Some(attr.value_addr);
+                found += 1;
+            }
+
+            if found == target_names.len() {
+                Ok(ControlFlow::Break(()))
+            } else {
+                Ok(ControlFlow::Continue(()))
+            }
+        },
+    )?;
+    Ok(values)
 }
 
 fn read_heap_type_info<P: ProcessMemory>(
@@ -119,6 +163,7 @@ fn scan_slot_descriptors<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
+    name_filter: Option<&[&str]>,
     mut visit: impl FnMut(
         String,
         RemoteAddress,
@@ -155,6 +200,9 @@ fn scan_slot_descriptors<P: ProcessMemory>(
             let Ok(name) = read_py_str(handle, offsets, item.first, MAX_ATTR_NAME_CHARS) else {
                 continue;
             };
+            if name_filter.is_some_and(|targets| !targets.contains(&name.as_str())) {
+                continue;
+            }
             if !seen_data_descriptor_names.insert(name.clone()) {
                 continue;
             }

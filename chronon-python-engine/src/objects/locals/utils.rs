@@ -3,10 +3,11 @@ use std::fmt::Write;
 /// Escape one byte: named escapes for `\n\r\t\\\"`, `\xNN` for anything
 /// outside printable ASCII. Shared by the `bytes` path and the `str` ASCII
 /// path so they can't drift apart.
-fn push_escaped_byte(out: &mut String, b: u8) {
+fn push_escaped_byte_with_quote(out: &mut String, b: u8, quote: char) {
     match b {
         b'\\' => out.push_str("\\\\"),
-        b'"' => out.push_str("\\\""),
+        b'"' if quote == '"' => out.push_str("\\\""),
+        b'\'' if quote == '\'' => out.push_str("\\'"),
         b'\n' => out.push_str("\\n"),
         b'\r' => out.push_str("\\r"),
         b'\t' => out.push_str("\\t"),
@@ -15,6 +16,10 @@ fn push_escaped_byte(out: &mut String, b: u8) {
             let _ = write!(out, "\\x{b:02x}");
         }
     }
+}
+
+fn push_escaped_byte(out: &mut String, b: u8) {
+    push_escaped_byte_with_quote(out, b, '"');
 }
 
 /// True if a non-ASCII codepoint is "evil" — would mislead, hide, or corrupt
@@ -41,9 +46,9 @@ fn write_unicode_escape(out: &mut String, ch: char) {
     }
 }
 
-fn push_escaped_char(out: &mut String, ch: char) {
+fn push_escaped_char(out: &mut String, ch: char, quote: char) {
     if ch.is_ascii() {
-        push_escaped_byte(out, ch as u8);
+        push_escaped_byte_with_quote(out, ch as u8, quote);
     } else if is_evil_codepoint(ch) {
         write_unicode_escape(out, ch);
     } else {
@@ -52,12 +57,20 @@ fn push_escaped_char(out: &mut String, ch: char) {
 }
 
 pub fn escape_and_quote_string(s: &str) -> String {
+    escape_and_quote_with(s, '"')
+}
+
+pub fn escape_and_single_quote_string(s: &str) -> String {
+    escape_and_quote_with(s, '\'')
+}
+
+fn escape_and_quote_with(s: &str, quote: char) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
+    out.push(quote);
     for ch in s.chars() {
-        push_escaped_char(&mut out, ch);
+        push_escaped_char(&mut out, ch, quote);
     }
-    out.push('"');
+    out.push(quote);
     out
 }
 
@@ -72,7 +85,7 @@ pub fn format_bytes(bytes: Vec<u8>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_and_quote_string, format_bytes};
+    use super::{escape_and_quote_string, escape_and_single_quote_string, format_bytes};
 
     /// One-char string from a codepoint — keeps the source ASCII-clean.
     fn one(cp: u32) -> String {
@@ -146,5 +159,17 @@ mod tests {
         );
         // Quote/backslash still get their named escapes.
         assert_eq!(escape_and_quote_string("a\"b\\c"), r#""a\"b\\c""#);
+    }
+
+    #[test]
+    fn test_single_quote_string_repr() {
+        // GIVEN
+        let raw = "can't\\nstop";
+
+        // WHEN
+        let rendered = escape_and_single_quote_string(raw);
+
+        // THEN
+        assert_eq!(rendered, "'can\\'t\\\\nstop'");
     }
 }

@@ -65,6 +65,10 @@ impl ListCursor {
             idx: 0,
         })
     }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
 }
 
 impl<P: ProcessMemory> ChildCursor<P> for ListCursor {

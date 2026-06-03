@@ -8,6 +8,7 @@ mod float;
 mod list;
 mod object;
 mod object_slots;
+mod printers;
 mod set;
 mod tuple;
 mod type_object;
@@ -74,6 +75,8 @@ pub struct Renderer<'a, P: ProcessMemory> {
     quota: TraversalQuota,
     quota_state: TraversalQuotaState,
     object_type_cache: RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
+    scalar_printer_cache: RefCell<HashMap<RemoteAddress, Option<printers::ScalarPrinter>>>,
+    scalar_repr_cache: RefCell<HashMap<RemoteAddress, Option<String>>>,
     slot_attrs_cache: RefCell<HashMap<RemoteAddress, Vec<object_slots::SlotAttr>>>,
 }
 
@@ -91,6 +94,8 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             quota,
             quota_state: TraversalQuotaState::new(),
             object_type_cache: RefCell::new(HashMap::new()),
+            scalar_printer_cache: RefCell::new(HashMap::new()),
+            scalar_repr_cache: RefCell::new(HashMap::new()),
             slot_attrs_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -108,6 +113,8 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             offsets: self.offsets,
             limits: self.limits,
             object_type_cache: &self.object_type_cache,
+            scalar_printer_cache: &self.scalar_printer_cache,
+            scalar_repr_cache: &self.scalar_repr_cache,
             slot_attrs_cache: &self.slot_attrs_cache,
         };
         let mut planner = GraphPlanner::with_state(self.quota, self.quota_state);
@@ -141,6 +148,8 @@ struct PythonGraphAdapter<'a> {
     offsets: &'a PyDebugOffsets,
     limits: RenderLimits,
     object_type_cache: &'a RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
+    scalar_printer_cache: &'a RefCell<HashMap<RemoteAddress, Option<printers::ScalarPrinter>>>,
+    scalar_repr_cache: &'a RefCell<HashMap<RemoteAddress, Option<String>>>,
     slot_attrs_cache: &'a RefCell<HashMap<RemoteAddress, Vec<object_slots::SlotAttr>>>,
 }
 
@@ -157,6 +166,48 @@ impl PythonGraphAdapter<'_> {
         let type_addr = read_object_type_addr(handle, self.offsets, addr)?;
         self.object_type_cache.borrow_mut().insert(addr, type_addr);
         Ok(type_addr)
+    }
+
+    fn scalar_printer_for<P: ProcessMemory>(
+        &self,
+        handle: &P,
+        addr: RemoteAddress,
+        type_name: &str,
+    ) -> chronon_process::Result<Option<printers::ScalarPrinter>> {
+        let Some(type_addr) = self.object_type_addr(handle, addr)? else {
+            return Ok(None);
+        };
+        if let Some(printer) = self.scalar_printer_cache.borrow().get(&type_addr).copied() {
+            return Ok(printer);
+        }
+
+        let printer =
+            printers::scalar_printer_for_type(handle, self.offsets, type_addr, type_name)?;
+        self.scalar_printer_cache
+            .borrow_mut()
+            .insert(type_addr, printer);
+        Ok(printer)
+    }
+
+    fn scalar_repr_for<P: ProcessMemory>(
+        &self,
+        handle: &P,
+        addr: RemoteAddress,
+        type_name: &str,
+        max_chars: usize,
+    ) -> chronon_process::Result<Option<String>> {
+        if let Some(cached) = self.scalar_repr_cache.borrow().get(&addr).cloned() {
+            return Ok(cached);
+        }
+
+        let repr = match self.scalar_printer_for(handle, addr, type_name)? {
+            Some(printer) => printer.render(handle, self.offsets, addr, type_name, max_chars)?,
+            None => None,
+        };
+        self.scalar_repr_cache
+            .borrow_mut()
+            .insert(addr, repr.clone());
+        Ok(repr)
     }
 }
 
@@ -199,7 +250,14 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 Some(set::container_style(&type_name)),
             ),
             NodeKind::Generic => {
-                if let Some(attr_count) =
+                if self
+                    .scalar_repr_for(handle, addr, &type_name, self.limits.max_value_chars)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    (None, None)
+                } else if let Some(attr_count) =
                     object::read_attr_count_hint(handle, self.offsets, addr, self.slot_attrs_cache)
                         .ok()
                         .flatten()
@@ -276,6 +334,15 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             | NodeKind::Tuple
             | NodeKind::Dict
             | NodeKind::Set => {
+                if summary.kind == NodeKind::Generic {
+                    if let Some(repr) = self
+                        .scalar_repr_for(handle, addr, &summary.type_name, max_chars)
+                        .ok()
+                        .flatten()
+                    {
+                        return Ok(repr);
+                    }
+                }
                 let name = if summary.type_name.is_empty() {
                     "object"
                 } else {
