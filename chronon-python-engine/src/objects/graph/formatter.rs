@@ -1,5 +1,6 @@
 use super::model::{ContainerStyle, NodeId, PlannedGraph, PlannedNode};
 use super::traits::GraphAdapter;
+use crate::objects::text::{cap_to_chars, chars_count};
 use chronon_process::ProcessMemory;
 use std::collections::HashSet;
 
@@ -181,29 +182,6 @@ impl GraphFormatter {
 
         cap_to_chars(out, max_chars)
     }
-}
-
-fn chars_count(s: &str) -> usize {
-    if s.is_ascii() {
-        s.len()
-    } else {
-        s.chars().count()
-    }
-}
-
-fn cap_to_chars(s: String, max_chars: usize) -> String {
-    if chars_count(&s) <= max_chars {
-        return s;
-    }
-    if max_chars <= ELLIPSIS.len() {
-        return ELLIPSIS[..max_chars].to_string();
-    }
-    let mut out = String::new();
-    for ch in s.chars().take(max_chars.saturating_sub(ELLIPSIS.len())) {
-        out.push(ch);
-    }
-    out.push_str(ELLIPSIS);
-    out
 }
 
 fn is_container_node(graph: &PlannedGraph, node: NodeId) -> bool {

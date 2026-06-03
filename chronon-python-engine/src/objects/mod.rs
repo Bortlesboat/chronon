@@ -9,6 +9,7 @@ mod graph;
 pub mod locals;
 pub mod reading;
 pub mod remote;
+mod text;
 mod unicode;
 
 pub use code::parse_linetable;
