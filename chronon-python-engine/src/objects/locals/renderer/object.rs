@@ -1,5 +1,6 @@
 use super::{
     dict::{read_dict_keys_nentries_hint, read_dict_nentries_hint, DictCursor},
+    object_slots::{read_slot_attrs, SlotAttr},
     type_object::{read_type_name, TypeInfo},
 };
 use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
@@ -13,7 +14,8 @@ use crate::offsets::{
     PY_TPFLAGS_TYPE_SUBCLASS,
 };
 use chronon_process::{ProcessMemory, RemoteAddress};
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 const MAX_ATTR_NAME_CHARS: isize = 128;
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
@@ -104,8 +106,10 @@ pub(super) fn read_attr_count_hint<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
+    slot_attrs_cache: &RefCell<HashMap<RemoteAddress, Vec<SlotAttr>>>,
 ) -> chronon_process::Result<Option<usize>> {
-    let count = match locate_attribute_source(handle, offsets, addr)? {
+    let source = locate_attribute_source(handle, offsets, addr)?;
+    let dict_count = match source {
         Some(AttributeSource::Dict(dict_addr)) => {
             read_dict_nentries_hint(handle, offsets, dict_addr)?
         }
@@ -115,12 +119,18 @@ pub(super) fn read_attr_count_hint<P: ProcessMemory>(
         }) => read_split_values_used_hint(handle, offsets, keys_addr, values_addr)?,
         None => 0,
     };
+    if dict_count > 0 {
+        return Ok(Some(dict_count));
+    }
+    let count = cached_slot_attrs(handle, offsets, addr, slot_attrs_cache)?.len();
     Ok((count > 0).then_some(count))
 }
 
 pub(super) struct ObjectAttrCursor {
     offsets: PyDebugOffsets,
-    dict: DictCursor,
+    dict: Option<DictCursor>,
+    slots: Vec<SlotAttr>,
+    slot_idx: usize,
     seen_labels: HashSet<String>,
 }
 
@@ -129,42 +139,83 @@ impl ObjectAttrCursor {
         handle: &P,
         offsets: &PyDebugOffsets,
         addr: RemoteAddress,
+        slot_attrs_cache: &RefCell<HashMap<RemoteAddress, Vec<SlotAttr>>>,
     ) -> chronon_process::Result<Option<Self>> {
-        let Some(source) = locate_attribute_source(handle, offsets, addr)? else {
+        let source = locate_attribute_source(handle, offsets, addr)?;
+        let slots = cached_slot_attrs(handle, offsets, addr, slot_attrs_cache)?;
+
+        if source.is_none() && slots.is_empty() {
             return Ok(None);
         };
 
         let dict = match source {
-            AttributeSource::Dict(dict_addr) => DictCursor::new(handle, offsets, dict_addr)?,
-            AttributeSource::Split {
+            Some(AttributeSource::Dict(dict_addr)) => {
+                Some(DictCursor::new(handle, offsets, dict_addr)?)
+            }
+            Some(AttributeSource::Split {
                 keys_addr,
                 values_addr,
-            } => DictCursor::from_keys_and_values(handle, offsets, keys_addr, values_addr)?,
+            }) => Some(DictCursor::from_keys_and_values(
+                handle,
+                offsets,
+                keys_addr,
+                values_addr,
+            )?),
+            None => None,
         };
 
         Ok(Some(Self {
             offsets: *offsets,
             dict,
+            slots,
+            slot_idx: 0,
             seen_labels: HashSet::new(),
         }))
     }
 }
 
+fn cached_slot_attrs<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    addr: RemoteAddress,
+    slot_attrs_cache: &RefCell<HashMap<RemoteAddress, Vec<SlotAttr>>>,
+) -> chronon_process::Result<Vec<SlotAttr>> {
+    if let Some(attrs) = slot_attrs_cache.borrow().get(&addr).cloned() {
+        return Ok(attrs);
+    }
+
+    let attrs = read_slot_attrs(handle, offsets, addr)?;
+    slot_attrs_cache.borrow_mut().insert(addr, attrs.clone());
+    Ok(attrs)
+}
+
 impl<P: ProcessMemory> ChildCursor<P> for ObjectAttrCursor {
     fn next(&mut self, handle: &P) -> chronon_process::Result<Option<CursorItem>> {
-        while let Some(item) = self.dict.next(handle)? {
-            let Some(value_addr) = item.second else {
-                continue;
-            };
-            let Ok(name) = read_py_str(handle, &self.offsets, item.first, MAX_ATTR_NAME_CHARS)
-            else {
-                continue;
-            };
-            let label = format_attr_name(name);
+        while let Some(slot) = self.slots.get(self.slot_idx) {
+            self.slot_idx += 1;
+            let label = format_attr_name(slot.name.clone());
             if !self.seen_labels.insert(label.clone()) {
                 continue;
             }
-            return Ok(Some(CursorItem::labeled(label, value_addr)));
+            return Ok(Some(CursorItem::labeled(label, slot.value_addr)));
+        }
+
+        if let Some(dict) = self.dict.as_mut() {
+            while let Some(item) = dict.next(handle)? {
+                let Some(value_addr) = item.second else {
+                    continue;
+                };
+                let Ok(name) = read_py_str(handle, &self.offsets, item.first, MAX_ATTR_NAME_CHARS)
+                else {
+                    continue;
+                };
+                let label = format_attr_name(name);
+                if !self.seen_labels.insert(label.clone()) {
+                    continue;
+                }
+                return Ok(Some(CursorItem::labeled(label, value_addr)));
+            }
+            self.dict = None;
         }
         Ok(None)
     }

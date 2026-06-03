@@ -1,8 +1,13 @@
+use super::tuple::read_tuple_len;
 use crate::buffer::{get_member_isize, get_member_u64, get_member_usize};
 use crate::objects::locals::layout::type_object_layout;
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 
+// Maximum base classes to read from `tp_mro` before treating the type walk as
+// bounded. Real MROs are small; this prevents corrupt targets from driving an
+// unbounded remote read.
+const MAX_MRO_ENTRIES: usize = 64;
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 const ISIZE_BYTES: usize = std::mem::size_of::<isize>();
 const U64_BYTES: usize = std::mem::size_of::<u64>();
@@ -83,6 +88,57 @@ pub(super) fn read_type_name<P: ProcessMemory>(
     let layout = type_object_layout(offsets);
     let name_addr = read_type_ptr_field(handle, type_addr, layout.tp_name)?;
     read_c_string(handle, name_addr, max_len)
+}
+
+pub(super) fn read_type_dict<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    type_addr: RemoteAddress,
+) -> chronon_process::Result<RemoteAddress> {
+    let layout = type_object_layout(offsets);
+    read_type_ptr_field(handle, type_addr, layout.tp_dict)
+}
+
+pub(super) fn type_has_descr_set<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    type_addr: RemoteAddress,
+) -> chronon_process::Result<bool> {
+    let layout = type_object_layout(offsets);
+    read_type_ptr_field(handle, type_addr, layout.tp_descr_set).map(|addr| !addr.is_null())
+}
+
+pub(super) fn read_type_mro<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    type_addr: RemoteAddress,
+) -> chronon_process::Result<Vec<RemoteAddress>> {
+    let layout = type_object_layout(offsets);
+    let mro_addr = read_type_ptr_field(handle, type_addr, layout.tp_mro)?;
+    if mro_addr.is_null() {
+        return Ok(vec![type_addr]);
+    }
+
+    let len = read_tuple_len(handle, offsets, mro_addr)
+        .unwrap_or(0)
+        .min(MAX_MRO_ENTRIES);
+    if len == 0 {
+        return Ok(vec![type_addr]);
+    }
+
+    let items_base = mro_addr + offsets.tuple_object.ob_item as usize;
+    let items = handle.read_memory(items_base, len * PTR_BYTES)?;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let item = RemoteAddress::new(get_member_usize(&items, i * PTR_BYTES));
+        if !item.is_null() {
+            out.push(item);
+        }
+    }
+    if out.is_empty() {
+        out.push(type_addr);
+    }
+    Ok(out)
 }
 
 fn read_c_string<P: ProcessMemory>(

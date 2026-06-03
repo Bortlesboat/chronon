@@ -7,6 +7,7 @@ mod dict;
 mod float;
 mod list;
 mod object;
+mod object_slots;
 mod set;
 mod tuple;
 mod type_object;
@@ -22,6 +23,8 @@ use crate::offsets::{
     PY_TPFLAGS_LONG_SUBCLASS, PY_TPFLAGS_TUPLE_SUBCLASS, PY_TPFLAGS_UNICODE_SUBCLASS,
 };
 use chronon_process::{ProcessMemory, RemoteAddress};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use dict::{read_dict_nentries_hint, DictCursor};
 use list::{read_list_len, ListCursor};
@@ -70,6 +73,7 @@ pub struct Renderer<'a, P: ProcessMemory> {
     pub limits: RenderLimits,
     quota: TraversalQuota,
     quota_state: TraversalQuotaState,
+    slot_attrs_cache: RefCell<HashMap<RemoteAddress, Vec<object_slots::SlotAttr>>>,
 }
 
 impl<'a, P: ProcessMemory> Renderer<'a, P> {
@@ -85,6 +89,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             limits,
             quota,
             quota_state: TraversalQuotaState::new(),
+            slot_attrs_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -96,6 +101,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
         let adapter = PythonGraphAdapter {
             offsets: self.offsets,
             limits: self.limits,
+            slot_attrs_cache: &self.slot_attrs_cache,
         };
         let mut planner = GraphPlanner::with_state(self.quota, self.quota_state);
         let graph = match planner.plan(self.handle, &adapter, addr) {
@@ -127,6 +133,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
 struct PythonGraphAdapter<'a> {
     offsets: &'a PyDebugOffsets,
     limits: RenderLimits,
+    slot_attrs_cache: &'a RefCell<HashMap<RemoteAddress, Vec<object_slots::SlotAttr>>>,
 }
 
 impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
@@ -168,10 +175,11 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 Some(set::container_style(&type_name)),
             ),
             NodeKind::Generic => {
-                if let Some(attr_count) = object::read_attr_count_hint(handle, self.offsets, addr)
-                    .ok()
-                    .flatten()
-                    .filter(|count| *count > 0)
+                if let Some(attr_count) =
+                    object::read_attr_count_hint(handle, self.offsets, addr, self.slot_attrs_cache)
+                        .ok()
+                        .flatten()
+                        .filter(|count| *count > 0)
                 {
                     (
                         Some(attr_count),
@@ -212,8 +220,10 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             NodeKind::Tuple => Some(Box::new(TupleCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Dict => Some(Box::new(DictCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Set => Some(Box::new(SetCursor::new(handle, self.offsets, addr)?)),
-            NodeKind::Generic => object::ObjectAttrCursor::new(handle, self.offsets, addr)?
-                .map(|cursor| Box::new(cursor) as Box<dyn ChildCursor<P>>),
+            NodeKind::Generic => {
+                object::ObjectAttrCursor::new(handle, self.offsets, addr, self.slot_attrs_cache)?
+                    .map(|cursor| Box::new(cursor) as Box<dyn ChildCursor<P>>)
+            }
             _ => None,
         };
         Ok(cursor)

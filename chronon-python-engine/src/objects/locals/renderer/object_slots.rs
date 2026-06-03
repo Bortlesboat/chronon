@@ -1,0 +1,237 @@
+use super::{
+    dict::DictCursor,
+    type_object::{
+        read_object_type_addr, read_type_dict, read_type_mro, read_type_name, type_has_descr_set,
+        TypeInfo,
+    },
+};
+use crate::buffer::{get_member_i32, get_member_isize, get_member_usize};
+use crate::objects::graph::ChildCursor;
+use crate::objects::locals::layout::{
+    member_def_is_absolute_object_slot, member_def_layout, member_descriptor_layout,
+};
+use crate::objects::reading::read_py_str;
+use crate::offsets::{PyDebugOffsets, PY_TPFLAGS_HEAPTYPE};
+use chronon_process::{ProcessMemory, RemoteAddress};
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
+
+const MAX_ATTR_NAME_CHARS: isize = 128;
+const MAX_CLASS_DICT_SCAN: usize = 512;
+const MAX_SLOT_ATTRS: usize = 64;
+const PTR_BYTES: usize = std::mem::size_of::<usize>();
+
+#[derive(Debug, Clone)]
+pub(super) struct SlotAttr {
+    pub name: String,
+    pub value_addr: RemoteAddress,
+}
+
+#[derive(Default)]
+struct DescriptorTypeCache {
+    type_addr: HashMap<RemoteAddress, Option<RemoteAddress>>,
+    info: HashMap<RemoteAddress, DescriptorTypeInfo>,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+struct DescriptorTypeInfo {
+    is_data_descriptor: Option<bool>,
+    is_member_descriptor: Option<bool>,
+}
+
+pub(super) fn read_slot_attrs<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    obj_addr: RemoteAddress,
+) -> chronon_process::Result<Vec<SlotAttr>> {
+    let mut attrs = Vec::new();
+    scan_slot_descriptors(handle, offsets, obj_addr, |name, descr_addr, cache| {
+        if let Some(attr) =
+            read_slot_attr_from_descriptor(handle, offsets, obj_addr, name, descr_addr, cache)?
+        {
+            attrs.push(attr);
+        }
+        Ok(if attrs.len() >= MAX_SLOT_ATTRS {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    })?;
+    Ok(attrs)
+}
+
+fn read_heap_type_info<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    obj_addr: RemoteAddress,
+) -> chronon_process::Result<Option<TypeInfo>> {
+    let Some(type_info) = TypeInfo::read(handle, offsets, obj_addr)? else {
+        return Ok(None);
+    };
+    if type_info.flags & PY_TPFLAGS_HEAPTYPE == 0 {
+        return Ok(None);
+    }
+    Ok(Some(type_info))
+}
+
+fn read_slot_attr_from_descriptor<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    obj_addr: RemoteAddress,
+    name: String,
+    descr_addr: RemoteAddress,
+    descriptor_cache: &mut DescriptorTypeCache,
+) -> chronon_process::Result<Option<SlotAttr>> {
+    if !is_member_descriptor(handle, offsets, descr_addr, descriptor_cache)? {
+        return Ok(None);
+    }
+
+    if name.is_empty() || name == "__dict__" || name == "__weakref__" {
+        return Ok(None);
+    }
+
+    let descr_layout = member_descriptor_layout(offsets);
+    let descr = handle.read_memory(descr_addr, descr_layout.size)?;
+    let member_addr = RemoteAddress::new(get_member_usize(&descr, descr_layout.d_member));
+    if member_addr.is_null() {
+        return Ok(None);
+    }
+
+    let member_layout = member_def_layout();
+    let member = handle.read_memory(member_addr, member_layout.size)?;
+    let member_type = get_member_i32(&member, member_layout.typ);
+    let member_flags = get_member_i32(&member, member_layout.flags);
+    let member_offset = get_member_isize(&member, member_layout.offset);
+
+    if !member_def_is_absolute_object_slot(member_type, member_flags, member_offset) {
+        return Ok(None);
+    }
+
+    let value_addr = handle.read_ptr(obj_addr + member_offset as usize)?;
+    if value_addr.is_null() || !value_addr.is_aligned(PTR_BYTES) {
+        return Ok(None);
+    }
+
+    Ok(Some(SlotAttr { name, value_addr }))
+}
+
+fn scan_slot_descriptors<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    obj_addr: RemoteAddress,
+    mut visit: impl FnMut(
+        String,
+        RemoteAddress,
+        &mut DescriptorTypeCache,
+    ) -> chronon_process::Result<ControlFlow<()>>,
+) -> chronon_process::Result<()> {
+    let Some(type_info) = read_heap_type_info(handle, offsets, obj_addr)? else {
+        return Ok(());
+    };
+
+    let mut descriptor_cache = DescriptorTypeCache::default();
+    let mut seen_data_descriptor_names = HashSet::new();
+    for class_addr in read_type_mro(handle, offsets, type_info.addr)? {
+        let dict_addr = read_type_dict(handle, offsets, class_addr)?;
+        if dict_addr.is_null() {
+            continue;
+        }
+
+        let Ok(mut cursor) = DictCursor::new(handle, offsets, dict_addr) else {
+            continue;
+        };
+        let mut scanned = 0usize;
+        while scanned < MAX_CLASS_DICT_SCAN {
+            scanned += 1;
+            let Some(item) = cursor.next(handle)? else {
+                break;
+            };
+            let Some(descr_addr) = item.second else {
+                continue;
+            };
+            if !is_data_descriptor(handle, offsets, descr_addr, &mut descriptor_cache)? {
+                continue;
+            }
+            let Ok(name) = read_py_str(handle, offsets, item.first, MAX_ATTR_NAME_CHARS) else {
+                continue;
+            };
+            if !seen_data_descriptor_names.insert(name.clone()) {
+                continue;
+            }
+            if visit(name, descr_addr, &mut descriptor_cache)?.is_break() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_member_descriptor<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    descr_addr: RemoteAddress,
+    descriptor_cache: &mut DescriptorTypeCache,
+) -> chronon_process::Result<bool> {
+    let Some(type_addr) = descriptor_type_addr(handle, offsets, descr_addr, descriptor_cache)?
+    else {
+        return Ok(false);
+    };
+    if let Some(is_member) = descriptor_cache
+        .info
+        .get(&type_addr)
+        .and_then(|info| info.is_member_descriptor)
+    {
+        return Ok(is_member);
+    }
+
+    let is_member = read_type_name(handle, offsets, type_addr, MAX_ATTR_NAME_CHARS as usize)
+        .is_ok_and(|name| name == "member_descriptor");
+    descriptor_cache
+        .info
+        .entry(type_addr)
+        .or_default()
+        .is_member_descriptor = Some(is_member);
+    Ok(is_member)
+}
+
+fn is_data_descriptor<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    descr_addr: RemoteAddress,
+    descriptor_cache: &mut DescriptorTypeCache,
+) -> chronon_process::Result<bool> {
+    let Some(type_addr) = descriptor_type_addr(handle, offsets, descr_addr, descriptor_cache)?
+    else {
+        return Ok(false);
+    };
+    if let Some(is_data_descriptor) = descriptor_cache
+        .info
+        .get(&type_addr)
+        .and_then(|info| info.is_data_descriptor)
+    {
+        return Ok(is_data_descriptor);
+    }
+
+    let is_data_descriptor = type_has_descr_set(handle, offsets, type_addr)?;
+    descriptor_cache
+        .info
+        .entry(type_addr)
+        .or_default()
+        .is_data_descriptor = Some(is_data_descriptor);
+    Ok(is_data_descriptor)
+}
+
+fn descriptor_type_addr<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    descr_addr: RemoteAddress,
+    descriptor_cache: &mut DescriptorTypeCache,
+) -> chronon_process::Result<Option<RemoteAddress>> {
+    if let Some(type_addr) = descriptor_cache.type_addr.get(&descr_addr).copied() {
+        return Ok(type_addr);
+    }
+
+    let type_addr = read_object_type_addr(handle, offsets, descr_addr)?;
+    descriptor_cache.type_addr.insert(descr_addr, type_addr);
+    Ok(type_addr)
+}
