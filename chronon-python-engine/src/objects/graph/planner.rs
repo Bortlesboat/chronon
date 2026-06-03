@@ -1,4 +1,4 @@
-use super::model::{NodeId, NodeKind, PlannedEdge, PlannedGraph, PlannedNode};
+use super::model::{NodeId, NodeSummary, PlannedEdge, PlannedGraph, PlannedNode};
 use super::quota::{TraversalQuota, TraversalQuotaState};
 use super::traits::GraphAdapter;
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
@@ -151,10 +151,9 @@ impl GraphPlanner {
             };
 
             if let Some(parent) = graph.nodes.get_mut(&parent_id) {
-                parent.edges.push(PlannedEdge {
-                    first: first_id,
-                    second: second_id,
-                });
+                parent
+                    .edges
+                    .push(PlannedEdge::new(cursor_item.label, first_id, second_id));
             }
 
             self.enqueue_container_child(graph, frontier, first_id, depth + 1);
@@ -195,7 +194,7 @@ impl GraphPlanner {
         let Some(node) = graph.nodes.get(&child_id) else {
             return;
         };
-        if !node.summary.kind.is_container() || node.expanded {
+        if node.summary.container_style.is_none() || node.expanded {
             return;
         }
         let child_count_hint = node.summary.child_count_hint;
@@ -214,7 +213,7 @@ impl GraphPlanner {
         let Some(node) = graph.nodes.get(&node_id) else {
             return false;
         };
-        !node.expanded && node.summary.kind.is_container() && depth < self.quota.max_depth
+        !node.expanded && node.summary.container_style.is_some() && depth < self.quota.max_depth
     }
 
     fn mark_truncated(&self, graph: &mut PlannedGraph, node_id: NodeId) {
@@ -273,7 +272,7 @@ impl GraphPlanner {
             let Some(node) = graph.nodes.get(item_id) else {
                 continue;
             };
-            let score = salience_score(node.summary.kind, node.summary.child_count_hint, depth);
+            let score = salience_score(&node.summary, depth);
             if score > best_score {
                 best_score = score;
                 best_idx = idx;
@@ -284,15 +283,15 @@ impl GraphPlanner {
     }
 }
 
-fn salience_score(kind: NodeKind, child_count_hint: Option<usize>, depth: usize) -> i32 {
+fn salience_score(summary: &NodeSummary, depth: usize) -> i32 {
     let mut score = 0i32;
-    if kind.is_container() {
+    if summary.container_style.is_some() {
         score += 3;
     } else {
         score += 2;
     }
 
-    if let Some(count) = child_count_hint {
+    if let Some(count) = summary.child_count_hint {
         if count == 0 {
             score -= 3;
         } else if (1..=32).contains(&count) {

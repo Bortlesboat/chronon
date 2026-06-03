@@ -119,9 +119,19 @@ impl GraphFormatter {
             }
             let edge_budget = remaining - comma_len;
 
-            // Render all children in this edge, joined by kv_separator.
             let mut rendered = String::new();
             let mut child_budget = edge_budget;
+            if let Some(label) = &edge.label {
+                let label_len = chars_count(label);
+                if child_budget < label_len + kv_sep_len + MIN_ANY_CHILD_BUDGET {
+                    omitted_for_budget = true;
+                    break;
+                }
+                rendered.push_str(label);
+                rendered.push_str(style.kv_separator);
+                child_budget -= label_len + kv_sep_len;
+            }
+
             for (i, child) in edge.children().enumerate() {
                 if i > 0 {
                     if child_budget < kv_sep_len + MIN_ANY_CHILD_BUDGET {
@@ -131,11 +141,9 @@ impl GraphFormatter {
                     child_budget -= kv_sep_len;
                     rendered.push_str(style.kv_separator);
                 }
-                if child_budget < MIN_ANY_CHILD_BUDGET {
-                    omitted_for_budget = true;
-                    break 'edges;
-                }
-                if is_container_node(ctx.graph, child) && child_budget < MIN_CONTAINER_CHILD_BUDGET
+                if child_budget < MIN_ANY_CHILD_BUDGET
+                    || (is_container_node(ctx.graph, child)
+                        && child_budget < MIN_CONTAINER_CHILD_BUDGET)
                 {
                     omitted_for_budget = true;
                     break 'edges;
@@ -262,10 +270,7 @@ mod tests {
     ) -> (NodeId, PlannedNode) {
         let edges = child_ids
             .iter()
-            .map(|&c| PlannedEdge {
-                first: NodeId(c),
-                second: None,
-            })
+            .map(|&c| PlannedEdge::new(None, NodeId(c), None))
             .collect();
         (
             NodeId(id),

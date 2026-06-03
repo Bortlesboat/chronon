@@ -2,9 +2,11 @@ use super::model::NodeSummary;
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 
 /// One item yielded by a [`ChildCursor`]: either a single element address
-/// (lists, tuples, sets) or a key-value pair of addresses (dicts).
-#[derive(Debug, Clone, Copy)]
+/// (lists, tuples, sets), a key-value pair of addresses (dicts), or a labeled
+/// value address (object attributes).
+#[derive(Debug, Clone)]
 pub struct CursorItem {
+    pub label: Option<String>,
     pub first: RemoteAddress,
     pub second: Option<RemoteAddress>,
 }
@@ -13,6 +15,7 @@ impl CursorItem {
     #[must_use]
     pub fn single(addr: RemoteAddress) -> Self {
         Self {
+            label: None,
             first: addr,
             second: None,
         }
@@ -21,8 +24,18 @@ impl CursorItem {
     #[must_use]
     pub fn pair(first: RemoteAddress, second: RemoteAddress) -> Self {
         Self {
+            label: None,
             first,
             second: Some(second),
+        }
+    }
+
+    #[must_use]
+    pub fn labeled(label: String, value: RemoteAddress) -> Self {
+        Self {
+            label: Some(label),
+            first: value,
+            second: None,
         }
     }
 }

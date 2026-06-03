@@ -78,14 +78,26 @@ pub struct NodeSummary {
 }
 
 /// A single edge in the planned graph — either a one-child edge (list/tuple/set
-/// element) or a two-child edge (dict key-value pair).
-#[derive(Debug, Clone, Copy)]
+/// element), a two-child edge (dict key-value pair), or a labeled one-child
+/// edge (object attribute).
+#[derive(Debug, Clone)]
 pub struct PlannedEdge {
+    pub label: Option<String>,
     pub first: NodeId,
     pub second: Option<NodeId>,
 }
 
 impl PlannedEdge {
+    #[must_use]
+    pub fn new(label: Option<String>, first: NodeId, second: Option<NodeId>) -> Self {
+        debug_assert!(label.is_none() || second.is_none());
+        Self {
+            label,
+            first,
+            second,
+        }
+    }
+
     pub fn children(&self) -> impl Iterator<Item = NodeId> {
         std::iter::once(self.first).chain(self.second)
     }
