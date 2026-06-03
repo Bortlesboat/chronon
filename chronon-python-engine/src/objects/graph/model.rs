@@ -1,4 +1,5 @@
 use chronon_process::RemoteAddress;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Delimiter and bracket configuration for rendering a container type.
@@ -6,8 +7,8 @@ use std::collections::HashMap;
 pub struct ContainerStyle {
     pub open: &'static str,
     pub close: &'static str,
-    pub empty: &'static str,
-    pub prefix: &'static str,
+    pub empty: Cow<'static, str>,
+    pub prefix: Cow<'static, str>,
     pub suffix: &'static str,
     pub kv_separator: &'static str,
     /// When true, a trailing comma is appended after the last element when

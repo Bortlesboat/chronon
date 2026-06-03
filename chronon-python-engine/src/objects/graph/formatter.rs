@@ -91,7 +91,7 @@ impl GraphFormatter {
             return cap_to_chars(style.empty.to_string(), max_chars);
         }
 
-        let prefix_len = chars_count(style.prefix);
+        let prefix_len = chars_count(style.prefix.as_ref());
         let suffix_len = chars_count(style.suffix);
         let open_len = chars_count(style.open);
         let close_len = chars_count(style.close);
@@ -287,8 +287,8 @@ mod tests {
         ContainerStyle {
             open: "(",
             close: ")",
-            empty: "()",
-            prefix: "",
+            empty: "()".into(),
+            prefix: "".into(),
             suffix: "",
             kv_separator: "",
             trailing_comma_singleton: true,
@@ -299,8 +299,8 @@ mod tests {
         ContainerStyle {
             open: "[",
             close: "]",
-            empty: "[]",
-            prefix: "",
+            empty: "[]".into(),
+            prefix: "".into(),
             suffix: "",
             kv_separator: "",
             trailing_comma_singleton: false,

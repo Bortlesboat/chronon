@@ -22,8 +22,8 @@ pub(super) fn container_style() -> ContainerStyle {
     ContainerStyle {
         open: "(",
         close: ")",
-        empty: "()",
-        prefix: "",
+        empty: "()".into(),
+        prefix: "".into(),
         suffix: "",
         kv_separator: "",
         trailing_comma_singleton: true,

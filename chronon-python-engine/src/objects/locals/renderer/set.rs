@@ -25,8 +25,8 @@ pub(super) fn container_style(type_name: &str) -> ContainerStyle {
         ContainerStyle {
             open: "{",
             close: "}",
-            empty: "frozenset()",
-            prefix: "frozenset(",
+            empty: "frozenset()".into(),
+            prefix: "frozenset(".into(),
             suffix: ")",
             kv_separator: "",
             trailing_comma_singleton: false,
@@ -35,8 +35,8 @@ pub(super) fn container_style(type_name: &str) -> ContainerStyle {
         ContainerStyle {
             open: "{",
             close: "}",
-            empty: "set()",
-            prefix: "",
+            empty: "set()".into(),
+            prefix: "".into(),
             suffix: "",
             kv_separator: "",
             trailing_comma_singleton: false,
