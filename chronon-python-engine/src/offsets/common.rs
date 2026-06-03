@@ -16,8 +16,16 @@ pub const FRAME_OWNED_BY_GENERATOR: u8 = 1;
 pub const FRAME_OWNED_BY_FRAME_OBJECT: u8 = 2;
 pub const FRAME_OWNED_BY_INTERPRETER: u8 = 3;
 
+pub const PY_TPFLAGS_INLINE_VALUES: u64 = 1 << 2;
+pub const PY_TPFLAGS_MANAGED_DICT: u64 = 1 << 4;
+pub const PY_TPFLAGS_HEAPTYPE: u64 = 1 << 9;
 pub const PY_TPFLAGS_LONG_SUBCLASS: u64 = 1 << 24;
+pub const PY_TPFLAGS_LIST_SUBCLASS: u64 = 1 << 25;
+pub const PY_TPFLAGS_TUPLE_SUBCLASS: u64 = 1 << 26;
+pub const PY_TPFLAGS_BYTES_SUBCLASS: u64 = 1 << 27;
 pub const PY_TPFLAGS_UNICODE_SUBCLASS: u64 = 1 << 28;
+pub const PY_TPFLAGS_DICT_SUBCLASS: u64 = 1 << 29;
+pub const PY_TPFLAGS_TYPE_SUBCLASS: u64 = 1 << 31;
 
 #[cfg(target_pointer_width = "64")]
 pub const PYLONG_BITS_IN_DIGIT: u32 = 30;

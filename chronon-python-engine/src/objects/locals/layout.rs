@@ -37,6 +37,13 @@ pub(crate) struct SetEntryLayout {
     pub size: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TypeObjectLayout {
+    pub tp_name: usize,
+    pub tp_flags: usize,
+    pub tp_flags_from_debug_offsets: bool,
+}
+
 #[repr(C)]
 struct DictKeysV312 {
     dk_refcnt: isize,
@@ -111,6 +118,41 @@ struct SetEntry {
     hash: isize,
 }
 
+#[repr(C)]
+struct PyVarObjectPrefixFallback {
+    ob_base: PyObjectPrefixFallback,
+    ob_size: isize,
+}
+
+#[repr(C)]
+struct TypeObjectPrefixFallback {
+    ob_base: PyVarObjectPrefixFallback,
+    payload: TypeObjectPayload,
+}
+
+#[repr(C)]
+struct TypeObjectPayload {
+    tp_name: usize,
+    tp_basicsize: isize,
+    tp_itemsize: isize,
+    tp_dealloc: usize,
+    tp_vectorcall_offset: isize,
+    tp_getattr: usize,
+    tp_setattr: usize,
+    tp_as_async: usize,
+    tp_repr: usize,
+    tp_as_number: usize,
+    tp_as_sequence: usize,
+    tp_as_mapping: usize,
+    tp_hash: usize,
+    tp_call: usize,
+    tp_str: usize,
+    tp_getattro: usize,
+    tp_setattro: usize,
+    tp_as_buffer: usize,
+    tp_flags: usize,
+}
+
 pub(crate) fn dict_keys_layout(offsets: &PyDebugOffsets) -> DictKeysLayout {
     if offsets.minor_version() >= PY_MINOR_WITH_DICTKEYS_MUTEX_LAYOUT {
         // CPython 3.13+ uses compatible offsets for these fields in both GIL and
@@ -183,5 +225,22 @@ pub(crate) fn set_entry_layout() -> SetEntryLayout {
         key: std::mem::offset_of!(SetEntry, key),
         hash: std::mem::offset_of!(SetEntry, hash),
         size: std::mem::size_of::<SetEntry>(),
+    }
+}
+
+pub(crate) fn type_object_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
+    let fallback = type_object_fallback_layout(offsets);
+    TypeObjectLayout {
+        tp_name: if offsets.type_object.tp_name != 0 {
+            offsets.type_object.tp_name as usize
+        } else {
+            std::mem::offset_of!(TypeObjectPrefixFallback, tp_name)
+        },
+        tp_flags: if offsets.type_object.tp_flags != 0 {
+            offsets.type_object.tp_flags as usize
+        } else {
+            std::mem::offset_of!(TypeObjectPrefixFallback, tp_flags)
+        },
+        tp_flags_from_debug_offsets: offsets.type_object.tp_flags != 0,
     }
 }

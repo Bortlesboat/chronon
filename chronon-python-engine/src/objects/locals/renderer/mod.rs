@@ -8,28 +8,26 @@ mod float;
 mod list;
 mod set;
 mod tuple;
+mod type_object;
 
-use crate::buffer::{get_member_u64, get_member_usize};
 use crate::objects::graph::{
     ChildCursor, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind, NodeSummary,
     TraversalQuota, TraversalQuotaState,
 };
 use crate::objects::locals::utils::{escape_and_quote_string, format_bytes};
 use crate::objects::reading::{read_py_bytes, read_py_long, read_py_str};
-use crate::offsets::PyDebugOffsets;
+use crate::offsets::{
+    PyDebugOffsets, PY_TPFLAGS_BYTES_SUBCLASS, PY_TPFLAGS_DICT_SUBCLASS,
+    PY_TPFLAGS_LIST_SUBCLASS, PY_TPFLAGS_LONG_SUBCLASS, PY_TPFLAGS_TUPLE_SUBCLASS,
+    PY_TPFLAGS_UNICODE_SUBCLASS,
+};
 use chronon_process::{ProcessMemory, RemoteAddress};
 
 use dict::{read_dict_nentries_hint, DictCursor};
 use list::{read_list_len, ListCursor};
 use set::{read_set_used_hint, SetCursor};
 use tuple::{read_tuple_len, TupleCursor};
-
-const PY_TPFLAGS_LONG_SUBCLASS: u64 = 1 << 24;
-const PY_TPFLAGS_LIST_SUBCLASS: u64 = 1 << 25;
-const PY_TPFLAGS_TUPLE_SUBCLASS: u64 = 1 << 26;
-const PY_TPFLAGS_BYTES_SUBCLASS: u64 = 1 << 27;
-const PY_TPFLAGS_UNICODE_SUBCLASS: u64 = 1 << 28;
-const PY_TPFLAGS_DICT_SUBCLASS: u64 = 1 << 29;
+use type_object::{read_object_type_addr, read_type_name, TypeInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalBinding {
@@ -142,8 +140,16 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             });
         }
 
+        let Some(type_addr) = read_object_type_addr(handle, self.offsets, addr)? else {
+            return Ok(NodeSummary {
+                kind: NodeKind::None,
+                type_name: String::new(),
+                child_count_hint: Some(0),
+                container_style: None,
+            });
+        };
         let (kind, type_name) =
-            classify_object(handle, self.offsets, self.limits.max_type_name, addr)?;
+            classify_type(handle, self.offsets, self.limits.max_type_name, type_addr)?;
         let (child_count_hint, container_style) = match kind {
             NodeKind::List => (
                 read_list_len(handle, self.offsets, addr).ok(),
@@ -227,28 +233,14 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
 /// remote memory read for the type-name C string in the common case (int,
 /// list, tuple, bytes, str, dict are all identifiable by their subclass
 /// flag bits alone).
-fn classify_object<P: ProcessMemory>(
+fn classify_type<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     max_type_name: usize,
-    obj_addr: RemoteAddress,
+    type_ptr: RemoteAddress,
 ) -> chronon_process::Result<(NodeKind, String)> {
-    let pyobject_size = offsets.pyobject.size as usize;
-    let obj = handle.read_memory(obj_addr, pyobject_size)?;
-    let type_ptr = RemoteAddress::new(get_member_usize(&obj, offsets.pyobject.ob_type as usize));
-
-    if type_ptr.is_null() {
-        return Ok((NodeKind::None, String::new()));
-    }
-
-    let type_size = offsets.type_object.size as usize;
-    let typ = handle.read_memory(type_ptr, type_size)?;
-
-    let flags = if offsets.type_object.tp_flags != 0 {
-        get_member_u64(&typ, offsets.type_object.tp_flags as usize)
-    } else {
-        0
-    };
+    let type_info = TypeInfo::read_type(handle, offsets, type_ptr)?;
+    let flags = type_info.flags;
 
     let subclass_bits = flags & SUBCLASS_MASK;
 
@@ -267,8 +259,7 @@ fn classify_object<P: ProcessMemory>(
     // - LONG_SUBCLASS needs name to distinguish bool from int
     // - float, NoneType, set, frozenset have no subclass flag
     // - Generic/unknown types need the name for display
-    let name_ptr = RemoteAddress::new(get_member_usize(&typ, offsets.type_object.tp_name as usize));
-    let name = read_c_string(handle, name_ptr, max_type_name).unwrap_or_default();
+    let name = read_type_name(handle, offsets, type_ptr, max_type_name).unwrap_or_default();
 
     if subclass_bits == PY_TPFLAGS_LONG_SUBCLASS {
         let kind = if name == "bool" {
@@ -293,17 +284,4 @@ fn classify_object<P: ProcessMemory>(
         _ => NodeKind::Generic,
     };
     Ok((kind, name))
-}
-
-fn read_c_string<P: ProcessMemory>(
-    handle: &P,
-    addr: RemoteAddress,
-    max_len: usize,
-) -> chronon_process::Result<String> {
-    if addr.is_null() {
-        return Ok(String::new());
-    }
-    let buf = handle.read_memory(addr, max_len)?;
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    Ok(String::from_utf8_lossy(&buf[..end]).to_string())
 }
