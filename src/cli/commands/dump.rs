@@ -686,8 +686,11 @@ fn print_results(
                         writeln!(out, "{}", rendered_frame.text())?;
                         if opts.display.locals {
                             if let Some(frame_locals) = locals_for_frame {
-                                let local_lines =
-                                    super::dump_locals::format_frame_locals(frame_locals);
+                                let is_last_frame = rendered_index + 1 == visible_frame_count;
+                                let local_lines = super::dump_locals::format_frame_locals(
+                                    frame_locals,
+                                    is_last_frame,
+                                );
                                 if rendered_frame.has_source() && !local_lines.is_empty() {
                                     writeln!(out)?;
                                 }
