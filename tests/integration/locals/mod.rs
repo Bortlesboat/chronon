@@ -5,6 +5,7 @@ mod bytes_type;
 mod dict_type;
 mod float_type;
 mod graph_traversal;
+mod instance_attrs;
 mod int_type;
 mod list_type;
 mod locals_disabled;
