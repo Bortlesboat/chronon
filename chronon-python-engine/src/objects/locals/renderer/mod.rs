@@ -73,6 +73,7 @@ pub struct Renderer<'a, P: ProcessMemory> {
     pub limits: RenderLimits,
     quota: TraversalQuota,
     quota_state: TraversalQuotaState,
+    object_type_cache: RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
     slot_attrs_cache: RefCell<HashMap<RemoteAddress, Vec<object_slots::SlotAttr>>>,
 }
 
@@ -89,8 +90,13 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             limits,
             quota,
             quota_state: TraversalQuotaState::new(),
+            object_type_cache: RefCell::new(HashMap::new()),
             slot_attrs_cache: RefCell::new(HashMap::new()),
         }
+    }
+
+    pub fn reset_quota_state(&mut self) {
+        self.quota_state = TraversalQuotaState::new();
     }
 
     pub fn render(&mut self, addr: RemoteAddress) -> (NodeKind, String) {
@@ -101,6 +107,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
         let adapter = PythonGraphAdapter {
             offsets: self.offsets,
             limits: self.limits,
+            object_type_cache: &self.object_type_cache,
             slot_attrs_cache: &self.slot_attrs_cache,
         };
         let mut planner = GraphPlanner::with_state(self.quota, self.quota_state);
@@ -133,7 +140,24 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
 struct PythonGraphAdapter<'a> {
     offsets: &'a PyDebugOffsets,
     limits: RenderLimits,
+    object_type_cache: &'a RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
     slot_attrs_cache: &'a RefCell<HashMap<RemoteAddress, Vec<object_slots::SlotAttr>>>,
+}
+
+impl PythonGraphAdapter<'_> {
+    fn object_type_addr<P: ProcessMemory>(
+        &self,
+        handle: &P,
+        addr: RemoteAddress,
+    ) -> chronon_process::Result<Option<RemoteAddress>> {
+        if let Some(type_addr) = self.object_type_cache.borrow().get(&addr).copied() {
+            return Ok(type_addr);
+        }
+
+        let type_addr = read_object_type_addr(handle, self.offsets, addr)?;
+        self.object_type_cache.borrow_mut().insert(addr, type_addr);
+        Ok(type_addr)
+    }
 }
 
 impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
@@ -147,7 +171,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             });
         }
 
-        let Some(type_addr) = read_object_type_addr(handle, self.offsets, addr)? else {
+        let Some(type_addr) = self.object_type_addr(handle, addr)? else {
             return Ok(NodeSummary {
                 kind: NodeKind::None,
                 type_name: String::new(),

@@ -37,13 +37,12 @@ pub fn read_frame_locals<P: ProcessMemory>(
 
     let limits = RenderLimits::default();
 
+    let mut renderer = Renderer::new(handle, debug_offsets, limits);
     for (idx, (name, addr)) in names.into_iter().zip(slots).enumerate() {
         if addr.is_null() {
             continue;
         }
-        // Keep rendering budget independent per binding so one large value
-        // does not degrade the rest of locals in the frame.
-        let mut renderer = Renderer::new(handle, debug_offsets, limits);
+        renderer.reset_quota_state();
         let (kind, value) = renderer.render(addr);
         out.push(LocalBinding {
             name,
