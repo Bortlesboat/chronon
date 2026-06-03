@@ -766,7 +766,7 @@ mod tests {
                 python,
                 NativeTuningArgs::default(),
                 false,
-                false,
+                None,
                 false,
             ),
         }

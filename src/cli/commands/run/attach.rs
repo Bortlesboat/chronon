@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, process};
 
+#[cfg(feature = "native")]
 use chronon::ThreadSelection;
 use chronon_process::startup::ExecutableKind;
 use chronon_process::state::process_exists;
@@ -23,7 +24,9 @@ use crate::cli::output::{
     internal_subprocess_profiler_active, symbols, target_pid_diagnostic, write_ui_line,
     UiEventKind,
 };
-use crate::cli::unwinder::{AnyUnwinder, InitializedAnyUnwinder, UninitUnwinder};
+#[cfg(feature = "native")]
+use crate::cli::unwinder::AnyUnwinder;
+use crate::cli::unwinder::{InitializedAnyUnwinder, UninitUnwinder};
 use crate::subprocess_tracker::{
     log_subprocess_warning, subprocess_mode_tag, SUBPROCESS_EXIT_ATTACH_FAILED,
     SUBPROCESS_EXIT_TARGET_GONE,
@@ -152,6 +155,7 @@ fn write_internal_subprocess_attached(pid: i32, capture: crate::cli::CaptureOpti
     );
 }
 
+#[cfg(feature = "native")]
 fn internal_native_only_capture() -> crate::cli::CaptureOptions {
     crate::cli::CaptureOptions {
         native_only: true,

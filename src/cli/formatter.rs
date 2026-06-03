@@ -30,6 +30,7 @@ impl DisplayFilters {
 
     /// Clear filters that only act on Python frames — they're dead weight in
     /// native-only mode and would silently drift if new ones get added.
+    #[cfg(feature = "native")]
     #[must_use]
     pub fn for_native_only(mut self) -> Self {
         self.importlib = false;

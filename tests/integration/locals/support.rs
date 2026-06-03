@@ -12,67 +12,134 @@ pub struct BoundValue {
     pub value: String,
 }
 
-pub fn run_script_and_get_locals(
+pub type LocalBindings = Vec<BoundValue>;
+pub type LocalsByFunction = HashMap<String, LocalBindings>;
+pub type LocalsByThread = Vec<LocalsByFunction>;
+
+pub fn run_script_and_get_locals(script_body: &str, locals_enabled: bool) -> LocalsByThread {
+    run_script_and_get_locals_with_frames(script_body, locals_enabled, &[])
+}
+
+pub fn run_script_and_get_locals_with_frames(
     script_body: &str,
     locals_enabled: bool,
-) -> Vec<HashMap<String, Vec<BoundValue>>> {
-    let (listener, port) = create_server_socket_ephemeral();
-    let script = format!(
-        r#"
-import socket
-import time
-{script_body}
-"#
+    required_frames: &[&str],
+) -> LocalsByThread {
+    run_script_and_get_locals_with_mode_and_frames(
+        script_body,
+        locals_enabled,
+        chronon::LocalRenderMode::Normal,
+        required_frames,
     )
-    .replace("{port}", &port.to_string());
+}
 
-    let fixture = PythonFixture::spawn_script(&script);
-    let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
-    wait_for_signal(&mut stream, b"ready").expect("Failed to receive ready signal");
+pub fn run_script_and_get_locals_with_mode_and_frames(
+    script_body: &str,
+    locals_enabled: bool,
+    locals_mode: chronon::LocalRenderMode,
+    required_frames: &[&str],
+) -> LocalsByThread {
+    let (fixture, _stream) = spawn_locals_script(script_body);
 
-    let config = UnwinderConfig {
-        python: chronon::PythonUnwindConfig {
-            locals: locals_enabled,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    collect_locals_from_process(fixture.pid(), config)
+    collect_locals_from_process(
+        fixture.pid(),
+        locals_config(locals_enabled, locals_mode),
+        required_frames,
+    )
 }
 
 #[cfg(target_os = "linux")]
 pub fn run_script_and_get_locals_for_core(
     script_body: &str,
     locals_enabled: bool,
-) -> Option<Vec<HashMap<String, Vec<BoundValue>>>> {
-    let (listener, port) = create_server_socket_ephemeral();
+) -> Option<LocalsByThread> {
+    run_script_and_get_locals_for_core_with_mode_and_frames(
+        script_body,
+        locals_enabled,
+        chronon::LocalRenderMode::Normal,
+        &[],
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_script_and_get_locals_for_core_with_mode_and_frames(
+    script_body: &str,
+    locals_enabled: bool,
+    locals_mode: chronon::LocalRenderMode,
+    required_frames: &[&str],
+) -> Option<LocalsByThread> {
+    let (fixture, _stream) = spawn_locals_script(script_body);
+
+    let core_path = generate_core_file(fixture.pid())?;
+
+    let by_thread = collect_locals_from_core(
+        &core_path,
+        locals_config(locals_enabled, locals_mode),
+        required_frames,
+    );
+    let _ = std::fs::remove_file(core_path);
+    Some(by_thread)
+}
+
+#[cfg(target_os = "linux")]
+pub fn with_core_locals(
+    script_body: &str,
+    locals_enabled: bool,
+    required_frames: &[&str],
+    skip_label: &str,
+    assert_locals: impl FnOnce(LocalsByThread),
+) {
+    with_core_locals_with_mode(
+        script_body,
+        locals_enabled,
+        chronon::LocalRenderMode::Normal,
+        required_frames,
+        skip_label,
+        assert_locals,
+    );
+}
+
+#[cfg(target_os = "linux")]
+pub fn with_core_locals_with_mode(
+    script_body: &str,
+    locals_enabled: bool,
+    locals_mode: chronon::LocalRenderMode,
+    required_frames: &[&str],
+    skip_label: &str,
+    assert_locals: impl FnOnce(LocalsByThread),
+) {
+    let Some(threads) = run_script_and_get_locals_for_core_with_mode_and_frames(
+        script_body,
+        locals_enabled,
+        locals_mode,
+        required_frames,
+    ) else {
+        eprintln!("Skipping {skip_label}: gcore unavailable");
+        return;
+    };
+    assert_locals(threads);
+}
+
+fn spawn_locals_script(script_body: &str) -> (PythonFixture, std::net::TcpStream) {
     let script = format!(
         r#"
 import socket
 import time
 {script_body}
 "#
-    )
-    .replace("{port}", &port.to_string());
+    );
+    spawn_ready_python_fixture(&script, b"ready").expect("Failed to receive ready signal")
+}
 
-    let fixture = PythonFixture::spawn_script(&script);
-    let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
-    wait_for_signal(&mut stream, b"ready").expect("Failed to receive ready signal");
-
-    let config = UnwinderConfig {
+fn locals_config(locals_enabled: bool, locals_mode: chronon::LocalRenderMode) -> UnwinderConfig {
+    UnwinderConfig {
         python: chronon::PythonUnwindConfig {
             locals: locals_enabled,
+            locals_mode,
             ..Default::default()
         },
         ..Default::default()
-    };
-
-    let core_path = generate_core_file(fixture.pid())?;
-
-    let by_thread = collect_locals_from_core(&core_path, config);
-    let _ = std::fs::remove_file(core_path);
-    Some(by_thread)
+    }
 }
 
 pub fn simple_roundtrip_script(argument_literal: &str) -> String {
@@ -101,9 +168,54 @@ pub fn binding_value<'a>(bindings: &'a [BoundValue], name: &str) -> Option<&'a s
         .map(|b| b.value.as_str())
 }
 
-fn collect_frame_bindings_by_func(
-    thread: &chronon::ThreadInfo,
-) -> HashMap<String, Vec<BoundValue>> {
+pub fn local_value<'a>(bindings: &'a [BoundValue], name: &str) -> &'a str {
+    binding_value(bindings, name).unwrap_or_else(|| panic!("{name} missing"))
+}
+
+fn frame_map_with<'a>(threads: &'a [LocalsByFunction], functions: &[&str]) -> &'a LocalsByFunction {
+    threads
+        .iter()
+        .find(|frame_map| {
+            functions
+                .iter()
+                .all(|function| frame_map.contains_key(*function))
+        })
+        .expect("expected thread with requested Python frames")
+}
+
+pub fn frame_bindings<'a>(
+    threads: &'a [LocalsByFunction],
+    required_frames: &[&str],
+    frame_name: &str,
+) -> &'a [BoundValue] {
+    frame_map_with(threads, required_frames)
+        .get(frame_name)
+        .unwrap_or_else(|| panic!("{frame_name} missing"))
+}
+
+pub fn assert_contains<I, S>(value: &str, needles: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for needle in needles {
+        let needle = needle.as_ref();
+        assert!(value.contains(needle), "missing {needle} in {value}");
+    }
+}
+
+pub fn assert_not_contains<I, S>(value: &str, needles: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for needle in needles {
+        let needle = needle.as_ref();
+        assert!(!value.contains(needle), "unexpected {needle} in {value}");
+    }
+}
+
+fn collect_frame_bindings_by_func(thread: &chronon::ThreadInfo) -> LocalsByFunction {
     let mut out = HashMap::new();
     let mut locals_iter = thread.python_frame_locals.as_ref().map(|v| v.iter());
 
@@ -135,7 +247,8 @@ fn collect_frame_bindings_by_func(
 fn collect_locals_from_process(
     pid: i32,
     config: UnwinderConfig,
-) -> Vec<HashMap<String, Vec<BoundValue>>> {
+    required_frames: &[&str],
+) -> LocalsByThread {
     let mut by_thread = Vec::new();
     for _ in 0..MAX_TRIES {
         let unwinder =
@@ -155,14 +268,14 @@ fn collect_locals_from_process(
             .map(collect_frame_bindings_by_func)
             .collect();
 
-        if !by_thread.is_empty() {
+        if has_required_frames(&by_thread, required_frames) {
             break;
         }
         std::thread::sleep(RETRY_DELAY);
     }
     assert!(
-        !by_thread.is_empty(),
-        "No thread traces collected from process"
+        has_required_frames(&by_thread, required_frames),
+        "No thread traces collected from process with required frames: {required_frames:?}"
     );
     by_thread
 }
@@ -171,7 +284,8 @@ fn collect_locals_from_process(
 fn collect_locals_from_core(
     core_path: &std::path::Path,
     config: UnwinderConfig,
-) -> Vec<HashMap<String, Vec<BoundValue>>> {
+    required_frames: &[&str],
+) -> LocalsByThread {
     let mut by_thread = Vec::new();
     for _ in 0..MAX_TRIES {
         let mut unwinder =
@@ -193,16 +307,26 @@ fn collect_locals_from_core(
             .map(collect_frame_bindings_by_func)
             .collect();
 
-        if !by_thread.is_empty() {
+        if has_required_frames(&by_thread, required_frames) {
             break;
         }
         std::thread::sleep(RETRY_DELAY);
     }
     assert!(
-        !by_thread.is_empty(),
-        "No thread traces collected from core"
+        has_required_frames(&by_thread, required_frames),
+        "No thread traces collected from core with required frames: {required_frames:?}"
     );
     by_thread
+}
+
+fn has_required_frames(threads: &[LocalsByFunction], required_frames: &[&str]) -> bool {
+    !threads.is_empty()
+        && (required_frames.is_empty()
+            || threads.iter().any(|frame_map| {
+                required_frames
+                    .iter()
+                    .all(|frame_name| frame_map.contains_key(*frame_name))
+            }))
 }
 
 #[cfg(target_os = "linux")]

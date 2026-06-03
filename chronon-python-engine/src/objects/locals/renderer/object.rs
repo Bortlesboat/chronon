@@ -266,11 +266,8 @@ impl<P: ProcessMemory> ChildCursor<P> for ObjectAttrCursor {
             }
         }
 
-        loop {
-            let item = match self.dict.as_mut() {
-                Some(dict) => dict.next(handle)?,
-                None => break,
-            };
+        while let Some(dict) = self.dict.as_mut() {
+            let item = dict.next(handle)?;
             let Some(item) = item else {
                 self.dict = None;
                 break;

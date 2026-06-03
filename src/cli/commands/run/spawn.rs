@@ -7,6 +7,7 @@
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+#[cfg(feature = "native")]
 use std::time::Duration;
 
 use chronon_process::startup::ExecutableKind;

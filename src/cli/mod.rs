@@ -563,8 +563,7 @@ mod tests {
             ["chronon", "dump", "--pid", "1234", "--locals=everything"],
             ["chronon", "dump", "--pid", "1234", "--locals=normalish"],
         ];
-        let unsupported_explicit_args =
-            ["chronon", "dump", "--pid", "1234", "--locals", "verbose"];
+        let unsupported_explicit_args = ["chronon", "dump", "--pid", "1234", "--locals", "verbose"];
 
         // WHEN / THEN
         for args in invalid_value_cases {
