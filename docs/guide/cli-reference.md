@@ -272,6 +272,13 @@ target's process tree once (no polling) and emits a `Subprocess dump:`
 summary line reporting how many descendants were dumped, skipped (vanished
 or not Python), and failed to attach.
 
+Because the `--pid` target is treated as the tree root under
+`--subprocesses`, it may itself be a non-Python process (a shell wrapper,
+a supervisor, a launcher); Chronon prints a one-line warning and continues
+the sweep with whatever Python descendants exist. With `--native` or
+`--native-only` the root is dumped natively like any other non-Python
+process instead.
+
 
 ### Core file options
 

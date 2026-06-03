@@ -188,7 +188,9 @@ enum TargetRole {
 }
 
 /// Result of dumping one live process under `--subprocesses`. The primary
-/// target only ever yields `Dumped` (every miss exits via `fatal_with`).
+/// target yields `Dumped` or, under `--subprocesses` for a non-Python root,
+/// `Skipped` (see [`dump_live_pid`] for the exception). Every other primary
+/// miss exits via `fatal_with`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveDumpOutcome {
     Dumped,
@@ -534,11 +536,18 @@ fn dispatch_dump(
     }
 }
 
-/// Dump a single live process. Behaves strictly for the [`TargetRole::Primary`]
-/// target (every miss exits via `fatal_with`, preserving single-target output)
-/// and best-effort for descendants under `--subprocesses` (misses are skipped
-/// via [`skip_or_fatal`] or warned about via [`warn_or_fatal`] and reported back
-/// as a [`LiveDumpOutcome`]).
+/// Dump a single live process. The [`TargetRole::Primary`] target is strict
+/// (almost every miss exits via `fatal_with`) and descendants under
+/// `--subprocesses` are best-effort (misses are skipped via [`skip_or_fatal`]
+/// or warned about via [`warn_or_fatal`] and reported back as a
+/// [`LiveDumpOutcome`]).
+///
+/// The one exception to the strict-primary rule: when `--subprocesses` is set
+/// and the primary turns out not to be a Python process, we warn and continue
+/// the sweep instead of aborting. The user explicitly asked to walk a tree, so
+/// a non-Python root is acceptable as long as Python descendants exist (or we
+/// can report that none do). Genuine attach failures on the primary still
+/// fatal, since they usually mean we can't read the tree at all.
 fn dump_live_pid(
     out: &mut impl Write,
     p: i32,
@@ -595,6 +604,17 @@ fn dump_live_pid(
             #[cfg(feature = "native")]
             if not_python && opts.capture.native {
                 return dump_native_only_live(out, p, config.native, opts, role);
+            }
+            // Order matters: warn-and-skip runs *before* the runtime-search
+            // diagnostic below, so debug-tracing users don't pay for noise on
+            // a root we're about to drop. (Policy lives on `dump_live_pid`.)
+            if not_python && matches!(role, TargetRole::Primary) && opts.subprocesses {
+                warn_with(
+                    CliDiagnostic::warning(non_python_summary(p))
+                        .detail("`--subprocesses` will sweep its descendants for Python processes.")
+                        .fix("Add `--native` or `--native-only` to also dump non-Python processes in the tree."),
+                );
+                return Ok(LiveDumpOutcome::Skipped);
             }
             // Primary target only: this verbose runtime-search report helps the
             // one process the user named, but would be noise if repeated for
@@ -709,6 +729,15 @@ fn dump_descendants(
     // Sort for stable, predictable output regardless of discovery order.
     descendants.sort_unstable();
 
+    // Dump bodies go to the (block-buffered, on a non-tty) stdout writer while
+    // warnings and the summary go straight to stderr. Flush stdout before any
+    // stderr emission below — whether the empty-tree summary or per-child
+    // warnings — so a merged stream (`2>&1 | less`) keeps every dump ahead of
+    // the line that describes it. (When the primary was skipped — e.g. a
+    // non-Python root under `--subprocesses` — the buffer is empty and the
+    // flush is a no-op.)
+    out.flush()?;
+
     if descendants.is_empty() {
         write_summary_line(format_args!(
             "{} No subprocesses found under PID {}",
@@ -717,13 +746,6 @@ fn dump_descendants(
         ));
         return Ok(());
     }
-
-    // Dump bodies go to the (block-buffered, on a non-tty) stdout writer while
-    // warnings and the summary go straight to stderr. Flush stdout before each
-    // stderr emission so a merged stream (`2>&1 | less`) keeps every dump ahead
-    // of the line that describes it — starting with the already-written primary
-    // dump, which must precede the first subprocess warning or the summary.
-    out.flush()?;
 
     let mut dumped = 0usize;
     let mut skipped = 0usize;

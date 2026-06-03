@@ -1229,6 +1229,51 @@ parent_worker()
     }
 
     #[test]
+    fn test_dump_subprocesses_non_python_primary_is_not_fatal() {
+        // GIVEN a non-Python primary process (a tight C loop with no Python
+        // descendants). Without `--subprocesses` this would fatal with a
+        // "not Python" diagnostic; with `--subprocesses` the primary is just
+        // the tree root, so Chronon should warn and continue.
+        let (child, _temp_dir) = spawn_native_sleeper();
+        let native_pid = child.id() as i32;
+        let _guard = scopeguard::guard(child, |mut c| {
+            let _ = c.kill();
+            let _ = c.wait();
+        });
+
+        // WHEN
+        let output = run_chronon(&["dump", "-p", &native_pid.to_string(), "--subprocesses"]);
+
+        // THEN the run succeeds, the user sees a warning naming the program
+        // (the sleeper's /proc/<pid>/exe is readable, so non_python_summary
+        // takes the rich-form branch), and the sweep reports no descendants
+        // (since the sleeper doesn't spawn any). The key property is that exit
+        // status is 0: historically this exact invocation aborted before
+        // reaching the descendant sweep.
+        assert_chronon_success(
+            &output,
+            "Dump --subprocesses with non-Python primary should not fatal",
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            combined.contains(&format!("Process {native_pid} is running")),
+            "Output should warn that the primary is not a Python process and name the program.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains(", not Python."),
+            "Warning should end with the canonical 'not Python.' phrasing from non_python_summary.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains(&format!("No subprocesses found under PID {native_pid}")),
+            "Output should report the empty descendant sweep.\nGot: {combined}"
+        );
+    }
+
+    #[test]
     fn test_dump_no_source_flag() {
         // GIVEN
         let (fixture, _stream) = setup_python_with_socket(30);
@@ -1257,11 +1302,17 @@ parent_worker()
             !out_with.is_empty(),
             "Dump with-source output should not be empty"
         );
+
+        // Source lines render as `> N | code`; the " | " separator is unique
+        // to that layout (diagnostics use box-drawing, not ASCII pipe).
+        let source_marker = " | ";
         assert!(
-            out_without.len() < out_with.len(),
-            "--no-source output ({} bytes) should be shorter than with-source output ({} bytes)",
-            out_without.len(),
-            out_with.len()
+            out_with.contains(source_marker),
+            "with-source output should contain a source line marker {source_marker:?}.\nGot:\n{out_with}"
+        );
+        assert!(
+            !out_without.contains(source_marker),
+            "--no-source output should not contain a source line marker {source_marker:?}.\nGot:\n{out_without}"
         );
     }
 

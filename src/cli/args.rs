@@ -309,7 +309,11 @@ pub(crate) struct DumpArgs {
     /// Also dump every descendant process (one stack dump per process).
     ///
     /// By default only Python descendants are dumped; combine with
-    /// --native or --native-only to include non-Python processes.
+    /// --native or --native-only to include non-Python processes. In the
+    /// default mode the --pid target may itself be non-Python: it is
+    /// treated as the tree root, warned about, and skipped while its
+    /// descendants are swept. With --native or --native-only the root
+    /// is dumped natively like any other non-Python process.
     #[arg(
         long,
         requires = "pid",

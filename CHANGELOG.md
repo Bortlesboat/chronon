@@ -18,7 +18,11 @@ This file records the changes in each release.
   snapshot (no polling), and a trailing `Subprocess dump: N dumped,
   M skipped, K failed` summary reports the sweep. Best-effort for
   descendants — a child that has exited or can't be attached is
-  skipped or warned about without aborting the rest. Cannot be
+  skipped or warned about without aborting the rest. Under
+  `--subprocesses` the `--pid` target itself may be non-Python
+  (a shell wrapper, supervisor, or launcher): Chronon warns once and
+  carries on with whatever Python descendants exist, instead of
+  aborting as it would for a bare `chronon dump --pid`. Cannot be
   combined with `--core`.
 
 ## [0.6.0] - 2026-05-27
