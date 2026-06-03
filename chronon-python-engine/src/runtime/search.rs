@@ -425,18 +425,29 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
         }
         candidates_examined += 1;
 
-        let section_offset = match section_offset_by_path.get(&entry.path) {
-            Some(cached) => *cached,
-            None => {
-                let computed = elf_section_load_offset(secname, Path::new(&entry.path))?;
-                section_offset_by_path.insert(entry.path.clone(), computed);
-                computed
-            }
+        let candidate = match section_offset_by_path.get(&entry.path) {
+            Some(Some(offset)) => entry.start_addr + offset,
+            Some(None) => continue,
+            None => match elf_section_load_offset(secname, Path::new(&entry.path)) {
+                Ok(computed) => {
+                    section_offset_by_path.insert(entry.path.clone(), computed);
+                    match computed {
+                        Some(offset) => entry.start_addr + offset,
+                        None => continue,
+                    }
+                }
+                // Deleted .so: section headers aren't mapped, so scan for the
+                // `b"xdebugpy"` cookie in `_PyRuntime` instead. Only meaningful
+                // for the PyRuntime search; other lookups just bubble the error.
+                Err(_) if secname == "PyRuntime" && !Path::new(&entry.path).exists() => {
+                    match scan_mapping_for_pyruntime_cookie(&process, &entry) {
+                        Some(base) => base,
+                        None => continue,
+                    }
+                }
+                Err(e) => return Err(e),
+            },
         };
-        let Some(offset) = section_offset else {
-            continue;
-        };
-        let candidate = entry.start_addr + offset;
 
         if !validate_pyruntime_cookie(&process, candidate)? {
             cookie_mismatches += 1;
@@ -503,6 +514,89 @@ fn validate_pyruntime_cookie<P: chronon_process::ProcessMemory>(
         Err(_) => Ok(false),
     };
     Ok(cookie_at(0)? || cookie_at(PY312_DEBUG_OFFSETS_OFFSET)?)
+}
+
+/// Recover `_PyRuntime` by scanning a writable mapping for the `b"xdebugpy"`
+/// cookie. Used when libpython's on-disk file is gone, so we can't read its
+/// section headers.
+#[cfg(target_os = "linux")]
+fn scan_mapping_for_pyruntime_cookie<P: chronon_process::ProcessMemory>(
+    process: &P,
+    entry: &ProcMapsEntry,
+) -> Option<usize> {
+    use crate::offsets::PY_DEBUG_COOKIE;
+    use chronon_process::RemoteAddress;
+
+    // The cookie only lives in writable `.PyRuntime` data, so skip RO mappings.
+    if !entry.perms.contains('w') {
+        return None;
+    }
+    let len = entry.end_addr.checked_sub(entry.start_addr)?;
+
+    // Overlap by `cookie.len() - 1` so a cookie straddling a chunk is still found.
+    const CHUNK: usize = 1 << 20;
+    let overlap = PY_DEBUG_COOKIE.len() - 1;
+    let mut pos = 0usize;
+    while pos < len {
+        let want = CHUNK.min(len - pos);
+        let bytes = process
+            .read_memory(RemoteAddress::new(entry.start_addr + pos), want)
+            .ok()?;
+        for off in memchr::memmem::find_iter(&bytes, &PY_DEBUG_COOKIE[..]) {
+            let cookie_addr = entry.start_addr + pos + off;
+            if let Some(base) = pyruntime_base_from_cookie_hit(process, cookie_addr) {
+                return Some(base);
+            }
+        }
+        if want <= overlap {
+            break;
+        }
+        pos += want - overlap;
+    }
+    None
+}
+
+/// Resolve a cookie hit to the `_PyRuntime` base. The cookie sits at offset 0
+/// in `PyDebugOffsetsHeader` (3.13+) or `PY312_DEBUG_OFFSETS_OFFSET` into
+/// `_PyRuntime` (patched 3.12 fork). Probe the `version` field of each layout
+/// to disambiguate; unrecognised versions are false positives.
+#[cfg(target_os = "linux")]
+fn pyruntime_base_from_cookie_hit<P: chronon_process::ProcessMemory>(
+    process: &P,
+    cookie_addr: usize,
+) -> Option<usize> {
+    use crate::offsets::v312::PyDebugOffsets312;
+    use crate::offsets::{
+        debug_offsets_size_for_version, PyDebugOffsetsHeader, PY312_DEBUG_OFFSETS_OFFSET,
+    };
+    use chronon_process::RemoteAddress;
+
+    // offset_of!(_, cookie) is 0 in both structs; keep the subtraction explicit
+    // so a future field shuffle still computes the right distance.
+    const VERSION_OFF_3_13PLUS: usize = std::mem::offset_of!(PyDebugOffsetsHeader, version)
+        - std::mem::offset_of!(PyDebugOffsetsHeader, cookie);
+    const VERSION_OFF_3_12PATCHED: usize = std::mem::offset_of!(PyDebugOffsets312, version)
+        - std::mem::offset_of!(PyDebugOffsets312, cookie);
+
+    let probe = |version_off: usize| -> Option<(u32, u32)> {
+        let raw: u64 = process
+            .read_value(RemoteAddress::new(cookie_addr + version_off))
+            .ok()?;
+        let major = ((raw >> 24) & 0xFF) as u32;
+        let minor = ((raw >> 16) & 0xFF) as u32;
+        debug_offsets_size_for_version(major, minor).map(|_| (major, minor))
+    };
+
+    // 3.13+ stores its header at offset 0, so the cookie IS the runtime base.
+    if let Some((_, minor)) = probe(VERSION_OFF_3_13PLUS) {
+        if minor != 12 {
+            return Some(cookie_addr);
+        }
+    }
+    if let Some((_, 12)) = probe(VERSION_OFF_3_12PATCHED) {
+        return cookie_addr.checked_sub(PY312_DEBUG_OFFSETS_OFFSET);
+    }
+    None
 }
 
 /// Find a section's runtime address in ELF data.
@@ -1477,5 +1571,78 @@ fffff0103000-fffff0124000 rw-p 00000000 00:00 0                          [stack]
         mock.set_memory(addr_b, b"junkjunk");
         mock.set_memory(addr_b + PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE);
         assert!(validate_pyruntime_cookie(&mock, addr_b).unwrap());
+    }
+
+    /// Pack a `PY_VERSION_HEX` with just major/minor. Mirrors the decoders in
+    /// `PyDebugOffsetsHeader::{major,minor}_version` which read bits 24..32
+    /// and 16..24 respectively.
+    #[cfg(target_os = "linux")]
+    fn py_version_hex(major: u32, minor: u32) -> u64 {
+        (u64::from(major) << 24) | (u64::from(minor) << 16)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_pyruntime_base_from_cookie_hit_upstream_3_13plus_returns_cookie_addr() {
+        // 3.13+ layout: header sits at offset 0, so cookie addr IS runtime base.
+        use crate::offsets::{PyDebugOffsetsHeader, PY_DEBUG_COOKIE};
+        use chronon_process::MockProcess;
+
+        let header = PyDebugOffsetsHeader {
+            cookie: *PY_DEBUG_COOKIE,
+            version: py_version_hex(3, 14),
+        };
+        let mock = MockProcess::new(1);
+        let cookie_addr: usize = 0x7000_0000_0000;
+        mock.set_memory(cookie_addr, bytemuck::bytes_of(&header));
+
+        assert_eq!(
+            pyruntime_base_from_cookie_hit(&mock, cookie_addr),
+            Some(cookie_addr),
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_pyruntime_base_from_cookie_hit_patched_3_12_backs_off_to_runtime_base() {
+        // 3.12 patched: header sits PY312_DEBUG_OFFSETS_OFFSET into _PyRuntime,
+        // so runtime base = cookie_addr minus that offset.
+        use crate::offsets::v312::PyDebugOffsets312;
+        use crate::offsets::{PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE};
+        use bytemuck::Zeroable;
+        use chronon_process::MockProcess;
+
+        let mut offsets = PyDebugOffsets312::zeroed();
+        offsets.cookie[..PY_DEBUG_COOKIE.len()].copy_from_slice(PY_DEBUG_COOKIE);
+        offsets.version = py_version_hex(3, 12);
+
+        let mock = MockProcess::new(1);
+        let runtime_addr: usize = 0x7000_0000_0000;
+        let cookie_addr = runtime_addr + PY312_DEBUG_OFFSETS_OFFSET;
+        mock.set_memory(cookie_addr, bytemuck::bytes_of(&offsets));
+
+        assert_eq!(
+            pyruntime_base_from_cookie_hit(&mock, cookie_addr),
+            Some(runtime_addr),
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_pyruntime_base_from_cookie_hit_rejects_unknown_version() {
+        // Stray "xdebugpy" with an unsupported version is a false positive; the
+        // scan loop relies on None to keep walking for the real one.
+        use crate::offsets::{PyDebugOffsetsHeader, PY_DEBUG_COOKIE};
+        use chronon_process::MockProcess;
+
+        let header = PyDebugOffsetsHeader {
+            cookie: *PY_DEBUG_COOKIE,
+            version: py_version_hex(3, 11),
+        };
+        let mock = MockProcess::new(1);
+        let cookie_addr: usize = 0x7000_0000_0000;
+        mock.set_memory(cookie_addr, bytemuck::bytes_of(&header));
+
+        assert_eq!(pyruntime_base_from_cookie_hit(&mock, cookie_addr), None);
     }
 }

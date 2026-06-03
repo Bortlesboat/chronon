@@ -206,6 +206,404 @@ pub(crate) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo>
     })
 }
 
+/// A target object's ELF header and program headers, read back from its still-
+/// mapped image. Section headers and `.symtab` aren't mapped, so only data
+/// reachable via `PT_LOAD`/`PT_DYNAMIC`/`PT_NOTE`/`PT_GNU_EH_FRAME` is available.
+#[cfg(target_os = "linux")]
+struct MappedImage {
+    process: chronon_process::LinuxProcess,
+    elf: Elf<'static>,
+    ctx: Ctx,
+    /// AVMA = SVMA + `load_bias` for any address in this object.
+    load_bias: u64,
+    base_svma: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl MappedImage {
+    fn map(pid: i32, header_avma: u64) -> Result<Self> {
+        use chronon_process::{LinuxProcess, ProcessMemory, RemoteAddress};
+        let oops =
+            |msg: String| Error::RuntimeError(format!("memory ELF recovery (pid {pid}): {msg}"));
+        let process = LinuxProcess::new(pid).map_err(|e| oops(e.to_string()))?;
+        let read = |avma: u64, len: u64| -> Result<Vec<u8>> {
+            let len = usize::try_from(len).map_err(|_| oops("length overflow".into()))?;
+            process
+                .read_memory(RemoteAddress::new(avma as usize), len)
+                .map_err(|e| oops(e.to_string()))
+        };
+
+        // ELF header and program-header table both live at the start of the
+        // first PT_LOAD, so file offsets == image offsets and we can let goblin
+        // decode the phdrs straight from the read.
+        let header = Elf::parse_header(&read(header_avma, 64)?).map_err(|e| oops(e.to_string()))?;
+        if header.e_phnum == 0 {
+            return Err(oops("no program headers".into()));
+        }
+        let phdr_end = header.e_phoff + u64::from(header.e_phnum) * u64::from(header.e_phentsize);
+        let image = read(header_avma, phdr_end)?;
+        let mut elf = Elf::lazy_parse(header).map_err(|e| oops(e.to_string()))?;
+        let ctx = Ctx::new(
+            if elf.is_64 {
+                Container::Big
+            } else {
+                Container::Little
+            },
+            if elf.little_endian {
+                Endian::Little
+            } else {
+                Endian::Big
+            },
+        );
+        elf.program_headers = ProgramHeader::parse(
+            &image,
+            header.e_phoff as usize,
+            header.e_phnum as usize,
+            ctx,
+        )
+        .map_err(|e| oops(e.to_string()))?;
+
+        let base_svma = calculate_base_svma(&elf);
+        let load_bias = header_avma.wrapping_sub(base_svma);
+        Ok(Self {
+            process,
+            elf,
+            ctx,
+            load_bias,
+            base_svma,
+        })
+    }
+
+    fn read(&self, avma: u64, len: u64) -> Result<Vec<u8>> {
+        use chronon_process::{ProcessMemory, RemoteAddress};
+        let len = usize::try_from(len)
+            .map_err(|_| Error::RuntimeError("memory ELF recovery: length overflow".into()))?;
+        self.process
+            .read_memory(RemoteAddress::new(avma as usize), len)
+            .map_err(|e| Error::RuntimeError(format!("memory ELF recovery: {e}")))
+    }
+
+    fn read_svma(&self, svma: u64, len: u64) -> Result<Vec<u8>> {
+        self.read(svma.wrapping_add(self.load_bias), len)
+    }
+}
+
+/// Reconstruct unwind sections from a still-mapped image whose on-disk file is
+/// gone. `.text`/`.got` are unrecoverable (section headers aren't mapped) so
+/// mapping resolution falls back to the recovered `PT_LOAD` segments.
+#[cfg(target_os = "linux")]
+pub(crate) fn load_elf_sections_from_memory(pid: i32, header_avma: u64) -> Result<ElfSectionInfo> {
+    use goblin::elf::program_header::PT_GNU_EH_FRAME;
+
+    const MAX_SECTION: u64 = 64 * 1024 * 1024;
+
+    let oops = |msg: String| Error::RuntimeError(format!("memory ELF recovery (pid {pid}): {msg}"));
+    let img = MappedImage::map(pid, header_avma)?;
+    let elf = &img.elf;
+
+    let load_segments = collect_load_segments(elf);
+    if load_segments.is_empty() {
+        return Err(oops("no PT_LOAD segments".into()));
+    }
+    let base_svma = img.base_svma;
+
+    let mut eh_frame_svma = None;
+    let mut eh_frame = None;
+    let mut eh_frame_hdr_svma = None;
+    let mut eh_frame_hdr = None;
+    if let Some(ph) = elf
+        .program_headers
+        .iter()
+        .find(|ph| ph.p_type == PT_GNU_EH_FRAME)
+    {
+        let (hdr_svma, hdr_size) = (ph.p_vaddr, ph.p_filesz);
+        if (5..=MAX_SECTION).contains(&hdr_size) {
+            let hdr = img.read_svma(hdr_svma, hdr_size)?;
+            if let Some(frame_svma) = decode_eh_frame_ptr(&hdr, hdr_svma, elf.little_endian) {
+                // .eh_frame runs to the end of its enclosing PT_LOAD. Over-reading
+                // is safe: framehop binary-searches via .eh_frame_hdr.
+                let end = load_segments
+                    .iter()
+                    .find(|s| frame_svma >= s.p_vaddr && frame_svma < s.p_vaddr + s.p_filesz)
+                    .map(|s| s.p_vaddr + s.p_filesz);
+                if let Some(end) = end {
+                    let len = end.saturating_sub(frame_svma).min(MAX_SECTION);
+                    if len > 0 {
+                        let bytes = img.read_svma(frame_svma, len)?;
+                        eh_frame_svma = Some(frame_svma);
+                        eh_frame = Some(ElfSectionData::owned(bytes));
+                    }
+                }
+            }
+            eh_frame_hdr_svma = Some(hdr_svma);
+            eh_frame_hdr = Some(ElfSectionData::owned(hdr));
+        }
+    }
+
+    if eh_frame.is_none() && eh_frame_hdr.is_none() {
+        return Err(oops("no .eh_frame recoverable from memory".into()));
+    }
+
+    Ok(ElfSectionInfo {
+        base_svma,
+        text_svma: None,
+        text_file_range: None,
+        eh_frame_svma,
+        eh_frame,
+        eh_frame_hdr_svma,
+        eh_frame_hdr,
+        got_svma: None,
+        load_segments: load_segments.into_boxed_slice(),
+    })
+}
+
+/// A function symbol recovered from a deleted object's still-mapped `.dynsym`.
+#[cfg(target_os = "linux")]
+pub(crate) struct MemFuncSym {
+    /// Function start in SVMA (link-time address) space.
+    pub svma_start: u64,
+    /// Function size in bytes (0 when the symbol carried none).
+    pub size: u64,
+    pub name: String,
+}
+
+/// Recover exported function symbols from a deleted object's mapped `.dynsym`,
+/// sizing the table from `DT_GNU_HASH` (or `DT_HASH`). The static `.symtab` is
+/// gone with the file; this is the best we can do for naming native frames.
+#[cfg(target_os = "linux")]
+pub(crate) fn load_dynamic_symbols_from_memory(
+    pid: i32,
+    header_avma: u64,
+) -> Result<Vec<MemFuncSym>> {
+    use goblin::elf::dynamic::{
+        Dyn, DT_GNU_HASH, DT_HASH, DT_NULL, DT_STRSZ, DT_STRTAB, DT_SYMTAB,
+    };
+    use goblin::elf::program_header::PT_DYNAMIC;
+    use goblin::elf::sym::Sym;
+    use scroll::ctx::SizeWith;
+    use scroll::Pread;
+
+    const MAX_DYNSTR: u64 = 16 * 1024 * 1024;
+    const MAX_SYMS: usize = 2_000_000;
+
+    let oops =
+        |msg: String| Error::RuntimeError(format!("memory dynsym recovery (pid {pid}): {msg}"));
+    let img = MappedImage::map(pid, header_avma)?;
+    let ctx = img.ctx;
+
+    // A d_ptr is either a link-time SVMA (small, file-relative) or an AVMA the
+    // loader already rebased. Anything at/above the load base is an AVMA.
+    let to_avma = |p: u64| {
+        if p >= header_avma {
+            p
+        } else {
+            p.wrapping_add(img.load_bias)
+        }
+    };
+
+    let dyn_ph = img
+        .elf
+        .program_headers
+        .iter()
+        .find(|ph| ph.p_type == PT_DYNAMIC)
+        .ok_or_else(|| oops("no PT_DYNAMIC segment".into()))?;
+    let dyn_bytes = img.read_svma(dyn_ph.p_vaddr, dyn_ph.p_memsz)?;
+
+    let mut symtab_avma = None;
+    let mut strtab_avma = None;
+    let mut strsz = None;
+    let mut gnu_hash_avma = None;
+    let mut hash_avma = None;
+    let dyn_size = Dyn::size_with(&ctx);
+    let mut off = 0usize;
+    while off + dyn_size <= dyn_bytes.len() {
+        let entry: Dyn = dyn_bytes
+            .gread_with(&mut off, ctx)
+            .map_err(|e: goblin::error::Error| oops(e.to_string()))?;
+        match entry.d_tag {
+            DT_NULL => break,
+            DT_SYMTAB => symtab_avma = Some(to_avma(entry.d_val)),
+            DT_STRTAB => strtab_avma = Some(to_avma(entry.d_val)),
+            DT_STRSZ => strsz = Some(entry.d_val),
+            DT_GNU_HASH => gnu_hash_avma = Some(to_avma(entry.d_val)),
+            DT_HASH => hash_avma = Some(to_avma(entry.d_val)),
+            _ => {}
+        }
+    }
+    let symtab_avma = symtab_avma.ok_or_else(|| oops("no DT_SYMTAB".into()))?;
+    let strtab_avma = strtab_avma.ok_or_else(|| oops("no DT_STRTAB".into()))?;
+
+    // Number of entries in `.dynsym`. DT_HASH stores it directly (nchain);
+    // DT_GNU_HASH requires walking the bucket/chain arrays for the highest index.
+    let sym_count = if let Some(hash) = hash_avma {
+        // DT_HASH layout: [nbucket: u32, nchain: u32, ...]; nchain == count.
+        img.read(hash + 4, 4)?
+            .pread_with::<u32>(0, scroll::LE)
+            .map_err(|e| oops(e.to_string()))? as usize
+    } else if let Some(gh) = gnu_hash_avma {
+        gnu_hash_symbol_count(&img, gh, &oops)?
+    } else {
+        return Err(oops("no DT_HASH or DT_GNU_HASH".into()));
+    };
+    if sym_count == 0 || sym_count > MAX_SYMS {
+        return Err(oops(format!("implausible dynsym count {sym_count}")));
+    }
+
+    let syment = Sym::size_with(&ctx) as u64;
+    let symtab_bytes = img.read(symtab_avma, syment * sym_count as u64)?;
+    let syms = Sym::parse(&symtab_bytes, 0, sym_count, ctx).map_err(|e| oops(e.to_string()))?;
+
+    let strsz = strsz.unwrap_or(MAX_DYNSTR).min(MAX_DYNSTR);
+    let strtab_bytes = img.read(strtab_avma, strsz)?;
+    // `Strtab::parse` builds the index `get_at` searches; `Strtab::new` doesn't.
+    let strtab = Strtab::parse(&strtab_bytes, 0, strtab_bytes.len(), 0x0)
+        .map_err(|e| oops(e.to_string()))?;
+
+    let mut out = Vec::new();
+    for sym in &syms {
+        // Defined functions only: SHN_UNDEF imports can't be a sampled frame body.
+        if !sym.is_function() || sym.st_value == 0 || sym.st_shndx == 0 {
+            continue;
+        }
+        let Some(name) = strtab.get_at(sym.st_name).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        out.push(MemFuncSym {
+            svma_start: sym.st_value,
+            size: sym.st_size,
+            name: name.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// A GNU build ID recovered from memory, with the object's byte order so callers
+/// can derive a `DebugId` the same way wholesym would for the on-disk file.
+#[cfg(target_os = "linux")]
+pub(crate) struct RecoveredBuildId {
+    pub bytes: Vec<u8>,
+    pub little_endian: bool,
+}
+
+/// Recover an object's GNU build ID from a still-mapped `PT_NOTE` segment. With
+/// it in hand wholesym fetches the matching debug file (local `.build-id` tree
+/// or debuginfod) exactly as for a present file.
+#[cfg(target_os = "linux")]
+pub(crate) fn load_build_id_from_memory(pid: i32, header_avma: u64) -> Result<RecoveredBuildId> {
+    use goblin::elf::note::Note;
+    use goblin::elf::program_header::PT_NOTE;
+    use scroll::Pread;
+
+    const NT_GNU_BUILD_ID: u32 = 3;
+
+    let oops =
+        |msg: String| Error::RuntimeError(format!("memory build-id recovery (pid {pid}): {msg}"));
+    let img = MappedImage::map(pid, header_avma)?;
+    let little_endian = img.elf.little_endian;
+    let ctx = img.ctx;
+
+    for ph in img
+        .elf
+        .program_headers
+        .iter()
+        .filter(|ph| ph.p_type == PT_NOTE)
+    {
+        let notes = img.read_svma(ph.p_vaddr, ph.p_filesz)?;
+        let mut off = 0usize;
+        while off < notes.len() {
+            let Ok(note): goblin::error::Result<Note> = notes.gread_with(&mut off, (4, ctx)) else {
+                break;
+            };
+            if note.n_type == NT_GNU_BUILD_ID && note.name == "GNU" && !note.desc.is_empty() {
+                return Ok(RecoveredBuildId {
+                    bytes: note.desc.to_vec(),
+                    little_endian,
+                });
+            }
+        }
+    }
+    Err(oops("no NT_GNU_BUILD_ID note".into()))
+}
+
+/// Size a `.dynsym` from `.gnu.hash`: highest bucket index, then walk that
+/// chain until the low bit of a chain word marks the terminator.
+#[cfg(target_os = "linux")]
+fn gnu_hash_symbol_count(
+    img: &MappedImage,
+    gnu_hash_avma: u64,
+    oops: &impl Fn(String) -> Error,
+) -> Result<usize> {
+    use scroll::Pread;
+
+    let u32_at = |b: &[u8], i: usize| -> Result<u32> {
+        b.pread_with::<u32>(i, scroll::LE)
+            .map_err(|e| oops(format!("GNU hash: {e}")))
+    };
+
+    // Header: nbuckets, symoffset, bloom_size, bloom_shift (4 x u32).
+    let head = img.read(gnu_hash_avma, 16)?;
+    let nbuckets = u64::from(u32_at(&head, 0)?);
+    let symoffset = u32_at(&head, 4)?;
+    let bloom_size = u64::from(u32_at(&head, 8)?);
+    if nbuckets == 0 {
+        return Ok(symoffset as usize);
+    }
+
+    let word = if img.elf.is_64 { 8 } else { 4 };
+    let buckets_avma = gnu_hash_avma + 16 + bloom_size * word;
+    let buckets = img.read(buckets_avma, nbuckets * 4)?;
+    let mut last = symoffset;
+    for i in 0..nbuckets as usize {
+        last = last.max(u32_at(&buckets, i * 4)?);
+    }
+    if last < symoffset {
+        return Ok(symoffset as usize);
+    }
+
+    // Walk the chain for the highest-indexed bucket until the terminator bit.
+    let chains_avma = buckets_avma + nbuckets * 4;
+    let mut idx = last;
+    let mut word_pos = u64::from(last - symoffset);
+    loop {
+        let block = img.read(chains_avma + word_pos * 4, 4096)?;
+        let n = block.len() / 4;
+        if n == 0 {
+            return Err(oops("GNU hash: empty chain read".into()));
+        }
+        for k in 0..n {
+            let chain = u32_at(&block, k * 4)?;
+            idx += 1;
+            if chain & 1 != 0 {
+                return Ok(idx as usize);
+            }
+            if idx as usize > 5_000_000 {
+                return Err(oops("GNU hash: runaway chain".into()));
+            }
+        }
+        word_pos += n as u64;
+    }
+}
+
+/// Decode the `eh_frame_ptr` field of a `.eh_frame_hdr` mapped at `hdr_svma` to
+/// the SVMA of `.eh_frame`, using gimli's DWARF EH pointer decoder.
+#[cfg(target_os = "linux")]
+fn decode_eh_frame_ptr(hdr: &[u8], hdr_svma: u64, little_endian: bool) -> Option<u64> {
+    use gimli::{BaseAddresses, EhFrameHdr, RunTimeEndian};
+
+    let endian = if little_endian {
+        RunTimeEndian::Little
+    } else {
+        RunTimeEndian::Big
+    };
+    let bases = BaseAddresses::default().set_eh_frame_hdr(hdr_svma);
+    EhFrameHdr::new(hdr, endian)
+        .parse(&bases, std::mem::size_of::<usize>() as u8)
+        .ok()?
+        .eh_frame_ptr()
+        .direct()
+        .ok()
+}
+
 /// Calculate the base SVMA from `PT_LOAD` segments.
 ///
 /// This matches the relative-address base of the object itself: the virtual

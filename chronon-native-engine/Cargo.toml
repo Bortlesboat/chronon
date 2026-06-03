@@ -19,10 +19,12 @@ chronon-python-engine = { path = "../chronon-python-engine" }
 libc = "0.2"
 tracing = "0.1"
 goblin = "0.9"
+scroll = "0.12"
 memmap2 = "0.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.29", features = ["ptrace", "uio"] }
+gimli = "0.32"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
@@ -33,7 +35,8 @@ object = { version = "0.37", default-features = false, features = ["std", "read_
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 framehop = "0.15"
 tokio = { version = "1.38", features = ["rt", "io-util", "sync", "time", "net"] }
-wholesym = "0.8.1"
+wholesym = { version = "0.8.1", features = ["api"] }
+uuid = "1"
 
 [features]
 debuginfod = []

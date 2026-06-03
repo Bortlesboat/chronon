@@ -295,16 +295,46 @@ impl ModuleManager {
         }
     }
 
-    /// Load ELF sections needed for DWARF unwinding.
+    /// Load ELF sections for DWARF unwinding. Falls back to reading them out of
+    /// the target's mapped memory when the backing file is gone.
     fn load_elf_sections(&mut self, path: &Path) -> Result<Arc<ElfSectionInfo>> {
         if let Some(cached) = self.elf_cache.get(path) {
             return Ok(Arc::clone(cached));
         }
 
-        let section_info = Arc::new(super::elf_loader::load_elf_sections_from_path(path)?);
+        let info = match super::elf_loader::load_elf_sections_from_path(path) {
+            Ok(info) => info,
+            Err(file_err) => self
+                .header_avma_for(path)
+                .filter(|_| self.pid > 0)
+                .ok_or(())
+                .and_then(|avma| {
+                    super::elf_loader::load_elf_sections_from_memory(self.pid, avma).map_err(|_| ())
+                })
+                .map_err(|()| file_err)
+                .inspect(|_| {
+                    tracing::debug!(
+                        target: "chronon::native::modules",
+                        module = %path.display(),
+                        "backing file gone; recovered unwind sections from mapped memory"
+                    );
+                })?,
+        };
+        let section_info = Arc::new(info);
         self.elf_cache
             .insert(path.to_path_buf(), Arc::clone(&section_info));
         Ok(section_info)
+    }
+
+    /// AVMA of `path`'s ELF header: `mapping_start - mapping_file_offset`.
+    fn header_avma_for(&self, path: &Path) -> Option<u64> {
+        let mapping = self.modules.iter().find(|m| m.path == path)?;
+        Some(
+            mapping
+                .avma_range
+                .start
+                .wrapping_sub(mapping.file_off_start),
+        )
     }
 
     fn retain_elf_cache_for_modules(&mut self, modules: &[ModuleInfo]) {

@@ -357,6 +357,12 @@ fn linux_build_id_string(info: &wholesym::LibraryInfo) -> Option<String> {
     }
 }
 
+/// AVMA of a module's ELF header (mapping start minus its file offset).
+#[cfg(target_os = "linux")]
+fn recovery_header_avma(image_base: ModuleImageBase) -> u64 {
+    image_base.avma.wrapping_sub(image_base.svma)
+}
+
 /// Wrapper around symbolization with caching.
 ///
 /// Note: NOT thread-safe. Each thread needs its own `SymbolizerWrapper` instance.
@@ -406,6 +412,61 @@ pub struct SymbolizerWrapper {
     /// Tokio runtime for wholesym async APIs.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     runtime: TokioRuntime,
+
+    /// PID of the profiled process, for memory recovery of deleted modules.
+    #[cfg(target_os = "linux")]
+    pid: u32,
+
+    /// Memory-recovered `.dynsym` tables for deleted modules. `None` caches a
+    /// failed recovery so we don't retry it every sample.
+    #[cfg(target_os = "linux")]
+    mem_dynsym: HashMap<PathBuf, Option<MemSymTable>>,
+}
+
+/// Memory-recovered `.dynsym` lookup table for a deleted module. SVMA-keyed.
+#[cfg(target_os = "linux")]
+struct MemSymTable {
+    /// `(start_svma, end_svma, name)`, sorted by `start_svma`.
+    funcs: Box<[(u64, u64, Rc<str>)]>,
+}
+
+#[cfg(target_os = "linux")]
+impl MemSymTable {
+    fn build(syms: Vec<crate::linux::elf_loader::MemFuncSym>) -> Option<Self> {
+        if syms.is_empty() {
+            return None;
+        }
+        let mut funcs: Vec<(u64, u64, Rc<str>)> = syms
+            .into_iter()
+            .map(|s| {
+                (
+                    s.svma_start,
+                    s.svma_start.saturating_add(s.size),
+                    Rc::from(s.name.as_str()),
+                )
+            })
+            .collect();
+        funcs.sort_by_key(|entry| entry.0);
+        // Extend zero-size symbols up to the next symbol's start.
+        for i in 0..funcs.len() {
+            if funcs[i].1 <= funcs[i].0 {
+                let next = funcs.get(i + 1).map_or(funcs[i].0 + 1, |e| e.0);
+                funcs[i].1 = next.max(funcs[i].0 + 1);
+            }
+        }
+        Some(Self {
+            funcs: funcs.into_boxed_slice(),
+        })
+    }
+
+    fn lookup(&self, svma: u64) -> Option<&Rc<str>> {
+        let idx = self
+            .funcs
+            .partition_point(|entry| entry.0 <= svma)
+            .checked_sub(1)?;
+        let (start, end, name) = &self.funcs[idx];
+        (svma >= *start && svma < *end).then_some(name)
+    }
 }
 
 /// A symbol table for a single module (macOS)
@@ -712,7 +773,7 @@ impl SymbolizerWrapper {
     /// Create a new symbolizer for the given process.
     #[cfg(target_os = "linux")]
     #[must_use]
-    pub fn new(_pid: u32) -> Self {
+    pub fn new(pid: u32) -> Self {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -733,6 +794,8 @@ impl SymbolizerWrapper {
             symbol_manager,
             symbol_maps: HashMap::new(),
             runtime,
+            pid,
+            mem_dynsym: HashMap::new(),
         }
     }
 
@@ -792,6 +855,7 @@ impl SymbolizerWrapper {
     fn evict_path_state(&mut self, path: &Path) -> bool {
         self.evict_cache_for_path(path);
         self.symbol_maps.remove(path);
+        self.mem_dynsym.remove(path);
         self.redirect_cache.remove(path).is_some()
     }
 
@@ -891,6 +955,95 @@ impl SymbolizerWrapper {
         ));
     }
 
+    /// Look up `svma` in the memory-recovered `.dynsym` for a deleted module,
+    /// building the table on first miss. No-op when the file still exists.
+    #[cfg(target_os = "linux")]
+    fn lookup_mem_dynsym(
+        &mut self,
+        path: &Path,
+        image_base: ModuleImageBase,
+        svma: u64,
+    ) -> Option<Rc<str>> {
+        if !self.mem_dynsym.contains_key(path) {
+            let table = if path.exists() {
+                None
+            } else {
+                let table = crate::linux::elf_loader::load_dynamic_symbols_from_memory(
+                    self.pid as i32,
+                    recovery_header_avma(image_base),
+                )
+                .ok()
+                .and_then(MemSymTable::build);
+                if table.is_some() {
+                    tracing::debug!(
+                        target: "chronon::native::symbols",
+                        module = %path.display(),
+                        "recovered exported symbols from mapped .dynsym for deleted module"
+                    );
+                }
+                table
+            };
+            self.mem_dynsym.insert(path.to_path_buf(), table);
+        }
+        self.mem_dynsym
+            .get(path)?
+            .as_ref()?
+            .lookup(svma)
+            .map(Rc::clone)
+    }
+
+    /// For a deleted module, recover its build ID from memory and load the
+    /// matching debug file into the wholesym map cache. Caches None outcomes
+    /// too so we don't retry every sample.
+    #[cfg(target_os = "linux")]
+    fn ensure_memory_symbol_map(&mut self, path: &Path, image_base: ModuleImageBase) {
+        if self.symbol_maps.contains_key(path) || path.exists() {
+            return;
+        }
+        let map = self.recover_symbol_map_from_memory(path, recovery_header_avma(image_base));
+        if map.is_some() {
+            tracing::debug!(
+                target: "chronon::native::symbols",
+                module = %path.display(),
+                "loaded debug file via build ID recovered from mapped memory"
+            );
+        }
+        self.symbol_maps.insert(path.to_path_buf(), map);
+    }
+
+    /// Recover a module's build ID from memory and ask wholesym for the matching
+    /// debug file. Registers `LibraryInfo` first so debuginfod/`.build-id`
+    /// lookups can use the build ID.
+    #[cfg(target_os = "linux")]
+    fn recover_symbol_map_from_memory(
+        &mut self,
+        path: &Path,
+        header_avma: u64,
+    ) -> Option<WholeSymbolMap> {
+        use wholesym::samply_symbols::DebugIdExt;
+        use wholesym::{debugid::DebugId, CodeId, ElfBuildId, LibraryInfo};
+
+        let build_id =
+            crate::linux::elf_loader::load_build_id_from_memory(self.pid as i32, header_avma)
+                .ok()?;
+        let name = path.file_name()?.to_str()?.to_owned();
+        let debug_id = DebugId::from_identifier(&build_id.bytes, build_id.little_endian);
+        let path_str = path.to_str().map(ToOwned::to_owned);
+
+        self.symbol_manager.add_known_library(LibraryInfo {
+            debug_name: Some(name.clone()),
+            debug_id: Some(debug_id),
+            debug_path: path_str.clone(),
+            name: Some(name.clone()),
+            code_id: Some(CodeId::ElfBuildId(ElfBuildId::from_bytes(&build_id.bytes))),
+            path: path_str,
+            arch: None,
+        });
+        self.runtime
+            .block_on(self.symbol_manager.load_symbol_map(&name, debug_id))
+            .ok()
+    }
+
     /// Resolve a batch of instruction addresses to symbol information.
     #[cfg(target_os = "linux")]
     pub fn symbolize_batch(&mut self, addrs: &[u64]) -> Vec<SymbolsRc> {
@@ -922,7 +1075,11 @@ impl SymbolizerWrapper {
             let module_offset = image_base.relative_address(addr);
             let module_rc = module_name_rc(&path);
 
-            let symbols = self
+            // Deleted .so: bootstrap a symbol map via the build ID recovered
+            // from mapped memory so wholesym can still resolve full symbols.
+            self.ensure_memory_symbol_map(&path, image_base);
+
+            let mut symbols = self
                 .symbolize_with_wholesym(
                     &path,
                     LookupAddress::Svma(svma),
@@ -931,6 +1088,19 @@ impl SymbolizerWrapper {
                     is_python_runtime,
                 )
                 .unwrap_or_default();
+
+            // Last resort: name exported functions from the mapped `.dynsym`.
+            if symbols.is_empty() {
+                if let Some(name) = self.lookup_mem_dynsym(&path, image_base, svma) {
+                    symbols.push(build_native_symbol(
+                        name.to_string(),
+                        SourceLocation::default(),
+                        &module_rc,
+                        module_offset,
+                        is_python_runtime,
+                    ));
+                }
+            }
 
             let symbols_rc = symbols_rc(symbols);
             self.cache_insert(addr, &path, Rc::clone(&symbols_rc));
@@ -1410,6 +1580,35 @@ mod tests {
         assert!(is_eval_frame("TAIL_CALL_CALL.llvm.9000656869750701268"));
         assert!(!is_eval_frame("TAIL_CALL_CALL"));
         assert!(!is_eval_frame("some_function.llvm.123"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_mem_sym_table_lookup_covers_ranges() {
+        use crate::linux::elf_loader::MemFuncSym;
+        let mk = |svma_start, size, name: &str| MemFuncSym {
+            svma_start,
+            size,
+            name: name.to_string(),
+        };
+        // Deliberately unsorted, with one zero-size symbol (`gap`) whose end must
+        // be inferred from the next symbol's start.
+        let table = MemSymTable::build(vec![
+            mk(0x2000, 0x40, "two"),
+            mk(0x1000, 0x80, "one"),
+            mk(0x1500, 0, "gap"),
+        ])
+        .expect("non-empty table");
+
+        assert_eq!(table.lookup(0x1000).map(|n| &**n), Some("one"));
+        assert_eq!(table.lookup(0x107f).map(|n| &**n), Some("one"));
+        assert_eq!(table.lookup(0x1080), None); // past `one`, before `gap`
+        assert_eq!(table.lookup(0x1500).map(|n| &**n), Some("gap"));
+        // zero-size `gap` is extended up to the next symbol's start (0x2000).
+        assert_eq!(table.lookup(0x1fff).map(|n| &**n), Some("gap"));
+        assert_eq!(table.lookup(0x2010).map(|n| &**n), Some("two"));
+        assert_eq!(table.lookup(0x3000), None); // above everything
+        assert!(MemSymTable::build(vec![]).is_none());
     }
 
     #[cfg(target_os = "linux")]
