@@ -7,6 +7,10 @@ const PY_MINOR_WITH_DICTKEYS_MUTEX_LAYOUT: u32 = 13;
 const PY_MINOR_WITH_COMPACT_UNICODE_DICT_VALUES_LAYOUT: u32 = 13;
 const DICT_KEYS_UNICODE: u8 = 1;
 const DICT_KEYS_SPLIT: u8 = 2;
+// Host word sizes used for CPython layout calculations. Chronon samples a
+// same-architecture target, so these match the remote process word sizes.
+const PTR_BYTES: usize = std::mem::size_of::<usize>();
+const ISIZE_BYTES: usize = std::mem::size_of::<isize>();
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DictKeysLayout {
@@ -40,8 +44,10 @@ pub(crate) struct SetEntryLayout {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TypeObjectLayout {
     pub tp_name: usize,
+    pub tp_basicsize: usize,
     pub tp_flags: usize,
     pub tp_flags_from_debug_offsets: bool,
+    pub tp_dictoffset: usize,
 }
 
 #[repr(C)]
@@ -102,10 +108,19 @@ struct DictEntryUnicode {
     me_value: usize,
 }
 
+// These fallback prefixes are only used when CPython's exported debug-offset
+// table is missing a field. Runtime offsets stay authoritative; the repr(C)
+// shapes keep older/partial tables usable, and `pyobject.size` lets the same
+// field payloads work with the larger free-threaded object header.
 #[repr(C)]
-struct SetObjectFallback {
+struct PyObjectPrefixFallback {
     ob_refcnt: usize,
     ob_type: usize,
+}
+
+#[repr(C)]
+struct SetObjectFallback {
+    ob_base: PyObjectPrefixFallback,
     fill: isize,
     used: isize,
     mask: isize,
@@ -151,6 +166,21 @@ struct TypeObjectPayload {
     tp_setattro: usize,
     tp_as_buffer: usize,
     tp_flags: usize,
+    tp_doc: usize,
+    tp_traverse: usize,
+    tp_clear: usize,
+    tp_richcompare: usize,
+    tp_weaklistoffset: isize,
+    tp_iter: usize,
+    tp_iternext: usize,
+    tp_methods: usize,
+    tp_members: usize,
+    tp_getset: usize,
+    tp_base: usize,
+    tp_dict: usize,
+    tp_descr_get: usize,
+    tp_descr_set: usize,
+    tp_dictoffset: isize,
 }
 
 pub(crate) fn dict_keys_layout(offsets: &PyDebugOffsets) -> DictKeysLayout {
@@ -178,6 +208,17 @@ pub(crate) fn dict_values_values_offset(offsets: &PyDebugOffsets) -> usize {
         std::mem::offset_of!(DictValuesV313, values)
     } else {
         std::mem::offset_of!(DictValuesV312, values)
+    }
+}
+
+pub(crate) fn dict_values_size_valid_offsets(offsets: &PyDebugOffsets) -> Option<(usize, usize)> {
+    if offsets.minor_version() >= PY_MINOR_WITH_COMPACT_UNICODE_DICT_VALUES_LAYOUT {
+        Some((
+            std::mem::offset_of!(DictValuesV313, size),
+            std::mem::offset_of!(DictValuesV313, valid),
+        ))
+    } else {
+        None
     }
 }
 
@@ -231,16 +272,20 @@ pub(crate) fn set_entry_layout() -> SetEntryLayout {
 pub(crate) fn type_object_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
     let fallback = type_object_fallback_layout(offsets);
     TypeObjectLayout {
-        tp_name: if offsets.type_object.tp_name != 0 {
-            offsets.type_object.tp_name as usize
-        } else {
-            std::mem::offset_of!(TypeObjectPrefixFallback, tp_name)
-        },
-        tp_flags: if offsets.type_object.tp_flags != 0 {
-            offsets.type_object.tp_flags as usize
-        } else {
-            std::mem::offset_of!(TypeObjectPrefixFallback, tp_flags)
-        },
+        tp_name: nonzero_offset(offsets.type_object.tp_name, fallback.tp_name),
+        tp_basicsize: nonzero_offset(offsets.type_object.tp_basicsize, fallback.tp_basicsize),
+        tp_flags: nonzero_offset(offsets.type_object.tp_flags, fallback.tp_flags),
         tp_flags_from_debug_offsets: offsets.type_object.tp_flags != 0,
+        tp_dictoffset: std::mem::offset_of!(TypeObjectPrefixFallback, tp_dictoffset),
     }
+}
+
+pub(crate) fn heap_type_cached_keys_offset(offsets: &PyDebugOffsets) -> Option<usize> {
+    // Python 3.15 exports this directly. Older layouts do not, but they do
+    // export `PyTypeObject` size, so the heap-type payload prefix can still
+    // locate `ht_cached_keys` without baking in byte offsets.
+    nonzero_usize(offsets.heap_type_object.ht_cached_keys).or_else(|| {
+        nonzero_usize(offsets.type_object.size)
+            .map(|size| size + std::mem::offset_of!(HeapTypeObjectPayload, ht_cached_keys))
+    })
 }

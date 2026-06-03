@@ -1,17 +1,32 @@
-use crate::buffer::{get_member_u64, get_member_usize};
+use crate::buffer::{get_member_isize, get_member_u64, get_member_usize};
 use crate::objects::locals::layout::type_object_layout;
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
+const ISIZE_BYTES: usize = std::mem::size_of::<isize>();
 const U64_BYTES: usize = std::mem::size_of::<u64>();
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TypeInfo {
+    pub addr: RemoteAddress,
     pub flags: u64,
+    pub basicsize: isize,
+    pub dictoffset: isize,
 }
 
 impl TypeInfo {
+    pub(super) fn read<P: ProcessMemory>(
+        handle: &P,
+        offsets: &PyDebugOffsets,
+        obj_addr: RemoteAddress,
+    ) -> chronon_process::Result<Option<Self>> {
+        let Some(type_addr) = read_object_type_addr(handle, offsets, obj_addr)? else {
+            return Ok(None);
+        };
+        Self::read_type(handle, offsets, type_addr).map(Some)
+    }
+
     pub(super) fn read_type<P: ProcessMemory>(
         handle: &P,
         offsets: &PyDebugOffsets,
@@ -23,14 +38,30 @@ impl TypeInfo {
         } else {
             PTR_BYTES
         };
-        let typ = handle.read_memory(type_addr, layout.tp_flags + flags_size)?;
+        let typ_size = (layout.tp_basicsize + ISIZE_BYTES)
+            .max(layout.tp_flags + flags_size)
+            .max(layout.tp_dictoffset + ISIZE_BYTES);
+        let typ = handle.read_memory(type_addr, typ_size)?;
         let flags = if layout.tp_flags_from_debug_offsets {
             get_member_u64(&typ, layout.tp_flags)
         } else {
             get_member_usize(&typ, layout.tp_flags) as u64
         };
 
-        Ok(Self { flags })
+        Ok(Self {
+            addr: type_addr,
+            flags,
+            basicsize: get_member_isize(&typ, layout.tp_basicsize),
+            dictoffset: get_member_isize(&typ, layout.tp_dictoffset),
+        })
+    }
+
+    pub(super) fn inline_values_addr(self, obj_addr: RemoteAddress) -> Option<RemoteAddress> {
+        let basicsize = usize::try_from(self.basicsize).ok()?;
+        if basicsize == 0 || basicsize % PTR_BYTES != 0 {
+            return None;
+        }
+        Some(obj_addr + basicsize)
     }
 }
 

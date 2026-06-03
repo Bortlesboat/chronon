@@ -29,7 +29,7 @@
 use crate::buffer::{get_member_i8, get_member_isize, get_member_usize};
 use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
 use crate::objects::locals::layout::{
-    dict_entry_layout, dict_keys_layout, dict_values_values_offset,
+    dict_entry_layout, dict_keys_layout, dict_values_values_offset, DictKeysLayout,
 };
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
@@ -46,12 +46,8 @@ pub(super) fn container_style() -> ContainerStyle {
     }
 }
 
-// Safety floor for dict-keys header probes. Offset-derived minimums can be very
-// small on some builds; a stable floor avoids under-reading adjacent header
-// fields required by the same path.
-const MIN_DICT_KEYS_HEADER_READ_BYTES: usize = 32;
-const DK_NENTRIES_ISIZE_BYTES: usize = std::mem::size_of::<isize>();
-const DK_LOG2_INDEX_BYTES_FIELD_WIDTH: usize = 1;
+const U8_FIELD_WIDTH: usize = std::mem::size_of::<u8>();
+const ISIZE_FIELD_WIDTH: usize = std::mem::size_of::<isize>();
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 
 #[repr(C)]
@@ -62,6 +58,12 @@ struct DictObjectFallback {
     ma_version_tag: u64,
     ma_keys: usize,
     ma_values: usize,
+}
+
+struct DictKeysHeader {
+    dk_kind: u8,
+    nentries: usize,
+    indices_bytes: usize,
 }
 
 pub(super) fn dict_keys_and_values_addrs<P: ProcessMemory>(
@@ -95,15 +97,18 @@ pub(super) fn read_dict_nentries_hint<P: ProcessMemory>(
     addr: RemoteAddress,
 ) -> chronon_process::Result<usize> {
     let (keys_addr, _) = dict_keys_and_values_addrs(handle, offsets, addr)?;
+    read_dict_keys_nentries_hint(handle, offsets, keys_addr)
+}
+
+pub(super) fn read_dict_keys_nentries_hint<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    keys_addr: RemoteAddress,
+) -> chronon_process::Result<usize> {
     if keys_addr.is_null() {
         return Ok(0);
     }
-    let keys_layout = dict_keys_layout(offsets);
-    let keys_buf = handle.read_memory(
-        keys_addr,
-        (keys_layout.dk_nentries + DK_NENTRIES_ISIZE_BYTES).max(MIN_DICT_KEYS_HEADER_READ_BYTES),
-    )?;
-    Ok(get_member_isize(&keys_buf, keys_layout.dk_nentries).max(0) as usize)
+    Ok(read_dict_keys_header(handle, offsets, keys_addr)?.nentries)
 }
 
 pub(super) struct DictCursor {
@@ -125,21 +130,19 @@ impl DictCursor {
         addr: RemoteAddress,
     ) -> chronon_process::Result<Self> {
         let (keys_addr, values_addr) = dict_keys_and_values_addrs(handle, offsets, addr)?;
-        let keys_layout = dict_keys_layout(offsets);
-        let header_len = keys_layout.dk_indices + DK_LOG2_INDEX_BYTES_FIELD_WIDTH;
-        let keys_buf =
-            handle.read_memory(keys_addr, header_len.max(MIN_DICT_KEYS_HEADER_READ_BYTES))?;
+        Self::from_keys_and_values(handle, offsets, keys_addr, values_addr)
+    }
 
-        let log2_index_bytes = get_member_i8(&keys_buf, keys_layout.dk_log2_index_bytes) as u8;
-        let dk_kind = get_member_i8(&keys_buf, keys_layout.dk_kind) as u8;
-        let nentries = get_member_isize(&keys_buf, keys_layout.dk_nentries).max(0) as usize;
-        let indices_bytes = if log2_index_bytes >= usize::BITS as u8 {
-            0usize
-        } else {
-            1usize << log2_index_bytes
-        };
-        let entries_base = keys_addr + keys_layout.dk_indices + indices_bytes;
-        let entry_layout = dict_entry_layout(dk_kind);
+    pub(super) fn from_keys_and_values<P: ProcessMemory>(
+        handle: &P,
+        offsets: &PyDebugOffsets,
+        keys_addr: RemoteAddress,
+        values_addr: RemoteAddress,
+    ) -> chronon_process::Result<Self> {
+        let keys_layout = dict_keys_layout(offsets);
+        let header = read_dict_keys_header(handle, offsets, keys_addr)?;
+        let entries_base = keys_addr + keys_layout.dk_indices + header.indices_bytes;
+        let entry_layout = dict_entry_layout(header.dk_kind);
         let values_offset = dict_values_values_offset(offsets);
 
         Ok(Self {
@@ -150,10 +153,38 @@ impl DictCursor {
             entry_size: entry_layout.size,
             entry_key_off: entry_layout.key,
             entry_value_off: entry_layout.value,
-            nentries,
+            nentries: header.nentries,
             idx: 0,
         })
     }
+}
+
+fn read_dict_keys_header<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    keys_addr: RemoteAddress,
+) -> chronon_process::Result<DictKeysHeader> {
+    let keys_layout = dict_keys_layout(offsets);
+    let keys_buf = handle.read_memory(keys_addr, dict_keys_header_read_len(keys_layout))?;
+
+    let log2_index_bytes = get_member_i8(&keys_buf, keys_layout.dk_log2_index_bytes) as u8;
+    let indices_bytes = if log2_index_bytes >= usize::BITS as u8 {
+        0usize
+    } else {
+        1usize << log2_index_bytes
+    };
+
+    Ok(DictKeysHeader {
+        dk_kind: get_member_i8(&keys_buf, keys_layout.dk_kind) as u8,
+        nentries: get_member_isize(&keys_buf, keys_layout.dk_nentries).max(0) as usize,
+        indices_bytes,
+    })
+}
+
+fn dict_keys_header_read_len(layout: DictKeysLayout) -> usize {
+    (layout.dk_log2_index_bytes + U8_FIELD_WIDTH)
+        .max(layout.dk_kind + U8_FIELD_WIDTH)
+        .max(layout.dk_nentries + ISIZE_FIELD_WIDTH)
 }
 
 impl<P: ProcessMemory> ChildCursor<P> for DictCursor {

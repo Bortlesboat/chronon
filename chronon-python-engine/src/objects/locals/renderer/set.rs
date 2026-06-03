@@ -16,7 +16,7 @@
 
 use crate::buffer::{get_member_isize, get_member_usize};
 use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
-use crate::objects::locals::layout::{set_entry_layout, set_object_layout};
+use crate::objects::locals::layout::{set_entry_layout, set_object_layout, SetObjectLayout};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 
@@ -45,16 +45,15 @@ pub(super) fn container_style(type_name: &str) -> ContainerStyle {
 }
 
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
-// Safety floor for set-object header reads when offset-derived minima are tiny.
-const MIN_SET_OBJECT_READ_BYTES: usize = 64;
+const ISIZE_BYTES: usize = std::mem::size_of::<isize>();
 // CPython set tombstone marker in hash table entries.
 const SET_DUMMY_HASH: isize = -1;
 
-fn set_object_read_size(offsets: &PyDebugOffsets, table_off: usize) -> usize {
-    let min_size = table_off + PTR_BYTES;
+fn set_object_read_size(offsets: &PyDebugOffsets, layout: SetObjectLayout) -> usize {
     (offsets.set_object.size as usize)
-        .max(min_size)
-        .max(MIN_SET_OBJECT_READ_BYTES)
+        .max(layout.used + ISIZE_BYTES)
+        .max(layout.mask + ISIZE_BYTES)
+        .max(layout.table + PTR_BYTES)
 }
 
 pub(super) fn read_set_used_hint<P: ProcessMemory>(
@@ -63,7 +62,7 @@ pub(super) fn read_set_used_hint<P: ProcessMemory>(
     addr: RemoteAddress,
 ) -> chronon_process::Result<usize> {
     let layout = set_object_layout(offsets);
-    let read_size = set_object_read_size(offsets, layout.table);
+    let read_size = set_object_read_size(offsets, layout);
     let buf = handle.read_memory(addr, read_size)?;
     Ok(get_member_isize(&buf, layout.used).max(0) as usize)
 }
@@ -84,7 +83,7 @@ impl SetCursor {
         addr: RemoteAddress,
     ) -> chronon_process::Result<Self> {
         let layout = set_object_layout(offsets);
-        let read_size = set_object_read_size(offsets, layout.table);
+        let read_size = set_object_read_size(offsets, layout);
         let buf = handle.read_memory(addr, read_size)?;
 
         let mask = get_member_isize(&buf, layout.mask);

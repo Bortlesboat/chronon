@@ -6,6 +6,7 @@
 mod dict;
 mod float;
 mod list;
+mod object;
 mod set;
 mod tuple;
 mod type_object;
@@ -17,9 +18,8 @@ use crate::objects::graph::{
 use crate::objects::locals::utils::{escape_and_quote_string, format_bytes};
 use crate::objects::reading::{read_py_bytes, read_py_long, read_py_str};
 use crate::offsets::{
-    PyDebugOffsets, PY_TPFLAGS_BYTES_SUBCLASS, PY_TPFLAGS_DICT_SUBCLASS,
-    PY_TPFLAGS_LIST_SUBCLASS, PY_TPFLAGS_LONG_SUBCLASS, PY_TPFLAGS_TUPLE_SUBCLASS,
-    PY_TPFLAGS_UNICODE_SUBCLASS,
+    PyDebugOffsets, PY_TPFLAGS_BYTES_SUBCLASS, PY_TPFLAGS_DICT_SUBCLASS, PY_TPFLAGS_LIST_SUBCLASS,
+    PY_TPFLAGS_LONG_SUBCLASS, PY_TPFLAGS_TUPLE_SUBCLASS, PY_TPFLAGS_UNICODE_SUBCLASS,
 };
 use chronon_process::{ProcessMemory, RemoteAddress};
 
@@ -167,6 +167,29 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 read_set_used_hint(handle, self.offsets, addr).ok(),
                 Some(set::container_style(&type_name)),
             ),
+            NodeKind::Generic => {
+                if let Some(attr_count) = object::read_attr_count_hint(handle, self.offsets, addr)
+                    .ok()
+                    .flatten()
+                    .filter(|count| *count > 0)
+                {
+                    (
+                        Some(attr_count),
+                        Some(object::container_style(
+                            &object::display_name(
+                                handle,
+                                self.offsets,
+                                addr,
+                                &type_name,
+                                self.limits.max_type_name,
+                            )
+                            .unwrap_or_else(|_| type_name.clone()),
+                        )),
+                    )
+                } else {
+                    (None, None)
+                }
+            }
             _ => (None, None),
         };
 
@@ -189,6 +212,8 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             NodeKind::Tuple => Some(Box::new(TupleCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Dict => Some(Box::new(DictCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Set => Some(Box::new(SetCursor::new(handle, self.offsets, addr)?)),
+            NodeKind::Generic => object::ObjectAttrCursor::new(handle, self.offsets, addr)?
+                .map(|cursor| Box::new(cursor) as Box<dyn ChildCursor<P>>),
             _ => None,
         };
         Ok(cursor)

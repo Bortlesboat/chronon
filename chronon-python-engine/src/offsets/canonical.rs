@@ -7,7 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use super::common::{
     BytesObjectOffsets, DebuggerSupportOffsets, DictObjectOffsets, ErrStackItemOffsets,
     FloatObjectOffsets, GenObjectOffsets, ListObjectOffsets, LlistNodeOffsets, LongObjectOffsets,
-    PyObjectOffsets, RuntimeStateOffsets, SetObjectOffsets, TupleObjectOffsets, TypeObjectOffsets,
+    PyObjectOffsets, RuntimeStateOffsets, SetObjectOffsets, TupleObjectOffsets,
     UnicodeObjectOffsets, PY_DEBUG_COOKIE,
 };
 
@@ -94,6 +94,41 @@ pub struct GCOffsets {
     pub generation_stats: u64,
 }
 
+/// Internal normalized type offsets. Older wire layouts leave the tail fields
+/// zero because their debug-offset structs do not carry them.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub struct CanonicalTypeObjectOffsets {
+    pub size: u64,
+    pub tp_name: u64,
+    pub tp_repr: u64,
+    pub tp_flags: u64,
+    pub tp_basicsize: u64,
+    pub tp_dictoffset: u64,
+}
+
+impl From<super::common::TypeObjectOffsets> for CanonicalTypeObjectOffsets {
+    fn from(offsets: super::common::TypeObjectOffsets) -> Self {
+        Self {
+            size: offsets.size,
+            tp_name: offsets.tp_name,
+            tp_repr: offsets.tp_repr,
+            tp_flags: offsets.tp_flags,
+            tp_basicsize: 0,
+            tp_dictoffset: 0,
+        }
+    }
+}
+
+/// Internal normalized heap-type offsets. They are zero for older wire layouts
+/// that do not expose heap-type-specific fields.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub struct CanonicalHeapTypeObjectOffsets {
+    pub size: u64,
+    pub ht_cached_keys: u64,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct PyDebugOffsets {
@@ -107,7 +142,8 @@ pub struct PyDebugOffsets {
     pub interpreter_frame: InterpreterFrameOffsets,
     pub code_object: CodeObjectOffsets,
     pub pyobject: PyObjectOffsets,
-    pub type_object: TypeObjectOffsets,
+    pub type_object: CanonicalTypeObjectOffsets,
+    pub heap_type_object: CanonicalHeapTypeObjectOffsets,
     pub tuple_object: TupleObjectOffsets,
     pub list_object: ListObjectOffsets,
     pub set_object: SetObjectOffsets,

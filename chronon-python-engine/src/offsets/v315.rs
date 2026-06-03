@@ -3,13 +3,13 @@
 use bytemuck::{Pod, Zeroable};
 
 use super::canonical::{
-    CodeObjectOffsets, GCOffsets, InterpreterFrameOffsets, InterpreterStateOffsets, PyDebugOffsets,
-    ThreadStateOffsets,
+    CanonicalHeapTypeObjectOffsets, CanonicalTypeObjectOffsets, CodeObjectOffsets, GCOffsets,
+    InterpreterFrameOffsets, InterpreterStateOffsets, PyDebugOffsets, ThreadStateOffsets,
 };
 use super::common::{
     BytesObjectOffsets, DebuggerSupportOffsets, DictObjectOffsets, ErrStackItemOffsets,
     FloatObjectOffsets, GenObjectOffsets, ListObjectOffsets, LlistNodeOffsets, LongObjectOffsets,
-    PyObjectOffsets, RuntimeStateOffsets, SetObjectOffsets, TupleObjectOffsets, TypeObjectOffsets,
+    PyObjectOffsets, RuntimeStateOffsets, SetObjectOffsets, TupleObjectOffsets,
     UnicodeObjectOffsets,
 };
 
@@ -123,12 +123,24 @@ pub struct UnicodeObjectOffsets315 {
 
 impl TypeObjectOffsets315 {
     #[must_use]
-    fn canonical(self) -> TypeObjectOffsets {
-        TypeObjectOffsets {
+    fn canonical(self) -> CanonicalTypeObjectOffsets {
+        CanonicalTypeObjectOffsets {
             size: self.size,
             tp_name: self.tp_name,
             tp_repr: self.tp_repr,
             tp_flags: self.tp_flags,
+            tp_basicsize: self.tp_basicsize,
+            tp_dictoffset: self.tp_dictoffset,
+        }
+    }
+}
+
+impl HeapTypeObjectOffsets315 {
+    #[must_use]
+    fn canonical(self) -> CanonicalHeapTypeObjectOffsets {
+        CanonicalHeapTypeObjectOffsets {
+            size: self.size,
+            ht_cached_keys: self.ht_cached_keys,
         }
     }
 }
@@ -244,6 +256,7 @@ pub fn convert_to_canonical(src: &PyDebugOffsets315) -> PyDebugOffsets {
         },
         pyobject: src.pyobject,
         type_object: src.type_object.canonical(),
+        heap_type_object: src.heap_type_object.canonical(),
         tuple_object: src.tuple_object,
         list_object: src.list_object,
         set_object: src.set_object,

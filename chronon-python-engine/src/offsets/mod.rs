@@ -373,6 +373,18 @@ mod tests {
 
         let parsed = parse_debug_offsets(bytemuck::bytes_of(&raw)).unwrap();
 
+        assert_eq!(
+            parsed.type_object.tp_basicsize,
+            raw.type_object.tp_basicsize
+        );
+        assert_eq!(
+            parsed.type_object.tp_dictoffset,
+            raw.type_object.tp_dictoffset
+        );
+        assert_eq!(
+            parsed.heap_type_object.ht_cached_keys,
+            raw.heap_type_object.ht_cached_keys
+        );
         assert_eq!(parsed.tuple_object.size, raw.tuple_object.size);
         assert_eq!(parsed.gc.size, raw.gc.size);
         assert_ne!(parsed.gc.size, raw.unicode_object.compactunicodeobject_size);
