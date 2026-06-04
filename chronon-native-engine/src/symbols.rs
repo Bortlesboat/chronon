@@ -357,10 +357,13 @@ fn linux_build_id_string(info: &wholesym::LibraryInfo) -> Option<String> {
     }
 }
 
-/// AVMA of a module's ELF header (mapping start minus its file offset).
+/// AVMA of a module's ELF header. The header lives at file offset 0,
+/// covered by the first PT_LOAD whose `p_vaddr` equals `image_base.svma`,
+/// so the runtime address of that SVMA (`image_base.avma`) IS the header
+/// AVMA. Holds for both PIE (`svma == 0`) and non-PIE (`svma == p_vaddr`).
 #[cfg(target_os = "linux")]
 fn recovery_header_avma(image_base: ModuleImageBase) -> u64 {
-    image_base.avma.wrapping_sub(image_base.svma)
+    image_base.avma
 }
 
 /// Wrapper around symbolization with caching.
@@ -1580,6 +1583,21 @@ mod tests {
         assert!(is_eval_frame("TAIL_CALL_CALL.llvm.9000656869750701268"));
         assert!(!is_eval_frame("TAIL_CALL_CALL"));
         assert!(!is_eval_frame("some_function.llvm.123"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_header_avma_returns_image_base_avma_for_pie_and_non_pie() {
+        // PIE: base_svma 0, loaded anywhere.
+        assert_eq!(
+            recovery_header_avma(ModuleImageBase::new(0x7faff0c00000, 0)),
+            0x7faff0c00000,
+        );
+        // Non-PIE ET_EXEC: base_svma is the first PT_LOAD's fixed p_vaddr.
+        assert_eq!(
+            recovery_header_avma(ModuleImageBase::new(0x400000, 0x400000)),
+            0x400000,
+        );
     }
 
     #[cfg(target_os = "linux")]
