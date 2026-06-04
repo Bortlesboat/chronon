@@ -8,6 +8,20 @@ This file records the changes in each release.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-06-04
+
+### Fixed
+
+- **`chronon dump` against an unsupported Python version regains its
+  specific diagnostic.** The non-Python branch of `dump_live_pid`
+  was unconditionally emitting the generic "not a Python process,
+  retry with `--native`" message, hiding the more useful
+  diagnostic that runtime detection had already produced: the
+  target is Python, just a version chronon can't unwind (e.g.
+  CPython 3.11). The unsupported-runtime path now fires first and
+  surfaces the version-specific message; the native-stacks
+  suggestion is reserved for targets that really aren't Python.
+
 ## [0.7.0] - 2026-06-03
 
 ### Added
@@ -397,6 +411,7 @@ First stable release.
 
 Initial release.
 
+[0.7.1]: https://github.com/hudson-trading/chronon/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/hudson-trading/chronon/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hudson-trading/chronon/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hudson-trading/chronon/compare/v0.4.0...v0.5.0
