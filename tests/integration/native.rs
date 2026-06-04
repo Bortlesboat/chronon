@@ -1164,6 +1164,352 @@ fn test_core_file_native_unwinding_python_rust_mixed_threads() {
     assert_rust_mixed_native_only_thread(&fixture, &native_only_thread_frames);
 }
 
+/// Discover which on-disk file backs the Python runtime by spawning `python`
+/// and reading its `/proc/self/maps`. Returns the canonical path of the mapped
+/// libpython if shared, otherwise the canonical path of the executable
+/// (statically-linked builds). Cached: each test binary invocation pays the
+/// subprocess cost at most once.
+///
+/// Ground truth is the live mapping, not `sysconfig`. Some interpreters set
+/// `Py_ENABLE_SHARED=1` yet do not actually have libpython mapped at runtime.
+#[cfg(all(target_os = "linux", feature = "native"))]
+fn discover_python_runtime_file() -> Option<&'static Path> {
+    static RUNTIME_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    RUNTIME_FILE
+        .get_or_init(|| {
+            let python = python_path();
+            let output = std::process::Command::new(&python)
+                .args([
+                    "-c",
+                    r"
+import os
+mapped = None
+with open('/proc/self/maps') as f:
+    for line in f:
+        parts = line.split(maxsplit=5)
+        if len(parts) < 6:
+            continue
+        path = parts[5]
+        if 'libpython' in path.rsplit('/', 1)[-1]:
+            mapped = path
+            break
+if mapped is None:
+    mapped = os.readlink('/proc/self/exe')
+print(os.path.realpath(mapped))
+",
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if path.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(path))
+            }
+        })
+        .as_deref()
+}
+
+/// Spawn a Python subprocess from a temp copy of the interpreter, have it
+/// unlink the on-disk file backing its own runtime (libpython if shared, or
+/// the executable itself for statically-linked builds), then signal ready.
+///
+/// After this returns, the target process is alive with its Python runtime
+/// mapped but the on-disk file gone. This is the same state chronon must
+/// handle for mid-deploy services, dlopen'd temp libraries, and post-mortem
+/// forensics.
+#[cfg(all(target_os = "linux", feature = "native"))]
+struct DeletedRuntimePythonFixture {
+    child: std::process::Child,
+    pid: i32,
+    _temp_dir: tempfile::TempDir,
+    to_unlink: PathBuf,
+}
+
+#[cfg(all(target_os = "linux", feature = "native"))]
+impl DeletedRuntimePythonFixture {
+    fn spawn(port: u16) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let runtime_src = discover_python_runtime_file()?;
+        let exe_src = std::fs::canonicalize(PathBuf::from(python_path())).ok()?;
+        let libpython_was_shared = runtime_src != exe_src;
+
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+
+        let exe_dst = temp_dir
+            .path()
+            .join(exe_src.file_name().expect("python path has a file name"));
+        std::fs::copy(&exe_src, &exe_dst).expect("Failed to copy python executable");
+        let mut perms = std::fs::metadata(&exe_dst)
+            .expect("metadata on copied python")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exe_dst, perms).expect("chmod copied python");
+
+        let to_unlink = if libpython_was_shared {
+            let lib_dst = temp_dir
+                .path()
+                .join(runtime_src.file_name().expect("libpython has a file name"));
+            std::fs::copy(runtime_src, &lib_dst).expect("Failed to copy libpython");
+            lib_dst
+        } else {
+            exe_dst.clone()
+        };
+
+        // Connect FIRST, signal `starting`, then unlink, then signal `ready`.
+        // This lets the test layer distinguish "couldn't bring up python" from
+        // "couldn't unlink the runtime file" without parsing stderr. The path
+        // comes via env var to avoid Rust→Python string-escaping mismatches
+        // (Debug emits `\u{XXXX}` for non-ASCII tempdirs, which Python rejects).
+        let script = format!(
+            r#"
+import os, socket, functools, time
+
+UNLINK_PATH = os.environ["CHRONON_TEST_UNLINK_PATH"]
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+sock.sendall(b"starting\n")
+
+os.unlink(UNLINK_PATH)
+assert not os.path.exists(UNLINK_PATH), "unlink did not remove file"
+
+def first_func():
+    second_func()
+
+def second_func():
+    third_func()
+
+def third_func():
+    p = functools.partial(fourth_func)
+    p()
+
+def fourth_func():
+    sock.sendall(b"ready\n")
+    time.sleep(1000)
+
+first_func()
+"#,
+        );
+
+        let script_path = temp_dir.path().join("deleted_runtime_script.py");
+        std::fs::write(&script_path, script).expect("Failed to write script");
+
+        let mut command = std::process::Command::new(&exe_dst);
+        command
+            .arg(&script_path)
+            .env("CHRONON_TEST_UNLINK_PATH", &to_unlink)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if libpython_was_shared {
+            // Prepend, not replace: the parent test runner may set
+            // `LD_LIBRARY_PATH` so libpython can resolve its own DT_NEEDED
+            // dependencies (e.g. custom OpenSSL/libffi in sandboxed CI).
+            // Overwriting would silently break python bootstrap.
+            let inherited = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+            let mut combined = std::ffi::OsString::from(temp_dir.path());
+            if !inherited.is_empty() {
+                combined.push(":");
+                combined.push(&inherited);
+            }
+            command.env("LD_LIBRARY_PATH", combined);
+        }
+
+        let mut child = command.spawn().ok()?;
+        let pid = child.id() as i32;
+
+        // Tiny liveness probe; matches PythonFixture::spawn_script_named.
+        // A slow bootstrap still gets caught by accept_with_timeout later.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(Some(status)) = child.try_wait() {
+            let output = child.wait_with_output().ok()?;
+            eprintln!(
+                "Deleted-runtime python exited early ({status})\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return None;
+        }
+
+        Some(Self {
+            child,
+            pid,
+            _temp_dir: temp_dir,
+            to_unlink,
+        })
+    }
+
+    fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    /// Path the target process was instructed to unlink.
+    fn unlinked_path(&self) -> &Path {
+        &self.to_unlink
+    }
+
+    fn dump_output(&mut self) {
+        use std::io::Read;
+        let mut out = Vec::new();
+        if let Some(mut stdout) = self.child.stdout.take() {
+            let _ = stdout.read_to_end(&mut out);
+        }
+        let mut err = Vec::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = stderr.read_to_end(&mut err);
+        }
+        if !out.is_empty() {
+            eprintln!(
+                "Deleted-runtime python stdout (pid {}):\n{}",
+                self.pid,
+                String::from_utf8_lossy(&out)
+            );
+        }
+        if !err.is_empty() {
+            eprintln!(
+                "Deleted-runtime python stderr (pid {}):\n{}",
+                self.pid,
+                String::from_utf8_lossy(&err)
+            );
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "native"))]
+impl Drop for DeletedRuntimePythonFixture {
+    fn drop(&mut self) {
+        let panicking = std::thread::panicking();
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+        }
+        let _ = self.child.wait();
+        if panicking {
+            self.dump_output();
+        }
+    }
+}
+
+/// Exercise the recovery paths added for deleted shared objects: parse the
+/// ELF header back out of process memory for `.eh_frame` (native unwinding),
+/// recover the build ID from `PT_NOTE` for symbol lookup, and (when libpython
+/// itself is gone) scan the writable mapping for the `b"xdebugpy"` cookie to
+/// locate `_PyRuntime`. All three fire when the file backing the Python
+/// runtime is unlinked while still mapped.
+#[test]
+#[cfg(all(target_os = "linux", feature = "native"))]
+fn test_native_unwinding_deleted_python_runtime() {
+    // GIVEN: python running with its own runtime file deleted from disk.
+    let (listener, port) = create_server_socket_ephemeral();
+    let Some(fixture) = DeletedRuntimePythonFixture::spawn(port) else {
+        eprintln!(
+            "Skipping test_native_unwinding_deleted_python_runtime: \
+             could not spawn python from a temp copy (likely rpath or PYTHONHOME issue)"
+        );
+        return;
+    };
+
+    let mut stream = accept_with_timeout(&listener).expect("accept");
+    // "starting" arrives before the unlink: a failure between here and "ready"
+    // points squarely at the unlink itself, not python bootstrap or the socket.
+    wait_for_signals(&mut stream, &[b"starting\n", b"ready\n"]).expect("starting + ready signals");
+
+    // Precondition: the file the script unlinked must actually be gone from
+    // the running process's view (shows up as `(deleted)` in /proc/PID/maps).
+    // Anchor on the FULL tempdir path, not just the basename. A bare
+    // `libpython3.13.so.1.0` could collide with an unrelated deleted mapping
+    // and silently pass against the wrong code path. Without this check, an
+    // environment where the loader resolves libpython via DT_RPATH instead of
+    // LD_LIBRARY_PATH would map the original file and the recovery paths
+    // under test would never fire.
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", fixture.pid()))
+        .expect("read target /proc/PID/maps");
+    let unlink_path = fixture
+        .unlinked_path()
+        .to_str()
+        .expect("unlink path is valid UTF-8");
+    assert!(
+        maps.lines()
+            .any(|line| line.contains(unlink_path) && line.contains("(deleted)")),
+        "Expected a mapping of {unlink_path} marked `(deleted)` in /proc/{}/maps; \
+         the recovery paths under test only fire for deleted-but-mapped files. Maps:\n{maps}",
+        fixture.pid(),
+    );
+
+    let unwinder = retry_with_backoff(MAX_TRIES, || {
+        chronon::HybridUnwinder::attach(fixture.pid())
+            .map_err(|e| format!("Failed to attach to python with deleted runtime file: {e}"))
+    })
+    .expect("attach should succeed against a deleted-but-mapped Python runtime");
+    let mut unwinder = unwinder.init(chronon::ThreadSelection::AllThreads).unwrap();
+
+    // WHEN: walk the stack.
+    let result = poll_with_backoff(MAX_TRIES, || {
+        let traces = unwinder.get_stack_trace().ok()?;
+        for thread in traces.iter().flat_map(|i| &i.threads) {
+            let funcs = get_python_funcs(thread);
+            if funcs.iter().any(|s| s == "fourth_func") {
+                let native_count = count_native_frames(thread);
+                let native_funcs: Vec<String> = thread
+                    .stack
+                    .frames()
+                    .filter(chronon::stack::StackFrameView::is_native)
+                    .map(|f| f.func_name().to_string())
+                    .collect();
+                return Some((funcs, native_count, native_funcs));
+            }
+        }
+        None
+    });
+
+    // THEN: Python detection survives a deleted runtime file (cookie scan when
+    // libpython is gone, or fresh ELF parse from mapped memory for the deleted
+    // executable). The Python stack is fully reconstructed (unwinding from
+    // PT_GNU_EH_FRAME in mapped memory). Native frames carry real symbol names
+    // for exported libpython functions, recovered via the build ID + .dynsym
+    // path rather than the `<0x{pc:x}>` raw-address fallback that chronon-unwind
+    // emits when a symbol cannot be resolved.
+    let (funcs, native_count, native_funcs) =
+        result.expect("Failed to recover stack from deleted-runtime python");
+    assert_eq!(
+        funcs,
+        vec![
+            "fourth_func",
+            "third_func",
+            "second_func",
+            "first_func",
+            "<module>",
+        ],
+        "Python frames must be intact when the runtime file is deleted",
+    );
+    assert!(
+        native_count > 0,
+        "Native unwinding through a deleted runtime should still produce frames",
+    );
+    // Count exported libpython symbols positively. The trace through the
+    // interpreter (first_func to fourth_func plus module entry) routinely
+    // recovers Py_BytesMain, Py_RunMain, PyEval_EvalCode, PyObject_Vectorcall
+    // and friends via .dynsym. A floor of 3 catches a regression that loses
+    // all but a stray symbol while leaving room for normal variation across
+    // CPython builds. The remaining frames legitimately come back as
+    // `<0x{pc:x}>` for static functions absent from .dynsym (see
+    // chronon-unwind/src/stack.rs map_or_else default).
+    let libpython_symbols = native_funcs
+        .iter()
+        .filter(|n| n.starts_with("Py") || n.starts_with("_Py"))
+        .count();
+    assert!(
+        libpython_symbols >= 3,
+        "Expected at least 3 libpython-exported symbols in native frames; only \
+         {libpython_symbols} surfaced. Build-id-driven .dynsym recovery from the \
+         deleted runtime regressed. Frames: {native_funcs:?}",
+    );
+}
+
 /// Scripts for module discovery tests - import C extensions to verify we detect them
 mod module_scripts {
     /// Single thread that imports C extensions (json, math, hashlib)
