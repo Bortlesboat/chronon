@@ -22,9 +22,9 @@ use crate::cli::output::native_feature_required_diagnostic;
 #[cfg(feature = "native")]
 use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::{
-    fatal_with, non_python_summary, print_no_frames, print_thread_header,
-    process_missing_diagnostic, symbols, target_pid_diagnostic, warn_with, with_buffered_stdout,
-    write_summary_line, CliDiagnostic,
+    detected_unsupported_python_runtime, fatal_with, non_python_summary, print_no_frames,
+    print_thread_header, process_missing_diagnostic, symbols, target_pid_diagnostic, warn_with,
+    with_buffered_stdout, write_summary_line, CliDiagnostic, UnsupportedPythonRuntimeMessage,
 };
 use crate::cli::source::SourceProvider;
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, UninitUnwinder};
@@ -387,6 +387,23 @@ fn dump_python_runtime_diagnostics_for_failure(pid: i32) {
     }
 }
 
+fn non_python_dump_diagnostic(pid: i32) -> CliDiagnostic {
+    format_non_python_dump_diagnostic(pid, detected_unsupported_python_runtime(pid))
+}
+
+fn format_non_python_dump_diagnostic(
+    pid: i32,
+    unsupported: Option<UnsupportedPythonRuntimeMessage>,
+) -> CliDiagnostic {
+    if let Some(message) = unsupported {
+        return message.into();
+    }
+
+    CliDiagnostic::error(non_python_summary(pid))
+        .detail("Chronon's default dump mode reads Python frames. This target only exposes native stacks.")
+        .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely.")
+}
+
 fn print_dump_header(out: &mut impl Write, source_desc: &str) -> io::Result<()> {
     writeln!(
         out,
@@ -628,9 +645,7 @@ fn dump_live_pid(
                 // descendants doesn't pay one readlink each just to feed a
                 // debug log.
                 return Ok(skip_or_fatal(role, p, "not a Python process", || {
-                    CliDiagnostic::error(non_python_summary(p))
-                            .detail("Chronon's default dump mode reads Python frames. This target only exposes native stacks.")
-                            .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely.")
+                    non_python_dump_diagnostic(p)
                 }));
             }
             return Ok(warn_or_fatal(
@@ -1049,9 +1064,14 @@ fn print_native_only_results(
 
 #[cfg(test)]
 mod tests {
-    use super::{display_filters, should_filter_runtime, DumpDisplayOptions, DumpOptions};
+    use super::{
+        display_filters, format_non_python_dump_diagnostic, should_filter_runtime,
+        DumpDisplayOptions, DumpOptions,
+    };
     use crate::cli::args::{BaseProfileArgs, NativeTuningArgs, PythonAwareArgs};
+    use crate::cli::output::unsupported_python_runtime_message;
     use crate::cli::CaptureOptions;
+    use chronon_python_engine::runtime::{DetectedPythonVersion, VersionSource};
 
     fn dump_opts_from_flags(python: PythonAwareArgs) -> DumpOptions {
         // Route the args through CaptureOptions::for_dump so the
@@ -1139,5 +1159,23 @@ mod tests {
         assert!(!display_filters(&raw).importlib);
         assert!(!raw.capture.track_imports);
         assert!(!raw.capture.hide_importlib);
+    }
+
+    #[test]
+    fn non_python_dump_diagnostic_prefers_unsupported_runtime_message() {
+        let unsupported = unsupported_python_runtime_message(&DetectedPythonVersion {
+            major: 3,
+            minor: 11,
+            patch: Some(9),
+            release_flags: None,
+            build_suffix: None,
+            source: VersionSource::BinaryString,
+        });
+
+        let rendered = format_non_python_dump_diagnostic(1234, Some(unsupported)).render();
+
+        assert!(rendered.contains("Chronon can't profile Python stacks from CPython 3.11.9"));
+        assert!(rendered.contains("CPython 3.11 and older"));
+        assert!(!rendered.contains("only exposes native stacks"));
     }
 }
