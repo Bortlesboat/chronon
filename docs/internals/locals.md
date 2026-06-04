@@ -488,6 +488,229 @@ style changes (`frozenset({...})` vs `{...}`).
 
 ---
 
+## User objects
+
+Everything above renders the built-in container shapes that CPython
+defines once. User classes render as `<MyConfig at 0x...>` under that
+scheme, with none of the state the caller cares about. The
+user-object cursor recovers `attr=value` pairs for arbitrary class
+instances by reading from the same memory the interpreter consults
+during attribute lookup, without invoking descriptors or
+`__getattr__` hooks.
+
+CPython has accumulated three mechanisms for attaching state to an
+instance, and any given class can use one, two, or all three at once.
+Two of them (managed dicts and inline values) moved between CPython
+3.12 and 3.13. The locator collapses the variations into a single
+`AttributeSource` enum before the cursor sees them.
+
+### Where instance attributes live
+
+```
+                                    Three storage modes
+
+obj_addr
+   │
+   ▼
+┌─────────────────────────────┐
+│ PyObject body               │  Inline values (3.13+, INLINE_VALUES flag)
+│  ob_refcnt, ob_type, ...    │  live at obj_addr + tp_basicsize.
+│  user fields                │  Paired with split keys cached on the
+│                             │  type (heap_type.ht_cached_keys).
+├─────────────────────────────┤◄── obj_addr + tp_basicsize
+│ Inline PyDictValues         │
+│  size, valid, values[]      │
+└─────────────────────────────┘
+
+obj_addr - sizeof(preheader)
+   │                             Managed dict slot (MANAGED_DICT flag).
+   ▼                             One pointer-sized slot just before the
+┌─────────────────────────────┐  object body, addressed by stepping back
+│ managed_dict slot           │  over the GIL or free-threaded preheader.
+└──────┬──────────────────────┘
+       │
+       │   3.13+: holds a regular PyDict* (full dict mode)
+       │
+       │   3.12 PyDictOrValues: a tagged pointer where bit 0 set means
+       │   "this is actually values - 1, add 1 back to recover the
+       │   inline PyDictValues address."
+       ▼
+
+obj_addr + tp_dictoffset
+   │                             Legacy explicit dict slot. Used by
+   ▼                             classes without MANAGED_DICT. A positive
+┌─────────────────────────────┐  tp_dictoffset is an absolute offset from
+│ PyObject * (the dict)       │  the start of the object body.
+└─────────────────────────────┘
+```
+
+`locate_attribute_source()` checks these in priority order:
+
+1. **`Py_TPFLAGS_MANAGED_DICT`.** The pointer slot sits in a
+   pre-header just before the object body. The size of that
+   pre-header differs between GIL builds (three pointer-sized slots,
+   with the first holding the dict-or-values pointer) and
+   free-threaded builds (one slot); the locator picks the right
+   distance from `offsets.free_threaded`. A null slot means no
+   attributes have been set yet.
+
+2. **3.12 split-tag fast path.** On 3.12 only, the managed slot
+   doubles as a tagged pointer: if the low bit is set the pointer is
+   really `(PyDictValues *) - 1`, and the values address is recovered
+   by adding the tag back. This is the equivalent of CPython's
+   internal `_PyDictOrValues_GetValues()`. Recognizing the tag avoids
+   materializing a full dict for instances that never escaped
+   split-key storage.
+
+3. **3.13+ inline values.** When the type also carries
+   `Py_TPFLAGS_INLINE_VALUES`, the values array lives directly after
+   the object body at `obj_addr + tp_basicsize`. The locator confirms
+   the array is initialized by reading the one-byte `valid` field in
+   the `PyDictValues` header. The matching keys come from the type's
+   cached split keys at `heap_type.ht_cached_keys`, whose offset
+   depends on the build.
+
+4. **Legacy `tp_dictoffset`.** For classes without `MANAGED_DICT`, a
+   positive `tp_dictoffset` gives the absolute byte offset of the
+   instance's `__dict__` pointer. Negative offsets (used for
+   variable-size instances where the dict lives in the tail) are not
+   followed; the tail size varies by class and recovering it from
+   partially validated debug data is not worth the risk for a
+   read-only renderer.
+
+Whichever path produces a result is normalized to one of two shapes:
+`AttributeSource::Dict(dict_addr)` drives a normal `DictCursor`, and
+`AttributeSource::Split { keys_addr, values_addr }` drives a split
+`DictCursor` that pairs the type's shared keys with the instance's
+values array. Both feed into the same dict-cursor machinery
+described in [Dicts](#dicts).
+
+### `__slots__` and the MRO walk
+
+`__slots__` is the second source of instance state, and it does not
+live in a dict at all. A class with `__slots__` reserves dedicated
+storage in the object body and exposes each slot through a
+**member_descriptor** placed in the class's `__dict__`. Reading a
+slot value means: find the descriptor, extract the offset and type
+metadata it carries, then read the pointer at that offset inside the
+instance.
+
+```
+type.__dict__                       Instance body
+┌──────────────────────────────┐    ┌──────────────────────────────┐
+│ "host" → member_descriptor ──┼───→│ ob_refcnt, ob_type, ...      │
+│ "port" → member_descriptor   │    │ slot @ offset 16 ──→ PyObj   │ ← "host"
+│ "_internal" → descriptor     │    │ slot @ offset 24 ──→ PyObj   │ ← "port"
+└──────────────────────────────┘    │ ...                          │
+        │                           └──────────────────────────────┘
+        │
+        ▼
+member_descriptor                   member_def (PyMemberDef)
+┌────────────────────────────┐      ┌────────────────────────────┐
+│ d_member ──────────────────┼─────→│ name, type, offset, flags  │
+└────────────────────────────┘      └────────────────────────────┘
+```
+
+`scan_slot_descriptors()` walks the instance's MRO from
+`type_info.addr.tp_mro` (capped at 64 entries to bound a corrupt
+target). For each class in the MRO it opens a `DictCursor` over that
+class's `tp_dict` and scans up to `MAX_CLASS_DICT_SCAN` (512) entries,
+keeping only the ones whose value is a **data descriptor**, that is,
+a descriptor whose type defines `tp_descr_set`. Data descriptors win
+over the instance dict in normal attribute lookup, so they are what
+`obj.x` would actually resolve to.
+
+Of the data descriptors, only the ones whose type name is
+`member_descriptor` describe `__slots__` storage. For each, the cursor
+reads the descriptor's `d_member` field to find the `PyMemberDef`,
+then validates the `(type, flags, offset)` triple as an absolute
+object slot (rejecting relative members, non-object types, and
+negative offsets) before reading the pointer at
+`obj_addr + member_offset`.
+
+Two caches keep this cheap. Within one MRO walk, the
+`DescriptorTypeCache` memoizes per-descriptor-type answers to "is
+this a data descriptor?" and "is this a `member_descriptor`?" so the
+expensive `tp_descr_set` and `tp_name` reads happen once per type
+rather than once per slot. Across locals in the same frame, the
+caller passes a per-frame `slot_attrs_cache` keyed on object address
+so two locals that point at the same instance, or two instances of
+the same class, do not pay the MRO walk twice.
+
+Both walks are bounded: at most 64 slot attributes per instance, at
+most 512 entries scanned per class dict, and the descriptor-candidate
+scan stops once it has consumed the visible+candidate budget the
+cursor was created with. If any limit fires, the result is marked
+incomplete so the formatter can render the trailing `, ...` overflow
+marker.
+
+### Merging slots and dict entries
+
+`ObjectAttrCursor` exposes the combined attribute set as a single
+`ChildCursor`. It emits slot attributes first (matching the lookup
+order: data descriptors take precedence over instance dicts), then
+drives the dict cursor for whichever `AttributeSource` was located.
+A `seen_labels` set deduplicates between the two, so a slot and a
+dict entry that share a name do not both appear.
+
+Attribute names are rendered to labels by `format_attr_name`. An
+ASCII identifier (starts with `_` or a letter, continues with `_` /
+letters / digits) renders bare: `host=...`. Anything else, including
+non-ASCII names and entries whose key is not a string, renders
+bracketed and quoted: `["weird key"]=...`. The bracketed form is
+deliberately Python-ish; readability wins over strict
+copy-and-evaluate round-tripping, since `--locals` is a triage view.
+
+### Dunder filtering and the two budgets
+
+Every emission is gated by two independent budgets:
+
+| Budget | Counts | Purpose |
+|--------|--------|---------|
+| Scan | Every attribute considered, including dunders and duplicates | Bounds the MRO and dict walk for wide instances |
+| Visible | Every attribute emitted | Bounds output size for instances with many user attrs |
+
+In normal mode (`--locals` or `--locals=normal`), names matching
+`__\w+__` (start and end with `__` with at least one character
+between) are charged against the scan budget but skipped from the
+output, and the visible budget caps how many user attributes appear
+before the overflow marker fires. Dunder skips mark the cursor
+incomplete so the formatter signals that something was hidden.
+
+In verbose mode (`--locals=verbose`), both the dunder filter and the
+visible cap are lifted. The scan budget still applies, so an instance
+with thousands of attributes will not stall the dump. Verbose is the
+mode to reach for when the bug *is* in the interpreter bookkeeping
+(a half-initialized type, a custom metaclass, a descriptor whose
+dunders matter).
+
+### Special-case repr: `pathlib`
+
+A `pathlib.Path` is technically a user object with `__slots__`, so
+the generic path would dump it as `PosixPath(_raw_paths=['/etc',
+'hosts'], _str='/etc/hosts', _flavour=...)`, accurate but useless
+when what you want to see is just `PosixPath('/etc/hosts')`. The
+scalar-printer hook short-circuits these: before the cursor expands,
+the renderer walks the type's MRO looking for a class named
+`PurePath`, `PurePosixPath`, `PosixPath`, `PureWindowsPath`, or
+`WindowsPath` whose `__module__` is exactly `pathlib` or starts with
+`pathlib.` (so the standard library matches but `pathlib2` does
+not). If both checks pass, the renderer reuses the slot reader to
+pull just `_str` (the cached `os.fspath()` result) and falls back to
+joining `_raw_paths` with the platform-appropriate separator if
+`_str` is unset. The output looks like the normal Python repr:
+`PosixPath('/etc/hosts')`.
+
+The hook is the generic extension point. Adding a similar shortcut
+for another type (a `datetime`, a `Decimal`, a domain-specific class
+with a useful repr that is cheap to reconstruct from slots) is a
+matter of writing a new `ScalarPrinter` variant and matching it in
+`scalar_printer_for_type`. Each printer is responsible for its own
+bounded reads; the planner gives it the same character budget any
+other scalar would get.
+
+---
+
 ## Safety
 
 The renderer is designed around the assumption that remote memory is
@@ -526,8 +749,16 @@ bytes), and no further pointer-chasing occurs. This is always safe.
     in the target. What you see is the raw CPython object state, which
     may differ from what `print()` would show for types with custom
     `__repr__` methods. For built-in types (int, str, list, dict, etc.),
-    the output matches Python syntax. For user-defined types, you get
-    the type name and address.
+    the output matches Python syntax. For user-defined types, the
+    renderer walks instance dicts, split-key dicts, and `__slots__`
+    across the MRO and emits the visible attributes as `attr=value`
+    pairs; dunders and other interpreter bookkeeping are hidden in the
+    default (`normal`) mode, and a per-object attribute cap keeps wide
+    instances from drowning the dump. `pathlib.Path` and
+    `pathlib.PurePath` get their normal Python repr instead of the
+    underlying slot layout. Pass `--locals=verbose` to lift the dunder
+    filter and the visible-attribute cap; traversal quotas still apply
+    so the dump remains bounded.
 
 ---
 

@@ -23,7 +23,24 @@ chronon dump --core /tmp/core.12345 --locals
 
 With `--locals`, each Python frame shows its arguments and local
 variables inline, with values color-coded by type (strings in green,
-numbers in yellow, None/booleans in magenta, containers in blue).
+numbers in yellow, None/booleans in magenta, containers in blue). User
+objects expand to their attributes (instance dicts, split-key dicts,
+slotted classes walked across the MRO), so a custom class shows as
+`attr=value` pairs rather than an opaque `<ClassName at 0x...>`.
+Dunders and internal slots are hidden by default, and the per-object
+attribute count is capped with an overflow marker so a wide instance
+does not drown the rest of the frame.
+
+When you are debugging the interpreter state itself (slots, dunders,
+internal refs), pass `--locals=verbose` to lift the dunder filter and
+the visible-attribute cap:
+
+```bash
+chronon dump --pid 12345 --locals=verbose
+```
+
+The same traversal quotas still apply, so verbose output stays
+bounded.
 
 Values are read directly from remote memory without executing any code
 in the target, so `--locals` is safe for production processes and core

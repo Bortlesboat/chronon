@@ -246,7 +246,7 @@ One of these is required:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--locals` | off | Show local variables and arguments for each Python frame |
+| `--locals[=MODE]` | off | Show local variables and arguments for each Python frame. `--locals` and `--locals=normal` emit user-facing values and expand user objects to their attributes; `--locals=verbose` also surfaces dunder and slot bookkeeping. |
 | `--native` | off | Include native (C/C++/Rust) frames |
 | `--native-only` | off | Dump native-only stacks, skip Python detection |
 | `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native` or `--native-only`) |
@@ -310,6 +310,9 @@ chronon dump --pid 12345
 
 # Show local variables and arguments for each frame
 chronon dump --pid 12345 --locals
+
+# Same, but include interpreter bookkeeping attributes (dunders, slots)
+chronon dump --pid 12345 --locals=verbose
 
 # With native frames
 chronon dump --pid 12345 --native
