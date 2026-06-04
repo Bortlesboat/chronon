@@ -8,22 +8,97 @@ This file records the changes in each release.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-06-03
+
 ### Added
 
 - **`chronon dump --subprocesses`** dumps a process and every
-  transitive descendant in one shot — one stack dump per process.
+  transitive descendant in one shot, one stack dump per process.
   By default only Python descendants are dumped (non-Python children
   are skipped quietly); combine with `--native` or `--native-only` to
   dump every process in the tree. Discovery is a single instantaneous
   snapshot (no polling), and a trailing `Subprocess dump: N dumped,
-  M skipped, K failed` summary reports the sweep. Best-effort for
-  descendants — a child that has exited or can't be attached is
+  M skipped, K failed` summary reports the sweep. Descendants are
+  best-effort: a child that has exited or can't be attached is
   skipped or warned about without aborting the rest. Under
   `--subprocesses` the `--pid` target itself may be non-Python
   (a shell wrapper, supervisor, or launcher): Chronon warns once and
   carries on with whatever Python descendants exist, instead of
   aborting as it would for a bare `chronon dump --pid`. Cannot be
   combined with `--core`.
+- **`chronon dump --locals=verbose`** keeps the existing `--locals`
+  as the normal filtered display and adds a verbose mode that emits
+  every interpreter bookkeeping attribute (dunders, slots, internal
+  refs) without elision or attribute caps. Useful when the thing
+  being investigated is the interpreter state itself rather than
+  user data.
+
+### Changed
+
+- **`chronon dump --locals` now expands user object attributes.**
+  Instance dictionaries, split-key dicts, and slotted classes
+  (walked across the MRO) are emitted as `attr=value` pairs instead
+  of opaque object summaries, so a custom class shows the state
+  users actually want to see. Generic object attribute counts are
+  capped with an explicit overflow marker so an instance with
+  hundreds of attributes doesn't drown the dump, and dunder
+  attributes are hidden by default (surface them with
+  `--locals=verbose`). `pathlib.Path` and `pathlib.PurePath` keep
+  their normal Python repr instead of exposing the internal slot
+  layout. Renderer caches are reused across locals in the same
+  frame, so shared types and repeated objects don't repeat remote
+  reads.
+
+### Fixed
+
+- **Chronon now profiles through deleted shared libraries.** When a
+  `.so` is unlinked from disk but its pages are still mapped (the
+  normal state of any service mid-deploy or mid-upgrade as old
+  workers drain through their last requests; dlopen'd temp libraries
+  that unlink themselves, as in PyInstaller and pex/par runfiles; or
+  forensics on a process that outlived its files), Chronon used to
+  fall back to `<unknown>` for native frames, and a deleted
+  libpython broke both Python detection and the hybrid Python+native
+  merge outright. Three recovery paths now read the data back out of
+  the still-mapped image: `.eh_frame` for unwinding,
+  `.note.gnu.build-id` to look up debug info (or `.dynsym` for
+  exported names when no debug file is available), and a scan for
+  the `b"xdebugpy"` initialization cookie to find `_PyRuntime` when
+  libpython's section offsets are gone. Each path fires only when
+  the on-disk read fails, so present files are unaffected. Works for
+  both PIE and non-PIE binaries.
+- **"No interpreter state" now self-diagnoses.** When `chronon dump`
+  attached to a process whose `_PyRuntime` was mapped but never
+  initialized (Python under construction, post-fork before
+  reinitialization, embedded interpreter not yet started), the error
+  was a bare one-liner with no follow-up. It now carries the chosen
+  `_PyRuntime` address, which cookie variant matched, and the
+  `inner_initialized` / `core_initialized` / `initialized` /
+  `finalizing` fields whose all-zero state is the smoking gun for
+  "Py_Initialize never ran". The diagnostic libpython-mapping dump
+  also fires on attach and init failures now, not just on the early
+  "not Python" branch.
+- **Permission denials now surface as permission denials, not "not
+  Python".** On macOS without sudo and on Linux with restrictive
+  `ptrace_scope`, the startup probe was reporting "did not expose a
+  supported Python runtime" when the actual problem was the kernel
+  refusing memory reads. Three layers were swallowing the EPERM: the
+  mapped-region walker treated any non-success as end-of-walk, the
+  macOS map search continued past failed header reads, and cookie
+  validation folded every read failure into "cookie mismatch". The
+  full set of `mach_vm` denial codes
+  (`KERN_PROTECTION_FAILURE`, `KERN_NO_ACCESS`, `KERN_CODESIGN_ERROR`,
+  `KERN_INVALID_TASK`, `KERN_FAILURE`) now translates to `EACCES`,
+  so the existing permission-denied diagnostic (with the `sudo` /
+  entitlement hint) fires the way it already did on the attach path.
+- **`chronon run` rejects unknown flags before `--`.** A typo like
+  `chronon run --bogus -- python script.py` used to slip past the
+  parser and reach exec as a baffling `"No such file or directory:
+  --bogus"`. The trailing command argument no longer accepts
+  hyphen-prefixed tokens as positional values, so clap rejects
+  unknown options with its standard suggestion. `chronon run python
+  -c '...'` and `chronon run --native -- python -c '...'` keep
+  working.
 
 ## [0.6.0] - 2026-05-27
 
@@ -322,6 +397,7 @@ First stable release.
 
 Initial release.
 
+[0.7.0]: https://github.com/hudson-trading/chronon/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hudson-trading/chronon/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hudson-trading/chronon/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hudson-trading/chronon/compare/v0.3.1...v0.4.0
