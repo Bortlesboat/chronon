@@ -15,6 +15,78 @@ use std::sync::Arc;
 /// owning library path so they can be tracked per-path.
 pub type InjectedModules = (PathBuf, Box<[framehop::Module<FramehopSectionData>]>);
 
+fn should_hide_symbolized_runtime_frame(hide: bool, symbol: &crate::NativeSymbol) -> bool {
+    hide && symbol.should_ignore && !symbol.is_eval_frame
+}
+
+#[derive(Default)]
+struct SymbolizeCounts {
+    resolved: u64,
+    failures: u64,
+}
+
+/// Attach the first symbol from `symbols_rc` to `frame`, updating `counts`.
+/// Returns false when the caller should drop the frame (only possible when `hide` is true).
+fn attach_first_symbol(
+    frame: &mut NativeFrame,
+    symbols_rc: &SymbolsRc,
+    hide: bool,
+    counts: &mut SymbolizeCounts,
+) -> bool {
+    let Some(symbol) = symbols_rc.first() else {
+        counts.failures += 1;
+        return !(hide && frame.is_python_runtime);
+    };
+    counts.resolved += 1;
+    if should_hide_symbolized_runtime_frame(hide, symbol) {
+        return false;
+    }
+    frame.symbol = Some(symbol.clone());
+    true
+}
+
+fn expanded_symbolized_len(frame: &NativeFrame, symbols_rc: &SymbolsRc, hide: bool) -> usize {
+    if symbols_rc.is_empty() {
+        return usize::from(!hide || !frame.is_python_runtime);
+    }
+    if !hide {
+        return symbols_rc.len();
+    }
+    symbols_rc
+        .iter()
+        .filter(|symbol| !should_hide_symbolized_runtime_frame(hide, symbol))
+        .count()
+}
+
+fn push_expanded_symbolized_frames(
+    expanded: &mut Vec<NativeFrame>,
+    frame: NativeFrame,
+    symbols_rc: &SymbolsRc,
+    hide: bool,
+    counts: &mut SymbolizeCounts,
+) {
+    if symbols_rc.is_empty() {
+        counts.failures += 1;
+        if !(hide && frame.is_python_runtime) {
+            expanded.push(frame);
+        }
+        return;
+    }
+
+    for (i, symbol) in symbols_rc.iter().enumerate() {
+        counts.resolved += 1;
+        if should_hide_symbolized_runtime_frame(hide, symbol) {
+            continue;
+        }
+        expanded.push(NativeFrame {
+            pc: frame.pc,
+            sp: if i == 0 { frame.sp } else { 0 },
+            symbol: Some(symbol.clone()),
+            is_python_runtime: frame.is_python_runtime,
+        });
+    }
+}
+
 /// Manual unwind loop (not `iter_frames`) so callers can register framehop
 /// modules between frames for lazy metadata loading.
 macro_rules! do_unwind_with_reader_raw {
@@ -403,11 +475,13 @@ impl NativeUnwinderCore {
         let Some(ref mut symbolizer) = self.symbolizer else {
             return frames;
         };
+        let hide_python_runtime = self.config.hide_python_runtime;
 
         self.addr_buf.clear();
         self.addr_buf.extend(frames.iter().map(|frame| frame.pc));
 
         symbolizer.symbolize_batch_into(&self.addr_buf, &mut self.symbols_buf);
+        debug_assert_eq!(self.symbols_buf.len(), frames.len());
 
         let mut counts = SymbolizeCounts::default();
         let result = if self
@@ -415,6 +489,30 @@ impl NativeUnwinderCore {
             .iter()
             .all(|symbols_rc| symbols_rc.len() <= 1)
         {
+            if hide_python_runtime {
+                let symbols_buf = &self.symbols_buf;
+                let stats = &mut self.stats;
+                let mut idx = 0;
+                frames.retain_mut(|frame| {
+                    let symbols_rc = &symbols_buf[idx];
+                    idx += 1;
+                    if let Some(symbol) = symbols_rc.first() {
+                        stats.record_symbol_resolved();
+                        if should_hide_symbolized_runtime_frame(hide_python_runtime, symbol) {
+                            return false;
+                        }
+                        frame.symbol = Some(symbol.clone());
+                    } else {
+                        stats.record_symbol_failure();
+                        if frame.is_python_runtime {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                return frames;
+            }
+
             for (frame, symbols_rc) in frames.iter_mut().zip(self.symbols_buf.iter()) {
                 if let Some(symbol) = symbols_rc.first() {
                     self.stats.record_symbol_resolved();
@@ -426,19 +524,27 @@ impl NativeUnwinderCore {
             return frames;
         }
 
-        let expanded_len: usize = self
-            .symbols_buf
+        let expanded_len: usize = frames
             .iter()
-            .map(|symbols_rc| symbols_rc.len().max(1))
+            .zip(self.symbols_buf.iter())
+            .map(|(frame, symbols_rc)| {
+                expanded_symbolized_len(frame, symbols_rc, hide_python_runtime)
+            })
             .sum();
         let mut expanded = Vec::with_capacity(expanded_len);
         for (frame, symbols_rc) in frames.into_iter().zip(self.symbols_buf.iter()) {
             if symbols_rc.is_empty() {
                 self.stats.record_symbol_failure();
+                if hide_python_runtime && frame.is_python_runtime {
+                    continue;
+                }
                 expanded.push(frame);
             } else {
                 for (i, symbol) in symbols_rc.iter().enumerate() {
                     self.stats.record_symbol_resolved();
+                    if should_hide_symbolized_runtime_frame(hide_python_runtime, symbol) {
+                        continue;
+                    }
                     expanded.push(NativeFrame {
                         pc: frame.pc,
                         sp: if i == 0 { frame.sp } else { 0 },

@@ -86,6 +86,11 @@ impl CaptureOptions {
     }
 
     #[must_use]
+    pub(crate) fn filters_python_runtime(self) -> bool {
+        self.native && !self.show_python_runtime
+    }
+
+    #[must_use]
     pub(crate) fn for_run(mode: ProfileMode, args: RunCaptureArgs, collect_stats: bool) -> Self {
         Self {
             mode,
@@ -185,6 +190,7 @@ impl CaptureOptions {
 
         let mut native = NativeUnwindConfig {
             enabled: self.native_enabled(),
+            hide_python_runtime: self.filters_python_runtime(),
             include_native_threads: self.native_all_threads,
             ..Default::default()
         };

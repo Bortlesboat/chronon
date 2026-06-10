@@ -69,6 +69,7 @@ mod tests {
                 symbolize: native_defaults.symbolize,
                 inline_frames: native_defaults.inline_frames,
                 max_frames: native_defaults.max_frames,
+                hide_python_runtime: native_defaults.hide_python_runtime,
                 include_native_threads: false,
             },
             python: PythonUnwindConfig {

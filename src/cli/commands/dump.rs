@@ -246,9 +246,7 @@ struct RenderedThread {
 }
 
 fn should_filter_runtime(opts: &DumpOptions) -> bool {
-    // Hybrid mode only: in --native-only there are no Python frames, so
-    // libpython internals are the user's only view into the interpreter.
-    !opts.capture.show_python_runtime && opts.capture.native
+    opts.capture.filters_python_runtime()
 }
 
 fn display_filters(opts: &DumpOptions) -> DisplayFilters {

@@ -44,6 +44,13 @@ pub struct NativeUnwindConfig {
     pub inline_frames: bool,
     /// Maximum number of native frames to unwind before truncating.
     pub max_frames: usize,
+    /// Drop non-eval Python runtime native frames before merge/output.
+    ///
+    /// This preserves the visible output of collectors that hide Python
+    /// runtime frames while avoiding repeated merge and collector work for
+    /// frames that would be filtered later. Eval frames are retained so hybrid
+    /// Python/native alignment remains correct.
+    pub hide_python_runtime: bool,
     /// Include pure native threads (not registered with Python) in sampling.
     ///
     /// When enabled, threads created via `pthread_create`, `std::thread`, etc.
@@ -61,6 +68,7 @@ impl Default for NativeUnwindConfig {
             symbolize: native.symbolize,
             inline_frames: native.inline_frames,
             max_frames: native.max_frames,
+            hide_python_runtime: native.hide_python_runtime,
             include_native_threads: false,
         }
     }
@@ -84,6 +92,7 @@ impl NativeUnwindConfig {
             symbolize: self.symbolize,
             inline_frames: self.inline_frames,
             max_frames: self.max_frames,
+            hide_python_runtime: self.hide_python_runtime,
         }
     }
 }
@@ -284,6 +293,7 @@ mod tests {
         assert_eq!(high_level.inline_frames, native.inline_frames);
         assert_eq!(high_level.max_frames, native.max_frames);
         assert!(!high_level.enabled);
+        assert!(!high_level.hide_python_runtime);
         assert!(!high_level.include_native_threads);
     }
 
@@ -309,6 +319,7 @@ mod tests {
             symbolize: false,
             inline_frames: false,
             max_frames: 2048,
+            hide_python_runtime: true,
             include_native_threads: true,
         };
 
@@ -318,5 +329,6 @@ mod tests {
         assert!(!native.symbolize);
         assert!(!native.inline_frames);
         assert_eq!(native.max_frames, 2048);
+        assert!(native.hide_python_runtime);
     }
 }

@@ -202,6 +202,34 @@ mod tests {
     }
 
     #[test]
+    fn native_runtime_prefilter_follows_hybrid_display_flag() {
+        let hidden = CaptureOptions {
+            mode: ProfileMode::Wall,
+            native: true,
+            ..Default::default()
+        }
+        .to_unwinder_config(chronon::ProfilingMode::Wall);
+        assert!(hidden.native.hide_python_runtime);
+
+        let shown = CaptureOptions {
+            mode: ProfileMode::Wall,
+            native: true,
+            show_python_runtime: true,
+            ..Default::default()
+        }
+        .to_unwinder_config(chronon::ProfilingMode::Wall);
+        assert!(!shown.native.hide_python_runtime);
+
+        let native_only = CaptureOptions {
+            mode: ProfileMode::Wall,
+            native_only: true,
+            ..Default::default()
+        }
+        .to_unwinder_config(chronon::ProfilingMode::Wall);
+        assert!(!native_only.native.hide_python_runtime);
+    }
+
+    #[test]
     fn native_tuning_maps_to_native_unwind_config() {
         let config = CaptureOptions {
             mode: ProfileMode::Wall,

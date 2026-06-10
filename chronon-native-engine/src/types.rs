@@ -277,6 +277,7 @@ pub struct NativeConfig {
     pub symbolize: bool,
     pub inline_frames: bool,
     pub max_frames: usize,
+    pub hide_python_runtime: bool,
 }
 
 impl Default for NativeConfig {
@@ -286,6 +287,7 @@ impl Default for NativeConfig {
             symbolize: true,
             inline_frames: true,
             max_frames: 1024,
+            hide_python_runtime: false,
         }
     }
 }
@@ -317,6 +319,12 @@ impl NativeConfig {
     #[must_use]
     pub fn with_max_frames(mut self, max: usize) -> Self {
         self.max_frames = max;
+        self
+    }
+
+    #[must_use]
+    pub fn with_hide_python_runtime(mut self, hide: bool) -> Self {
+        self.hide_python_runtime = hide;
         self
     }
 }
