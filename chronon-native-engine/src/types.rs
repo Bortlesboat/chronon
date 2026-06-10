@@ -218,16 +218,13 @@ impl NativeUnwinderStats {
         self.samples_captured += 1;
     }
 
-    pub fn record_frame(&mut self) {
-        self.frames_unwound += 1;
+    pub fn record_frames(&mut self, count: u64) {
+        self.frames_unwound += count;
     }
 
-    pub fn record_symbol_resolved(&mut self) {
-        self.symbols_resolved += 1;
-    }
-
-    pub fn record_symbol_failure(&mut self) {
-        self.symbol_failures += 1;
+    pub fn record_symbols(&mut self, resolved: u64, failures: u64) {
+        self.symbols_resolved += resolved;
+        self.symbol_failures += failures;
     }
 
     pub fn record_module_refresh(&mut self) {

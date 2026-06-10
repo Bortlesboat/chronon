@@ -1073,9 +1073,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         mut capture: LiveNativeCapture<ReadyToUnwind>,
     ) -> Option<NativeUnwindResult> {
         let collect_stats = self.debug_config.collect_stats;
-        let Some(unwinder) = self.native_unwinder_opt_mut() else {
-            return None;
-        };
+        let unwinder = self.native_unwinder_opt_mut()?;
         let raw_result = time_phase!(
             collect_stats,
             self.stats.phase_timing.native_unwind,
