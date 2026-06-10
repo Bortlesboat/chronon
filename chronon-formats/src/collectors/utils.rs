@@ -270,6 +270,48 @@ pub struct FrameSlot {
 /// [`FrameKeyRef`] so the hit path does no `Rc::clone`s.
 pub type FrameKeyTable = HashTable<FrameSlot>;
 
+/// Pointer-keyed memo table for `Rc<str>` values.
+///
+/// The stored strong `Rc<str>` pins each allocation so an address cannot be
+/// reused for different contents while its memo entry is still live.
+#[derive(Default)]
+pub(crate) struct RcStrPtrCache<T> {
+    map: FxHashMap<*const (), (Rc<str>, T)>,
+}
+
+impl<T> RcStrPtrCache<T> {
+    #[inline]
+    pub(crate) fn get(&self, s: &Rc<str>) -> Option<&T> {
+        self.map
+            .get(&Rc::as_ptr(s).cast::<()>())
+            .map(|(_, value)| value)
+    }
+
+    #[inline]
+    pub(crate) fn get_or_insert_with(
+        &mut self,
+        s: &Rc<str>,
+        compute: impl FnOnce(&str) -> T,
+    ) -> &T {
+        let ptr = Rc::as_ptr(s).cast::<()>();
+        &self
+            .map
+            .entry(ptr)
+            .or_insert_with(|| (Rc::clone(s), compute(s.as_ref())))
+            .1
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+    }
+}
+
 /// Side cache of pre-computed FxHash output, keyed by `Rc<str>` pointer.
 ///
 /// Different `Rc<str>` allocations holding identical contents resolve to the
@@ -284,18 +326,16 @@ pub type FrameKeyTable = HashTable<FrameSlot>;
 /// occupant's hash.
 #[derive(Default)]
 pub struct StringHashCache {
-    map: FxHashMap<*const (), (Rc<str>, u64)>,
+    map: RcStrPtrCache<u64>,
 }
 
 impl StringHashCache {
     /// Hash `s` once per unique `Rc<str>` pointer.
     #[inline]
     pub fn hash_str(&mut self, s: &Rc<str>) -> u64 {
-        let ptr = Rc::as_ptr(s).cast::<()>();
-        self.map
-            .entry(ptr)
-            .or_insert_with(|| (Rc::clone(s), FxBuildHasher.hash_one::<&str>(s)))
-            .1
+        *self
+            .map
+            .get_or_insert_with(s, |s| FxBuildHasher.hash_one::<&str>(s))
     }
 }
 

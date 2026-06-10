@@ -12,7 +12,7 @@ use chronon_unwind::native::NativeFrame;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::opcode_labels::OpcodeLabels;
-use super::utils::FNV_PRIME;
+use super::utils::{RcStrPtrCache, FNV_PRIME};
 
 const FRAME_BUF_CAPACITY: usize = 32;
 
@@ -65,14 +65,51 @@ impl FrameFilters {
     /// Synthetic frames (e.g. `<import …>`) always pass through.
     #[inline]
     pub fn skip_frame(&self, frame: &FrameRef<'_>) -> bool {
-        match frame {
-            FrameRef::Python(pf) => {
-                self.importlib && !pf.is_synthetic() && is_importlib_frame(pf.file_name.as_ref())
-            }
-            FrameRef::Native(nf) => {
-                self.python_runtime && matches!(nf.symbol.as_ref(), Some(s) if s.should_ignore)
-            }
+        skip_frame_with_importlib(*self, frame, |file_name| {
+            is_importlib_frame(file_name.as_ref())
+        })
+    }
+}
+
+#[inline]
+fn skip_frame_with_importlib(
+    filters: FrameFilters,
+    frame: &FrameRef<'_>,
+    mut is_importlib: impl FnMut(&Rc<str>) -> bool,
+) -> bool {
+    match frame {
+        FrameRef::Python(pf) => {
+            filters.importlib && !pf.is_synthetic() && is_importlib(&pf.file_name)
         }
+        FrameRef::Native(nf) => {
+            filters.python_runtime && matches!(nf.symbol.as_ref(), Some(s) if s.should_ignore)
+        }
+    }
+}
+
+/// Caps [`ImportlibFrameCache`]. Code-object-cache generation changes re-read
+/// the same filenames into fresh `Rc<str>` allocations, so without a bound the
+/// pointer-keyed map grows for the whole run. On overflow we clear and rebuild;
+/// each entry is a pure function of the filename, so the only cost is re-scanning.
+const IMPORTLIB_CACHE_CAP: usize = 4096;
+
+/// Memoizes [`is_importlib_frame`] per filename, keyed by `Rc<str>` pointer so
+/// repeated frames skip the path scan.
+#[derive(Default)]
+struct ImportlibFrameCache {
+    map: RcStrPtrCache<bool>,
+}
+
+impl ImportlibFrameCache {
+    #[inline]
+    fn is_importlib_frame(&mut self, file_name: &Rc<str>) -> bool {
+        if let Some(decision) = self.map.get(file_name) {
+            return *decision;
+        }
+        if self.map.len() >= IMPORTLIB_CACHE_CAP {
+            self.map.clear();
+        }
+        *self.map.get_or_insert_with(file_name, is_importlib_frame)
     }
 }
 
@@ -149,6 +186,7 @@ pub(crate) struct PointerHashedCounts {
     stacks: FxHashMap<u64, (Vec<FrameData>, u64)>,
     hash_buf: u64,
     frame_buf: Vec<FrameData>,
+    importlib_cache: ImportlibFrameCache,
     full_filenames: bool,
 }
 
@@ -158,6 +196,7 @@ impl PointerHashedCounts {
             stacks: FxHashMap::with_capacity_and_hasher(4096, FxBuildHasher),
             hash_buf: 0,
             frame_buf: Vec::with_capacity(FRAME_BUF_CAPACITY),
+            importlib_cache: ImportlibFrameCache::default(),
             full_filenames: false,
         }
     }
@@ -238,6 +277,13 @@ impl PointerHashedCounts {
     }
 
     #[inline]
+    fn skip_frame(&mut self, filters: FrameFilters, frame: &FrameRef<'_>) -> bool {
+        skip_frame_with_importlib(filters, frame, |file_name| {
+            self.importlib_cache.is_importlib_frame(file_name)
+        })
+    }
+
+    #[inline]
     fn insert_and_reset_buffer(&mut self) {
         let data = std::mem::replace(&mut self.frame_buf, Vec::with_capacity(FRAME_BUF_CAPACITY));
         self.stacks.insert(self.hash_buf, (data, 1));
@@ -251,7 +297,7 @@ impl PointerHashedCounts {
     ) -> bool {
         let mut seen_visible = false;
         for frame_ref in frames {
-            if filters.skip_frame(&frame_ref) {
+            if self.skip_frame(filters, &frame_ref) {
                 continue;
             }
             match frame_ref {
@@ -271,7 +317,7 @@ impl PointerHashedCounts {
     ) {
         self.frame_buf.clear();
         for frame_ref in frames {
-            if filters.skip_frame(&frame_ref) {
+            if self.skip_frame(filters, &frame_ref) {
                 continue;
             }
             match frame_ref {
