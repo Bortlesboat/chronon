@@ -11,6 +11,8 @@ use rustc_hash::FxHashSet as HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const FRAMEHOP_CACHE_SHARDS: usize = 8;
+
 /// Framehop modules attached on-demand for an address, paired with the
 /// owning library path so they can be tracked per-path.
 pub type InjectedModules = (PathBuf, Box<[framehop::Module<FramehopSectionData>]>);
@@ -114,9 +116,10 @@ macro_rules! do_unwind_with_reader_raw {
             });
             $self.stats.record_frame();
 
+            let shard = framehop_cache_shard(addr);
             match $self
                 .unwinder
-                .unwind_frame(frame_addr, &mut regs, &mut $self.cache, $read_fn)
+                .unwind_frame(frame_addr, &mut regs, &mut $self.caches[shard], $read_fn)
             {
                 Ok(Some(return_address)) => match FrameAddress::from_return_address(return_address)
                 {
@@ -144,24 +147,25 @@ use std::sync::OnceLock;
 
 #[cfg(target_arch = "x86_64")]
 use framehop::x86_64::{CacheX86_64, UnwinderX86_64};
+#[cfg(target_arch = "x86_64")]
+type FramehopUnwinder = UnwinderX86_64<FramehopSectionData>;
+#[cfg(target_arch = "x86_64")]
+type FramehopCache = CacheX86_64;
 
 #[cfg(target_arch = "aarch64")]
 use framehop::aarch64::{CacheAarch64, PtrAuthMask, UnwinderAarch64};
+#[cfg(target_arch = "aarch64")]
+type FramehopUnwinder = UnwinderAarch64<FramehopSectionData>;
+#[cfg(target_arch = "aarch64")]
+type FramehopCache = CacheAarch64;
 
 /// Core native unwinder that operates on captured state and pluggable module metadata.
 pub struct NativeUnwinderCore {
     pid: i32,
     symbolizer: Option<SymbolizerWrapper>,
 
-    #[cfg(target_arch = "x86_64")]
-    unwinder: UnwinderX86_64<FramehopSectionData>,
-    #[cfg(target_arch = "x86_64")]
-    cache: CacheX86_64,
-
-    #[cfg(target_arch = "aarch64")]
-    unwinder: UnwinderAarch64<FramehopSectionData>,
-    #[cfg(target_arch = "aarch64")]
-    cache: CacheAarch64,
+    unwinder: FramehopUnwinder,
+    caches: Box<[FramehopCache]>,
 
     config: NativeConfig,
     stats: NativeUnwinderStats,
@@ -191,14 +195,8 @@ impl NativeUnwinderCore {
         Self {
             pid,
             symbolizer,
-            #[cfg(target_arch = "x86_64")]
-            unwinder: UnwinderX86_64::new(),
-            #[cfg(target_arch = "x86_64")]
-            cache: CacheX86_64::new(),
-            #[cfg(target_arch = "aarch64")]
-            unwinder: UnwinderAarch64::new(),
-            #[cfg(target_arch = "aarch64")]
-            cache: CacheAarch64::new(),
+            unwinder: FramehopUnwinder::new(),
+            caches: make_framehop_caches(),
             config,
             stats: NativeUnwinderStats::default(),
             tracked_modules: Vec::new(),
@@ -593,4 +591,20 @@ fn ptr_auth_mask() -> PtrAuthMask {
 #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
 fn ptr_auth_mask() -> PtrAuthMask {
     PtrAuthMask(u64::MAX)
+}
+
+fn framehop_cache_shard(addr: u64) -> usize {
+    // Framehop's internal rule cache is direct-mapped. Spread lookup addresses
+    // across several independent caches via Fibonacci hashing (Knuth's
+    // multiplicative constant) so repeated modulo collisions do not force DWARF
+    // row parsing on every sample.
+    const GOLDEN_RATIO_64: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mixed = (addr >> 4).wrapping_mul(GOLDEN_RATIO_64);
+    ((mixed >> 56) as usize) % FRAMEHOP_CACHE_SHARDS
+}
+
+fn make_framehop_caches() -> Box<[FramehopCache]> {
+    std::iter::repeat_with(FramehopCache::new)
+        .take(FRAMEHOP_CACHE_SHARDS)
+        .collect()
 }
