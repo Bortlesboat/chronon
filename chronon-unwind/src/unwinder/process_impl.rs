@@ -510,6 +510,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             self.python_config.gc,
         );
         self.update_caches_from_interpreter(&buffer);
+        // Buffer no longer needed; return it to the reusable scratch slot.
+        self.interpreter_scratch = buffer;
 
         let Some(starting_tstate) = parsed.get_starting_tstate(self) else {
             self.forget_tstate_for_interpreter(parsed.interp_addr);
@@ -540,20 +542,26 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             self.python_config.gc,
         );
 
+        // Take the reusable scratch buffer off the struct so that &mut self
+        // methods can be called freely below; the caller is responsible for
+        // returning it via self.interpreter_scratch = buffer.
+        let mut scratch = std::mem::take(&mut self.interpreter_scratch);
+        scratch.resize(read_size, 0);
+
         if let Some((predicted_tstate, predicted_frame)) = self.interpreter_read_prediction(addr) {
             if let Some(read) = self.try_read_interpreter_with_prediction(
                 addr,
                 read_size,
                 predicted_tstate,
                 predicted_frame,
+                &mut scratch,
             )? {
                 return Ok(read);
             }
         }
 
-        let buffer = self
-            .handle
-            .read_memory(addr.as_remote(), read_size)
+        self.handle
+            .read(addr.as_remote(), &mut scratch)
             .with_context(|| {
                 format!(
                     "failed to read interpreter state at 0x{:x}",
@@ -561,7 +569,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 )
             })?;
         Ok(InterpreterSample {
-            buffer,
+            buffer: scratch,
             thread_snapshot: None,
         })
     }
@@ -587,17 +595,17 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         read_size: usize,
         predicted_tstate: ThreadStateAddr,
         predicted_frame: Option<FrameAddr>,
+        interpreter_buffer: &mut Vec<u8>,
     ) -> Result<Option<InterpreterSample>> {
         let thread_state_read = self.thread_state_read_spec;
         let thread_read_len = thread_state_read.byte_len();
-        let mut interpreter_buffer = vec![0u8; read_size];
         let mut thread_buffer = [0u8; SIZEOF_THREAD_STATE];
 
         if let Some(frame_addr) = predicted_frame {
             let mut frame_buffer = [0u8; SIZEOF_INTERP_FRAME];
             let read_succeeded = {
                 let mut reads = [
-                    RemoteRead::new(addr.as_remote(), &mut interpreter_buffer),
+                    RemoteRead::new(addr.as_remote(), &mut interpreter_buffer[..read_size]),
                     RemoteRead::new(
                         predicted_tstate.as_remote(),
                         &mut thread_buffer[..thread_read_len],
@@ -617,8 +625,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                     Some(FrameReadBuffer::new(frame_addr, &frame_buffer)),
                     &self.debug_offsets,
                 )?;
+                // Move the scratch buffer into the sample; caller returns it.
+                let buf = std::mem::take(interpreter_buffer);
                 return Ok(Some(InterpreterSample {
-                    buffer: interpreter_buffer,
+                    buffer: buf,
                     thread_snapshot: Some(thread_snapshot),
                 }));
             }
@@ -626,7 +636,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         let read_succeeded = {
             let mut reads = [
-                RemoteRead::new(addr.as_remote(), &mut interpreter_buffer),
+                RemoteRead::new(addr.as_remote(), &mut interpreter_buffer[..read_size]),
                 RemoteRead::new(
                     predicted_tstate.as_remote(),
                     &mut thread_buffer[..thread_read_len],
@@ -635,6 +645,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             self.handle.read_vectored(&mut reads).is_ok()
         };
         if !read_succeeded {
+            // Return the scratch buffer to the struct since we won't be
+            // returning it via InterpreterSample.
+            self.interpreter_scratch = std::mem::take(interpreter_buffer);
             return Ok(None);
         }
 
@@ -647,8 +660,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             None,
             &self.debug_offsets,
         )?;
+        let buf = std::mem::take(interpreter_buffer);
         Ok(Some(InterpreterSample {
-            buffer: interpreter_buffer,
+            buffer: buf,
             thread_snapshot: Some(thread_snapshot),
         }))
     }
@@ -1404,6 +1418,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             );
 
             self.update_caches_from_interpreter(&buffer);
+            // Buffer no longer needed; return it to the reusable scratch slot.
+            self.interpreter_scratch = buffer;
 
             let Some(starting_tstate) = parsed.get_starting_tstate(self) else {
                 self.forget_tstate_for_interpreter(parsed.interp_addr);

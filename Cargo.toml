@@ -34,6 +34,7 @@ name = "chronon"
 path = "src/main.rs"
 
 [dependencies]
+mimalloc = { version = "0.1", default-features = false }
 # Workspace crates
 chronon-process = { path = "chronon-process" }
 chronon-python-engine = { path = "chronon-python-engine" }
@@ -98,4 +99,5 @@ wholesym = { git = "https://github.com/mstange/samply", rev = "1920bd32c569de565
 
 [profile.release]
 opt-level = 3
-lto = false
+lto = "thin"
+codegen-units = 1

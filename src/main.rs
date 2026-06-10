@@ -6,6 +6,9 @@ mod control;
 mod subprocess_tracker;
 mod telemetry;
 
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::env;
 use std::fmt as stdfmt;
 use std::io;

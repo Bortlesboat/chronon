@@ -112,6 +112,10 @@ pub struct RemoteUnwinder<
     native_unwinder: N::Storage,
     pub(crate) hybrid_buf: Vec<crate::native::HybridFrame>,
 
+    /// Reusable scratch buffer for the interpreter-state read on each sample.
+    /// Callers take ownership via `std::mem::take`, use it, then return it.
+    pub(crate) interpreter_scratch: Vec<u8>,
+
     pub(crate) native_sample_count: u64,
 
     /// Process controller for seize-once thread management
@@ -217,6 +221,9 @@ impl UnwinderBuilder {
             } else {
                 Vec::new()
             },
+            interpreter_scratch: Vec::with_capacity(
+                chronon_python_engine::constants::INTERP_STATE_BUFFER_SIZE,
+            ),
             native_sample_count: 0,
             process_controller: None,
             process_exit_watcher: None,
@@ -270,6 +277,9 @@ impl UnwinderBuilder {
             native_capture: Some(capture),
             native_unwinder,
             hybrid_buf: Vec::with_capacity(128),
+            interpreter_scratch: Vec::with_capacity(
+                chronon_python_engine::constants::INTERP_STATE_BUFFER_SIZE,
+            ),
             native_sample_count: 0,
             process_controller: None,
             process_exit_watcher: None,
@@ -684,6 +694,9 @@ impl CoreFileUnwinder {
             native_capture: Some(capture),
             native_unwinder: None,
             hybrid_buf: Vec::with_capacity(128),
+            interpreter_scratch: Vec::with_capacity(
+                chronon_python_engine::constants::INTERP_STATE_BUFFER_SIZE,
+            ),
             native_sample_count: 0,
             #[cfg(target_os = "linux")]
             process_controller: None,
@@ -751,6 +764,7 @@ impl CoreFileUnwinder {
             } else {
                 self.hybrid_buf
             },
+            interpreter_scratch: self.interpreter_scratch,
             native_sample_count: self.native_sample_count,
             #[cfg(target_os = "linux")]
             process_controller: self.process_controller,
@@ -1179,6 +1193,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             native_capture: self.native_capture,
             native_unwinder: self.native_unwinder,
             hybrid_buf: self.hybrid_buf,
+            interpreter_scratch: self.interpreter_scratch,
             native_sample_count: self.native_sample_count,
             process_controller: self.process_controller,
             process_exit_watcher: self.process_exit_watcher,
@@ -1264,6 +1279,7 @@ impl<P: ProcessMemory, C: ThreadCapture> RemoteUnwinder<P, C, Uninitialized, Nat
             native_capture: None,
             native_unwinder: None,
             hybrid_buf: Vec::new(),
+            interpreter_scratch: Vec::new(),
             native_sample_count: 0,
             process_controller: None,
             process_exit_watcher: None,

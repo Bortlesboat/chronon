@@ -177,6 +177,18 @@ pub trait ProcessMemory {
         Ok(buf)
     }
 
+    /// Read `len` bytes into `out`, growing/shrinking `out` to exactly `len`
+    /// bytes before reading. Reuses the existing backing allocation when the
+    /// capacity is already sufficient, avoiding a fresh heap allocation on the
+    /// hot per-sample path.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying memory read fails.
+    fn read_memory_into(&self, addr: RemoteAddress, len: usize, out: &mut Vec<u8>) -> Result<()> {
+        out.resize(len, 0);
+        self.read(addr, out)
+    }
+
     /// Write memory to the target process.
     ///
     /// # Errors
