@@ -8,7 +8,7 @@ use crate::error::Result;
 use crate::module_traits::find_module_by_address_sorted;
 use crate::FramehopSectionData;
 use crate::{is_python_module, path_to_name, ModuleImageBase, ModuleSource};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -69,8 +69,8 @@ impl ModuleManager {
             pid,
             modules: Box::default(),
             generation: 0,
-            elf_cache: HashMap::new(),
-            framehop_attempted_paths: HashSet::new(),
+            elf_cache: HashMap::default(),
+            framehop_attempted_paths: HashSet::default(),
             last_link_map_tail: 0,
             refresh_pending: false,
         }
@@ -85,8 +85,8 @@ impl ModuleManager {
             pid: -1,
             modules: modules.into_boxed_slice(),
             generation: 1,
-            elf_cache: HashMap::new(),
-            framehop_attempted_paths: HashSet::new(),
+            elf_cache: HashMap::default(),
+            framehop_attempted_paths: HashSet::default(),
             last_link_map_tail: 0,
             refresh_pending: false,
         }
@@ -471,7 +471,7 @@ impl ModuleManager {
             .modules
             .iter()
             .filter_map(|m| m.section_info.as_ref().map(|info| (&m.path, info)))
-            .fold(HashMap::new(), |mut acc, (path, info)| {
+                .fold(HashMap::default(), |mut acc, (path, info)| {
                 acc.entry(path).or_insert(info);
                 acc
             });

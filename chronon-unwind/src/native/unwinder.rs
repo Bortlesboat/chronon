@@ -18,7 +18,7 @@ use chronon_native_engine::linux::{CoreModuleLoader, LinkMapReader, ModuleManage
 #[cfg(target_os = "linux")]
 use chronon_process::process::corefile::SharedLibrary;
 #[cfg(target_os = "linux")]
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
@@ -85,7 +85,7 @@ impl NativeUnwinder {
             module_manager: ModuleManager::new(pid),
             core_module_loader: None,
             python_ranges: Box::default(),
-            lazy_metadata_paths: HashSet::new(),
+            lazy_metadata_paths: HashSet::default(),
             core: NativeUnwinderCore::new(pid, config),
             stop_refresh_after_exit: false,
         })
@@ -123,7 +123,7 @@ impl NativeUnwinder {
             module_manager: ModuleManager::new(-1),
             core_module_loader: Some(core_loader),
             python_ranges: Box::default(),
-            lazy_metadata_paths: HashSet::new(),
+            lazy_metadata_paths: HashSet::default(),
             core,
             stop_refresh_after_exit: false,
         })

@@ -7,7 +7,7 @@ use crate::{
 };
 use chronon_process::CapturedRegs;
 use framehop::{FrameAddress, Unwinder};
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

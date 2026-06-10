@@ -345,6 +345,7 @@ dependencies = [
  "memmap2",
  "nix 0.29.0",
  "object 0.37.3",
+ "rustc-hash",
  "scroll",
  "tokio",
  "tracing",

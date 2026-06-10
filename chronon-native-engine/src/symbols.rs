@@ -26,9 +26,11 @@ use wholesym::{
     AddressInfo, LookupAddress, SymbolManager, SymbolManagerConfig, SymbolMap as WholeSymbolMap,
 };
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 #[cfg(target_os = "macos")]
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use rustc_hash::FxHashSet as HashSet;
+#[cfg(target_os = "macos")]
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "macos")]
 use std::ops::Bound;
 use std::ops::Range;
@@ -98,7 +100,7 @@ fn sym_module_layout_key(module: &SymModule) -> SymModuleLayoutKey {
 }
 
 fn sym_module_layouts_by_path(modules: &[SymModule]) -> HashMap<&Path, Vec<SymModuleLayoutKey>> {
-    let mut layouts = HashMap::new();
+    let mut layouts = HashMap::default();
     for module in modules {
         layouts
             .entry(module.path.as_path())
@@ -789,16 +791,16 @@ impl SymbolizerWrapper {
         Self {
             modules: Vec::new(),
             module_address_index: Box::default(),
-            cache: HashMap::new(),
-            cache_keys_by_path: HashMap::new(),
+            cache: HashMap::default(),
+            cache_keys_by_path: HashMap::default(),
             include_inlines: true,
             local_debug_dirs,
-            redirect_cache: HashMap::new(),
+            redirect_cache: HashMap::default(),
             symbol_manager,
-            symbol_maps: HashMap::new(),
+            symbol_maps: HashMap::default(),
             runtime,
             pid,
-            mem_dynsym: HashMap::new(),
+            mem_dynsym: HashMap::default(),
         }
     }
 
@@ -815,13 +817,13 @@ impl SymbolizerWrapper {
         Self {
             modules: Vec::new(),
             module_address_index: Box::default(),
-            cache: HashMap::new(),
-            cache_keys_by_path: HashMap::new(),
+            cache: HashMap::default(),
+            cache_keys_by_path: HashMap::default(),
             include_inlines: true,
-            symbol_tables: HashMap::new(),
+            symbol_tables: HashMap::default(),
             dyld_shared_caches: None,
             symbol_manager,
-            symbol_maps: HashMap::new(),
+            symbol_maps: HashMap::default(),
             runtime,
         }
     }

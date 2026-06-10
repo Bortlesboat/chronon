@@ -21,6 +21,7 @@ tracing = "0.1"
 goblin = "0.9"
 scroll = "0.12"
 memmap2 = "0.9"
+rustc-hash = "2.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.29", features = ["ptrace", "uio"] }
