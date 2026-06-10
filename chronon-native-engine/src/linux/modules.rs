@@ -12,6 +12,11 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Capacity of the recently-attempted framehop range ring. Native stacks bounce
+/// among a few modules, so a handful of remembered ranges absorbs the repeated
+/// lookups; the oldest is dropped on overflow.
+const FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP: usize = 8;
+
 /// Manages loaded modules for a target process.
 ///
 /// Parses `/proc/[pid]/maps` to discover modules and loads their DWARF
@@ -26,6 +31,8 @@ pub struct ModuleManager {
     generation: u64,
     elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
     framehop_attempted_paths: HashSet<PathBuf>,
+    framehop_attempted_ranges: [Option<std::ops::Range<u64>>; FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP],
+    framehop_attempted_range_len: usize,
 
     /// Address of the last `link_map` entry (the one with `l_next == NULL`).
     /// When a new library is loaded, glibc appends it after this entry,
@@ -71,6 +78,8 @@ impl ModuleManager {
             generation: 0,
             elf_cache: HashMap::default(),
             framehop_attempted_paths: HashSet::default(),
+            framehop_attempted_ranges: std::array::from_fn(|_| None),
+            framehop_attempted_range_len: 0,
             last_link_map_tail: 0,
             refresh_pending: false,
         }
@@ -87,6 +96,8 @@ impl ModuleManager {
             generation: 1,
             elf_cache: HashMap::default(),
             framehop_attempted_paths: HashSet::default(),
+            framehop_attempted_ranges: std::array::from_fn(|_| None),
+            framehop_attempted_range_len: 0,
             last_link_map_tail: 0,
             refresh_pending: false,
         }
@@ -195,6 +206,8 @@ impl ModuleManager {
             self.generation += 1;
             self.framehop_attempted_paths
                 .retain(|path| !stale_paths.contains(path));
+            self.framehop_attempted_ranges.fill(None);
+            self.framehop_attempted_range_len = 0;
         }
 
         Ok(stale_paths)
@@ -402,11 +415,41 @@ impl ModuleManager {
         find_module_by_address_sorted(&self.modules, addr)
     }
 
+    fn has_attempted_framehop_for_address(&self, addr: u64) -> bool {
+        self.framehop_attempted_ranges[..self.framehop_attempted_range_len]
+            .iter()
+            .flatten()
+            .any(|range| range.contains(&addr))
+    }
+
+    fn remember_framehop_attempted_range(&mut self, range: std::ops::Range<u64>) {
+        let cached_ranges =
+            &mut self.framehop_attempted_ranges[..self.framehop_attempted_range_len];
+        if cached_ranges
+            .iter()
+            .flatten()
+            .any(|cached| cached.start == range.start && cached.end == range.end)
+        {
+            return;
+        }
+        if self.framehop_attempted_range_len == FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP {
+            self.framehop_attempted_ranges.rotate_left(1);
+            self.framehop_attempted_ranges[FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP - 1] = Some(range);
+        } else {
+            self.framehop_attempted_ranges[self.framehop_attempted_range_len] = Some(range);
+            self.framehop_attempted_range_len += 1;
+        }
+    }
+
     /// Lazily build framehop modules for the executable mapping containing `addr`.
     /// `metadata_path` is `Some` only when ELF metadata was newly attached
     /// (caller must refresh symbol modules for that path before symbolization).
     pub fn ensure_unwind_modules_for_address(&mut self, addr: u64) -> EnsureUnwindModulesResult {
-        let path = {
+        if self.has_attempted_framehop_for_address(addr) {
+            return EnsureUnwindModulesResult::empty();
+        }
+
+        let (path, range, already_attempted) = {
             let Some(module) = self
                 .module_for_address(addr)
                 .filter(|module| module.is_executable)
@@ -414,15 +457,17 @@ impl ModuleManager {
                 return EnsureUnwindModulesResult::empty();
             };
 
-            if self
-                .framehop_attempted_paths
-                .contains(module.path.as_path())
-            {
-                return EnsureUnwindModulesResult::empty();
-            }
-
-            module.path.clone()
+            (
+                module.path.clone(),
+                module.avma_range.clone(),
+                self.framehop_attempted_paths
+                    .contains(module.path.as_path()),
+            )
         };
+        if already_attempted {
+            self.remember_framehop_attempted_range(range);
+            return EnsureUnwindModulesResult::empty();
+        }
 
         let section_info = match self.load_elf_sections(&path) {
             Ok(section_info) => section_info,
@@ -434,6 +479,7 @@ impl ModuleManager {
                     "failed to lazily load ELF unwind sections"
                 );
                 self.framehop_attempted_paths.insert(path);
+                self.remember_framehop_attempted_range(range);
                 return EnsureUnwindModulesResult::empty();
             }
         };
@@ -451,6 +497,7 @@ impl ModuleManager {
         let metadata_path = metadata_changed.then(|| path.clone());
         let path_modules = (!modules.is_empty()).then(|| (path.clone(), modules));
         self.framehop_attempted_paths.insert(path);
+        self.remember_framehop_attempted_range(range);
 
         EnsureUnwindModulesResult {
             path_modules,
@@ -471,7 +518,7 @@ impl ModuleManager {
             .modules
             .iter()
             .filter_map(|m| m.section_info.as_ref().map(|info| (&m.path, info)))
-                .fold(HashMap::default(), |mut acc, (path, info)| {
+            .fold(HashMap::default(), |mut acc, (path, info)| {
                 acc.entry(path).or_insert(info);
                 acc
             });
