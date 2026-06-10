@@ -1068,22 +1068,31 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         self.native_config.enabled || self.profiling_config.blocking
     }
 
+    fn unwind_live_native_stack(
+        &mut self,
+        mut capture: LiveNativeCapture<ReadyToUnwind>,
+    ) -> Option<NativeUnwindResult> {
+        let collect_stats = self.debug_config.collect_stats;
+        let Some(unwinder) = self.native_unwinder_opt_mut() else {
+            return None;
+        };
+        let raw_result = time_phase!(
+            collect_stats,
+            self.stats.phase_timing.native_unwind,
+            unwinder.unwind_live_raw(&mut capture)
+        );
+        if let Some(native_capture) = self.native_capture.as_ref() {
+            native_capture.recycle(capture.into_captured());
+        }
+        Some(raw_result.map(|raw_stack| self.symbolize_native_stack(raw_stack)))
+    }
+
     /// Finalize native frames after resume.
     fn unwind_native_stack(&mut self, captured: ReadyNativeState) -> Option<NativeUnwindResult> {
-        let collect_stats = self.debug_config.collect_stats;
-
         #[cfg(target_os = "macos")]
         {
             match captured {
-                ReadyNativeState::Live(mut capture) => {
-                    let unwinder = self.native_unwinder_opt_mut()?;
-                    let raw_result = time_phase!(
-                        collect_stats,
-                        self.stats.phase_timing.native_unwind,
-                        unwinder.unwind_live_raw(&mut capture)
-                    );
-                    Some(raw_result.map(|raw_stack| self.symbolize_native_stack(raw_stack)))
-                }
+                ReadyNativeState::Live(capture) => self.unwind_live_native_stack(capture),
                 ReadyNativeState::RawUnwind(unwind_result) => {
                     Some(unwind_result.map(|raw_stack| self.symbolize_native_stack(raw_stack)))
                 }
@@ -1097,19 +1106,12 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         #[cfg(not(target_os = "macos"))]
         {
             match captured {
-                ReadyNativeState::Live(mut capture) => {
-                    let unwinder = self.native_unwinder_opt_mut()?;
-                    let raw_result = time_phase!(
-                        collect_stats,
-                        self.stats.phase_timing.native_unwind,
-                        unwinder.unwind_live_raw(&mut capture)
-                    );
-                    Some(raw_result.map(|raw_stack| self.symbolize_native_stack(raw_stack)))
-                }
+                ReadyNativeState::Live(capture) => self.unwind_live_native_stack(capture),
                 #[cfg(target_os = "linux")]
                 ReadyNativeState::Core(mut capture) => {
                     let regs = capture.regs;
                     let mut read_fn = capture.stack.as_read_fn();
+                    let collect_stats = self.debug_config.collect_stats;
                     let unwinder = self.native_unwinder_opt_mut()?;
                     let unwind_result = time_phase!(
                         collect_stats,

@@ -96,6 +96,13 @@ impl<State> LiveNativeCapture<State> {
     }
 }
 
+impl LiveNativeCapture<ReadyToUnwind> {
+    /// Consume the wrapper and return the captured state.
+    pub fn into_captured(self) -> CapturedState {
+        self.captured
+    }
+}
+
 /// Captured thread state for native unwinding.
 #[derive(Debug, Clone)]
 pub(crate) struct CapturedThreadState {
@@ -103,6 +110,8 @@ pub(crate) struct CapturedThreadState {
     pub regs: CapturedRegs,
     /// Stack memory bytes starting from SP
     pub stack_data: Vec<u8>,
+    /// Number of valid bytes in `stack_data`.
+    pub stack_len: usize,
     /// Stack pointer value at capture time (base address for `stack_data`)
     pub stack_base: u64,
     /// Thread ID that was captured
@@ -115,10 +124,11 @@ impl CapturedThreadState {
     #[must_use]
     pub fn read_stack_u64(&self, addr: u64) -> Option<u64> {
         let offset = addr.checked_sub(self.stack_base)? as usize;
-        if offset + 8 > self.stack_data.len() {
+        let end = offset.checked_add(8)?;
+        if end > self.stack_len.min(self.stack_data.len()) {
             return None;
         }
-        let bytes: [u8; 8] = self.stack_data[offset..offset + 8].try_into().ok()?;
+        let bytes: [u8; 8] = self.stack_data[offset..end].try_into().ok()?;
         Some(u64::from_ne_bytes(bytes))
     }
 }
@@ -132,11 +142,13 @@ mod linux_live {
     use chronon_process::CapturedRegs;
     use nix::sys::ptrace;
     use nix::unistd::Pid;
+    use std::cell::RefCell;
     use std::io::IoSliceMut;
 
     /// Live Linux process capture via ptrace.
     pub struct LinuxLiveCapture {
         stack_size: usize,
+        stack_buffer: RefCell<Vec<u8>>,
     }
 
     impl LinuxLiveCapture {
@@ -149,6 +161,7 @@ mod linux_live {
                 } else {
                     stack_size
                 },
+                stack_buffer: RefCell::new(Vec::new()),
             }
         }
 
@@ -158,6 +171,19 @@ mod linux_live {
             } else {
                 stack_size
             };
+            let cached = self.stack_buffer.get_mut();
+            if cached.capacity() > self.stack_size {
+                *cached = Vec::new();
+            }
+        }
+
+        fn take_stack_buffer(&self) -> Vec<u8> {
+            let mut buffer = std::mem::take(&mut *self.stack_buffer.borrow_mut());
+            if buffer.capacity() < self.stack_size {
+                buffer = Vec::with_capacity(self.stack_size);
+            }
+            buffer.resize(self.stack_size, 0);
+            buffer
         }
 
         fn capture_stopped_thread(&self, tid: i32) -> Option<CapturedThreadState> {
@@ -166,17 +192,19 @@ mod linux_live {
                 .ok()
                 .map(|r| CapturedRegs::from_ptrace_regs(&r))?;
             let sp = regs.sp();
-            let stack_data = self.read_stack_memory(tid, sp)?;
+            let (stack_data, stack_len) = self.read_stack_memory(tid, sp)?;
 
             Some(CapturedThreadState {
                 regs,
                 stack_data,
+                stack_len,
                 stack_base: sp,
                 tid,
             })
         }
-        fn read_stack_memory(&self, tid: i32, sp: u64) -> Option<Vec<u8>> {
-            let mut buffer = vec![0u8; self.stack_size];
+
+        fn read_stack_memory(&self, tid: i32, sp: u64) -> Option<(Vec<u8>, usize)> {
+            let mut buffer = self.take_stack_buffer();
             let mut local_iov = [IoSliceMut::new(&mut buffer)];
             let remote_iov = [nix::sys::uio::RemoteIoVec {
                 base: sp as usize,
@@ -185,43 +213,44 @@ mod linux_live {
 
             let nix_pid = Pid::from_raw(tid);
             match nix::sys::uio::process_vm_readv(nix_pid, &mut local_iov, &remote_iov) {
-                Ok(bytes_read) => {
-                    buffer.truncate(bytes_read);
-                    Some(buffer)
+                Ok(bytes_read) if bytes_read > 0 => {
+                    let valid_len = bytes_read.min(buffer.len());
+                    Some((buffer, valid_len))
                 }
-                Err(_) => self.read_stack_memory_fallback(tid, sp),
+                Err(_) => self.read_stack_memory_fallback(tid, sp, buffer),
+                _ => None,
             }
         }
-        fn read_stack_memory_fallback(&self, tid: i32, sp: u64) -> Option<Vec<u8>> {
+
+        fn read_stack_memory_fallback(
+            &self,
+            tid: i32,
+            sp: u64,
+            mut buffer: Vec<u8>,
+        ) -> Option<(Vec<u8>, usize)> {
             let page_size = 4096usize;
-            let mut buffer = Vec::with_capacity(self.stack_size);
             let nix_pid = Pid::from_raw(tid);
 
-            let mut offset = 0usize;
-            while offset < self.stack_size {
-                let chunk_size = std::cmp::min(page_size, self.stack_size - offset);
-                let mut chunk = vec![0u8; chunk_size];
+            let mut valid_len = 0usize;
+            while valid_len < self.stack_size {
+                let chunk_size = std::cmp::min(page_size, self.stack_size - valid_len);
+                let start = valid_len;
 
-                let mut local_iov = [IoSliceMut::new(&mut chunk)];
+                let mut local_iov = [IoSliceMut::new(&mut buffer[start..start + chunk_size])];
                 let remote_iov = [nix::sys::uio::RemoteIoVec {
-                    base: (sp as usize) + offset,
+                    base: (sp as usize) + valid_len,
                     len: chunk_size,
                 }];
 
                 match nix::sys::uio::process_vm_readv(nix_pid, &mut local_iov, &remote_iov) {
                     Ok(bytes_read) if bytes_read > 0 => {
-                        buffer.extend_from_slice(&chunk[..bytes_read]);
-                        offset += bytes_read;
+                        valid_len += bytes_read.min(chunk_size);
                     }
                     _ => break,
                 }
             }
 
-            if buffer.is_empty() {
-                None
-            } else {
-                Some(buffer)
-            }
+            (valid_len > 0).then_some((buffer, valid_len))
         }
     }
 
@@ -234,11 +263,22 @@ mod linux_live {
             Some(CapturedState {
                 tid: captured.tid,
                 regs: captured.regs,
-                stack: StackAccess::Buffer {
+                stack: StackAccess::BoundedBuffer {
                     data: captured.stack_data,
                     base: captured.stack_base,
+                    valid_len: captured.stack_len,
                 },
             })
+        }
+
+        fn recycle(&self, captured: CapturedState) {
+            let data = match captured.stack {
+                StackAccess::Buffer { data, .. } | StackAccess::BoundedBuffer { data, .. } => data,
+                _ => return,
+            };
+            if data.capacity() >= self.stack_size {
+                *self.stack_buffer.borrow_mut() = data;
+            }
         }
     }
 }
@@ -415,6 +455,23 @@ mod tests {
     }
 
     #[test]
+    fn test_stack_access_bounded_buffer_hides_stale_tail() {
+        let data = vec![
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+            0xaa, 0xaa,
+        ];
+        let mut access = StackAccess::BoundedBuffer {
+            data,
+            base: 0x1000,
+            valid_len: 8,
+        };
+
+        let val = access.read_u64(0x1000).unwrap();
+        assert_eq!(val, 0x0807_0605_0403_0201);
+        assert!(access.read_u64(0x1008).is_none());
+    }
+
+    #[test]
     fn test_captured_thread_state_read_stack_u64() {
         let state = CapturedThreadState {
             regs: CapturedRegs::Aarch64(Aarch64Regs::new(0x2000, 0x1000, 0x1010, 0x3000)),
@@ -422,6 +479,7 @@ mod tests {
                 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
                 0x17, 0x18,
             ],
+            stack_len: 16,
             stack_base: 0x1000,
             tid: 42,
         };

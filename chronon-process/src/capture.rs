@@ -12,6 +12,12 @@ pub trait ThreadCapture: Send {
     /// Capture thread state for a stopped thread.
     fn capture_inner(&self, tid: NativeThreadId) -> Option<CapturedState>;
 
+    /// Recycle captured state after consumers are done with it.
+    ///
+    /// Backends that allocate owned capture buffers can override this to keep
+    /// those buffers out of the allocator on high-frequency sampling paths.
+    fn recycle(&self, _captured: CapturedState) {}
+
     /// Enumerate thread IDs known to this capture backend.
     ///
     /// Live backends can usually return an empty list and rely on the process
@@ -41,6 +47,16 @@ pub enum StackAccess {
         /// Base address (stack pointer at capture time)
         base: u64,
     },
+    /// Pre-captured buffer whose initialized storage may be larger than the
+    /// valid stack snapshot. Bytes beyond `valid_len` must not be read.
+    BoundedBuffer {
+        /// Stack memory bytes; only the first `valid_len` bytes are valid.
+        data: Vec<u8>,
+        /// Base address (stack pointer at capture time).
+        base: u64,
+        /// Number of bytes copied from the target process.
+        valid_len: usize,
+    },
     /// Pre-captured buffer with on-demand fallback for out-of-range reads.
     BufferedReader {
         /// Stack memory bytes captured at the stack pointer.
@@ -57,7 +73,8 @@ pub enum StackAccess {
 /// Try to read a native-endian `u64` from `data` at `addr - base`.
 fn read_u64_from_buffer(data: &[u8], base: u64, addr: u64) -> Option<u64> {
     let offset = addr.checked_sub(base)? as usize;
-    let bytes: [u8; 8] = data.get(offset..offset + 8)?.try_into().ok()?;
+    let end = offset.checked_add(8)?;
+    let bytes: [u8; 8] = data.get(offset..end)?.try_into().ok()?;
     Some(u64::from_ne_bytes(bytes))
 }
 
@@ -66,6 +83,11 @@ impl StackAccess {
     pub fn read_u64(&mut self, addr: u64) -> Option<u64> {
         match self {
             StackAccess::Buffer { data, base } => read_u64_from_buffer(data, *base, addr),
+            StackAccess::BoundedBuffer {
+                data,
+                base,
+                valid_len,
+            } => read_u64_from_buffer(&data[..(*valid_len).min(data.len())], *base, addr),
             StackAccess::BufferedReader { data, base, reader } => {
                 read_u64_from_buffer(data, *base, addr).or_else(|| reader(addr))
             }

@@ -354,11 +354,13 @@ impl NativeOnlyUnwinder {
                 );
                 continue;
             };
-            let raw_stack = match time_phase!(
+            let raw_result = time_phase!(
                 self.collect_stats,
                 self.stats.phase_timing.native_unwind,
                 self.native_unwinder.unwind_live_raw(&mut captured)
-            ) {
+            );
+            self.capture.recycle(captured.into_captured());
+            let raw_stack = match raw_result {
                 Ok(stack) => stack,
                 Err(e) => {
                     tracing::trace!(
