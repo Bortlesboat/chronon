@@ -1049,15 +1049,16 @@ impl SymbolizerWrapper {
             .ok()
     }
 
-    /// Resolve a batch of instruction addresses to symbol information.
+    /// Resolve a batch of instruction addresses into a caller-owned buffer.
     #[cfg(target_os = "linux")]
-    pub fn symbolize_batch(&mut self, addrs: &[u64]) -> Vec<SymbolsRc> {
+    pub fn symbolize_batch_into(&mut self, addrs: &[u64], results: &mut Vec<SymbolsRc>) {
+        results.clear();
         if addrs.is_empty() {
-            return Vec::new();
+            return;
         }
 
         let empty = symbols_rc(Vec::new());
-        let mut results: Vec<SymbolsRc> = vec![Rc::clone(&empty); addrs.len()];
+        results.resize(addrs.len(), Rc::clone(&empty));
         for (idx, &addr) in addrs.iter().enumerate() {
             if let Some(cached) = self.cache.get(&addr) {
                 results[idx] = Rc::clone(cached);
@@ -1111,19 +1112,18 @@ impl SymbolizerWrapper {
             self.cache_insert(addr, &path, Rc::clone(&symbols_rc));
             results[idx] = symbols_rc;
         }
-
-        results
     }
 
-    /// Resolve a batch of instruction addresses to symbol information.
+    /// Resolve a batch of instruction addresses into a caller-owned buffer.
     #[cfg(target_os = "macos")]
-    pub fn symbolize_batch(&mut self, addrs: &[u64]) -> Vec<SymbolsRc> {
+    pub fn symbolize_batch_into(&mut self, addrs: &[u64], results: &mut Vec<SymbolsRc>) {
+        results.clear();
         if addrs.is_empty() {
-            return Vec::new();
+            return;
         }
 
         let empty = symbols_rc(Vec::new());
-        let mut results: Vec<SymbolsRc> = vec![Rc::clone(&empty); addrs.len()];
+        results.resize(addrs.len(), Rc::clone(&empty));
 
         for (idx, &addr) in addrs.iter().enumerate() {
             if let Some(cached) = self.cache.get(&addr) {
@@ -1194,8 +1194,6 @@ impl SymbolizerWrapper {
             self.cache_insert(addr, &path, Rc::clone(&symbols_rc));
             results[idx] = symbols_rc;
         }
-
-        results
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

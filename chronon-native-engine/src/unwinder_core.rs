@@ -3,7 +3,7 @@
 use crate::FramehopSectionData;
 use crate::{
     LiveNativeCapture, NativeConfig, NativeFrame, NativeStack, NativeUnwindStopReason,
-    NativeUnwinderStats, SymModule, SymbolizerWrapper,
+    NativeUnwinderStats, SymModule, SymbolizerWrapper, SymbolsRc,
 };
 use chronon_process::CapturedRegs;
 use framehop::{FrameAddress, Unwinder};
@@ -98,6 +98,7 @@ pub struct NativeUnwinderCore {
     /// and never need selective removal by path.
     tracked_modules: Vec<(Option<Arc<PathBuf>>, u64)>,
     addr_buf: Vec<u64>,
+    symbols_buf: Vec<SymbolsRc>,
 }
 
 impl NativeUnwinderCore {
@@ -130,6 +131,7 @@ impl NativeUnwinderCore {
             stats: NativeUnwinderStats::default(),
             tracked_modules: Vec::new(),
             addr_buf: Vec::new(),
+            symbols_buf: Vec::new(),
         }
     }
 
@@ -405,10 +407,15 @@ impl NativeUnwinderCore {
         self.addr_buf.clear();
         self.addr_buf.extend(frames.iter().map(|frame| frame.pc));
 
-        let symbols_batch = symbolizer.symbolize_batch(&self.addr_buf);
+        symbolizer.symbolize_batch_into(&self.addr_buf, &mut self.symbols_buf);
 
-        if symbols_batch.iter().all(|symbols_rc| symbols_rc.len() <= 1) {
-            for (frame, symbols_rc) in frames.iter_mut().zip(symbols_batch.iter()) {
+        let mut counts = SymbolizeCounts::default();
+        let result = if self
+            .symbols_buf
+            .iter()
+            .all(|symbols_rc| symbols_rc.len() <= 1)
+        {
+            for (frame, symbols_rc) in frames.iter_mut().zip(self.symbols_buf.iter()) {
                 if let Some(symbol) = symbols_rc.first() {
                     self.stats.record_symbol_resolved();
                     frame.symbol = Some(symbol.clone());
@@ -419,12 +426,13 @@ impl NativeUnwinderCore {
             return frames;
         }
 
-        let expanded_len: usize = symbols_batch
+        let expanded_len: usize = self
+            .symbols_buf
             .iter()
             .map(|symbols_rc| symbols_rc.len().max(1))
             .sum();
         let mut expanded = Vec::with_capacity(expanded_len);
-        for (frame, symbols_rc) in frames.into_iter().zip(symbols_batch) {
+        for (frame, symbols_rc) in frames.into_iter().zip(self.symbols_buf.iter()) {
             if symbols_rc.is_empty() {
                 self.stats.record_symbol_failure();
                 expanded.push(frame);
