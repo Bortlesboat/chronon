@@ -6,7 +6,7 @@ use std::rc::Rc;
 pub struct NativeFrame {
     pub pc: u64,
     pub sp: u64,
-    pub symbol: Option<NativeSymbol>,
+    pub symbol: Option<NativeSymbolRef>,
     pub is_python_runtime: bool,
 }
 
@@ -18,6 +18,8 @@ impl NativeFrame {
             .map_or_else(|| format!("<0x{:x}>", self.pc), |s| s.name.to_string())
     }
 }
+
+pub type NativeSymbolRef = Rc<NativeSymbol>;
 
 /// Bundles source-location fields to reduce function argument counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

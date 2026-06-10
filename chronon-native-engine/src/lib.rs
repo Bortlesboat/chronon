@@ -137,7 +137,7 @@ pub use module_traits::{ModuleInfoRecord, ModuleSource};
 pub use symbols::{SymModule, SymbolizerWrapper, SymbolsRc};
 pub use types::{
     basename_start, NativeConfig, NativeFrame, NativeFramehopErrorKind, NativeStack, NativeSymbol,
-    NativeUnwindStopReason, NativeUnwinderStats, SourceLocation,
+    NativeSymbolRef, NativeUnwindStopReason, NativeUnwinderStats, SourceLocation,
 };
 pub use unwinder_core::NativeUnwinderCore;
 pub use utils::{is_python_module, path_to_name};

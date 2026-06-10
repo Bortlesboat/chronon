@@ -96,7 +96,7 @@ pub fn temp_output_path() -> (NamedTempFile, String) {
 }
 
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
-use chronon::{HybridFrame, NativeFrame, NativeSymbol};
+use chronon::{HybridFrame, NativeFrame, NativeSymbol, SourceLocation};
 
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
 pub fn make_hybrid_python_frame(func: &str, file: &str, lineno: i32) -> HybridFrame {
@@ -110,24 +110,34 @@ pub fn make_hybrid_native_frame_with_symbol(
     line: Option<u32>,
     pc: u64,
 ) -> HybridFrame {
-    let module_basename_start = chronon_unwind::native::basename_start(module);
+    make_hybrid_native_frame_with_symbol_flags(name, module, line, pc, false)
+}
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub fn make_hybrid_native_frame_with_symbol_flags(
+    name: &str,
+    module: &str,
+    line: Option<u32>,
+    pc: u64,
+    should_ignore: bool,
+) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc,
         sp: 0,
-        symbol: Some(NativeSymbol {
-            name: Rc::from(name),
-            module: Rc::from(module),
-            file: None,
-            line,
-            column: None,
-            function_start_line: None,
-            function_start_column: None,
-            module_basename_start,
-            file_basename_start: 0,
-            offset: 0,
-            is_eval_frame: false,
-            should_ignore: false,
-        }),
+        symbol: Some(
+            NativeSymbol::new(
+                name,
+                SourceLocation {
+                    line,
+                    ..Default::default()
+                },
+                module,
+                0,
+                false,
+                should_ignore,
+            )
+            .into(),
+        ),
         is_python_runtime: false,
     })
 }
@@ -147,27 +157,26 @@ pub struct NativeFrameDetails<'a> {
 
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
 pub fn make_hybrid_native_frame_with_details(details: NativeFrameDetails<'_>) -> HybridFrame {
-    let module_basename_start = chronon_unwind::native::basename_start(details.module);
-    let file_basename_start = details
-        .file
-        .map_or(0, chronon_unwind::native::basename_start);
     HybridFrame::Native(NativeFrame {
         pc: details.pc,
         sp: 0,
-        symbol: Some(NativeSymbol {
-            name: Rc::from(details.name),
-            module: Rc::from(details.module),
-            file: details.file.map(Rc::from),
-            line: details.line,
-            column: details.column,
-            function_start_line: details.function_start_line,
-            function_start_column: details.function_start_column,
-            module_basename_start,
-            file_basename_start,
-            offset: details.offset,
-            is_eval_frame: false,
-            should_ignore: false,
-        }),
+        symbol: Some(
+            NativeSymbol::new(
+                details.name,
+                SourceLocation {
+                    file: details.file.map(Rc::from),
+                    line: details.line,
+                    column: details.column,
+                    function_start_line: details.function_start_line,
+                    function_start_column: details.function_start_column,
+                },
+                details.module,
+                details.offset,
+                false,
+                false,
+            )
+            .into(),
+        ),
         is_python_runtime: false,
     })
 }

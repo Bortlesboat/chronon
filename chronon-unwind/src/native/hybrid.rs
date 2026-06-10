@@ -428,7 +428,7 @@ pub fn merge_stacks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::NativeSymbol;
+    use crate::native::{NativeSymbol, SourceLocation};
     use crate::types::LocationInfo;
     use std::rc::Rc;
 
@@ -478,20 +478,17 @@ mod tests {
         NativeFrame {
             pc: 0x1000,
             sp: 0x7fff_0000,
-            symbol: Some(NativeSymbol {
-                name: name.into(),
-                file: None,
-                line: None,
-                column: None,
-                function_start_line: None,
-                function_start_column: None,
-                module: "test.so".into(),
-                module_basename_start: 0,
-                file_basename_start: 0,
-                offset: 0,
-                is_eval_frame: is_eval,
-                should_ignore: false,
-            }),
+            symbol: Some(
+                NativeSymbol::new(
+                    name,
+                    SourceLocation::default(),
+                    "test.so",
+                    0,
+                    is_eval,
+                    false,
+                )
+                .into(),
+            ),
             is_python_runtime,
         }
     }

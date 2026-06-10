@@ -3,7 +3,7 @@
 //! This module provides address-to-symbol resolution for native stack frames.
 //! It handles caching and batch symbolization.
 
-use crate::{ModuleImageBase, NativeSymbol, SourceLocation};
+use crate::{ModuleImageBase, NativeSymbol, NativeSymbolRef, SourceLocation};
 
 #[cfg(target_os = "linux")]
 use crate::linux::ModuleInfo as LinuxModuleInfo;
@@ -135,11 +135,20 @@ fn build_module_address_index(modules: &[SymModule]) -> Box<[ModuleAddressIndexE
     index.into_boxed_slice()
 }
 
-/// Cached symbols - wrapped in Rc for cheap cloning
-pub type SymbolsRc = Rc<[NativeSymbol]>;
+/// Cached symbol list; each symbol is reference-counted for cheap frame attachment.
+pub type SymbolsRc = Rc<[NativeSymbolRef]>;
 
 fn symbols_rc(symbols: Vec<NativeSymbol>) -> SymbolsRc {
-    Rc::from(symbols.into_boxed_slice())
+    Rc::from(
+        symbols
+            .into_iter()
+            .map(Rc::new)
+            .collect::<Box<[NativeSymbolRef]>>(),
+    )
+}
+
+fn empty_symbols_rc(empty: &mut Option<SymbolsRc>) -> SymbolsRc {
+    Rc::clone(empty.get_or_insert_with(|| symbols_rc(Vec::new())))
 }
 
 /// Symbols that indicate the Python eval loop.
@@ -680,26 +689,15 @@ fn build_native_symbol(
     offset: u64,
     is_python_runtime: bool,
 ) -> NativeSymbol {
-    let name_str: Rc<str> = name.into();
-    let module_basename_start = crate::types::basename_start(module);
-    let file_basename_start = source
-        .file
-        .as_deref()
-        .map_or(0, crate::types::basename_start);
-    NativeSymbol {
-        is_eval_frame: is_eval_frame(&name_str),
-        name: name_str,
-        file: source.file,
-        line: source.line,
-        column: source.column,
-        function_start_line: source.function_start_line,
-        function_start_column: source.function_start_column,
-        module: Rc::clone(module),
-        module_basename_start,
-        file_basename_start,
+    let is_eval_frame = is_eval_frame(&name);
+    NativeSymbol::new(
+        name,
+        source,
+        Rc::clone(module),
         offset,
-        should_ignore: is_python_runtime,
-    }
+        is_eval_frame,
+        is_python_runtime,
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1057,15 +1055,16 @@ impl SymbolizerWrapper {
             return;
         }
 
-        let empty = symbols_rc(Vec::new());
-        results.resize(addrs.len(), Rc::clone(&empty));
-        for (idx, &addr) in addrs.iter().enumerate() {
+        results.reserve(addrs.len());
+        let mut empty = None;
+        for &addr in addrs {
             if let Some(cached) = self.cache.get(&addr) {
-                results[idx] = Rc::clone(cached);
+                results.push(Rc::clone(cached));
                 continue;
             }
 
             let Some(module_idx) = self.find_module_index(addr, true) else {
+                results.push(empty_symbols_rc(&mut empty));
                 continue;
             };
             let module = &self.modules[module_idx];
@@ -1073,7 +1072,9 @@ impl SymbolizerWrapper {
             let image_base_opt = module.image_base;
             let is_python_runtime = module.is_python_runtime;
             let Some(image_base) = image_base_opt else {
-                self.cache_insert(addr, &path, Rc::clone(&empty));
+                let symbols = empty_symbols_rc(&mut empty);
+                self.cache_insert(addr, &path, Rc::clone(&symbols));
+                results.push(symbols);
                 continue;
             };
 
@@ -1110,7 +1111,7 @@ impl SymbolizerWrapper {
 
             let symbols_rc = symbols_rc(symbols);
             self.cache_insert(addr, &path, Rc::clone(&symbols_rc));
-            results[idx] = symbols_rc;
+            results.push(symbols_rc);
         }
     }
 
@@ -1122,16 +1123,17 @@ impl SymbolizerWrapper {
             return;
         }
 
-        let empty = symbols_rc(Vec::new());
-        results.resize(addrs.len(), Rc::clone(&empty));
+        results.reserve(addrs.len());
+        let mut empty = None;
 
-        for (idx, &addr) in addrs.iter().enumerate() {
+        for &addr in addrs {
             if let Some(cached) = self.cache.get(&addr) {
-                results[idx] = Rc::clone(cached);
+                results.push(Rc::clone(cached));
                 continue;
             }
 
             let Some(module_idx) = self.find_module_index(addr, false) else {
+                results.push(empty_symbols_rc(&mut empty));
                 continue;
             };
             let module = &self.modules[module_idx];
@@ -1139,7 +1141,9 @@ impl SymbolizerWrapper {
             let image_base_opt = module.image_base;
             let is_python_runtime = module.is_python_runtime;
             let Some(image_base) = image_base_opt else {
-                self.cache_insert(addr, &path, Rc::clone(&empty));
+                let symbols = empty_symbols_rc(&mut empty);
+                self.cache_insert(addr, &path, Rc::clone(&symbols));
+                results.push(symbols);
                 continue;
             };
 
@@ -1157,7 +1161,7 @@ impl SymbolizerWrapper {
                     ) {
                         let symbols_rc = symbols_rc(symbols);
                         self.cache_insert(addr, &path, Rc::clone(&symbols_rc));
-                        results[idx] = symbols_rc;
+                        results.push(symbols_rc);
                         continue;
                     }
                 }
@@ -1171,28 +1175,19 @@ impl SymbolizerWrapper {
             let mut symbols = Vec::new();
             if let Some(sym_table) = self.symbol_tables.get(&path) {
                 if let Some(name) = sym_table.lookup(relative_addr) {
-                    let is_eval = is_eval_frame(name);
-                    let module_basename_start = crate::types::basename_start(&module_rc);
-                    symbols.push(NativeSymbol {
-                        name: name.into(),
-                        file: None,
-                        line: None,
-                        column: None,
-                        function_start_line: None,
-                        function_start_column: None,
-                        module: Rc::clone(&module_rc),
-                        module_basename_start,
-                        file_basename_start: 0,
-                        offset: relative_addr,
-                        is_eval_frame: is_eval,
-                        should_ignore: is_python_runtime,
-                    });
+                    symbols.push(build_native_symbol(
+                        name.to_string(),
+                        SourceLocation::default(),
+                        &module_rc,
+                        relative_addr,
+                        is_python_runtime,
+                    ));
                 }
             }
 
             let symbols_rc = symbols_rc(symbols);
             self.cache_insert(addr, &path, Rc::clone(&symbols_rc));
-            results[idx] = symbols_rc;
+            results.push(symbols_rc);
         }
     }
 

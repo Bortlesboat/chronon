@@ -403,6 +403,7 @@ mod tests {
                     false,
                     should_ignore,
                 )
+                .into()
             }),
             is_python_runtime,
         }
@@ -526,20 +527,23 @@ mod tests {
         let frame = NativeFrame {
             pc: 0x1234,
             sp: 0,
-            symbol: Some(NativeSymbol {
-                name: "native_func".into(),
-                file: Some("src/native.c".into()),
-                line: Some(42),
-                column: Some(7),
-                function_start_line: Some(40),
-                function_start_column: Some(3),
-                module: "libnative.so".into(),
-                module_basename_start: 0,
-                file_basename_start: 4,
-                offset: 0x123,
-                is_eval_frame: false,
-                should_ignore: false,
-            }),
+            symbol: Some(
+                NativeSymbol::new(
+                    "native_func",
+                    SourceLocation {
+                        file: Some("src/native.c".into()),
+                        line: Some(42),
+                        column: Some(7),
+                        function_start_line: Some(40),
+                        function_start_column: Some(3),
+                    },
+                    "libnative.so",
+                    0x123,
+                    false,
+                    false,
+                )
+                .into(),
+            ),
             is_python_runtime: false,
         };
 

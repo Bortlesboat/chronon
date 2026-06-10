@@ -979,18 +979,21 @@ mod tests {
         let native = crate::native::NativeFrame {
             pc: 0x1234,
             sp: 0,
-            symbol: Some(crate::native::NativeSymbol::new(
-                "rust_native_leaf",
-                crate::native::SourceLocation {
-                    file: Some("fixture.rs".into()),
-                    line: Some(42),
-                    ..Default::default()
-                },
-                "libfixture.so",
-                0,
-                false,
-                false,
-            )),
+            symbol: Some(
+                crate::native::NativeSymbol::new(
+                    "rust_native_leaf",
+                    crate::native::SourceLocation {
+                        file: Some("fixture.rs".into()),
+                        line: Some(42),
+                        ..Default::default()
+                    },
+                    "libfixture.so",
+                    0,
+                    false,
+                    false,
+                )
+                .into(),
+            ),
             is_python_runtime: false,
         };
         let frame_list = FrameList::from_hybrid(crate::native::HybridStack::with_frames(vec![

@@ -384,7 +384,9 @@ pub(super) mod tests {
 
     use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader, StatusFlags};
     use chronon_formats::collectors::{BinaryCollector, Collector, GeckoCollector, GeckoOptions};
-    use chronon_unwind::native::{HybridFrame, HybridStack, NativeFrame, NativeSymbol};
+    use chronon_unwind::native::{
+        HybridFrame, HybridStack, NativeFrame, NativeSymbol, SourceLocation,
+    };
     use chronon_unwind::python::stack::ThreadStatus;
     use chronon_unwind::types::{FrameInfo, FrameList, FrameRef, LocationInfo};
     use tempfile::NamedTempFile;
@@ -451,20 +453,22 @@ pub(super) mod tests {
         let native = NativeFrame {
             pc: 0x1234,
             sp: 0,
-            symbol: Some(NativeSymbol {
-                name: Rc::from("native_func"),
-                module: Rc::from("libnative.so"),
-                file: Some(Rc::from("/src/native.c")),
-                line: Some(77),
-                column: Some(3),
-                function_start_line: None,
-                function_start_column: None,
-                module_basename_start: 0,
-                file_basename_start: 5,
-                offset: 0,
-                is_eval_frame: false,
-                should_ignore: false,
-            }),
+            symbol: Some(
+                NativeSymbol::new(
+                    "native_func",
+                    SourceLocation {
+                        file: Some(Rc::from("/src/native.c")),
+                        line: Some(77),
+                        column: Some(3),
+                        ..Default::default()
+                    },
+                    "libnative.so",
+                    0,
+                    false,
+                    false,
+                )
+                .into(),
+            ),
             is_python_runtime: false,
         };
         let frame_list = FrameList::from_hybrid(HybridStack::with_frames(vec![

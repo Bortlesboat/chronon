@@ -1,11 +1,9 @@
 //! Integration tests for `ChrometraceCollector`.
 
-use std::rc::Rc;
-
 use chronon::python::stack::ThreadStatus;
 use chronon::types::FrameList;
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
-use chronon::{HybridFrame, HybridStack, NativeFrame, NativeSymbol};
+use chronon::HybridStack;
 use chronon_formats::collectors::{ChrometraceCollector, Collector};
 
 mod collector_common;
@@ -515,25 +513,13 @@ mod chrometrace_collector {
 
         let hybrid = HybridStack::with_frames(vec![
             make_hybrid_python_frame("my_func", "app.py", 10),
-            HybridFrame::Native(NativeFrame {
-                pc: 0x1000,
-                sp: 0,
-                symbol: Some(NativeSymbol {
-                    name: Rc::from("_PyEval_EvalFrameDefault"),
-                    module: Rc::from("libpython.so"),
-                    file: None,
-                    line: Some(100),
-                    column: None,
-                    function_start_line: None,
-                    function_start_column: None,
-                    module_basename_start: 0,
-                    file_basename_start: 0,
-                    offset: 0,
-                    is_eval_frame: false,
-                    should_ignore: true,
-                }),
-                is_python_runtime: false,
-            }),
+            make_hybrid_native_frame_with_symbol_flags(
+                "_PyEval_EvalFrameDefault",
+                "libpython.so",
+                Some(100),
+                0x1000,
+                true,
+            ),
         ]);
         let frame_list = FrameList::from_hybrid(hybrid);
 

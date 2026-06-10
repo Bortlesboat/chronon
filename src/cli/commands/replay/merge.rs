@@ -11,7 +11,7 @@ use chronon_formats::collectors::binary_format::{
     LendingIterator, ReplayCursor, ReplayRecordRef, StatusFlags,
 };
 use chronon_formats::collectors::{Collector, OpcodeLabels, ReplaySampleInfo};
-use chronon_unwind::native::{HybridFrame, HybridStack, NativeFrame, NativeSymbol};
+use chronon_unwind::native::{HybridFrame, HybridStack, NativeFrame, NativeSymbol, SourceLocation};
 use chronon_unwind::types::{FrameInfo, FrameList};
 
 use crate::cli::collector_factory;
@@ -630,24 +630,26 @@ fn build_cached_replay_frame_list(
 }
 
 pub(super) fn replay_native_frame_to_hybrid(frame: ReplayNativeFrame) -> HybridFrame {
-    let basename_start = chronon_unwind::native::basename_start(&frame.file_or_module);
+    let module = frame.file_or_module.clone();
     HybridFrame::Native(NativeFrame {
         pc: 0,
         sp: 0,
-        symbol: Some(NativeSymbol {
-            name: frame.func_name,
-            module: frame.file_or_module.clone(),
-            file: Some(frame.file_or_module),
-            line: frame.line,
-            column: frame.column,
-            function_start_line: None,
-            function_start_column: None,
-            module_basename_start: basename_start,
-            file_basename_start: basename_start,
-            offset: 0,
-            is_eval_frame: false,
-            should_ignore: false,
-        }),
+        symbol: Some(
+            NativeSymbol::new(
+                frame.func_name,
+                SourceLocation {
+                    file: Some(frame.file_or_module),
+                    line: frame.line,
+                    column: frame.column,
+                    ..Default::default()
+                },
+                module,
+                0,
+                false,
+                false,
+            )
+            .into(),
+        ),
         is_python_runtime: false,
     })
 }

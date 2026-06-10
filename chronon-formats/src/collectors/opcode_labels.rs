@@ -138,7 +138,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon_unwind::native::{HybridFrame, HybridStack, NativeFrame, NativeSymbol};
+    use chronon_unwind::native::{
+        HybridFrame, HybridStack, NativeFrame, NativeSymbol, SourceLocation,
+    };
     use chronon_unwind::types::FrameList;
 
     fn name_table() -> OpcodeNameTable {
@@ -168,20 +170,17 @@ mod tests {
         NativeFrame {
             pc: 0x1234,
             sp: 0,
-            symbol: Some(NativeSymbol {
-                name: name.into(),
-                module: "libexample.so".into(),
-                file: None,
-                line: None,
-                column: None,
-                function_start_line: None,
-                function_start_column: None,
-                module_basename_start: 0,
-                file_basename_start: 0,
-                offset: 0,
-                is_eval_frame: false,
-                should_ignore: false,
-            }),
+            symbol: Some(
+                NativeSymbol::new(
+                    name,
+                    SourceLocation::default(),
+                    "libexample.so",
+                    0,
+                    false,
+                    false,
+                )
+                .into(),
+            ),
             is_python_runtime: false,
         }
     }
