@@ -6,42 +6,274 @@ on:
   pull_request:
     branches: [master, main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_BACKTRACE: "1"
+  RUST_LOG: "debug"
+  DEBUGINFOD_URLS: ""
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  linux-image:
+    runs-on: ubuntu-24.04
+    name: Prepare Linux CI image
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build CI image
+        run: |
+          registry=localhost:5000
+          image="$registry/chronon-ci-github:latest"
+
+          if ! docker inspect chronon-ci-registry >/dev/null 2>&1; then
+            docker run -d \
+              --restart unless-stopped \
+              -p 127.0.0.1:5000:5000 \
+              --name chronon-ci-registry \
+              registry:2
+          fi
+          docker start chronon-ci-registry >/dev/null 2>&1 || true
+
+          docker build -t "$image" -f Dockerfile.ci .
+          docker push "$image"
+
+  fmt:
+    runs-on: ubuntu-24.04
+    needs: linux-image
+    container:
+      image: localhost:5000/chronon-ci-github:latest
+
+    name: Format
+
+    steps:
+      - name: Remember workspace owner
+        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-fmt-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-fmt-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Restore workspace ownership
+        if: always()
+        run: |
+          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
+          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
+
+  clippy:
+    runs-on: ubuntu-24.04
+    needs: linux-image
+    container:
+      image: localhost:5000/chronon-ci-github:latest
+
+    name: Clippy
+
+    steps:
+      - name: Remember workspace owner
+        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-clippy-
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Restore workspace ownership
+        if: always()
+        run: |
+          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
+          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
+
+  compile:
+    runs-on: ubuntu-24.04
+    needs: [fmt, clippy]
+    container:
+      image: localhost:5000/chronon-ci-github:latest
+
+    name: Compile
+
+    steps:
+      - name: Remember workspace owner
+        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-compile-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-compile-
+
+      - name: Build all features
+        run: cargo build --all-features
+
+      - name: Restore workspace ownership
+        if: always()
+        run: |
+          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
+          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
+
+  doc:
+    runs-on: ubuntu-24.04
+    needs: [fmt, clippy]
+    container:
+      image: localhost:5000/chronon-ci-github:latest
+
+    name: Documentation
+
+    steps:
+      - name: Remember workspace owner
+        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-doc-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-doc-
+
+      - name: Build docs
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+
+      - name: Restore workspace ownership
+        if: always()
+        run: |
+          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
+          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
+
+  check-features:
+    runs-on: ubuntu-24.04
+    needs: [fmt, clippy]
+    container:
+      image: localhost:5000/chronon-ci-github:latest
+
+    name: Check Features
+
+    steps:
+      - name: Remember workspace owner
+        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-check-features-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-check-features-
+
+      - name: Check feature sets
+        run: |
+          cargo check --no-default-features
+          cargo check --features native
+          cargo check --features compression
+          cargo check --all-features
+
+      - name: Restore workspace ownership
+        if: always()
+        run: |
+          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
+          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
+
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    needs: [compile, doc, check-features]
+    container:
+      image: localhost:5000/chronon-ci-github:latest
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
     strategy:
       fail-fast: false
       matrix:
         python-version:
           - name: "3.13"
-            version: "3.13"
+            executable: "/usr/bin/python3.13"
           - name: "3.14"
-            version: "3.14"
+            executable: "/usr/bin/python3.14"
           - name: "3.14t"
-            version: "3.14t"
+            executable: "/usr/bin/python3.14t"
           - name: "3.15"
-            version: "3.15-dev"
+            executable: "/usr/bin/python3.15"
           - name: "3.15t"
-            version: "3.15-dev"
-            freethreaded: true
+            executable: "/usr/bin/python3.15t"
 
     name: Test (Python ${{ matrix.python-version.name }})
 
     steps:
+      - name: Remember workspace owner
+        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
+
       - uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version.name }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version.version }}
-          allow-prereleases: true
-          freethreaded: ${{ matrix.python-version.freethreaded || false }}
-
       - name: Verify Python
-        run: python --version
+        run: ${{ matrix.python-version.executable }} --version
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -56,14 +288,35 @@ jobs:
 
       - name: Build
         run: cargo build --verbose
+        env:
+          PYO3_PYTHON: ${{ matrix.python-version.executable }}
+          PYTHON_SYS_EXECUTABLE: ${{ matrix.python-version.executable }}
 
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo nextest run
         env:
-          CHRONON_TEST_PYTHON: python
+          CHRONON_TEST_PYTHON: ${{ matrix.python-version.executable }}
+          PYO3_PYTHON: ${{ matrix.python-version.executable }}
+          PYTHON_SYS_EXECUTABLE: ${{ matrix.python-version.executable }}
+
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-linux-${{ matrix.python-version.name }}
+          path: target/nextest/default/junit.xml
+          if-no-files-found: ignore
+
+      - name: Restore workspace ownership
+        if: always()
+        run: |
+          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
+          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
 
   test-macos:
-    runs-on: macos-latest
+    runs-on: macos-15
+    needs: [compile, doc, check-features]
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -82,8 +335,22 @@ jobs:
 
     name: Test macOS (Python ${{ matrix.python-version.name }})
 
+    env:
+      CARGO_TARGET_DIR: ../chronon-target
+
     steps:
+      - name: Clean runner workspace
+        run: |
+          workspace_parent="$(dirname "$GITHUB_WORKSPACE")"
+          cd "$RUNNER_TEMP"
+          sudo -n rm -rf "$GITHUB_WORKSPACE" "$workspace_parent"/chronon-target
+          mkdir -p "$GITHUB_WORKSPACE"
+          sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+
       - uses: actions/checkout@v4
+
+      - name: Add cargo to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Set up Python ${{ matrix.python-version.name }}
         uses: actions/setup-python@v5
@@ -92,8 +359,77 @@ jobs:
           allow-prereleases: true
           freethreaded: ${{ matrix.python-version.freethreaded || false }}
 
-      - name: Verify Python
-        run: python --version
+      - name: Show host toolchain
+        run: |
+          uname -a
+          sw_vers
+          python --version
+          rustc --version
+          cargo --version
+          cargo nextest --version
+
+      - name: Allow debugging the test Python
+        run: |
+          real="$(python -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+          bindir="$(dirname "$real")"
+          plist="$RUNNER_TEMP/get_task_allow.plist"
+          cat > "$plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>com.apple.security.cs.get-task-allow</key>
+              <true/>
+          </dict>
+          </plist>
+          EOF
+          for bin in "$bindir"/python* "$bindir/../Resources/Python.app/Contents/MacOS/Python"; do
+            if [ -f "$bin" ] && file "$bin" | grep -q "Mach-O"; then
+              echo "Re-signing $bin with get-task-allow"
+              sudo -n codesign --force --sign - --entitlements "$plist" "$bin"
+            fi
+          done
+          codesign -dv "$real" 2>&1 | grep flags
+
+      - name: Build tests
+        run: cargo nextest run --all-features --no-run
+
+      - name: Codesign test binaries
+        run: |
+          scripts/codesign_macos_debugger.sh "$CARGO_TARGET_DIR/debug/chronon"
+          find "$CARGO_TARGET_DIR/debug/deps" -type f -perm -111 ! -name "*.dylib" -exec sh -c '
+            for binary do
+              if file "$binary" | grep -q "Mach-O.*executable"; then
+                scripts/codesign_macos_debugger.sh "$binary"
+              fi
+            done
+          ' sh {} +
+
+      - name: Run tests
+        run: |
+          sudo -n -E env \
+            PATH="$PATH" \
+            CHRONON_TEST_PYTHON="$(command -v python)" \
+            CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+            cargo nextest run --all-features
+
+      - name: Clean Cargo target
+        if: always()
+        run: sudo -n rm -rf "$CARGO_TARGET_DIR"
+
+  integration:
+    runs-on: ubuntu-24.04
+    name: Integration
+    needs: [compile, doc, check-features]
+    container:
+      image: localhost:5000/chronon-ci-github:latest
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+
+    steps:
+      - name: Remember workspace owner
+        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
+
+      - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -105,59 +441,173 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ matrix.python-version.name }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-integration-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-${{ matrix.python-version.name }}-
+            ${{ runner.os }}-cargo-integration-
 
-      - name: Build
+      - name: Build chronon
         run: cargo build --verbose
 
-      - name: Run tests
-        run: sudo -E cargo test --verbose
-        env:
-          CHRONON_TEST_PYTHON: python
+      - name: Write test target
+        run: |
+          cat > /tmp/test_target.py <<'PYTHON_EOF'
+          import functools
+          import threading
+          import time
+
+          def deep_sleep():
+              time.sleep(1000)
+
+          def inner_callback():
+              deep_sleep()
+
+          def middle_callback():
+              inner_callback()
+
+          def sorted_key_callback(x):
+              middle_callback()
+              return x
+
+          def reduce_callback(acc, x):
+              sorted_key_callback(x)
+              return acc
+
+          def with_reduce():
+              functools.reduce(reduce_callback, range(1), 0)
+
+          def with_partial():
+              fn = functools.partial(with_reduce)
+              fn()
+
+          def outer_func():
+              with_partial()
+
+          def worker_thread():
+              outer_func()
+
+          threads = [threading.Thread(target=worker_thread, daemon=True) for _ in range(4)]
+          for t in threads:
+              t.start()
+          time.sleep(0.5)
+          print("ready", flush=True)
+          time.sleep(1000)
+          PYTHON_EOF
+
+      - name: Run smoke and core checks
+        run: |
+          set -euo pipefail
+          CHRONON="./target/debug/chronon"
+          PYTHON="/usr/bin/python3.13"
+          chmod +x "$CHRONON"
+          "$PYTHON" --version
+
+          "$PYTHON" /tmp/test_target.py >/tmp/test_target.out 2>/tmp/test_target.err &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true; rm -f "/tmp/core.$PID" /tmp/test_target.out /tmp/test_target.err' EXIT
+          for _ in {1..100}; do
+            grep -q '^ready$' /tmp/test_target.out && break
+            sleep 0.05
+          done
+          if ! grep -q '^ready$' /tmp/test_target.out; then
+            cat /tmp/test_target.err
+            exit 1
+          fi
+
+          "$CHRONON" dump --pid "$PID"
+          "$CHRONON" dump --pid "$PID" --native
+          "$CHRONON" dump --pid "$PID" --no-source
+          "$CHRONON" dump --pid "$PID" --no-gc
+          "$CHRONON" dump --pid "$PID" --blocking
+          "$CHRONON" dump --pid "$PID" --blocking --native
+          "$CHRONON" dump --pid "$PID" --blocking --native --no-source
+          "$CHRONON" dump --pid "$PID" --blocking --native --no-gc
+
+          for mode in wall cpu gil all; do
+            "$CHRONON" run --pid "$PID" -d 1 --mode "$mode" -o "/tmp/profile_$mode.svg"
+          done
+
+          "$CHRONON" run --pid "$PID" -d 1 -r 100 -o /tmp/profile_rate100.svg
+          "$CHRONON" run --pid "$PID" -d 1 -r 1k -o /tmp/profile_rate1k.svg
+          "$CHRONON" run --pid "$PID" -d 1 -r 10k -o /tmp/profile_rate10k.svg
+          "$CHRONON" run --pid "$PID" -d 1 -r 0 -o /tmp/profile_ratemax.svg
+
+          "$CHRONON" run --pid "$PID" -d 1 -f flamegraph -o /tmp/profile.svg
+          "$CHRONON" run --pid "$PID" -d 1 -f gecko -o /tmp/profile.gecko.json
+          "$CHRONON" run --pid "$PID" -d 1 -f gecko --gecko-skip-idle -o /tmp/profile_skipidle.gecko.json
+          "$CHRONON" run --pid "$PID" -d 1 -f speedscope -o /tmp/profile.speedscope.json
+          "$CHRONON" run --pid "$PID" -d 1 -f binary -o /tmp/profile.bin
+
+          "$CHRONON" run --pid "$PID" -d 1 --native -o /tmp/profile_native.svg
+          "$CHRONON" run --pid "$PID" -d 1 --blocking -o /tmp/profile_blocking.svg
+          "$CHRONON" run --pid "$PID" -d 1 --blocking --native -o /tmp/profile_blocking_native.svg
+          "$CHRONON" run --pid "$PID" -d 1 --no-gc -o /tmp/profile_nogc.svg
+          "$CHRONON" run --pid "$PID" -d 1 --native --no-gc -o /tmp/profile_native_nogc.svg
+          "$CHRONON" run --pid "$PID" -d 1 --native -f gecko -o /tmp/profile_native.gecko.json
+          "$CHRONON" run --pid "$PID" -d 1 --native -f speedscope -o /tmp/profile_native.speedscope.json
+          "$CHRONON" run --pid "$PID" -d 1 --blocking -f gecko -o /tmp/profile_blocking.gecko.json
+          "$CHRONON" run --pid "$PID" -d 1 --blocking --native -f gecko -o /tmp/profile_blocking_native.gecko.json
+
+          "$CHRONON" benchmark "$PID" -d 1
+          "$CHRONON" benchmark "$PID" -d 1 --native
+          "$CHRONON" benchmark "$PID" -d 1 --blocking
+          "$CHRONON" benchmark "$PID" -d 1 --blocking --native
+          "$CHRONON" benchmark "$PID" -d 1 --no-cache
+          "$CHRONON" benchmark "$PID" -d 1 --threads main
+          "$CHRONON" benchmark "$PID" -d 1 --threads active
+          "$CHRONON" benchmark "$PID" -d 1 --native --threads main
+          "$CHRONON" benchmark "$PID" -d 1 --native --threads active
+          "$CHRONON" benchmark "$PID" -d 1 --show-stats
+          "$CHRONON" benchmark "$PID" -d 1 --native --show-stats
+
+          CORE_FILE="/tmp/core.$PID"
+          gcore -o /tmp/core "$PID"
+          "$CHRONON" dump --core "$CORE_FILE"
+          "$CHRONON" dump --core "$CORE_FILE" --native
+          "$CHRONON" dump --core "$CORE_FILE" --no-source
+          "$CHRONON" dump --core "$CORE_FILE" --no-gc
+          "$CHRONON" dump --core "$CORE_FILE" --native --no-source
+          "$CHRONON" dump --core "$CORE_FILE" --native --no-gc
+          "$CHRONON" dump --core "$CORE_FILE" --lib-method auto
+          "$CHRONON" dump --core "$CORE_FILE" --lib-method auto --native
+          "$CHRONON" dump --core "$CORE_FILE" --lib-method rendezvous
+          "$CHRONON" dump --core "$CORE_FILE" --lib-method rendezvous --native
+          "$CHRONON" dump --core "$CORE_FILE" --lib-method nt-file
+          "$CHRONON" dump --core "$CORE_FILE" --lib-method nt-file --native
+
+          kill "$PID" 2>/dev/null || true
+
+          cat > /tmp/short_script.py <<'PYTHON_EOF'
+          import time
+          time.sleep(3)
+          PYTHON_EOF
+          "$CHRONON" run -d 2 -o /tmp/spawn_flame.svg -- "$PYTHON" /tmp/short_script.py
+          "$CHRONON" run -d 2 --native -o /tmp/spawn_native.svg -- "$PYTHON" /tmp/short_script.py
+          "$CHRONON" run -d 2 -f gecko -o /tmp/spawn.gecko.json -- "$PYTHON" /tmp/short_script.py
+          "$CHRONON" run -d 2 -f speedscope -o /tmp/spawn.speedscope.json -- "$PYTHON" /tmp/short_script.py
+          "$CHRONON" run -d 1 -m -o /tmp/module.svg -- "$PYTHON" http.server 0 || true
+
+      - name: Restore workspace ownership
+        if: always()
+        run: |
+          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
+          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
 
   coverage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     name: Coverage
+    needs: [compile, doc, check-features]
+    continue-on-error: true
+    env:
+      PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+    container:
+      image: localhost:5000/chronon-ci-github:latest
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
 
     steps:
+      - name: Remember workspace owner
+        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
+
       - uses: actions/checkout@v4
-
-      - name: Set up Python 3.13
-        id: py313
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Set up Python 3.14
-        id: py314
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
-          allow-prereleases: true
-
-      - name: Set up Python 3.14t
-        id: py314t
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.14t"
-          allow-prereleases: true
-
-      - name: Set up Python 3.15-dev
-        id: py315
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.15-dev"
-          allow-prereleases: true
-
-      - name: Set up Python 3.15t-dev
-        id: py315t
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.15-dev"
-          allow-prereleases: true
-          freethreaded: true
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -178,93 +628,204 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-coverage-
 
-      - name: Run coverage with Python 3.13
-        run: cargo llvm-cov --all-features --no-report
-        env:
-          CHRONON_TEST_PYTHON: ${{ steps.py313.outputs.python-path }}
-
-      - name: Run coverage with Python 3.14
-        run: cargo llvm-cov --all-features --no-report
-        env:
-          CHRONON_TEST_PYTHON: ${{ steps.py314.outputs.python-path }}
-
-      - name: Run coverage with Python 3.14t
-        run: cargo llvm-cov --all-features --no-report
-        env:
-          CHRONON_TEST_PYTHON: ${{ steps.py314t.outputs.python-path }}
-
-      - name: Run coverage with Python 3.15-dev
-        run: cargo llvm-cov --all-features --no-report
-        env:
-          CHRONON_TEST_PYTHON: ${{ steps.py315.outputs.python-path }}
-
-      - name: Run coverage with Python 3.15t-dev
-        run: cargo llvm-cov --all-features --no-report
-        env:
-          CHRONON_TEST_PYTHON: ${{ steps.py315t.outputs.python-path }}
-
-      - name: Install gdb and enable ptrace
+      - name: Run coverage tests
         run: |
-          sudo apt-get install -y gdb
-          sudo sysctl kernel.yama.ptrace_scope=0
+          set -euo pipefail
+          for py in /usr/bin/python3.13 /usr/bin/python3.14 /usr/bin/python3.14t /usr/bin/python3.15; do
+            if [ -x "$py" ]; then
+              echo "Running tests with $py"
+              "$py" --version
+              PYO3_PYTHON="$py" PYTHON_SYS_EXECUTABLE="$py" CHRONON_TEST_PYTHON="$py" \
+                cargo llvm-cov --workspace --all-features --no-report -- --nocapture
+            fi
+          done
+
+      - name: Verify gdb
+        run: |
+          command -v gdb >/dev/null || {
+            echo "::error::Install gdb on the self-hosted Linux runner before running CI."
+            exit 1
+          }
 
       - name: Run CLI coverage tests
         run: |
-          # Start a Python process in the background for CLI testing
-          ${{ steps.py313.outputs.python-path }} -c "import time; time.sleep(120)" &
+          set -euo pipefail
+          PY313="/usr/bin/python3.13"
+          PY315="/usr/bin/python3.15"
+          export PYO3_PYTHON="$PY313"
+          export PYTHON_SYS_EXECUTABLE="$PY313"
+          export CHRONON_TEST_PYTHON="$PY313"
+
+          cat > /tmp/test_target.py <<'PYTHON_EOF'
+          import functools
+          import threading
+          import time
+
+          def deep_sleep():
+              time.sleep(1000)
+
+          def inner_callback():
+              deep_sleep()
+
+          def middle_callback():
+              inner_callback()
+
+          def sorted_key_callback(x):
+              middle_callback()
+              return x
+
+          def reduce_callback(acc, x):
+              sorted_key_callback(x)
+              return acc
+
+          def with_reduce():
+              functools.reduce(reduce_callback, range(1), 0)
+
+          def with_partial():
+              fn = functools.partial(with_reduce)
+              fn()
+
+          def outer_func():
+              with_partial()
+
+          def worker_thread():
+              outer_func()
+
+          threads = [threading.Thread(target=worker_thread, daemon=True) for _ in range(4)]
+          for t in threads:
+              t.start()
+          time.sleep(0.5)
+          print("ready", flush=True)
+          time.sleep(1000)
+          PYTHON_EOF
+
+          "$PY313" /tmp/test_target.py >/tmp/test_target.out 2>/tmp/test_target.err &
           PID=$!
-          sleep 1
-
-          # Dump commands with live process
-          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" || true
-          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --native || true
-          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --no-source || true
-          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --blocking || true
-          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --blocking --native || true
-
-          # Generate core file
-          CORE_FILE="/tmp/core.$PID"
-          sudo gcore -o /tmp/core "$PID" || true
-
-          # Commands with core file
-          if [ -f "$CORE_FILE" ]; then
-            # Dump with core file
-            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" || true
-            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --native || true
-            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --lib-method rendezvous || true
-            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --lib-method nt-file || true
-
-            # Flamegraph with core file
-            cargo llvm-cov run --no-report --bin chronon -- flamegraph --core "$CORE_FILE" -o /tmp/flame_core.svg || true
-            cargo llvm-cov run --no-report --bin chronon -- flamegraph --core "$CORE_FILE" --native -o /tmp/flame_core_native.svg || true
+          PID315=""
+          trap 'kill "$PID" 2>/dev/null || true; if [ -n "$PID315" ]; then kill "$PID315" 2>/dev/null || true; fi; rm -f "/tmp/core.$PID" /tmp/test_target.out /tmp/test_target.err' EXIT
+          for _ in {1..100}; do
+            grep -q '^ready$' /tmp/test_target.out && break
+            sleep 0.05
+          done
+          if ! grep -q '^ready$' /tmp/test_target.out; then
+            cat /tmp/test_target.err
+            exit 1
           fi
 
-          # Flamegraph commands with different modes
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID"
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --native
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --no-source
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --no-gc
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --blocking
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --blocking --native
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --blocking --native --no-source
+          cargo llvm-cov run --no-report --bin chronon -- dump --pid "$PID" --blocking --native --no-gc
+
+          CORE_FILE="/tmp/core.$PID"
+          if gcore -o /tmp/core "$PID"; then
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE"
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --native
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --no-source
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --no-gc
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --native --no-source
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --native --no-gc
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --lib-method auto
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --lib-method auto --native
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --lib-method rendezvous
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --lib-method rendezvous --native
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --lib-method nt-file
+            cargo llvm-cov run --no-report --bin chronon -- dump --core "$CORE_FILE" --lib-method nt-file --native
+            rm -f "$CORE_FILE"
+          else
+            echo "gcore not available, skipping core file tests"
+          fi
+
           for mode in wall cpu gil all; do
-            cargo llvm-cov run --no-report --bin chronon -- flamegraph "$PID" -d 1 -m "$mode" -o "/tmp/flame_$mode.svg" || true
+            cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 --mode "$mode" -o "/tmp/profile_$mode.svg"
           done
 
-          # Flamegraph with flags
-          cargo llvm-cov run --no-report --bin chronon -- flamegraph "$PID" -d 1 --native -o /tmp/flame_native.svg || true
-          cargo llvm-cov run --no-report --bin chronon -- flamegraph "$PID" -d 1 --blocking -o /tmp/flame_blocking.svg || true
-          cargo llvm-cov run --no-report --bin chronon -- flamegraph "$PID" -d 1 --blocking --native -o /tmp/flame_blocking_native.svg || true
-          cargo llvm-cov run --no-report --bin chronon -- flamegraph "$PID" -d 1 --no-gc -o /tmp/flame_nogc.svg || true
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 -r 100 -o /tmp/profile_rate100.svg
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 -r 1k -o /tmp/profile_rate1k.svg
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 -r 10k -o /tmp/profile_rate10k.svg
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 -r 0 -o /tmp/profile_ratemax.svg
 
-          # Benchmark commands
-          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 || true
-          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --native || true
-          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --blocking || true
-          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --blocking --native || true
-          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --no-cache || true
-          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --threads main || true
-          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --threads active || true
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 -f flamegraph -o /tmp/profile.svg
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 -f gecko -o /tmp/profile.gecko.json
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 -f gecko --gecko-skip-idle -o /tmp/profile_skipidle.gecko.json
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 -f speedscope -o /tmp/profile.speedscope.json
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 -f binary -o /tmp/profile.bin
 
-          # Cleanup
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 --native -o /tmp/profile_native.svg
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 --blocking -o /tmp/profile_blocking.svg
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 --blocking --native -o /tmp/profile_blocking_native.svg
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 --no-gc -o /tmp/profile_nogc.svg
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 --native --no-gc -o /tmp/profile_native_nogc.svg
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 --native -f gecko -o /tmp/profile_native.gecko.json
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 --native -f speedscope -o /tmp/profile_native.speedscope.json
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 --blocking -f gecko -o /tmp/profile_blocking.gecko.json
+          cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID" -d 1 --blocking --native -f gecko -o /tmp/profile_blocking_native.gecko.json
+
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --native
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --blocking
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --blocking --native
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --no-cache
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --threads main
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --threads active
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --native --threads main
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --native --threads active
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --show-stats
+          cargo llvm-cov run --no-report --bin chronon -- benchmark "$PID" -d 1 --native --show-stats
+
           kill $PID 2>/dev/null || true
-          sudo rm -f "$CORE_FILE"
+
+          cat > /tmp/short_script.py <<'PYTHON_EOF'
+          import time
+          time.sleep(3)
+          PYTHON_EOF
+          cargo llvm-cov run --no-report --bin chronon -- run -d 2 -o /tmp/spawn_flame.svg -- "$PY313" /tmp/short_script.py
+          cargo llvm-cov run --no-report --bin chronon -- run -d 2 --native -o /tmp/spawn_native.svg -- "$PY313" /tmp/short_script.py
+          cargo llvm-cov run --no-report --bin chronon -- run -d 2 -f gecko -o /tmp/spawn.gecko.json -- "$PY313" /tmp/short_script.py
+          cargo llvm-cov run --no-report --bin chronon -- run -d 2 -f speedscope -o /tmp/spawn.speedscope.json -- "$PY313" /tmp/short_script.py
+
+          cargo llvm-cov run --no-report --bin chronon -- run -d 1 -m -o /tmp/module.svg -- "$PY313" http.server 0 || true
+
+          if [ -x "$PY315" ]; then
+            "$PY315" /tmp/test_target.py &
+            PID315=$!
+            sleep 1
+            cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID315" -d 1 --mode exception -o /tmp/profile_exception.svg || true
+            cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID315" -d 1 --mode exception -f gecko -o /tmp/profile_exception.gecko.json || true
+            kill $PID315 2>/dev/null || true
+          fi
 
       - name: Generate coverage report
-        run: cargo llvm-cov report --lcov --output-path lcov.info
+        env:
+          PYO3_PYTHON: /usr/bin/python3.13
+          PYTHON_SYS_EXECUTABLE: /usr/bin/python3.13
+        run: |
+          cargo llvm-cov report --lcov --output-path lcov.info \
+            -p chronon -p chronon-formats -p chronon-native-engine \
+            -p chronon-py -p chronon-python-engine -p chronon-process \
+            -p chronon-suspend -p chronon-unwind
+          cargo llvm-cov report --cobertura --output-path coverage.xml \
+            -p chronon -p chronon-formats -p chronon-native-engine \
+            -p chronon-py -p chronon-python-engine -p chronon-process \
+            -p chronon-suspend -p chronon-unwind
+          cargo llvm-cov report --summary-only \
+            -p chronon -p chronon-formats -p chronon-native-engine \
+            -p chronon-py -p chronon-python-engine -p chronon-process \
+            -p chronon-suspend -p chronon-unwind
+
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-reports
+          path: |
+            lcov.info
+            coverage.xml
+          if-no-files-found: ignore
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
@@ -272,3 +833,9 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov.info
           fail_ci_if_error: false
+
+      - name: Restore workspace ownership
+        if: always()
+        run: |
+          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
+          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
