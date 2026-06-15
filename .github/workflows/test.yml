@@ -25,7 +25,7 @@ jobs:
     name: Prepare Linux CI image
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Build CI image
         run: |
@@ -56,7 +56,7 @@ jobs:
       - name: Remember workspace owner
         run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -64,7 +64,7 @@ jobs:
           components: rustfmt
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -95,7 +95,7 @@ jobs:
       - name: Remember workspace owner
         run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -103,7 +103,7 @@ jobs:
           components: clippy
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -134,13 +134,13 @@ jobs:
       - name: Remember workspace owner
         run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -171,13 +171,13 @@ jobs:
       - name: Remember workspace owner
         run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -208,13 +208,13 @@ jobs:
       - name: Remember workspace owner
         run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -264,7 +264,7 @@ jobs:
       - name: Remember workspace owner
         run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Verify Python
         run: ${{ matrix.python-version.executable }} --version
@@ -276,7 +276,7 @@ jobs:
         uses: taiki-e/install-action@nextest
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -301,7 +301,7 @@ jobs:
 
       - name: Upload JUnit report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nextest-linux-${{ matrix.python-version.name }}
           path: target/nextest/default/junit.xml
@@ -347,13 +347,13 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE"
           sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Add cargo to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Set up Python ${{ matrix.python-version.name }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version.version }}
           allow-prereleases: true
@@ -429,13 +429,13 @@ jobs:
       - name: Remember workspace owner
         run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -607,7 +607,7 @@ jobs:
       - name: Remember workspace owner
         run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -618,7 +618,7 @@ jobs:
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -819,7 +819,7 @@ jobs:
 
       - name: Upload coverage reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-reports
           path: |
