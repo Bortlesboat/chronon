@@ -448,51 +448,6 @@ jobs:
       - name: Build chronon
         run: cargo build --verbose
 
-      - name: Write test target
-        run: |
-          cat > /tmp/test_target.py <<'PYTHON_EOF'
-          import functools
-          import threading
-          import time
-
-          def deep_sleep():
-              time.sleep(1000)
-
-          def inner_callback():
-              deep_sleep()
-
-          def middle_callback():
-              inner_callback()
-
-          def sorted_key_callback(x):
-              middle_callback()
-              return x
-
-          def reduce_callback(acc, x):
-              sorted_key_callback(x)
-              return acc
-
-          def with_reduce():
-              functools.reduce(reduce_callback, range(1), 0)
-
-          def with_partial():
-              fn = functools.partial(with_reduce)
-              fn()
-
-          def outer_func():
-              with_partial()
-
-          def worker_thread():
-              outer_func()
-
-          threads = [threading.Thread(target=worker_thread, daemon=True) for _ in range(4)]
-          for t in threads:
-              t.start()
-          time.sleep(0.5)
-          print("ready", flush=True)
-          time.sleep(1000)
-          PYTHON_EOF
-
       - name: Run smoke and core checks
         run: |
           set -euo pipefail
@@ -501,7 +456,7 @@ jobs:
           chmod +x "$CHRONON"
           "$PYTHON" --version
 
-          "$PYTHON" /tmp/test_target.py >/tmp/test_target.out 2>/tmp/test_target.err &
+          "$PYTHON" scripts/ci_test_target.py >/tmp/test_target.out 2>/tmp/test_target.err &
           PID=$!
           trap 'kill "$PID" 2>/dev/null || true; rm -f "/tmp/core.$PID" /tmp/test_target.out /tmp/test_target.err' EXIT
           for _ in {1..100}; do
@@ -576,14 +531,10 @@ jobs:
 
           kill "$PID" 2>/dev/null || true
 
-          cat > /tmp/short_script.py <<'PYTHON_EOF'
-          import time
-          time.sleep(3)
-          PYTHON_EOF
-          "$CHRONON" run -d 2 -o /tmp/spawn_flame.svg -- "$PYTHON" /tmp/short_script.py
-          "$CHRONON" run -d 2 --native -o /tmp/spawn_native.svg -- "$PYTHON" /tmp/short_script.py
-          "$CHRONON" run -d 2 -f gecko -o /tmp/spawn.gecko.json -- "$PYTHON" /tmp/short_script.py
-          "$CHRONON" run -d 2 -f speedscope -o /tmp/spawn.speedscope.json -- "$PYTHON" /tmp/short_script.py
+          "$CHRONON" run -d 2 -o /tmp/spawn_flame.svg -- "$PYTHON" scripts/ci_short_sleep.py
+          "$CHRONON" run -d 2 --native -o /tmp/spawn_native.svg -- "$PYTHON" scripts/ci_short_sleep.py
+          "$CHRONON" run -d 2 -f gecko -o /tmp/spawn.gecko.json -- "$PYTHON" scripts/ci_short_sleep.py
+          "$CHRONON" run -d 2 -f speedscope -o /tmp/spawn.speedscope.json -- "$PYTHON" scripts/ci_short_sleep.py
           "$CHRONON" run -d 1 -m -o /tmp/module.svg -- "$PYTHON" http.server 0 || true
 
       - name: Restore workspace ownership
@@ -656,50 +607,7 @@ jobs:
           export PYTHON_SYS_EXECUTABLE="$PY313"
           export CHRONON_TEST_PYTHON="$PY313"
 
-          cat > /tmp/test_target.py <<'PYTHON_EOF'
-          import functools
-          import threading
-          import time
-
-          def deep_sleep():
-              time.sleep(1000)
-
-          def inner_callback():
-              deep_sleep()
-
-          def middle_callback():
-              inner_callback()
-
-          def sorted_key_callback(x):
-              middle_callback()
-              return x
-
-          def reduce_callback(acc, x):
-              sorted_key_callback(x)
-              return acc
-
-          def with_reduce():
-              functools.reduce(reduce_callback, range(1), 0)
-
-          def with_partial():
-              fn = functools.partial(with_reduce)
-              fn()
-
-          def outer_func():
-              with_partial()
-
-          def worker_thread():
-              outer_func()
-
-          threads = [threading.Thread(target=worker_thread, daemon=True) for _ in range(4)]
-          for t in threads:
-              t.start()
-          time.sleep(0.5)
-          print("ready", flush=True)
-          time.sleep(1000)
-          PYTHON_EOF
-
-          "$PY313" /tmp/test_target.py >/tmp/test_target.out 2>/tmp/test_target.err &
+          "$PY313" scripts/ci_test_target.py >/tmp/test_target.out 2>/tmp/test_target.err &
           PID=$!
           PID315=""
           trap 'kill "$PID" 2>/dev/null || true; if [ -n "$PID315" ]; then kill "$PID315" 2>/dev/null || true; fi; rm -f "/tmp/core.$PID" /tmp/test_target.out /tmp/test_target.err' EXIT
@@ -779,19 +687,15 @@ jobs:
 
           kill $PID 2>/dev/null || true
 
-          cat > /tmp/short_script.py <<'PYTHON_EOF'
-          import time
-          time.sleep(3)
-          PYTHON_EOF
-          cargo llvm-cov run --no-report --bin chronon -- run -d 2 -o /tmp/spawn_flame.svg -- "$PY313" /tmp/short_script.py
-          cargo llvm-cov run --no-report --bin chronon -- run -d 2 --native -o /tmp/spawn_native.svg -- "$PY313" /tmp/short_script.py
-          cargo llvm-cov run --no-report --bin chronon -- run -d 2 -f gecko -o /tmp/spawn.gecko.json -- "$PY313" /tmp/short_script.py
-          cargo llvm-cov run --no-report --bin chronon -- run -d 2 -f speedscope -o /tmp/spawn.speedscope.json -- "$PY313" /tmp/short_script.py
+          cargo llvm-cov run --no-report --bin chronon -- run -d 2 -o /tmp/spawn_flame.svg -- "$PY313" scripts/ci_short_sleep.py
+          cargo llvm-cov run --no-report --bin chronon -- run -d 2 --native -o /tmp/spawn_native.svg -- "$PY313" scripts/ci_short_sleep.py
+          cargo llvm-cov run --no-report --bin chronon -- run -d 2 -f gecko -o /tmp/spawn.gecko.json -- "$PY313" scripts/ci_short_sleep.py
+          cargo llvm-cov run --no-report --bin chronon -- run -d 2 -f speedscope -o /tmp/spawn.speedscope.json -- "$PY313" scripts/ci_short_sleep.py
 
           cargo llvm-cov run --no-report --bin chronon -- run -d 1 -m -o /tmp/module.svg -- "$PY313" http.server 0 || true
 
           if [ -x "$PY315" ]; then
-            "$PY315" /tmp/test_target.py &
+            "$PY315" scripts/ci_test_target.py &
             PID315=$!
             sleep 1
             cargo llvm-cov run --no-report --bin chronon -- run --pid "$PID315" -d 1 --mode exception -o /tmp/profile_exception.svg || true
