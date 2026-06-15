@@ -75,15 +75,22 @@ impl ProcessExitWatcher {
             )));
         }
 
-        if rc > 0 && (fds.revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+        Self::interpret_revents(self.pidfd.as_raw_fd(), rc, fds.revents)
+    }
+
+    /// Map a successful `poll()` return on the pidfd to an exit state.
+    fn interpret_revents(
+        pidfd: i32,
+        rc: libc::c_int,
+        revents: libc::c_short,
+    ) -> crate::Result<ProcessExitState> {
+        if rc > 0 && (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
             return Ok(ProcessExitState::Exited);
         }
 
-        if rc > 0 && (fds.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+        if rc > 0 && (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
             return Err(crate::Error::OsError(format!(
-                "poll(pidfd={}) returned error revents: {:#x}",
-                self.pidfd.as_raw_fd(),
-                fds.revents
+                "poll(pidfd={pidfd}) returned error revents: {revents:#x}"
             )));
         }
 
@@ -395,32 +402,10 @@ mod tests {
 
     #[test]
     fn pidfd_watcher_returns_error_on_pollnval() {
-        use std::mem::ManuallyDrop;
-
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg("sleep 30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sleep child");
-
-        let pid = child.id() as i32;
-        let watcher = ProcessExitWatcher::try_new(pid).expect("create pidfd watcher");
-
-        // Extract the raw fd, then prevent OwnedFd from closing it on drop
-        // (Rust's IO safety check aborts on double-close in debug builds).
-        let raw = watcher.pidfd.as_raw_fd();
-        let mut watcher = ManuallyDrop::new(watcher);
-
-        // SAFETY: close the fd to provoke POLLNVAL on next poll.
-        unsafe {
-            libc::close(raw);
-        }
-
-        // ManuallyDrop<T> implements DerefMut, so we can call poll() directly.
-        let result = watcher.poll();
+        // Closing a live pidfd to provoke POLLNVAL races with concurrent
+        // fd reuse when tests share a process, so exercise the revents
+        // handling directly instead.
+        let result = ProcessExitWatcher::interpret_revents(99, 1, libc::POLLNVAL);
         assert!(
             result.is_err(),
             "poll on invalidated pidfd should return Err"
@@ -431,9 +416,17 @@ mod tests {
             "error should mention revents, got: {err_msg}"
         );
 
-        // watcher is ManuallyDrop - its fd is already closed, nothing to clean up.
-        let _ = child.kill();
-        let _ = child.wait();
+        let result = ProcessExitWatcher::interpret_revents(99, 1, libc::POLLERR);
+        assert!(result.is_err(), "POLLERR revents should return Err");
+
+        assert!(matches!(
+            ProcessExitWatcher::interpret_revents(99, 1, libc::POLLIN),
+            Ok(ProcessExitState::Exited)
+        ));
+        assert!(matches!(
+            ProcessExitWatcher::interpret_revents(99, 0, 0),
+            Ok(ProcessExitState::RunningOrUnknown)
+        ));
     }
 
     #[test]
