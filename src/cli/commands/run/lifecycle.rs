@@ -607,10 +607,9 @@ fn reap_child(child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        kill_direct_children_best_effort, kill_pid_best_effort, shutdown_profiled_child,
-        ProcessWatch,
-    };
+    #[cfg(target_os = "linux")]
+    use super::shutdown_profiled_child;
+    use super::{kill_direct_children_best_effort, kill_pid_best_effort, ProcessWatch};
     use chronon_process::state::process_exists;
     use std::process::{Command, Stdio};
     use std::thread;

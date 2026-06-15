@@ -153,10 +153,12 @@ impl MachCapture {
         // 2. Read stack memory
         let sp = regs.sp();
         let stack_data = read_stack_memory(sp)?;
+        let stack_len = stack_data.len();
 
         Ok(CapturedThreadState {
             regs,
             stack_data,
+            stack_len,
             stack_base: sp,
             // Mach thread_act_t (u32) reinterpreted as i32 thread id
             tid: thread_act as i32,
@@ -334,6 +336,7 @@ mod tests {
                 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // First u64
                 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, // Second u64
             ],
+            stack_len: 16,
             stack_base: 0x7fff0000,
             tid: 1234,
         };

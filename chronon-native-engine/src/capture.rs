@@ -110,7 +110,9 @@ pub(crate) struct CapturedThreadState {
     pub regs: CapturedRegs,
     /// Stack memory bytes starting from SP
     pub stack_data: Vec<u8>,
-    /// Number of valid bytes in `stack_data`.
+    /// Number of valid bytes in `stack_data`. Only the Linux capture path
+    /// recycles oversized buffers, so only it reads this outside of tests.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub stack_len: usize,
     /// Stack pointer value at capture time (base address for `stack_data`)
     pub stack_base: u64,

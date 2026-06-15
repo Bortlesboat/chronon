@@ -839,8 +839,10 @@ target()
 mod run_error_cases {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     const PYTHON_EXIT_7_AFTER_DELAY: &str = "import time, sys; time.sleep(0.15); sys.exit(7)";
     const PYTHON_EXIT_42_AFTER_DELAY: &str = "import time, sys; time.sleep(0.15); sys.exit(42)";
+    #[cfg(all(feature = "native", target_os = "linux"))]
     const SHELL_EXIT_7_AFTER_DELAY: &str = "sleep 0.15; exit 7";
 
     #[test]
