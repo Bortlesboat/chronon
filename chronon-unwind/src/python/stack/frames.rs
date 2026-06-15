@@ -845,13 +845,18 @@ fn process_single_frame<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
         ctx.max_addrs
     };
 
-    let parsed = match parse_frame_from_chunks(unwinder, frame_addr, chunks, is_entry) {
-        Ok(result) => result,
-        Err(_) => {
-            parse_frame_object_or_snapshot(unwinder, frame_addr, is_entry, input.frame_snapshot)
-                .with_context(|| {
-                    format!("failed to parse frame at 0x{:x}", frame_addr.as_usize())
-                })?
+    let parsed = if chunks.is_empty() {
+        parse_frame_object_or_snapshot(unwinder, frame_addr, is_entry, input.frame_snapshot)
+            .with_context(|| format!("failed to parse frame at 0x{:x}", frame_addr.as_usize()))?
+    } else {
+        match parse_frame_from_chunks(unwinder, frame_addr, chunks, is_entry) {
+            Ok(result) => result,
+            Err(_) => {
+                parse_frame_object_or_snapshot(unwinder, frame_addr, is_entry, input.frame_snapshot)
+                    .with_context(|| {
+                        format!("failed to parse frame at 0x{:x}", frame_addr.as_usize())
+                    })?
+            }
         }
     };
 
@@ -1367,6 +1372,22 @@ fn collect_frames_with_cache_impl<
             );
         }
     }
+
+    let copied_chunks = if chunks.is_empty() {
+        match copy_stack_chunks(unwinder, thread_state) {
+            Ok(copied_chunks) => Some(copied_chunks),
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "failed to snapshot stack chunks after frame-cache miss; falling back to live frame reads"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let chunks = copied_chunks.as_ref().unwrap_or(chunks);
 
     let mut frame_info: Vec<FrameInfo> = Vec::new();
     let mut frame_addrs: Vec<FrameAddr> = Vec::with_capacity(FRAME_CACHE_MAX_FRAMES);

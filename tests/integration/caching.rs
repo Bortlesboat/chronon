@@ -917,6 +917,100 @@ recurse(1100)
     );
 }
 
+/// Cached mode starts with no stack chunks so full hits stay cheap. When
+/// `max_frames: 1` forces a miss on the second call chain, the fallback walk
+/// must snapshot chunks before parsing the current stack.
+#[test]
+fn cache_miss_snapshots_stack_chunks_before_walking_chain() {
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = format!(
+        r#"
+import socket
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def phase_one_leaf():
+    sock.sendall(b"phase1")
+    sock.recv(16)
+
+def phase_one_mid():
+    phase_one_leaf()
+
+def phase_one_root():
+    phase_one_mid()
+
+def phase_two_leaf():
+    sock.sendall(b"phase2")
+    sock.recv(16)
+
+def phase_two_mid():
+    phase_two_leaf()
+
+def phase_two_root():
+    phase_two_mid()
+
+phase_one_root()
+phase_two_root()
+"#
+    );
+    let fixture = PythonFixture::spawn_script(&script);
+    let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
+    let config = UnwinderConfig {
+        python: chronon::PythonUnwindConfig {
+            cache_frames: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+        .expect("Failed to create unwinder");
+
+    if !unwinder.debug_offsets().supports_gil_detection() {
+        eprintln!(
+            "Skipping cache_miss_snapshots_stack_chunks_before_walking_chain: \
+             Python {} lacks frame cache support",
+            unwinder.debug_offsets().version_string()
+        );
+        return;
+    }
+
+    unwinder.enable_frame_cache_with_config(FrameCacheConfig {
+        max_threads: 32,
+        max_frames: 1,
+    });
+    let mut unwinder = unwinder
+        .init(chronon::ThreadSelection::AllThreads)
+        .expect("Failed to init");
+
+    let _phase1 = sample_frames(
+        &mut stream,
+        &mut unwinder,
+        b"phase1",
+        b"ack1",
+        &["phase_one_leaf", "phase_one_mid", "phase_one_root"],
+    )
+    .expect("phase1 sample missing");
+
+    let phase2 = sample_frames(
+        &mut stream,
+        &mut unwinder,
+        b"phase2",
+        b"done",
+        &["phase_two_leaf", "phase_two_mid", "phase_two_root"],
+    )
+    .expect("phase2 sample missing");
+
+    let funcs_phase2: Vec<_> = phase2.iter().map(chronon::StackFrame::func_name).collect();
+
+    assert_no_funcs!(
+        funcs_phase2,
+        "phase_one_leaf",
+        "phase_one_mid",
+        "phase_one_root"
+    );
+}
+
 /// `max_frames: 1` clamps cached `addrs` to the top frame, so after
 /// `deep_call()` returns and CPython advances `last_profiled_frame` to
 /// `<module>`, the partial-hit lookup misses and the fallback walk fires.
