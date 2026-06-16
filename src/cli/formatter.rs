@@ -78,7 +78,8 @@ pub fn format_start_location(lineno: i32, column: i32) -> String {
     }
     let mut loc = format!("{lineno}").green().to_string();
     if column >= 0 {
-        loc += &format!(":{column}").bright_black().to_string();
+        // Editors use 1-based column numbers.
+        loc += &format!(":{}", column + 1).bright_black().to_string();
     }
     loc
 }
@@ -552,5 +553,11 @@ mod tests {
         assert!(rendered.contains("src/native.c:42:7"));
         assert!(rendered.contains("[start 40:3]"));
         assert!(rendered.contains("[libnative.so +0x123]"));
+    }
+
+    #[test]
+    fn start_location_displays_column_one_based() {
+        colored::control::set_override(false);
+        assert_eq!(format_start_location(355, 16), "355:17");
     }
 }
