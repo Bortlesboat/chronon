@@ -109,6 +109,10 @@ pub(super) fn style_container_value(value: &str) -> String {
     while i < value.len() {
         let rest = &value[i..];
 
+        // Upstream content signal: chronon-python-engine embeds `...` in
+        // containers like `[1, 2, ...]` when the repr was clipped. Our own
+        // budget marker never reaches this path -- it's stripped from the
+        // value by `render_truncated` in bindings.rs and styled separately.
         if rest.starts_with(ELLIPSIS) {
             out.push_str(&style_truncation(ELLIPSIS));
             i += ELLIPSIS.len();

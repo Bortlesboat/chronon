@@ -4,17 +4,26 @@ use chronon_python_engine::LocalBinding;
 use colored::Colorize;
 
 use super::layout::{
-    chars_count, continuation_width_budget, truncate_chars, value_width_budget, ARGUMENTS_TITLE,
-    BINDING_INDENT, FRAME_INDENT, INLINE_ARG_VALUE_LIMIT, MAX_INLINE_ARGUMENT_WIDTH,
-    MIN_VALUE_WIDTH, MULTILINE_VALUE_INDENT, SECTION_INDENT,
+    chars_count, continuation_width_budget, truncate_chars, value_width_budget, TruncatedValue,
+    ARGUMENTS_TITLE, BINDING_INDENT, FRAME_INDENT, INLINE_ARG_VALUE_LIMIT,
+    MAX_INLINE_ARGUMENT_WIDTH, MIN_VALUE_WIDTH, MULTILINE_VALUE_INDENT, SECTION_INDENT,
 };
 use super::multiline::{
     multiline_value, style_multiline_close, style_multiline_open, MultilineValue,
 };
 use super::style::{
     style_binding_name, style_connector, style_delimiter, style_section_title, style_separator,
+    style_truncation,
 };
 use super::tokens::{style_container_value, style_value};
+
+fn render_truncated(value: TruncatedValue<'_>, body_style: impl FnOnce(&str) -> String) -> String {
+    let body = body_style(&value.kept);
+    match value.marker {
+        Some(marker) => format!("{}{}", body, style_truncation(&marker)),
+        None => body,
+    }
+}
 
 fn section_header(connector: &str, title: &str) -> String {
     format!(
@@ -47,7 +56,7 @@ fn push_binding_lines(
         style_connector(connector),
         BINDING_INDENT,
         style_binding_name(&binding.name),
-        style_value(&value, binding.kind)
+        render_truncated(value, |body| style_value(body, binding.kind))
     ));
 }
 
@@ -83,7 +92,7 @@ fn push_multiline_binding_lines(
             FRAME_INDENT,
             style_connector(connector),
             MULTILINE_VALUE_INDENT,
-            style_container_value(&rendered),
+            render_truncated(rendered, style_container_value),
             comma
         ));
     }
@@ -278,6 +287,116 @@ mod tests {
     }
 
     #[test]
+    fn upstream_truncated_string_keeps_ellipsis_style_after_refactor() {
+        // GIVEN — an upstream-truncated string: short enough to fit our
+        // budget, unclosed quote, ends in `...`. This is what
+        // chronon-python-engine emits when a string repr was clipped
+        // before reaching us. After the TruncatedValue refactor, the
+        // upstream `...` must still be detected and styled by
+        // style_quoted_scalar (separate from our budget marker path).
+        colored::control::set_override(true);
+        let binding = LocalBinding {
+            name: "msg".to_string(),
+            value: "\"hello...".to_string(),
+            kind: NodeKind::String,
+            is_argument: false,
+        };
+
+        // WHEN
+        let lines = binding_lines("", &binding, 80);
+
+        // THEN — render_truncated emits no marker (value fits), but the
+        // body styling still splits the value into a green prefix and a
+        // gray-italic upstream ellipsis.
+        let line = lines.first().expect("expected at least one rendered line");
+        assert!(
+            line.contains(&style_truncation("...")),
+            "expected upstream `...` styled as truncation: {line:?}"
+        );
+        assert!(
+            line.contains(&"\"hello".green().to_string()),
+            "expected body styled as a string up to the ellipsis: {line:?}"
+        );
+        colored::control::unset_override();
+    }
+
+    #[test]
+    fn both_upstream_and_budget_truncation_render_independently() {
+        // GIVEN — a multiline list with an item that contains an upstream
+        // `...` marker AND is long enough that truncate_chars adds its own
+        // `...(+N)` budget marker. The kept portion preserves the upstream
+        // `...`, so the rendered line ends up with two distinct
+        // truncation-styled segments coming from different detection paths
+        // (style_container_value's in-band check + render_truncated).
+        colored::control::set_override(true);
+        let binding = LocalBinding {
+            name: "data".to_string(),
+            value: "[1, [2, ..., 999, AAAAAAAAAAAAAAAAAAAAAA]]".to_string(),
+            kind: NodeKind::List,
+            is_argument: false,
+        };
+
+        // WHEN — width 40 forces multiline rendering with item_budget 24.
+        // The second item is 37 chars, so truncate_chars cuts after the
+        // upstream `...` and appends `...(+21)`.
+        let lines = binding_lines("", &binding, 40);
+
+        // THEN — locate the item line carrying the budget marker and
+        // confirm there are exactly two `...` occurrences in the rendered
+        // text (one upstream, one in the marker prefix) AND both styled
+        // segments exist as standalone styled spans. The count rules out
+        // the case where only one source fired, and the styled-span checks
+        // rule out the case where the body or marker silently lost its
+        // truncation styling.
+        let item_line = lines
+            .iter()
+            .find(|line| line.contains("...(+"))
+            .expect("expected an item line with a budget marker");
+        let stripped = strip_ansi(item_line);
+        assert_eq!(
+            stripped.matches("...").count(),
+            2,
+            "expected exactly 2 `...` occurrences (upstream + marker): {stripped:?}"
+        );
+        assert!(
+            item_line.contains(&style_truncation("...")),
+            "expected upstream `...` as its own styled span: {item_line:?}"
+        );
+        assert!(
+            item_line.contains(&style_truncation("...(+21)")),
+            "expected budget marker as its own styled span: {item_line:?}"
+        );
+        colored::control::unset_override();
+    }
+
+    #[test]
+    fn truncation_marker_is_styled_separately_from_body() {
+        // GIVEN — single-line binding whose value overflows the budget, so
+        // truncate_chars appends a `...(+N)` marker after a string token.
+        colored::control::set_override(true);
+        let binding = LocalBinding {
+            name: "msg".to_string(),
+            value: "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"".to_string(),
+            kind: NodeKind::String,
+            is_argument: false,
+        };
+
+        // WHEN
+        let lines = binding_lines("", &binding, 40);
+
+        // THEN — the marker text appears as a single truncation-styled
+        // segment, distinct from the string-body styling. With the old
+        // in-band design the marker would have been embedded inside the
+        // string-styled span (or split across two style runs).
+        let line = lines.first().expect("expected at least one rendered line");
+        assert!(
+            line.contains(&style_truncation("...(+32)")),
+            "expected styled `...(+32)` marker in rendered line: {line:?}"
+        );
+        colored::control::unset_override();
+    }
+
+    #[test]
     fn truncates_long_multiline_items() {
         // GIVEN
         let binding = LocalBinding {
@@ -291,6 +410,9 @@ mod tests {
         let lines = strip_ansi_lines(binding_lines("", &binding, 80));
 
         // THEN
-        assert!(lines.iter().any(|line| line.trim_end().ends_with("...,")));
+        assert!(lines
+            .iter()
+            .any(|line| line.trim_end().trim_end_matches(',').ends_with(')')
+                && line.contains("...(+")));
     }
 }
