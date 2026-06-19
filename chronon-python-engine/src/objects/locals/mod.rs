@@ -4,74 +4,188 @@ mod layout;
 mod renderer;
 mod utils;
 
-use crate::objects::remote::RemoteCodeObject;
+use crate::objects::remote::{RemoteCodeObject, RemoteInterpreterFrame};
 use crate::offsets::{PyDebugOffsets, PY_TAG_BITS};
 use crate::{CodeObjectAddr, FrameAddr};
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 
 #[doc(hidden)]
 pub use renderer::DEFAULT_MAX_OBJECT_ATTRS;
+use renderer::{render_mapping_bindings, RenderLimits, Renderer};
 pub use renderer::{LocalBinding, LocalRenderMode};
-use renderer::{RenderLimits, Renderer};
+use std::collections::HashMap;
 
 const MAX_LOCALS: usize = 1024;
 const MAX_LOCAL_NAME_LEN: usize = 96;
+const CO_FAST_LOCAL: u8 = 0x20;
 
-/// Read local variables for a frame using `localsplus` and `localsplusnames`.
-///
-/// Returns locals in slot order, skipping null slots.
-pub fn read_frame_locals<P: ProcessMemory>(
-    handle: &P,
-    debug_offsets: &PyDebugOffsets,
-    frame_addr: FrameAddr,
-    code_addr: CodeObjectAddr,
-) -> Result<Vec<LocalBinding>> {
-    read_frame_locals_with_mode(
-        handle,
-        debug_offsets,
-        frame_addr,
-        code_addr,
-        LocalRenderMode::default(),
-    )
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrameBindings {
+    is_globals_namespace: bool,
+    truncated: bool,
+    pub bindings: Vec<LocalBinding>,
 }
 
-/// Read local variables for a frame with explicit local-value rendering mode.
-pub fn read_frame_locals_with_mode<P: ProcessMemory>(
+impl FrameBindings {
+    #[must_use]
+    pub const fn is_globals_namespace(&self) -> bool {
+        self.is_globals_namespace
+    }
+
+    /// Whether some bindings were dropped (the mapping was larger than the
+    /// per-frame cap). The CLI renders an "omitted" marker for these.
+    #[must_use]
+    pub const fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Bindings read from a frame's own locals (fast locals or a plain mapping).
+    fn locals(bindings: Vec<LocalBinding>) -> Self {
+        Self {
+            is_globals_namespace: false,
+            truncated: false,
+            bindings,
+        }
+    }
+
+    /// Bindings tagged with the namespace of the mapping they came from and
+    /// whether the mapping had more entries than were rendered.
+    fn from_namespace(is_globals: bool, truncated: bool, bindings: Vec<LocalBinding>) -> Self {
+        Self {
+            is_globals_namespace: is_globals,
+            truncated,
+            bindings,
+        }
+    }
+
+    fn empty_locals() -> Self {
+        Self::locals(Vec::new())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LocalsReader {
+    code_cache: HashMap<CodeObjectAddr, LocalsLayout>,
+}
+
+#[derive(Debug, Clone)]
+struct LocalsLayout {
+    argcount: usize,
+    names: Vec<String>,
+    has_fast_locals: bool,
+}
+
+impl LocalsReader {
+    /// Read local variables and their source namespace from an already-read frame.
+    pub fn read_frame<P: ProcessMemory>(
+        &mut self,
+        handle: &P,
+        debug_offsets: &PyDebugOffsets,
+        frame: &RemoteInterpreterFrame,
+        frame_addr: FrameAddr,
+        code_addr: CodeObjectAddr,
+        render_mode: LocalRenderMode,
+    ) -> Result<FrameBindings> {
+        let layout = self.locals_layout(handle, debug_offsets, code_addr)?;
+
+        if !layout.has_fast_locals {
+            return read_frame_mapping_bindings(handle, debug_offsets, frame, render_mode);
+        }
+
+        let slots = read_localsplus_slots(handle, debug_offsets, frame_addr, layout.names.len())?;
+        let mut out = Vec::with_capacity(layout.names.len());
+
+        let limits = RenderLimits::default();
+
+        let mut renderer = Renderer::new(handle, debug_offsets, limits, render_mode);
+        for (idx, (name, addr)) in layout.names.iter().zip(&slots).enumerate() {
+            if addr.is_null() {
+                continue;
+            }
+            renderer.reset_quota_state();
+            let (kind, value) = renderer.render(*addr);
+            out.push(LocalBinding {
+                name: name.clone(),
+                value,
+                kind,
+                is_argument: idx < layout.argcount,
+            });
+        }
+
+        Ok(FrameBindings::locals(out))
+    }
+
+    fn locals_layout<P: ProcessMemory>(
+        &mut self,
+        handle: &P,
+        debug_offsets: &PyDebugOffsets,
+        code_addr: CodeObjectAddr,
+    ) -> Result<&LocalsLayout> {
+        use std::collections::hash_map::Entry;
+        match self.code_cache.entry(code_addr) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                Ok(entry.insert(read_locals_layout(handle, debug_offsets, code_addr)?))
+            }
+        }
+    }
+}
+
+fn read_locals_layout<P: ProcessMemory>(
     handle: &P,
     debug_offsets: &PyDebugOffsets,
-    frame_addr: FrameAddr,
     code_addr: CodeObjectAddr,
-    render_mode: LocalRenderMode,
-) -> Result<Vec<LocalBinding>> {
+) -> Result<LocalsLayout> {
     let code = RemoteCodeObject::read(handle, code_addr, debug_offsets)?;
-    let argcount = code.argcount().max(0) as usize;
     let names = read_localsplus_names(handle, debug_offsets, code.localsplusnames(), MAX_LOCALS)?;
+    // `co_localsplusnames` can be empty for module and class-body code. The
+    // kind bytes tell us whether this code object has real fast-local slots or
+    // whether locals must be read from the frame's locals mapping instead.
+    let has_fast_locals = !code.localspluskinds().is_null()
+        && !names.is_empty()
+        && crate::objects::reading::read_py_bytes(
+            handle,
+            debug_offsets,
+            code.localspluskinds(),
+            names.len().min(MAX_LOCALS) as isize,
+        )?
+        .into_iter()
+        .any(|kind| kind & CO_FAST_LOCAL != 0);
+    Ok(LocalsLayout {
+        argcount: code.argcount().max(0) as usize,
+        names,
+        has_fast_locals,
+    })
+}
 
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
+/// Read locals for a frame that has no fast-local slots (module and
+/// class-body frames) by walking the mapping it stores them in.
+///
+/// Resolve the frame's locals mapping, render its entries, then tag the
+/// result with the mapping's namespace. Frames without a usable mapping
+/// yield empty locals.
+fn read_frame_mapping_bindings<P: ProcessMemory>(
+    handle: &P,
+    debug_offsets: &PyDebugOffsets,
+    frame: &RemoteInterpreterFrame,
+    render_mode: LocalRenderMode,
+) -> Result<FrameBindings> {
+    let Some(mapping) = frame.locals_mapping(debug_offsets) else {
+        return Ok(FrameBindings::empty_locals());
+    };
 
-    let slots = read_localsplus_slots(handle, debug_offsets, frame_addr, names.len())?;
-    let mut out = Vec::with_capacity(names.len());
-
-    let limits = RenderLimits::default();
-
-    let mut renderer = Renderer::new(handle, debug_offsets, limits, render_mode);
-    for (idx, (name, addr)) in names.into_iter().zip(slots).enumerate() {
-        if addr.is_null() {
-            continue;
-        }
-        renderer.reset_quota_state();
-        let (kind, value) = renderer.render(addr);
-        out.push(LocalBinding {
-            name,
-            value,
-            kind,
-            is_argument: idx < argcount,
-        });
-    }
-
-    Ok(out)
+    let (bindings, truncated) = render_mapping_bindings(
+        handle,
+        debug_offsets,
+        mapping.addr,
+        render_mode,
+    )?;
+    Ok(FrameBindings::from_namespace(
+        mapping.is_globals,
+        truncated,
+        bindings,
+    ))
 }
 
 fn read_localsplus_slots<P: ProcessMemory>(

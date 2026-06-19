@@ -4,12 +4,48 @@ use crate::python::stack::frames::{validate_frame, FrameValidation};
 use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
+use chronon_python_engine::objects::locals::{FrameBindings, LocalsReader};
 use chronon_python_engine::objects::remote::RemoteInterpreterFrame;
-use chronon_python_engine::{read_frame_locals_with_mode, FrameAddr, LocalRenderMode};
+use chronon_python_engine::{FrameAddr, LocalRenderMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FrameLocals {
+    is_globals_namespace: bool,
+    truncated: bool,
     pub bindings: Vec<chronon_python_engine::LocalBinding>,
+}
+
+impl FrameLocals {
+    fn empty() -> Self {
+        Self {
+            is_globals_namespace: false,
+            truncated: false,
+            bindings: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_globals_namespace(&self) -> bool {
+        self.is_globals_namespace
+    }
+
+    /// Whether some bindings were dropped because the namespace mapping was
+    /// larger than the per-frame cap.
+    #[must_use]
+    pub const fn truncated(&self) -> bool {
+        self.truncated
+    }
+}
+
+impl From<FrameBindings> for FrameLocals {
+    fn from(bindings: FrameBindings) -> Self {
+        Self {
+            is_globals_namespace: bindings.is_globals_namespace(),
+            truncated: bindings.truncated(),
+            bindings: bindings.bindings,
+        }
+    }
 }
 
 pub fn collect_thread_frame_locals<
@@ -28,6 +64,7 @@ pub fn collect_thread_frame_locals<
     let mut out = Vec::with_capacity(expected_python_frames);
     let mut current = start_frame;
     let mut seen = 0usize;
+    let mut local_reader = LocalsReader::default();
 
     while !current.is_null() && seen < MAX_FRAMES && out.len() < expected_python_frames {
         seen += 1;
@@ -46,16 +83,18 @@ pub fn collect_thread_frame_locals<
 
         match validate_frame(&frame, code_addr) {
             FrameValidation::Valid => {
-                let bindings = read_frame_locals_with_mode(
-                    &unwinder.handle,
-                    &unwinder.debug_offsets,
-                    current,
-                    code_addr,
-                    render_mode,
-                )
-                .unwrap_or_default();
+                let locals = local_reader
+                    .read_frame(
+                        &unwinder.handle,
+                        &unwinder.debug_offsets,
+                        &frame,
+                        current,
+                        code_addr,
+                        render_mode,
+                    )
+                    .map_or_else(|_| FrameLocals::empty(), FrameLocals::from);
 
-                out.push(FrameLocals { bindings });
+                out.push(locals);
             }
             FrameValidation::NullCodeObject
             | FrameValidation::InterpreterOwned
@@ -63,9 +102,7 @@ pub fn collect_thread_frame_locals<
             | FrameValidation::GarbageOwner(_) => {
                 // Preserve 1:1 ordering with non-synthetic Python frames in thread.stack
                 // so dump formatting cannot misalign locals across frames.
-                out.push(FrameLocals {
-                    bindings: Vec::new(),
-                });
+                out.push(FrameLocals::empty());
             }
         }
 
