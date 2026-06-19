@@ -7,14 +7,14 @@ mod scan;
 mod style;
 mod tokens;
 
-use bindings::{inline_arguments, render_bindings_section};
-use layout::{continuation_connector, output_width, ARGUMENTS_TITLE, LOCALS_TITLE};
+use bindings::{inline_arguments, push_omitted_marker, render_bindings_section};
+use layout::{continuation_connector, output_width, ARGUMENTS_TITLE, GLOBALS_TITLE, LOCALS_TITLE};
 
 pub fn format_frame_locals(
     locals: &chronon::python::FrameLocals,
     is_last_frame: bool,
 ) -> Vec<String> {
-    if locals.bindings.is_empty() {
+    if locals.bindings.is_empty() && !locals.truncated() {
         return Vec::new();
     }
 
@@ -34,20 +34,28 @@ pub fn format_frame_locals(
         }
     }
 
-    if has_vars {
+    if has_vars || locals.truncated() {
         if !lines.is_empty() {
             lines.push(String::new());
         }
+        let title = if locals.is_globals_namespace() {
+            GLOBALS_TITLE
+        } else {
+            LOCALS_TITLE
+        };
         render_bindings_section(
             &mut lines,
             connector,
-            LOCALS_TITLE,
+            title,
             locals
                 .bindings
                 .iter()
                 .filter(|binding| !binding.is_argument),
             width,
         );
+        if locals.truncated() {
+            push_omitted_marker(&mut lines, connector, locals.is_globals_namespace());
+        }
     }
 
     lines

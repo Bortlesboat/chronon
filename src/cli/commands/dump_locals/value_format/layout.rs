@@ -11,6 +11,7 @@ pub(super) const BINDING_INDENT: &str = "         ";
 pub(super) const MULTILINE_VALUE_INDENT: &str = "           ";
 pub(super) const ARGUMENTS_TITLE: &str = "Arguments:";
 pub(super) const LOCALS_TITLE: &str = "Locals:";
+pub(super) const GLOBALS_TITLE: &str = "Globals:";
 pub(super) const ELLIPSIS: &str = "...";
 pub(super) const MARKER_START: &str = "...(+";
 pub(super) const MARKER_END: &str = ")";

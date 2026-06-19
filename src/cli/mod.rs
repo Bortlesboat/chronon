@@ -140,7 +140,7 @@ Examples:
         after_help = "\
 Examples:
   chronon dump --pid 1234                 Dump all threads
-  chronon dump --pid 1234 --locals        Dump stack frames with local variables
+  chronon dump --pid 1234 --locals        Dump frame locals, arguments, and module globals
   chronon dump --pid 1234 --source-context 4
                                          Show wider source context
   chronon dump --pid 1234 --opcodes       Show Python bytecode opcodes

@@ -2,7 +2,7 @@
 
 use colored::Colorize;
 
-use super::layout::{ARGUMENTS_TITLE, ELLIPSIS, LOCALS_TITLE};
+use super::layout::{ARGUMENTS_TITLE, ELLIPSIS, GLOBALS_TITLE, LOCALS_TITLE};
 use super::scan::{scan_quoted, QuoteScan, ScalarRole};
 
 pub(super) fn style_binding_name(name: &str) -> String {
@@ -12,7 +12,7 @@ pub(super) fn style_binding_name(name: &str) -> String {
 pub(super) fn style_section_title(title: &str) -> String {
     match title {
         ARGUMENTS_TITLE => ARGUMENTS_TITLE.cyan().bold().underline().to_string(),
-        LOCALS_TITLE => LOCALS_TITLE.yellow().bold().underline().to_string(),
+        LOCALS_TITLE | GLOBALS_TITLE => title.yellow().bold().underline().to_string(),
         _ => title.white().bold().to_string(),
     }
 }

@@ -276,7 +276,7 @@ pub(crate) struct DumpArgs {
     )]
     pub(crate) source_context: usize,
 
-    /// Show local variables for each Python frame
+    /// Show function locals/arguments and top-level module globals
     #[arg(
         long,
         value_enum,

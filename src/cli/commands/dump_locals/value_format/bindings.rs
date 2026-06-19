@@ -164,6 +164,24 @@ pub(super) fn render_bindings_section<'a>(
     }
 }
 
+/// Append a marker line noting that the namespace had more entries than were
+/// rendered. `is_globals` selects the wording so it matches the section title.
+pub(super) fn push_omitted_marker(lines: &mut Vec<String>, connector: &str, is_globals: bool) {
+    let note = if is_globals {
+        "more globals omitted"
+    } else {
+        "more locals omitted"
+    };
+    lines.push(format!(
+        "{}{}{}{}: {}",
+        FRAME_INDENT,
+        style_connector(connector),
+        BINDING_INDENT,
+        style_truncation("..."),
+        style_truncation(note)
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,5 +432,19 @@ mod tests {
             .iter()
             .any(|line| line.trim_end().trim_end_matches(',').ends_with(')')
                 && line.contains("...(+")));
+    }
+
+    #[test]
+    fn omitted_marker_wording_matches_namespace() {
+        let mut globals = Vec::new();
+        push_omitted_marker(&mut globals, "", true);
+        assert_eq!(
+            strip_ansi(&globals[0]).trim(),
+            "...: more globals omitted"
+        );
+
+        let mut locals = Vec::new();
+        push_omitted_marker(&mut locals, "", false);
+        assert_eq!(strip_ansi(&locals[0]).trim(), "...: more locals omitted");
     }
 }
