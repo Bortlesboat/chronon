@@ -157,6 +157,11 @@ impl DictCursor {
             idx: 0,
         })
     }
+
+    pub(super) fn with_scan_limit(mut self, max_scanned_entries: usize) -> Self {
+        self.nentries = self.nentries.min(max_scanned_entries);
+        self
+    }
 }
 
 fn read_dict_keys_header<P: ProcessMemory>(
