@@ -15,6 +15,8 @@ pub struct BoundValue {
 pub type LocalBindings = Vec<BoundValue>;
 pub type LocalsByFunction = HashMap<String, LocalBindings>;
 pub type LocalsByThread = Vec<LocalsByFunction>;
+pub type LocalFrameDataByFunction = HashMap<String, chronon::python::FrameLocals>;
+pub type LocalFrameDataByThread = Vec<LocalFrameDataByFunction>;
 
 pub fn run_script_and_get_locals(script_body: &str, locals_enabled: bool) -> LocalsByThread {
     run_script_and_get_locals_with_frames(script_body, locals_enabled, &[])
@@ -39,9 +41,37 @@ pub fn run_script_and_get_locals_with_mode_and_frames(
     locals_mode: chronon::LocalRenderMode,
     required_frames: &[&str],
 ) -> LocalsByThread {
+    run_script_and_get_frame_data_with_mode_and_frames(
+        script_body,
+        locals_enabled,
+        locals_mode,
+        required_frames,
+    )
+    .into_bindings()
+}
+
+pub fn run_script_and_get_frame_data_with_frames(
+    script_body: &str,
+    locals_enabled: bool,
+    required_frames: &[&str],
+) -> LocalFrameDataByThread {
+    run_script_and_get_frame_data_with_mode_and_frames(
+        script_body,
+        locals_enabled,
+        chronon::LocalRenderMode::Normal,
+        required_frames,
+    )
+}
+
+pub fn run_script_and_get_frame_data_with_mode_and_frames(
+    script_body: &str,
+    locals_enabled: bool,
+    locals_mode: chronon::LocalRenderMode,
+    required_frames: &[&str],
+) -> LocalFrameDataByThread {
     let (fixture, _stream) = spawn_locals_script(script_body);
 
-    collect_locals_from_process(
+    collect_frame_data_from_process(
         fixture.pid(),
         locals_config(locals_enabled, locals_mode),
         required_frames,
@@ -68,17 +98,53 @@ fn run_script_and_get_locals_for_core_with_mode_and_frames(
     locals_mode: chronon::LocalRenderMode,
     required_frames: &[&str],
 ) -> Option<LocalsByThread> {
+    run_script_and_get_frame_data_for_core_with_mode_and_frames(
+        script_body,
+        locals_enabled,
+        locals_mode,
+        required_frames,
+    )
+    .map(LocalFrameDataByThreadExt::into_bindings)
+}
+
+#[cfg(target_os = "linux")]
+fn run_script_and_get_frame_data_for_core_with_mode_and_frames(
+    script_body: &str,
+    locals_enabled: bool,
+    locals_mode: chronon::LocalRenderMode,
+    required_frames: &[&str],
+) -> Option<LocalFrameDataByThread> {
     let (fixture, _stream) = spawn_locals_script(script_body);
 
     let core_path = generate_core_file(fixture.pid())?;
 
-    let by_thread = collect_locals_from_core(
+    let by_thread = collect_frame_data_from_core(
         &core_path,
         locals_config(locals_enabled, locals_mode),
         required_frames,
     );
     let _ = std::fs::remove_file(core_path);
     Some(by_thread)
+}
+
+#[cfg(target_os = "linux")]
+pub fn with_core_frame_data(
+    script_body: &str,
+    locals_enabled: bool,
+    required_frames: &[&str],
+    skip_label: &str,
+    assert_locals: impl FnOnce(LocalFrameDataByThread),
+) {
+    let Some(threads) = run_script_and_get_frame_data_for_core_with_mode_and_frames(
+        script_body,
+        locals_enabled,
+        chronon::LocalRenderMode::Normal,
+        required_frames,
+    ) else {
+        eprintln!("Skipping {skip_label}: gcore unavailable");
+        return;
+    };
+    assert_locals(threads);
 }
 
 #[cfg(target_os = "linux")]
@@ -172,7 +238,10 @@ pub fn local_value<'a>(bindings: &'a [BoundValue], name: &str) -> &'a str {
     binding_value(bindings, name).unwrap_or_else(|| panic!("{name} missing"))
 }
 
-fn frame_map_with<'a>(threads: &'a [LocalsByFunction], functions: &[&str]) -> &'a LocalsByFunction {
+fn frame_map_with<'a, V>(
+    threads: &'a [HashMap<String, V>],
+    functions: &[&str],
+) -> &'a HashMap<String, V> {
     threads
         .iter()
         .find(|frame_map| {
@@ -188,6 +257,17 @@ pub fn frame_bindings<'a>(
     required_frames: &[&str],
     frame_name: &str,
 ) -> &'a [BoundValue] {
+    frame_map_with(threads, required_frames)
+        .get(frame_name)
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| panic!("{frame_name} missing"))
+}
+
+pub fn frame_data<'a>(
+    threads: &'a [LocalFrameDataByFunction],
+    required_frames: &[&str],
+    frame_name: &str,
+) -> &'a chronon::python::FrameLocals {
     frame_map_with(threads, required_frames)
         .get(frame_name)
         .unwrap_or_else(|| panic!("{frame_name} missing"))
@@ -215,7 +295,35 @@ where
     }
 }
 
-fn collect_frame_bindings_by_func(thread: &chronon::ThreadInfo) -> LocalsByFunction {
+trait LocalFrameDataByThreadExt {
+    fn into_bindings(self) -> LocalsByThread;
+}
+
+impl LocalFrameDataByThreadExt for LocalFrameDataByThread {
+    fn into_bindings(self) -> LocalsByThread {
+        self.into_iter()
+            .map(|frames| {
+                frames
+                    .into_iter()
+                    .map(|(name, data)| {
+                        (
+                            name,
+                            data.bindings
+                                .into_iter()
+                                .map(|binding| BoundValue {
+                                    name: binding.name,
+                                    value: binding.value,
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+fn collect_frame_data_by_func(thread: &chronon::ThreadInfo) -> LocalFrameDataByFunction {
     let mut out = HashMap::new();
     let mut locals_iter = thread.python_frame_locals.as_ref().map(|v| v.iter());
 
@@ -228,15 +336,7 @@ fn collect_frame_bindings_by_func(thread: &chronon::ThreadInfo) -> LocalsByFunct
         }
         if let Some(iter) = locals_iter.as_mut() {
             if let Some(frame_locals) = iter.next() {
-                let vals = frame_locals
-                    .bindings
-                    .iter()
-                    .map(|b| BoundValue {
-                        name: b.name.clone(),
-                        value: b.value.clone(),
-                    })
-                    .collect();
-                out.insert(frame.func_name().to_string(), vals);
+                out.insert(frame.func_name().to_string(), frame_locals.clone());
             }
         }
     }
@@ -244,11 +344,11 @@ fn collect_frame_bindings_by_func(thread: &chronon::ThreadInfo) -> LocalsByFunct
     out
 }
 
-fn collect_locals_from_process(
+fn collect_frame_data_from_process(
     pid: i32,
     config: UnwinderConfig,
     required_frames: &[&str],
-) -> LocalsByThread {
+) -> LocalFrameDataByThread {
     let mut by_thread = Vec::new();
     for _ in 0..MAX_TRIES {
         let unwinder =
@@ -265,7 +365,7 @@ fn collect_locals_from_process(
         by_thread = trace
             .iter()
             .flat_map(|interp| &interp.threads)
-            .map(collect_frame_bindings_by_func)
+            .map(collect_frame_data_by_func)
             .collect();
 
         if has_required_frames(&by_thread, required_frames) {
@@ -281,11 +381,11 @@ fn collect_locals_from_process(
 }
 
 #[cfg(target_os = "linux")]
-fn collect_locals_from_core(
+fn collect_frame_data_from_core(
     core_path: &std::path::Path,
     config: UnwinderConfig,
     required_frames: &[&str],
-) -> LocalsByThread {
+) -> LocalFrameDataByThread {
     let mut by_thread = Vec::new();
     for _ in 0..MAX_TRIES {
         let mut unwinder =
@@ -304,7 +404,7 @@ fn collect_locals_from_core(
         by_thread = trace
             .iter()
             .flat_map(|interp| &interp.threads)
-            .map(collect_frame_bindings_by_func)
+            .map(collect_frame_data_by_func)
             .collect();
 
         if has_required_frames(&by_thread, required_frames) {
@@ -319,7 +419,7 @@ fn collect_locals_from_core(
     by_thread
 }
 
-fn has_required_frames(threads: &[LocalsByFunction], required_frames: &[&str]) -> bool {
+fn has_required_frames<V>(threads: &[HashMap<String, V>], required_frames: &[&str]) -> bool {
     !threads.is_empty()
         && (required_frames.is_empty()
             || threads.iter().any(|frame_map| {

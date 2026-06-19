@@ -9,6 +9,7 @@ mod instance_attrs;
 mod int_type;
 mod list_type;
 mod locals_disabled;
+mod module_frame;
 mod none_type;
 mod object_kinds;
 mod set_type;

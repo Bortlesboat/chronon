@@ -1326,6 +1326,8 @@ parent_worker()
             r"
 import socket, time
 
+module_marker = 'chronon_module_marker'
+
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.connect(('localhost', {port}))
 
@@ -1370,6 +1372,11 @@ worker(21, 21)
         assert!(
             combined.contains("local_value"),
             "Dump --locals output should include local variable names.\nGot: {}",
+            &combined[..combined.len().min(1200)]
+        );
+        assert!(
+            combined.contains("Globals:") && combined.contains("module_marker"),
+            "Dump --locals output should include module globals.\nGot: {}",
             &combined[..combined.len().min(1200)]
         );
     }
