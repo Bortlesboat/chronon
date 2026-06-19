@@ -175,12 +175,8 @@ fn read_frame_mapping_bindings<P: ProcessMemory>(
         return Ok(FrameBindings::empty_locals());
     };
 
-    let (bindings, truncated) = render_mapping_bindings(
-        handle,
-        debug_offsets,
-        mapping.addr,
-        render_mode,
-    )?;
+    let (bindings, truncated) =
+        render_mapping_bindings(handle, debug_offsets, mapping.addr, render_mode)?;
     Ok(FrameBindings::from_namespace(
         mapping.is_globals,
         truncated,

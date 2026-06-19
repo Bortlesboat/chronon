@@ -8,6 +8,14 @@ This file records the changes in each release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`chronon dump --locals` now shows module-level bindings.** Frames
+  without fast-local names, such as top-level `<module>` execution,
+  fall back to the frame locals mapping; when that mapping is the
+  globals dict, the dump labels the section `Globals:` instead of
+  silently showing no locals.
+
 ## [0.7.1] - 2026-06-04
 
 ### Fixed

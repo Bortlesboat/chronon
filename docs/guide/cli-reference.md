@@ -246,7 +246,7 @@ One of these is required:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--locals[=MODE]` | off | Show local variables and arguments for each Python frame. `--locals` and `--locals=normal` emit user-facing values and expand user objects to their attributes; `--locals=verbose` also surfaces dunder and slot bookkeeping. |
+| `--locals[=MODE]` | off | Show locals and arguments for function frames; show module globals for top-level module frames under `Globals:`. `--locals` and `--locals=normal` emit user-facing values and expand user objects to their attributes; `--locals=verbose` also surfaces dunder and slot bookkeeping. |
 | `--native` | off | Include native (C/C++/Rust) frames |
 | `--native-only` | off | Dump native-only stacks, skip Python detection |
 | `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native` or `--native-only`) |
@@ -298,7 +298,7 @@ The dump command prints to stdout. For each thread, it shows:
 - Complete call stack with function names, filenames, and line numbers
 - Source code context with line numbers around each frame (unless `--no-source`)
 - Blank-line separation between frame blocks
-- Local variables and arguments for each frame (with `--locals`)
+- Function locals/arguments and top-level module globals (with `--locals`)
 - Bytecode opcodes for Python frames (with `--opcodes`)
 
 

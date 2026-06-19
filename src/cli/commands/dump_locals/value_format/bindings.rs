@@ -438,10 +438,7 @@ mod tests {
     fn omitted_marker_wording_matches_namespace() {
         let mut globals = Vec::new();
         push_omitted_marker(&mut globals, "", true);
-        assert_eq!(
-            strip_ansi(&globals[0]).trim(),
-            "...: more globals omitted"
-        );
+        assert_eq!(strip_ansi(&globals[0]).trim(), "...: more globals omitted");
 
         let mut locals = Vec::new();
         push_omitted_marker(&mut locals, "", false);
