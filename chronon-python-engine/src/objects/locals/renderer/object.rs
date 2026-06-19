@@ -497,7 +497,7 @@ fn is_ascii_identifier(name: &str) -> bool {
     bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
 }
 
-fn is_dunder_name(name: &str) -> bool {
+pub(super) fn is_dunder_name(name: &str) -> bool {
     name.len() > DUNDER_MARKER.len() * 2
         && name.starts_with(DUNDER_MARKER)
         && name.ends_with(DUNDER_MARKER)

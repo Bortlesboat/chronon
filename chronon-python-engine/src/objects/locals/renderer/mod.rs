@@ -55,6 +55,21 @@ pub const DEFAULT_MAX_OBJECT_ATTRS: usize = 10;
 const OBJECT_ATTR_SCAN_BUDGET_MULTIPLIER: usize = 4;
 const DEFAULT_MAX_OBJECT_ATTR_CANDIDATES: usize =
     DEFAULT_MAX_OBJECT_ATTRS * OBJECT_ATTR_SCAN_BUDGET_MULTIPLIER;
+const DEFAULT_MAX_TYPE_NAME: usize = 96;
+// Mapping-backed module globals can be legitimately wide. Keep only a high
+// safety cap on the number of bindings while rendering each value as a compact
+// preview so a huge module still cannot produce unbounded output.
+const MAPPING_BINDING_SAFETY_LIMIT: usize = 16 * 1024;
+const MAPPING_SCAN_SAFETY_LIMIT: usize = MAPPING_BINDING_SAFETY_LIMIT * 4;
+const MAPPING_PREVIEW_NAME_CHARS: isize = 96;
+const MAPPING_PREVIEW_LIMITS: RenderLimits = RenderLimits {
+    max_value_chars: 160,
+    max_container_items: 8,
+    max_object_attrs: 4,
+    max_object_attr_candidates: 16,
+    max_render_depth: 2,
+    max_type_name: DEFAULT_MAX_TYPE_NAME,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct RenderLimits {
@@ -74,7 +89,7 @@ impl Default for RenderLimits {
             max_object_attrs: DEFAULT_MAX_OBJECT_ATTRS,
             max_object_attr_candidates: DEFAULT_MAX_OBJECT_ATTR_CANDIDATES,
             max_render_depth: 3,
-            max_type_name: 96,
+            max_type_name: DEFAULT_MAX_TYPE_NAME,
         }
     }
 }
@@ -178,6 +193,74 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
         let text = formatter.render(self.handle, &adapter, &graph, root);
         (kind, text)
     }
+}
+
+/// Render a mapping's entries as bindings, returning whether the mapping held
+/// more entries than were rendered (so the caller can flag the result as
+/// truncated).
+pub(super) fn render_mapping_bindings<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    mapping_addr: RemoteAddress,
+    render_mode: LocalRenderMode,
+) -> chronon_process::Result<(Vec<LocalBinding>, bool)> {
+    // We only know how to walk CPython dict storage here. Other mapping types
+    // could execute Python code for iteration, so they intentionally degrade to
+    // "no locals" instead of guessing at their internals.
+    if !is_dict_like(handle, offsets, mapping_addr) {
+        return Ok((Vec::new(), false));
+    }
+
+    let mut cursor =
+        DictCursor::new(handle, offsets, mapping_addr)?.with_scan_limit(MAPPING_SCAN_SAFETY_LIMIT);
+    let mut renderer = Renderer::new(handle, offsets, MAPPING_PREVIEW_LIMITS, render_mode);
+    let mut bindings = Vec::new();
+    let mut omitted = false;
+
+    while bindings.len() < MAPPING_BINDING_SAFETY_LIMIT {
+        let Some(entry) = cursor.next(handle)? else {
+            omitted = cursor.is_incomplete();
+            break;
+        };
+        let Some(value_addr) = entry.second else {
+            continue;
+        };
+
+        let Ok(name) = read_py_str(handle, offsets, entry.first, MAPPING_PREVIEW_NAME_CHARS) else {
+            continue;
+        };
+        if render_mode == LocalRenderMode::Normal && object::is_dunder_name(&name) {
+            continue;
+        }
+
+        renderer.reset_quota_state();
+        let (kind, value) = renderer.render(value_addr);
+        bindings.push(LocalBinding {
+            name: object::format_attr_name(name),
+            value,
+            kind,
+            is_argument: false,
+        });
+    }
+
+    if bindings.len() == MAPPING_BINDING_SAFETY_LIMIT {
+        omitted = cursor.next(handle)?.is_some() || cursor.is_incomplete();
+    }
+
+    Ok((bindings, omitted))
+}
+
+fn is_dict_like<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    addr: RemoteAddress,
+) -> bool {
+    let Ok(Some(type_addr)) = read_object_type_addr(handle, offsets, addr) else {
+        return false;
+    };
+    classify_type(handle, offsets, DEFAULT_MAX_TYPE_NAME, type_addr)
+        .map(|(kind, _)| kind == NodeKind::Dict)
+        .unwrap_or(false)
 }
 
 struct PythonGraphAdapter<'a> {

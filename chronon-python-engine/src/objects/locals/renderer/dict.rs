@@ -121,6 +121,7 @@ pub(super) struct DictCursor {
     entry_value_off: usize,
     nentries: usize,
     idx: usize,
+    incomplete: bool,
 }
 
 impl DictCursor {
@@ -155,12 +156,18 @@ impl DictCursor {
             entry_value_off: entry_layout.value,
             nentries: header.nentries,
             idx: 0,
+            incomplete: false,
         })
     }
 
     pub(super) fn with_scan_limit(mut self, max_scanned_entries: usize) -> Self {
+        self.incomplete = self.nentries > max_scanned_entries;
         self.nentries = self.nentries.min(max_scanned_entries);
         self
+    }
+
+    pub(super) const fn is_incomplete(&self) -> bool {
+        self.incomplete
     }
 }
 
@@ -234,5 +241,9 @@ impl<P: ProcessMemory> ChildCursor<P> for DictCursor {
             return Ok(Some(CursorItem::pair(key_addr, value_addr)));
         }
         Ok(None)
+    }
+
+    fn is_incomplete(&self) -> bool {
+        self.is_incomplete()
     }
 }
