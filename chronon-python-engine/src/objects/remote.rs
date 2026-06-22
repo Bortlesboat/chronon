@@ -422,7 +422,9 @@ impl RemoteInterpreterFrame {
         Ok(Self::from_buffer(buffer, debug_offsets))
     }
 
-    fn from_buffer(buffer: [u8; SIZEOF_INTERP_FRAME], debug_offsets: &PyDebugOffsets) -> Self {
+    #[inline]
+    #[must_use]
+    pub fn from_buffer(buffer: [u8; SIZEOF_INTERP_FRAME], debug_offsets: &PyDebugOffsets) -> Self {
         Self {
             buffer,
             offsets: debug_offsets.interpreter_frame,
@@ -642,25 +644,14 @@ impl RemoteThreadStateReadSpec {
         self.read_len
     }
 
-    /// Create a thread-state view from an existing buffer.
-    ///
-    /// # Errors
-    /// Returns an error if the buffer is too small for the fields Chronon reads.
     #[inline]
-    pub fn parse(self, data: &[u8]) -> Result<RemoteThreadState> {
-        if data.len() < self.read_len {
-            return Err(Error::InvalidData(
-                "Buffer too small for thread state".into(),
-            ));
-        }
-
-        let mut buffer = [0u8; SIZEOF_THREAD_STATE];
-        buffer[..self.read_len].copy_from_slice(&data[..self.read_len]);
-        Ok(RemoteThreadState {
+    #[must_use]
+    pub fn parse_array(self, buffer: [u8; SIZEOF_THREAD_STATE]) -> RemoteThreadState {
+        RemoteThreadState {
             buffer,
             offsets: self.offsets,
             err_stackitem_exc_value_offset: self.err_stackitem_exc_value_offset,
-        })
+        }
     }
 
     /// Read a thread-state view from remote process memory.
@@ -679,11 +670,7 @@ impl RemoteThreadStateReadSpec {
             .with_context(|| {
                 format!("failed to read thread state at 0x{:x}", address.as_usize())
             })?;
-        Ok(RemoteThreadState {
-            buffer,
-            offsets: self.offsets,
-            err_stackitem_exc_value_offset: self.err_stackitem_exc_value_offset,
-        })
+        Ok(self.parse_array(buffer))
     }
 }
 
