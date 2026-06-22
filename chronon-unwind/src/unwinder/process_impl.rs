@@ -366,22 +366,31 @@ impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Proces
 /// These methods require the unwinder to have been initialized via `init()`,
 /// which is enforced at compile time through the `Initialized` typestate.
 impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N> {
-    /// Run frame cache invalidation if needed.
-    ///
-    /// This removes stale cache entries for threads that were not seen in the current sample.
-    /// Called after each sampling pass to clean up dead thread entries.
-    fn maybe_invalidate_frame_cache(&mut self) {
-        let should_invalidate = self
-            .frame_cache_mut()
-            .is_some_and(super::super::cache::frame::FrameCache::should_run_invalidation);
+    /// Advance the frame-cache invalidation throttle.
+    fn should_invalidate_frame_cache(&mut self) -> bool {
+        self.frame_cache_mut()
+            .is_some_and(super::super::cache::frame::FrameCache::should_run_invalidation)
+    }
 
-        if should_invalidate {
-            let seen = std::mem::take(&mut self.seen_thread_ids);
-            if let Some(cache) = self.frame_cache_mut() {
-                cache.invalidate_stale(&seen);
-            }
-            self.seen_thread_ids = seen;
+    /// Remove stale cache entries for threads not seen in the current sample.
+    fn invalidate_frame_cache(&mut self) {
+        let seen = std::mem::take(&mut self.seen_thread_ids);
+        if let Some(cache) = self.frame_cache_mut() {
+            cache.invalidate_stale(&seen);
         }
+        self.seen_thread_ids = seen;
+    }
+
+    fn begin_seen_thread_tracking(&mut self) -> (bool, bool) {
+        let frame_cache_invalidation = self.should_invalidate_frame_cache();
+        let track_seen_thread_ids = frame_cache_invalidation
+            || (self.native_config.enabled && self.native_config.include_native_threads);
+
+        if track_seen_thread_ids {
+            self.seen_thread_ids.clear();
+        }
+
+        (track_seen_thread_ids, frame_cache_invalidation)
     }
 
     fn drain_controller_and_confirm_exit_hint(&mut self) -> Result<bool> {
@@ -433,7 +442,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         );
 
         self.maybe_refresh_native_modules();
-        self.seen_thread_ids.clear();
+        let (track_seen_thread_ids, should_invalidate_frame_cache) =
+            self.begin_seen_thread_tracking();
         self.seen_interpreters.clear();
 
         let mut results: Vec<InterpreterResult> = Vec::new();
@@ -488,7 +498,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             }
         }
 
-        self.maybe_invalidate_frame_cache();
+        if should_invalidate_frame_cache {
+            self.invalidate_frame_cache();
+        }
 
         Ok(results)
     }
@@ -1393,8 +1405,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         }
 
         self.maybe_refresh_native_modules();
-
-        self.seen_thread_ids.clear();
+        let (track_seen_thread_ids, should_invalidate_frame_cache) =
+            self.begin_seen_thread_tracking();
         self.seen_interpreters.clear();
 
         let mut current_interpreter = self.interpreter_addr;
@@ -1490,7 +1502,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             })?;
         }
 
-        self.maybe_invalidate_frame_cache();
+        if should_invalidate_frame_cache {
+            self.invalidate_frame_cache();
+        }
 
         Ok(())
     }
