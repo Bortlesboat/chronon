@@ -457,7 +457,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 self.seen_interpreters.insert(current_interpreter);
             }
             let (interp_result, next_interp, should_break) =
-                self.process_single_interpreter(current_interpreter)?;
+                self.process_single_interpreter(current_interpreter, track_seen_thread_ids)?;
 
             if let Some(result) = interp_result {
                 results.push(result);
@@ -510,6 +510,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     fn process_single_interpreter(
         &mut self,
         interp_addr: InterpreterStateAddr,
+        track_seen_thread_ids: bool,
     ) -> Result<(Option<InterpreterResult>, InterpreterStateAddr, bool)> {
         let InterpreterSample {
             buffer,
@@ -531,8 +532,12 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         };
         self.remember_tstate_for_interpreter(parsed.interp_addr, starting_tstate);
 
-        let threads =
-            self.collect_threads_for_interpreter(&parsed, starting_tstate, thread_snapshot)?;
+        let threads = self.collect_threads_for_interpreter(
+            &parsed,
+            starting_tstate,
+            thread_snapshot,
+            track_seen_thread_ids,
+        )?;
 
         let result = InterpreterResult {
             interpreter_id: parsed.interpreter_id,
@@ -705,6 +710,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         parsed: &ParsedInterpreterState,
         starting_tstate: ThreadStateAddr,
         mut thread_snapshot: Option<ThreadStateSnapshot>,
+        track_seen_thread_ids: bool,
     ) -> Result<Vec<ThreadInfo>> {
         let mut threads = Vec::new();
         let mut current_tstate = starting_tstate;
@@ -720,7 +726,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             )?;
 
             if let Some(thread_info) = unwind_result.thread_info {
-                self.seen_thread_ids.insert(thread_info.thread_id.as_u64());
+                if track_seen_thread_ids {
+                    self.seen_thread_ids.insert(thread_info.thread_id.as_u64());
+                }
                 threads.push(thread_info);
             }
 
@@ -1456,7 +1464,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
                 // Track every Python thread we traversed, even if filtered out or frame-less,
                 // so native-only sampling doesn't re-emit it as a pure native thread.
-                if thread_id != 0 {
+                if track_seen_thread_ids && thread_id != 0 {
                     self.seen_thread_ids.insert(thread_id);
                 }
 
