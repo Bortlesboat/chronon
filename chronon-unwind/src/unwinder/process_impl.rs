@@ -361,6 +361,27 @@ impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Proces
     }
 }
 
+/// What a single sample needs from the `seen_thread_ids` set.
+#[derive(Clone, Copy)]
+enum SeenThreadTracking {
+    /// Pure-Python hot path: nobody reads the set, so skip populating it.
+    Skip,
+    /// Native filtering reads the set, but invalidation isn't due this pass.
+    Track,
+    /// Invalidation is due: populate the set, then prune the cache against it.
+    Invalidate,
+}
+
+impl SeenThreadTracking {
+    const fn tracks_threads(self) -> bool {
+        matches!(self, Self::Track | Self::Invalidate)
+    }
+
+    const fn invalidates_cache(self) -> bool {
+        matches!(self, Self::Invalidate)
+    }
+}
+
 /// Core sampling methods only available on Initialized unwinders.
 ///
 /// These methods require the unwinder to have been initialized via `init()`,
@@ -381,16 +402,20 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         self.seen_thread_ids = seen;
     }
 
-    fn begin_seen_thread_tracking(&mut self) -> (bool, bool) {
-        let frame_cache_invalidation = self.should_invalidate_frame_cache();
-        let track_seen_thread_ids = frame_cache_invalidation
-            || (self.native_config.enabled && self.native_config.include_native_threads);
+    fn begin_seen_thread_tracking(&mut self) -> SeenThreadTracking {
+        let tracking = if self.should_invalidate_frame_cache() {
+            SeenThreadTracking::Invalidate
+        } else if self.native_config.enabled && self.native_config.include_native_threads {
+            SeenThreadTracking::Track
+        } else {
+            SeenThreadTracking::Skip
+        };
 
-        if track_seen_thread_ids {
+        if tracking.tracks_threads() {
             self.seen_thread_ids.clear();
         }
 
-        (track_seen_thread_ids, frame_cache_invalidation)
+        tracking
     }
 
     fn drain_controller_and_confirm_exit_hint(&mut self) -> Result<bool> {
@@ -442,8 +467,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         );
 
         self.maybe_refresh_native_modules();
-        let (track_seen_thread_ids, should_invalidate_frame_cache) =
-            self.begin_seen_thread_tracking();
+        let tracking = self.begin_seen_thread_tracking();
         self.seen_interpreters.clear();
 
         let mut results: Vec<InterpreterResult> = Vec::new();
@@ -457,7 +481,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 self.seen_interpreters.insert(current_interpreter);
             }
             let (interp_result, next_interp, should_break) =
-                self.process_single_interpreter(current_interpreter, track_seen_thread_ids)?;
+                self.process_single_interpreter(current_interpreter, tracking)?;
 
             if let Some(result) = interp_result {
                 results.push(result);
@@ -498,7 +522,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             }
         }
 
-        if should_invalidate_frame_cache {
+        if tracking.invalidates_cache() {
             self.invalidate_frame_cache();
         }
 
@@ -510,7 +534,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     fn process_single_interpreter(
         &mut self,
         interp_addr: InterpreterStateAddr,
-        track_seen_thread_ids: bool,
+        tracking: SeenThreadTracking,
     ) -> Result<(Option<InterpreterResult>, InterpreterStateAddr, bool)> {
         let InterpreterSample {
             buffer,
@@ -536,7 +560,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             &parsed,
             starting_tstate,
             thread_snapshot,
-            track_seen_thread_ids,
+            tracking,
         )?;
 
         let result = InterpreterResult {
@@ -710,7 +734,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         parsed: &ParsedInterpreterState,
         starting_tstate: ThreadStateAddr,
         mut thread_snapshot: Option<ThreadStateSnapshot>,
-        track_seen_thread_ids: bool,
+        tracking: SeenThreadTracking,
     ) -> Result<Vec<ThreadInfo>> {
         let mut threads = Vec::new();
         let mut current_tstate = starting_tstate;
@@ -726,7 +750,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             )?;
 
             if let Some(thread_info) = unwind_result.thread_info {
-                if track_seen_thread_ids {
+                if tracking.tracks_threads() {
                     self.seen_thread_ids.insert(thread_info.thread_id.as_u64());
                 }
                 threads.push(thread_info);
@@ -1413,8 +1437,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         }
 
         self.maybe_refresh_native_modules();
-        let (track_seen_thread_ids, should_invalidate_frame_cache) =
-            self.begin_seen_thread_tracking();
+        let tracking = self.begin_seen_thread_tracking();
         self.seen_interpreters.clear();
 
         let mut current_interpreter = self.interpreter_addr;
@@ -1464,7 +1487,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
                 // Track every Python thread we traversed, even if filtered out or frame-less,
                 // so native-only sampling doesn't re-emit it as a pure native thread.
-                if track_seen_thread_ids && thread_id != 0 {
+                if tracking.tracks_threads() && thread_id != 0 {
                     self.seen_thread_ids.insert(thread_id);
                 }
 
@@ -1510,7 +1533,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             })?;
         }
 
-        if should_invalidate_frame_cache {
+        if tracking.invalidates_cache() {
             self.invalidate_frame_cache();
         }
 
