@@ -751,8 +751,8 @@ pub(crate) fn unwind_stack_for_thread<
         },
     )?;
 
-    let expected_python_frames = frame_list.iter().filter(|f| !f.is_synthetic()).count();
     let python_frame_locals = if unwinder.python_config.locals {
+        let expected_python_frames = frame_list.iter().filter(|f| !f.is_synthetic()).count();
         Some(crate::python::collect_thread_frame_locals(
             unwinder,
             frame_addr,
