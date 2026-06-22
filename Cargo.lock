@@ -284,7 +284,7 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
 name = "chronon"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "chronon-formats",
  "chronon-process",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "chronon-formats"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "bitflags",
  "chronon-unwind",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "chronon-native-engine"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "bytemuck",
  "chronon-process",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "chronon-process"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "bytemuck",
  "goblin",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "chronon-py"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "chronon",
  "chronon-formats",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "chronon-python-engine"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "bytemuck",
  "chronon-process",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "chronon-suspend"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "chronon-process",
  "libc",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "chronon-unwind"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "bitflags",
  "bytemuck",

@@ -8,13 +8,69 @@ This file records the changes in each release.
 
 ## [Unreleased]
 
-### Fixed
+## [0.8.0] - 2026-06-22
+
+### Changed
 
 - **`chronon dump --locals` now shows module-level bindings.** Frames
   without fast-local names, such as top-level `<module>` execution,
   fall back to the frame locals mapping; when that mapping is the
   globals dict, the dump labels the section `Globals:` instead of
-  silently showing no locals.
+  silently showing no locals. Dict-backed frame mappings (modules,
+  class bodies) are rendered the same way as fast locals.
+- **`chronon dump --locals` reports how much it elided.** When a value
+  is truncated to fit the display width, the dump now appends the count
+  of characters dropped (e.g. `... (+1423 chars)`) instead of a bare
+  ellipsis, so it's clear whether a string was clipped by a few
+  characters or by kilobytes.
+
+### Fixed
+
+- **Idle processes dump the main thread first.** Threads were ordered
+  purely by activity rank, so a fully idle process (every thread tied
+  at the same rank) came out in whatever order the unwinder happened
+  to enumerate them, usually burying the main thread. Ties are now
+  broken in favour of the primary thread (the one whose TID matches
+  the process PID on Linux); active threads still sort ahead of an
+  idle primary, so this only changes ordering when the tie already
+  existed.
+- **Python frame columns are 1-based in the display.** Frames are
+  tracked internally with 0-based columns, but editors number columns
+  from 1; the displayed column was off by one against what an editor
+  shows.
+
+### Performance
+
+The sampling loop issues 1e5 to 5e5 small reads per second, so this
+release concentrates on cutting per-sample allocation, syscalls, and
+redundant bookkeeping in native unwinding and the Python hot path.
+
+- The release binary builds with `lto = "thin"` and
+  `codegen-units = 1` so the per-frame hot path can inline across the
+  `chronon-process` → `chronon-unwind` → `chronon-python-engine`
+  crate boundary it crosses on every read, and installs mimalloc as
+  the binary's global allocator (set in `src/main.rs`, so the
+  maturin-built `chronon-py` wheel is unaffected). Together these
+  account for about -10% per sample on a hybrid native+Python target.
+- Per-sample scratch buffers are reused instead of reallocated: the
+  interpreter-state scratch buffer is kept across samples, Linux stack
+  captures and native symbolization reuse caller-owned buffers, and
+  `read_memory_into()` lets hot callers fill a buffer they own.
+- Native unwinding uses fast (non-cryptographic) hash maps in its hot
+  paths, shards the Framehop rule caches, memoizes the module ranges
+  Framehop has already attempted, and shares native symbols by
+  reference rather than cloning them per frame.
+- Hidden Python-runtime native frames are prefiltered and importlib
+  frame filtering is memoized, so frames destined to be dropped don't
+  pay full symbolization. Native unwind statistics are batched rather
+  than updated per frame.
+- Python-side reads use array-backed remote views and move speculative
+  snapshots by value; partial frame-cache misses snapshot the stack
+  chunk instead of re-reading it. Per-sample writes are skipped when
+  nothing changed: unchanged tstate predictions aren't written back,
+  and seen-thread tracking (now a three-state enum) only inserts in the
+  hot path when it has to. Frame counting is skipped entirely when
+  `--locals` is disabled.
 
 ## [0.7.1] - 2026-06-04
 
