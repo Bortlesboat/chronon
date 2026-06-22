@@ -6,13 +6,13 @@ use std::path::PathBuf;
 
 use colored::Colorize;
 
+#[cfg(feature = "native")]
+use chronon::FrameList;
 #[cfg(target_os = "linux")]
 use chronon::UnwinderConfig;
+use chronon::{ActivityRank, NativeThreadId, ProfilingMode, ThreadSelection, ThreadStatus};
 #[cfg(target_os = "linux")]
 use chronon::{CoreFileUnwinder, InitializedHybridCoreFileUnwinder, RemoteUnwinder};
-#[cfg(feature = "native")]
-use chronon::{FrameList, NativeThreadId, ThreadStatus};
-use chronon::{ProfilingMode, ThreadSelection};
 
 use crate::cli::formatter::{DisplayFilters, FrameFormatter};
 #[cfg(all(feature = "native", target_os = "linux"))]
@@ -838,7 +838,14 @@ fn run_dump<U: InitUnwinder>(
         attempts,
         "stack trace collected"
     );
-    print_results(out, &result, source_desc, opts, python_version)?;
+    print_results(
+        out,
+        &result,
+        source_desc,
+        opts,
+        python_version,
+        primary_thread_id_for_pid(unwinder.pid()),
+    )?;
     // Flush the frames before the instability warning (stderr) so the warning
     // follows the dump it describes on a merged stream, not precedes it.
     out.flush()?;
@@ -882,7 +889,12 @@ fn run_dump_native_only<U: InitUnwinder>(
         attempts,
         "native stack trace collected"
     );
-    print_native_only_results(out, &rendered_threads, source_desc)?;
+    print_native_only_results(
+        out,
+        &rendered_threads,
+        source_desc,
+        primary_thread_id_for_pid(unwinder.pid()),
+    )?;
     // Flush the frames before the instability warning (stderr) so the warning
     // follows the dump it describes on a merged stream, not precedes it.
     out.flush()?;
@@ -935,6 +947,7 @@ fn print_results(
     source_desc: &str,
     opts: &DumpOptions,
     python_version: Option<PythonVersion>,
+    primary_thread_id: Option<NativeThreadId>,
 ) -> io::Result<()> {
     print_dump_header(out, source_desc)?;
 
@@ -951,7 +964,7 @@ fn print_results(
         )?;
 
         let mut threads: Vec<&_> = interp.threads.iter().collect();
-        threads.sort_by_key(|t| std::cmp::Reverse(t.status.activity_rank()));
+        threads.sort_by_key(|t| dump_thread_sort_key(t.status, t.thread_id, primary_thread_id));
 
         for thread in threads {
             print_thread_header(out, thread.thread_id, thread.status)?;
@@ -1036,11 +1049,12 @@ fn print_native_only_results(
     out: &mut impl Write,
     threads: &[RenderedThread],
     source_desc: &str,
+    primary_thread_id: Option<NativeThreadId>,
 ) -> io::Result<()> {
     print_dump_header(out, source_desc)?;
 
     let mut threads: Vec<&RenderedThread> = threads.iter().collect();
-    threads.sort_by_key(|t| std::cmp::Reverse(t.status.activity_rank()));
+    threads.sort_by_key(|t| dump_thread_sort_key(t.status, t.thread_id, primary_thread_id));
 
     for thread in threads {
         print_thread_header(out, thread.thread_id, thread.status)?;
@@ -1060,15 +1074,39 @@ fn print_native_only_results(
     writeln!(out)
 }
 
+fn dump_thread_sort_key(
+    status: ThreadStatus,
+    thread_id: NativeThreadId,
+    primary_thread_id: Option<NativeThreadId>,
+) -> (std::cmp::Reverse<ActivityRank>, bool) {
+    (
+        std::cmp::Reverse(status.activity_rank()),
+        primary_thread_id != Some(thread_id),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn primary_thread_id_for_pid(target_pid: i32) -> Option<NativeThreadId> {
+    u32::try_from(target_pid)
+        .ok()
+        .map(|pid| NativeThreadId::new(u64::from(pid)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn primary_thread_id_for_pid(_target_pid: i32) -> Option<NativeThreadId> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        display_filters, format_non_python_dump_diagnostic, should_filter_runtime,
-        DumpDisplayOptions, DumpOptions,
+        display_filters, dump_thread_sort_key, format_non_python_dump_diagnostic,
+        should_filter_runtime, DumpDisplayOptions, DumpOptions,
     };
     use crate::cli::args::{BaseProfileArgs, NativeTuningArgs, PythonAwareArgs};
     use crate::cli::output::unsupported_python_runtime_message;
     use crate::cli::CaptureOptions;
+    use chronon::{NativeThreadId, ThreadStatus};
     use chronon_python_engine::runtime::{DetectedPythonVersion, VersionSource};
 
     fn dump_opts_from_flags(python: PythonAwareArgs) -> DumpOptions {
@@ -1157,6 +1195,36 @@ mod tests {
         assert!(!display_filters(&raw).importlib);
         assert!(!raw.capture.track_imports);
         assert!(!raw.capture.hide_importlib);
+    }
+
+    #[test]
+    fn dump_thread_sort_prefers_primary_thread_with_equal_activity() {
+        let mut threads = [
+            (NativeThreadId::new(54235), ThreadStatus::empty()),
+            (NativeThreadId::new(49898), ThreadStatus::empty()),
+            (NativeThreadId::new(34304), ThreadStatus::empty()),
+            (NativeThreadId::new(32468), ThreadStatus::empty()),
+        ];
+
+        threads.sort_by_key(|(thread_id, status)| {
+            dump_thread_sort_key(*status, *thread_id, Some(NativeThreadId::new(32468)))
+        });
+
+        assert_eq!(threads[0].0, NativeThreadId::new(32468));
+    }
+
+    #[test]
+    fn dump_thread_sort_keeps_activity_above_idle_primary_thread() {
+        let mut threads = [
+            (NativeThreadId::new(32468), ThreadStatus::empty()),
+            (NativeThreadId::new(34304), ThreadStatus::ON_CPU),
+        ];
+
+        threads.sort_by_key(|(thread_id, status)| {
+            dump_thread_sort_key(*status, *thread_id, Some(NativeThreadId::new(32468)))
+        });
+
+        assert_eq!(threads[0].0, NativeThreadId::new(34304));
     }
 
     #[test]

@@ -1085,6 +1085,18 @@ mod run_error_cases {
 mod dump_command {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    fn first_dump_thread_id(output: &str) -> Option<u64> {
+        output.lines().find_map(|line| {
+            let mut words = line.split_whitespace();
+            let _icon = words.next()?;
+            if words.next()? != "Thread" {
+                return None;
+            }
+            words.next()?.parse().ok()
+        })
+    }
+
     #[test]
     fn test_dump_basic_stack_trace() {
         // GIVEN
@@ -1427,6 +1439,17 @@ t2.join()
             "Dump should show 'worker' function in thread stacks.\nGot: {}",
             &combined[..combined.len().min(1000)]
         );
+        #[cfg(target_os = "linux")]
+        {
+            let first_thread_id =
+                first_dump_thread_id(&combined).expect("Dump should contain a thread header");
+            assert_eq!(
+                first_thread_id,
+                fixture.pid() as u64,
+                "Dump should show the primary thread first when threads have equal activity.\nGot: {}",
+                &combined[..combined.len().min(1000)]
+            );
+        }
     }
 
     #[test]
