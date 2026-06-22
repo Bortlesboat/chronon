@@ -620,11 +620,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                     (read_size + thread_read_len + SIZEOF_INTERP_FRAME) as u64;
                 let thread_snapshot = ThreadStateSnapshot::from_buffers(
                     predicted_tstate,
-                    &thread_buffer[..thread_read_len],
+                    thread_buffer,
                     thread_state_read,
-                    Some(FrameReadBuffer::new(frame_addr, &frame_buffer)),
+                    Some(FrameReadBuffer::new(frame_addr, frame_buffer)),
                     &self.debug_offsets,
-                )?;
+                );
                 // Move the scratch buffer into the sample; caller returns it.
                 let buf = std::mem::take(interpreter_buffer);
                 return Ok(Some(InterpreterSample {
@@ -655,11 +655,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         self.stats.memory_bytes_read += (read_size + thread_read_len) as u64;
         let thread_snapshot = ThreadStateSnapshot::from_buffers(
             predicted_tstate,
-            &thread_buffer[..thread_read_len],
+            thread_buffer,
             thread_state_read,
             None,
             &self.debug_offsets,
-        )?;
+        );
         let buf = std::mem::take(interpreter_buffer);
         Ok(Some(InterpreterSample {
             buffer: buf,

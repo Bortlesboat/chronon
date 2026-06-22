@@ -490,11 +490,11 @@ fn read_thread_state_for_sample<
 
             let snapshot = ThreadStateSnapshot::from_buffers(
                 current_tstate,
-                &thread_buffer[..read_len],
+                thread_buffer,
                 thread_state_read,
-                Some(FrameReadBuffer::new(frame_addr, &frame_buffer)),
+                Some(FrameReadBuffer::new(frame_addr, frame_buffer)),
                 &unwinder.debug_offsets,
-            )?;
+            );
             let (state, frame_snapshot) = snapshot.into_parts();
 
             return Ok(ThreadStateRead {
