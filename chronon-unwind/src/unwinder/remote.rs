@@ -1106,6 +1106,10 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         interp_addr: InterpreterStateAddr,
         tstate_addr: ThreadStateAddr,
     ) {
+        if self.cached_tstates_by_interpreter.get(&interp_addr) == Some(&tstate_addr) {
+            return;
+        }
+
         self.cached_tstates_by_interpreter
             .insert(interp_addr, tstate_addr);
     }
