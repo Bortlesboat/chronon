@@ -9,7 +9,7 @@ use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
-use chronon_process::{ErrorContext, RemoteAddress, Result};
+use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
 pub use chronon_python_engine::objects::code::parse_linetable;
 use chronon_python_engine::objects::reading::{read_py_bytes, read_py_str};
 use chronon_python_engine::objects::remote::RemoteCodeObject;
@@ -175,6 +175,15 @@ fn read_tlbc_array<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: Na
     Ok((tlbc_array, tlbc_size))
 }
 
+/// Return the name of the first field containing an interior NUL byte, if any.
+fn nul_tainted_field(qualname: &str, filename: &str) -> Option<&'static str> {
+    match (qualname.contains('\0'), filename.contains('\0')) {
+        (true, _) => Some("qualname"),
+        (_, true) => Some("filename"),
+        _ => None,
+    }
+}
+
 /// Read code object metadata from memory and cache it.
 ///
 /// This helper function handles the cache lookup and population for code object
@@ -245,6 +254,18 @@ fn get_or_read_code_metadata<
             real_address.as_usize()
         )
     })?;
+
+    // A torn or transient code object can leave co_qualname/co_filename pointing at
+    // arbitrary memory that still decodes as a valid PyUnicode (garbage CJK glyphs,
+    // interior NULs). Real qualnames and filenames never contain an interior NUL, so
+    // treat one as proof the read was torn and reject the whole sample rather than
+    // letting the garbage frame into the profile.
+    if let Some(field) = nul_tainted_field(&func, &file) {
+        return Err(Error::RuntimeError(format!(
+            "code object at 0x{:x} has NUL byte in {field}; rejecting torn read",
+            real_address.as_usize()
+        )));
+    }
 
     let first_lineno = code_object.firstlineno();
     let addr_code_adaptive = code_object.addr_code_adaptive();
@@ -423,4 +444,42 @@ pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
     );
 
     Ok(tuple)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nul_tainted_field;
+
+    #[test]
+    fn clean_ascii_names_are_accepted() {
+        assert_eq!(nul_tainted_field("MyClass.method", "/app/foo.py"), None);
+    }
+
+    #[test]
+    fn non_ascii_unicode_names_are_accepted() {
+        // Python 3 allows Unicode identifiers and non-ASCII paths, so CJK glyphs
+        // alone must not trip the guard.
+        assert_eq!(nul_tainted_field("计算.方法", "/项目/模块.py"), None);
+    }
+
+    #[test]
+    fn nul_in_qualname_is_rejected() {
+        assert_eq!(
+            nul_tainted_field("good\0garbage", "/app/foo.py"),
+            Some("qualname")
+        );
+    }
+
+    #[test]
+    fn nul_in_filename_is_rejected() {
+        assert_eq!(
+            nul_tainted_field("method", "/app/\0\u{4e16}.py"),
+            Some("filename")
+        );
+    }
+
+    #[test]
+    fn qualname_takes_precedence_when_both_tainted() {
+        assert_eq!(nul_tainted_field("a\0b", "c\0d"), Some("qualname"));
+    }
 }
