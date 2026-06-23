@@ -540,8 +540,8 @@ fn dispatch_dump(
         (None, None) => {
             fatal_with(
                 CliDiagnostic::error("`chronon dump` needs a target to inspect.")
-                    .detail("You did not provide `--pid <PID>` or `--core <PATH>`.")
-                    .fix("Pass `--pid <PID>` for a live process, or `--core <PATH>` for a Linux core file."),
+                    .detail("You did not provide a PID or core file.")
+                    .fix("Pass `chronon dump [--pid] <PID>` for a live process, or `--core <PATH>` for a Linux core file."),
             );
         }
         (Some(_), Some(_)) => {

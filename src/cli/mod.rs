@@ -139,6 +139,7 @@ Examples:
         visible_alias = "d",
         after_help = "\
 Examples:
+  chronon dump 1234                       Dump all threads (PID can be positional)
   chronon dump --pid 1234                 Dump all threads
   chronon dump --pid 1234 --locals        Dump frame locals, arguments, and module globals
   chronon dump --pid 1234 --source-context 4
@@ -759,6 +760,52 @@ mod tests {
         };
         let (_, _, _, opts) = args.into_parts();
 
+        assert!(opts.subprocesses);
+    }
+
+    #[test]
+    fn dump_cli_accepts_positional_pid() {
+        // GIVEN a bare PID with no --pid/--core flag
+        let cli = Cli::try_parse_from(["chronon", "dump", "1234"])
+            .expect("dump CLI should accept a positional PID");
+
+        // WHEN the args are lowered
+        let Commands::Dump(args) = cli.command else {
+            panic!("expected dump command");
+        };
+        let (pid, core, _, _) = args.into_parts();
+
+        // THEN the positional PID resolves to the dump target
+        assert_eq!(pid, Some(1234));
+        assert_eq!(core, None);
+    }
+
+    #[test]
+    fn dump_cli_rejects_positional_pid_with_other_target() {
+        let conflicting = [
+            ["chronon", "dump", "1234", "--pid", "5678"],
+            ["chronon", "dump", "1234", "--core", "core.1234"],
+        ];
+
+        for args in conflicting {
+            let Err(err) = Cli::try_parse_from(args) else {
+                panic!("dump CLI should reject a positional PID alongside {args:?}");
+            };
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn dump_cli_accepts_subprocesses_with_positional_pid() {
+        let cli = Cli::try_parse_from(["chronon", "dump", "1234", "--subprocesses"])
+            .expect("dump CLI should accept --subprocesses with a positional PID");
+
+        let Commands::Dump(args) = cli.command else {
+            panic!("expected dump command");
+        };
+        let (pid, _, _, opts) = args.into_parts();
+
+        assert_eq!(pid, Some(1234));
         assert!(opts.subprocesses);
     }
 

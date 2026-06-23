@@ -4,7 +4,7 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use clap::{Args, ValueHint};
+use clap::{ArgGroup, Args, ValueHint};
 
 use super::commands;
 use super::config::CaptureOptions;
@@ -249,10 +249,22 @@ pub(crate) struct RunArgs {
 }
 
 #[derive(Args)]
+// A dump target can be given as `--pid`, a bare positional PID, or `--core`.
+// The `target` group lets `--subprocesses` (requires = "target") accept either
+// PID form, and keeps the positional from being combined with `--pid`/`--core`.
+#[command(group = ArgGroup::new("target").args(["pid", "pid_positional", "core"]))]
 pub(crate) struct DumpArgs {
     /// Process ID to dump (mutually exclusive with --core)
     #[arg(short = 'p', long, conflicts_with = "core")]
     pub(crate) pid: Option<i32>,
+
+    /// Process ID to dump, given positionally (e.g. `chronon dump 1234`).
+    ///
+    /// Equivalent to `--pid`; provided so a bare PID can be passed without a
+    /// flag. The `target` group makes it mutually exclusive with `--pid` and
+    /// `--core`.
+    #[arg(value_name = "PID")]
+    pub(crate) pid_positional: Option<i32>,
 
     /// Core file to analyze (mutually exclusive with --pid)
     #[arg(short = 'c', long, conflicts_with = "pid", value_hint = ValueHint::FilePath)]
@@ -316,7 +328,7 @@ pub(crate) struct DumpArgs {
     /// is dumped natively like any other non-Python process.
     #[arg(
         long,
-        requires = "pid",
+        requires = "target",
         conflicts_with = "core",
         help_heading = "Advanced"
     )]
@@ -465,7 +477,9 @@ impl DumpArgs {
             ),
             subprocesses: self.subprocesses,
         };
-        (self.pid, self.core, self.lib_method, opts)
+        // At most one PID form is set (the `target` group enforces it).
+        let pid = self.pid.or(self.pid_positional);
+        (pid, self.core, self.lib_method, opts)
     }
 }
 
