@@ -9,7 +9,7 @@ use chronon_process::startup::ExecutableKind;
 
 use crate::cli::duration::{parse_plain_decimal, split_suffix, NANOS_PER_SECOND};
 use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
-use crate::cli::{CaptureOptions, OutputFormat, StartupMethod};
+use crate::cli::{CaptureOptions, OutputFormat, StartupMethod, StatsFormat};
 
 /// Options for run command.
 #[derive(Default)]
@@ -128,8 +128,9 @@ pub struct RunConfig {
     pub rate: u64,
     /// Control channel spec (e.g. "fifo:/tmp/chronon-ctl").
     pub control: Option<String>,
-    /// Show unwinder and failed-sample statistics after profiling.
-    pub show_stats: bool,
+    /// Show unwinder and failed-sample statistics after profiling, in the
+    /// selected format.
+    pub stats_format: Option<StatsFormat>,
     /// Suppress progress/status output while keeping warnings/errors and summaries.
     pub quiet: bool,
     /// Track subprocesses recursively.

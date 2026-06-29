@@ -136,6 +136,15 @@ pub enum CoreLibMethod {
     NtFile,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, ValueEnum)]
+pub enum StatsFormat {
+    /// Human-readable text format
+    #[default]
+    Text,
+    /// JSON
+    Json,
+}
+
 #[derive(Clone, Copy, ValueEnum, Default)]
 pub enum OutputFormat {
     /// Flamegraph SVG output

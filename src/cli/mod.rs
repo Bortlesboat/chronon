@@ -22,7 +22,8 @@ pub mod unwinder;
 pub(crate) use args::{DumpArgs, ReplayArgs, RunArgs};
 pub use config::{CaptureOptions, PythonVersion};
 pub use enums::{
-    CoreLibMethod, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod, ThreadMode,
+    CoreLibMethod, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod, StatsFormat,
+    ThreadMode,
 };
 
 use std::num::NonZeroUsize;
@@ -351,7 +352,7 @@ mod tests {
         let (_, _, config) = args.into_parts();
 
         assert!(config.quiet);
-        assert!(!config.show_stats);
+        assert!(config.stats_format.is_none());
         assert!(!config.opts.capture.collect_stats);
     }
 

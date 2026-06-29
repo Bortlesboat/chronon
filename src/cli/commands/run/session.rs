@@ -4,6 +4,8 @@
 //! collector, runs the sampling loop, writes output, and optionally prints
 //! error statistics.
 
+use serde_json::json;
+use std::io::Write;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,10 +26,12 @@ use crate::cli::output::{
     pid_program_name, symbols, warn_with, write_profile_summary, write_status_line, CliDiagnostic,
 };
 use crate::cli::stats_output::{
-    print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
+    failed_sample_stats_json, print_failed_sample_stats, print_sampling_stats_summary,
+    print_unwinder_stats_summary, sampling_stats_summary_json, unwinder_stats_summary_json,
     ImpactMetrics, SamplingCounts, SamplingStatsSummary,
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
+use crate::cli::StatsFormat;
 use crate::control::{self, ControlCommand};
 
 use super::config::{calculate_sample_interval, format_rate};
@@ -236,7 +240,7 @@ pub(super) fn run_profiling_loop(
         SampleLoopContext {
             timing: &timing,
             running: &session.running,
-            show_stats: session.config.show_stats,
+            show_stats: session.config.stats_format.is_some(),
             control: control_channel.as_mut(),
             snapshot_output_base: merge_root_bundle_dir
                 .is_none()
@@ -263,7 +267,7 @@ pub(super) fn run_profiling_loop(
         &result,
         elapsed_secs,
         &collector_output,
-        session.config.show_stats,
+        session.config.stats_format.is_some(),
     );
     if result.stop_via_control {
         if let Some(ctl) = control_channel.as_mut() {
@@ -278,8 +282,8 @@ pub(super) fn run_profiling_loop(
     }
     let wrote_profile = finalize_result?;
 
-    if session.config.show_stats {
-        print_stats(unwinder, &result, sample_count, elapsed_secs);
+    if let Some(stats_format) = session.config.stats_format {
+        print_stats(unwinder, &result, sample_count, elapsed_secs, stats_format);
     }
 
     // In merge mode the per-process output here is just a binary spool;
@@ -450,6 +454,7 @@ fn print_stats(
     loop_result: &SampleLoopResult,
     sample_count: u64,
     elapsed_secs: f64,
+    stats_format: StatsFormat,
 ) {
     if internal_subprocess_profiler_active() {
         return;
@@ -467,10 +472,30 @@ fn print_stats(
         loop_result.total_work_time_secs,
         ImpactMetrics::from_stats(unwinder.get_stats(), true),
     );
-    print_sampling_stats_summary(&summary);
+    match stats_format {
+        StatsFormat::Text => {
+            print_sampling_stats_summary(&summary);
 
-    if let Ok(stats) = unwinder.get_stats() {
-        print_unwinder_stats_summary(unwinder);
-        print_failed_sample_stats(stats, sample_count);
+            if let Ok(stats) = unwinder.get_stats() {
+                print_unwinder_stats_summary(unwinder);
+                print_failed_sample_stats(stats, sample_count);
+            }
+        }
+        StatsFormat::Json => {
+            let mut value = json!({
+                "sampling_stats_summary": sampling_stats_summary_json(&summary),
+            });
+
+            if let Ok(stats) = unwinder.get_stats() {
+                value["unwinder_stats_summary"] = unwinder_stats_summary_json(unwinder, stats);
+                value["failed_sample_stats"] = failed_sample_stats_json(stats, sample_count);
+            }
+
+            // Stats go to stderr like the text path; stdout is reserved for the
+            // profiled target's own output.
+            if let Ok(rendered) = serde_json::to_string(&value) {
+                let _ = writeln!(std::io::stderr(), "{rendered}");
+            }
+        }
     }
 }

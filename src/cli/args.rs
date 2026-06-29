@@ -11,7 +11,7 @@ use super::config::CaptureOptions;
 use super::duration::{parse_millis_default, parse_positive_millis_default, parse_seconds_default};
 use super::enums::{
     CoreLibMethod, LocalsDisplayMode, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod,
-    ThreadMode,
+    StatsFormat, ThreadMode,
 };
 use super::{
     parse_dump_source_context, parse_nonzero_usize, parse_positive_usize, parse_stack_size,
@@ -197,6 +197,16 @@ pub(crate) struct RunArgs {
     /// Print unwinder and failed-sample statistics after profiling
     #[arg(long, help_heading = "Advanced")]
     show_stats: bool,
+
+    /// Format for `--show-stats` output
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = StatsFormat::Text,
+        help_heading = "Advanced",
+        value_name = "FORMAT"
+    )]
+    stats_format: StatsFormat,
 
     /// Suppress progress and status output; keep warnings/errors and the final summary
     #[arg(short = 'q', long, help_heading = "Advanced")]
@@ -411,7 +421,7 @@ impl RunArgs {
         let output = self
             .output
             .unwrap_or_else(|| self.format.default_filename().to_string());
-        let show_stats = self.show_stats && !self.quiet;
+        let stats_format = (self.show_stats && !self.quiet).then_some(self.stats_format);
         let bundle = if self.merge {
             Some(commands::run::BundleConfig::merge_root(
                 &output,
@@ -426,14 +436,14 @@ impl RunArgs {
         } else {
             None
         };
-        let capture = CaptureOptions::for_run(self.mode, self.capture, show_stats);
+        let capture = CaptureOptions::for_run(self.mode, self.capture, stats_format.is_some());
         let config = commands::run::RunConfig {
             output,
             format: self.format,
             duration: self.duration,
             rate: self.rate,
             control: self.control,
-            show_stats,
+            stats_format,
             quiet: self.quiet,
             subprocesses: self.subprocesses,
             poll_interval: self.poll_interval,

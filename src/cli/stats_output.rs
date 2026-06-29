@@ -7,6 +7,8 @@ use chronon::stats::ErrorStatsFormatter;
 use super::output::{write_status, write_status_line};
 use super::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 
+use serde_json::json;
+
 macro_rules! statusln {
     () => {
         write_status_line(format_args!(""))
@@ -262,28 +264,20 @@ impl SamplingStatsSummary {
         }
     }
 
-    /// Effective target stop time, clamped to wall time.
-    ///
-    /// `target_stop_time_secs` accumulates per-thread stop durations, so it can
-    /// exceed wall time when multiple threads are stopped sequentially. Clamping
-    /// prevents impossible percentages and misleading slowdown estimates.
-    fn clamped_stop_time(&self) -> f64 {
-        self.impact.target_stop_time_secs.min(self.wall_time_secs)
-    }
-
+    /// Percentage of wall time the target spent stopped. Accumulates per-thread
+    /// stop durations, so on a multithreaded target it can exceed 100%.
     fn target_stopped_pct(&self) -> f64 {
         if self.wall_time_secs > 0.0 {
-            self.clamped_stop_time() / self.wall_time_secs * 100.0
+            self.impact.target_stop_time_secs / self.wall_time_secs * 100.0
         } else {
             0.0
         }
     }
 
     fn estimated_slowdown_multiplier(&self) -> Option<f64> {
-        let uninterrupted_runtime_secs = self.wall_time_secs - self.clamped_stop_time();
-        // Require at least 1 ms of uninterrupted time to produce a meaningful
-        // multiplier. Without this floor, near-zero denominators yield
-        // astronomically large (and misleading) slowdown figures.
+        let uninterrupted_runtime_secs = self.wall_time_secs - self.impact.target_stop_time_secs;
+        // Need a floor of uninterrupted time, else a near-zero or negative
+        // denominator yields a meaningless multiplier.
         if uninterrupted_runtime_secs > 0.001 {
             Some(self.wall_time_secs / uninterrupted_runtime_secs)
         } else {
@@ -364,6 +358,46 @@ fn print_phase_breakdown_stat(
         }
     }
     statusln!();
+}
+
+pub(crate) fn sampling_stats_summary_json(stats: &SamplingStatsSummary) -> serde_json::Value {
+    let mut value = json!({
+        "title": stats.title,
+        "basic_statistics": {
+            "wall_time": stats.wall_time_secs,
+            "total_attempts": stats.counts.total_attempts,
+            "successful_count": stats.counts.successful_count,
+            "failed_count": stats.counts.failed_count,
+        },
+        "performance_metrics": {
+            "total_work_time_secs": stats.total_work_time_secs,
+            "success_rate": stats.success_rate(),
+            "average_call_time_us": stats.average_call_time_us(),
+            "work_rate_hz": stats.work_rate_hz(),
+            "sample_rate_hz": stats.sample_rate_hz(),
+            "work_efficiency": stats.work_efficiency(),
+        },
+    });
+
+    if let Some((_, collected_records)) = stats.extra_basic_stat() {
+        value["basic_statistics"]["collected_records"] = json!(collected_records);
+    }
+
+    if stats.impact.show {
+        let phase_breakdown: Vec<_> = stats
+            .impact
+            .phase_timing
+            .phase_rows(stats.total_work_time_secs)
+            .into_iter()
+            .map(|(label, secs, pct)| json!({ "label": label, "secs": secs, "pct": pct }))
+            .collect();
+
+        value["impact"] = json!({
+            "target_stop_time_secs": stats.impact.target_stop_time_secs,
+            "phase_breakdown": phase_breakdown,
+        });
+    }
+    value
 }
 
 pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
@@ -474,6 +508,58 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
             print_phase_breakdown_stat(label, secs, pct, label_width, detail_width);
         }
     }
+}
+
+pub(crate) fn unwinder_stats_summary_json(
+    unwinder: &InitializedAnyUnwinder,
+    stats: &chronon::UnwinderStats,
+) -> serde_json::Value {
+    let mut value = json!({
+        "total_samples": stats.total_samples,
+        "memory_reads": stats.memory_reads,
+        "memory_bytes_read": stats.memory_bytes_read,
+    });
+
+    if let Some(frame_cache) = unwinder.frame_cache() {
+        let fc_stats = frame_cache.stats();
+        value["frame_cache"] = json!({
+            "hits": fc_stats.hits,
+            "partial_hits": fc_stats.partial_hits,
+            "misses": fc_stats.misses,
+            "frames_from_cache": fc_stats.frames_from_cache,
+            "stale_invalidations": fc_stats.stale_invalidations,
+        });
+    }
+
+    if let Some(co_stats) = unwinder.code_object_cache_stats() {
+        value["code_object_cache"] = json!({
+            "hits": co_stats.hits,
+            "misses": co_stats.misses,
+            "invalidations": co_stats.invalidations,
+        });
+    }
+
+    if let Some(tlbc_stats) = unwinder.tlbc_cache_stats() {
+        value["tlbc_cache"] = json!({
+            "hits": tlbc_stats.hits,
+            "misses": tlbc_stats.misses,
+            "invalidations": tlbc_stats.invalidations,
+            "stale_removals": tlbc_stats.stale_removals,
+            "lookup_failures": stats.tlbc_lookup_failures,
+        });
+    }
+
+    if let Some(native) = unwinder.native_unwinder_stats() {
+        value["native_unwinding"] = json!({
+            "samples_captured": native.samples_captured(),
+            "frames_unwound": native.frames_unwound(),
+            "symbols_resolved": native.symbols_resolved(),
+            "symbol_failures": native.symbol_failures(),
+            "symbol_success_rate": native.symbol_success_rate(),
+            "module_refreshes": native.module_refreshes(),
+        });
+    }
+    value
 }
 
 pub(crate) fn print_unwinder_stats_summary(unwinder: &InitializedAnyUnwinder) {
@@ -621,13 +707,41 @@ fn percent(hits: u64, total: u64) -> f64 {
     }
 }
 
+pub(crate) fn failed_sample_stats_json(
+    stats: &chronon::UnwinderStats,
+    sample_count: u64,
+) -> serde_json::Value {
+    let total_errors = stats.error_stats.total();
+    let errors: Vec<_> = stats
+        .error_stats
+        .iter_nonzero()
+        .map(|(kind, count)| {
+            json!({
+                "kind": kind.description(),
+                "category": kind.category(),
+                "count": count,
+            })
+        })
+        .collect();
+
+    json!({
+        "overview": {
+            "total_samples": sample_count,
+            "successful_samples": sample_count.saturating_sub(total_errors),
+            "total_errors": total_errors,
+        },
+        "errors": errors,
+    })
+}
+
 pub(crate) fn print_failed_sample_stats(stats: &chronon::UnwinderStats, sample_count: u64) {
     print_section_header("Failed Sample Statistics", Color::Cyan);
 
     // Use sample_count (per-thread) as the denominator, not stats.total_samples
     // (per-iteration). The error_stats entries are recorded per-thread, so the
     // denominator must also be per-thread for consistent percentages.
-    let formatter = ErrorStatsFormatter::new(&stats.error_stats, sample_count, sample_count);
+    let successful = sample_count.saturating_sub(stats.error_stats.total());
+    let formatter = ErrorStatsFormatter::new(&stats.error_stats, sample_count, successful);
     let mut output = String::new();
     if formatter.write_to(&mut output).is_ok() {
         for line in output.lines() {
@@ -721,9 +835,10 @@ fn print_error_entry(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        percentage_bar, ImpactMetrics, PhaseTimingSummary, SamplingCounts, SamplingStatsSummary,
-        BREAKDOWN_BAR_WIDTH,
+        failed_sample_stats_json, percentage_bar, sampling_stats_summary_json, ImpactMetrics,
+        PhaseTimingSummary, SamplingCounts, SamplingStatsSummary, BREAKDOWN_BAR_WIDTH,
     };
+    use chronon::{SampleErrorKind, UnwinderStats};
 
     fn impact(stop: f64) -> ImpactMetrics {
         ImpactMetrics {
@@ -752,6 +867,48 @@ mod tests {
             successful_count,
             failed_count,
         }
+    }
+
+    #[test]
+    fn failed_sample_stats_json_reports_overview_and_errors() {
+        let stats = UnwinderStats::default();
+        for _ in 0..80 {
+            stats
+                .error_stats
+                .record(SampleErrorKind::FrameChainIncomplete);
+        }
+        for _ in 0..20 {
+            stats
+                .error_stats
+                .record(SampleErrorKind::StackChunkReadFailure);
+        }
+
+        let value = failed_sample_stats_json(&stats, 1000);
+
+        assert_eq!(value["overview"]["total_samples"], 1000);
+        assert_eq!(value["overview"]["total_errors"], 100);
+        assert_eq!(value["overview"]["successful_samples"], 900);
+
+        let errors = value["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 2);
+        // Ordering follows SampleErrorKind::ALL: stack chunk before frame chain.
+        assert_eq!(errors[0]["category"], "Stack Chunks");
+        assert_eq!(errors[0]["count"], 20);
+        assert_eq!(errors[1]["kind"], "Incomplete walk");
+        assert_eq!(errors[1]["count"], 80);
+    }
+
+    #[test]
+    fn sampling_summary_json_emits_raw_stop_time_and_derived_metrics() {
+        // Stop time (8s) exceeds wall time (4s); the JSON reports the raw value.
+        let summary =
+            SamplingStatsSummary::benchmark("Benchmark", 4.0, counts(10, 8, 2), 1.0, impact(8.0));
+        let value = sampling_stats_summary_json(&summary);
+
+        assert_eq!(value["impact"]["target_stop_time_secs"], 8.0);
+        assert_eq!(value["basic_statistics"]["wall_time"], 4.0);
+        assert_eq!(value["performance_metrics"]["success_rate"], 80.0);
+        assert!(value["performance_metrics"]["average_call_time_us"].is_number());
     }
 
     #[test]
@@ -870,7 +1027,8 @@ mod tests {
             summary.estimated_slowdown_display(),
             "N/A (cumulative thread stop time equals wall time)"
         );
-        assert_eq!(summary.target_stopped_pct(), 100.0);
+        // Cumulative stop time (8s) over wall time (5s) reads above 100%.
+        assert_eq!(summary.target_stopped_pct(), 160.0);
     }
 
     #[test]
