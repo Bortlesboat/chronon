@@ -152,13 +152,13 @@ Supported commands:
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--show-stats` | off | Display detailed error statistics after profiling |
-| `--quiet`, `-q` | off | Suppress progress and status output. Warnings, errors, and the final success summary (with output path) are still printed. Wins over `--show-stats`. Propagates to subprocess profilers when `--subprocesses` is set. |
+| `--quiet`, `-q` | off | Suppress progress, status, and summary output. Only warnings and errors are still printed. Wins over `--show-stats`. Propagates to subprocess profilers when `--subprocesses` is set. |
 
 `--show-stats` is where Chronon politely explains why reality disagreed with your assumptions.
 
-Use `--quiet` for scripts and CI: status lines and per-subprocess attach
-chatter disappear, but you still get warnings, errors, and the final
-output path for downstream steps to consume.
+Use `--quiet` for scripts and CI: status lines, per-subprocess attach
+chatter, and the final summary all disappear, leaving only warnings and
+errors. Pass `-o` so you already know the output path.
 
 
 ### Examples

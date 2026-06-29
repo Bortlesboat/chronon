@@ -208,7 +208,7 @@ pub(crate) struct RunArgs {
     )]
     stats_format: StatsFormat,
 
-    /// Suppress progress and status output; keep warnings/errors and the final summary
+    /// Suppress progress, status, and summary output; keep only warnings and errors
     #[arg(short = 'q', long, help_heading = "Advanced")]
     quiet: bool,
 

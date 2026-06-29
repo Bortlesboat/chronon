@@ -1882,7 +1882,7 @@ mod benchmark_command {
     }
 
     #[test]
-    fn test_run_quiet_keeps_only_final_output_summary() {
+    fn test_run_quiet_suppresses_final_output_summary() {
         let (fixture, _stream) = setup_python_with_socket(30);
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
         let output_path = temp_file.path().to_string_lossy().to_string();
@@ -1900,20 +1900,16 @@ mod benchmark_command {
 
         assert_chronon_success(&output, "Run --quiet");
         assert_svg_output(&output_path);
-        assert_stderr_contains(
-            &output,
-            &format!("Wrote profile to {output_path}"),
-            "quiet run should keep the final output summary",
-        );
         assert_stderr_not_contains_any(
             &output,
             &[
+                "Wrote profile to",
                 "Attaching to process",
                 "Profiling",
                 "Collected ",
                 "Writing to ",
             ],
-            "quiet run should suppress status/progress output",
+            "quiet run should suppress status, progress, and summary output",
         );
     }
 
@@ -1937,15 +1933,14 @@ mod benchmark_command {
 
         assert_chronon_success(&output, "Run --quiet --show-stats");
         assert_svg_output(&output_path);
-        assert_stderr_contains(
-            &output,
-            &format!("Wrote profile to {output_path}"),
-            "quiet run should still report the written output",
-        );
         assert_stderr_not_contains_any(
             &output,
-            &["Profiling Statistics", "Unwinder Statistics"],
-            "quiet should suppress stats even when --show-stats is passed",
+            &[
+                "Wrote profile to",
+                "Profiling Statistics",
+                "Unwinder Statistics",
+            ],
+            "quiet should suppress the summary and stats even when --show-stats is passed",
         );
     }
 
@@ -2507,15 +2502,15 @@ mod run_spawn_process {
         assert_profile_elapsed(&output, elapsed, context);
         assert_svg_output(&output_path);
         assert_svg_has_python_frames(&output_path);
-        assert_stderr_contains(
-            &output,
-            &format!("Wrote profile to {output_path}"),
-            "quiet spawn should keep the final output summary",
-        );
         assert_stderr_not_contains_any(
             &output,
-            &["Running:", "Attaching to process", "Profiling"],
-            "quiet spawn should suppress status/progress output",
+            &[
+                "Wrote profile to",
+                "Running:",
+                "Attaching to process",
+                "Profiling",
+            ],
+            "quiet spawn should suppress status, progress, and summary output",
         );
     }
 
@@ -2783,28 +2778,25 @@ profiled_sleep()
         assert_chronon_success(&output, context);
         assert_profile_elapsed(&output, elapsed, context);
         assert_svg_output(&output_path_str);
-        assert_stderr_contains(
-            &output,
-            "Subprocess summary:",
-            "stderr should include a subprocess summary",
-        );
 
         if quiet {
-            assert_stderr_contains(
-                &output,
-                &format!("Wrote profile to {output_path_str}"),
-                "quiet subprocess tracking should keep the final output summary",
-            );
             assert_stderr_not_contains_any(
                 &output,
                 &[
+                    "Wrote profile to",
+                    "Subprocess summary:",
                     "Subprocess tracking enabled",
                     "Tracking subprocess",
                     "Attached subprocess",
                 ],
-                "quiet subprocess tracking should suppress info lines",
+                "quiet subprocess tracking should suppress info and summary lines",
             );
         } else {
+            assert_stderr_contains(
+                &output,
+                "Subprocess summary:",
+                "stderr should include a subprocess summary",
+            );
             assert_stderr_contains(
                 &output,
                 "Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 30s)",
@@ -2891,16 +2883,21 @@ profiled_sleep()
             &format!("Subprocess {wrapper_pid} exited before Chronon could attach (python)"),
             "stderr should soften transient subprocess attach misses",
         );
-        assert_stderr_contains(
-            &output,
-            "Subprocess summary: 1 discovered, 0 attached, 1 exited before attach",
-            "stderr should count exited-before-attach subprocesses in the summary",
-        );
         if extra_run_args.contains(&"--quiet") {
             assert_stderr_not_contains_any(
                 &output,
-                &["Tracking subprocess", "Subprocess tracking enabled"],
-                "quiet subprocess should suppress info lines while keeping warnings",
+                &[
+                    "Tracking subprocess",
+                    "Subprocess tracking enabled",
+                    "Subprocess summary:",
+                ],
+                "quiet subprocess should suppress info and summary lines while keeping warnings",
+            );
+        } else {
+            assert_stderr_contains(
+                &output,
+                "Subprocess summary: 1 discovered, 0 attached, 1 exited before attach",
+                "stderr should count exited-before-attach subprocesses in the summary",
             );
         }
     }
@@ -3099,11 +3096,11 @@ profiled_sleep()
     }
 
     #[test]
-    fn test_run_quiet_subprocesses_keep_only_summaries() {
+    fn test_run_quiet_subprocesses_suppress_info_and_summaries() {
         assert_subprocess_wrapper_exec_chain_with_delay(
             "0.3",
             &["--quiet", "--subprocesses"],
-            "Quiet subprocess tracking should keep summaries but suppress info lines",
+            "Quiet subprocess tracking should suppress info and summary lines",
         );
     }
 

@@ -247,10 +247,7 @@ pub fn internal_subprocess_profiler_active() -> bool {
 pub fn should_render_ui_event(kind: UiEventKind, verbosity: UiVerbosity) -> bool {
     match verbosity {
         UiVerbosity::Normal => true,
-        UiVerbosity::Quiet => matches!(
-            kind,
-            UiEventKind::Warning | UiEventKind::Error | UiEventKind::Summary
-        ),
+        UiVerbosity::Quiet => matches!(kind, UiEventKind::Warning | UiEventKind::Error),
     }
 }
 
@@ -354,9 +351,8 @@ pub fn write_summary_line(args: fmt::Arguments<'_>) {
     write_ui_message(UiEventKind::Summary, true, args);
 }
 
-/// Emit the canonical "wrote a profile" summary. Summary-level so it survives
-/// `--quiet`; suppressed in subprocess profilers whose parent will print its
-/// own merged result.
+/// Emit the canonical "wrote a profile" summary. Suppressed under `--quiet`
+/// and in subprocess profilers whose parent will print its own merged result.
 pub fn write_profile_summary(output: &str, format: super::OutputFormat) {
     if internal_subprocess_profiler_active() {
         return;
