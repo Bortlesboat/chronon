@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::cli::output::{
-    fatal_with, init_ui_verbosity, output_path_check_error_diagnostic, warn_with, CliDiagnostic,
-    UiVerbosity,
+    fatal_with, init_ui_verbosity, nfs_output_warning_diagnostic,
+    output_path_check_error_diagnostic, warn_with, CliDiagnostic, UiVerbosity,
 };
 use crate::cli::{OutputFormat, ProfileMode};
 
@@ -83,6 +83,9 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
         .is_some_and(BundleConfig::is_child_spool)
     {
         check_output_writable(&config.output);
+        if path_is_on_nfs(&config.output) {
+            warn_with(nfs_output_warning_diagnostic(&config.output));
+        }
     }
 
     config::warn_high_overhead_config(config.rate, &config.opts);
@@ -135,4 +138,11 @@ fn check_output_writable(path: &str) {
     {
         fatal_with(output_path_check_error_diagnostic(path, &err));
     }
+}
+
+/// Best-effort NFS detection for the output path. Returns false on any statfs
+/// error: a missing answer must never block profiling.
+fn path_is_on_nfs(path: &str) -> bool {
+    use nix::sys::statfs::{statfs, NFS_SUPER_MAGIC};
+    matches!(statfs(path), Ok(fs) if fs.filesystem_type() == NFS_SUPER_MAGIC)
 }

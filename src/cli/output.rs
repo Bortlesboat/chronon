@@ -586,6 +586,15 @@ pub fn output_path_check_error_diagnostic(path: &str, err: &io::Error) -> CliDia
     )
 }
 
+pub fn nfs_output_warning_diagnostic(path: &str) -> CliDiagnostic {
+    CliDiagnostic::warning(format!("Output path `{path}` is on an NFS filesystem."))
+        .detail(
+            "Chronon streams profile data to disk as it samples, so writing to NFS adds \
+             network latency to every sample and can noticeably slow the run.",
+        )
+        .fix("Point `-o` at local storage (e.g. /tmp) and copy the result afterward.")
+}
+
 pub fn snapshot_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnostic {
     path_write_error_diagnostic(
         Severity::Warning,
