@@ -10,8 +10,8 @@ pub use config::{
     UnwinderConfig, UnwinderStats,
 };
 pub use remote::{
-    ControllerState, Initialized, NativeDisabled, NativeEnabled, NativeState, RemoteUnwinder,
-    Uninitialized,
+    ControllerState, Initialized, NativeCaptureConfigExt, NativeDisabled, NativeEnabled,
+    NativeState, RemoteUnwinder, Uninitialized,
 };
 
 #[cfg(target_os = "linux")]
