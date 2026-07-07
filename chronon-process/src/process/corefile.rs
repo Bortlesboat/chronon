@@ -1,6 +1,8 @@
 //! Core-file memory reader for reconstructing Python process state from Linux
 //! core files.
 
+mod command_line;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
@@ -9,7 +11,7 @@ use std::sync::Arc;
 
 use goblin::elf::dynamic::{DT_DEBUG, DT_NULL};
 use goblin::elf::header::ET_CORE;
-use goblin::elf::note::{NT_FILE, NT_PRSTATUS};
+use goblin::elf::note::{NT_FILE, NT_PRPSINFO, NT_PRSTATUS};
 use goblin::elf::program_header::{ProgramHeader, PT_DYNAMIC, PT_LOAD, PT_PHDR};
 use goblin::elf::Elf;
 #[cfg(target_pointer_width = "32")]
@@ -256,6 +258,60 @@ impl CoreFileProcess {
         &self.shared_libs
     }
 
+    /// Return the command line recorded in this core file, if present.
+    #[must_use]
+    pub fn command_line(&self) -> Option<String> {
+        let prpsinfo = self.find_note_descriptor(NT_PRPSINFO);
+        command_line::from_core_image(&self.segments, &self.mmap, prpsinfo.as_deref())
+    }
+
+    /// Return the command line recorded in a core file without fully opening it.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be opened, mapped, or parsed as an ELF core.
+    pub fn command_line_from_path(core_path: &Path) -> Result<Option<String>> {
+        let file = File::open(core_path).map_err(|e| {
+            Error::OsError(format!(
+                "Cannot open core file '{}': {}",
+                core_path.display(),
+                e
+            ))
+        })?;
+
+        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
+            Error::OsError(format!(
+                "Cannot memory map core file '{}': {}",
+                core_path.display(),
+                e
+            ))
+        })?;
+
+        let elf = Elf::parse(&mmap).map_err(|e| {
+            Error::InvalidData(format!(
+                "Cannot parse core file '{}': {}",
+                core_path.display(),
+                e
+            ))
+        })?;
+
+        if elf.header.e_type != ET_CORE {
+            return Err(Error::InvalidData(format!(
+                "'{}' is not a core file (e_type={}, expected ET_CORE={})",
+                core_path.display(),
+                elf.header.e_type,
+                ET_CORE
+            )));
+        }
+
+        let segments = Self::parse_load_segments(&elf);
+        let prpsinfo = Self::find_note_descriptor_in_elf(&elf, &mmap, NT_PRPSINFO);
+        Ok(command_line::from_core_image(
+            &segments,
+            &mmap,
+            prpsinfo.as_deref(),
+        ))
+    }
+
     /// Open and parse a core file for memory reading.
     ///
     /// # Errors
@@ -401,9 +457,13 @@ impl CoreFileProcess {
         Ok(())
     }
 
-    fn find_note_descriptor(&self, note_type: u32) -> Option<Vec<u8>> {
-        let elf = Elf::parse(&self.mmap).ok()?;
-        let notes = elf.iter_note_headers(&self.mmap)?;
+    fn find_note_descriptor_in_bytes(bytes: &[u8], note_type: u32) -> Option<Vec<u8>> {
+        let elf = Elf::parse(bytes).ok()?;
+        Self::find_note_descriptor_in_elf(&elf, bytes, note_type)
+    }
+
+    fn find_note_descriptor_in_elf(elf: &Elf<'_>, bytes: &[u8], note_type: u32) -> Option<Vec<u8>> {
+        let notes = elf.iter_note_headers(bytes)?;
 
         for note in notes.flatten() {
             if note.n_type == note_type && note.name == "CORE" {
@@ -411,6 +471,10 @@ impl CoreFileProcess {
             }
         }
         None
+    }
+
+    fn find_note_descriptor(&self, note_type: u32) -> Option<Vec<u8>> {
+        Self::find_note_descriptor_in_bytes(&self.mmap, note_type)
     }
 
     fn find_shared_libraries_from_nt_file(&mut self) -> Result<()> {

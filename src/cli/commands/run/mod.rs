@@ -142,7 +142,13 @@ fn check_output_writable(path: &str) {
 
 /// Best-effort NFS detection for the output path. Returns false on any statfs
 /// error: a missing answer must never block profiling.
+#[cfg(target_os = "linux")]
 fn path_is_on_nfs(path: &str) -> bool {
     use nix::sys::statfs::{statfs, NFS_SUPER_MAGIC};
     matches!(statfs(path), Ok(fs) if fs.filesystem_type() == NFS_SUPER_MAGIC)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn path_is_on_nfs(_path: &str) -> bool {
+    false
 }

@@ -266,6 +266,18 @@ impl LinuxProcess {
     }
 }
 
+fn format_nul_separated_cmdline(bytes: &[u8]) -> Option<String> {
+    let end = bytes.iter().rposition(|&b| b != 0)? + 1;
+    let command_line = String::from_utf8_lossy(&bytes[..end]).replace('\0', " ");
+    (!command_line.is_empty()).then_some(command_line)
+}
+
+#[must_use]
+pub fn command_line(pid: i32) -> Option<String> {
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    format_nul_separated_cmdline(&bytes)
+}
+
 impl ProcessMemory for LinuxProcess {
     fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()> {
         let addr = addr.as_usize();
@@ -411,5 +423,15 @@ mod tests {
         let result = process.read_vectored(&mut reads);
 
         assert!(matches!(result, Err(Error::MemoryRead { .. })));
+    }
+
+    #[test]
+    fn test_format_nul_separated_cmdline_joins_args() {
+        assert_eq!(
+            format_nul_separated_cmdline(b"python\0-c\0print(1)\0"),
+            Some("python -c print(1)".to_string())
+        );
+        assert_eq!(format_nul_separated_cmdline(b""), None);
+        assert_eq!(format_nul_separated_cmdline(b"\0\0"), None);
     }
 }

@@ -28,6 +28,8 @@ pub fn dump_runtime_search_diagnostics(pid: i32, secname: &str, substr: &str) {
     };
     let exe = std::fs::read_link(format!("/proc/{pid}/exe"));
     let maps = read("maps");
+    let cmdline = chronon_process::process::linux::command_line(pid)
+        .unwrap_or_else(|| read("cmdline").replace('\0', " ").trim().to_string());
 
     tracing::debug!(
         target: "chronon::runtime::search",
@@ -35,7 +37,7 @@ pub fn dump_runtime_search_diagnostics(pid: i32, secname: &str, substr: &str) {
         executable = %exe.as_ref().map(|p| p.display().to_string())
             .unwrap_or_else(|e| format!("<unreadable: {e}>")),
         comm = %read("comm").trim(),
-        cmdline = %read("cmdline").replace('\0', " ").trim(),
+        cmdline = %cmdline,
         section = secname, filename_hint = substr,
         "diagnostics: process identity",
     );

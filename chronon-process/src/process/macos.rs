@@ -127,6 +127,77 @@ pub fn executable_path(pid: i32) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(cstr.to_bytes())))
 }
 
+fn format_procargs(bytes: &[u8]) -> Option<String> {
+    let argc_size = std::mem::size_of::<libc::c_int>();
+    let argc = libc::c_int::from_ne_bytes(bytes.get(..argc_size)?.try_into().ok()?);
+    let argc = usize::try_from(argc).ok()?;
+    if argc == 0 {
+        return None;
+    }
+
+    let mut cursor = argc_size;
+    let exec_path_end = bytes.get(cursor..)?.iter().position(|&b| b == 0)?;
+    cursor += exec_path_end + 1;
+    while cursor < bytes.len() && bytes[cursor] == 0 {
+        cursor += 1;
+    }
+
+    let mut command_line = String::new();
+    for _ in 0..argc {
+        let Some(tail) = bytes.get(cursor..) else {
+            break;
+        };
+        if tail.is_empty() {
+            break;
+        }
+        let arg_end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        if !command_line.is_empty() {
+            command_line.push(' ');
+        }
+        command_line.push_str(&String::from_utf8_lossy(&tail[..arg_end]));
+        cursor += arg_end.saturating_add(1);
+    }
+
+    (!command_line.is_empty()).then_some(command_line)
+}
+
+/// Resolve the command line for a process ID via `KERN_PROCARGS2`.
+#[must_use]
+pub fn command_line(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+
+    // SAFETY: `sysconf(_SC_ARG_MAX)` has no pointer arguments and only queries
+    // the process-local libc configuration.
+    let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+    if arg_max <= 0 {
+        return None;
+    }
+
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut size = arg_max as libc::size_t;
+    let mut bytes = vec![0; size];
+    // SAFETY: `mib` is a valid KERN_PROCARGS2 query and `bytes` is a writable
+    // buffer whose length is provided through `size`.
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            bytes.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+
+    bytes.truncate(size);
+    format_procargs(&bytes)
+}
+
 /// RAII wrapper for a Mach port send right.
 ///
 /// Deallocates the port via `mach_port_deallocate` on drop.
@@ -434,6 +505,20 @@ mod tests {
             "invalid pid should map to ProcessNotFound, got: {:?}",
             result
         );
+    }
+
+    #[test]
+    fn test_format_procargs_skips_executable_path() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(3 as libc::c_int).to_ne_bytes());
+        bytes.extend_from_slice(b"/usr/bin/python3\0\0\0python3\0-c\0print(1)\0ignored\0");
+
+        assert_eq!(
+            format_procargs(&bytes),
+            Some("python3 -c print(1)".to_string())
+        );
+        assert_eq!(format_procargs(&[]), None);
+        assert_eq!(format_procargs(&(0 as libc::c_int).to_ne_bytes()), None);
     }
 
     #[test]

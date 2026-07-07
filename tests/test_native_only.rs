@@ -18,7 +18,10 @@
 #![cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
 
 #[path = "common/chronon_binary_path.rs"]
-mod common_binary_path;
+mod chronon_binary_path_helper;
+#[cfg(target_os = "linux")]
+#[path = "common/core_file.rs"]
+mod core_file;
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -26,7 +29,9 @@ use std::process::{Child, Command, Output, Stdio};
 
 use tempfile::{NamedTempFile, TempDir};
 
-use common_binary_path::chronon_binary_path;
+use chronon_binary_path_helper::chronon_binary_path;
+#[cfg(target_os = "linux")]
+use core_file::generate_core_file;
 
 fn run_chronon(args: &[&str]) -> Output {
     Command::new(chronon_binary_path())
@@ -462,30 +467,6 @@ fn compile_rust_fixture(dir: &Path, name: &str, source: &str) -> PathBuf {
     );
 
     bin_path
-}
-
-#[cfg(target_os = "linux")]
-fn generate_core_file(pid: i32) -> Option<(TempDir, PathBuf)> {
-    let core_dir = TempDir::new().expect("Failed to create temp dir for core");
-    let core_prefix = core_dir.path().join("core");
-    let core_path = core_dir.path().join(format!("core.{pid}"));
-
-    let result = Command::new("gcore")
-        .args(["-o", core_prefix.to_str().unwrap()])
-        .arg(pid.to_string())
-        .output();
-
-    match result {
-        Ok(output) if output.status.success() => Some((core_dir, core_path)),
-        Ok(output) => {
-            eprintln!("gcore failed: {}", String::from_utf8_lossy(&output.stderr));
-            None
-        }
-        Err(e) => {
-            eprintln!("gcore not available: {e}");
-            None
-        }
-    }
 }
 
 struct NativeFixture {

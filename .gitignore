@@ -52,6 +52,7 @@ flamegraph.svg
 flamegraph.html
 flame*.html
 output.txt
+core.*
 
 # UV lock file
 uv.lock

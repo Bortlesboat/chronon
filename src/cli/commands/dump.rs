@@ -85,7 +85,8 @@ fn dump_native_only_live(
         }
     };
     let source_desc = format!("PID {pid}");
-    run_dump_native_only(out, &mut unwinder, &source_desc, opts, role)
+    let header = DumpHeader::new(source_desc, live_cmdline_for_pid(pid));
+    run_dump_native_only(out, &mut unwinder, &header, opts, role)
 }
 
 #[cfg(not(feature = "native"))]
@@ -130,7 +131,7 @@ fn run_core_native_only_dump(
     core_path: &Path,
     lib_method: chronon::LibDiscoveryMethod,
     config: UnwinderConfig,
-    source_desc: &str,
+    header: &DumpHeader,
     opts: &DumpOptions,
 ) -> io::Result<()> {
     let mut native_config = config;
@@ -138,8 +139,7 @@ fn run_core_native_only_dump(
 
     match try_create_python_aware_core_native_unwinder(core_path, lib_method, native_config) {
         Ok(mut unwinder) => {
-            run_dump_native_only(out, &mut unwinder, source_desc, opts, TargetRole::Primary)
-                .map(|_| ())
+            run_dump_native_only(out, &mut unwinder, header, opts, TargetRole::Primary).map(|_| ())
         }
         Err(err) => {
             if !err.is_not_python() {
@@ -152,8 +152,7 @@ fn run_core_native_only_dump(
             }
 
             let mut unwinder = create_core_native_unwinder(core_path, lib_method, config.native);
-            run_dump_native_only(out, &mut unwinder, source_desc, opts, TargetRole::Primary)
-                .map(|_| ())
+            run_dump_native_only(out, &mut unwinder, header, opts, TargetRole::Primary).map(|_| ())
         }
     }
 }
@@ -402,13 +401,53 @@ fn format_non_python_dump_diagnostic(
         .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely.")
 }
 
-fn print_dump_header(out: &mut impl Write, source_desc: &str) -> io::Result<()> {
+struct DumpHeader {
+    source_desc: String,
+    command_line: Option<String>,
+}
+
+impl DumpHeader {
+    fn new(source_desc: String, command_line: Option<String>) -> Self {
+        Self {
+            source_desc,
+            command_line,
+        }
+    }
+}
+
+fn print_dump_header(out: &mut impl Write, header: &DumpHeader) -> io::Result<()> {
     writeln!(
         out,
         "\n{} Stack dump for {}",
         symbols::BULLET.cyan(),
-        source_desc.yellow().bold()
-    )
+        header.source_desc.yellow().bold()
+    )?;
+    if let Some(cmdline) = header.command_line.as_deref() {
+        writeln!(out, "  {} {}", "Command line:".bright_black(), cmdline)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn live_cmdline_for_pid(pid: i32) -> Option<String> {
+    chronon_process::process::linux::command_line(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn live_cmdline_for_pid(pid: i32) -> Option<String> {
+    chronon_process::process::macos::command_line(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn live_cmdline_for_pid(_pid: i32) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn core_file_cmdline(core_path: &Path) -> Option<String> {
+    chronon::CoreFileProcess::command_line_from_path(core_path)
+        .ok()
+        .flatten()
 }
 
 pub fn run(
@@ -463,18 +502,16 @@ fn dispatch_dump(
                     CoreLibMethod::NtFile => LibDiscoveryMethod::NtFile,
                 };
 
-                let source_desc = format!("core file {}", core_path.display());
+                let header = DumpHeader::new(
+                    format!("core file {}", core_path.display()),
+                    core_file_cmdline(&core_path),
+                );
 
                 if opts.capture.native_only {
                     #[cfg(feature = "native")]
                     {
                         return run_core_native_only_dump(
-                            out,
-                            &core_path,
-                            method,
-                            config,
-                            &source_desc,
-                            opts,
+                            out, &core_path, method, config, &header, opts,
                         );
                     }
 
@@ -497,8 +534,7 @@ fn dispatch_dump(
                                     .fix("Check that the core file and matching binaries are present and readable."),
                                 )
                             });
-                    run_dump(out, &mut unwinder, &source_desc, opts, TargetRole::Primary)
-                        .map(|_| ())
+                    run_dump(out, &mut unwinder, &header, opts, TargetRole::Primary).map(|_| ())
                 } else {
                     let mut unwinder = RemoteUnwinder::from_core_file(&core_path, method)
                         .unwrap_or_else(|e| {
@@ -515,17 +551,15 @@ fn dispatch_dump(
                     let mut unwinder = unwinder
                         .init(ThreadSelection::AllThreads)
                         .unwrap_or_else(|e| {
-                            fatal_with(
-                                CliDiagnostic::error(format!(
-                                    "Chronon opened core file `{}`, but analysis could not be initialized.",
-                                    core_path.display()
-                                ))
-                                .cause(e.to_string())
-                                .fix("Make sure the core file matches the target binaries and Python runtime."),
-                            )
+                            let diagnostic = CliDiagnostic::error(format!(
+                                "Chronon opened core file `{}`, but analysis could not be initialized.",
+                                core_path.display()
+                            ))
+                            .cause(e.to_string())
+                            .fix("Make sure the core file matches the target binaries and Python runtime.");
+                            fatal_with(diagnostic)
                         });
-                    run_dump(out, &mut unwinder, &source_desc, opts, TargetRole::Primary)
-                        .map(|_| ())
+                    run_dump(out, &mut unwinder, &header, opts, TargetRole::Primary).map(|_| ())
                 }
             }
 
@@ -718,7 +752,8 @@ fn dump_live_pid(
         }
     };
     let source_desc = format!("PID {p}");
-    run_dump(out, &mut unwinder, &source_desc, opts, role)
+    let header = DumpHeader::new(source_desc, live_cmdline_for_pid(p));
+    run_dump(out, &mut unwinder, &header, opts, role)
 }
 
 /// Dump every transitive descendant of `root`, one stack dump per process.
@@ -788,7 +823,7 @@ fn dump_descendants(
 fn run_dump<U: InitUnwinder>(
     out: &mut impl Write,
     unwinder: &mut U,
-    source_desc: &str,
+    header: &DumpHeader,
     opts: &DumpOptions,
     role: TargetRole,
 ) -> io::Result<LiveDumpOutcome> {
@@ -796,7 +831,7 @@ fn run_dump<U: InitUnwinder>(
     let python_version = if v.major > 0 {
         tracing::debug!(
             target: "chronon::dump",
-            source = source_desc,
+            source = header.source_desc,
             python_version = %v,
             "unwinder initialized"
         );
@@ -831,20 +866,21 @@ fn run_dump<U: InitUnwinder>(
         });
     tracing::debug!(
         target: "chronon::dump",
-        source = source_desc,
+        source = header.source_desc,
         interpreters = result.len(),
         threads = thread_count,
         frames = frame_count,
         attempts,
         "stack trace collected"
     );
+    let pid = unwinder.pid();
     print_results(
         out,
         &result,
-        source_desc,
+        header,
         opts,
         python_version,
-        primary_thread_id_for_pid(unwinder.pid()),
+        primary_thread_id_for_pid(pid),
     )?;
     // Flush the frames before the instability warning (stderr) so the warning
     // follows the dump it describes on a merged stream, not precedes it.
@@ -857,7 +893,7 @@ fn run_dump<U: InitUnwinder>(
 fn run_dump_native_only<U: InitUnwinder>(
     out: &mut impl Write,
     unwinder: &mut U,
-    source_desc: &str,
+    header: &DumpHeader,
     opts: &DumpOptions,
     role: TargetRole,
 ) -> io::Result<LiveDumpOutcome> {
@@ -883,17 +919,18 @@ fn run_dump_native_only<U: InitUnwinder>(
     let frame_count: usize = rendered_threads.iter().map(|t| t.frames.len()).sum();
     tracing::debug!(
         target: "chronon::dump",
-        source = source_desc,
+        source = header.source_desc,
         threads = rendered_threads.len(),
         frames = frame_count,
         attempts,
         "native stack trace collected"
     );
+    let pid = unwinder.pid();
     print_native_only_results(
         out,
         &rendered_threads,
-        source_desc,
-        primary_thread_id_for_pid(unwinder.pid()),
+        header,
+        primary_thread_id_for_pid(pid),
     )?;
     // Flush the frames before the instability warning (stderr) so the warning
     // follows the dump it describes on a merged stream, not precedes it.
@@ -944,12 +981,12 @@ fn render_native_only_stack(
 fn print_results(
     out: &mut impl Write,
     result: &[chronon::InterpreterResult],
-    source_desc: &str,
+    header: &DumpHeader,
     opts: &DumpOptions,
     python_version: Option<PythonVersion>,
     primary_thread_id: Option<NativeThreadId>,
 ) -> io::Result<()> {
-    print_dump_header(out, source_desc)?;
+    print_dump_header(out, header)?;
 
     let filters = display_filters(opts);
     let mut source_provider = SourceProvider::new();
@@ -1048,10 +1085,10 @@ fn print_results(
 fn print_native_only_results(
     out: &mut impl Write,
     threads: &[RenderedThread],
-    source_desc: &str,
+    header: &DumpHeader,
     primary_thread_id: Option<NativeThreadId>,
 ) -> io::Result<()> {
-    print_dump_header(out, source_desc)?;
+    print_dump_header(out, header)?;
 
     let mut threads: Vec<&RenderedThread> = threads.iter().collect();
     threads.sort_by_key(|t| dump_thread_sort_key(t.status, t.thread_id, primary_thread_id));
@@ -1140,6 +1177,21 @@ mod tests {
         };
 
         assert!(should_filter_runtime(&opts));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn dump_header_includes_cmdline_when_available() {
+        let mut out = Vec::new();
+        let pid = std::process::id() as i32;
+        let header = super::DumpHeader::new(format!("PID {pid}"), super::live_cmdline_for_pid(pid));
+
+        super::print_dump_header(&mut out, &header).unwrap();
+
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Stack dump for"));
+        assert!(rendered.contains(&header.source_desc));
+        assert!(rendered.contains("Command line:"));
     }
 
     #[test]

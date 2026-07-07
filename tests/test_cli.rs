@@ -11,6 +11,9 @@
 //! ```
 
 mod common;
+#[cfg(target_os = "linux")]
+#[path = "common/core_file.rs"]
+mod core_file;
 
 use chronon::python::stack::ThreadStatus;
 use chronon::types::{FrameInfo, FrameList, LocationInfo};
@@ -29,6 +32,8 @@ use common::{
     accept_with_timeout, chronon_binary_path, create_server_socket_ephemeral,
     setup_python_with_socket, wait_for_signal, PythonFixture,
 };
+#[cfg(target_os = "linux")]
+use core_file::generate_core_file;
 
 const STRESS_RESILIENT_STARTUP_ARGS: &[&str] = &["--startup-timeout", "10s"];
 
@@ -1097,6 +1102,27 @@ mod dump_command {
         })
     }
 
+    fn combined_output(output: &Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    fn assert_dump_header_reports_test_script_cmdline(output: &Output, context: &str) {
+        let combined = combined_output(output);
+        let preview: String = combined.chars().take(2000).collect();
+        assert!(
+            combined.contains("Command line:"),
+            "{context} should include the command line.\nGot: {preview}"
+        );
+        assert!(
+            combined.contains("test_script.py"),
+            "{context} command line should name the spawned script.\nGot: {preview}"
+        );
+    }
+
     #[test]
     fn test_dump_basic_stack_trace() {
         // GIVEN
@@ -1142,6 +1168,33 @@ outer_function()
                 &combined[..combined.len().min(1000)]
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_dump_header_reports_live_cmdline() {
+        let (fixture, _stream) = setup_python_with_socket(30);
+
+        let output = run_chronon(&["dump", "-p", &fixture.pid().to_string()]);
+
+        assert_chronon_success(&output, "Dump command");
+        assert_dump_header_reports_test_script_cmdline(&output, "Dump header");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_dump_core_header_reports_core_cmdline() {
+        let (fixture, _stream) = setup_python_with_socket(30);
+
+        let Some((_core_dir, core_path)) = generate_core_file(fixture.pid()) else {
+            eprintln!("Skipping test_dump_core_header_reports_core_cmdline: gcore not available");
+            return;
+        };
+
+        let output = run_chronon(&["dump", "--core", core_path.to_str().unwrap()]);
+
+        assert_chronon_success(&output, "Dump core command");
+        assert_dump_header_reports_test_script_cmdline(&output, "Core dump header");
     }
 
     #[test]
