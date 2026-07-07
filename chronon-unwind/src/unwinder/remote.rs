@@ -5,7 +5,7 @@ use crate::{Process, ProcessMemory};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
 use chronon_python_engine::objects::remote::{RemoteThreadState, RemoteThreadStateReadSpec};
-use chronon_python_engine::offsets::PyDebugOffsets;
+use chronon_python_engine::offsets::{CookieVariant, PyDebugOffsets};
 use chronon_python_engine::ProfilingMode;
 use chronon_python_engine::PythonRuntime;
 use chronon_python_engine::{InterpreterStateAddr, ThreadStateAddr};
@@ -356,20 +356,10 @@ impl UnwinderBuilder {
     }
 }
 
-/// Where the `b"xdebugpy"` cookie was found inside `_PyRuntime`. Drives the
-/// "no interpreter state" diagnostics: the patched 3.12 fork has a known
-/// fixed prefix layout (`PyRuntimePrefix312`) before the cookie, so we can
-/// surface its init flags in the error message. The standard 3.13+ layout
-/// puts `_Py_DebugOffsets` at offset 0, so no such prefix is available.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CookieVariant {
-    Standard,
-    Patched312Fork,
-}
-
-/// Try to discover debug offsets from a process.
-/// First tries offset 0 (standard 3.13+), then offset 72 (patched 3.12 fork).
-/// Validates that buffer sizes are sufficient after parsing.
+/// Discover debug offsets from a process and validate they fit our buffers.
+///
+/// The read/parse is shared with the runtime search via `probe_debug_offsets`;
+/// here we additionally run `validate_buffer_sizes` (an unwinder-only concern).
 fn discover_debug_offsets<P: crate::ProcessMemory>(
     process: &P,
     runtime_start_address: RemoteAddress,
@@ -378,76 +368,25 @@ fn discover_debug_offsets<P: crate::ProcessMemory>(
     CookieVariant,
 )> {
     use chronon_python_engine::offsets::{
-        v312::PyDebugOffsets312, validate_buffer_sizes, PyDebugOffsetsHeader,
-        PY312_DEBUG_OFFSETS_OFFSET,
+        probe_debug_offsets, validate_buffer_sizes, DebugOffsetsError,
     };
 
-    // Try standard location (offset 0)
-    let header_size = std::mem::size_of::<PyDebugOffsetsHeader>();
-    let header_data = process
-        .read_memory(runtime_start_address, header_size)
-        .with_context(|| {
-            format!(
-                "while reading the Python debug-offset header from PyRuntime at 0x{:x}",
-                runtime_start_address.as_usize()
-            )
-        })?;
-    let header: &PyDebugOffsetsHeader = bytemuck::from_bytes(&header_data);
-
-    if header.validate_cookie() {
-        // Standard Python 3.13+
-        let major = header.major_version();
-        let minor = header.minor_version();
-        let full_size =
-            chronon_python_engine::offsets::debug_offsets_size_for_version(major, minor)
-                .ok_or_else(|| {
-                    Error::NotPython(format!(
-                        "Unsupported CPython {major}.{minor} debug-offset layout"
-                    ))
-                })?;
-        let data = process
-            .read_memory(runtime_start_address, full_size)
-            .with_context(|| {
-                format!(
-                    "while reading the full CPython {major}.{minor} debug-offset table from PyRuntime at 0x{:x}",
-                    runtime_start_address.as_usize()
-                )
-            })?;
-        let offsets =
-            chronon_python_engine::offsets::parse_debug_offsets(&data).ok_or_else(|| {
-                Error::NotPython(format!(
-                    "Failed to parse debug offsets for Python {major}.{minor}"
-                ))
-            })?;
-
-        // Validate buffer sizes fit the actual Python object sizes
-        validate_buffer_sizes(&offsets).map_err(|e| Error::InvalidData(e.to_string()))?;
-
-        return Ok((offsets, CookieVariant::Standard));
-    }
-
-    // Try patched 3.12 fork (debug_offsets at offset 72)
-    let adjusted_address = runtime_start_address + PY312_DEBUG_OFFSETS_OFFSET;
-    let data = process
-        .read_memory(adjusted_address, std::mem::size_of::<PyDebugOffsets312>())
-        .with_context(|| {
-            format!(
-                "while checking for Chronon's patched CPython 3.12 debug-offset table at 0x{:x}",
-                adjusted_address.as_usize()
-            )
-        })?;
-
-    let offsets =
-        chronon_python_engine::offsets::parse_debug_offsets_312(&data).ok_or_else(|| {
-            Error::NotPython(
+    let (offsets, cookie_variant) =
+        probe_debug_offsets(process, runtime_start_address).map_err(|e| match e {
+            DebugOffsetsError::Read(err) => err,
+            DebugOffsetsError::UnsupportedVersion { major, minor } => Error::NotPython(format!(
+                "Unsupported CPython {major}.{minor} debug-offset layout"
+            )),
+            DebugOffsetsError::Unparseable { major, minor } => Error::NotPython(format!(
+                "Failed to parse debug offsets for Python {major}.{minor}"
+            )),
+            DebugOffsetsError::NoCookie => Error::NotPython(
                 "Invalid debug offsets cookie - target may not be a Python process".to_string(),
-            )
+            ),
         })?;
 
-    // Validate buffer sizes fit the actual Python object sizes
     validate_buffer_sizes(&offsets).map_err(|e| Error::InvalidData(e.to_string()))?;
-
-    Ok((offsets, CookieVariant::Patched312Fork))
+    Ok((offsets, cookie_variant))
 }
 
 /// Build an enriched `RuntimeError` for the "we found `_PyRuntime` and a valid

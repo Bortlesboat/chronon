@@ -388,6 +388,10 @@ fn map_proc_maps_read_error(pid: i32, maps_file_path: &str, err: std::io::Error)
 
 #[cfg(target_os = "linux")]
 fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
+    use crate::offsets::{probe_debug_offsets, DebugOffsetsError};
+    use chronon_process::ProcessMemory;
+    use chronon_process::RemoteAddress;
+
     let maps_file_path = format!("/proc/{pid}/maps");
     let maps_content = std::fs::read_to_string(&maps_file_path)
         .map_err(|e| map_proc_maps_read_error(pid, &maps_file_path, e))?;
@@ -414,7 +418,12 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
 
     let mut total_entries = 0usize;
     let mut candidates_examined = 0usize;
-    let mut cookie_mismatches = 0usize;
+    let mut unusable_candidates = 0usize;
+    let mut uninitialized_candidates = 0usize;
+    // A cookie-valid candidate whose CPython version we don't support. Returned
+    // only if no live runtime is found, so the attach reports the real version
+    // instead of a generic "not Python".
+    let mut unsupported_fallback: Option<usize> = None;
 
     for entry in parse_proc_maps(&maps_content) {
         total_entries += 1;
@@ -451,37 +460,79 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
             },
         };
 
-        if !validate_pyruntime_cookie(&process, candidate)? {
-            cookie_mismatches += 1;
-            // debug, not trace: in release builds (`tracing/release_max_level_debug`)
-            // this is the only signal that says *which* libpython mapping chronon
-            // skipped. Without it, an "no PyRuntime found" failure with N
-            // candidates is unfalsifiable from logs.
-            tracing::debug!(
-                target: "chronon::runtime::search",
-                pid, section = secname,
-                runtime_addr = %format!("0x{candidate:x}"),
-                offset = %format!("0x{:x}", entry.offset),
-                path = %entry.path,
-                "candidate did not contain the PyRuntime cookie; continuing scan"
-            );
-            continue;
-        }
+        let addr = RemoteAddress::new(candidate);
+        let offsets = match probe_debug_offsets(&process, addr) {
+            Ok((offsets, _variant)) => offsets,
+            // Cookie present but a version we can't lay out: remember it so the
+            // final error can name the real version instead of "not Python".
+            Err(DebugOffsetsError::UnsupportedVersion { .. }) => {
+                unsupported_fallback.get_or_insert(candidate);
+                continue;
+            }
+            // Process-wide denial must stop the scan; everything else (no cookie,
+            // torn/unparseable table, a torn read) is just a candidate to skip.
+            Err(DebugOffsetsError::Read(err)) if err.is_permission_denied() => return Err(err),
+            Err(e) => {
+                unusable_candidates += 1;
+                tracing::debug!(
+                    target: "chronon::runtime::search",
+                    pid, section = secname,
+                    runtime_addr = %format!("0x{candidate:x}"),
+                    path = %entry.path,
+                    "candidate has no usable PyRuntime ({e:?}); continuing scan"
+                );
+                continue;
+            }
+        };
 
-        // debug, not trace: same reasoning. Names the mapping chronon committed to.
-        tracing::debug!(
-            target: "chronon::runtime::search",
-            pid,
-            section = secname,
-            runtime_addr = %format!("0x{candidate:x}"),
-            path = entry.path,
-            "found runtime section in mapped image"
-        );
-        return Ok(candidate);
+        // Only the copy `Py_Initialize` ran for has a non-null `interpreters_head`.
+        match process.read_ptr(addr + offsets.runtime_state.interpreters_head as usize) {
+            Ok(head) if !head.is_null() => {
+                tracing::debug!(
+                    target: "chronon::runtime::search",
+                    pid, section = secname,
+                    runtime_addr = %format!("0x{candidate:x}"),
+                    path = entry.path,
+                    "found live runtime section in mapped image"
+                );
+                return Ok(candidate);
+            }
+            Ok(_) => {
+                uninitialized_candidates += 1;
+                tracing::debug!(
+                    target: "chronon::runtime::search",
+                    pid, section = secname,
+                    runtime_addr = %format!("0x{candidate:x}"),
+                    path = %entry.path,
+                    "candidate cookie matched but has no live interpreter \
+                     (uninitialised duplicate); continuing scan"
+                );
+                continue;
+            }
+            Err(err) if err.is_permission_denied() => return Err(err),
+            Err(e) => {
+                unusable_candidates += 1;
+                tracing::debug!(
+                    target: "chronon::runtime::search",
+                    pid, section = secname,
+                    runtime_addr = %format!("0x{candidate:x}"),
+                    path = %entry.path,
+                    "candidate `interpreters_head` unreadable ({e:?}); continuing scan"
+                );
+                continue;
+            }
+        }
+    }
+
+    // No live runtime. Prefer surfacing a real "unsupported version" over a
+    // generic "not Python": return the cookie-valid candidate so the attach
+    // path reports the precise version.
+    if let Some(addr) = unsupported_fallback {
+        return Ok(addr);
     }
 
     Err(Error::NotPython(format!(
-        "Failed to find {secname} section in process {pid} (scanned {total_entries} maps entries, {candidates_examined} matched filename hint '{substr}', {cookie_mismatches} rejected by cookie check)"
+        "Failed to find {secname} section in process {pid} (scanned {total_entries} maps entries, {candidates_examined} matched filename hint '{substr}', {unusable_candidates} had no usable PyRuntime, {uninitialized_candidates} had a valid cookie but no live interpreter)"
     )))
 }
 
@@ -491,31 +542,6 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
 fn elf_section_load_offset(secname: &str, elf_file: &Path) -> Result<Option<usize>> {
     let mmap = map_file_readonly(elf_file, "ELF file")?;
     find_section_in_elf(&mmap, secname, elf_file)
-}
-
-/// Probe a candidate `_PyRuntime` address for the `b"xdebugpy"` cookie that
-/// CPython writes during runtime initialisation. The patched 3.12 fork puts
-/// the cookie at `PY312_DEBUG_OFFSETS_OFFSET` instead of offset 0, so we
-/// accept a match at either location. A non-permission read failure
-/// (candidate not mapped) counts as a mismatch: exactly the
-/// duplicate-mapping case we want to skip past. Permission errors, on the
-/// other hand, are process-wide (ptrace_scope, YAMA, seccomp) and must
-/// surface so the caller can stop scanning.
-#[cfg(target_os = "linux")]
-fn validate_pyruntime_cookie<P: chronon_process::ProcessMemory>(
-    process: &P,
-    addr: usize,
-) -> Result<bool> {
-    use crate::offsets::{PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE};
-    use chronon_process::RemoteAddress;
-
-    let cookie_at = |off: usize| match process.read_value::<[u8; 8]>(RemoteAddress::new(addr + off))
-    {
-        Ok(bytes) => Ok(bytes == *PY_DEBUG_COOKIE),
-        Err(err) if err.is_permission_denied() => Err(err),
-        Err(_) => Ok(false),
-    };
-    Ok(cookie_at(0)? || cookie_at(PY312_DEBUG_OFFSETS_OFFSET)?)
 }
 
 /// Recover `_PyRuntime` by scanning a writable mapping for the `b"xdebugpy"`
@@ -1470,109 +1496,6 @@ fffff0103000-fffff0124000 rw-p 00000000 00:00 0                          [stack]
             runtime_addr >= base_addr && runtime_addr < mapping_end,
             "Runtime addr should be within executable mapping"
         );
-    }
-
-    #[test]
-    fn test_validate_pyruntime_cookie_at_offset_zero() {
-        // Standard CPython 3.13+ layout: cookie sits at the start of
-        // `_PyRuntime`.
-        use crate::offsets::PY_DEBUG_COOKIE;
-        use chronon_process::MockProcess;
-
-        let mock = MockProcess::new(1);
-        let runtime_addr: usize = 0x7000_0000_0000;
-        mock.set_memory(runtime_addr, PY_DEBUG_COOKIE);
-
-        assert!(validate_pyruntime_cookie(&mock, runtime_addr).unwrap());
-    }
-
-    #[test]
-    fn test_validate_pyruntime_cookie_at_312_offset() {
-        // Patched 3.12 fork: cookie sits at `PY312_DEBUG_OFFSETS_OFFSET` bytes
-        // into `_PyRuntime`, not at the start.
-        use crate::offsets::{PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE};
-        use chronon_process::MockProcess;
-
-        let mock = MockProcess::new(1);
-        let runtime_addr: usize = 0x7000_0000_0000;
-        mock.set_memory(runtime_addr + PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE);
-
-        assert!(validate_pyruntime_cookie(&mock, runtime_addr).unwrap());
-    }
-
-    #[test]
-    fn test_validate_pyruntime_cookie_rejects_unmapped() {
-        // Bogus address: read fails. The helper must report a mismatch
-        // rather than panicking or accidentally succeeding; this is the
-        // failure mode that lets the search loop skip past unhealthy
-        // candidates from `ctypes` dlopen or rogue file mmaps.
-        use chronon_process::MockProcess;
-        let mock = MockProcess::new(1);
-        assert!(!validate_pyruntime_cookie(&mock, 0xdead_beef).unwrap());
-    }
-
-    #[test]
-    fn test_validate_pyruntime_cookie_rejects_wrong_bytes() {
-        // Address is mapped but contains something else (e.g., we landed in
-        // a duplicate libpython mapping where `_PyRuntime` was never
-        // initialised, so the cookie was never written).
-        use crate::offsets::PY312_DEBUG_OFFSETS_OFFSET;
-        use chronon_process::MockProcess;
-
-        let mock = MockProcess::new(1);
-        let runtime_addr: usize = 0x7000_0000_0000;
-        mock.set_memory(runtime_addr, b"NOTAPYRT");
-        mock.set_memory(runtime_addr + PY312_DEBUG_OFFSETS_OFFSET, b"alsobad!");
-
-        assert!(!validate_pyruntime_cookie(&mock, runtime_addr).unwrap());
-    }
-
-    #[test]
-    fn test_validate_pyruntime_cookie_propagates_permission_denied() {
-        // EPERM/EACCES is process-wide (ptrace_scope, YAMA, seccomp) — the
-        // helper must surface it, not pretend it's a cookie mismatch. That
-        // misclassification is what turned permission errors into a
-        // confusing "not Python" message.
-        use chronon_process::{ProcessMemory, RemoteAddress};
-
-        struct DeniedProcess;
-        impl ProcessMemory for DeniedProcess {
-            fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()> {
-                Err(Error::memory_read(
-                    addr.as_usize(),
-                    buf.len(),
-                    std::io::Error::from_raw_os_error(libc::EPERM),
-                ))
-            }
-            fn write(&self, _: RemoteAddress, _: &[u8]) -> Result<()> {
-                unreachable!("validate_pyruntime_cookie does not write")
-            }
-            fn pid(&self) -> i32 {
-                1
-            }
-        }
-
-        let err = validate_pyruntime_cookie(&DeniedProcess, 0x7000_0000_0000).unwrap_err();
-        assert!(err.is_permission_denied(), "got {err:?}");
-    }
-
-    #[test]
-    fn test_validate_pyruntime_cookie_accepts_either_offset() {
-        // Defensive: a candidate may have garbage at offset 0 but a valid
-        // cookie at the 3.12 offset, or vice versa. Either is enough.
-        use crate::offsets::{PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE};
-        use chronon_process::MockProcess;
-
-        let mock = MockProcess::new(1);
-        let addr_a: usize = 0x1000_0000;
-        mock.set_memory(addr_a, PY_DEBUG_COOKIE);
-        mock.set_memory(addr_a + PY312_DEBUG_OFFSETS_OFFSET, b"junkjunk");
-        assert!(validate_pyruntime_cookie(&mock, addr_a).unwrap());
-
-        let addr_b: usize = 0x2000_0000;
-        mock.set_memory(addr_b, b"junkjunk");
-        mock.set_memory(addr_b + PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE);
-        assert!(validate_pyruntime_cookie(&mock, addr_b).unwrap());
     }
 
     /// Pack a `PY_VERSION_HEX` with just major/minor. Mirrors the decoders in

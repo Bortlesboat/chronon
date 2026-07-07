@@ -1167,3 +1167,72 @@ time.sleep(10)
         assert_mixed_native_only_thread(&fixture, &native_only_thread_frames);
     }
 }
+
+/// Regression tests for `_PyRuntime` selection with duplicate loaded images.
+mod runtime_selection {
+    use super::*;
+
+    /// Python that `dlopen`s a *copy* of libpython, creating a second,
+    /// uninitialised `_PyRuntime` whose `xdebugpy` cookie matches the real one
+    /// (CPython gh-144563), then spins. It reports one line: `ready` once both
+    /// are mapped, or `no-shared-libpython` when the interpreter has no shared
+    /// libpython to copy.
+    fn duplicate_libpython_script(port: u16) -> String {
+        format!(
+            r#"
+import os, socket, sysconfig
+soname = sysconfig.get_config_var("INSTSONAME")
+libdir = sysconfig.get_config_var("LIBDIR")
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(("localhost", {port}))
+src = os.path.join(libdir, soname) if soname and libdir else None
+if src is None or not os.path.exists(src):
+    sock.sendall(b"no-shared-libpython\n")
+else:
+    import ctypes, shutil, tempfile, time
+    with tempfile.TemporaryDirectory() as tmpdir:
+        dup = os.path.join(tmpdir, soname)
+        shutil.copy2(src, dup)
+        ctypes.CDLL(dup)
+        sock.sendall(b"ready\n")
+        while True:
+            time.sleep(0.05)
+"#
+        )
+    }
+
+    #[test]
+    fn attaches_past_duplicate_uninitialised_pyruntime() {
+        use std::io::Read;
+        use std::time::Duration;
+
+        // GIVEN a process with a real runtime plus an uninitialised duplicate.
+        let (listener, port) = create_server_socket_ephemeral();
+        let fixture = PythonFixture::spawn_script(&duplicate_libpython_script(port));
+        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set read timeout");
+
+        // The fixture sends exactly one line: `ready` or `no-shared-libpython`.
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).expect("read fixture signal");
+        let signal = String::from_utf8_lossy(&buf[..n]);
+        if signal.trim() == "no-shared-libpython" {
+            eprintln!("skipping: no shared libpython to copy for the dlopen repro");
+            return;
+        }
+        assert_eq!(signal.trim(), "ready", "unexpected fixture signal");
+
+        // WHEN / THEN attach must pick the live runtime, not the duplicate.
+        let mut sampler = retry_with_backoff(MAX_TRIES, || {
+            Sampler::attach(fixture.pid()).map_err(|e| e.to_string())
+        })
+        .expect("attach should skip the uninitialised duplicate and find the live runtime");
+
+        let trace = sampler
+            .sample()
+            .expect("sampling the live runtime should succeed");
+        assert!(!trace.is_empty(), "expected at least one thread");
+    }
+}

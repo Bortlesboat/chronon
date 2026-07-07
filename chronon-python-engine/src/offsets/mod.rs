@@ -184,6 +184,94 @@ pub fn validate_buffer_sizes(offsets: &PyDebugOffsets) -> Result<(), BufferSizeE
     Ok(())
 }
 
+/// Where the `b"xdebugpy"` cookie (and the debug-offset table) was found inside
+/// `_PyRuntime`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieVariant {
+    Standard,
+    Patched312Fork,
+}
+
+/// Why [`probe_debug_offsets`] could not produce a debug-offset table.
+#[derive(Debug)]
+pub enum DebugOffsetsError {
+    /// No valid `xdebugpy` cookie at either layout: not a runtime candidate.
+    NoCookie,
+
+    /// Cookie present, but this CPython version's layout is unsupported. Lets a
+    /// caller report a precise "found Python, unsupported layout".
+    UnsupportedVersion { major: u32, minor: u32 },
+
+    /// Cookie present and version supported, but the table bytes didn't parse
+    /// (torn/corrupt image).
+    Unparseable { major: u32, minor: u32 },
+
+    /// A memory read failed (permission, evicted/torn mapping). Carries the
+    /// underlying error and its `.with_context` cause chain.
+    Read(chronon_process::Error),
+}
+
+/// Read and parse the CPython debug-offset table at a candidate `_PyRuntime`
+/// address.
+pub fn probe_debug_offsets<P: chronon_process::ProcessMemory>(
+    process: &P,
+    runtime_start_address: chronon_process::RemoteAddress,
+) -> std::result::Result<(PyDebugOffsets, CookieVariant), DebugOffsetsError> {
+    use chronon_process::ErrorContext;
+
+    // Standard 3.13+ layout: `_Py_DebugOffsets` (cookie + version) sits at
+    // offset 0, so one header read both proves the cookie and gives the version.
+    let header_size = std::mem::size_of::<PyDebugOffsetsHeader>();
+    let header_data = process
+        .read_memory(runtime_start_address, header_size)
+        .with_context(|| {
+            format!(
+                "while reading the Python debug-offset header from PyRuntime at 0x{:x}",
+                runtime_start_address.as_usize()
+            )
+        })
+        .map_err(DebugOffsetsError::Read)?;
+    let header: &PyDebugOffsetsHeader = bytemuck::from_bytes(&header_data);
+
+    if header.validate_cookie() {
+        let major = header.major_version();
+        let minor = header.minor_version();
+        let Some(full_size) = debug_offsets_size_for_version(major, minor) else {
+            return Err(DebugOffsetsError::UnsupportedVersion { major, minor });
+        };
+        let data = process
+            .read_memory(runtime_start_address, full_size)
+            .with_context(|| {
+                format!(
+                    "while reading the full CPython {major}.{minor} debug-offset table from PyRuntime at 0x{:x}",
+                    runtime_start_address.as_usize()
+                )
+            })
+            .map_err(DebugOffsetsError::Read)?;
+        let offsets =
+            parse_debug_offsets(&data).ok_or(DebugOffsetsError::Unparseable { major, minor })?;
+        return Ok((offsets, CookieVariant::Standard));
+    }
+
+    // Patched 3.12 fork: cookie + debug-offset table live at
+    // `PY312_DEBUG_OFFSETS_OFFSET` into `_PyRuntime`.
+    let adjusted_address = runtime_start_address + PY312_DEBUG_OFFSETS_OFFSET;
+    let data = process
+        .read_memory(
+            adjusted_address,
+            std::mem::size_of::<v312::PyDebugOffsets312>(),
+        )
+        .with_context(|| {
+            format!(
+                "while checking for Chronon's patched CPython 3.12 debug-offset table at 0x{:x}",
+                adjusted_address.as_usize()
+            )
+        })
+        .map_err(DebugOffsetsError::Read)?;
+    let offsets = parse_debug_offsets_312(&data).ok_or(DebugOffsetsError::NoCookie)?;
+    Ok((offsets, CookieVariant::Patched312Fork))
+}
+
 /// Error returned when a Python object size exceeds our buffer size.
 #[derive(Debug, Clone)]
 pub struct BufferSizeError {
@@ -388,5 +476,230 @@ mod tests {
         assert_eq!(parsed.tuple_object.size, raw.tuple_object.size);
         assert_eq!(parsed.gc.size, raw.gc.size);
         assert_ne!(parsed.gc.size, raw.unicode_object.compactunicodeobject_size);
+    }
+
+    /// Pack a `PY_VERSION_HEX` with just major/minor (bits 24..32 / 16..24).
+    #[cfg(target_os = "linux")]
+    fn py_version_hex(major: u32, minor: u32) -> u64 {
+        (u64::from(major) << 24) | (u64::from(minor) << 16)
+    }
+
+    /// Lay out a valid standard 3.13 debug-offset table at `base`, with
+    /// `interpreters_head` pointing to `head_value`.
+    #[cfg(target_os = "linux")]
+    fn setup_std_runtime(
+        mock: &chronon_process::MockProcess,
+        base: usize,
+        interpreters_head_off: u64,
+        head_value: usize,
+    ) {
+        use bytemuck::Zeroable;
+
+        let mut offsets = v313::PyDebugOffsets313::zeroed();
+        offsets.cookie = *PY_DEBUG_COOKIE;
+        offsets.version = py_version_hex(3, 13);
+        offsets.runtime_state.interpreters_head = interpreters_head_off;
+        mock.set_memory(base, bytemuck::bytes_of(&offsets));
+        mock.set_memory(
+            base + interpreters_head_off as usize,
+            &head_value.to_ne_bytes(),
+        );
+    }
+
+    /// Lay out a valid patched-3.12-fork table at `base + PY312_DEBUG_OFFSETS_OFFSET`.
+    #[cfg(target_os = "linux")]
+    fn setup_patched_312_runtime(
+        mock: &chronon_process::MockProcess,
+        base: usize,
+        interpreters_head_off: u64,
+        head_value: usize,
+    ) {
+        use bytemuck::Zeroable;
+
+        // Real patched-3.12 processes map `_PyRuntime` from offset 0 (the
+        // `PyRuntimePrefix312`), just without the cookie there — so the standard
+        // probe reads it, finds no cookie, and falls through to the 3.12 table.
+        let prefix = vec![0u8; PY312_DEBUG_OFFSETS_OFFSET];
+        mock.set_memory(base, &prefix);
+
+        let mut offsets = v312::PyDebugOffsets312::zeroed();
+        offsets.cookie[..PY_DEBUG_COOKIE.len()].copy_from_slice(PY_DEBUG_COOKIE);
+        offsets.version = py_version_hex(3, 12);
+        offsets.runtime_state.interpreters_head = interpreters_head_off;
+        mock.set_memory(
+            base + PY312_DEBUG_OFFSETS_OFFSET,
+            bytemuck::bytes_of(&offsets),
+        );
+        mock.set_memory(
+            base + interpreters_head_off as usize,
+            &head_value.to_ne_bytes(),
+        );
+    }
+
+    /// Probe `base`, then follow `interpreters_head` — the liveness check the
+    /// search loop applies to a parsed candidate.
+    #[cfg(target_os = "linux")]
+    fn probed_interpreters_head(mock: &chronon_process::MockProcess, base: usize) -> u64 {
+        use chronon_process::{ProcessMemory, RemoteAddress};
+        let addr = RemoteAddress::new(base);
+        let (offsets, _) = probe_debug_offsets(mock, addr).expect("offsets should parse");
+        mock.read_ptr(addr + offsets.runtime_state.interpreters_head as usize)
+            .expect("interpreters_head read should succeed")
+            .as_usize() as u64
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn probe_rejects_unmapped() {
+        // Bogus address: the header read fails with a non-permission cause, so
+        // the search loop skips it rather than aborting.
+        use chronon_process::{MockProcess, RemoteAddress};
+
+        let mock = MockProcess::new(1);
+        let err = probe_debug_offsets(&mock, RemoteAddress::new(0xdead_beef)).unwrap_err();
+        assert!(matches!(err, DebugOffsetsError::Read(e) if !e.is_permission_denied()));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn probe_rejects_wrong_bytes() {
+        // Mapped with enough bytes for both layout reads but no cookie: NoCookie.
+        use chronon_process::{MockProcess, RemoteAddress};
+
+        let mock = MockProcess::new(1);
+        let base: usize = 0x7000_0000_0000;
+        let region = vec![
+            0xAAu8;
+            PY312_DEBUG_OFFSETS_OFFSET
+                + std::mem::size_of::<v312::PyDebugOffsets312>()
+        ];
+        mock.set_memory(base, &region);
+
+        let err = probe_debug_offsets(&mock, RemoteAddress::new(base)).unwrap_err();
+        assert!(matches!(err, DebugOffsetsError::NoCookie));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn probe_propagates_permission_denied() {
+        // EPERM/EACCES is process-wide — surface it as a Read error the caller
+        // recognises, not a cookie mismatch.
+        use chronon_process::{Error, ProcessMemory, RemoteAddress, Result};
+
+        struct DeniedProcess;
+        impl ProcessMemory for DeniedProcess {
+            fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()> {
+                Err(Error::memory_read(
+                    addr.as_usize(),
+                    buf.len(),
+                    std::io::Error::from_raw_os_error(libc::EPERM),
+                ))
+            }
+            fn write(&self, _: RemoteAddress, _: &[u8]) -> Result<()> {
+                unreachable!("probe_debug_offsets does not write")
+            }
+            fn pid(&self) -> i32 {
+                1
+            }
+        }
+
+        let err =
+            probe_debug_offsets(&DeniedProcess, RemoteAddress::new(0x7000_0000_0000)).unwrap_err();
+        assert!(matches!(&err, DebugOffsetsError::Read(e) if e.is_permission_denied()));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn probe_errors_on_torn_table() {
+        // Cookie + version present, but only the header is mapped: the full-table
+        // read runs off the end of the region.
+        use chronon_process::{MockProcess, RemoteAddress};
+
+        let mock = MockProcess::new(1);
+        let base: usize = 0x7000_0000_0000;
+        let header = PyDebugOffsetsHeader {
+            cookie: *PY_DEBUG_COOKIE,
+            version: py_version_hex(3, 13),
+        };
+        mock.set_memory(base, bytemuck::bytes_of(&header));
+
+        let err = probe_debug_offsets(&mock, RemoteAddress::new(base)).unwrap_err();
+        assert!(matches!(err, DebugOffsetsError::Read(_)));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn probe_reports_unsupported_version() {
+        // Valid cookie but a version we have no layout for: distinct from a
+        // cookie mismatch so the attach can report the real version.
+        use chronon_process::{MockProcess, RemoteAddress};
+
+        let mock = MockProcess::new(1);
+        let base: usize = 0x7000_0000_0000;
+        let header = PyDebugOffsetsHeader {
+            cookie: *PY_DEBUG_COOKIE,
+            version: py_version_hex(3, 11),
+        };
+        mock.set_memory(base, bytemuck::bytes_of(&header));
+
+        let err = probe_debug_offsets(&mock, RemoteAddress::new(base)).unwrap_err();
+        assert!(matches!(
+            err,
+            DebugOffsetsError::UnsupportedVersion {
+                major: 3,
+                minor: 11
+            }
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn probe_reports_live_interpreter() {
+        use chronon_process::MockProcess;
+
+        let mock = MockProcess::new(1);
+        let base: usize = 0x7000_0000_0000;
+        // Head stored clear of the table so it doesn't overlap the field.
+        setup_std_runtime(&mock, base, 0x2000, 0x1234_5678);
+
+        assert_eq!(probed_interpreters_head(&mock, base), 0x1234_5678);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn probe_reports_uninitialised_duplicate() {
+        // gh-144563 / ctypes-CDLL: cookie present but Py_Initialize never ran, so
+        // interpreters_head is NULL — the search loop skips it.
+        use chronon_process::MockProcess;
+
+        let mock = MockProcess::new(1);
+        let base: usize = 0x7000_0000_0000;
+        setup_std_runtime(&mock, base, 0x2000, 0);
+
+        assert_eq!(probed_interpreters_head(&mock, base), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn probe_handles_patched_312_fork_live() {
+        use chronon_process::MockProcess;
+
+        let mock = MockProcess::new(1);
+        let base: usize = 0x7000_0000_0000;
+        setup_patched_312_runtime(&mock, base, 0x4000, 0xabcd);
+
+        assert_eq!(probed_interpreters_head(&mock, base), 0xabcd);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn probe_handles_patched_312_fork_uninitialised() {
+        use chronon_process::MockProcess;
+
+        let mock = MockProcess::new(1);
+        let base: usize = 0x7000_0000_0000;
+        setup_patched_312_runtime(&mock, base, 0x4000, 0);
+
+        assert_eq!(probed_interpreters_head(&mock, base), 0);
     }
 }
