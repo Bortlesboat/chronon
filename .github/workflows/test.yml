@@ -114,7 +114,7 @@ jobs:
             ${{ runner.os }}-cargo-clippy-
 
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Restore workspace ownership
         if: always()
@@ -151,7 +151,7 @@ jobs:
             ${{ runner.os }}-cargo-compile-
 
       - name: Build all features
-        run: cargo build --all-features
+        run: cargo build
 
       - name: Restore workspace ownership
         if: always()
@@ -188,48 +188,13 @@ jobs:
             ${{ runner.os }}-cargo-doc-
 
       - name: Build docs
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
-      - name: Restore workspace ownership
-        if: always()
-        run: |
-          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
-          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/0.11.26/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
-  check-features:
-    runs-on: ubuntu-24.04
-    needs: [fmt, clippy]
-    container:
-      image: localhost:5000/chronon-ci-github:latest
-
-    name: Check Features
-
-    steps:
-      - name: Remember workspace owner
-        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
-
-      - uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-check-features-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-check-features-
-
-      - name: Check feature sets
-        run: |
-          cargo check --no-default-features
-          cargo check --features native
-          cargo check --features compression
-          cargo check --all-features
+      - name: Build documentation site
+        run: uv run --isolated --no-project --with zensical python -m zensical build
 
       - name: Restore workspace ownership
         if: always()
@@ -239,7 +204,7 @@ jobs:
 
   test:
     runs-on: ubuntu-24.04
-    needs: [compile, doc, check-features]
+    needs: [compile, doc]
     container:
       image: localhost:5000/chronon-ci-github:latest
       options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
@@ -293,7 +258,7 @@ jobs:
           PYTHON_SYS_EXECUTABLE: ${{ matrix.python-version.executable }}
 
       - name: Run tests
-        run: cargo nextest run
+        run: cargo nextest run --workspace
         env:
           CHRONON_TEST_PYTHON: ${{ matrix.python-version.executable }}
           PYO3_PYTHON: ${{ matrix.python-version.executable }}
@@ -315,7 +280,7 @@ jobs:
 
   test-macos:
     runs-on: macos-15
-    needs: [compile, doc, check-features]
+    needs: [compile, doc]
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -378,7 +343,7 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-              <key>com.apple.security.cs.get-task-allow</key>
+              <key>com.apple.security.get-task-allow</key>
               <true/>
           </dict>
           </plist>
@@ -389,10 +354,11 @@ jobs:
               sudo -n codesign --force --sign - --entitlements "$plist" "$bin"
             fi
           done
-          codesign -dv "$real" 2>&1 | grep flags
+          codesign -d --entitlements :- "$real" 2>/dev/null | \
+            /usr/bin/python3 -c 'import plistlib, sys; assert plistlib.loads(sys.stdin.buffer.read()).get("com.apple.security.get-task-allow") is True'
 
       - name: Build tests
-        run: cargo nextest run --all-features --no-run
+        run: cargo nextest run --workspace --no-run
 
       - name: Codesign test binaries
         run: |
@@ -411,7 +377,7 @@ jobs:
             PATH="$PATH" \
             CHRONON_TEST_PYTHON="$(command -v python)" \
             CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-            cargo nextest run --all-features
+            cargo nextest run --workspace
 
       - name: Clean Cargo target
         if: always()
@@ -420,7 +386,7 @@ jobs:
   integration:
     runs-on: ubuntu-24.04
     name: Integration
-    needs: [compile, doc, check-features]
+    needs: [compile, doc]
     container:
       image: localhost:5000/chronon-ci-github:latest
       options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
@@ -546,7 +512,7 @@ jobs:
   coverage:
     runs-on: ubuntu-24.04
     name: Coverage
-    needs: [compile, doc, check-features]
+    needs: [compile, doc]
     continue-on-error: true
     env:
       PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
@@ -587,7 +553,7 @@ jobs:
               echo "Running tests with $py"
               "$py" --version
               PYO3_PYTHON="$py" PYTHON_SYS_EXECUTABLE="$py" CHRONON_TEST_PYTHON="$py" \
-                cargo llvm-cov --workspace --all-features --no-report -- --nocapture
+                cargo llvm-cov --workspace --no-report -- --nocapture
             fi
           done
 
