@@ -116,7 +116,8 @@ fn upgrade_err_with_recorded_exit(
 /// # Errors
 ///
 /// Returns an error message if the child exits or the probe times out
-/// without becoming ready for the requested profiling mode.
+/// without becoming ready for the requested profiling mode. On failure, the
+/// spawned process tree is killed and reaped before the error is returned.
 pub(super) fn run_untraced_spawn_startup(
     child: &mut Child,
     context: StartupProbeContext<'_>,
@@ -126,8 +127,11 @@ pub(super) fn run_untraced_spawn_startup(
         source: Box::new(source),
     })?;
     let deadlines = StartupProbeDeadline::from_deadline(Instant::now() + context.startup_timeout());
-    let mut adapter = UntracedStartupAdapter { child, pid };
-    run_startup_loop(&mut adapter, context, &deadlines)
+    let result = {
+        let mut adapter = UntracedStartupAdapter { child, pid };
+        run_startup_loop(&mut adapter, context, &deadlines)
+    };
+    result.or_else(|err| cleanup_failed_spawn_startup_child(child, pid, err, context))
 }
 
 pub(super) fn run_attached_pid_startup_raw(

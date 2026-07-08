@@ -2879,22 +2879,96 @@ profiled_sleep()
         })
     }
 
-    fn assert_multi_forking_native_wrapper_always_errors(context: &str) {
+    #[cfg(unix)]
+    fn process_group_exists_by_signal(process_group: u32) -> bool {
+        // SAFETY: signal 0 performs an existence/permission check and does
+        // not alter any process in the group.
+        let result = unsafe { libc::kill(-(process_group as i32), 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_group_has_live_members(process_group: u32) -> bool {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return process_group_exists_by_signal(process_group);
+        };
+
+        entries.filter_map(Result::ok).any(|entry| {
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                return false;
+            };
+            // The command name is parenthesized and may contain spaces or
+            // parentheses. Fields after the final `) ` are state, parent PID,
+            // and process group respectively.
+            let Some((_, fields)) = stat.rsplit_once(") ") else {
+                return false;
+            };
+            let mut fields = fields.split_whitespace();
+            let Some(state) = fields.next() else {
+                return false;
+            };
+            let Some(group) = fields.nth(1).and_then(|field| field.parse::<u32>().ok()) else {
+                return false;
+            };
+
+            group == process_group && state != "Z" && state != "X"
+        })
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn process_group_has_live_members(process_group: u32) -> bool {
+        process_group_exists_by_signal(process_group)
+    }
+
+    #[cfg(unix)]
+    fn wait_for_process_group_exit(process_group: u32) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while process_group_has_live_members(process_group) && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        !process_group_has_live_members(process_group)
+    }
+
+    #[cfg(unix)]
+    fn assert_multi_forking_native_wrapper_always_errors(extra_args: &[&str], context: &str) {
         let Some(fixture) = multi_forking_native_wrapper(context) else {
             return;
         };
 
         let output_path_str = fixture.output_path_string();
         let command = fixture.command_args();
-        let child = spawn_chronon_run_with_options(
-            STRESS_RESILIENT_STARTUP_ARGS,
-            &output_path_str,
-            "2",
-            &command,
-        );
-        let output = child
-            .wait_with_output()
-            .expect("Failed to wait for chronon");
+        let stderr_file = NamedTempFile::new().expect("Failed to create stderr file");
+        let mut cmd = Command::new(chronon_binary_path());
+        cmd.arg("run")
+            .args(STRESS_RESILIENT_STARTUP_ARGS)
+            .args(extra_args)
+            .arg("-o")
+            .arg(&output_path_str)
+            .arg("-d")
+            .arg("2")
+            .arg("--")
+            .args(&command)
+            .stdout(Stdio::null())
+            .stderr(stderr_file.reopen().expect("Failed to reopen stderr file"));
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+
+        let mut child = cmd.spawn().expect("Failed to spawn chronon");
+        let process_group = child.id();
+        let status = child.wait().expect("Failed to wait for chronon");
+        let no_survivors = wait_for_process_group_exit(process_group);
+        // Keep the assertion failure from leaking the exact processes it is
+        // meant to detect.
+        if !no_survivors {
+            kill_process_group(process_group);
+        }
+        let stderr = std::fs::read(stderr_file.path()).expect("Failed to read chronon stderr");
+        let output = std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        };
 
         assert!(
             !output.status.success(),
@@ -2911,6 +2985,10 @@ profiled_sleep()
             &output,
             "Restructure the wrapper",
             "multi-child wrapper error should tell the user how to recover",
+        );
+        assert!(
+            no_survivors,
+            "{context}: chronon left processes alive in process group {process_group}"
         );
     }
 
@@ -3372,9 +3450,20 @@ profiled_sleep()
     }
 
     #[test]
+    #[cfg(unix)]
     fn test_run_rejects_multi_forking_native_wrapper() {
         assert_multi_forking_native_wrapper_always_errors(
+            &[],
             "Reject ambiguous multi-fork native wrapper",
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_run_rejects_multi_forking_native_wrapper_with_poll_startup() {
+        assert_multi_forking_native_wrapper_always_errors(
+            &["--startup-method", "poll"],
+            "Reject ambiguous multi-fork native wrapper with polling startup",
         );
     }
 
