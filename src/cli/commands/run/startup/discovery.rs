@@ -87,7 +87,18 @@ pub(super) fn direct_child_looks_like_python(pid: i32) -> StartupResult<bool> {
     if kind.is_python_binary() {
         return Ok(true);
     }
-    process_has_loaded_libpython(pid).map_err(|source| StartupError::Classification { pid, source })
+    if process_has_loaded_libpython(pid)
+        .map_err(|source| StartupError::Classification { pid, source })?
+    {
+        return Ok(true);
+    }
+    // Framework Python builds on macOS can have a native-looking Mach-O
+    // executable and no separately mapped `libpython`, even though their
+    // runtime is fully initialised and profileable. Use the same
+    // authoritative PyRuntime probe as `chronon::is_python_process` so
+    // wrapper child discovery does not discard those processes.
+    chronon::is_python_process(pid)
+        .map_err(|source| StartupError::operation("Python runtime classification", source))
 }
 
 /// Outcome of probing a wrapper's direct children for an unwinder target.

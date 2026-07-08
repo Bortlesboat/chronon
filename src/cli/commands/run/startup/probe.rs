@@ -32,11 +32,10 @@ pub(super) const STARTUP_DETACH_STOP_TIMEOUT: Duration = Duration::from_millis(2
 
 /// Throttle interval for forked-child probing inside the startup loop.
 ///
-/// `python_child_pids` reads `/proc/<root>/task/<root>/children` and then,
-/// for every candidate, reads `/proc/<pid>/exe` and `/proc/<pid>/maps` to
-/// classify it. Calling this every 1 ms (the startup-probe interval) burns
-/// roughly an order of magnitude more syscalls than needed during the typical
-/// ~100-200 ms wrapper-fork window.
+/// `python_child_pids` enumerates the wrapper's direct children and probes
+/// each candidate's executable image and Python runtime. Calling this every
+/// 1 ms (the startup-probe interval) burns roughly an order of magnitude more
+/// syscalls than needed during the typical ~100-200 ms wrapper-fork window.
 const CHILD_PROBE_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Number of consecutive child probes that must observe the same Python
