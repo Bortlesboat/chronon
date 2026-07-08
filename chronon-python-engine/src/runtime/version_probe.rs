@@ -181,28 +181,32 @@ fn parse_capture_string(captures: &regex::bytes::Captures<'_>, name: &str) -> Op
 /// Strict regex requiring the full `sys.version` format with parenthetical
 /// build info (e.g. `3.11.15+ (main, Oct 24 2022, ...)`). Used for on-disk
 /// sections where the full string may appear in `.rodata`.
-fn version_regex() -> &'static Regex {
-    static VERSION_REGEX: OnceLock<Regex> = OnceLock::new();
-    VERSION_REGEX.get_or_init(|| {
-        Regex::new(
-            r"((?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2}))(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+)?(?: (?:experimental )?free-threading build)? (\(.{1,64}\))",
-        )
-        .expect("valid Python version regex")
-    })
+fn version_regex() -> Option<&'static Regex> {
+    static VERSION_REGEX: OnceLock<Option<Regex>> = OnceLock::new();
+    VERSION_REGEX
+        .get_or_init(|| {
+            Regex::new(
+                r"((?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2}))(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+)?(?: (?:experimental )?free-threading build)? (\(.{1,64}\))",
+            )
+            .ok()
+        })
+        .as_ref()
 }
 
 /// Matches null-terminated `PY_VERSION` strings like `3.11.15\0` in `.rodata`.
 /// The string may start at the beginning of the scanned slice or after a null
 /// byte. Those boundaries prevent false positives from longer strings like
 /// `GLIBC_2.28` or `protobuf 3.21.12`.
-fn rodata_version_regex() -> &'static Regex {
-    static RODATA_VERSION_REGEX: OnceLock<Regex> = OnceLock::new();
-    RODATA_VERSION_REGEX.get_or_init(|| {
-        Regex::new(
-            r"(?:^|\x00)(?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2})(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+)?\x00",
-        )
-        .expect("valid null-terminated Python version regex")
-    })
+fn rodata_version_regex() -> Option<&'static Regex> {
+    static RODATA_VERSION_REGEX: OnceLock<Option<Regex>> = OnceLock::new();
+    RODATA_VERSION_REGEX
+        .get_or_init(|| {
+            Regex::new(
+                r"(?:^|\x00)(?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2})(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+)?\x00",
+            )
+            .ok()
+        })
+        .as_ref()
 }
 
 fn version_from_captures(
@@ -220,12 +224,12 @@ fn version_from_captures(
 }
 
 fn scan_version_bytes(data: &[u8], source: VersionSource) -> Option<DetectedPythonVersion> {
-    version_from_captures(&version_regex().captures(data)?, source)
+    version_from_captures(&version_regex()?.captures(data)?, source)
 }
 
 fn scan_rodata_version(data: &[u8]) -> Option<DetectedPythonVersion> {
     version_from_captures(
-        &rodata_version_regex().captures(data)?,
+        &rodata_version_regex()?.captures(data)?,
         VersionSource::BinaryString,
     )
 }
