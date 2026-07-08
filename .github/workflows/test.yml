@@ -150,8 +150,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-compile-
 
-      - name: Build all features
-        run: cargo build
+      - name: Build workspace
+        run: cargo build --workspace
 
       - name: Restore workspace ownership
         if: always()
@@ -188,7 +188,7 @@ jobs:
             ${{ runner.os }}-cargo-doc-
 
       - name: Build docs
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
       - name: Install uv
         run: curl -LsSf https://astral.sh/uv/0.11.26/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
