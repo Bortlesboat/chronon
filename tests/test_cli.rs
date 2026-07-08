@@ -375,7 +375,7 @@ fn assert_profile_output(
 fn build_native_program(source_name: &str, source: &str) -> (PathBuf, TempDir) {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let src = temp_dir.path().join(source_name);
-    let bin = temp_dir.path().join("program");
+    let bin = temp_dir.path().join("chronon-test-program");
     std::fs::write(&src, source)
         .unwrap_or_else(|e| panic!("Failed to write {}: {e}", src.display()));
 

@@ -15,7 +15,7 @@ impl NativeSleeper {
     fn spawn() -> Self {
         let directory = tempfile::tempdir().expect("create native sleeper directory");
         let source_path = directory.path().join("sleeper.c");
-        let binary_path = directory.path().join("sleeper");
+        let binary_path = directory.path().join("chronon-test-sleeper");
         std::fs::write(
             &source_path,
             "#include <unistd.h>\nint main(void) { pause(); return 0; }\n",

@@ -389,7 +389,7 @@ fn read_json_file(path: &str) -> serde_json::Value {
 
 fn compile_c_fixture(dir: &Path, name: &str, source: &str) -> PathBuf {
     let src_path = dir.join(format!("{name}.c"));
-    let bin_path = dir.join(name);
+    let bin_path = dir.join(format!("chronon-test-{name}"));
     std::fs::write(&src_path, source).expect("Failed to write C source");
 
     let output = Command::new("cc")
@@ -416,7 +416,7 @@ fn compile_c_fixture(dir: &Path, name: &str, source: &str) -> PathBuf {
 
 fn compile_cpp_fixture(dir: &Path, name: &str, source: &str) -> PathBuf {
     let src_path = dir.join(format!("{name}.cpp"));
-    let bin_path = dir.join(name);
+    let bin_path = dir.join(format!("chronon-test-{name}"));
     std::fs::write(&src_path, source).expect("Failed to write C++ source");
 
     let output = Command::new("c++")
@@ -444,7 +444,7 @@ fn compile_cpp_fixture(dir: &Path, name: &str, source: &str) -> PathBuf {
 
 fn compile_rust_fixture(dir: &Path, name: &str, source: &str) -> PathBuf {
     let src_path = dir.join(format!("{name}.rs"));
-    let bin_path = dir.join(name);
+    let bin_path = dir.join(format!("chronon-test-{name}"));
     std::fs::write(&src_path, source).expect("Failed to write Rust source");
 
     let output = Command::new("rustc")

@@ -302,12 +302,37 @@ jobs:
 
     env:
       CARGO_TARGET_DIR: ../chronon-target
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
 
     steps:
       - name: Clean runner workspace
         run: |
           workspace_parent="$(dirname "$GITHUB_WORKSPACE")"
           cd "$RUNNER_TEMP"
+          # A cancelled sudo nextest run can leave root-owned compiler or test
+          # processes behind on this dedicated runner.
+          sudo -n pkill -9 -x cargo 2>/dev/null || true
+          sudo -n pkill -9 -x cargo-nextest 2>/dev/null || true
+          sudo -n pkill -9 -x rustc 2>/dev/null || true
+          sudo -n pkill -9 -f "$workspace_parent/chronon-target" 2>/dev/null || true
+          stale_fixture_pids="$(
+            ps -axww -o user=,pid=,command= | awk '
+              # Include the unprefixed native names used by older revisions.
+              $1 == "root" &&
+              ($0 ~ /\/var\/folders\/.*\/chronon-test-[[:alnum:]_-]+( |$)/ ||
+               $0 ~ /\/var\/folders\/.*\/(program|sleeper|fixture|fixture_cpp|fixture_rust)( |$)/ ||
+               $0 ~ /\/var\/folders\/.*\/spawn_(fixture|no_flag|native)( |$)/ ||
+               $0 ~ /\/var\/folders\/.*\/(test_script|rust_hybrid_fixture|deleted_runtime_script)\.py( |$)/ ||
+               $0 ~ /\/var\/folders\/.*\/(child|root_script|child_script)\.py( |$)/) {
+                print $2
+              }
+            '
+          )"
+          if [ -n "$stale_fixture_pids" ]; then
+            echo "Killing stale root-owned fixture processes: $stale_fixture_pids"
+            sudo -n kill -9 $stale_fixture_pids || true
+          fi
           sudo -n rm -rf "$GITHUB_WORKSPACE" "$workspace_parent"/chronon-target
           mkdir -p "$GITHUB_WORKSPACE"
           sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
@@ -348,36 +373,76 @@ jobs:
           </dict>
           </plist>
           EOF
-          for bin in "$bindir"/python* "$bindir/../Resources/Python.app/Contents/MacOS/Python"; do
+          signed=0
+          for bin in \
+            "$bindir"/python* \
+            "$bindir"/../Resources/Python*.app/Contents/MacOS/Python*
+          do
             if [ -f "$bin" ] && file "$bin" | grep -q "Mach-O"; then
               echo "Re-signing $bin with get-task-allow"
               sudo -n codesign --force --sign - --entitlements "$plist" "$bin"
+              codesign -d --entitlements :- "$bin" 2>/dev/null | \
+                /usr/bin/python3 -c 'import plistlib, sys; assert plistlib.loads(sys.stdin.buffer.read()).get("com.apple.security.get-task-allow") is True'
+              signed=$((signed + 1))
             fi
           done
-          codesign -d --entitlements :- "$real" 2>/dev/null | \
-            /usr/bin/python3 -c 'import plistlib, sys; assert plistlib.loads(sys.stdin.buffer.read()).get("com.apple.security.get-task-allow") is True'
+          test "$signed" -gt 0
 
       - name: Build tests
+        timeout-minutes: 20
         run: cargo nextest run --workspace --no-run
-
-      - name: Codesign test binaries
-        run: |
-          scripts/codesign_macos_debugger.sh "$CARGO_TARGET_DIR/debug/chronon"
-          find "$CARGO_TARGET_DIR/debug/deps" -type f -perm -111 ! -name "*.dylib" -exec sh -c '
-            for binary do
-              if file "$binary" | grep -q "Mach-O.*executable"; then
-                scripts/codesign_macos_debugger.sh "$binary"
-              fi
-            done
-          ' sh {} +
 
       - name: Run tests
         run: |
+          # Root can inspect a get-task-allow target without re-signing every
+          # Cargo executable with a restricted debugger entitlement.
           sudo -n -E env \
             PATH="$PATH" \
             CHRONON_TEST_PYTHON="$(command -v python)" \
             CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-            cargo nextest run --workspace
+            bash -c '
+              set -m
+              cargo nextest run --workspace &
+              nextest_pid=$!
+
+              collect_descendants() {
+                local parent=$1 child
+                while read -r child; do
+                  [ -n "$child" ] || continue
+                  collect_descendants "$child"
+                  printf "%s\n" "$child"
+                done < <(pgrep -P "$parent" || true)
+              }
+
+              stop_descendants() {
+                local parent=$1 child
+                while read -r child; do
+                  [ -n "$child" ] || continue
+                  kill -STOP "$child" 2>/dev/null || true
+                  stop_descendants "$child"
+                done < <(pgrep -P "$parent" || true)
+              }
+
+              cleanup() {
+                local descendant_pids
+                trap - EXIT
+                trap "" INT TERM
+                kill -STOP -"$nextest_pid" 2>/dev/null || true
+                stop_descendants "$nextest_pid"
+                descendant_pids="$(collect_descendants "$nextest_pid")"
+                if [ -n "$descendant_pids" ]; then
+                  kill -KILL $descendant_pids 2>/dev/null || true
+                fi
+                kill -KILL -"$nextest_pid" 2>/dev/null || true
+                wait "$nextest_pid" 2>/dev/null || true
+              }
+              trap cleanup EXIT INT TERM
+
+              wait "$nextest_pid"
+              status=$?
+              trap - EXIT INT TERM
+              exit "$status"
+            '
 
       - name: Clean Cargo target
         if: always()
