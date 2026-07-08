@@ -4,9 +4,11 @@
 //! state sampling starts. The goal is to decide "is Python unwindable yet?"
 //! quickly and reliably, then hand off to the normal sampling path.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chronon::Error as ChrononError;
+use chronon_process::Pid;
 use chronon_suspend::spawn_tracing::{SpawnTraceConfig, SpawnTraceError};
 
 use super::discovery::{
@@ -113,8 +115,8 @@ enum StartupLoopAction {
 pub(super) struct StartupProbeResult {
     outcome: StartupLoopOutcome,
     target: Option<StartupTarget>,
-    last_python_err: Option<String>,
-    last_permission_err: Option<String>,
+    last_python_err: Option<Arc<ChrononError>>,
+    last_permission_err: Option<Arc<ChrononError>>,
 }
 
 /// Accumulates the most recent unwinder-creation failure seen during probing,
@@ -123,17 +125,27 @@ pub(super) struct StartupProbeResult {
 /// so both produce identically-shaped diagnostics.
 #[derive(Default)]
 struct ProbeErrors {
-    last_python: Option<String>,
-    last_permission: Option<String>,
+    last_python: Option<Arc<ChrononError>>,
+    last_permission: Option<Arc<ChrononError>>,
+}
+
+fn unsupported_python_error(major: u32, minor: u32) -> StartupError {
+    StartupError::direct(
+        format!("Chronon doesn't support CPython {major}.{minor}."),
+        format!(
+            "The target exposed a valid CPython {major}.{minor} debug-offset table, but Chronon does not support that wire layout."
+        ),
+        "Use a supported CPython version, or use `--native-only` if you only need native stacks.",
+    )
 }
 
 impl ProbeErrors {
-    fn record(&mut self, err: &ChrononError) {
-        let rendered = err.to_string();
+    fn record(&mut self, err: ChrononError) {
+        let err = Arc::new(err);
         if err.is_permission_denied() && self.last_permission.is_none() {
-            self.last_permission = Some(rendered.clone());
+            self.last_permission = Some(Arc::clone(&err));
         }
-        self.last_python = Some(rendered);
+        self.last_python = Some(err);
     }
 }
 
@@ -179,21 +191,32 @@ fn transition_for_event(event: StartupEvent) -> StartupLoopAction {
 
 fn log_startup_exec_observation(pid: i32, attempt: usize) {
     let detected_kind = super::discovery::classify_process_executable(pid);
-    match chronon_process::state::process_image_identity(pid) {
-        Some(image) => tracing::debug!(
+    match chronon_process::state::process_image_identity(Pid::from_raw(pid)) {
+        Ok(Some(image)) => tracing::debug!(
             target: "chronon::startup::probe",
             pid,
             attempt,
             current_image = %image,
-            detected_kind = ?detected_kind,
+            detected_kind = ?detected_kind.as_ref().ok(),
+            classification_error = ?detected_kind.as_ref().err(),
             "startup observed exec; retrying immediately"
         ),
-        None => tracing::debug!(
+        Ok(None) => tracing::debug!(
             target: "chronon::startup::probe",
             pid,
             attempt,
-            detected_kind = ?detected_kind,
+            detected_kind = ?detected_kind.as_ref().ok(),
+            classification_error = ?detected_kind.as_ref().err(),
             "startup observed exec; current image unavailable; retrying immediately"
+        ),
+        Err(error) => tracing::debug!(
+            target: "chronon::startup::probe",
+            pid,
+            attempt,
+            %error,
+            detected_kind = ?detected_kind.as_ref().ok(),
+            classification_error = ?detected_kind.as_ref().err(),
+            "startup observed exec; current image read failed; retrying immediately"
         ),
     }
 }
@@ -314,12 +337,12 @@ pub(super) fn probe_startup(
         executable = context.executable,
         launch_kind = ?context.launch_kind,
         direct_binary_launch = context.direct_binary_launch,
-        mode = context.opts.capture.mode.name(),
+        mode = context.opts.capture.mode().name(),
         startup_timeout = ?context.startup_timeout(),
         retry_interval = ?STARTUP_PROBE_RETRY_INTERVAL,
         "startup probing configured"
     );
-    if forked_child_policy.should_follow() {
+    if matches!(forked_child_policy, ForkedChildPolicy::Follow) {
         tracing::debug!(
             target: "chronon::startup::children",
             root_pid = pid,
@@ -349,6 +372,9 @@ pub(super) fn probe_startup(
                     return Ok(true);
                 }
                 Err(e) => {
+                    if let Some((major, minor)) = e.unsupported_python_version() {
+                        return Err(unsupported_python_error(major, minor));
+                    }
                     progress.record_not_ready(pid, attempt, &e);
                     tracing::trace!(
                         target: "chronon::startup::probe",
@@ -356,16 +382,16 @@ pub(super) fn probe_startup(
                         error = %e,
                         "startup unwinder creation not ready yet"
                     );
-                    errors.record(&e);
+                    errors.record(e);
                 }
             }
 
             let now = Instant::now();
-            let should_probe_children = forked_child_policy.should_follow()
+            let should_probe_children = matches!(forked_child_policy, ForkedChildPolicy::Follow)
                 && last_child_probe.is_none_or(|t| now.duration_since(t) >= CHILD_PROBE_INTERVAL);
             if should_probe_children {
                 last_child_probe = Some(now);
-                let candidates = python_child_pids(pid);
+                let candidates = python_child_pids(pid)?;
                 // Log only on transitions so the debug stream tells the
                 // story (saw nothing → saw [123] → promoted) without
                 // re-firing every CHILD_PROBE_INTERVAL on a steady state.
@@ -391,7 +417,12 @@ pub(super) fn probe_startup(
                             target = Some(*child_target);
                             return Ok(true);
                         }
-                        DirectChildProbe::NotReady(err) => errors.record(&err),
+                        DirectChildProbe::NotReady(err) => {
+                            if let Some((major, minor)) = err.unsupported_python_version() {
+                                return Err(unsupported_python_error(major, minor));
+                            }
+                            errors.record(err);
+                        }
                         DirectChildProbe::NoCandidates => {}
                     }
                 }
@@ -420,9 +451,9 @@ pub(super) fn finish_startup_probe(
                 pid,
                 "startup probing completed successfully"
             );
-            Ok(probe.target.expect(
-                "run_startup_loop_core returned Created but unwinder closure was never called",
-            ))
+            probe.target.ok_or_else(|| {
+                StartupError::invariant("startup completed without creating a profiling target")
+            })
         }
         StartupLoopOutcome::TimedOut => {
             // For wrapper-following runs, the wrapper itself is by definition
@@ -431,20 +462,26 @@ pub(super) fn finish_startup_probe(
             // child that timed out. Prefer the discovered Python child if
             // there is exactly one.
             let diagnostic_pid = match context.forked_child_policy() {
-                ForkedChildPolicy::Follow => match python_child_pids(pid).as_slice() {
+                ForkedChildPolicy::Follow => match python_child_pids(pid)?.as_slice() {
                     &[child_pid] => child_pid,
                     _ => pid,
                 },
                 ForkedChildPolicy::Ignore => pid,
             };
-            let libpython_loaded = process_has_loaded_libpython(diagnostic_pid);
+            let libpython_loaded =
+                process_has_loaded_libpython(diagnostic_pid).map_err(|source| {
+                    StartupError::Classification {
+                        pid: diagnostic_pid,
+                        source,
+                    }
+                })?;
             tracing::debug!(
                 target: "chronon::startup::probe",
                 pid,
                 diagnostic_pid,
                 libpython_loaded,
-                last_python_error = probe.last_python_err.as_deref().unwrap_or("<none>"),
-                last_permission_error = probe.last_permission_err.as_deref().unwrap_or("<none>"),
+                last_python_error = ?probe.last_python_err,
+                last_permission_error = ?probe.last_permission_err,
                 "startup probe timed out; evaluating fallback"
             );
             // We're giving up — dump the full runtime-search diagnostics once
@@ -455,12 +492,15 @@ pub(super) fn finish_startup_probe(
                 "PyRuntime",
                 "python",
             );
-            let timeout_err = match (probe.last_permission_err, probe.last_python_err, libpython_loaded) {
-                (Some(err), _, _) => Some(StartupProbeFailure::PermissionDenied(err)),
-                (None, Some(err), _) => Some(StartupProbeFailure::Other(err)),
-                (None, None, true) => Some(StartupProbeFailure::Other(
-                    "detected loaded libpython, but Python unwinder initialization did not succeed before startup timeout".to_string(),
-                )),
+            let timeout_err = match (
+                probe.last_permission_err,
+                probe.last_python_err,
+                libpython_loaded,
+            ) {
+                (Some(err), _, _) | (None, Some(err), _) => {
+                    Some(StartupProbeFailure::Unwinder(err))
+                }
+                (None, None, true) => Some(StartupProbeFailure::RuntimeNotReady),
                 (None, None, false) => None,
             };
             let fallback = context
@@ -517,6 +557,7 @@ pub(super) fn attach_traced_startup<T>(
 mod tests {
     use std::collections::VecDeque;
     use std::io::ErrorKind;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use chronon_process::startup::ExecutableKind;
@@ -619,8 +660,7 @@ mod tests {
 
     #[test]
     fn forked_child_policy_should_follow_only_when_following() {
-        assert!(!ForkedChildPolicy::Ignore.should_follow());
-        assert!(ForkedChildPolicy::Follow.should_follow());
+        assert_ne!(ForkedChildPolicy::Ignore, ForkedChildPolicy::Follow);
     }
 
     #[test]
@@ -708,11 +748,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "native")]
     #[test]
     fn non_python_native_request_requires_native_only() {
         let mut opts = run_options();
-        opts.capture.native = true;
+        opts.capture.enable_native();
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
             ExecutableKind::NativeBinary,
@@ -756,9 +795,9 @@ mod tests {
         let err = match context.fallback_with_kind(
             -1,
             ExecutableKind::PythonBinary,
-            Some(StartupProbeFailure::PermissionDenied(
-                "Permission denied: task_for_pid failed".to_string(),
-            )),
+            Some(StartupProbeFailure::Unwinder(Arc::new(
+                chronon::Error::PermissionDenied("task_for_pid failed".to_string()),
+            ))),
         ) {
             Ok(_) => panic!("permission failures must not downgrade to a Python-readiness error"),
             Err(err) => err,
@@ -794,7 +833,7 @@ mod tests {
     #[test]
     fn native_startup_permission_denied_stays_permission_denied() {
         let mut opts = run_options();
-        opts.capture.native = true;
+        opts.capture.enable_native();
         assert_permission_fallback(&opts, "native");
     }
 
@@ -916,7 +955,10 @@ mod tests {
             Ok(StartupEvent::Idle)
         }
         fn resume(&self) -> StartupResult<()> {
-            Err(StartupError::operation("ptrace continue", "ESRCH"))
+            Err(StartupError::operation(
+                "ptrace continue",
+                std::io::Error::from_raw_os_error(libc::ESRCH),
+            ))
         }
     }
 
@@ -934,7 +976,10 @@ mod tests {
 
         assert_eq!(
             result.unwrap_err(),
-            StartupError::operation("ptrace continue", "ESRCH")
+            StartupError::operation(
+                "ptrace continue",
+                std::io::Error::from_raw_os_error(libc::ESRCH),
+            )
         );
     }
 }

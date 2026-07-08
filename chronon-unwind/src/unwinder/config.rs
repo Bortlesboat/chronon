@@ -1,10 +1,13 @@
 //! Unwinder configuration and statistics types.
 
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use crate::native::NativeConfig;
 use crate::stats::SampleErrorStats;
 use chronon_python_engine::ProfilingMode;
+
+pub const MAX_NATIVE_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 /// Profiling behavior configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,16 +37,14 @@ pub struct NativeUnwindConfig {
     pub enabled: bool,
     /// Maximum native stack size in bytes.
     ///
-    /// The native engine internally stores this as `u32`, so values above
-    /// `u32::MAX` (~4 GiB) will be clamped. The CLI enforces a 16 MiB ceiling,
-    /// but programmatic callers should stay within that range.
-    pub stack_size: usize,
+    /// Must be between 1 byte and [`MAX_NATIVE_STACK_SIZE`].
+    pub stack_size: NativeStackSize,
     /// Enable symbol resolution for native frames.
     pub symbolize: bool,
     /// Expand inline call sites during native symbolization.
     pub inline_frames: bool,
     /// Maximum number of native frames to unwind before truncating.
-    pub max_frames: usize,
+    pub max_frames: NonZeroUsize,
     /// Drop non-eval Python runtime native frames before merge/output.
     ///
     /// This preserves the visible output of collectors that hide Python
@@ -64,7 +65,7 @@ impl Default for NativeUnwindConfig {
         let native = NativeConfig::default();
         Self {
             enabled: false,
-            stack_size: native.stack_size as usize,
+            stack_size: NativeStackSize::default(),
             symbolize: native.symbolize,
             inline_frames: native.inline_frames,
             max_frames: native.max_frames,
@@ -74,26 +75,58 @@ impl Default for NativeUnwindConfig {
     }
 }
 
-impl NativeUnwindConfig {
-    #[must_use]
-    pub fn capture_stack_size(self) -> usize {
-        self.stack_size
-    }
-
-    #[must_use]
-    pub fn native_engine_config(self) -> NativeConfig {
-        debug_assert!(
-            self.stack_size <= u32::MAX as usize,
-            "stack_size {} exceeds u32::MAX; the CLI caps this at 16 MiB",
-            self.stack_size
-        );
+impl From<NativeUnwindConfig> for NativeConfig {
+    fn from(config: NativeUnwindConfig) -> Self {
         NativeConfig {
-            stack_size: u32::try_from(self.stack_size).unwrap_or(u32::MAX),
-            symbolize: self.symbolize,
-            inline_frames: self.inline_frames,
-            max_frames: self.max_frames,
-            hide_python_runtime: self.hide_python_runtime,
+            symbolize: config.symbolize,
+            inline_frames: config.inline_frames,
+            max_frames: config.max_frames,
+            hide_python_runtime: config.hide_python_runtime,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeStackSize(NonZeroUsize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NativeStackSizeError {
+    #[error("native stack size must be greater than zero")]
+    Zero,
+    #[error("native stack size must be at most {maximum} bytes, got {actual}")]
+    ExceedsMaximum { actual: usize, maximum: usize },
+}
+
+impl NativeStackSize {
+    #[must_use]
+    pub const fn get(self) -> NonZeroUsize {
+        self.0
+    }
+}
+
+impl TryFrom<usize> for NativeStackSize {
+    type Error = NativeStackSizeError;
+
+    fn try_from(value: usize) -> Result<Self, Self::Error> {
+        let value = NonZeroUsize::new(value).ok_or(NativeStackSizeError::Zero)?;
+        if value.get() > MAX_NATIVE_STACK_SIZE {
+            return Err(NativeStackSizeError::ExceedsMaximum {
+                actual: value.get(),
+                maximum: MAX_NATIVE_STACK_SIZE,
+            });
+        }
+        Ok(Self(value))
+    }
+}
+
+impl Default for NativeStackSize {
+    fn default() -> Self {
+        const DEFAULT: NonZeroUsize =
+            match NonZeroUsize::new(chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE) {
+                Some(value) => value,
+                None => NonZeroUsize::MIN,
+            };
+        Self(DEFAULT)
     }
 }
 
@@ -141,36 +174,6 @@ pub struct UnwinderConfig {
     pub python: PythonUnwindConfig,
     /// Debug and statistics settings.
     pub debug: DebugConfig,
-}
-
-impl UnwinderConfig {
-    /// Check if native unwinding is enabled.
-    #[inline]
-    #[must_use]
-    pub fn native_enabled(&self) -> bool {
-        self.native.enabled
-    }
-
-    /// Check if frame caching is enabled.
-    #[inline]
-    #[must_use]
-    pub fn cache_frames(&self) -> bool {
-        self.python.cache_frames
-    }
-
-    /// Check if stats collection is enabled.
-    #[inline]
-    #[must_use]
-    pub fn collect_stats(&self) -> bool {
-        self.debug.collect_stats
-    }
-
-    /// Check if native threads should be included in sampling.
-    #[inline]
-    #[must_use]
-    pub fn include_native_threads(&self) -> bool {
-        self.native.include_native_threads
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -281,14 +284,19 @@ pub struct UnwinderStats {
 
 #[cfg(test)]
 mod tests {
-    use super::NativeUnwindConfig;
+    use super::{NativeStackSize, NativeUnwindConfig, MAX_NATIVE_STACK_SIZE};
+    use crate::native::NativeConfig;
+    use std::num::NonZeroUsize;
 
     #[test]
     fn native_unwind_default_tracks_native_engine_default() {
         let high_level = NativeUnwindConfig::default();
         let native = crate::native::NativeConfig::default();
 
-        assert_eq!(high_level.stack_size, native.stack_size as usize);
+        assert_eq!(
+            high_level.stack_size.get().get(),
+            chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE
+        );
         assert_eq!(high_level.symbolize, native.symbolize);
         assert_eq!(high_level.inline_frames, native.inline_frames);
         assert_eq!(high_level.max_frames, native.max_frames);
@@ -297,38 +305,39 @@ mod tests {
         assert!(!high_level.include_native_threads);
     }
 
-    // On 64-bit platforms, verify that oversized stack_size triggers a
-    // debug_assert in native_engine_config(). In release builds this would
-    // clamp to u32::MAX instead.
-    #[cfg(target_pointer_width = "64")]
     #[test]
-    #[should_panic(expected = "exceeds u32::MAX")]
-    fn native_engine_config_panics_on_oversized_stack_in_debug() {
-        let config = NativeUnwindConfig {
-            stack_size: u32::MAX as usize + 1,
-            ..Default::default()
-        };
-        let _ = config.native_engine_config();
+    fn native_stack_size_rejects_oversized_value() {
+        assert!(NativeStackSize::try_from(MAX_NATIVE_STACK_SIZE + 1).is_err());
     }
 
     #[test]
     fn native_unwind_config_materializes_native_engine_config() {
+        let Ok(stack_size) = NativeStackSize::try_from(4096) else {
+            panic!("valid native stack size was rejected");
+        };
+        let Some(max_frames) = NonZeroUsize::new(2048) else {
+            panic!("valid native max frame count was rejected");
+        };
         let config = NativeUnwindConfig {
             enabled: true,
-            stack_size: 4096,
+            stack_size,
             symbolize: false,
             inline_frames: false,
-            max_frames: 2048,
+            max_frames,
             hide_python_runtime: true,
             include_native_threads: true,
         };
 
-        let native = config.native_engine_config();
+        let native = NativeConfig::from(config);
 
-        assert_eq!(native.stack_size, 4096);
         assert!(!native.symbolize);
         assert!(!native.inline_frames);
-        assert_eq!(native.max_frames, 2048);
+        assert_eq!(native.max_frames.get(), 2048);
         assert!(native.hide_python_runtime);
+    }
+
+    #[test]
+    fn zero_stack_size_is_rejected() {
+        assert!(NativeStackSize::try_from(0).is_err());
     }
 }

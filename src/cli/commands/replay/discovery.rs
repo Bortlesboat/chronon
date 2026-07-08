@@ -1,44 +1,54 @@
 //! Discover the spool files (and bundle directories) that feed merged replay.
 
-use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use chronon_formats::collectors::binary_format::ProfileReader;
 
 use crate::cli::collector_factory;
-use crate::cli::merge_bundle::{self, read_process_metadata, MergeManifestProcess};
+use crate::cli::merge_bundle::{self, read_process_metadata, MergeBundle};
 use crate::cli::output::{warn_with, CliDiagnostic};
 use crate::cli::OutputFormat;
 
 use super::frame_table::build_frame_table_with_interner;
-use super::merge::{
-    load_or_build_manifest, next_owned_record, preview_with_remainder, MergeSource,
-};
+use super::merge::{preview_with_remainder, MergeSource};
 use super::single::replay_open_diagnostic;
 use super::types::IdentityGroup;
 
+#[derive(Clone, Copy)]
+pub(super) enum MergeSourceInput<'a> {
+    Paths(&'a [String]),
+    Bundle(&'a MergeBundle),
+}
+
 pub(super) fn discover_merge_sources(
-    inputs: &[String],
+    input: MergeSourceInput<'_>,
     format: OutputFormat,
     opcodes: bool,
 ) -> Result<Vec<MergeSource>, CliDiagnostic> {
     let mut source_specs = Vec::new();
     let mut next_identity_group = IdentityGroup(0);
+    let reject_empty_spools = matches!(input, MergeSourceInput::Paths(_));
+    let path_inputs = match input {
+        MergeSourceInput::Paths(inputs) => Some(inputs),
+        MergeSourceInput::Bundle(bundle) => {
+            source_specs.extend(load_bundle_specs(bundle, next_identity_group));
+            None
+        }
+    };
 
-    for raw in inputs {
+    for raw in path_inputs.into_iter().flatten() {
         let path = PathBuf::from(raw);
-        let file_type = path.metadata().map(|m| m.file_type()).map_err(|_| {
-            CliDiagnostic::error("Chronon couldn't find one of the requested merge inputs.")
-                .detail(format!("Missing path: {}", path.display()))
-                .fix("Check the input path and retry.")
-        })?;
+        let file_type = path
+            .metadata()
+            .map(|metadata| metadata.file_type())
+            .map_err(|error| merge_input_metadata_diagnostic(&path, &error))?;
 
         if file_type.is_file() {
             if merge_bundle::is_binary_profile_path(&path) {
-                source_specs.push(load_source_spec(path, None, next_identity_group)?);
+                source_specs.push(load_source_spec(path, next_identity_group)?);
                 next_identity_group.0 += 1;
                 continue;
             }
@@ -52,7 +62,7 @@ pub(super) fn discover_merge_sources(
             .fix("Pass `.bin`/`.chronon` files or a directory containing them."));
         }
 
-        let bundle_dirs = find_bundle_dirs(&path).map_err(|err| {
+        let (bundle_dirs, loose_spools) = scan_merge_inputs(&path).map_err(|err| {
             CliDiagnostic::error("Chronon couldn't inspect one of the merge input directories.")
                 .cause(err.to_string())
                 .fix("Check directory permissions and retry.")
@@ -66,17 +76,17 @@ pub(super) fn discover_merge_sources(
         }
 
         if let Some(bundle_dir) = bundle_dirs.into_iter().next() {
-            let bundle_specs = load_bundle_specs(&bundle_dir, next_identity_group)?;
+            let bundle = MergeBundle::load(&bundle_dir).map_err(|err| {
+                CliDiagnostic::error("Chronon couldn't load merge bundle metadata.")
+                    .cause(err.to_string())
+                    .fix("Check the bundle directory contents and retry.")
+            })?;
+            let bundle_specs = load_bundle_specs(&bundle, next_identity_group);
             next_identity_group.0 += 1;
             source_specs.extend(bundle_specs);
             continue;
         }
 
-        let loose_spools = find_binary_spools_recursive(&path).map_err(|err| {
-            CliDiagnostic::error("Chronon couldn't scan one of the merge input directories.")
-                .cause(err.to_string())
-                .fix("Check directory permissions and retry.")
-        })?;
         if loose_spools.is_empty() {
             return Err(
                 CliDiagnostic::error("Chronon couldn't find any binary profiles to merge in one of the input directories.")
@@ -86,12 +96,12 @@ pub(super) fn discover_merge_sources(
         }
 
         for spool in loose_spools {
-            source_specs.push(load_source_spec(spool, None, next_identity_group)?);
+            source_specs.push(load_source_spec(spool, next_identity_group)?);
             next_identity_group.0 += 1;
         }
     }
 
-    let mut shared_strings = FxHashMap::default();
+    let mut shared_strings = FxHashSet::default();
     let mut sources = Vec::with_capacity(source_specs.len());
     let mut empty_spools = Vec::new();
     // Opcode warnings only depend on (format, opcodes, python_version), and the
@@ -101,13 +111,27 @@ pub(super) fn discover_merge_sources(
     for spec in source_specs {
         let reader = ProfileReader::open(&spec.path)
             .map_err(|err| replay_open_diagnostic(&spec.path.display().to_string(), err))?;
-        let frame_table = build_frame_table_with_interner(&reader, &mut shared_strings);
-        let mut cursor = reader.replay_records();
-        let next_record = next_owned_record(&mut cursor).map_err(|err| {
-            CliDiagnostic::error("Chronon couldn't read one of the merged replay inputs.")
-                .cause(err)
-                .fix("The file may be truncated or corrupted.")
+        let frame_table =
+            build_frame_table_with_interner(&reader, &mut shared_strings).map_err(|error| {
+                CliDiagnostic::error("Chronon couldn't read a merged input's frame table.")
+                    .cause(error.to_string())
+                    .fix("The file may be truncated or corrupted.")
+            })?;
+        let cursor = reader.replay_records().map_err(|err| {
+            CliDiagnostic::error("Chronon couldn't open a merged replay input's sample stream.")
+                .cause(err.to_string())
+                .fix("Check that the file is readable and has not been replaced.")
         })?;
+        let (cursor, has_records) = match cursor.prime() {
+            Ok(primed) => primed,
+            Err(err) => {
+                return Err(CliDiagnostic::error(
+                    "Chronon couldn't read one of the merged replay inputs.",
+                )
+                .cause(err.to_string())
+                .fix("The file may be truncated or corrupted."));
+            }
+        };
         let python_version = reader.python_version().into();
         let opcode_plan = collector_factory::plan_opcode_labels(format, python_version, opcodes);
         if let Some(message) = opcode_plan.warning.as_deref() {
@@ -126,26 +150,30 @@ pub(super) fn discover_merge_sources(
             sample_interval,
             frame_table,
             cursor,
-            next_record,
-            cached_frame_list: None,
             identity_group: spec.identity_group,
             process_name: spec.display_name,
             pid_fallback: spec.pid_fallback,
             opcode_labels: opcode_plan.labels,
         };
 
-        if source.next_record.is_some() || source.sample_count > 0 {
+        if has_records || source.sample_count > 0 {
             sources.push(source);
         } else {
             empty_spools.push(source.path.clone());
         }
     }
 
-    if sources.is_empty() && !empty_spools.is_empty() {
+    if reject_empty_spools && sources.is_empty() && !empty_spools.is_empty() {
         return Err(empty_merge_spools_diagnostic(&empty_spools));
     }
 
     Ok(sources)
+}
+
+fn merge_input_metadata_diagnostic(path: &Path, error: &io::Error) -> CliDiagnostic {
+    CliDiagnostic::error("Chronon couldn't inspect one of the requested merge inputs.")
+        .cause(format!("{}: {error}", path.display()))
+        .fix("Check that the input exists and is accessible, then retry.")
 }
 
 fn empty_merge_spools_diagnostic(paths: &[PathBuf]) -> CliDiagnostic {
@@ -162,47 +190,29 @@ struct SourceSpec {
     pid_fallback: i32,
 }
 
-fn load_bundle_specs(
-    bundle_dir: &Path,
-    identity_group: IdentityGroup,
-) -> Result<Vec<SourceSpec>, CliDiagnostic> {
-    let manifest = load_or_build_manifest(bundle_dir)?;
-
-    manifest
+fn load_bundle_specs(bundle: &MergeBundle, identity_group: IdentityGroup) -> Vec<SourceSpec> {
+    bundle
+        .manifest
         .processes
-        .into_iter()
-        .map(|process| {
-            load_source_spec(
-                bundle_dir.join(&process.spool),
-                Some(process),
-                identity_group,
-            )
+        .iter()
+        .map(|process| SourceSpec {
+            path: bundle.dir.join(&process.spool),
+            identity_group,
+            display_name: process.display_name.clone(),
+            pid_fallback: process.pid,
         })
         .collect()
 }
 
 fn load_source_spec(
     path: PathBuf,
-    process: Option<MergeManifestProcess>,
     identity_group: IdentityGroup,
 ) -> Result<SourceSpec, CliDiagnostic> {
-    let metadata = match process {
-        Some(process) => Some(process),
-        None => read_process_metadata(&path)
-            .map_err(|err| {
-                CliDiagnostic::error("Chronon couldn't read subprocess metadata for merged replay.")
-                    .cause(err.to_string())
-                    .fix("Check the spool directory and retry, or replay the `.bin` files explicitly.")
-            })?
-            .map(|meta| {
-                let spool = path
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                MergeManifestProcess::from_metadata(meta, spool)
-            }),
-    };
+    let metadata = read_process_metadata(&path).map_err(|err| {
+        CliDiagnostic::error("Chronon couldn't read subprocess metadata for merged replay.")
+            .cause(err.to_string())
+            .fix("Check the spool directory and retry, or replay the `.bin` files explicitly.")
+    })?;
 
     let pid_fallback = metadata.as_ref().map_or(0, |meta| meta.pid);
     let display_name = metadata.and_then(|meta| meta.display_name);
@@ -214,25 +224,10 @@ fn load_source_spec(
     })
 }
 
-fn find_bundle_dirs(path: &Path) -> io::Result<Vec<PathBuf>> {
-    if merge_bundle::is_bundle_dir(path) {
-        return Ok(vec![path.to_path_buf()]);
-    }
-
-    let mut bundles = Vec::new();
-    scan_dirs(path, &mut |dir| {
+fn scan_merge_inputs(path: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    fn walk(dir: &Path, bundles: &mut Vec<PathBuf>, spools: &mut Vec<PathBuf>) -> io::Result<()> {
         if merge_bundle::is_bundle_dir(dir) {
             bundles.push(dir.to_path_buf());
-        }
-        Ok(())
-    })?;
-    bundles.sort();
-    Ok(bundles)
-}
-
-fn find_binary_spools_recursive(path: &Path) -> io::Result<Vec<PathBuf>> {
-    fn walk(dir: &Path, spools: &mut Vec<PathBuf>) -> io::Result<()> {
-        if merge_bundle::is_bundle_dir(dir) {
             return Ok(());
         }
         for entry in std::fs::read_dir(dir)? {
@@ -240,7 +235,7 @@ fn find_binary_spools_recursive(path: &Path) -> io::Result<Vec<PathBuf>> {
             let file_type = entry.file_type()?;
             let entry_path = entry.path();
             if file_type.is_dir() {
-                walk(&entry_path, spools)?;
+                walk(&entry_path, bundles, spools)?;
             } else if file_type.is_file() && merge_bundle::is_binary_profile_path(&entry_path) {
                 spools.push(entry_path);
             }
@@ -248,19 +243,27 @@ fn find_binary_spools_recursive(path: &Path) -> io::Result<Vec<PathBuf>> {
         Ok(())
     }
 
+    let mut bundles = Vec::new();
     let mut spools = Vec::new();
-    walk(path, &mut spools)?;
+    walk(path, &mut bundles, &mut spools)?;
+    bundles.sort();
     spools.sort();
-    Ok(spools)
+    Ok((bundles, spools))
 }
 
-fn scan_dirs(path: &Path, f: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
-    f(path)?;
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            scan_dirs(&entry.path(), f)?;
-        }
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::Path;
+
+    use super::merge_input_metadata_diagnostic;
+
+    #[test]
+    fn merge_input_metadata_diagnostic_preserves_io_error() {
+        let error = io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
+        let rendered = merge_input_metadata_diagnostic(Path::new("private.bin"), &error).render();
+
+        assert!(rendered.contains("private.bin"));
+        assert!(rendered.contains("access denied"));
     }
-    Ok(())
 }

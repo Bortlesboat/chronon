@@ -1,4 +1,4 @@
-//! Helpers for merged replay bundle discovery and process metadata.
+//! Merge bundle construction, persistence, and loading.
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -7,7 +7,6 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chronon_formats::collectors::binary_format::ProfileReader;
 use chronon_formats::collectors::utils::sidecar_path;
 
 pub const BUNDLE_SUFFIX: &str = "chronon.d";
@@ -61,18 +60,41 @@ pub struct MergeManifest {
 }
 
 impl MergeManifest {
-    #[must_use]
-    pub fn new(final_output: Option<String>, processes: Vec<MergeManifestProcess>) -> Self {
+    pub fn new(
+        final_output: Option<String>,
+        processes: Vec<MergeManifestProcess>,
+    ) -> io::Result<Self> {
         let created_at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        Self {
+            .map_err(io::Error::other)?
+            .as_millis()
+            .try_into()
+            .map_err(io::Error::other)?;
+        Ok(Self {
             version: 1,
             created_at_unix_ms,
             final_output,
             processes,
-        }
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeBundle {
+    pub dir: PathBuf,
+    pub manifest: MergeManifest,
+}
+
+impl MergeBundle {
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        let manifest = match read_manifest(dir)? {
+            Some(manifest) => sanitize_manifest(manifest),
+            None => build_manifest_from_bundle(dir, None)?,
+        };
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            manifest,
+        })
     }
 }
 
@@ -119,6 +141,9 @@ fn pid_from_bundle_process_spool_name(name: &str) -> Option<i32> {
         return None;
     }
     let pid = parts.next()?.parse().ok()?;
+    if pid <= 0 {
+        return None;
+    }
     if !matches!(parts.next()?, "bin" | "chronon") {
         return None;
     }
@@ -134,13 +159,6 @@ pub fn is_bundle_process_spool_name(name: &str) -> bool {
 }
 
 #[must_use]
-pub fn is_bundle_process_spool_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(is_bundle_process_spool_name)
-}
-
-#[must_use]
 pub fn is_process_metadata_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -153,9 +171,25 @@ fn bundle_process_spools(bundle_dir: &Path) -> io::Result<Vec<PathBuf>> {
     for entry in std::fs::read_dir(bundle_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if is_bundle_process_spool_path(&path) {
-            spools.push(path);
+        let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        let Some(rest) = file_name.strip_prefix("process.") else {
+            continue;
+        };
+        let Some((pid_part, extension)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if pid_part.contains('.') || !matches!(extension, "bin" | "chronon") {
+            continue;
         }
+        if pid_from_bundle_process_spool_name(file_name).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid process spool filename: {}", path.display()),
+            ));
+        }
+        spools.push(path);
     }
 
     spools.sort();
@@ -280,14 +314,30 @@ fn read_optional_to_string(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("invalid value for '{field}': {value:?}: {source}")]
+struct ManifestFieldParseError<E> {
+    field: String,
+    value: String,
+    #[source]
+    source: E,
+}
+
 fn parse_field<T>(field: &str, value: &str) -> io::Result<T>
 where
     T: std::str::FromStr,
-    T::Err: std::fmt::Display,
+    T::Err: std::error::Error + Send + Sync + 'static,
 {
-    value
-        .parse::<T>()
-        .map_err(|err| io::Error::other(format!("invalid value for '{field}': {value:?}: {err}")))
+    value.parse::<T>().map_err(|source| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            ManifestFieldParseError {
+                field: field.to_string(),
+                value: value.to_string(),
+                source,
+            },
+        )
+    })
 }
 
 fn parse_process_line(value: &str) -> io::Result<MergeManifestProcess> {
@@ -321,7 +371,7 @@ fn sanitize_inline(value: &str) -> Cow<'_, str> {
 }
 
 #[must_use]
-pub fn sanitize_manifest(mut manifest: MergeManifest) -> MergeManifest {
+fn sanitize_manifest(mut manifest: MergeManifest) -> MergeManifest {
     manifest
         .processes
         .retain(|process| is_bundle_process_spool_name(&process.spool));
@@ -339,7 +389,12 @@ pub fn build_manifest_from_bundle(
             continue;
         };
         let spool_name = file_name.to_string();
-        let spool_pid = pid_from_bundle_process_spool_name(file_name).unwrap_or_default();
+        let spool_pid = pid_from_bundle_process_spool_name(file_name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid process spool filename: {}", spool.display()),
+            )
+        })?;
         let process = match metadata {
             Some(meta) => MergeManifestProcess::from_metadata(meta, spool_name),
             None => MergeManifestProcess {
@@ -351,24 +406,7 @@ pub fn build_manifest_from_bundle(
         processes.push(process);
     }
 
-    Ok(MergeManifest::new(
-        final_output.map(ToOwned::to_owned),
-        processes,
-    ))
-}
-
-pub fn manifest_has_replayable_samples(
-    bundle_dir: &Path,
-    manifest: &MergeManifest,
-) -> io::Result<bool> {
-    for process in &manifest.processes {
-        let reader =
-            ProfileReader::open(bundle_dir.join(&process.spool)).map_err(io::Error::other)?;
-        if reader.sample_count() > 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    MergeManifest::new(final_output.map(ToOwned::to_owned), processes)
 }
 
 #[cfg(test)]
@@ -437,10 +475,9 @@ mod tests {
         };
         write_manifest(&bundle_dir, &expected).expect("write manifest");
 
-        let actual = read_manifest(&bundle_dir)
-            .expect("read manifest")
-            .expect("manifest present");
-        assert_eq!(actual, expected);
+        let actual = MergeBundle::load(&bundle_dir).expect("load bundle");
+        assert_eq!(actual.dir, bundle_dir);
+        assert_eq!(actual.manifest, expected);
     }
 
     #[test]
@@ -510,5 +547,15 @@ mod tests {
         assert_eq!(manifest.processes.len(), 1);
         assert_eq!(manifest.processes[0].pid, 123);
         assert_eq!(manifest.processes[0].spool, "process.123.bin");
+    }
+
+    #[test]
+    fn build_manifest_from_bundle_rejects_invalid_process_pid() {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("process.invalid.bin"), b"").expect("write spool");
+
+        let error = build_manifest_from_bundle(dir.path(), None)
+            .expect_err("invalid process spool PID should fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

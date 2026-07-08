@@ -122,10 +122,12 @@ Add to `analyze.py`:
 ```python
 # 3. Load and inspect
 profile = chronon.read_profile("profile.bin")
+interval_us = profile.sample_interval_us
+assert interval_us is not None
 
 print(f"Python version: {'.'.join(map(str, profile.python_version))}")
 print(f"Samples:        {profile.sample_count}")
-print(f"Interval:       {profile.sample_interval_us}us")
+print(f"Interval:       {interval_us}us")
 ```
 
 ```
@@ -211,15 +213,17 @@ Now look at where time is spent line by line:
 from collections import Counter
 
 line_times = Counter()
+interval_us = profile.sample_interval_us
+assert interval_us is not None
 for sample in profile:
     if len(sample) == 0:
         continue
     leaf = sample[0]
     if "target.py" in leaf.file:
-        line_times[leaf.line] += profile.sample_interval_us
+        line_times[leaf.line] += interval_us
 
 print("\nHottest lines (self time):")
-total_us = profile.sample_interval_us * total
+total_us = interval_us * total
 for line, time_us in line_times.most_common(5):
     pct = time_us / total_us * 100
     print(f"  line {line:3d}: {time_us / 1000:7.1f}ms  ({pct:.1f}%)")

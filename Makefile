@@ -10,7 +10,8 @@ RUSTUP              ?= rustup
 UV                  ?= uv
 UV_PYTHON           ?= python3
 UV_VENV_DIR         ?= .venv
-CLIPPY_ARGS         ?= --all-targets --all-features -- -D warnings
+CLIPPY_ARGS         ?= --workspace --all-targets -- -D warnings
+STRICT_CLIPPY_ARGS  ?= --workspace --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable
 PYTHON_PATHS        ?= python/chronon python/tests
 PYTEST_ARGS         ?= --import-mode=importlib python/tests -q
 PY_COVERAGE_DIR     ?= target/llvm-cov
@@ -29,18 +30,18 @@ UNAME_S := $(shell uname -s)
 
 .PHONY: build build-release install
 
-build:                          ## Debug build (all features)
-	$(CARGO) build --all-features
+build:                          ## Debug build
+	$(CARGO) build
 
 build-release:                  ## Optimised release build
-	$(CARGO) build --release --all-features
+	$(CARGO) build --release
 ifeq ($(UNAME_S),Darwin)
 	@echo "\n-> Codesigning for macOS debugger entitlement"
 	scripts/codesign_macos_debugger.sh
 endif
 
 install: build-release          ## Install chronon to ~/.cargo/bin
-	$(CARGO) install --path . --all-features
+	$(CARGO) install --path .
 
 # ---------------------------------------------------------------
 #  Quality
@@ -49,13 +50,14 @@ install: build-release          ## Install chronon to ~/.cargo/bin
 .PHONY: check fmt lint py py-env py-lint py-typecheck py-format py-fix py-check py-test py-coverage py-coverage-html py-coverage-open test test-unit bench
 
 check:                          ## Type-check without codegen
-	$(CARGO) check --all-targets --all-features
+	$(CARGO) check --all-targets
 
 fmt:                            ## Format all code (rustfmt)
 	$(CARGO) fmt --all
 
 lint:                           ## Clippy with warnings as errors
 	$(CARGO) clippy $(CLIPPY_ARGS)
+	$(CARGO) clippy $(STRICT_CLIPPY_ARGS)
 
 py: py-check                    ## Run default Python quality checks
 
@@ -155,13 +157,13 @@ py-coverage-open: py-coverage-html
 
 test:                           ## Run all tests (sudo on macOS for task_for_pid)
 ifeq ($(UNAME_S),Darwin)
-	sudo -E $(CARGO) test --all-features
+	sudo -E $(CARGO) test
 else
-	$(CARGO) test --all-features
+	$(CARGO) test
 endif
 
 test-unit:                      ## Unit tests only (no integration tests, no sudo)
-	$(CARGO) test --all-features --lib
+	$(CARGO) test --lib
 
 bench:                          ## Run benchmarks (set CHRONON_BENCH_PYTHON)
 	$(CARGO) bench
@@ -173,11 +175,11 @@ bench:                          ## Run benchmarks (set CHRONON_BENCH_PYTHON)
 .PHONY: coverage coverage-html
 
 coverage:                       ## Generate lcov coverage report
-	$(CARGO) llvm-cov --all-features --lcov --output-path lcov.info
+	$(CARGO) llvm-cov --lcov --output-path lcov.info
 	@echo "-> lcov.info written"
 
 coverage-html:                  ## Open HTML coverage report in browser
-	$(CARGO) llvm-cov --all-features --html
+	$(CARGO) llvm-cov --html
 	@echo "-> Opening target/llvm-cov/html/index.html"
 	@open target/llvm-cov/html/index.html 2>/dev/null || \
 	 xdg-open target/llvm-cov/html/index.html 2>/dev/null || \

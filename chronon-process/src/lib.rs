@@ -21,9 +21,9 @@
 //! # Reading memory from a live process
 //!
 //! ```rust,no_run
-//! use chronon_process::{attach, ProcessMemory, RemoteAddress, StructOffset};
+//! use chronon_process::{attach, Error, Pid, ProcessMemory, RemoteAddress, StructOffset};
 //!
-//! let handle = attach(12345)?;
+//! let handle = attach(Pid::from_raw(12345))?;
 //!
 //! // Read a u64 from the target process.
 //! let val = handle.read_u64(RemoteAddress::new(0x7f_0000_1000))?;
@@ -31,7 +31,9 @@
 //!
 //! // Read a field at a struct offset.
 //! let base = RemoteAddress::new(0x7f_0000_2000);
-//! let thread_id = handle.read_u64(base + StructOffset::new(0x10))?;
+//! let thread_id_addr = base.checked_offset(StructOffset::new(0x10))
+//!     .ok_or_else(|| Error::InvalidData("thread id address overflow".into()))?;
+//! let thread_id = handle.read_u64(thread_id_addr)?;
 //!
 //! // Bulk read into a local buffer.
 //! let buf = handle.read_memory(base, 256)?;
@@ -42,7 +44,7 @@
 //! # Testing with a mock process
 //!
 //! ```rust
-//! use chronon_process::{MockProcess, ProcessMemory, RemoteAddress, StructOffset};
+//! use chronon_process::{Error, MockProcess, ProcessMemory, RemoteAddress, StructOffset};
 //!
 //! let mock = MockProcess::new(42);
 //!
@@ -51,11 +53,14 @@
 //! mock.set_value(base + 8, 0xCAFE_u32);
 //!
 //! let addr = RemoteAddress::new(base);
-//! let ptr = mock.read_u64(addr).unwrap();
+//! let ptr = mock.read_u64(addr)?;
 //! assert_eq!(ptr, 0xDEAD_BEEF);
 //!
-//! let tag = mock.read_u32(addr + StructOffset::new(8)).unwrap();
+//! let tag_addr = addr.checked_offset(StructOffset::new(8))
+//!     .ok_or_else(|| Error::InvalidData("tag address overflow".into()))?;
+//! let tag = mock.read_u32(tag_addr)?;
 //! assert_eq!(tag, 0xCAFE);
+//! # Ok::<(), Error>(())
 //! ```
 //!
 //! # Reading memory from a Linux core file
@@ -104,14 +109,14 @@
 //! }
 //!
 //! impl ThreadCapture for ReplayCapture {
-//!     fn capture_inner(&self, tid: NativeThreadId) -> Option<CapturedState> {
+//!     fn capture_inner(&self, tid: NativeThreadId) -> chronon_process::Result<CapturedState> {
 //!         let regs = X86_64Regs::new(
 //!             self.instruction_pointer,
 //!             self.stack_base,
 //!             self.stack_base + self.stack_snapshot.len() as u64,
 //!         );
-//!         Some(CapturedState {
-//!             tid: tid.as_u64() as i32,
+//!         Ok(CapturedState {
+//!             thread_identity: tid.into(),
 //!             regs: CapturedRegs::X86_64(regs),
 //!             stack: StackAccess::Buffer {
 //!                 data: self.stack_snapshot.clone(),
@@ -121,23 +126,49 @@
 //!     }
 //! }
 //! ```
+#[cfg(target_os = "linux")]
+mod auxv;
 pub mod capture;
 pub mod children;
 pub mod elf;
+#[cfg(target_os = "linux")]
+pub mod proc_maps;
 pub mod process;
 pub mod startup;
 pub mod state;
 pub mod types;
 
 pub use capture::{CapturedState, StackAccess, ThreadCapture};
+pub use nix::unistd::Pid;
 pub use process::{attach, environment_variable, MockProcess, Process, ProcessMemory, RemoteRead};
 pub use state::{
-    confirm_exit_immediate, poll_exit_watcher, try_new_exit_watcher, CpuState, ProcessExitState,
-    ProcessExitWatcher, ProcessImageIdentity,
+    confirm_exit_immediate, CpuState, ProcessExitState, ProcessExitWatcher, ProcessImageIdentity,
 };
+#[cfg(target_os = "macos")]
+pub use types::address::LibprocThreadHandle;
 pub use types::address::{AddressDiff, NativeThreadId, RemoteAddress, StructOffset};
-pub use types::error::{Error, ErrorContext, MergeAlignmentCause, Result};
+pub use types::error::{
+    BinaryFormat, Error, ErrorContext, MergeAlignmentCause, PyLongOverflowCause,
+    RemoteObjectErrorCause, RemoteObjectKind, Result,
+};
 pub use types::registers::{Aarch64Regs, CapturedRegs, X86_64Regs};
+
+/// Index of the basename within a path string, or 0 if no `/` is present.
+#[inline]
+#[must_use]
+pub fn basename_start(path: &str) -> usize {
+    memchr::memrchr(b'/', path.as_bytes()).map_or(0, |index| index + 1)
+}
+
+/// Convert the unsigned process identifier returned by [`std::process::Child`]
+/// into the signed identifier used by Unix process APIs.
+///
+/// # Errors
+///
+/// Returns [`Error::ProcessIdOutOfRange`] when the identifier exceeds `i32`.
+pub fn process_id_from_u32(pid: u32) -> Result<i32> {
+    i32::try_from(pid).map_err(|_| Error::ProcessIdOutOfRange { pid })
+}
 
 #[cfg(target_os = "linux")]
 pub use process::linux::LinuxProcess;

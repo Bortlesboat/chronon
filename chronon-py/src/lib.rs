@@ -74,32 +74,34 @@
 //! ```
 use pyo3::prelude::*;
 
+mod capture;
+mod convert;
 mod error;
-mod profiler;
-mod profiler_common;
-mod profiler_internal;
-mod profiler_types;
+mod job;
+mod live;
+mod loops;
 mod reader;
+mod stream;
 mod thread_flags;
 
 /// Python module for chronon profiler.
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(profiler::profile_process, m)?)?;
-    m.add_function(wrap_pyfunction!(profiler::stream_process, m)?)?;
-    m.add_function(wrap_pyfunction!(profiler::is_python_process, m)?)?;
+    m.add_function(wrap_pyfunction!(job::profile_process, m)?)?;
+    m.add_function(wrap_pyfunction!(stream::stream_process, m)?)?;
+    m.add_function(wrap_pyfunction!(live::is_python_process, m)?)?;
     m.add_function(wrap_pyfunction!(reader::read_profile, m)?)?;
 
     let types = PyModule::new(m.py(), "types")?;
-    types.add_class::<profiler_common::Profiler>()?;
-    types.add_class::<profiler_types::SamplingMode>()?;
-    types.add_class::<profiler_types::JobState>()?;
-    types.add_class::<profiler_types::ProfileRunResult>()?;
-    types.add_class::<profiler_types::ProfileProcessJob>()?;
-    types.add_class::<profiler_types::SampleRecord>()?;
-    types.add_class::<profiler_types::ProcessRecordStream>()?;
-    types.add_class::<profiler_types::FrameSnapshot>()?;
-    types.add_class::<profiler_types::ThreadSnapshot>()?;
+    types.add_class::<live::Profiler>()?;
+    types.add_class::<capture::SamplingMode>()?;
+    types.add_class::<job::JobState>()?;
+    types.add_class::<job::ProfileRunResult>()?;
+    types.add_class::<job::ProfileProcessJob>()?;
+    types.add_class::<stream::SampleRecord>()?;
+    types.add_class::<stream::ProcessRecordStream>()?;
+    types.add_class::<convert::FrameSnapshot>()?;
+    types.add_class::<convert::ThreadSnapshot>()?;
     types.add_class::<reader::Profile>()?;
     types.add_class::<reader::Sample>()?;
     types.add_class::<reader::SampleIter>()?;

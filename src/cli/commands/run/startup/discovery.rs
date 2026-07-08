@@ -5,13 +5,21 @@ use std::process::Child;
 use std::time::Duration;
 
 use chronon_process::children::discover_children;
-use chronon_process::startup::ExecutableKind;
-use chronon_process::state::{process_exists, process_image_identity};
+#[cfg(target_os = "linux")]
+pub(super) use chronon_process::startup::linux::{
+    classify_process_executable, process_has_loaded_libpython,
+};
+#[cfg(target_os = "macos")]
+pub(super) use chronon_process::startup::macos::{
+    classify_process_executable, process_has_loaded_libpython,
+};
+use chronon_process::state::{process_image_identity, process_liveness, ProcessLiveness};
+use chronon_process::Pid;
 use chronon_suspend::ProcessExit;
 
 use super::super::lifecycle::{kill_descendants, kill_direct_children_best_effort};
 use super::error::{multiple_python_children_error, StartupError};
-use super::types::{StartupProbeContext, StartupResult, StartupTarget};
+use super::types::{ForkedChildPolicy, StartupProbeContext, StartupResult, StartupTarget};
 
 /// Maximum retry attempts when killing a child after a failed startup probe.
 ///
@@ -33,35 +41,53 @@ const FAILED_SPAWN_CLEANUP_MAX_RETRIES: usize = 5;
 #[cfg(target_os = "macos")]
 const FAILED_SPAWN_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
-#[cfg(target_os = "linux")]
-pub(super) fn process_has_loaded_libpython(pid: i32) -> bool {
-    chronon_process::startup::linux::process_has_loaded_libpython(pid)
+pub(super) fn python_child_pids(root_pid: i32) -> StartupResult<Vec<i32>> {
+    let mut python_children = Vec::new();
+    for child in discover_children(Pid::from_raw(root_pid))
+        .map_err(|source| StartupError::ChildDiscovery { root_pid, source })?
+    {
+        let pid = child.as_raw();
+        match direct_child_looks_like_python(pid) {
+            Ok(true) => python_children.push(pid),
+            Ok(false) => {}
+            Err(error) => {
+                let liveness = process_liveness(Pid::from_raw(pid)).ok();
+                if should_skip_child_snapshot(&error, liveness) {
+                    tracing::debug!(
+                        target: "chronon::startup::children",
+                        root_pid,
+                        child_pid = pid,
+                        "direct child changed or exited during startup classification; ignoring stale snapshot"
+                    );
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(python_children)
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn process_has_loaded_libpython(pid: i32) -> bool {
-    chronon_process::startup::macos::process_has_loaded_libpython(pid)
+/// Decide whether an error belongs to a stale process-tree snapshot rather
+/// than the currently running child. Snapshot-specific inspection failures
+/// win even if the PID still appears alive because Linux exposes that exact
+/// state while a child is in `exec`.
+fn should_skip_child_snapshot(error: &StartupError, liveness: Option<ProcessLiveness>) -> bool {
+    matches!(liveness, Some(ProcessLiveness::Gone))
+        || matches!(
+            error,
+            StartupError::Classification { source, .. }
+                if source.is_process_snapshot_unavailable()
+        )
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn classify_process_executable(pid: i32) -> ExecutableKind {
-    chronon_process::startup::linux::classify_process_executable(pid)
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn classify_process_executable(pid: i32) -> ExecutableKind {
-    chronon_process::startup::macos::classify_process_executable(pid)
-}
-
-pub(super) fn python_child_pids(root_pid: i32) -> Vec<i32> {
-    discover_children(root_pid)
-        .into_iter()
-        .filter(|pid| direct_child_looks_like_python(*pid))
-        .collect()
-}
-
-pub(super) fn direct_child_looks_like_python(pid: i32) -> bool {
-    classify_process_executable(pid).is_python_binary() || process_has_loaded_libpython(pid)
+pub(super) fn direct_child_looks_like_python(pid: i32) -> StartupResult<bool> {
+    let kind = classify_process_executable(pid)
+        .map_err(|source| StartupError::Classification { pid, source })?;
+    if kind.is_python_binary() {
+        return Ok(true);
+    }
+    process_has_loaded_libpython(pid).map_err(|source| StartupError::Classification { pid, source })
 }
 
 /// Outcome of probing a wrapper's direct children for an unwinder target.
@@ -102,23 +128,31 @@ pub(super) fn try_create_direct_child_target(
             // The child was here when we scanned /proc but has already
             // exited. Surface that directly instead of grinding on through
             // the deadline and reporting a generic timeout.
-            Err(_) if !process_exists(child_pid) => {
-                tracing::debug!(
-                    target: "chronon::startup::children",
-                    root_pid,
-                    child_pid,
-                    "single Python child exited before unwinder creation; reporting process_gone"
-                );
-                Err(StartupError::process_gone(ProcessExit::Disappeared))
-            }
-            Err(err) => Ok(DirectChildProbe::NotReady(err)),
+            Err(err) => match process_liveness(Pid::from_raw(child_pid)) {
+                Ok(ProcessLiveness::Gone) => {
+                    tracing::debug!(
+                        target: "chronon::startup::children",
+                        root_pid,
+                        child_pid,
+                        "single Python child exited before unwinder creation; reporting process_gone"
+                    );
+                    Err(StartupError::process_gone(ProcessExit::Disappeared))
+                }
+                Ok(ProcessLiveness::Alive) => Ok(DirectChildProbe::NotReady(err)),
+                Err(source) => Err(StartupError::Operation {
+                    step: "checking child liveness",
+                    source: Box::new(source),
+                }),
+            },
         },
         _ => Err(multiple_python_children_error(context, candidates)),
     }
 }
 
 pub(crate) fn attached_pid_executable(pid: i32) -> String {
-    process_image_identity(pid)
+    process_image_identity(Pid::from_raw(pid))
+        .ok()
+        .flatten()
         .map(|identity| identity.executable_path().to_owned())
         .unwrap_or_else(|| format!("pid {pid}"))
 }
@@ -132,8 +166,13 @@ fn cleanup_failed_spawn_child_with_retries(
     child: &mut Child,
     max_retries: usize,
     retry_interval: Duration,
-) -> Result<(), String> {
-    let pid = child.id() as i32;
+) -> Result<(), ChildCleanupError> {
+    let pid = super::super::lifecycle::child_pid(child).map_err(|error| ChildCleanupError {
+        process_id: Some(error),
+        kill: None,
+        wait: None,
+        timed_out: false,
+    })?;
     tracing::debug!(
         target: "chronon::startup::cleanup",
         pid,
@@ -164,7 +203,7 @@ fn cleanup_failed_spawn_child_with_retries(
     }
 
     kill_descendants(pid);
-    let mut cleanup_error = match child.kill() {
+    let mut kill_error = match child.kill() {
         Ok(()) => None,
         // ESRCH: process is already gone, not an error.
         Err(ref err) if is_benign_child_cleanup_error(err) => {
@@ -175,8 +214,9 @@ fn cleanup_failed_spawn_child_with_retries(
             );
             return Ok(());
         }
-        Err(err) => Some(format!("failed to kill child process: {err}")),
+        Err(err) => Some(err),
     };
+    let mut wait_error = None;
 
     for _ in 0..max_retries {
         match child.try_wait() {
@@ -184,39 +224,31 @@ fn cleanup_failed_spawn_child_with_retries(
             Ok(None) => std::thread::sleep(retry_interval),
             Err(err) if is_benign_child_cleanup_error(&err) => return Ok(()),
             Err(err) => {
-                let wait_err = format!("failed waiting for killed child: {err}");
-                cleanup_error = Some(match cleanup_error {
-                    Some(prev) => format!("{prev}; {wait_err}"),
-                    None => wait_err,
-                });
+                wait_error = Some(err);
                 break;
             }
         }
     }
 
-    match child.try_wait() {
+    let timed_out = match child.try_wait() {
         Ok(Some(_)) => return Ok(()),
-        Ok(None) => {
-            // The child is still alive after SIGKILL and all retries. This
-            // typically means a D-state (uninterruptible kernel sleep, e.g.
-            // stuck NFS). An unbounded wait would hang the profiler, so we
-            // give up and let the OS reap the zombie when the profiler exits.
-            let wait_err = "child did not exit after SIGKILL; leaving for OS reap".to_string();
-            cleanup_error = Some(match cleanup_error {
-                Some(prev) => format!("{prev}; {wait_err}"),
-                None => wait_err,
-            });
-        }
+        Ok(None) => true,
         Err(err) => {
-            let wait_err = format!("final wait attempt failed: {err}");
-            cleanup_error = Some(match cleanup_error {
-                Some(prev) => format!("{prev}; {wait_err}"),
-                None => wait_err,
-            });
+            wait_error = Some(err);
+            false
         }
-    }
+    };
 
-    let result = cleanup_error.map_or(Ok(()), Err);
+    let result = if kill_error.is_none() && wait_error.is_none() && !timed_out {
+        Ok(())
+    } else {
+        Err(ChildCleanupError {
+            process_id: None,
+            kill: kill_error.take(),
+            wait: wait_error,
+            timed_out,
+        })
+    };
     match &result {
         Ok(()) => tracing::debug!(
             target: "chronon::startup::cleanup",
@@ -235,6 +267,59 @@ fn cleanup_failed_spawn_child_with_retries(
     result
 }
 
+#[derive(Debug)]
+struct ChildCleanupError {
+    process_id: Option<chronon::Error>,
+    kill: Option<std::io::Error>,
+    wait: Option<std::io::Error>,
+    timed_out: bool,
+}
+
+impl std::fmt::Display for ChildCleanupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut separator = "";
+        if let Some(error) = &self.process_id {
+            write!(formatter, "invalid child process identifier: {error}")?;
+            separator = "; ";
+        }
+        if let Some(error) = &self.kill {
+            write!(
+                formatter,
+                "{separator}failed to kill child process: {error}"
+            )?;
+            separator = "; ";
+        }
+        if let Some(error) = &self.wait {
+            write!(
+                formatter,
+                "{separator}failed waiting for killed child: {error}"
+            )?;
+            separator = "; ";
+        }
+        if self.timed_out {
+            write!(
+                formatter,
+                "{separator}child did not exit after SIGKILL; leaving for OS reap"
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ChildCleanupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.process_id
+            .as_ref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+            .or_else(|| {
+                self.wait
+                    .as_ref()
+                    .or(self.kill.as_ref())
+                    .map(|error| error as &(dyn std::error::Error + 'static))
+            })
+    }
+}
+
 pub(super) fn cleanup_failed_spawn_startup_child(
     child: &mut Child,
     pid: i32,
@@ -248,7 +333,7 @@ pub(super) fn cleanup_failed_spawn_startup_child(
         // direct children we can still see — by the time we get here the
         // wrapper may already be reaped and its children reparented to init,
         // in which case this is a no-op.
-        if context.forked_child_policy().should_follow() {
+        if matches!(context.forked_child_policy(), ForkedChildPolicy::Follow) {
             tracing::debug!(
                 target: "chronon::startup::cleanup",
                 pid,
@@ -271,7 +356,7 @@ pub(super) fn cleanup_failed_spawn_startup_child(
         error = %err,
         "spawn startup probing failed; cleaning up child"
     );
-    if context.forked_child_policy().should_follow() {
+    if matches!(context.forked_child_policy(), ForkedChildPolicy::Follow) {
         // Only wrappers have grandchildren we need to mop up. For a bare
         // Python target, those "children" are subprocesses Python itself
         // launched and are not ours to kill.
@@ -299,5 +384,82 @@ pub(super) fn cleanup_failed_spawn_startup_child(
             );
             Err(err.with_cleanup(cleanup_err))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chronon_process::startup::ExecutableClassificationError;
+
+    #[cfg(target_os = "linux")]
+    fn executable_error(code: i32) -> StartupError {
+        StartupError::Classification {
+            pid: 123,
+            source: ExecutableClassificationError::ProcessExecutable {
+                pid: 123,
+                source: std::io::Error::from_raw_os_error(code),
+            },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_enoent_is_skipped_even_while_pid_looks_alive() {
+        assert!(should_skip_child_snapshot(
+            &executable_error(libc::ENOENT),
+            Some(ProcessLiveness::Alive),
+        ));
+        assert!(should_skip_child_snapshot(
+            &executable_error(libc::ESRCH),
+            None,
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_permission_error_is_not_skipped_for_live_child() {
+        assert!(!should_skip_child_snapshot(
+            &executable_error(libc::EACCES),
+            Some(ProcessLiveness::Alive),
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn any_error_is_skipped_for_gone_child() {
+        assert!(should_skip_child_snapshot(
+            &StartupError::Invariant { detail: "test" },
+            Some(ProcessLiveness::Gone),
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unavailable_executable_is_a_transient_snapshot_error() {
+        let error = StartupError::Classification {
+            pid: 123,
+            source: ExecutableClassificationError::ProcessExecutableUnavailable { pid: 123 },
+        };
+        assert!(should_skip_child_snapshot(
+            &error,
+            Some(ProcessLiveness::Alive)
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn executable_permission_error_is_not_suppressed() {
+        let error = StartupError::Classification {
+            pid: 123,
+            source: ExecutableClassificationError::ProcessExecutableInspection {
+                pid: 123,
+                source: chronon::Error::PermissionDenied("pid 123".to_owned()),
+            },
+        };
+        assert!(!should_skip_child_snapshot(
+            &error,
+            Some(ProcessLiveness::Alive)
+        ));
     }
 }

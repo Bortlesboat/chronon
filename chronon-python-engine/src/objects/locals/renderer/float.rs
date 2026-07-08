@@ -20,11 +20,11 @@ fn read_py_float<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
 ) -> chronon_process::Result<f64> {
-    let size = offsets.float_object.size as usize;
-    let off = offsets.float_object.ob_fval as usize;
+    let size = offsets.float_object.size.as_usize();
+    let off = offsets.float_object.ob_fval.as_usize();
     let read_len = size.max(off + std::mem::size_of::<f64>());
     let buf = handle.read_memory(addr, read_len)?;
-    let bits = get_member_u64(&buf, off);
+    let bits = get_member_u64(&buf, off)?;
     Ok(f64::from_ne_bytes(bits.to_ne_bytes()))
 }
 

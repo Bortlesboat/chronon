@@ -3,18 +3,17 @@
 use std::path::Path;
 
 use chronon::python::stack::ThreadStatus;
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon::{FrameList, HybridStack};
-use chronon_formats::collectors::utils::sidecar_path;
 use chronon_formats::collectors::{Collector, SpeedscopeCollector};
 
-mod collector_common;
-use collector_common::*;
+use crate::collector_common::*;
 mod speedscope_collector {
     use super::*;
 
     fn new_speedscope_collector(output_path: &str) -> SpeedscopeCollector {
-        SpeedscopeCollector::new(output_path, 1_000_000, 1000).expect("create speedscope collector")
+        SpeedscopeCollector::new(output_path, 1_000_000, std::num::NonZeroU64::new(1000))
+            .expect("create speedscope collector")
     }
 
     #[test]
@@ -183,8 +182,12 @@ mod speedscope_collector {
         // GIVEN
         let sample_interval_us = 1000u64;
         let (_temp, output_path) = temp_output_path();
-        let mut collector = SpeedscopeCollector::new(&output_path, 1_000_000, sample_interval_us)
-            .expect("create speedscope collector");
+        let mut collector = SpeedscopeCollector::new(
+            &output_path,
+            1_000_000,
+            std::num::NonZeroU64::new(sample_interval_us),
+        )
+        .expect("create speedscope collector");
         let frames = vec![make_frame("func", "test.py", 1)];
 
         // WHEN
@@ -213,8 +216,12 @@ mod speedscope_collector {
         // GIVEN
         let sample_interval_us = 1000u64;
         let (_temp, output_path) = temp_output_path();
-        let mut collector = SpeedscopeCollector::new(&output_path, 1_000_000, sample_interval_us)
-            .expect("create speedscope collector");
+        let mut collector = SpeedscopeCollector::new(
+            &output_path,
+            1_000_000,
+            std::num::NonZeroU64::new(sample_interval_us),
+        )
+        .expect("create speedscope collector");
 
         let frames_a = vec![
             make_frame("root", "test.py", 1),
@@ -435,7 +442,6 @@ mod speedscope_collector {
     fn test_speedscope_finish_cleans_spool_dir() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let spool_dir = sidecar_path(Path::new(&output_path), "spool.d");
         let mut collector = new_speedscope_collector(&output_path);
         let frames = vec![make_frame("func", "test.py", 1)];
 
@@ -449,19 +455,26 @@ mod speedscope_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        assert!(
-            spool_dir.exists(),
-            "spool dir should exist during collection"
-        );
+        let output = Path::new(&output_path);
+        let spool_prefix = format!("{}.spool.d.", output.file_name().unwrap().to_string_lossy());
+        let spool_dir = output
+            .parent()
+            .unwrap()
+            .read_dir()
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&spool_prefix))
+            })
+            .expect("owned spool directory should exist during collection");
         Box::new(collector)
             .finish(&output_path)
             .expect("Failed to finish");
 
         // THEN
-        assert!(
-            !spool_dir.exists(),
-            "finish should remove per-thread spool files"
-        );
+        assert!(!spool_dir.exists());
     }
 
     #[test]
@@ -541,7 +554,7 @@ mod speedscope_collector {
         );
     }
 
-    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_speedscope_native_metadata_includes_source_column_module_and_offset() {
         let (_temp, output_path) = temp_output_path();
@@ -582,7 +595,7 @@ mod speedscope_collector {
         assert_eq!(frame["offset"].as_u64(), Some(0x123));
     }
 
-    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_speedscope_native_frames_collapse_distinct_pcs_and_rcs() {
         // Regression: previously the dedup key included `sym.offset` and used
@@ -724,8 +737,12 @@ mod speedscope_collector {
         // weight, so endValue still equals real wall-clock duration.
         let sample_interval_us = 100_000u64; // 100ms, matches the workload that surfaced this
         let (_temp, output_path) = temp_output_path();
-        let mut collector = SpeedscopeCollector::new(&output_path, 0, sample_interval_us)
-            .expect("create speedscope collector");
+        let mut collector = SpeedscopeCollector::new(
+            &output_path,
+            0,
+            std::num::NonZeroU64::new(sample_interval_us),
+        )
+        .expect("create speedscope collector");
         let frames_a = vec![make_frame("a", "test.py", 1)];
         let frames_b = vec![make_frame("b", "test.py", 2)];
         let list_a = make_frame_list(&frames_a);
@@ -773,8 +790,12 @@ mod speedscope_collector {
         // Use the configured interval as the initial estimate instead.
         let sample_interval_us = 50_000u64;
         let (_temp, output_path) = temp_output_path();
-        let mut collector = SpeedscopeCollector::new(&output_path, 0, sample_interval_us)
-            .expect("create speedscope collector");
+        let mut collector = SpeedscopeCollector::new(
+            &output_path,
+            0,
+            std::num::NonZeroU64::new(sample_interval_us),
+        )
+        .expect("create speedscope collector");
         let frames = vec![make_frame("only", "test.py", 1)];
         collector
             .collect(

@@ -7,27 +7,20 @@
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-#[cfg(feature = "native")]
 use std::time::Duration;
 
-use chronon_process::startup::ExecutableKind;
+use chronon_process::startup::{classify_executable_path, resolve_executable, ExecutableKind};
 use chronon_suspend::ProcessExit;
 use colored::Colorize;
 
-#[cfg(not(feature = "native"))]
-use crate::cli::output::native_feature_required_diagnostic;
 use crate::cli::output::{
     emit_diagnostic, fatal_with, symbols, target_error_diagnostic, write_status_line, CliDiagnostic,
 };
-#[cfg(feature = "native")]
 use crate::cli::unwinder::AnyUnwinder;
 use crate::cli::unwinder::{InitializedAnyUnwinder, UninitUnwinder};
 
-use super::config::{
-    classify_executable, ensure_native_only_mode_valid, resolve_executable, SpawnStartup,
-};
-#[cfg(feature = "native")]
-use super::lifecycle::check_early_exit;
+use super::config::{ensure_native_only_mode_valid, SpawnStartup};
+use super::lifecycle::{check_early_exit, child_pid};
 use super::lifecycle::{
     ensure_exception_detection_supported, kill_child, shutdown_profiled_child,
     shutdown_profiled_child_with_reaped_root_exit, BootstrapFailure,
@@ -45,7 +38,10 @@ struct SpawnRequest {
 }
 
 impl SpawnRequest {
-    fn new(command: &[String], config: &RunConfig) -> Self {
+    fn new(
+        command: &[String],
+        config: &RunConfig,
+    ) -> Result<Self, chronon_process::startup::ExecutableClassificationError> {
         debug_assert!(
             !command.is_empty(),
             "SpawnRequest requires at least one command element"
@@ -57,17 +53,19 @@ impl SpawnRequest {
         let launch_kind = if matches!(startup, SpawnStartup::Direct) {
             ExecutableKind::Unknown
         } else {
-            resolve_executable(&executable)
-                .map_or(ExecutableKind::Unknown, |path| classify_executable(&path))
+            match resolve_executable(&executable) {
+                Some(path) => classify_executable_path(&path)?,
+                None => ExecutableKind::Unknown,
+            }
         };
 
-        Self {
+        Ok(Self {
             executable,
             args,
             launch_kind,
             direct_binary_launch,
             startup,
-        }
+        })
     }
 
     fn display_cmd(&self) -> String {
@@ -86,10 +84,20 @@ struct BootstrappedTarget {
 }
 
 impl BootstrappedTarget {
-    fn finish_and_reap_child(mut self) -> Option<ProcessExit> {
-        let reaped_root_exit = self.unwinder.detach_and_take_root_process_exit();
+    fn finish_and_reap_child(mut self) -> chronon::Result<Option<ProcessExit>> {
+        let detach_result = self.unwinder.detach_and_take_root_process_exit();
         drop(self.unwinder);
-        shutdown_profiled_child_with_reaped_root_exit(&mut self.child, self.pid, reaped_root_exit)
+        match detach_result {
+            Ok(reaped_root_exit) => Ok(shutdown_profiled_child_with_reaped_root_exit(
+                &mut self.child,
+                self.pid,
+                reaped_root_exit,
+            )),
+            Err(error) => {
+                shutdown_profiled_child_with_reaped_root_exit(&mut self.child, self.pid, None);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -97,13 +105,20 @@ impl BootstrappedTarget {
 /// the profiling loop until the process exits or the user interrupts.
 pub(super) fn run_spawn(
     command: &[String],
-    target_rate: u64,
+    target_rate: super::SampleRate,
     running: Arc<AtomicBool>,
     config: &RunConfig,
 ) -> ExitCode {
     ensure_native_only_mode_valid(&config.opts);
 
-    let request = SpawnRequest::new(command, config);
+    let request = match SpawnRequest::new(command, config) {
+        Ok(request) => request,
+        Err(error) => fatal_with(
+            CliDiagnostic::error("Chronon couldn't inspect the target executable.")
+                .cause(error.to_string())
+                .fix("Check that the executable is readable and is a valid native binary."),
+        ),
+    };
     let mut target = match bootstrap_spawn_target(&request, target_rate, config) {
         Ok(target) => target,
         Err(failure) => return exit_code_from_bootstrap_failure(failure),
@@ -118,7 +133,13 @@ pub(super) fn run_spawn(
     let session = ProfilingSession::new(target.pid, target_rate, running, config);
     let result = run_profiling_session(&mut target.unwinder, &session);
 
-    let exit_status = target.finish_and_reap_child();
+    let exit_status = target.finish_and_reap_child().unwrap_or_else(|error| {
+        fatal_with(
+            CliDiagnostic::error("Chronon couldn't detach from the profiled process.")
+                .cause(error.to_string())
+                .fix("Check whether the target exited during cleanup."),
+        )
+    });
 
     if let Err(err) = result {
         fatal_with(err);
@@ -148,19 +169,19 @@ fn exit_code_from_process_exit(exit: ProcessExit) -> Option<ExitCode> {
 
 fn bootstrap_spawn_target(
     request: &SpawnRequest,
-    target_rate: u64,
+    target_rate: super::SampleRate,
     config: &RunConfig,
 ) -> Result<BootstrappedTarget, BootstrapFailure> {
     tracing::debug!(
         target: "chronon::startup::spawn",
         executable = request.executable,
         args = ?request.args,
-        target_rate,
+        target_rate = %target_rate,
         launch_kind = ?request.launch_kind,
         direct_binary_launch = request.direct_binary_launch,
-        native = config.opts.capture.native,
-        native_only = config.opts.capture.native_only,
-        mode = config.opts.capture.mode.name(),
+        native = config.opts.capture.native(),
+        native_only = config.opts.capture.native_only(),
+        mode = config.opts.capture.mode().name(),
         "spawn profiling requested"
     );
 
@@ -193,7 +214,13 @@ fn bootstrap_spawn_target(
             ));
         }
     };
-    let pid = child.id() as i32;
+    let pid = child_pid(&child).map_err(|error| {
+        kill_child(&mut child);
+        BootstrapFailure::new(
+            CliDiagnostic::error("Chronon couldn't represent the spawned process ID.")
+                .cause(error.to_string()),
+        )
+    })?;
     tracing::debug!(
         target: "chronon::startup::spawn",
         pid,
@@ -220,41 +247,32 @@ fn bootstrap_spawn_target(
     );
 
     let startup_target = if matches!(request.startup, SpawnStartup::Direct) {
-        #[cfg(feature = "native")]
-        {
-            std::thread::sleep(Duration::from_millis(50));
-            check_early_exit(&mut child, "immediately")?;
-            tracing::debug!(
-                target: "chronon::startup::spawn",
-                pid,
-                "creating native-only unwinder for spawned process"
-            );
+        std::thread::sleep(Duration::from_millis(50));
+        check_early_exit(&mut child, "immediately")?;
+        tracing::debug!(
+            target: "chronon::startup::spawn",
+            pid,
+            "creating native-only unwinder for spawned process"
+        );
 
-            let unwinder = match AnyUnwinder::create_native_only(
-                pid,
-                mode,
-                unwinder_config.native,
-                unwinder_config.collect_stats(),
-            ) {
-                Ok(unwinder) => unwinder,
-                Err(err) => {
-                    kill_child(&mut child);
-                    return Err(BootstrapFailure::new(target_error_diagnostic(
-                        format!(
-                            "Chronon started process {pid}, but couldn't attach for native profiling."
-                        ),
-                        &err,
-                    )));
-                }
-            };
-            StartupTarget::new(pid, unwinder)
-        }
-
-        #[cfg(not(feature = "native"))]
-        {
-            kill_child(&mut child);
-            return Err(BootstrapFailure::new(native_feature_required_diagnostic()));
-        }
+        let unwinder = match AnyUnwinder::create_native_only(
+            pid,
+            mode,
+            unwinder_config.native,
+            unwinder_config.debug.collect_stats,
+        ) {
+            Ok(unwinder) => unwinder,
+            Err(err) => {
+                kill_child(&mut child);
+                return Err(BootstrapFailure::new(target_error_diagnostic(
+                    format!(
+                        "Chronon started process {pid}, but couldn't attach for native profiling."
+                    ),
+                    &err,
+                )));
+            }
+        };
+        StartupTarget::new(pid, unwinder)
     } else {
         let forked_child_policy = ForkedChildPolicy::for_launch_kind(request.launch_kind);
         let startup_context = startup::StartupProbeContext::new(
@@ -306,7 +324,7 @@ fn bootstrap_spawn_target(
     tracing::debug!(
         target: "chronon::startup::spawn",
         pid = target_pid,
-        root_pid = child.id() as i32,
+        root_pid = pid,
         "spawn startup returned an unwinder"
     );
     let thread_selection = config.opts.capture.thread_selection();
@@ -321,18 +339,32 @@ fn bootstrap_spawn_target(
             unwinder
         }
         Err(err) => {
-            let early_status = child.try_wait().ok().flatten();
-            let diagnostic = match early_status {
-                Some(status) => {
-                    CliDiagnostic::error("The spawned process exited before profiling could start.")
-                        .cause(format!("The process exited with status {status}."))
-                        .fix("Run a longer-lived command, or attach to an already-running process with `--pid`.")
+            let (early_status, diagnostic) = match child.try_wait() {
+                Ok(Some(status)) => {
+                    let diagnostic = CliDiagnostic::error(
+                        "The spawned process exited before profiling could start.",
+                    )
+                    .cause(format!("The process exited with status {status}."))
+                    .fix("Run a longer-lived command, or attach to an already-running process with `--pid`.");
+                    (Some(status), diagnostic)
                 }
-                None => target_error_diagnostic(
-                    format!(
-                        "Chronon attached to process {target_pid}, but profiling could not be initialized."
+                Ok(None) => (
+                    None,
+                    target_error_diagnostic(
+                        format!(
+                            "Chronon attached to process {target_pid}, but profiling could not be initialized."
+                        ),
+                        &err,
                     ),
-                    &err,
+                ),
+                Err(wait_error) => (
+                    None,
+                    CliDiagnostic::error(
+                        "Chronon couldn't determine whether the spawned process was still running.",
+                    )
+                    .cause(wait_error.to_string())
+                    .detail(format!("Profiling initialization also failed: {err}"))
+                    .fix("Check the child-process permissions and retry."),
                 ),
             };
             let shutdown_exit = shutdown_profiled_child(&mut child, target_pid);
@@ -344,7 +376,7 @@ fn bootstrap_spawn_target(
         }
     };
 
-    if let Err(err) = ensure_exception_detection_supported(&config.opts.capture.mode, &unwinder) {
+    if let Err(err) = ensure_exception_detection_supported(&config.opts.capture.mode(), &unwinder) {
         tracing::debug!(
             target: "chronon::startup::spawn",
             pid = target_pid,

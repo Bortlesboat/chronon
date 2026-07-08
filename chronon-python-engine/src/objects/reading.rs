@@ -9,7 +9,10 @@ use crate::offsets::{
     PYLONG_SIGN_MASK, PYLONG_SIGN_NEGATIVE,
 };
 use crate::preview::{Bounded, Omitted};
-use chronon_process::{Error, ErrorContext, ProcessMemory, RemoteAddress, Result};
+use chronon_process::{
+    Error, ErrorContext, ProcessMemory, PyLongOverflowCause, RemoteAddress, RemoteObjectErrorCause,
+    RemoteObjectKind, Result,
+};
 
 /// Read a pointer from remote process memory.
 ///
@@ -67,13 +70,13 @@ pub fn read_py_bytes_raw<P: ProcessMemory>(
 ) -> Result<Vec<u8>> {
     let bytes_obj = RemoteBytesObject::read(handle, address, offsets)?;
 
-    let len = bytes_obj.ob_size();
+    let len = bytes_obj.ob_size()?;
     if len < 0 {
-        return Err(Error::RuntimeError(format!(
-            "Invalid bytes length ({}) at 0x{:x}",
-            len,
-            address.as_usize()
-        )));
+        return Err(Error::InvalidRemoteObject {
+            object: RemoteObjectKind::Bytes,
+            address: address.as_usize(),
+            cause: RemoteObjectErrorCause::NegativeLength { length: len },
+        });
     }
 
     let read_len = (len as usize).min(cap);
@@ -82,15 +85,14 @@ pub fn read_py_bytes_raw<P: ProcessMemory>(
     }
 
     let offset = bytes_obj.ob_sval_offset();
-    handle
-        .read_memory(address + offset, read_len)
-        .with_context(|| {
-            format!(
-                "failed to read {} bytes of bytes data at address 0x{:x}",
-                read_len,
-                (address + offset).as_usize()
-            )
-        })
+    let data_address = crate::types::checked_remote_add(address, offset)?;
+    handle.read_memory(data_address, read_len).with_context(|| {
+        format!(
+            "failed to read {} bytes of bytes data at address 0x{:x}",
+            read_len,
+            data_address.as_usize()
+        )
+    })
 }
 
 /// Read a Python bytes object as a preview: the leading `max_units` octets plus
@@ -108,13 +110,13 @@ pub fn read_py_bytes_preview<P: ProcessMemory>(
 ) -> Result<Bounded<Vec<u8>>> {
     let bytes_obj = RemoteBytesObject::read(handle, address, offsets)?;
 
-    let len = bytes_obj.ob_size();
+    let len = bytes_obj.ob_size()?;
     if len < 0 {
-        return Err(Error::RuntimeError(format!(
-            "Invalid bytes length ({}) at 0x{:x}",
-            len,
-            address.as_usize()
-        )));
+        return Err(Error::InvalidRemoteObject {
+            object: RemoteObjectKind::Bytes,
+            address: address.as_usize(),
+            cause: RemoteObjectErrorCause::NegativeLength { length: len },
+        });
     }
 
     let total = len as usize;
@@ -123,13 +125,14 @@ pub fn read_py_bytes_preview<P: ProcessMemory>(
         Vec::new()
     } else {
         let offset = bytes_obj.ob_sval_offset();
+        let data_address = crate::types::checked_remote_add(address, offset)?;
         handle
-            .read_memory(address + offset, read_len)
+            .read_memory(data_address, read_len)
             .with_context(|| {
                 format!(
                     "failed to read {} bytes of bytes data at address 0x{:x}",
                     read_len,
-                    (address + offset).as_usize()
+                    data_address.as_usize()
                 )
             })?
     };
@@ -152,7 +155,7 @@ pub fn read_py_long<P: ProcessMemory>(
     let shift = PYLONG_BITS_IN_DIGIT; // Typically 30 bits per digit
 
     // CPython offset values fit in usize on 64-bit platforms
-    let long_obj_size = offsets.long_object.size as usize;
+    let long_obj_size = offsets.long_object.size.as_usize();
     let long_obj = handle
         .read_memory(address, long_obj_size)
         .with_context(|| {
@@ -163,7 +166,7 @@ pub fn read_py_long<P: ProcessMemory>(
         })?;
 
     // CPython offset values fit in usize on 64-bit platforms
-    let lv_tag = get_member_usize(&long_obj, offsets.long_object.lv_tag as usize);
+    let lv_tag = get_member_usize(&long_obj, offsets.long_object.lv_tag.as_usize())?;
 
     let negative = (lv_tag & PYLONG_SIGN_MASK) == PYLONG_SIGN_NEGATIVE;
     // Shift past the sign bits to recover the digit count; won't exceed isize::MAX.
@@ -175,26 +178,30 @@ pub fn read_py_long<P: ProcessMemory>(
 
     // Sanity check: reject obviously invalid sizes to prevent OOM from corrupted data
     if size < 0 || size as usize > MAX_PYLONG_DIGITS {
-        return Err(Error::RuntimeError(format!(
-            "Invalid PyLong digit count ({}) at 0x{:x} (max: {})",
-            size,
-            address.as_usize(),
-            MAX_PYLONG_DIGITS
-        )));
+        return Err(Error::InvalidRemoteObject {
+            object: RemoteObjectKind::Long,
+            address: address.as_usize(),
+            cause: RemoteObjectErrorCause::InvalidLongDigitCount {
+                digits: size,
+                max: MAX_PYLONG_DIGITS,
+            },
+        });
     }
     let size = size as usize;
 
     // CPython offset values fit in usize on 64-bit platforms
-    let ob_digit_offset = offsets.long_object.ob_digit as usize;
+    let ob_digit_offset = offsets.long_object.ob_digit.as_usize();
 
     // ob_digit is an inline flexible array; tp_basicsize only covers the first
     // digit, so multi-digit longs require a second read past the header.
     let digits_bytes = size * PYLONG_DIGIT_BYTES;
-    let too_large = |reason: &str| {
-        Error::RuntimeError(format!(
-            "PyLong magnitude does not fit in i64 ({size} digits, {reason}) at 0x{:x}",
-            address.as_usize()
-        ))
+    let too_large = |cause| Error::InvalidRemoteObject {
+        object: RemoteObjectKind::Long,
+        address: address.as_usize(),
+        cause: RemoteObjectErrorCause::LongMagnitudeOverflow {
+            digits: size,
+            cause,
+        },
     };
     // Reconstruct as Σ(digit[i] * 2^(30*i)). Accumulate in u128 so single
     // digits past 64 bits don't wrap silently mid-loop; per-step `checked_*`
@@ -202,27 +209,28 @@ pub fn read_py_long<P: ProcessMemory>(
     // value that overflows i64.
     let accumulate = |bytes: &[u8], base: usize| -> Result<u128> {
         (0..size).try_fold(0u128, |acc, i| {
-            let digit = get_member_u32(bytes, base + i * PYLONG_DIGIT_BYTES);
+            let digit = get_member_u32(bytes, base + i * PYLONG_DIGIT_BYTES)?;
             let shift_amount = shift
                 .checked_mul(i as u32)
-                .ok_or_else(|| too_large(&format!("shift overflow at digit {i}")))?;
+                .ok_or_else(|| too_large(PyLongOverflowCause::ShiftAmount { digit: i }))?;
             let factor = u128::from(digit)
                 .checked_shl(shift_amount)
-                .ok_or_else(|| too_large(&format!("digit shift overflow at digit {i}")))?;
+                .ok_or_else(|| too_large(PyLongOverflowCause::DigitShift { digit: i }))?;
             acc.checked_add(factor)
-                .ok_or_else(|| too_large(&format!("accumulator overflow at digit {i}")))
+                .ok_or_else(|| too_large(PyLongOverflowCause::Accumulation { digit: i }))
         })
     };
     let value: u128 = if ob_digit_offset + digits_bytes <= long_obj.len() {
         accumulate(&long_obj, ob_digit_offset)?
     } else {
+        let digits_address = crate::types::checked_remote_add(address, ob_digit_offset)?;
         let extra = handle
-            .read_memory(address + ob_digit_offset, digits_bytes)
+            .read_memory(digits_address, digits_bytes)
             .with_context(|| {
                 format!(
                     "failed to read {} PyLong digits at address 0x{:x}",
                     size,
-                    (address + ob_digit_offset).as_usize()
+                    digits_address.as_usize()
                 )
             })?;
         accumulate(&extra, 0)?
@@ -236,7 +244,7 @@ pub fn read_py_long<P: ProcessMemory>(
         (1u128 << 63) - 1
     };
     if value > bound {
-        return Err(too_large("exceeds i64 range"));
+        return Err(too_large(PyLongOverflowCause::SignedRange));
     }
     let value = if negative {
         // value <= 2^63 here, so the cast to i128 cannot overflow; negate in i128
@@ -252,28 +260,24 @@ pub fn read_py_long<P: ProcessMemory>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::offsets::{BytesObjectOffsets, LongObjectOffsets, UnicodeObjectOffsets};
-    use chronon_process::MockProcess;
+    use chronon_process::{MockProcess, StructOffset};
 
     /// Helper to create debug offsets with `BytesObject` offsets.
     fn create_bytes_test_debug_offsets() -> PyDebugOffsets {
-        PyDebugOffsets {
-            cookie: *crate::offsets::PY_DEBUG_COOKIE,
-            bytes_object: BytesObjectOffsets {
-                size: 64, // SIZEOF_BYTES_OBJ
-                ob_size: 16,
-                ob_sval: 32, // inline data starts after the header
-            },
-            ..Default::default()
-        }
+        let mut offsets = crate::offsets::test_offsets();
+        offsets.bytes_object.size = crate::offsets::RemoteStructSize::from_wire(64)
+            .expect("nonzero test bytes-object size");
+        offsets.bytes_object.ob_size = StructOffset::new(16);
+        offsets.bytes_object.ob_sval = StructOffset::new(32);
+        offsets
     }
 
     /// Helper to setup a `PyBytesObject` in mock memory: `ob_size` at its offset
     /// and the octets inline at `ob_sval`.
     fn setup_bytes_object(mock: &MockProcess, offsets: &PyDebugOffsets, addr: usize, data: &[u8]) {
-        let obj_size = offsets.bytes_object.size as usize;
-        let ob_size_off = offsets.bytes_object.ob_size as usize;
-        let data_off = offsets.bytes_object.ob_sval as usize;
+        let obj_size = offsets.bytes_object.size.as_usize();
+        let ob_size_off = offsets.bytes_object.ob_size.as_usize();
+        let data_off = offsets.bytes_object.ob_sval.as_usize();
 
         let buffer_size = obj_size.max(data_off + data.len());
         let mut buffer = vec![0u8; buffer_size];
@@ -285,16 +289,13 @@ mod tests {
 
     /// Helper to create debug offsets with `UnicodeObject` offsets.
     fn create_unicode_test_debug_offsets() -> PyDebugOffsets {
-        PyDebugOffsets {
-            cookie: *crate::offsets::PY_DEBUG_COOKIE,
-            unicode_object: UnicodeObjectOffsets {
-                size: 80, // SIZEOF_UNICODE_OBJ
-                state: 8,
-                length: 16,           // offset to length field
-                asciiobject_size: 48, // size of header before string data
-            },
-            ..Default::default()
-        }
+        let mut offsets = crate::offsets::test_offsets();
+        offsets.unicode_object.size = crate::offsets::RemoteStructSize::from_wire(80)
+            .expect("nonzero test unicode-object size");
+        offsets.unicode_object.state = StructOffset::new(8);
+        offsets.unicode_object.length = StructOffset::new(16);
+        offsets.unicode_object.asciiobject_size = StructOffset::new(48);
+        offsets
     }
 
     /// Helper to setup a `PyUnicodeObject` in mock memory.
@@ -308,10 +309,10 @@ mod tests {
         length: isize,
         string_data: &[u8],
     ) {
-        let obj_size = offsets.unicode_object.size as usize;
-        let state_off = offsets.unicode_object.state as usize;
-        let length_off = offsets.unicode_object.length as usize;
-        let data_off = offsets.unicode_object.asciiobject_size as usize;
+        let obj_size = offsets.unicode_object.size.as_usize();
+        let state_off = offsets.unicode_object.state.as_usize();
+        let length_off = offsets.unicode_object.length.as_usize();
+        let data_off = offsets.unicode_object.asciiobject_size.as_usize();
 
         let buffer_size = obj_size.max(data_off + string_data.len());
         let mut buffer = vec![0u8; buffer_size];
@@ -495,15 +496,12 @@ mod tests {
 
     /// Helper to create debug offsets with `LongObject` offsets for testing.
     fn create_long_test_debug_offsets() -> PyDebugOffsets {
-        PyDebugOffsets {
-            cookie: *crate::offsets::PY_DEBUG_COOKIE,
-            long_object: LongObjectOffsets {
-                size: 32,     // Typical PyLongObject size
-                lv_tag: 8,    // Offset to lv_tag field
-                ob_digit: 16, // Offset to ob_digit array
-            },
-            ..Default::default()
-        }
+        let mut offsets = crate::offsets::test_offsets();
+        offsets.long_object.size =
+            crate::offsets::RemoteStructSize::from_wire(32).expect("nonzero test long-object size");
+        offsets.long_object.lv_tag = StructOffset::new(8);
+        offsets.long_object.ob_digit = StructOffset::new(16);
+        offsets
     }
 
     /// Helper to setup a `PyLongObject` in mock memory.
@@ -512,9 +510,9 @@ mod tests {
     /// - `lv_tag`: bits 0-1 = sign (0=positive, 2=negative), bits 3+ = digit count
     /// - `ob_digit`: array of 30-bit digits (stored as u32)
     fn setup_long_object(mock: &MockProcess, offsets: &PyDebugOffsets, addr: usize, value: i64) {
-        let lv_tag_off = offsets.long_object.lv_tag as usize;
-        let ob_digit_off = offsets.long_object.ob_digit as usize;
-        let obj_size = offsets.long_object.size as usize;
+        let lv_tag_off = offsets.long_object.lv_tag.as_usize();
+        let ob_digit_off = offsets.long_object.ob_digit.as_usize();
+        let obj_size = offsets.long_object.size.as_usize();
 
         let negative = value < 0;
         let abs_value = value.unsigned_abs();

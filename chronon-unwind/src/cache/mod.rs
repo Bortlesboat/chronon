@@ -8,8 +8,10 @@
 
 pub mod code_object;
 pub mod frame;
+mod python;
 pub mod tlbc;
 
 pub use code_object::{CachedCodeMetadata, CodeObjectCache, CodeObjectCacheStats};
-pub use frame::{FrameCache, FrameCacheConfig, FrameCacheLookup, FrameCacheStats};
+pub use frame::{FrameCache, FrameCacheConfig, FrameCacheStats};
+pub(crate) use python::PythonCaches;
 pub use tlbc::{TLBCCache, TLBCCacheEntry, TLBCCacheStats, MAX_TLBC_SIZE};

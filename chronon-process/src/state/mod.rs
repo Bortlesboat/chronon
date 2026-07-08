@@ -2,7 +2,10 @@
 
 use std::fmt;
 
-use crate::{Error, NativeThreadId, Result};
+#[cfg(target_os = "linux")]
+use crate::NativeThreadId;
+use crate::{Error, Result};
+use nix::unistd::Pid;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -34,11 +37,17 @@ pub enum ProcessExitState {
     Exited,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessLiveness {
+    Alive,
+    Gone,
+}
+
 /// Best-effort platform process-exit watcher.
 ///
 /// This is backed by `pidfd` on Linux and `kqueue` `NOTE_EXIT` on macOS.
 /// Construction or polling may fail; callers should fall back to
-/// [`process_exists`] when that happens. Once exit has been observed, the
+/// [`process_liveness`] when that happens. Once exit has been observed, the
 /// watcher latches that state and future polls continue to return
 /// [`ProcessExitState::Exited`].
 pub struct ProcessExitWatcher {
@@ -52,8 +61,8 @@ impl ProcessExitWatcher {
     /// # Errors
     ///
     /// Returns an error if the platform watcher cannot be created.
-    pub fn try_new(pid: i32) -> Result<Self> {
-        platform::ProcessExitWatcher::try_new(pid).map(|inner| Self {
+    pub fn try_new(pid: Pid) -> Result<Self> {
+        platform::ProcessExitWatcher::try_new(pid.as_raw()).map(|inner| Self {
             inner,
             exited: false,
         })
@@ -120,81 +129,35 @@ impl fmt::Display for ProcessImageIdentity {
     }
 }
 
-/// Try to create a [`ProcessExitWatcher`], logging on failure.
-///
-/// Returns `None` if the platform watcher cannot be created (the caller
-/// should fall back to [`process_exists`] polling).
-#[must_use]
-pub fn try_new_exit_watcher(pid: i32) -> Option<ProcessExitWatcher> {
-    match ProcessExitWatcher::try_new(pid) {
-        Ok(watcher) => Some(watcher),
-        Err(error) => {
-            tracing::debug!(
-                pid,
-                error = %error,
-                "authoritative process-exit watcher unavailable; falling back to direct liveness checks"
-            );
-            None
-        }
-    }
-}
-
-/// Poll an optional exit watcher, returning `true` if the process has exited.
-///
-/// On error the watcher is dropped (set to `None`) so callers fall back to
-/// [`process_exists`] polling on subsequent calls.
-#[must_use]
-pub fn poll_exit_watcher(watcher: &mut Option<ProcessExitWatcher>, pid: i32) -> bool {
-    let Some(w) = watcher.as_mut() else {
-        return false;
-    };
-
-    match w.poll() {
-        Ok(ProcessExitState::Exited) => true,
-        Ok(ProcessExitState::RunningOrUnknown) => false,
-        Err(error) => {
-            tracing::debug!(
-                pid,
-                error = %error,
-                "authoritative process-exit watcher failed; falling back to direct liveness checks"
-            );
-            *watcher = None;
-            false
-        }
-    }
-}
-
 /// Two-tier exit confirmation: authoritative watcher first, then
-/// [`process_exists`] fallback.
+/// [`process_liveness`] fallback.
 ///
 /// Returns the human-readable source of the confirmation (e.g.
 /// `"authoritative watcher"`), or `None` if the process still appears alive.
-#[must_use]
 pub fn confirm_exit_immediate(
     watcher: &mut Option<ProcessExitWatcher>,
-    pid: i32,
-) -> Option<&'static str> {
-    if poll_exit_watcher(watcher, pid) {
-        Some("authoritative watcher")
-    } else if pid > 0 && !process_exists(pid) {
-        Some("immediate process_exists fallback")
+    pid: Pid,
+) -> Result<Option<&'static str>> {
+    if watcher.as_mut().map(ProcessExitWatcher::poll).transpose()? == Some(ProcessExitState::Exited)
+    {
+        Ok(Some("authoritative watcher"))
+    } else if pid.as_raw() > 0 && process_liveness(pid)? == ProcessLiveness::Gone {
+        Ok(Some("immediate process liveness fallback"))
     } else {
-        None
+        Ok(None)
     }
 }
 
 /// Check whether the given process is still alive (not a zombie or exited).
-#[must_use]
-pub fn process_exists(pid: i32) -> bool {
-    platform::process_exists(pid)
+pub fn process_liveness(pid: Pid) -> Result<ProcessLiveness> {
+    platform::process_liveness(pid.as_raw())
 }
 
 /// Read the current executable path and exec marker for a process.
 ///
-/// Returns `None` if the process does not exist or its image cannot be read.
-#[must_use]
-pub fn process_image_identity(pid: i32) -> Option<ProcessImageIdentity> {
-    platform::process_image_identity(pid)
+/// Returns `None` if the process does not exist.
+pub fn process_image_identity(pid: Pid) -> Result<Option<ProcessImageIdentity>> {
+    platform::process_image_identity(pid.as_raw())
 }
 
 /// Return `true` if the two identities indicate an `exec` transition.
@@ -218,9 +181,17 @@ pub fn process_image_changed(
 }
 
 /// Query the OS scheduler state of a single thread.
+#[cfg(target_os = "linux")]
 #[must_use]
-pub fn thread_cpu_state(pid: i32, tid: NativeThreadId) -> CpuState {
-    platform::thread_cpu_state(pid, tid)
+pub fn thread_cpu_state(pid: Pid, tid: NativeThreadId) -> CpuState {
+    platform::thread_cpu_state(pid.as_raw(), tid)
+}
+
+/// Query the OS scheduler state of a single thread using its libproc handle.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn thread_cpu_state(pid: Pid, handle: crate::LibprocThreadHandle) -> CpuState {
+    platform::thread_cpu_state(pid.as_raw(), handle)
 }
 
 /// Send `SIGINT` to a process.
@@ -229,7 +200,7 @@ pub fn thread_cpu_state(pid: i32, tid: NativeThreadId) -> CpuState {
 ///
 /// Returns [`Error::ProcessNotFound`] if the process does not exist, or
 /// [`Error::PermissionDenied`] if the caller lacks permission.
-pub fn interrupt_process(pid: i32) -> Result<()> {
+pub fn interrupt_process(pid: Pid) -> Result<()> {
     send_signal(pid, libc::SIGINT)
 }
 
@@ -239,25 +210,23 @@ pub fn interrupt_process(pid: i32) -> Result<()> {
 ///
 /// Returns [`Error::ProcessNotFound`] if the process does not exist, or
 /// [`Error::PermissionDenied`] if the caller lacks permission.
-pub fn kill_process(pid: i32) -> Result<()> {
+pub fn kill_process(pid: Pid) -> Result<()> {
     send_signal(pid, libc::SIGKILL)
 }
 
-fn send_signal(pid: i32, signal: libc::c_int) -> Result<()> {
+fn send_signal(pid: Pid, signal: libc::c_int) -> Result<()> {
     // SAFETY: `kill` is the OS API for signaling another process. The caller
     // supplies the PID and signal number; this function only forwards them.
-    let rc = unsafe { libc::kill(pid, signal) };
+    let rc = unsafe { libc::kill(pid.as_raw(), signal) };
     if rc == 0 {
         return Ok(());
     }
 
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
-        Some(libc::ESRCH) => Err(Error::ProcessNotFound(format!("pid {pid}"))),
+        Some(libc::ESRCH) => Err(Error::ProcessNotFound { pid: pid.as_raw() }),
         Some(libc::EPERM) => Err(Error::PermissionDenied(format!("pid {pid}"))),
-        _ => Err(Error::OsError(format!(
-            "kill(pid={pid}, signal={signal}) failed: {err}"
-        ))),
+        _ => Err(Error::Io(err).with_context(format!("kill(pid={pid}, signal={signal}) failed"))),
     }
 }
 

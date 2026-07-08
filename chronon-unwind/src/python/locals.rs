@@ -70,23 +70,24 @@ pub fn collect_thread_frame_locals<
         seen += 1;
 
         let frame = match RemoteInterpreterFrame::read(
-            &unwinder.handle,
+            &unwinder.core.handle,
             current,
-            &unwinder.debug_offsets,
+            &unwinder.core.debug_offsets,
         ) {
             Ok(frame) => frame,
             Err(_) => break,
         };
 
-        let next = frame.previous();
-        let code_addr = frame.executable();
+        let (Ok(next), Ok(code_addr)) = (frame.previous(), frame.executable()) else {
+            break;
+        };
 
         match validate_frame(&frame, code_addr) {
-            FrameValidation::Valid => {
+            Ok(FrameValidation::Valid) => {
                 let locals = local_reader
                     .read_frame(
-                        &unwinder.handle,
-                        &unwinder.debug_offsets,
+                        &unwinder.core.handle,
+                        &unwinder.core.debug_offsets,
                         &frame,
                         current,
                         code_addr,
@@ -96,10 +97,7 @@ pub fn collect_thread_frame_locals<
 
                 out.push(locals);
             }
-            FrameValidation::NullCodeObject
-            | FrameValidation::InterpreterOwned
-            | FrameValidation::FrameObjectOwned
-            | FrameValidation::GarbageOwner(_) => {
+            Ok(_) | Err(_) => {
                 // Preserve 1:1 ordering with non-synthetic Python frames in thread.stack
                 // so dump formatting cannot misalign locals across frames.
                 out.push(FrameLocals::empty());

@@ -2,8 +2,9 @@
 
 use crate::objects::remote::{RemoteInterpreterFrame, RemoteThreadState};
 use crate::offsets::{PyDebugOffsets, PY_TAG_BITS};
-use crate::types::address::CodeObjectAddr;
+use crate::types::address::{CodeObjectAddr, ThreadStateAddr};
 use crate::types::tlbc::TLBCIndex;
+use chronon_process::Result;
 
 /// Python runtime variant - detected ONCE at initialization.
 ///
@@ -74,24 +75,37 @@ impl PythonRuntime {
     /// - Free-threaded 3.14+: Returns the frame's actual TLBC index
     /// - All other versions: Returns `TLBCIndex::main()` (index 0)
     #[inline]
-    #[must_use]
-    pub fn get_tlbc_index(self, frame: &RemoteInterpreterFrame) -> TLBCIndex {
-        match self {
-            Self::FreeThreaded314Plus => TLBCIndex::new(frame.tlbc_index()),
+    pub fn get_tlbc_index(self, frame: &RemoteInterpreterFrame) -> Result<TLBCIndex> {
+        Ok(match self {
+            Self::FreeThreaded314Plus => TLBCIndex::new(frame.tlbc_index()?),
             Self::Gil313 | Self::Gil314Plus | Self::FreeThreaded313 => TLBCIndex::main(),
+        })
+    }
+
+    /// Determine whether a thread holds the GIL or is active in a free-threaded runtime.
+    #[inline]
+    pub fn thread_has_gil(
+        self,
+        thread: &RemoteThreadState,
+        thread_address: ThreadStateAddr,
+        gil_holder: ThreadStateAddr,
+    ) -> Result<bool> {
+        if self.is_free_threaded() {
+            thread.status_active()
+        } else {
+            Ok(thread
+                .holds_gil()?
+                .unwrap_or_else(|| !gil_holder.is_null() && thread_address == gil_holder))
         }
     }
 
     /// Check if a thread is actively executing Python code.
-    ///
-    /// - Free-threaded: Uses `status.active` bit (multiple threads can be active)
-    /// - GIL builds: Uses `holds_gil` flag (only one thread active at a time)
     #[inline]
-    #[must_use]
-    pub fn is_thread_active(self, ts: &RemoteThreadState) -> bool {
-        match self {
-            Self::FreeThreaded313 | Self::FreeThreaded314Plus => ts.status_active(),
-            Self::Gil313 | Self::Gil314Plus => ts.holds_gil(),
+    pub fn is_thread_active(self, thread: &RemoteThreadState) -> Result<Option<bool>> {
+        if self.is_free_threaded() {
+            thread.status_active().map(Some)
+        } else {
+            thread.holds_gil()
         }
     }
 
@@ -102,7 +116,7 @@ impl PythonRuntime {
     #[inline]
     #[must_use]
     pub fn should_check_tlbc_generation(self, offsets: &PyDebugOffsets) -> bool {
-        self.is_free_threaded() && offsets.interpreter_state.tlbc_generation != 0
+        self.is_free_threaded() && offsets.interpreter_state.tlbc_generation.is_some()
     }
 
     /// Get a human-readable description of this runtime variant.
@@ -126,6 +140,8 @@ impl std::fmt::Display for PythonRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::SIZEOF_THREAD_STATE;
+    use chronon_process::StructOffset;
 
     #[test]
     fn test_is_free_threaded() {
@@ -177,5 +193,35 @@ mod tests {
             format!("{}", PythonRuntime::FreeThreaded314Plus),
             "Python 3.14t+ (free-threaded)"
         );
+    }
+
+    #[test]
+    fn thread_has_gil_dispatches_by_runtime_layout() -> chronon_process::Result<()> {
+        let thread_addr = ThreadStateAddr::new(0x1000);
+        let mut offsets = crate::offsets::test_offsets();
+        offsets.thread_state.size = crate::offsets::RemoteStructSize::try_new(SIZEOF_THREAD_STATE)
+            .expect("nonzero thread-state size");
+        offsets.thread_state.status = Some(StructOffset::new(4));
+        let mut buffer = [0; SIZEOF_THREAD_STATE];
+        buffer[4..8].copy_from_slice(&(1_u32 << 4).to_ne_bytes());
+        let thread = RemoteThreadState::read_spec(&offsets)?.parse_array(buffer);
+        assert_eq!(PythonRuntime::Gil314Plus.is_thread_active(&thread)?, None);
+
+        assert!(PythonRuntime::FreeThreaded314Plus.thread_has_gil(
+            &thread,
+            thread_addr,
+            ThreadStateAddr::NULL
+        )?);
+        assert!(PythonRuntime::Gil314Plus.thread_has_gil(&thread, thread_addr, thread_addr)?);
+
+        offsets.thread_state.holds_gil = Some(StructOffset::new(8));
+        buffer[8..12].copy_from_slice(&1_i32.to_ne_bytes());
+        let thread = RemoteThreadState::read_spec(&offsets)?.parse_array(buffer);
+        assert!(PythonRuntime::Gil314Plus.thread_has_gil(
+            &thread,
+            thread_addr,
+            ThreadStateAddr::NULL
+        )?);
+        Ok(())
     }
 }

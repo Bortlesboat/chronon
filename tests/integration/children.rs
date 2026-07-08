@@ -2,8 +2,59 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use chronon::children::{discover_children, ChildProcessMonitor};
+use chronon_process::Pid;
 
 use super::support::*;
+
+struct NativeSleeper {
+    child: std::process::Child,
+    _directory: tempfile::TempDir,
+}
+
+impl NativeSleeper {
+    fn spawn() -> Self {
+        let directory = tempfile::tempdir().expect("create native sleeper directory");
+        let source_path = directory.path().join("sleeper.c");
+        let binary_path = directory.path().join("sleeper");
+        std::fs::write(
+            &source_path,
+            "#include <unistd.h>\nint main(void) { pause(); return 0; }\n",
+        )
+        .expect("write native sleeper source");
+        let output = Command::new("cc")
+            .arg("-o")
+            .arg(&binary_path)
+            .arg(&source_path)
+            .output()
+            .expect("compile native sleeper");
+        assert!(
+            output.status.success(),
+            "native sleeper compilation failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let child = Command::new(binary_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn native sleeper");
+        Self {
+            child,
+            _directory: directory,
+        }
+    }
+
+    fn pid(&self) -> i32 {
+        self.child.id() as i32
+    }
+}
+
+impl Drop for NativeSleeper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 fn spawn_ready_sleep_fixture() -> PythonFixture {
     let (fixture, _stream) = spawn_ready_python_fixture(scripts::READY_AND_SLEEP, b"ready")
@@ -11,11 +62,24 @@ fn spawn_ready_sleep_fixture() -> PythonFixture {
     fixture
 }
 
-fn wait_until_monitor_sees(monitor: &mut ChildProcessMonitor, expected: &[i32]) {
+fn raw_children(pid: i32) -> chronon::Result<Vec<i32>> {
+    Ok(discover_children(Pid::from_raw(pid))?
+        .into_iter()
+        .map(Pid::as_raw)
+        .collect())
+}
+
+fn wait_until_monitor_sees(
+    monitor: &mut ChildProcessMonitor,
+    expected: &[i32],
+) -> chronon::Result<()> {
     for _ in 0..MAX_TRIES {
-        monitor.poll();
-        if expected.iter().all(|pid| monitor.seen_pids().contains(pid)) {
-            return;
+        monitor.poll()?;
+        if expected
+            .iter()
+            .all(|pid| monitor.seen_pids().contains(&Pid::from_raw(*pid)))
+        {
+            return Ok(());
         }
         std::thread::sleep(RETRY_DELAY);
     }
@@ -43,12 +107,12 @@ fn parse_ready_pids(response: &[u8]) -> Vec<i32> {
 }
 
 #[test]
-fn test_discover_children_finds_child() {
+fn test_discover_children_finds_child() -> chronon::Result<()> {
     // GIVEN
     let fixture = spawn_ready_sleep_fixture();
 
     // WHEN
-    let children = discover_children(std::process::id() as i32);
+    let children = raw_children(std::process::id() as i32)?;
 
     // THEN
     assert!(
@@ -57,19 +121,17 @@ fn test_discover_children_finds_child() {
         fixture.pid(),
         children
     );
+    Ok(())
 }
 
 #[test]
 fn test_discover_children_nonexistent_pid() {
     // GIVEN/WHEN
-    let children = discover_children(999_999_999);
-
-    // THEN
-    assert!(children.is_empty());
+    assert!(raw_children(999_999_999).is_err());
 }
 
 #[test]
-fn test_discover_children_multiple() {
+fn test_discover_children_multiple() -> chronon::Result<()> {
     // GIVEN
     let (listener, port) = create_server_socket_ephemeral();
     let script = format!(
@@ -100,7 +162,7 @@ time.sleep(10_000)
     let grandchild_pids = parse_ready_pids(&response);
 
     // WHEN
-    let children = discover_children(fixture.pid());
+    let children = raw_children(fixture.pid())?;
 
     // THEN
     for gp in &grandchild_pids {
@@ -113,7 +175,7 @@ time.sleep(10_000)
     }
 
     // AND
-    let our_children = discover_children(std::process::id() as i32);
+    let our_children = raw_children(std::process::id() as i32)?;
     for gp in &grandchild_pids {
         assert!(
             !our_children.contains(gp),
@@ -122,10 +184,11 @@ time.sleep(10_000)
             our_children
         );
     }
+    Ok(())
 }
 
 #[test]
-fn test_discover_children_exited_child_gone() {
+fn test_discover_children_exited_child_gone() -> chronon::Result<()> {
     // GIVEN
     let child = Command::new("sleep")
         .arg("0")
@@ -140,7 +203,7 @@ fn test_discover_children_exited_child_gone() {
     std::thread::sleep(Duration::from_millis(100));
 
     // WHEN
-    let children = discover_children(std::process::id() as i32);
+    let children = raw_children(std::process::id() as i32)?;
 
     // THEN
     assert!(
@@ -149,67 +212,76 @@ fn test_discover_children_exited_child_gone() {
         pid,
         children
     );
+    Ok(())
 }
 
 #[test]
-fn test_monitor_discovers_new_child() {
+fn test_monitor_discovers_new_child() -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN
     let fixture = spawn_ready_sleep_fixture();
 
-    let mut monitor =
-        ChildProcessMonitor::new(std::process::id() as i32, Duration::from_millis(50));
+    let mut monitor = ChildProcessMonitor::new(
+        Pid::from_raw(std::process::id() as i32),
+        Duration::from_millis(50),
+    )?;
 
     // WHEN
-    wait_until_monitor_sees(&mut monitor, &[fixture.pid()]);
+    wait_until_monitor_sees(&mut monitor, &[fixture.pid()])?;
 
     // THEN
     assert!(
-        monitor.seen_pids().contains(&fixture.pid()),
+        monitor.seen_pids().contains(&Pid::from_raw(fixture.pid())),
         "Expected {} in seen {:?}",
         fixture.pid(),
         monitor.seen_pids()
     );
     assert!(monitor.seen_count() >= 1);
+    Ok(())
 }
 
 #[test]
-fn test_monitor_deduplicates() {
+fn test_monitor_deduplicates() -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN
     let fixture = spawn_ready_sleep_fixture();
 
-    let mut monitor =
-        ChildProcessMonitor::new(std::process::id() as i32, Duration::from_millis(50));
+    let mut monitor = ChildProcessMonitor::new(
+        Pid::from_raw(std::process::id() as i32),
+        Duration::from_millis(50),
+    )?;
 
     // WHEN
-    wait_until_monitor_sees(&mut monitor, &[fixture.pid()]);
+    wait_until_monitor_sees(&mut monitor, &[fixture.pid()])?;
 
-    let second = monitor.poll();
+    let second = monitor.poll()?;
 
     // THEN
     assert!(
-        !second.contains(&fixture.pid()),
+        !second.contains(&Pid::from_raw(fixture.pid())),
         "PID {} should not appear twice, second poll: {:?}",
         fixture.pid(),
         second
     );
+    Ok(())
 }
 
 #[test]
-fn test_monitor_accumulates_seen_pids() {
+fn test_monitor_accumulates_seen_pids() -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN
     let fixture1 = spawn_ready_sleep_fixture();
 
-    let mut monitor =
-        ChildProcessMonitor::new(std::process::id() as i32, Duration::from_millis(50));
-    wait_until_monitor_sees(&mut monitor, &[fixture1.pid()]);
+    let mut monitor = ChildProcessMonitor::new(
+        Pid::from_raw(std::process::id() as i32),
+        Duration::from_millis(50),
+    )?;
+    wait_until_monitor_sees(&mut monitor, &[fixture1.pid()])?;
 
     let fixture2 = spawn_ready_sleep_fixture();
 
     // WHEN
-    wait_until_monitor_sees(&mut monitor, &[fixture1.pid(), fixture2.pid()]);
+    wait_until_monitor_sees(&mut monitor, &[fixture1.pid(), fixture2.pid()])?;
 
     // THEN
-    let seen: Vec<i32> = monitor.seen_pids().to_vec();
+    let seen: Vec<i32> = monitor.seen_pids().iter().map(|pid| pid.as_raw()).collect();
     assert!(
         seen.contains(&fixture1.pid()),
         "First child {} missing from seen {:?}",
@@ -222,69 +294,62 @@ fn test_monitor_accumulates_seen_pids() {
         fixture2.pid(),
         seen
     );
+    Ok(())
 }
 
 #[test]
-fn test_is_python_process_on_python_child() {
+fn test_is_python_process_on_python_child() -> chronon::Result<()> {
     // GIVEN
     let fixture = spawn_ready_sleep_fixture();
 
     // WHEN/THEN
     assert!(
-        chronon::is_python_process(fixture.pid()),
+        chronon::is_python_process(fixture.pid())?,
         "Python fixture should be detected as Python"
     );
+    Ok(())
 }
 
 #[test]
-fn test_is_python_process_on_non_python() {
+fn test_is_python_process_on_non_python() -> chronon::Result<()> {
     // GIVEN
-    let child = Command::new("sleep")
-        .arg("60")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn sleep");
-    let pid = child.id() as i32;
-    let _guard = scopeguard::guard(child, |mut c| {
-        let _ = c.kill();
-        let _ = c.wait();
-    });
+    let sleeper = NativeSleeper::spawn();
+    let pid = sleeper.pid();
 
     // WHEN/THEN
     assert!(
-        !chronon::is_python_process(pid),
-        "sleep process should not be detected as Python"
+        !chronon::is_python_process(pid)?,
+        "native sleeper should not be detected as Python"
     );
+    Ok(())
 }
 
 #[test]
-fn test_monitor_with_python_filter() {
+fn test_monitor_with_python_filter() -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN
     let py_fixture = spawn_ready_sleep_fixture();
 
-    let sleep_child = Command::new("sleep")
-        .arg("60")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn sleep");
-    let sleep_pid = sleep_child.id() as i32;
-    let _guard = scopeguard::guard(sleep_child, |mut c| {
-        let _ = c.kill();
-        let _ = c.wait();
-    });
+    let native_sleeper = NativeSleeper::spawn();
+    let native_pid = native_sleeper.pid();
 
-    let mut monitor =
-        ChildProcessMonitor::new(std::process::id() as i32, Duration::from_millis(50));
-    wait_until_monitor_sees(&mut monitor, &[py_fixture.pid(), sleep_pid]);
+    let mut monitor = ChildProcessMonitor::new(
+        Pid::from_raw(std::process::id() as i32),
+        Duration::from_millis(50),
+    )?;
+    wait_until_monitor_sees(&mut monitor, &[py_fixture.pid(), native_pid])?;
 
     // WHEN
-    let python_pids: Vec<i32> = monitor
+    let process_kinds = monitor
         .seen_pids()
         .iter()
         .copied()
-        .filter(|&pid| chronon::is_python_process(pid))
+        .map(Pid::as_raw)
+        .filter(|pid| *pid == py_fixture.pid() || *pid == native_pid)
+        .map(|pid| chronon::is_python_process(pid).map(|is_python| (pid, is_python)))
+        .collect::<chronon::Result<Vec<_>>>()?;
+    let python_pids: Vec<i32> = process_kinds
+        .into_iter()
+        .filter_map(|(pid, is_python)| is_python.then_some(pid))
         .collect();
 
     // THEN
@@ -295,9 +360,10 @@ fn test_monitor_with_python_filter() {
         python_pids
     );
     assert!(
-        !python_pids.contains(&sleep_pid),
-        "sleep child {} should NOT be in python_pids {:?}",
-        sleep_pid,
+        !python_pids.contains(&native_pid),
+        "native child {} should NOT be in python_pids {:?}",
+        native_pid,
         python_pids
     );
+    Ok(())
 }

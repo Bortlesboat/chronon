@@ -11,7 +11,6 @@ pub(crate) mod duration;
 mod enums;
 pub mod formatter;
 pub(crate) mod merge_bundle;
-#[cfg(feature = "native")]
 pub mod native_unwinder;
 mod opcode_names;
 pub mod output;
@@ -33,10 +32,23 @@ use clap::{Parser, Subcommand};
 
 use args::BenchmarkArgs;
 
-#[cfg(feature = "compression")]
 const DEFAULT_BINARY_COMPRESSION: bool = true;
-#[cfg(not(feature = "compression"))]
-const DEFAULT_BINARY_COMPRESSION: bool = false;
+
+#[derive(Debug, thiserror::Error)]
+enum IntegerArgumentError {
+    #[error("invalid integer '{value}': {source}")]
+    Parse {
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("value must be at least 1")]
+    Zero,
+    #[error("value must be at most {maximum}")]
+    AboveMaximum { maximum: usize },
+    #[error(transparent)]
+    NativeStackSize(#[from] chronon::NativeStackSizeError),
+}
 
 // Keep `--help` readable enough that the structure of the CLI is obvious at a glance.
 fn cli_styles() -> Styles {
@@ -50,41 +62,46 @@ fn cli_styles() -> Styles {
         .error(AnsiColor::Red.on_default() | Effects::BOLD)
 }
 
-fn parse_nonzero_usize(value: &str) -> Result<NonZeroUsize, String> {
+fn parse_nonzero_usize(value: &str) -> Result<NonZeroUsize, IntegerArgumentError> {
     let parsed: usize = value
         .parse()
-        .map_err(|_| format!("invalid positive integer: {value}"))?;
-    NonZeroUsize::new(parsed).ok_or_else(|| "value must be at least 1".to_string())
+        .map_err(|source| IntegerArgumentError::Parse {
+            value: value.to_string(),
+            source,
+        })?;
+    NonZeroUsize::new(parsed).ok_or(IntegerArgumentError::Zero)
 }
 
-fn parse_positive_usize(value: &str) -> Result<usize, String> {
-    parse_nonzero_usize(value).map(NonZeroUsize::get)
+fn parse_positive_usize(value: &str) -> Result<usize, IntegerArgumentError> {
+    Ok(parse_nonzero_usize(value)?.get())
 }
 
-/// 16 MiB upper bound for `--native-stack-size`.
-const MAX_NATIVE_STACK_SIZE: usize = 16 * 1024 * 1024;
 const DEFAULT_DUMP_SOURCE_CONTEXT: usize = 0;
 const MAX_DUMP_SOURCE_CONTEXT: usize = 10;
 
-fn parse_dump_source_context(value: &str) -> Result<usize, String> {
+fn parse_dump_source_context(value: &str) -> Result<usize, IntegerArgumentError> {
     let parsed: usize = value
         .parse()
-        .map_err(|_| format!("invalid non-negative integer: {value}"))?;
+        .map_err(|source| IntegerArgumentError::Parse {
+            value: value.to_string(),
+            source,
+        })?;
     if parsed > MAX_DUMP_SOURCE_CONTEXT {
-        return Err(format!("value must be at most {MAX_DUMP_SOURCE_CONTEXT}"));
+        return Err(IntegerArgumentError::AboveMaximum {
+            maximum: MAX_DUMP_SOURCE_CONTEXT,
+        });
     }
     Ok(parsed)
 }
 
-fn parse_stack_size(value: &str) -> Result<usize, String> {
-    let parsed = parse_positive_usize(value)?;
-    if parsed > MAX_NATIVE_STACK_SIZE {
-        return Err(format!(
-            "value must be at most {} (16 MiB)",
-            MAX_NATIVE_STACK_SIZE
-        ));
-    }
-    Ok(parsed)
+fn parse_stack_size(value: &str) -> Result<chronon::NativeStackSize, IntegerArgumentError> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|source| IntegerArgumentError::Parse {
+            value: value.to_string(),
+            source,
+        })?;
+    chronon::NativeStackSize::try_from(parsed).map_err(IntegerArgumentError::from)
 }
 
 #[derive(Parser)]
@@ -123,7 +140,6 @@ pub enum Commands {
     ///   chronon run -- /usr/bin/myapp arg1 arg2   # Run any native binary
     #[command(
         verbatim_doc_comment,
-        visible_alias = "r",
         after_help = "\
 Examples:
   chronon run --pid 1234 -o out.svg       Attach and write flamegraph
@@ -138,9 +154,7 @@ Examples:
     Run(RunArgs),
 
     /// One-shot stack dump with source context
-    #[command(
-        visible_alias = "d",
-        after_help = "\
+    #[command(after_help = "\
 Examples:
   chronon dump 1234                       Dump all threads (PID can be positional)
   chronon dump --pid 1234                 Dump all threads
@@ -154,8 +168,7 @@ Examples:
   chronon dump --native-only --pid 1234   Native-only stack dump (samply-style)
   chronon dump --pid 1234 --subprocesses  Dump the process and its children
   chronon dump --core core.1234           Analyze a Linux core file
-  chronon dump --core core --no-source    Frames only, no source"
-    )]
+  chronon dump --core core --no-source    Frames only, no source")]
     Dump(DumpArgs),
 
     /// Replay a binary profile into different output formats
@@ -174,7 +187,6 @@ Examples:
     /// Measure raw sampling throughput
     #[command(
         hide = true,
-        visible_alias = "b",
         after_help = "\
 Examples:
   chronon benchmark 1234                  Benchmark for 10s (default)
@@ -187,65 +199,51 @@ Examples:
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use chronon::ThreadSelection;
     use clap::{error::ErrorKind, Parser, ValueEnum};
 
+    use super::commands::dump::DumpTarget;
+    use super::commands::run::RunTarget;
     use super::enums::LocalsDisplayMode;
     use super::{CaptureOptions, Cli, Commands, OutputFormat, ProfileMode, StartupMethod};
 
     #[test]
     fn native_only_marks_native_unwinding_enabled() {
-        let config = CaptureOptions {
-            mode: ProfileMode::Wall,
-            native_only: true,
-            ..Default::default()
-        }
-        .to_unwinder_config(chronon::ProfilingMode::Wall);
+        let mut capture = CaptureOptions::default();
+        capture.enable_native_only();
+        let config = capture.to_unwinder_config(chronon::ProfilingMode::Wall);
 
         assert!(config.native.enabled);
     }
 
     #[test]
     fn native_runtime_prefilter_follows_hybrid_display_flag() {
-        let hidden = CaptureOptions {
-            mode: ProfileMode::Wall,
-            native: true,
-            ..Default::default()
-        }
-        .to_unwinder_config(chronon::ProfilingMode::Wall);
+        let mut capture = CaptureOptions::default();
+        capture.enable_native();
+        let hidden = capture.to_unwinder_config(chronon::ProfilingMode::Wall);
         assert!(hidden.native.hide_python_runtime);
 
-        let shown = CaptureOptions {
-            mode: ProfileMode::Wall,
-            native: true,
-            show_python_runtime: true,
-            ..Default::default()
-        }
-        .to_unwinder_config(chronon::ProfilingMode::Wall);
+        capture.unwinder_mut().native.hide_python_runtime = false;
+        let shown = capture.to_unwinder_config(chronon::ProfilingMode::Wall);
         assert!(!shown.native.hide_python_runtime);
 
-        let native_only = CaptureOptions {
-            mode: ProfileMode::Wall,
-            native_only: true,
-            ..Default::default()
-        }
-        .to_unwinder_config(chronon::ProfilingMode::Wall);
+        capture.enable_native_only();
+        let native_only = capture.to_unwinder_config(chronon::ProfilingMode::Wall);
         assert!(!native_only.native.hide_python_runtime);
     }
 
     #[test]
     fn native_tuning_maps_to_native_unwind_config() {
-        let config = CaptureOptions {
-            mode: ProfileMode::Wall,
-            native: true,
-            native_stack_size: Some(65_536),
-            native_max_frames: Some(2_048),
-            ..Default::default()
-        }
-        .to_unwinder_config(chronon::ProfilingMode::Wall);
+        let mut capture = CaptureOptions::default();
+        capture.enable_native();
+        capture.set_native_stack_size(65_536);
+        capture.set_native_max_frames(2_048);
+        let config = capture.to_unwinder_config(chronon::ProfilingMode::Wall);
 
-        assert_eq!(config.native.stack_size, 65_536);
-        assert_eq!(config.native.max_frames, 2_048);
+        assert_eq!(config.native.stack_size.get().get(), 65_536);
+        assert_eq!(config.native.max_frames.get(), 2_048);
     }
 
     #[test]
@@ -274,13 +272,10 @@ mod tests {
 
     #[test]
     fn append_run_flags_propagates_native_tuning() {
-        let capture = CaptureOptions {
-            mode: ProfileMode::Wall,
-            native: true,
-            native_stack_size: Some(32_768),
-            native_max_frames: Some(4_096),
-            ..Default::default()
-        };
+        let mut capture = CaptureOptions::default();
+        capture.enable_native();
+        capture.set_native_stack_size(32_768);
+        capture.set_native_max_frames(4_096);
         let mut cmd = std::process::Command::new("chronon");
 
         capture.append_run_flags(&mut cmd);
@@ -300,11 +295,8 @@ mod tests {
 
     #[test]
     fn append_run_flags_propagates_no_cache() {
-        let capture = CaptureOptions {
-            mode: ProfileMode::Wall,
-            cache_frames: false,
-            ..Default::default()
-        };
+        let mut capture = CaptureOptions::default();
+        capture.unwinder_mut().python.cache_frames = false;
         let mut cmd = std::process::Command::new("chronon");
 
         capture.append_run_flags(&mut cmd);
@@ -335,11 +327,25 @@ mod tests {
         let Commands::Run(args) = cli.command else {
             panic!("expected run command");
         };
-        let (_, _, config) = args.into_parts();
+        let config = args.resolve().config;
 
-        assert_eq!(config.opts.capture.native_stack_size, Some(65_536));
-        assert_eq!(config.opts.capture.native_max_frames, Some(4_096));
-        assert!(config.opts.capture.native_only);
+        assert_eq!(
+            config
+                .opts
+                .capture
+                .native_stack_size()
+                .map(|size| size.get().get()),
+            Some(65_536)
+        );
+        assert_eq!(
+            config
+                .opts
+                .capture
+                .native_max_frames()
+                .map(NonZeroUsize::get),
+            Some(4_096)
+        );
+        assert!(config.opts.capture.native_only());
     }
 
     #[test]
@@ -351,11 +357,11 @@ mod tests {
         let Commands::Run(args) = cli.command else {
             panic!("expected run command");
         };
-        let (_, _, config) = args.into_parts();
+        let config = args.resolve().config;
 
         assert!(config.quiet);
         assert!(config.stats_format.is_none());
-        assert!(!config.opts.capture.collect_stats);
+        assert!(!config.opts.capture.collect_stats());
     }
 
     #[test]
@@ -369,7 +375,7 @@ mod tests {
             let Commands::Run(args) = cli.command else {
                 panic!("expected run command");
             };
-            let (_, _, config) = args.into_parts();
+            let config = args.resolve().config;
 
             assert_eq!(config.formats.len(), 2);
             assert!(config.has_format(OutputFormat::Flamegraph));
@@ -386,7 +392,7 @@ mod tests {
         let Commands::Run(args) = cli.command else {
             panic!("expected run command");
         };
-        let (_, _, config) = args.into_parts();
+        let config = args.resolve().config;
 
         assert_eq!(config.formats, vec![OutputFormat::Pyroscope]);
         assert_eq!(config.output, "pyroscope");
@@ -400,9 +406,9 @@ mod tests {
         let Commands::Run(args) = cli.command else {
             panic!("expected run command");
         };
-        let (_, _, config) = args.into_parts();
+        let config = args.resolve().config;
 
-        assert!(!config.opts.capture.cache_frames);
+        assert!(!config.opts.capture.cache_frames());
         assert!(
             !config
                 .opts
@@ -411,6 +417,128 @@ mod tests {
                 .python
                 .cache_frames
         );
+    }
+
+    #[test]
+    fn python_only_flags_reject_native_only_mode() {
+        for flag in ["--no-gc", "--no-cache", "--show-importlib", "--opcodes"] {
+            let error =
+                Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--native-only", flag])
+                    .err()
+                    .unwrap_or_else(|| panic!("{flag} should reject --native-only"));
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{flag}");
+        }
+    }
+
+    #[test]
+    fn dump_python_only_flags_reject_native_only_mode() {
+        for flag in [
+            "--no-gc",
+            "--no-cache",
+            "--show-importlib",
+            "--opcodes",
+            "--locals",
+        ] {
+            let error =
+                Cli::try_parse_from(["chronon", "dump", "--pid", "1234", "--native-only", flag])
+                    .err()
+                    .unwrap_or_else(|| panic!("{flag} should reject --native-only"));
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{flag}");
+        }
+    }
+
+    #[test]
+    fn show_python_runtime_requires_hybrid_native_mode() {
+        let error =
+            Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--show-python-runtime"])
+                .err()
+                .unwrap_or_else(|| panic!("--show-python-runtime should require --native"));
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn format_specific_run_options_reject_other_formats() {
+        let cli = Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--format",
+            "flamegraph",
+            "--binary-compression",
+            "false",
+        ])
+        .unwrap_or_else(|error| panic!("CLI parsing failed: {error}"));
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert!(args.resolve().config.validate_format_options().is_err());
+
+        let cli = Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--format",
+            "speedscope",
+            "--gecko-skip-idle",
+        ])
+        .unwrap_or_else(|error| panic!("CLI parsing failed: {error}"));
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert!(args.resolve().config.validate_format_options().is_err());
+    }
+
+    #[test]
+    fn format_specific_run_options_accept_their_formats() {
+        let cli = Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--format",
+            "binary",
+            "--binary-compression",
+            "false",
+        ])
+        .unwrap_or_else(|error| panic!("CLI parsing failed: {error}"));
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert!(args.resolve().config.validate_format_options().is_ok());
+
+        let cli = Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--format",
+            "gecko",
+            "--gecko-skip-idle",
+        ])
+        .unwrap_or_else(|error| panic!("CLI parsing failed: {error}"));
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert!(args.resolve().config.validate_format_options().is_ok());
+    }
+
+    #[test]
+    fn run_cli_preserves_command_target_validation() {
+        let cli = Cli::try_parse_from(["chronon", "run"])
+            .expect("run target validation should preserve the command diagnostic");
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert!(matches!(args.resolve().target, RunTarget::Missing));
+
+        let cli = Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--", "python"])
+            .expect("conflicting run targets should preserve the command diagnostic");
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert!(matches!(args.resolve().target, RunTarget::Conflicting));
     }
 
     #[test]
@@ -454,7 +582,9 @@ mod tests {
         let Commands::Run(args) = cli.command else {
             panic!("expected run command");
         };
-        let (_, command, _) = args.into_parts();
+        let RunTarget::Spawn(command) = args.resolve().target else {
+            panic!("expected spawn target");
+        };
         assert_eq!(
             command,
             vec![
@@ -476,7 +606,9 @@ mod tests {
         let Commands::Run(args) = cli.command else {
             panic!("expected run command");
         };
-        let (_, command, _) = args.into_parts();
+        let RunTarget::Spawn(command) = args.resolve().target else {
+            panic!("expected spawn target");
+        };
         assert_eq!(
             command,
             vec![
@@ -496,7 +628,7 @@ mod tests {
         let Commands::Run(args) = cli.command else {
             panic!("expected run command");
         };
-        let (_, _, config) = args.into_parts();
+        let config = args.resolve().config;
 
         assert_eq!(config.startup_method, StartupMethod::Poll);
     }
@@ -519,11 +651,19 @@ mod tests {
         let Commands::Dump(args) = cli.command else {
             panic!("expected dump command");
         };
-        let (_, _, _, opts) = args.into_parts();
+        let opts = args.resolve().options;
 
-        assert_eq!(opts.capture.native_stack_size, Some(131_072));
-        assert_eq!(opts.capture.native_max_frames, Some(2_048));
-        assert!(opts.capture.native);
+        assert_eq!(
+            opts.capture
+                .native_stack_size()
+                .map(|size| size.get().get()),
+            Some(131_072)
+        );
+        assert_eq!(
+            opts.capture.native_max_frames().map(NonZeroUsize::get),
+            Some(2_048)
+        );
+        assert!(opts.capture.native());
     }
 
     #[test]
@@ -534,9 +674,9 @@ mod tests {
         let Commands::Dump(args) = cli.command else {
             panic!("expected dump command");
         };
-        let (_, _, _, opts) = args.into_parts();
+        let opts = args.resolve().options;
 
-        assert!(!opts.capture.cache_frames);
+        assert!(!opts.capture.cache_frames());
         assert!(
             !opts
                 .capture
@@ -576,9 +716,9 @@ mod tests {
             };
             assert_eq!(args.locals, Some(expected_cli_mode));
 
-            let (_, _, _, opts) = args.into_parts();
+            let opts = args.resolve().options;
             assert!(opts.display.locals);
-            assert_eq!(opts.capture.locals_mode, Some(expected_render_mode));
+            assert_eq!(opts.capture.locals_mode(), Some(expected_render_mode));
             assert_eq!(
                 opts.capture
                     .to_unwinder_config(chronon::ProfilingMode::All)
@@ -612,9 +752,9 @@ mod tests {
         };
         assert_eq!(args.locals, None);
 
-        let (_, _, _, opts) = args.into_parts();
+        let opts = args.resolve().options;
         assert!(!opts.display.locals);
-        assert_eq!(opts.capture.locals_mode, None);
+        assert_eq!(opts.capture.locals_mode(), None);
         let unwinder_config = opts.capture.to_unwinder_config(chronon::ProfilingMode::All);
         assert!(!unwinder_config.python.locals);
         assert_eq!(
@@ -661,10 +801,10 @@ mod tests {
         let Commands::Dump(args) = cli.command else {
             panic!("expected dump command");
         };
-        let (_, _, _, opts) = args.into_parts();
+        let opts = args.resolve().options;
 
-        assert!(opts.capture.native);
-        assert!(opts.capture.native_all_threads);
+        assert!(opts.capture.native());
+        assert!(opts.capture.native_all_threads());
     }
 
     #[test]
@@ -682,10 +822,10 @@ mod tests {
         let Commands::Dump(args) = cli.command else {
             panic!("expected dump command");
         };
-        let (_, _, _, opts) = args.into_parts();
+        let opts = args.resolve().options;
 
-        assert!(opts.capture.native_only);
-        assert!(opts.capture.native_all_threads);
+        assert!(opts.capture.native_only());
+        assert!(opts.capture.native_all_threads());
     }
 
     #[test]
@@ -750,7 +890,9 @@ mod tests {
         };
 
         assert_eq!(err.kind(), ErrorKind::ValueValidation);
-        assert!(err.to_string().contains("value must be at least 1"));
+        assert!(err
+            .to_string()
+            .contains("native stack size must be greater than zero"));
     }
 
     #[test]
@@ -769,7 +911,9 @@ mod tests {
         };
 
         assert_eq!(err.kind(), ErrorKind::ValueValidation);
-        assert!(err.to_string().contains("16 MiB"));
+        assert!(err
+            .to_string()
+            .contains("native stack size must be at most 16777216 bytes"));
     }
 
     #[test]
@@ -795,9 +939,19 @@ mod tests {
         let Commands::Dump(args) = cli.command else {
             panic!("expected dump command");
         };
-        let (_, _, _, opts) = args.into_parts();
+        let opts = args.resolve().options;
 
         assert!(opts.subprocesses);
+    }
+
+    #[test]
+    fn dump_cli_preserves_command_target_validation() {
+        let cli = Cli::try_parse_from(["chronon", "dump"])
+            .expect("dump target validation should preserve the command diagnostic");
+        let Commands::Dump(args) = cli.command else {
+            panic!("expected dump command");
+        };
+        assert!(matches!(args.resolve().target, DumpTarget::Missing));
     }
 
     #[test]
@@ -810,11 +964,10 @@ mod tests {
         let Commands::Dump(args) = cli.command else {
             panic!("expected dump command");
         };
-        let (pid, core, _, _) = args.into_parts();
+        let target = args.resolve().target;
 
         // THEN the positional PID resolves to the dump target
-        assert_eq!(pid, Some(1234));
-        assert_eq!(core, None);
+        assert!(matches!(target, DumpTarget::Pid(1234)));
     }
 
     #[test]
@@ -840,10 +993,10 @@ mod tests {
         let Commands::Dump(args) = cli.command else {
             panic!("expected dump command");
         };
-        let (pid, _, _, opts) = args.into_parts();
+        let args = args.resolve();
 
-        assert_eq!(pid, Some(1234));
-        assert!(opts.subprocesses);
+        assert!(matches!(args.target, DumpTarget::Pid(1234)));
+        assert!(args.options.subprocesses);
     }
 
     #[test]

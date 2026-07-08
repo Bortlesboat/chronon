@@ -1,22 +1,56 @@
 //! Stack encoding and decoding for delta compression.
 
 use std::collections::HashMap;
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hash};
 
+use chronon_unwind::NativeThreadId;
+
+use super::super::utils::ThreadKey;
 use super::error::{Error, Result};
-use super::types::{StackEncoding, StatusFlags};
+use super::fields::FieldBuf;
+use super::types::{ProfileProcessId, StackEncoding, StatusFlags};
 use super::varint;
 use super::varint::ReadCursor;
 
+const RECORD_PREFIX_SIZE: usize = 13;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordPrefix {
+    pub(crate) thread_id: NativeThreadId,
+    pub(crate) process_id: ProfileProcessId,
+    pub(crate) encoding: StackEncoding,
+}
+
+impl RecordPrefix {
+    pub(crate) fn decode(cursor: &mut ReadCursor, needs_swap: bool) -> Result<Self> {
+        cursor.check_remaining(RECORD_PREFIX_SIZE)?;
+        let mut fields = FieldBuf::new(cursor, needs_swap);
+        let raw_thread_id = fields.read_u64()?;
+        let thread_id =
+            NativeThreadId::try_from(raw_thread_id).map_err(|_| Error::InvalidThreadId {
+                value: raw_thread_id,
+            })?;
+        let process_id = ProfileProcessId::from_wire(fields.read_u32()?)?;
+        let encoding_byte = fields.read_u8()?;
+        let encoding = StackEncoding::from_byte(encoding_byte).ok_or(Error::InvalidEncoding {
+            byte: encoding_byte,
+        })?;
+        Ok(Self {
+            thread_id,
+            process_id,
+            encoding,
+        })
+    }
+}
+
 /// Decoded sample metadata from the binary stream.
 ///
-/// Frame indices are not stored here — they live in
-/// [`ThreadDecoderState::current_stack`] and are borrowed via the
-/// lending cursor API to avoid per-sample heap allocation.
+/// Frame indices are stored in per-thread decoder state and borrowed through
+/// the lending cursor API to avoid per-sample heap allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedSample {
-    pub thread_id: u64,
-    pub process_id: u32,
+    pub thread_id: NativeThreadId,
+    pub process_id: ProfileProcessId,
     pub timestamp_us: u64,
     pub status: StatusFlags,
 }
@@ -34,6 +68,10 @@ pub enum DecodedRecordKind {
 /// when chunking historical oversized REPEAT records.
 pub const MAX_REPEAT_RUN_LEN: usize = 4_096;
 
+fn validate_stack_count(count: u32) -> Result<usize> {
+    usize::try_from(count).map_err(|_| Error::ResourceLimit("stack depth"))
+}
+
 /// Per-thread state for delta decoding.
 #[derive(Debug, Default)]
 pub struct ThreadDecoderState {
@@ -44,39 +82,65 @@ pub struct ThreadDecoderState {
     scratch: Vec<u32>,
 }
 
-/// Decode a sample record from bytes.
-///
-/// Advances the cursor past the decoded record.  On error, the cursor
-/// is restored to its position at entry and `out` is cleared, making
-/// the call safe to retry after appending more data to the buffer.
-///
-/// # Errors
-/// Returns an error if the data is truncated or contains invalid encoding.
-pub fn decode_sample_into<S: BuildHasher>(
-    cursor: &mut ReadCursor,
-    start_timestamp: u64,
-    thread_states: &mut HashMap<(u64, u32), ThreadDecoderState, S>,
-    needs_swap: bool,
-    out: &mut Vec<DecodedSample>,
-) -> Result<()> {
-    decode_sample_record_into(cursor, start_timestamp, thread_states, needs_swap, out).map(|_| ())
-}
-
 /// Decode a sample record from bytes and report which record shape was seen.
-///
-/// This is identical to [`decode_sample_into`] but preserves whether the input
-/// record was a single sample or a REPEAT run.
 pub fn decode_sample_record_into<S: BuildHasher>(
     cursor: &mut ReadCursor,
     start_timestamp: u64,
-    thread_states: &mut HashMap<(u64, u32), ThreadDecoderState, S>,
+    thread_states: &mut HashMap<(NativeThreadId, ProfileProcessId), ThreadDecoderState, S>,
     needs_swap: bool,
     out: &mut Vec<DecodedSample>,
 ) -> Result<DecodedRecordKind> {
+    decode_sample_record_into_with_key(
+        cursor,
+        start_timestamp,
+        thread_states,
+        needs_swap,
+        out,
+        |thread_id, process_id| (thread_id, process_id),
+    )
+}
+
+pub(crate) fn decode_sample_record_into_keyed<S: BuildHasher>(
+    cursor: &mut ReadCursor,
+    start_timestamp: u64,
+    thread_states: &mut HashMap<ThreadKey, ThreadDecoderState, S>,
+    needs_swap: bool,
+    out: &mut Vec<DecodedSample>,
+) -> Result<DecodedRecordKind> {
+    decode_sample_record_into_with_key(
+        cursor,
+        start_timestamp,
+        thread_states,
+        needs_swap,
+        out,
+        ThreadKey::from_profile_ids,
+    )
+}
+
+fn decode_sample_record_into_with_key<K, S, F>(
+    cursor: &mut ReadCursor,
+    start_timestamp: u64,
+    thread_states: &mut HashMap<K, ThreadDecoderState, S>,
+    needs_swap: bool,
+    out: &mut Vec<DecodedSample>,
+    key_from_wire: F,
+) -> Result<DecodedRecordKind>
+where
+    K: Eq + Hash,
+    S: BuildHasher,
+    F: Fn(NativeThreadId, ProfileProcessId) -> K,
+{
     let saved_pos = cursor.pos();
     out.clear();
 
-    match decode_record(cursor, start_timestamp, thread_states, needs_swap, out) {
+    match decode_record(
+        cursor,
+        start_timestamp,
+        thread_states,
+        needs_swap,
+        out,
+        key_from_wire,
+    ) {
         Ok(kind) => Ok(kind),
         Err(e) => {
             cursor.set_pos(saved_pos);
@@ -90,42 +154,37 @@ pub fn decode_sample_record_into<S: BuildHasher>(
 /// only commit to `ThreadDecoderState` after every byte has been parsed
 /// successfully, so the caller can safely restore the cursor on error
 /// without leaving thread state corrupted.
-fn decode_record<S: BuildHasher>(
+fn decode_record<K, S, F>(
     cursor: &mut ReadCursor,
     start_timestamp: u64,
-    thread_states: &mut HashMap<(u64, u32), ThreadDecoderState, S>,
+    thread_states: &mut HashMap<K, ThreadDecoderState, S>,
     needs_swap: bool,
     out: &mut Vec<DecodedSample>,
-) -> Result<DecodedRecordKind> {
-    // Fixed header: thread_id (8) + process_id (4) + encoding (1) = 13 bytes.
-    cursor.check_remaining(13)?;
+    key_from_wire: F,
+) -> Result<DecodedRecordKind>
+where
+    K: Eq + Hash,
+    S: BuildHasher,
+    F: Fn(NativeThreadId, ProfileProcessId) -> K,
+{
+    let RecordPrefix {
+        thread_id,
+        process_id,
+        encoding,
+    } = RecordPrefix::decode(cursor, needs_swap)?;
 
-    let read_u64 = if needs_swap {
-        u64::from_be_bytes
-    } else {
-        u64::from_le_bytes
-    };
-    let read_u32 = if needs_swap {
-        u32::from_be_bytes
-    } else {
-        u32::from_le_bytes
-    };
-
-    let thread_id = read_u64(cursor.read_bytes(8)?.try_into().unwrap());
-    let process_id = read_u32(cursor.read_bytes(4)?.try_into().unwrap());
-    let encoding_byte = cursor.read_u8()?;
-
-    let encoding = StackEncoding::from_byte(encoding_byte).ok_or(Error::InvalidEncoding {
-        byte: encoding_byte,
-    })?;
-
-    let key = (thread_id, process_id);
+    let key = key_from_wire(thread_id, process_id);
+    if !thread_states.contains_key(&key) {
+        thread_states
+            .try_reserve(1)
+            .map_err(|_| Error::ResourceLimit("thread state table"))?;
+    }
     let state = thread_states
         .entry(key)
         .or_insert_with(|| ThreadDecoderState {
             prev_timestamp: start_timestamp,
-            current_stack: Vec::with_capacity(64),
-            scratch: Vec::with_capacity(64),
+            current_stack: Vec::new(),
+            scratch: Vec::new(),
         });
 
     match encoding {
@@ -155,11 +214,11 @@ fn decode_record<S: BuildHasher>(
 fn decode_sample<S: BuildHasher>(
     cursor: &mut ReadCursor,
     start_timestamp: u64,
-    thread_states: &mut HashMap<(u64, u32), ThreadDecoderState, S>,
+    thread_states: &mut HashMap<ThreadKey, ThreadDecoderState, S>,
     needs_swap: bool,
 ) -> Result<Vec<DecodedSample>> {
     let mut out = Vec::new();
-    decode_sample_into(cursor, start_timestamp, thread_states, needs_swap, &mut out)?;
+    decode_sample_record_into_keyed(cursor, start_timestamp, thread_states, needs_swap, &mut out)?;
     Ok(out)
 }
 
@@ -173,19 +232,26 @@ fn decode_sample<S: BuildHasher>(
 fn commit_stack_sample(
     state: &mut ThreadDecoderState,
     delta: u64,
-    thread_id: u64,
-    process_id: u32,
+    thread_id: NativeThreadId,
+    process_id: ProfileProcessId,
     status: StatusFlags,
     out: &mut Vec<DecodedSample>,
-) {
+) -> Result<()> {
+    let timestamp_us = state
+        .prev_timestamp
+        .checked_add(delta)
+        .ok_or(Error::IntegerOverflow("sample timestamp"))?;
+    out.try_reserve(1)
+        .map_err(|_| Error::ResourceLimit("decoded sample"))?;
     std::mem::swap(&mut state.current_stack, &mut state.scratch);
-    state.prev_timestamp += delta;
+    state.prev_timestamp = timestamp_us;
     out.push(DecodedSample {
         thread_id,
         process_id,
-        timestamp_us: state.prev_timestamp,
+        timestamp_us,
         status,
     });
+    Ok(())
 }
 
 /// Decode REPEAT (RLE) encoding.
@@ -196,8 +262,8 @@ fn commit_stack_sample(
 /// successfully parsed, making this safe to retry on buffer-boundary errors.
 fn decode_repeat(
     cursor: &mut ReadCursor,
-    thread_id: u64,
-    process_id: u32,
+    thread_id: NativeThreadId,
+    process_id: ProfileProcessId,
     state: &mut ThreadDecoderState,
     out: &mut Vec<DecodedSample>,
 ) -> Result<()> {
@@ -211,13 +277,16 @@ fn decode_repeat(
     // Frame indices stay in current_stack (unchanged for REPEAT) — callers
     // borrow them via the lending cursor, so no Arc allocation needed.
     let mut ts = state.prev_timestamp;
-    out.reserve(count);
     for _ in 0..count {
         let delta = varint::decode_u64(cursor)?;
         let status = StatusFlags::from_bits_truncate(cursor.read_u8()?);
 
-        ts += delta;
+        ts = ts
+            .checked_add(delta)
+            .ok_or(Error::IntegerOverflow("sample timestamp"))?;
 
+        out.try_reserve(1)
+            .map_err(|_| Error::ResourceLimit("decoded sample"))?;
         out.push(DecodedSample {
             thread_id,
             process_id,
@@ -249,7 +318,10 @@ fn read_varint_frames_into(
     count: usize,
 ) -> Result<()> {
     for _ in 0..count {
-        out.push(varint::decode_u32(cursor)?);
+        let frame = varint::decode_u32(cursor)?;
+        out.try_reserve(1)
+            .map_err(|_| Error::ResourceLimit("stack depth"))?;
+        out.push(frame);
     }
     Ok(())
 }
@@ -262,20 +334,19 @@ fn read_varint_frames_into(
 /// success so that a mid-parse failure leaves state untouched.
 fn decode_full(
     cursor: &mut ReadCursor,
-    thread_id: u64,
-    process_id: u32,
+    thread_id: NativeThreadId,
+    process_id: ProfileProcessId,
     state: &mut ThreadDecoderState,
     out: &mut Vec<DecodedSample>,
 ) -> Result<()> {
     let (delta, status) = decode_sample_header(cursor)?;
 
-    let depth = varint::decode_u32(cursor)? as usize;
+    let depth = validate_stack_count(varint::decode_u32(cursor)?)?;
 
     state.scratch.clear();
-    state.scratch.reserve(depth);
     read_varint_frames_into(cursor, &mut state.scratch, depth)?;
 
-    commit_stack_sample(state, delta, thread_id, process_id, status, out);
+    commit_stack_sample(state, delta, thread_id, process_id, status, out)?;
     Ok(())
 }
 
@@ -288,15 +359,15 @@ fn decode_full(
 /// the per-sample `Vec` that the old `rebuilt` approach required.
 fn decode_suffix(
     cursor: &mut ReadCursor,
-    thread_id: u64,
-    process_id: u32,
+    thread_id: NativeThreadId,
+    process_id: ProfileProcessId,
     state: &mut ThreadDecoderState,
     out: &mut Vec<DecodedSample>,
 ) -> Result<()> {
     let (delta, status) = decode_sample_header(cursor)?;
 
-    let shared_count = varint::decode_u32(cursor)? as usize;
-    let new_count = varint::decode_u32(cursor)? as usize;
+    let shared_count = validate_stack_count(varint::decode_u32(cursor)?)?;
+    let new_count = validate_stack_count(varint::decode_u32(cursor)?)?;
 
     // Reconstruct stack: new frames at top, shared frames from bottom of previous
     // Stacks are innermost-first, so:
@@ -304,20 +375,27 @@ fn decode_suffix(
     // New: [new_leaf, ..., shared_frames from prev]
     let prev_len = state.current_stack.len();
     if shared_count > prev_len {
-        return Err(Error::StackError(format!(
-            "shared_count {shared_count} exceeds previous stack depth {prev_len}"
-        )));
+        return Err(Error::SharedFramesExceedStack {
+            shared_count,
+            stack_depth: prev_len,
+        });
     }
 
     let shared_start = prev_len - shared_count;
     state.scratch.clear();
-    state.scratch.reserve(new_count + shared_count);
+    let rebuilt_len = new_count
+        .checked_add(shared_count)
+        .ok_or(Error::IntegerOverflow("stack depth"))?;
     read_varint_frames_into(cursor, &mut state.scratch, new_count)?;
+    state
+        .scratch
+        .try_reserve(rebuilt_len.saturating_sub(state.scratch.len()))
+        .map_err(|_| Error::ResourceLimit("stack depth"))?;
     state
         .scratch
         .extend_from_slice(&state.current_stack[shared_start..]);
 
-    commit_stack_sample(state, delta, thread_id, process_id, status, out);
+    commit_stack_sample(state, delta, thread_id, process_id, status, out)?;
     Ok(())
 }
 
@@ -329,32 +407,37 @@ fn decode_suffix(
 /// success.  The scratch allocation is reused across calls.
 fn decode_pop_push(
     cursor: &mut ReadCursor,
-    thread_id: u64,
-    process_id: u32,
+    thread_id: NativeThreadId,
+    process_id: ProfileProcessId,
     state: &mut ThreadDecoderState,
     out: &mut Vec<DecodedSample>,
 ) -> Result<()> {
     let (delta, status) = decode_sample_header(cursor)?;
 
-    let pop_count = varint::decode_u32(cursor)? as usize;
-    let push_count = varint::decode_u32(cursor)? as usize;
+    let pop_count = validate_stack_count(varint::decode_u32(cursor)?)?;
+    let push_count = validate_stack_count(varint::decode_u32(cursor)?)?;
 
     if pop_count > state.current_stack.len() {
-        return Err(Error::StackError(format!(
-            "pop_count {} exceeds stack depth {}",
+        return Err(Error::PopCountExceedsStack {
             pop_count,
-            state.current_stack.len()
-        )));
+            stack_depth: state.current_stack.len(),
+        });
     }
     let keep_count = state.current_stack.len() - pop_count;
     state.scratch.clear();
-    state.scratch.reserve(push_count + keep_count);
+    let rebuilt_len = push_count
+        .checked_add(keep_count)
+        .ok_or(Error::IntegerOverflow("stack depth"))?;
     read_varint_frames_into(cursor, &mut state.scratch, push_count)?;
+    state
+        .scratch
+        .try_reserve(rebuilt_len.saturating_sub(state.scratch.len()))
+        .map_err(|_| Error::ResourceLimit("stack depth"))?;
     state
         .scratch
         .extend_from_slice(&state.current_stack[pop_count..]);
 
-    commit_stack_sample(state, delta, thread_id, process_id, status, out);
+    commit_stack_sample(state, delta, thread_id, process_id, status, out)?;
     Ok(())
 }
 
@@ -367,24 +450,27 @@ pub struct ThreadEncoderState {
     pub pending_rle: Vec<(u64, StatusFlags)>, // (delta, status)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncodingChoice {
+    Repeat,
+    Full,
+    Suffix { shared: usize },
+    PopPush { pop: usize, shared: usize },
+}
+
 /// Compare two stacks and determine the best encoding.
 ///
-/// Returns (encoding, `pop_count`, `shared_count`) where:
-/// - For REPEAT: counts not used
-/// - For FULL: counts not used
-/// - For SUFFIX: `shared_count` = frames shared from bottom
-/// - For `POP_PUSH`: `pop_count` = frames to remove, shared via (prev.len - `pop_count`)
 #[inline]
 #[must_use]
-pub fn choose_encoding(prev: &[u32], curr: &[u32]) -> (StackEncoding, usize, usize) {
+fn choose_encoding_choice(prev: &[u32], curr: &[u32]) -> EncodingChoice {
     // Empty previous -> must use FULL
     if prev.is_empty() {
-        return (StackEncoding::Full, 0, 0);
+        return EncodingChoice::Full;
     }
 
     // Identical stacks -> REPEAT
     if prev == curr {
-        return (StackEncoding::Repeat, 0, 0);
+        return EncodingChoice::Repeat;
     }
 
     // Find suffix match (shared frames from bottom)
@@ -404,24 +490,27 @@ pub fn choose_encoding(prev: &[u32], curr: &[u32]) -> (StackEncoding, usize, usi
 
     if shared == 0 {
         // No common suffix -> FULL
-        return (StackEncoding::Full, 0, 0);
+        return EncodingChoice::Full;
     }
 
     let pop_count = prev_len - shared;
 
     // If only pushing (no pops), use SUFFIX
     if pop_count == 0 {
-        return (StackEncoding::Suffix, 0, shared);
+        return EncodingChoice::Suffix { shared };
     }
 
     // Only worth it if we save bytes (shared > overhead)
     // Heuristic: use POP_PUSH if shared >= 50% of smaller stack
     if shared * 2 >= min_len {
-        return (StackEncoding::PopPush, pop_count, shared);
+        return EncodingChoice::PopPush {
+            pop: pop_count,
+            shared,
+        };
     }
 
     // Fall back to FULL
-    (StackEncoding::Full, 0, 0)
+    EncodingChoice::Full
 }
 
 /// Encode a sample to bytes.
@@ -430,83 +519,112 @@ pub fn choose_encoding(prev: &[u32], curr: &[u32]) -> (StackEncoding, usize, usi
 /// Caller should flush pending RLE before switching to a different encoding.
 pub fn encode_sample(
     buf: &mut Vec<u8>,
-    thread_id: u64,
-    process_id: u32,
+    thread_id: NativeThreadId,
+    process_id: ProfileProcessId,
     timestamp_delta: u64,
     status: StatusFlags,
     frames: &[u32],
     state: &mut ThreadEncoderState,
-) {
-    let (encoding, pop_count, shared_count) = choose_encoding(&state.prev_stack, frames);
-
-    if encoding == StackEncoding::Repeat {
-        if state.pending_rle.len() >= MAX_REPEAT_RUN_LEN {
-            flush_rle(buf, thread_id, process_id, state);
-        }
-        // Buffer for RLE — will be flushed when the stack changes.
-        state.pending_rle.push((timestamp_delta, status));
-        state.prev_timestamp += timestamp_delta;
-        return;
+) -> Result<()> {
+    let next_timestamp = state
+        .prev_timestamp
+        .checked_add(timestamp_delta)
+        .ok_or(Error::IntegerOverflow("sample timestamp"))?;
+    let encoding = choose_encoding_choice(&state.prev_stack, frames);
+    if !matches!(encoding, EncodingChoice::Repeat) && frames.len() > state.prev_stack.len() {
+        state
+            .prev_stack
+            .try_reserve(frames.len() - state.prev_stack.len())
+            .map_err(|_| Error::ResourceLimit("stack depth"))?;
     }
-
-    // Non-repeat: flush any pending RLE first (no-op if empty).
-    flush_rle(buf, thread_id, process_id, state);
-
     match encoding {
-        StackEncoding::Full => {
-            encode_full(buf, thread_id, process_id, timestamp_delta, status, frames);
+        EncodingChoice::Repeat => {
+            if state.pending_rle.len() >= MAX_REPEAT_RUN_LEN {
+                flush_rle(buf, thread_id, process_id, state)?;
+            }
+            state
+                .pending_rle
+                .try_reserve(1)
+                .map_err(|_| Error::ResourceLimit("RLE sample count"))?;
+            state.pending_rle.push((timestamp_delta, status));
+            state.prev_timestamp = next_timestamp;
+            return Ok(());
         }
-        StackEncoding::Suffix => {
-            let new_count = frames.len() - shared_count;
+        EncodingChoice::Full => {
+            flush_rle(buf, thread_id, process_id, state)?;
+            encode_full(
+                buf,
+                thread_id.as_u64(),
+                process_id.as_u32(),
+                timestamp_delta,
+                status,
+                frames,
+            )?;
+        }
+        EncodingChoice::Suffix { shared } => {
+            flush_rle(buf, thread_id, process_id, state)?;
+            let new_count = frames.len() - shared;
             encode_suffix(
                 buf,
-                thread_id,
-                process_id,
+                thread_id.as_u64(),
+                process_id.as_u32(),
                 timestamp_delta,
                 status,
-                shared_count,
+                shared,
                 &frames[..new_count],
-            );
+            )?;
         }
-        StackEncoding::PopPush => {
-            let push_count = frames.len() - shared_count;
+        EncodingChoice::PopPush { pop, shared } => {
+            flush_rle(buf, thread_id, process_id, state)?;
+            let push_count = frames.len() - shared;
             encode_pop_push(
                 buf,
-                thread_id,
-                process_id,
+                thread_id.as_u64(),
+                process_id.as_u32(),
                 timestamp_delta,
                 status,
-                pop_count,
+                pop,
                 &frames[..push_count],
-            );
+            )?;
         }
-        StackEncoding::Repeat => unreachable!("handled above; if you're here, physics broke"),
     }
 
     state.prev_stack.clear();
     state.prev_stack.extend_from_slice(frames);
-    state.prev_timestamp += timestamp_delta;
+    state.prev_timestamp = next_timestamp;
+    Ok(())
 }
 
 /// Flush pending RLE samples to buffer.
 pub fn flush_rle(
     buf: &mut Vec<u8>,
-    thread_id: u64,
-    process_id: u32,
+    thread_id: NativeThreadId,
+    process_id: ProfileProcessId,
     state: &mut ThreadEncoderState,
-) {
+) -> Result<()> {
     if state.pending_rle.is_empty() {
-        return;
+        return Ok(());
     }
 
-    buf.extend_from_slice(&thread_id.to_le_bytes());
-    buf.extend_from_slice(&process_id.to_le_bytes());
+    let count = u32::try_from(state.pending_rle.len())
+        .map_err(|_| Error::IntegerOverflow("RLE sample count"))?;
+    let entries_size = state
+        .pending_rle
+        .len()
+        .checked_mul(11)
+        .ok_or(Error::IntegerOverflow("RLE byte length"))?;
+    let record_size = RECORD_PREFIX_SIZE
+        .checked_add(5)
+        .and_then(|size| size.checked_add(entries_size))
+        .ok_or(Error::IntegerOverflow("RLE byte length"))?;
+    buf.try_reserve(record_size)
+        .map_err(|_| Error::ResourceLimit("sample encoding buffer"))?;
+
+    buf.extend_from_slice(&thread_id.as_u64().to_le_bytes());
+    buf.extend_from_slice(&process_id.as_u32().to_le_bytes());
     buf.push(StackEncoding::Repeat.as_byte());
 
-    varint::write_u32(
-        buf,
-        u32::try_from(state.pending_rle.len()).expect("RLE count overflow"),
-    );
+    varint::write_u32(buf, count);
 
     for &(delta, status) in &state.pending_rle {
         varint::write_u64(buf, delta);
@@ -515,6 +633,7 @@ pub fn flush_rle(
 
     // Note: prev_timestamp was already updated when samples were added to pending_rle
     state.pending_rle.clear();
+    Ok(())
 }
 
 /// Write common record header (`thread_id`, `process_id`, encoding, delta, status).
@@ -552,7 +671,9 @@ fn encode_full(
     timestamp_delta: u64,
     status: StatusFlags,
     frames: &[u32],
-) {
+) -> Result<()> {
+    let depth = u32::try_from(frames.len()).map_err(|_| Error::IntegerOverflow("stack depth"))?;
+    reserve_stack_record(buf, frames.len(), 1)?;
     write_record_header(
         buf,
         thread_id,
@@ -561,8 +682,9 @@ fn encode_full(
         timestamp_delta,
         status,
     );
-    varint::write_u32(buf, frames.len() as u32);
+    varint::write_u32(buf, depth);
     write_varint_frames(buf, frames);
+    Ok(())
 }
 
 /// Encode SUFFIX record.
@@ -574,7 +696,12 @@ fn encode_suffix(
     status: StatusFlags,
     shared_count: usize,
     new_frames: &[u32],
-) {
+) -> Result<()> {
+    let shared_count =
+        u32::try_from(shared_count).map_err(|_| Error::IntegerOverflow("shared frame count"))?;
+    let new_count =
+        u32::try_from(new_frames.len()).map_err(|_| Error::IntegerOverflow("new frame count"))?;
+    reserve_stack_record(buf, new_frames.len(), 2)?;
     write_record_header(
         buf,
         thread_id,
@@ -583,9 +710,10 @@ fn encode_suffix(
         timestamp_delta,
         status,
     );
-    varint::write_u32(buf, shared_count as u32);
-    varint::write_u32(buf, new_frames.len() as u32);
+    varint::write_u32(buf, shared_count);
+    varint::write_u32(buf, new_count);
     write_varint_frames(buf, new_frames);
+    Ok(())
 }
 
 /// Encode `POP_PUSH` record.
@@ -597,7 +725,12 @@ fn encode_pop_push(
     status: StatusFlags,
     pop_count: usize,
     new_frames: &[u32],
-) {
+) -> Result<()> {
+    let pop_count =
+        u32::try_from(pop_count).map_err(|_| Error::IntegerOverflow("popped frame count"))?;
+    let push_count = u32::try_from(new_frames.len())
+        .map_err(|_| Error::IntegerOverflow("pushed frame count"))?;
+    reserve_stack_record(buf, new_frames.len(), 2)?;
     write_record_header(
         buf,
         thread_id,
@@ -606,58 +739,148 @@ fn encode_pop_push(
         timestamp_delta,
         status,
     );
-    varint::write_u32(buf, pop_count as u32);
-    varint::write_u32(buf, new_frames.len() as u32);
+    varint::write_u32(buf, pop_count);
+    varint::write_u32(buf, push_count);
     write_varint_frames(buf, new_frames);
+    Ok(())
+}
+
+fn reserve_stack_record(buf: &mut Vec<u8>, frame_count: usize, count_fields: usize) -> Result<()> {
+    let frame_bytes = frame_count
+        .checked_mul(5)
+        .ok_or(Error::IntegerOverflow("sample record size"))?;
+    let count_bytes = count_fields
+        .checked_mul(5)
+        .ok_or(Error::IntegerOverflow("sample record size"))?;
+    let record_size = RECORD_PREFIX_SIZE
+        .checked_add(11)
+        .and_then(|size| size.checked_add(count_bytes))
+        .and_then(|size| size.checked_add(frame_bytes))
+        .ok_or(Error::IntegerOverflow("sample record size"))?;
+    buf.try_reserve(record_size)
+        .map_err(|_| Error::ResourceLimit("sample encoding buffer"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tid(value: u64) -> NativeThreadId {
+        NativeThreadId::try_from(value).expect("nonzero test thread ID")
+    }
+
+    fn pid(value: u32) -> ProfileProcessId {
+        ProfileProcessId::from_wire(value).expect("valid test process ID")
+    }
     use rustc_hash::FxHashMap;
+
+    fn thread_key(thread_id: u64) -> ThreadKey {
+        ThreadKey::from_wire(1, thread_id)
+    }
+
+    fn decode_sample_into<S: BuildHasher>(
+        cursor: &mut ReadCursor,
+        start_timestamp: u64,
+        thread_states: &mut HashMap<ThreadKey, ThreadDecoderState, S>,
+        needs_swap: bool,
+        out: &mut Vec<DecodedSample>,
+    ) -> Result<()> {
+        decode_sample_record_into_keyed(cursor, start_timestamp, thread_states, needs_swap, out)
+            .map(|_| ())
+    }
 
     #[test]
     fn test_choose_encoding_empty_prev() {
-        let (enc, _, _) = choose_encoding(&[], &[1, 2, 3]);
-        assert_eq!(enc, StackEncoding::Full);
+        assert_eq!(
+            choose_encoding_choice(&[], &[1, 2, 3]),
+            EncodingChoice::Full
+        );
     }
 
     #[test]
     fn test_choose_encoding_identical() {
-        let (enc, _, _) = choose_encoding(&[1, 2, 3], &[1, 2, 3]);
-        assert_eq!(enc, StackEncoding::Repeat);
+        assert_eq!(
+            choose_encoding_choice(&[1, 2, 3], &[1, 2, 3]),
+            EncodingChoice::Repeat
+        );
     }
 
     #[test]
     fn test_choose_encoding_no_shared() {
-        let (enc, _, _) = choose_encoding(&[1, 2, 3], &[4, 5, 6]);
-        assert_eq!(enc, StackEncoding::Full);
+        assert_eq!(
+            choose_encoding_choice(&[1, 2, 3], &[4, 5, 6]),
+            EncodingChoice::Full
+        );
     }
 
     #[test]
     fn test_choose_encoding_suffix() {
         // Previous: [1, 2, 3] (innermost-first)
         // Current:  [4, 5, 2, 3] (adds 4, 5 at top, keeps 2, 3 at bottom)
-        let (enc, pop, shared) = choose_encoding(&[1, 2, 3], &[4, 5, 2, 3]);
-        assert_eq!(enc, StackEncoding::PopPush); // Has pop (removes 1)
-        assert_eq!(pop, 1);
-        assert_eq!(shared, 2);
+        assert_eq!(
+            choose_encoding_choice(&[1, 2, 3], &[4, 5, 2, 3]),
+            EncodingChoice::PopPush { pop: 1, shared: 2 }
+        );
     }
 
     #[test]
     fn test_choose_encoding_pure_suffix() {
         // Previous: [1, 2] (innermost-first)
         // Current:  [3, 1, 2] (adds 3 at top, keeps 1, 2)
-        let (enc, _, shared) = choose_encoding(&[1, 2], &[3, 1, 2]);
-        assert_eq!(enc, StackEncoding::Suffix);
-        assert_eq!(shared, 2);
+        assert_eq!(
+            choose_encoding_choice(&[1, 2], &[3, 1, 2]),
+            EncodingChoice::Suffix { shared: 2 }
+        );
+    }
+
+    #[test]
+    fn test_record_prefix_cross_endian() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+        buf.extend_from_slice(&0x1112_1314u32.to_be_bytes());
+        buf.push(StackEncoding::PopPush.as_byte());
+
+        let mut cursor = ReadCursor::new(&buf);
+        assert_eq!(
+            RecordPrefix::decode(&mut cursor, true).unwrap(),
+            RecordPrefix {
+                thread_id: tid(0x0102_0304_0506_0708),
+                process_id: pid(0x1112_1314),
+                encoding: StackEncoding::PopPush,
+            }
+        );
+        assert_eq!(cursor.pos(), RECORD_PREFIX_SIZE);
+    }
+
+    #[test]
+    fn record_prefix_rejects_invalid_identities() {
+        for (thread_id, process_id, expected) in [
+            (0_u64, 1_u32, Error::InvalidThreadId { value: 0 }),
+            (1, 0, Error::InvalidProcessId { value: 0 }),
+            (
+                1,
+                i32::MAX as u32 + 1,
+                Error::InvalidProcessId {
+                    value: i64::from(i32::MAX) + 1,
+                },
+            ),
+        ] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&thread_id.to_le_bytes());
+            bytes.extend_from_slice(&process_id.to_le_bytes());
+            bytes.push(StackEncoding::Full.as_byte());
+
+            let error = RecordPrefix::decode(&mut ReadCursor::new(&bytes), false)
+                .expect_err("invalid identity must fail decoding");
+            assert_eq!(error.to_string(), expected.to_string());
+        }
     }
 
     #[test]
     fn test_full_roundtrip() {
         let frames = vec![1, 2, 3];
         let mut buf = Vec::new();
-        encode_full(&mut buf, 123, 0, 1000, StatusFlags::HAS_GIL, &frames);
+        encode_full(&mut buf, 123, 1, 1000, StatusFlags::HAS_GIL, &frames).unwrap();
 
         let mut cursor = ReadCursor::new(&buf);
         let mut states = FxHashMap::default();
@@ -667,13 +890,13 @@ mod tests {
         assert_eq!(
             samples[0],
             DecodedSample {
-                thread_id: 123,
-                process_id: 0,
+                thread_id: tid(123),
+                process_id: pid(1),
                 timestamp_us: 1000,
                 status: StatusFlags::HAS_GIL,
             }
         );
-        assert_eq!(states[&(123, 0)].current_stack, &[1, 2, 3]);
+        assert_eq!(states[&thread_key(123)].current_stack, &[1, 2, 3]);
     }
 
     #[test]
@@ -688,17 +911,18 @@ mod tests {
         encode_full(
             &mut buf,
             123,
-            0,
+            1,
             1000,
             StatusFlags::HAS_GIL,
             &state.prev_stack,
-        );
+        )
+        .unwrap();
 
         // Repeated samples (RLE)
         state.pending_rle.push((100, StatusFlags::ON_CPU));
         state.pending_rle.push((100, StatusFlags::ON_CPU));
         state.pending_rle.push((100, StatusFlags::HAS_GIL));
-        flush_rle(&mut buf, 123, 0, &mut state);
+        flush_rle(&mut buf, tid(123), pid(1), &mut state).unwrap();
 
         let mut cursor = ReadCursor::new(&buf);
         let mut states = FxHashMap::default();
@@ -709,13 +933,13 @@ mod tests {
         assert_eq!(
             samples1[0],
             DecodedSample {
-                thread_id: 123,
-                process_id: 0,
+                thread_id: tid(123),
+                process_id: pid(1),
                 timestamp_us: 1000,
                 status: StatusFlags::HAS_GIL,
             }
         );
-        assert_eq!(states[&(123, 0)].current_stack, &[1, 2, 3]);
+        assert_eq!(states[&thread_key(123)].current_stack, &[1, 2, 3]);
 
         // RLE samples - timestamps accumulate: 1000 + 100, 1100 + 100, 1200 + 100
         let samples2 = decode_sample(&mut cursor, 0, &mut states, false).unwrap();
@@ -723,8 +947,8 @@ mod tests {
         assert_eq!(
             samples2[0],
             DecodedSample {
-                thread_id: 123,
-                process_id: 0,
+                thread_id: tid(123),
+                process_id: pid(1),
                 timestamp_us: 1100,
                 status: StatusFlags::ON_CPU,
             }
@@ -732,8 +956,8 @@ mod tests {
         assert_eq!(
             samples2[1],
             DecodedSample {
-                thread_id: 123,
-                process_id: 0,
+                thread_id: tid(123),
+                process_id: pid(1),
                 timestamp_us: 1200,
                 status: StatusFlags::ON_CPU,
             }
@@ -741,14 +965,14 @@ mod tests {
         assert_eq!(
             samples2[2],
             DecodedSample {
-                thread_id: 123,
-                process_id: 0,
+                thread_id: tid(123),
+                process_id: pid(1),
                 timestamp_us: 1300,
                 status: StatusFlags::HAS_GIL,
             }
         );
         // All REPEAT samples share the same stack (unchanged in current_stack).
-        assert_eq!(states[&(123, 0)].current_stack, &[1, 2, 3]);
+        assert_eq!(states[&thread_key(123)].current_stack, &[1, 2, 3]);
     }
 
     #[test]
@@ -757,11 +981,11 @@ mod tests {
         let mut buf = Vec::new();
 
         // First sample: [1, 2, 3] (full stack)
-        encode_full(&mut buf, 100, 0, 1000, StatusFlags::empty(), &[1, 2, 3]);
+        encode_full(&mut buf, 100, 1, 1000, StatusFlags::empty(), &[1, 2, 3]).unwrap();
 
         // Second sample: [4, 5, 2, 3] - keeps 2,3 at bottom, adds 4,5 at top
         // This should use SUFFIX encoding (shared=2, new=[4, 5])
-        encode_suffix(&mut buf, 100, 0, 500, StatusFlags::HAS_GIL, 2, &[4, 5]);
+        encode_suffix(&mut buf, 100, 1, 500, StatusFlags::HAS_GIL, 2, &[4, 5]).unwrap();
 
         let mut cursor = ReadCursor::new(&buf);
         let mut states = FxHashMap::default();
@@ -771,26 +995,26 @@ mod tests {
         assert_eq!(
             s1[0],
             DecodedSample {
-                thread_id: 100,
-                process_id: 0,
+                thread_id: tid(100),
+                process_id: pid(1),
                 timestamp_us: 1000,
                 status: StatusFlags::empty(),
             }
         );
-        assert_eq!(states[&(100, 0)].current_stack, &[1, 2, 3]);
+        assert_eq!(states[&thread_key(100)].current_stack, &[1, 2, 3]);
 
         let s2 = decode_sample(&mut cursor, 0, &mut states, false).unwrap();
         assert_eq!(s2.len(), 1);
         assert_eq!(
             s2[0],
             DecodedSample {
-                thread_id: 100,
-                process_id: 0,
+                thread_id: tid(100),
+                process_id: pid(1),
                 timestamp_us: 1500,
                 status: StatusFlags::HAS_GIL,
             }
         );
-        assert_eq!(states[&(100, 0)].current_stack, &[4, 5, 2, 3]);
+        assert_eq!(states[&thread_key(100)].current_stack, &[4, 5, 2, 3]);
     }
 
     #[test]
@@ -799,11 +1023,11 @@ mod tests {
         let mut buf = Vec::new();
 
         // First sample: [1, 2, 3, 4] (innermost-first)
-        encode_full(&mut buf, 200, 0, 2000, StatusFlags::empty(), &[1, 2, 3, 4]);
+        encode_full(&mut buf, 200, 1, 2000, StatusFlags::empty(), &[1, 2, 3, 4]).unwrap();
 
         // Second sample: [5, 6, 3, 4] - pops 1,2 from top, pushes 5,6
         // pop_count=2, new_frames=[5, 6], shared via bottom
-        encode_pop_push(&mut buf, 200, 0, 300, StatusFlags::ON_CPU, 2, &[5, 6]);
+        encode_pop_push(&mut buf, 200, 1, 300, StatusFlags::ON_CPU, 2, &[5, 6]).unwrap();
 
         let mut cursor = ReadCursor::new(&buf);
         let mut states = FxHashMap::default();
@@ -813,26 +1037,26 @@ mod tests {
         assert_eq!(
             s1[0],
             DecodedSample {
-                thread_id: 200,
-                process_id: 0,
+                thread_id: tid(200),
+                process_id: pid(1),
                 timestamp_us: 2000,
                 status: StatusFlags::empty(),
             }
         );
-        assert_eq!(states[&(200, 0)].current_stack, &[1, 2, 3, 4]);
+        assert_eq!(states[&thread_key(200)].current_stack, &[1, 2, 3, 4]);
 
         let s2 = decode_sample(&mut cursor, 0, &mut states, false).unwrap();
         assert_eq!(s2.len(), 1);
         assert_eq!(
             s2[0],
             DecodedSample {
-                thread_id: 200,
-                process_id: 0,
+                thread_id: tid(200),
+                process_id: pid(1),
                 timestamp_us: 2300,
                 status: StatusFlags::ON_CPU,
             }
         );
-        assert_eq!(states[&(200, 0)].current_stack, &[5, 6, 3, 4]);
+        assert_eq!(states[&thread_key(200)].current_stack, &[5, 6, 3, 4]);
     }
 
     #[test]
@@ -844,49 +1068,53 @@ mod tests {
         // First sample -> FULL (empty prev)
         encode_sample(
             &mut buf,
-            1,
-            0,
+            tid(1),
+            pid(1),
             100,
             StatusFlags::empty(),
             &[10, 20, 30],
             &mut state,
-        );
+        )
+        .unwrap();
         assert_eq!(state.prev_stack, vec![10, 20, 30]);
 
         // Identical -> REPEAT (buffered)
         encode_sample(
             &mut buf,
-            1,
-            0,
+            tid(1),
+            pid(1),
             100,
             StatusFlags::empty(),
             &[10, 20, 30],
             &mut state,
-        );
+        )
+        .unwrap();
         assert_eq!(state.pending_rle.len(), 1);
 
         // Another identical -> REPEAT (buffered)
         encode_sample(
             &mut buf,
-            1,
-            0,
+            tid(1),
+            pid(1),
             100,
             StatusFlags::empty(),
             &[10, 20, 30],
             &mut state,
-        );
+        )
+        .unwrap();
         assert_eq!(state.pending_rle.len(), 2);
 
         // Different stack -> flushes RLE, then encodes new
         encode_sample(
             &mut buf,
-            1,
-            0,
+            tid(1),
+            pid(1),
             100,
             StatusFlags::empty(),
             &[40, 50, 60],
             &mut state,
-        );
+        )
+        .unwrap();
         assert!(state.pending_rle.is_empty()); // Flushed
         assert_eq!(state.prev_stack, vec![40, 50, 60]);
     }
@@ -894,7 +1122,7 @@ mod tests {
     #[test]
     fn test_decode_empty_stack() {
         let mut buf = Vec::new();
-        encode_full(&mut buf, 1, 0, 100, StatusFlags::empty(), &[]);
+        encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &[]).unwrap();
 
         let mut cursor = ReadCursor::new(&buf);
         let mut states = FxHashMap::default();
@@ -904,13 +1132,28 @@ mod tests {
         assert_eq!(
             samples[0],
             DecodedSample {
-                thread_id: 1,
-                process_id: 0,
+                thread_id: tid(1),
+                process_id: pid(1),
                 timestamp_us: 100,
                 status: StatusFlags::empty(),
             }
         );
-        assert!(states[&(1, 0)].current_stack.is_empty());
+        assert!(states[&thread_key(1)].current_stack.is_empty());
+    }
+
+    #[test]
+    fn rejects_timestamp_overflow() {
+        let mut buf = Vec::new();
+        encode_full(&mut buf, 1, 1, u64::MAX, StatusFlags::empty(), &[99]).unwrap();
+        let mut cursor = ReadCursor::new(&buf);
+        let mut states = FxHashMap::default();
+
+        let error = decode_sample(&mut cursor, 1, &mut states, false).unwrap_err();
+
+        assert!(matches!(error, Error::IntegerOverflow("sample timestamp")));
+        assert_eq!(cursor.pos(), 0);
+        assert_eq!(states[&thread_key(1)].prev_timestamp, 1);
+        assert!(states[&thread_key(1)].current_stack.is_empty());
     }
 
     #[test]
@@ -918,7 +1161,7 @@ mod tests {
         // Test with frame indices that require multi-byte varint
         let mut buf = Vec::new();
         let frames = vec![1000, 50000, 1_000_000];
-        encode_full(&mut buf, 1, 0, 100, StatusFlags::empty(), &frames);
+        encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &frames).unwrap();
 
         let mut cursor = ReadCursor::new(&buf);
         let mut states = FxHashMap::default();
@@ -928,22 +1171,25 @@ mod tests {
         assert_eq!(
             samples[0],
             DecodedSample {
-                thread_id: 1,
-                process_id: 0,
+                thread_id: tid(1),
+                process_id: pid(1),
                 timestamp_us: 100,
                 status: StatusFlags::empty(),
             }
         );
-        assert_eq!(states[&(1, 0)].current_stack, &[1000, 50000, 1_000_000]);
+        assert_eq!(
+            states[&thread_key(1)].current_stack,
+            &[1000, 50000, 1_000_000]
+        );
     }
 
     #[test]
     fn test_multiple_threads_independent_state() {
         let mut buf = Vec::new();
 
-        encode_full(&mut buf, 1, 0, 100, StatusFlags::empty(), &[1, 2]);
-        encode_full(&mut buf, 2, 0, 200, StatusFlags::HAS_GIL, &[3, 4, 5]);
-        encode_full(&mut buf, 1, 0, 150, StatusFlags::ON_CPU, &[6, 7]);
+        encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &[1, 2]).unwrap();
+        encode_full(&mut buf, 2, 1, 200, StatusFlags::HAS_GIL, &[3, 4, 5]).unwrap();
+        encode_full(&mut buf, 1, 1, 150, StatusFlags::ON_CPU, &[6, 7]).unwrap();
 
         let mut cursor = ReadCursor::new(&buf);
         let mut states = FxHashMap::default();
@@ -953,39 +1199,39 @@ mod tests {
         assert_eq!(
             s1[0],
             DecodedSample {
-                thread_id: 1,
-                process_id: 0,
+                thread_id: tid(1),
+                process_id: pid(1),
                 timestamp_us: 100,
                 status: StatusFlags::empty(),
             }
         );
-        assert_eq!(states[&(1, 0)].current_stack, &[1, 2]);
+        assert_eq!(states[&thread_key(1)].current_stack, &[1, 2]);
 
         let s2 = decode_sample(&mut cursor, 0, &mut states, false).unwrap();
         assert_eq!(s2.len(), 1);
         assert_eq!(
             s2[0],
             DecodedSample {
-                thread_id: 2,
-                process_id: 0,
+                thread_id: tid(2),
+                process_id: pid(1),
                 timestamp_us: 200,
                 status: StatusFlags::HAS_GIL,
             }
         );
-        assert_eq!(states[&(2, 0)].current_stack, &[3, 4, 5]);
+        assert_eq!(states[&thread_key(2)].current_stack, &[3, 4, 5]);
 
         let s3 = decode_sample(&mut cursor, 0, &mut states, false).unwrap();
         assert_eq!(s3.len(), 1);
         assert_eq!(
             s3[0],
             DecodedSample {
-                thread_id: 1,
-                process_id: 0,
+                thread_id: tid(1),
+                process_id: pid(1),
                 timestamp_us: 250,
                 status: StatusFlags::ON_CPU,
             }
         );
-        assert_eq!(states[&(1, 0)].current_stack, &[6, 7]);
+        assert_eq!(states[&thread_key(1)].current_stack, &[6, 7]);
     }
 
     #[test]
@@ -994,7 +1240,7 @@ mod tests {
         let mut buf = Vec::new();
 
         // First sample with 2 frames
-        encode_full(&mut buf, 1, 0, 100, StatusFlags::empty(), &[1, 2]);
+        encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &[1, 2]).unwrap();
 
         // Manually craft invalid SUFFIX with shared_count=5 (exceeds stack depth of 2)
         buf.extend_from_slice(&1u64.to_le_bytes()); // thread_id
@@ -1022,7 +1268,7 @@ mod tests {
         let mut buf = Vec::new();
 
         // First sample with 2 frames
-        encode_full(&mut buf, 1, 0, 100, StatusFlags::empty(), &[1, 2]);
+        encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &[1, 2]).unwrap();
 
         // Manually craft invalid POP_PUSH with pop_count=5 (exceeds stack depth of 2)
         buf.extend_from_slice(&1u64.to_le_bytes()); // thread_id
@@ -1049,7 +1295,7 @@ mod tests {
     fn test_decode_sample_into_restores_pos_on_truncation() {
         // GIVEN
         let mut buf = Vec::new();
-        encode_full(&mut buf, 1, 0, 100, StatusFlags::empty(), &[10, 20, 30]);
+        encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &[10, 20, 30]).unwrap();
         // Truncate mid-record: past the 13-byte fixed header but inside
         // the variable-length varint section.
         let truncated = &buf[..16];
@@ -1073,14 +1319,14 @@ mod tests {
         // THEN
         assert!(result.is_ok());
         assert_eq!(out.len(), 1);
-        assert_eq!(states[&(1, 0)].current_stack, &[10, 20, 30]);
+        assert_eq!(states[&thread_key(1)].current_stack, &[10, 20, 30]);
     }
 
     #[test]
     fn test_decode_repeat_does_not_corrupt_state_on_truncation() {
         // GIVEN
         let mut buf = Vec::new();
-        encode_full(&mut buf, 1, 0, 1000, StatusFlags::empty(), &[1, 2, 3]);
+        encode_full(&mut buf, 1, 1, 1000, StatusFlags::empty(), &[1, 2, 3]).unwrap();
         let mut enc_state = ThreadEncoderState {
             prev_stack: vec![1, 2, 3],
             ..Default::default()
@@ -1088,7 +1334,7 @@ mod tests {
         enc_state.pending_rle.push((100, StatusFlags::ON_CPU));
         enc_state.pending_rle.push((200, StatusFlags::HAS_GIL));
         enc_state.pending_rle.push((300, StatusFlags::empty()));
-        flush_rle(&mut buf, 1, 0, &mut enc_state);
+        flush_rle(&mut buf, tid(1), pid(1), &mut enc_state).unwrap();
         let full_len = buf.len();
 
         let mut cursor = ReadCursor::new(&buf);
@@ -1096,7 +1342,7 @@ mod tests {
         let mut out = Vec::new();
         decode_sample_into(&mut cursor, 0, &mut states, false, &mut out).unwrap();
         let pos_after_full = cursor.pos();
-        let ts_after_full = states[&(1, 0)].prev_timestamp;
+        let ts_after_full = states[&thread_key(1)].prev_timestamp;
 
         // WHEN
         let truncated = &buf[..pos_after_full + 17];
@@ -1106,7 +1352,7 @@ mod tests {
         // THEN
         assert!(result.is_err());
         assert_eq!(cursor.pos(), pos_after_full);
-        assert_eq!(states[&(1, 0)].prev_timestamp, ts_after_full);
+        assert_eq!(states[&thread_key(1)].prev_timestamp, ts_after_full);
 
         // WHEN
         let mut cursor = ReadCursor::from_offset(&buf[..full_len], pos_after_full);
@@ -1127,25 +1373,27 @@ mod tests {
 
         encode_sample(
             &mut buf,
-            7,
-            0,
+            tid(7),
+            pid(1),
             1000,
             StatusFlags::HAS_GIL,
             &[42],
             &mut state,
-        );
+        )
+        .unwrap();
         for _ in 0..(MAX_REPEAT_RUN_LEN + 2) {
             encode_sample(
                 &mut buf,
-                7,
-                0,
+                tid(7),
+                pid(1),
                 1000,
                 StatusFlags::HAS_GIL,
                 &[42],
                 &mut state,
-            );
+            )
+            .unwrap();
         }
-        flush_rle(&mut buf, 7, 0, &mut state);
+        flush_rle(&mut buf, tid(7), pid(1), &mut state).unwrap();
 
         let mut cursor = ReadCursor::new(&buf);
         let mut states = FxHashMap::default();

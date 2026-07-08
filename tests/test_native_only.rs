@@ -15,7 +15,7 @@
 //! cargo test --test test_native_only
 //! ```
 
-#![cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "common/chronon_binary_path.rs"]
 mod chronon_binary_path_helper;

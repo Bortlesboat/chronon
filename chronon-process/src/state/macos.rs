@@ -1,9 +1,9 @@
 //! macOS process-state inspection via Mach APIs and `proc_pidinfo`.
 
-use crate::{NativeThreadId, ProcessImageIdentity};
+use crate::{LibprocThreadHandle, ProcessImageIdentity};
 use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
 
-use super::{CpuState, ProcessExitState};
+use super::{CpuState, ProcessExitState, ProcessLiveness};
 
 /// Buffer for non-blocking kqueue polling.
 const KEVENT_POLL_BUF_SIZE: usize = 4;
@@ -19,11 +19,13 @@ pub(super) struct ProcessExitWatcher {
 impl ProcessExitWatcher {
     pub(super) fn try_new(pid: i32) -> crate::Result<Self> {
         if pid <= 0 {
-            return Err(crate::Error::ProcessNotFound(format!("pid {pid}")));
+            return Err(crate::Error::ProcessNotFound { pid });
         }
 
-        let kqueue = Kqueue::new()
-            .map_err(|err| crate::Error::OsError(format!("kqueue() failed: {err}")))?;
+        let kqueue = Kqueue::new().map_err(|err| {
+            crate::Error::Io(std::io::Error::from_raw_os_error(err as i32))
+                .with_context("kqueue() failed")
+        })?;
         let changes = [KEvent::new(
             pid as usize,
             EventFilter::EVFILT_PROC,
@@ -34,8 +36,8 @@ impl ProcessExitWatcher {
         )];
         let mut events = [];
         kqueue.kevent(&changes, &mut events, None).map_err(|err| {
-            crate::Error::OsError(format!(
-                "kevent NOTE_EXIT registration for pid {pid} failed: {err}"
+            crate::Error::Io(std::io::Error::from_raw_os_error(err as i32)).with_context(format!(
+                "kevent NOTE_EXIT registration for pid {pid} failed"
             ))
         })?;
 
@@ -65,9 +67,10 @@ impl ProcessExitWatcher {
             Ok(count) => count,
             Err(nix::errno::Errno::EINTR) => return Ok(ProcessExitState::RunningOrUnknown),
             Err(err) => {
-                return Err(crate::Error::OsError(format!(
-                    "kevent NOTE_EXIT poll failed: {err}"
-                )));
+                return Err(
+                    crate::Error::Io(std::io::Error::from_raw_os_error(err as i32))
+                        .with_context("kevent NOTE_EXIT poll failed"),
+                );
             }
         };
 
@@ -76,10 +79,10 @@ impl ProcessExitWatcher {
         }
 
         for event in events.iter().take(count) {
-            if event
-                .filter()
-                .map_err(|err| crate::Error::OsError(format!("invalid kevent filter: {err}")))?
-                == EventFilter::EVFILT_PROC
+            if event.filter().map_err(|err| {
+                crate::Error::Io(std::io::Error::from_raw_os_error(err as i32))
+                    .with_context("invalid kevent filter")
+            })? == EventFilter::EVFILT_PROC
                 && event.fflags().contains(FilterFlag::NOTE_EXIT)
             {
                 self.exited = true;
@@ -91,17 +94,22 @@ impl ProcessExitWatcher {
     }
 }
 
-/// Check whether `pid` is alive by delegating to the Mach process backend.
-pub(super) fn process_exists(pid: i32) -> bool {
-    crate::process::macos::process_exists(pid)
+/// Check whether `pid` currently exists and has not become a zombie.
+pub(super) fn process_liveness(pid: i32) -> crate::Result<ProcessLiveness> {
+    Ok(if crate::process::macos::process_is_alive(pid) {
+        ProcessLiveness::Alive
+    } else {
+        ProcessLiveness::Gone
+    })
 }
 
 /// Build a [`ProcessImageIdentity`] using the executable path and the base
 /// address of its first executable mapping as the exec marker.
-pub(super) fn process_image_identity(pid: i32) -> Option<ProcessImageIdentity> {
-    let executable_path = crate::process::macos::executable_path(pid)?
-        .to_string_lossy()
-        .into_owned();
+pub(super) fn process_image_identity(pid: i32) -> crate::Result<Option<ProcessImageIdentity>> {
+    let Some(executable_path) = crate::process::macos::executable_path(pid)? else {
+        return Ok(None);
+    };
+    let executable_path = executable_path.to_string_lossy().into_owned();
     // Keep the executable path even if the best-effort marker lookup fails:
     // post-exec `task_for_pid` can become unavailable on macOS, but a path
     // change alone is still enough for exec-transition detection.
@@ -125,11 +133,14 @@ pub(super) fn process_image_identity(pid: i32) -> Option<ProcessImageIdentity> {
         }
     }
 
-    Some(ProcessImageIdentity::new(executable_path, image_marker))
+    Ok(Some(ProcessImageIdentity::new(
+        executable_path,
+        image_marker,
+    )))
 }
 
-/// Query the Mach thread run state via `proc_pidinfo(PROC_PIDTHREADINFO)`.
-pub(super) fn thread_cpu_state(pid: i32, tid: NativeThreadId) -> CpuState {
+/// Query a thread's scheduler state via `proc_pidinfo(PROC_PIDTHREADINFO)`.
+pub(super) fn thread_cpu_state(pid: i32, handle: LibprocThreadHandle) -> CpuState {
     use libc::proc_pidinfo;
 
     const PROC_PIDTHREADINFO: i32 = 5;
@@ -164,7 +175,7 @@ pub(super) fn thread_cpu_state(pid: i32, tid: NativeThreadId) -> CpuState {
         proc_pidinfo(
             pid,
             PROC_PIDTHREADINFO,
-            tid.as_u64(),
+            handle.as_u64(),
             std::ptr::from_mut(&mut ti).cast::<libc::c_void>(),
             std::mem::size_of::<ProcThreadInfo>() as i32,
         )

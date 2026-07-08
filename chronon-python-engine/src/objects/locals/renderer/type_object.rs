@@ -1,6 +1,6 @@
 use super::{dict::DictCursor, tuple::read_tuple_len};
 use crate::buffer::{get_member_isize, get_member_u64, get_member_usize};
-use crate::objects::graph::ChildCursor;
+use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::type_object_layout;
 use crate::objects::reading::read_py_str_raw;
 use crate::offsets::PyDebugOffsets;
@@ -60,16 +60,16 @@ impl TypeInfo {
             .max(layout.tp_dictoffset + ISIZE_BYTES);
         let typ = handle.read_memory(type_addr, typ_size)?;
         let flags = if layout.tp_flags_from_debug_offsets {
-            get_member_u64(&typ, layout.tp_flags)
+            get_member_u64(&typ, layout.tp_flags)?
         } else {
-            get_member_usize(&typ, layout.tp_flags) as u64
+            get_member_usize(&typ, layout.tp_flags)? as u64
         };
 
         Ok(Self {
             addr: type_addr,
             flags,
-            basicsize: get_member_isize(&typ, layout.tp_basicsize),
-            dictoffset: get_member_isize(&typ, layout.tp_dictoffset),
+            basicsize: get_member_isize(&typ, layout.tp_basicsize)?,
+            dictoffset: get_member_isize(&typ, layout.tp_dictoffset)?,
         })
     }
 
@@ -78,7 +78,7 @@ impl TypeInfo {
         if basicsize == 0 || basicsize % PTR_BYTES != 0 {
             return None;
         }
-        Some(obj_addr + basicsize)
+        obj_addr.checked_add(basicsize)
     }
 }
 
@@ -87,7 +87,10 @@ pub(super) fn read_object_type_addr<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
 ) -> chronon_process::Result<Option<RemoteAddress>> {
-    let type_addr = handle.read_ptr(obj_addr + offsets.pyobject.ob_type as usize)?;
+    let type_addr = handle.read_ptr(crate::types::checked_remote_add(
+        obj_addr,
+        offsets.pyobject.ob_type.as_usize(),
+    )?)?;
     Ok((!type_addr.is_null()).then_some(type_addr))
 }
 
@@ -120,7 +123,7 @@ fn read_type_ptr_field<P: ProcessMemory>(
     type_addr: RemoteAddress,
     field_offset: usize,
 ) -> chronon_process::Result<RemoteAddress> {
-    handle.read_ptr(type_addr + field_offset)
+    handle.read_ptr(crate::types::checked_remote_add(type_addr, field_offset)?)
 }
 
 pub(super) fn read_type_dict<P: ProcessMemory>(
@@ -150,15 +153,19 @@ pub(super) fn type_module_has_prefix<P: ProcessMemory>(
         let Some(item) = cursor.next(handle)? else {
             break;
         };
-        let Ok(name) = read_py_str_raw(handle, offsets, item.first, "__module__".len()) else {
+        let CursorItem::KeyValue {
+            key: name_addr,
+            value: value_addr,
+        } = item
+        else {
+            continue;
+        };
+        let Ok(name) = read_py_str_raw(handle, offsets, name_addr, "__module__".len()) else {
             continue;
         };
         if name != "__module__" {
             continue;
         }
-        let Some(value_addr) = item.second else {
-            return Ok(false);
-        };
         return Ok(read_py_str_raw(
             handle,
             offsets,
@@ -182,28 +189,6 @@ fn module_has_prefix(module: &str, module_prefix: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('.'))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{module_has_prefix, module_prefix_read_chars, MODULE_PREFIX_READ_AHEAD};
-
-    #[test]
-    fn module_prefix_matches_exact_or_dotted_child_only() {
-        assert!(module_has_prefix("pathlib", "pathlib"));
-        assert!(module_has_prefix("pathlib._local", "pathlib"));
-        assert!(!module_has_prefix("pathlib2", "pathlib"));
-    }
-
-    #[test]
-    fn module_prefix_read_budget_reads_real_module_names_whole() {
-        // Budget = prefix + read-ahead, enough to read any real module name whole.
-        let module_prefix = "pathlib";
-        assert_eq!(
-            module_prefix_read_chars(module_prefix),
-            module_prefix.len().saturating_add(MODULE_PREFIX_READ_AHEAD)
-        );
-    }
-}
-
 pub(super) fn type_has_descr_set<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
@@ -224,18 +209,17 @@ pub(super) fn read_type_mro<P: ProcessMemory>(
         return Ok(vec![type_addr]);
     }
 
-    let len = read_tuple_len(handle, offsets, mro_addr)
-        .unwrap_or(0)
-        .min(MAX_MRO_ENTRIES);
+    let len = read_tuple_len(handle, offsets, mro_addr)?.min(MAX_MRO_ENTRIES);
     if len == 0 {
         return Ok(vec![type_addr]);
     }
 
-    let items_base = mro_addr + offsets.tuple_object.ob_item as usize;
+    let items_base =
+        crate::types::checked_remote_add(mro_addr, offsets.tuple_object.ob_item.as_usize())?;
     let items = handle.read_memory(items_base, len * PTR_BYTES)?;
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
-        let item = RemoteAddress::new(get_member_usize(&items, i * PTR_BYTES));
+        let item = RemoteAddress::new(get_member_usize(&items, i * PTR_BYTES)?);
         if !item.is_null() {
             out.push(item);
         }
@@ -244,4 +228,26 @@ pub(super) fn read_type_mro<P: ProcessMemory>(
         out.push(type_addr);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{module_has_prefix, module_prefix_read_chars, MODULE_PREFIX_READ_AHEAD};
+
+    #[test]
+    fn module_prefix_matches_exact_or_dotted_child_only() {
+        assert!(module_has_prefix("pathlib", "pathlib"));
+        assert!(module_has_prefix("pathlib._local", "pathlib"));
+        assert!(!module_has_prefix("pathlib2", "pathlib"));
+    }
+
+    #[test]
+    fn module_prefix_read_budget_reads_real_module_names_whole() {
+        // Budget = prefix + read-ahead, enough to read any real module name whole.
+        let module_prefix = "pathlib";
+        assert_eq!(
+            module_prefix_read_chars(module_prefix),
+            module_prefix.len().saturating_add(MODULE_PREFIX_READ_AHEAD)
+        );
+    }
 }

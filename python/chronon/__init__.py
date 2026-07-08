@@ -8,8 +8,11 @@ import warnings
 from os import PathLike
 from typing import Any
 
-from . import types
 from ._native import is_python_process, profile_process, read_profile, stream_process
+from . import types
+
+_PROFILE_SELF_WAIT_TIMEOUT_SECS = 10.0
+_PROFILE_SELF_DURATION_GRACE_SECS = 5.0
 
 
 def open(path: str | PathLike[str]) -> types.Profile:
@@ -26,6 +29,8 @@ class _ProfileSelfContext:
         native: bool = False,
         blocking: bool = False,
         opcodes: bool = False,
+        compression: bool = True,
+        duration_secs: float | None = None,
     ) -> None:
         self._output = output
         self._interval_us = interval_us
@@ -33,28 +38,38 @@ class _ProfileSelfContext:
         self._native = native
         self._blocking = blocking
         self._opcodes = opcodes
+        self._compression = compression
+        self._duration_secs = duration_secs
         self._job: types.ProfileProcessJob | None = None
+        self._result: types.ProfileRunResult | None = None
 
     def __enter__(self) -> types.ProfileProcessJob:
-        # Use a very long duration and stop explicitly on __exit__.
+        self._result = None
         self._job = profile_process(
             os.getpid(),
             self._output,
-            duration_secs=24.0 * 60.0 * 60.0,
+            duration_secs=self._duration_secs,
             sample_interval_us=self._interval_us,
             mode=self._mode,
             native=self._native,
             blocking=self._blocking,
             opcodes=self._opcodes,
+            compression=self._compression,
         )
         return self._job
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._job is None:
             return
-        self._job.cancel()
+        wait_timeout = (
+            _PROFILE_SELF_WAIT_TIMEOUT_SECS
+            if self._duration_secs is None
+            else self._duration_secs + _PROFILE_SELF_DURATION_GRACE_SECS
+        )
         try:
-            self._job.wait(timeout=10.0)
+            if not self._job.done:
+                self._job.cancel()
+            self._result = self._job.wait(timeout=wait_timeout)
         except Exception as wait_exc:
             if exc_type is None:
                 raise
@@ -63,6 +78,12 @@ class _ProfileSelfContext:
                 RuntimeWarning,
                 stacklevel=2,
             )
+
+    @property
+    def result(self) -> types.ProfileRunResult:
+        if self._result is None:
+            raise RuntimeError("profile_self has not completed")
+        return self._result
 
 
 def profile_self(
@@ -73,7 +94,13 @@ def profile_self(
     native: bool = False,
     blocking: bool = False,
     opcodes: bool = False,
+    compression: bool = True,
+    duration_secs: float | None = None,
 ) -> _ProfileSelfContext:
+    """Profile this process until the context exits or the duration elapses.
+
+    The context yields the job and exposes its completed result after exit.
+    """
     return _ProfileSelfContext(
         output,
         interval_us=interval_us,
@@ -81,6 +108,8 @@ def profile_self(
         native=native,
         blocking=blocking,
         opcodes=opcodes,
+        compression=compression,
+        duration_secs=duration_secs,
     )
 
 

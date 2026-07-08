@@ -3,7 +3,7 @@ use super::{
     object_slots::read_slot_values_by_names,
     type_object::{read_type_mro, read_type_name, type_module_has_prefix},
 };
-use crate::objects::graph::ChildCursor;
+use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::reading::read_py_str_preview;
 use crate::offsets::PyDebugOffsets;
 use crate::preview::{Bounded, Omitted, ScalarPreview};
@@ -61,8 +61,7 @@ fn path_flavor_for_type<P: ProcessMemory>(
     let mut flavor = None;
 
     for class_addr in read_type_mro(handle, offsets, type_addr)? {
-        let name = read_type_name(handle, offsets, class_addr, type_name.len().max(32))
-            .unwrap_or_default();
+        let name = read_type_name(handle, offsets, class_addr, type_name.len().max(32))?;
         let is_pathlib_class = matches!(
             name.as_str(),
             "PurePath" | "PurePosixPath" | "PosixPath" | "PureWindowsPath" | "WindowsPath"
@@ -91,13 +90,12 @@ fn render_path<P: ProcessMemory>(
     // CLI's fitter reserves the `TypeName('…')` affixes at display time, so we
     // must not also reserve them here (that would double-count).
     let slots = PathSlotAddrs::read(handle, offsets, addr)?;
-    let Some(mut path) = read_cached_path_string(handle, offsets, slots.cached_str, max_units)?
-        .or_else(|| {
-            read_raw_path_string(handle, offsets, slots.raw_paths, flavor, max_units)
-                .ok()
-                .flatten()
-        })
-    else {
+    let cached = read_cached_path_string(handle, offsets, slots.cached_str, max_units)?;
+    let path = match cached {
+        Some(path) => Some(path),
+        None => read_raw_path_string(handle, offsets, slots.raw_paths, flavor, max_units)?,
+    };
+    let Some(mut path) = path else {
         return Ok(None);
     };
     flavor.display_path(&mut path);
@@ -163,7 +161,10 @@ fn read_raw_path_string<P: ProcessMemory>(
         let Some(item) = cursor.next(handle)? else {
             break;
         };
-        let Ok(raw_path) = read_py_str_preview(handle, offsets, item.first, max_units) else {
+        let CursorItem::Value(path_addr) = item else {
+            continue;
+        };
+        let Ok(raw_path) = read_py_str_preview(handle, offsets, path_addr, max_units) else {
             continue;
         };
         raw_paths.push(raw_path);

@@ -10,9 +10,19 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 
 use chronon_formats::collectors::binary_format::{
-    FrameKind, LendingIterator, ProfileFramePosition, ProfileReader, ProfileWriter, StatusFlags,
-    WriteOptions,
+    FrameKind, LendingIterator, NativeThreadId, ProfileFramePosition, ProfileProcessId,
+    ProfileReader, ProfileWriter, StatusFlags, WriteOptions,
 };
+
+const TEST_PROCESS_ID: u32 = 1;
+
+fn native_thread_id(value: u64) -> NativeThreadId {
+    NativeThreadId::try_from(value).expect("test thread ID must be nonzero")
+}
+
+fn profile_process_id(value: u32) -> ProfileProcessId {
+    ProfileProcessId::try_from(value).expect("test process ID must be nonzero and fit in i32")
+}
 
 /// Standard test filenames for parameterized tests.
 const TEST_FILENAMES: &[&str] = &[
@@ -92,7 +102,7 @@ fn roundtrip(
     let mut writer = ProfileWriter::create(&path, options).expect("Failed to create writer");
     writer.set_python_version(3, 12, 0);
     writer.set_start_timestamp(1_000_000);
-    writer.set_sample_interval(interval);
+    writer.set_sample_interval(std::num::NonZeroU64::new(interval));
 
     let mut timestamp = 1_000_000u64;
     for sample in samples {
@@ -101,13 +111,15 @@ fn roundtrip(
             .iter()
             .map(|(f, func, l)| (f.as_str(), func.as_str(), *l))
             .collect();
-        writer.write_sample(
-            sample.thread_id,
-            sample.process_id,
-            timestamp,
-            sample.status,
-            &frames,
-        );
+        writer
+            .write_sample(
+                native_thread_id(sample.thread_id),
+                profile_process_id(sample.process_id),
+                timestamp,
+                sample.status,
+                &frames,
+            )
+            .expect("write profile sample");
         timestamp += interval;
     }
     writer.finish().expect("Failed to finish writing");
@@ -115,7 +127,7 @@ fn roundtrip(
     let reader = ProfileReader::open(&path).expect("Failed to open reader");
     let mut read_samples = Vec::new();
 
-    let mut cursor = reader.samples();
+    let mut cursor = reader.samples().expect("open sample stream");
     while let Some(Ok(sample)) = cursor.next() {
         let frames: Vec<(String, String, i32)> = sample
             .frames
@@ -137,8 +149,8 @@ fn roundtrip(
             .collect();
 
         read_samples.push(TestSample {
-            thread_id: sample.thread_id,
-            process_id: sample.process_id,
+            thread_id: sample.thread_id.as_u64(),
+            process_id: sample.process_id.as_u32(),
             status: sample.status,
             frames,
         });
@@ -207,7 +219,7 @@ fn test_single_sample_single_frame() {
     // GIVEN
     let samples = vec![TestSample::new(
         12345,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![make_frame("test.py", "myfunc", 42)],
     )];
@@ -224,7 +236,7 @@ fn test_single_sample_multi_frame() {
     // GIVEN
     let samples = vec![TestSample::new(
         100,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![
             make_frame("inner.py", "inner", 10),
@@ -248,7 +260,7 @@ fn test_multiple_samples_same_stack() {
         .map(|_| {
             TestSample::new(
                 1,
-                0,
+                TEST_PROCESS_ID,
                 StatusFlags::HAS_GIL,
                 vec![make_frame("hot.py", "hot_func", 99)],
             )
@@ -288,7 +300,7 @@ fn test_multiple_samples_varying_stacks() {
                     (filename, funcname, j * 10 + i)
                 })
                 .collect();
-            TestSample::new(1, 0, StatusFlags::empty(), frames)
+            TestSample::new(1, TEST_PROCESS_ID, StatusFlags::empty(), frames)
         })
         .collect();
 
@@ -308,7 +320,7 @@ fn test_thread_ids_preserved() {
         .map(|&tid| {
             TestSample::new(
                 tid,
-                0,
+                TEST_PROCESS_ID,
                 StatusFlags::empty(),
                 vec![make_frame("t.py", "f", 10)],
             )
@@ -325,13 +337,13 @@ fn test_thread_ids_preserved() {
 #[test]
 fn test_process_ids_preserved() {
     // GIVEN
-    let interp_ids: Vec<u32> = vec![0, 1, 5, 100];
-    let samples: Vec<TestSample> = interp_ids
+    let process_ids: Vec<u32> = vec![1, 2, 5, 100];
+    let samples: Vec<TestSample> = process_ids
         .iter()
-        .map(|&iid| {
+        .map(|&process_id| {
             TestSample::new(
                 1,
-                iid,
+                process_id,
                 StatusFlags::empty(),
                 vec![make_frame("i.py", "f", 10)],
             )
@@ -364,7 +376,12 @@ fn test_status_flags_preserved() {
         .enumerate()
         .map(|(i, &status)| {
             // Small test index won't exceed i32::MAX
-            TestSample::new(1, 0, status, vec![make_frame("s.py", "f", 10 + i as i32)])
+            TestSample::new(
+                1,
+                TEST_PROCESS_ID,
+                status,
+                vec![make_frame("s.py", "f", 10 + i as i32)],
+            )
         })
         .collect();
 
@@ -384,19 +401,19 @@ fn test_multiple_threads_per_sample() {
     for _ in 0..10 {
         samples.push(TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::HAS_GIL,
             vec![make_frame("t1.py", "t1", 10)],
         ));
         samples.push(TestSample::new(
             2,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::ON_CPU,
             vec![make_frame("t2.py", "t2", 20)],
         ));
         samples.push(TestSample::new(
             3,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![make_frame("t3.py", "t3", 30)],
         ));
@@ -410,21 +427,21 @@ fn test_multiple_threads_per_sample() {
 }
 
 #[test]
-fn test_multiple_interpreters_per_sample() {
+fn test_multiple_processes_per_sample() {
     // GIVEN
     let mut samples = Vec::new();
     for _ in 0..5 {
         samples.push(TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
-            vec![make_frame("i0.py", "i0", 10)],
+            vec![make_frame("p1.py", "p1", 10)],
         ));
         samples.push(TestSample::new(
             2,
-            1,
+            2,
             StatusFlags::empty(),
-            vec![make_frame("i1.py", "i1", 20)],
+            vec![make_frame("p2.py", "p2", 20)],
         ));
     }
 
@@ -436,21 +453,21 @@ fn test_multiple_interpreters_per_sample() {
 }
 
 #[test]
-fn test_same_thread_id_different_interpreters() {
+fn test_same_thread_id_different_processes() {
     // GIVEN
-    // Same thread_id in different interpreters must be tracked separately
+    // Same thread_id in different processes must be tracked separately
     let mut samples = Vec::new();
     for i in 0..20 {
-        let interp_id = (i % 2) as u32;
-        let filename = if interp_id == 0 {
-            "interp0.py"
+        let process_id = (i % 2 + 1) as u32;
+        let filename = if process_id == 1 {
+            "process1.py"
         } else {
-            "interp1.py"
+            "process2.py"
         };
-        let funcname = if interp_id == 0 { "func0" } else { "func1" };
+        let funcname = if process_id == 1 { "func1" } else { "func2" };
         samples.push(TestSample::new(
             1, // Same thread_id
-            interp_id,
+            process_id,
             StatusFlags::empty(),
             vec![make_frame(filename, funcname, 10 + i)],
         ));
@@ -463,12 +480,15 @@ fn test_same_thread_id_different_interpreters() {
     assert_samples_equal(&samples, &read_samples);
 
     // Group by (process_id, thread_id) and verify
-    let mut by_interp: HashMap<u32, Vec<&TestSample>> = HashMap::new();
+    let mut by_process: HashMap<u32, Vec<&TestSample>> = HashMap::new();
     for sample in &read_samples {
-        by_interp.entry(sample.process_id).or_default().push(sample);
+        by_process
+            .entry(sample.process_id)
+            .or_default()
+            .push(sample);
     }
-    assert_eq!(by_interp.get(&0).map(std::vec::Vec::len), Some(10));
-    assert_eq!(by_interp.get(&1).map(std::vec::Vec::len), Some(10));
+    assert_eq!(by_process.get(&1).map(std::vec::Vec::len), Some(10));
+    assert_eq!(by_process.get(&2).map(std::vec::Vec::len), Some(10));
 }
 
 #[test]
@@ -506,7 +526,12 @@ fn test_deep_call_stack() {
             (filename, funcname, i + 1)
         })
         .collect();
-    let samples = vec![TestSample::new(1, 0, StatusFlags::empty(), frames)];
+    let samples = vec![TestSample::new(
+        1,
+        TEST_PROCESS_ID,
+        StatusFlags::empty(),
+        frames,
+    )];
 
     // WHEN
     let (read_samples, _temp) = roundtrip(&samples, 1000, false);
@@ -524,7 +549,7 @@ fn test_line_numbers_preserved() {
         // GIVEN
         let samples = vec![TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![make_frame("l.py", "f", lineno)],
         )];
@@ -538,7 +563,6 @@ fn test_line_numbers_preserved() {
 }
 
 #[test]
-#[cfg(feature = "compression")]
 fn test_zstd_compression_roundtrip() {
     // GIVEN
     let samples: Vec<TestSample> = (0..200)
@@ -558,7 +582,7 @@ fn test_zstd_compression_roundtrip() {
                     (filename, funcname, j * 10 + i + 1)
                 })
                 .collect();
-            TestSample::new(1, 0, StatusFlags::empty(), frames)
+            TestSample::new(1, TEST_PROCESS_ID, StatusFlags::empty(), frames)
         })
         .collect();
 
@@ -578,7 +602,7 @@ fn test_sample_interval_preserved() {
         // GIVEN
         let samples = [TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![make_frame("i.py", "f", 1)],
         )];
@@ -591,14 +615,16 @@ fn test_sample_interval_preserved() {
             ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
         writer.set_python_version(3, 12, 0);
         writer.set_start_timestamp(1_000_000);
-        writer.set_sample_interval(interval);
-        writer.write_sample(
-            samples[0].thread_id,
-            samples[0].process_id,
-            1_000_000,
-            samples[0].status,
-            &[("i.py", "f", 1)],
-        );
+        writer.set_sample_interval(std::num::NonZeroU64::new(interval));
+        writer
+            .write_sample(
+                native_thread_id(samples[0].thread_id),
+                profile_process_id(samples[0].process_id),
+                1_000_000,
+                samples[0].status,
+                &[("i.py", "f", 1)],
+            )
+            .expect("write profile sample");
         writer.finish().expect("Failed to finish");
 
         let reader = ProfileReader::open(&path).expect("Failed to open");
@@ -606,7 +632,7 @@ fn test_sample_interval_preserved() {
         // THEN
         assert_eq!(
             reader.sample_interval(),
-            interval,
+            std::num::NonZeroU64::new(interval),
             "Sample interval {interval} should be preserved"
         );
     }
@@ -626,7 +652,7 @@ fn test_unicode_filenames() {
         // GIVEN
         let samples = vec![TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![(filename, "func", 1)],
         )];
@@ -653,7 +679,7 @@ fn test_unicode_funcnames() {
         // GIVEN
         let samples = vec![TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![("test.py", funcname, 1)],
         )];
@@ -681,7 +707,7 @@ fn test_special_char_filenames() {
         // GIVEN
         let samples = vec![TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![(filename, "func", 1)],
         )];
@@ -710,7 +736,7 @@ fn test_special_funcnames() {
         // GIVEN
         let samples = vec![TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![("test.py", funcname, 1)],
         )];
@@ -729,7 +755,7 @@ fn test_long_filename() {
     let long_file = format!("/very/long/path/{}/file.py", "sub/".repeat(50));
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![(&long_file, "func", 1)],
     )];
@@ -747,7 +773,7 @@ fn test_long_funcname() {
     let long_func = format!("very_long_function_name_{}", "x".repeat(200));
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![("test.py", &long_func, 1)],
     )];
@@ -764,7 +790,7 @@ fn test_empty_funcname() {
     // GIVEN
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![("test.py", "", 1)],
     )];
@@ -777,7 +803,6 @@ fn test_empty_funcname() {
 }
 
 #[test]
-#[cfg(feature = "compression")]
 fn test_large_sample_count() {
     // GIVEN
     let num = 5000;
@@ -785,7 +810,7 @@ fn test_large_sample_count() {
         .map(|i| {
             TestSample::new(
                 1,
-                0,
+                TEST_PROCESS_ID,
                 StatusFlags::empty(),
                 vec![("test.py", "func", (i % 100) + 1)],
             )
@@ -822,7 +847,12 @@ fn test_stack_full_encoding() {
             (filename, funcname, i + 1)
         })
         .collect();
-    let samples = vec![TestSample::new(1, 0, StatusFlags::empty(), frames)];
+    let samples = vec![TestSample::new(
+        1,
+        TEST_PROCESS_ID,
+        StatusFlags::empty(),
+        frames,
+    )];
 
     // WHEN
     let (read_samples, _temp) = roundtrip(&samples, 1000, false);
@@ -839,7 +869,7 @@ fn test_stack_repeat_encoding() {
         .map(|_| {
             TestSample::new(
                 1,
-                0,
+                TEST_PROCESS_ID,
                 StatusFlags::empty(),
                 vec![make_frame("repeat.py", "repeat_func", 42)],
             )
@@ -904,7 +934,7 @@ fn test_stack_suffix_encoding() {
                 };
                 frames.push((filename, funcname, j + 1));
             }
-            TestSample::new(1, 0, StatusFlags::empty(), frames)
+            TestSample::new(1, TEST_PROCESS_ID, StatusFlags::empty(), frames)
         })
         .collect();
 
@@ -923,18 +953,18 @@ fn test_stack_pop_push_encoding() {
 
     let samples = vec![
         // Initial stack
-        TestSample::new(1, 0, StatusFlags::empty(), vec![base_frame]),
+        TestSample::new(1, TEST_PROCESS_ID, StatusFlags::empty(), vec![base_frame]),
         // Call deeper
         TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![make_frame("call1.py", "call1", 20), base_frame],
         ),
         // Call even deeper
         TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![
                 make_frame("call2.py", "call2", 30),
@@ -945,12 +975,12 @@ fn test_stack_pop_push_encoding() {
         // Return (pop + push different)
         TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![make_frame("call1.py", "call1", 25), base_frame],
         ),
         // Return to base
-        TestSample::new(1, 0, StatusFlags::empty(), vec![base_frame]),
+        TestSample::new(1, TEST_PROCESS_ID, StatusFlags::empty(), vec![base_frame]),
     ];
 
     // WHEN
@@ -969,7 +999,7 @@ fn test_mixed_encodings() {
     for _ in 0..20 {
         samples.push(TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![make_frame("hot.py", "hot", 1)],
         ));
@@ -993,7 +1023,7 @@ fn test_mixed_encodings() {
         };
         samples.push(TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![(filename, funcname, i + 1)],
         ));
@@ -1003,7 +1033,7 @@ fn test_mixed_encodings() {
     for _ in 0..20 {
         samples.push(TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![make_frame("hot.py", "hot", 1)],
         ));
@@ -1033,13 +1063,13 @@ fn test_alternating_threads_status_changes() {
         };
         samples.push(TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             status1,
             vec![make_frame("t1.py", "t1", 10)],
         ));
         samples.push(TestSample::new(
             2,
-            0,
+            TEST_PROCESS_ID,
             status2,
             vec![make_frame("t2.py", "t2", 20)],
         ));
@@ -1053,7 +1083,6 @@ fn test_alternating_threads_status_changes() {
 }
 
 #[test]
-#[cfg(feature = "compression")]
 fn test_random_samples_stress() {
     // GIVEN Random samples using pseudo-random generator
     let seed = 42u64;
@@ -1076,8 +1105,7 @@ fn test_random_samples_stress() {
     for i in 0..1000 {
         let r = pseudo_random(seed, i);
         let tid = (r % 50) + 1;
-        // Test value fits in u32
-        let iid = ((r >> 8) % 10) as u32;
+        let process_id = ((r >> 8) % 10) as u32 + 1;
         // 64-bit platform: u64 fits in usize
         let status = statuses[(r as usize >> 16) % statuses.len()];
         let depth = ((r >> 24) % 10) + 1;
@@ -1095,7 +1123,7 @@ fn test_random_samples_stress() {
             })
             .collect();
 
-        samples.push(TestSample::new(tid, iid, status, frames));
+        samples.push(TestSample::new(tid, process_id, status, frames));
     }
 
     // WHEN
@@ -1142,7 +1170,12 @@ fn test_rle_stress() {
         let stack = &stacks[(r as usize) % stacks.len()];
         let repeat = ((r >> 8) % 50) + 1;
         for _ in 0..repeat {
-            samples.push(TestSample::new(1, 0, StatusFlags::empty(), stack.clone()));
+            samples.push(TestSample::new(
+                1,
+                TEST_PROCESS_ID,
+                StatusFlags::empty(),
+                stack.clone(),
+            ));
         }
     }
 
@@ -1154,7 +1187,6 @@ fn test_rle_stress() {
 }
 
 #[test]
-#[cfg(feature = "compression")]
 fn test_multi_thread_stress() {
     // GIVEN Multi-threaded samples using pseudo-random selection
     let seed = 456u64;
@@ -1185,7 +1217,7 @@ fn test_multi_thread_stress() {
                 .map(|k| get_test_frame(k as usize, i as i32 + k as i32))
                 .collect();
 
-            samples.push(TestSample::new(tid, 0, status, frames));
+            samples.push(TestSample::new(tid, TEST_PROCESS_ID, status, frames));
         }
     }
 
@@ -1197,7 +1229,6 @@ fn test_multi_thread_stress() {
 }
 
 #[test]
-#[cfg(feature = "compression")]
 fn test_read_real_profile_file() {
     // GIVEN
     // Test reading the actual profile.bin from Python repo
@@ -1218,7 +1249,7 @@ fn test_read_real_profile_file() {
 
     // Verify we can iterate all samples
     let mut count = 0;
-    let mut cursor = reader.samples();
+    let mut cursor = reader.samples().expect("open sample stream");
     while let Some(Ok(_sample)) = cursor.next() {
         count += 1;
     }
@@ -1240,7 +1271,7 @@ fn test_read_uncompressed_profile() {
         .map(|i| {
             TestSample::new(
                 1,
-                0,
+                TEST_PROCESS_ID,
                 StatusFlags::HAS_GIL,
                 vec![make_frame("uncomp.py", "func", i)],
             )
@@ -1259,14 +1290,13 @@ fn test_read_uncompressed_profile() {
 }
 
 #[test]
-#[cfg(feature = "compression")]
 fn test_read_compressed_profile() {
     // GIVEN
     let samples: Vec<TestSample> = (0..50)
         .map(|i| {
             TestSample::new(
                 1,
-                0,
+                TEST_PROCESS_ID,
                 StatusFlags::HAS_GIL,
                 vec![make_frame("comp.py", "func", i)],
             )
@@ -1297,16 +1327,24 @@ fn test_timestamp_preservation() {
         ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
     writer.set_python_version(3, 12, 0);
     writer.set_start_timestamp(1_000_000);
-    writer.set_sample_interval(1000);
+    writer.set_sample_interval(std::num::NonZeroU64::new(1000));
 
     for ts in &timestamps {
-        writer.write_sample(1, 0, *ts, StatusFlags::empty(), &[("test.py", "func", 10)]);
+        writer
+            .write_sample(
+                native_thread_id(1),
+                profile_process_id(TEST_PROCESS_ID),
+                *ts,
+                StatusFlags::empty(),
+                &[("test.py", "func", 10)],
+            )
+            .expect("write profile sample");
     }
     writer.finish().expect("Failed to finish");
 
     let reader = ProfileReader::open(&path).expect("Failed to open");
     let mut read_timestamps = Vec::new();
-    let mut cursor = reader.samples();
+    let mut cursor = reader.samples().expect("open sample stream");
     while let Some(Ok(sample)) = cursor.next() {
         read_timestamps.push(sample.timestamp_us);
     }
@@ -1326,7 +1364,7 @@ fn test_timestamp_preservation_with_rle() {
         ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
     writer.set_python_version(3, 12, 0);
     writer.set_start_timestamp(1_000_000);
-    writer.set_sample_interval(100);
+    writer.set_sample_interval(std::num::NonZeroU64::new(100));
 
     let mut expected_timestamps = Vec::new();
 
@@ -1334,19 +1372,21 @@ fn test_timestamp_preservation_with_rle() {
     for i in 0..50 {
         let ts = 1_000_000u64 + i * 100;
         expected_timestamps.push(ts);
-        writer.write_sample(
-            1,
-            0,
-            ts,
-            StatusFlags::empty(),
-            &[("rle.py", "rle_func", 42)],
-        );
+        writer
+            .write_sample(
+                native_thread_id(1),
+                profile_process_id(TEST_PROCESS_ID),
+                ts,
+                StatusFlags::empty(),
+                &[("rle.py", "rle_func", 42)],
+            )
+            .expect("write profile sample");
     }
     writer.finish().expect("Failed to finish");
 
     let reader = ProfileReader::open(&path).expect("Failed to open");
     let mut read_timestamps = Vec::new();
-    let mut cursor = reader.samples();
+    let mut cursor = reader.samples().expect("open sample stream");
     while let Some(Ok(sample)) = cursor.next() {
         read_timestamps.push(sample.timestamp_us);
     }
@@ -1360,7 +1400,7 @@ fn test_reader_header_accessor() {
     // GIVEN
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![make_frame("test.py", "func", 1)],
     )];
@@ -1385,8 +1425,16 @@ fn test_reader_start_timestamp_accessor() {
         ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
     writer.set_python_version(3, 13, 0);
     writer.set_start_timestamp(5_000_000);
-    writer.set_sample_interval(500);
-    writer.write_sample(1, 0, 5_000_000, StatusFlags::empty(), &[("t.py", "f", 1)]);
+    writer.set_sample_interval(std::num::NonZeroU64::new(500));
+    writer
+        .write_sample(
+            native_thread_id(1),
+            profile_process_id(TEST_PROCESS_ID),
+            5_000_000,
+            StatusFlags::empty(),
+            &[("t.py", "f", 1)],
+        )
+        .expect("write profile sample");
     writer.finish().expect("Failed to finish");
 
     // WHEN: We access start_timestamp
@@ -1406,15 +1454,35 @@ fn test_reader_sample_interval_accessor() {
         ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
     writer.set_python_version(3, 13, 0);
     writer.set_start_timestamp(1_000_000);
-    writer.set_sample_interval(2500);
-    writer.write_sample(1, 0, 1_000_000, StatusFlags::empty(), &[("t.py", "f", 1)]);
+    writer.set_sample_interval(std::num::NonZeroU64::new(2500));
+    writer
+        .write_sample(
+            native_thread_id(1),
+            profile_process_id(TEST_PROCESS_ID),
+            1_000_000,
+            StatusFlags::empty(),
+            &[("t.py", "f", 1)],
+        )
+        .expect("write profile sample");
     writer.finish().expect("Failed to finish");
 
     // WHEN: We access sample_interval
     let reader = ProfileReader::open(&path).expect("Failed to open");
 
     // THEN: The value matches what we set
-    assert_eq!(reader.sample_interval(), 2500);
+    assert_eq!(reader.sample_interval(), std::num::NonZeroU64::new(2500));
+}
+
+#[test]
+fn reader_reports_missing_sample_interval() {
+    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp_file.path().to_string_lossy().to_string();
+    let writer =
+        ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
+    writer.finish().expect("Failed to finish");
+
+    let reader = ProfileReader::open(&path).expect("Failed to open");
+    assert_eq!(reader.sample_interval(), None);
 }
 
 #[test]
@@ -1423,19 +1491,19 @@ fn test_reader_thread_count_accessor() {
     let samples = vec![
         TestSample::new(
             1,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![make_frame("t.py", "f1", 1)],
         ),
         TestSample::new(
             2,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![make_frame("t.py", "f2", 2)],
         ),
         TestSample::new(
             3,
-            0,
+            TEST_PROCESS_ID,
             StatusFlags::empty(),
             vec![make_frame("t.py", "f3", 3)],
         ),
@@ -1454,7 +1522,7 @@ fn test_reader_strings_accessor() {
     // GIVEN
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![
             make_frame("unique_file.py", "unique_func", 1),
@@ -1479,7 +1547,7 @@ fn test_reader_frames_accessor() {
     // GIVEN
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![
             make_frame("f1.py", "func1", 10),
@@ -1501,7 +1569,14 @@ fn test_reader_frames_accessor() {
 fn test_reader_sample_count_accessor() {
     // GIVEN
     let samples: Vec<TestSample> = (0..25)
-        .map(|i| TestSample::new(1, 0, StatusFlags::empty(), vec![make_frame("t.py", "f", i)]))
+        .map(|i| {
+            TestSample::new(
+                1,
+                TEST_PROCESS_ID,
+                StatusFlags::empty(),
+                vec![make_frame("t.py", "f", i)],
+            )
+        })
         .collect();
     let (_read_samples, temp) = roundtrip(&samples, 1000, false);
 
@@ -1516,8 +1591,18 @@ fn test_reader_sample_count_accessor() {
 fn test_reader_stats() {
     // GIVEN
     let samples = vec![
-        TestSample::new(1, 0, StatusFlags::empty(), vec![make_frame("a.py", "a", 1)]),
-        TestSample::new(2, 0, StatusFlags::empty(), vec![make_frame("b.py", "b", 2)]),
+        TestSample::new(
+            1,
+            TEST_PROCESS_ID,
+            StatusFlags::empty(),
+            vec![make_frame("a.py", "a", 1)],
+        ),
+        TestSample::new(
+            2,
+            TEST_PROCESS_ID,
+            StatusFlags::empty(),
+            vec![make_frame("b.py", "b", 2)],
+        ),
     ];
     let (_read_samples, temp) = roundtrip(&samples, 1000, false);
 
@@ -1602,17 +1687,19 @@ fn test_error_truncated_file() {
             .expect("Failed to create writer");
         writer.set_python_version(3, 13, 0);
         writer.set_start_timestamp(1_000_000);
-        writer.set_sample_interval(1000);
+        writer.set_sample_interval(std::num::NonZeroU64::new(1000));
         for i in 0..100 {
             // Small test index fits in i32
             let lineno = i as i32;
-            writer.write_sample(
-                1,
-                0,
-                1_000_000 + i * 1000,
-                StatusFlags::empty(),
-                &[("test.py", "func", lineno)],
-            );
+            writer
+                .write_sample(
+                    native_thread_id(1),
+                    profile_process_id(TEST_PROCESS_ID),
+                    1_000_000 + i * 1000,
+                    StatusFlags::empty(),
+                    &[("test.py", "func", lineno)],
+                )
+                .expect("write profile sample");
         }
         writer.finish().expect("Failed to finish");
     }
@@ -1639,7 +1726,7 @@ fn test_boundary_empty_profile() {
         .expect("Failed to create writer");
     writer.set_python_version(3, 13, 0);
     writer.set_start_timestamp(1_000_000);
-    writer.set_sample_interval(1000);
+    writer.set_sample_interval(std::num::NonZeroU64::new(1000));
     // Write NO samples
     writer.finish().expect("Failed to finish");
 
@@ -1649,7 +1736,7 @@ fn test_boundary_empty_profile() {
     // THEN: It should be valid but empty
     assert_eq!(reader.sample_count(), 0);
     assert_eq!(reader.thread_count(), 0);
-    let mut cursor = reader.samples();
+    let mut cursor = reader.samples().expect("open sample stream");
     assert!(cursor.next().is_none());
 }
 
@@ -1658,7 +1745,7 @@ fn test_boundary_max_line_number() {
     // GIVEN A sample with maximum i32 line number
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![make_frame("test.py", "func", i32::MAX)],
     )];
@@ -1675,7 +1762,7 @@ fn test_boundary_min_line_number() {
     // GIVEN A sample with minimum i32 line number
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![make_frame("test.py", "func", i32::MIN)],
     )];
@@ -1693,7 +1780,7 @@ fn test_boundary_large_thread_id() {
     let large_tid = 0x7FFF_FFFF_FFFF_FFFFu64;
     let samples = vec![TestSample::new(
         large_tid,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![make_frame("test.py", "func", 1)],
     )];
@@ -1715,7 +1802,7 @@ fn test_boundary_all_status_flags() {
         | StatusFlags::UNKNOWN;
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         all_flags,
         vec![make_frame("test.py", "func", 1)],
     )];
@@ -1734,7 +1821,7 @@ fn test_boundary_very_long_strings() {
     let long_funcname = format!("very_long_function_name_{}", "x".repeat(500));
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![(long_filename.as_str(), long_funcname.as_str(), 1)],
     )];
@@ -1752,7 +1839,7 @@ fn test_boundary_empty_strings() {
     // GIVEN A sample with empty filename and function name
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![("", "", 1)],
     )];
@@ -1770,7 +1857,7 @@ fn test_boundary_single_frame_zero_depth() {
     // GIVEN A sample with a single frame (minimum valid depth)
     let samples = vec![TestSample::new(
         1,
-        0,
+        TEST_PROCESS_ID,
         StatusFlags::empty(),
         vec![make_frame("single.py", "single", 1)],
     )];
@@ -1793,7 +1880,7 @@ fn test_native_frame_kind_roundtrips_correctly() {
         ProfileWriter::create(&path, WriteOptions::no_compression()).expect("create writer");
     writer.set_python_version(3, 12, 0);
     writer.set_start_timestamp(1_000_000);
-    writer.set_sample_interval(1000);
+    writer.set_sample_interval(std::num::NonZeroU64::new(1000));
 
     // Intern a Python frame and a Native frame
     let pos = ProfileFramePosition {
@@ -1803,23 +1890,29 @@ fn test_native_frame_kind_roundtrips_correctly() {
         end_column: 0,
         opcode: None,
     };
-    let python_idx = writer.intern_frame_with_position("test.py", "python_func", pos);
-    let native_idx = writer.intern_native_frame_with_position("libfoo.so", "native_func", pos);
+    let python_idx = writer
+        .intern_frame_with_position("test.py", "python_func", pos)
+        .expect("intern profile entry");
+    let native_idx = writer
+        .intern_native_frame_with_position("libfoo.so", "native_func", pos)
+        .expect("intern profile entry");
 
     // Write a sample containing both
-    writer.write_sample_raw(
-        1,
-        0,
-        1_000_000,
-        StatusFlags::empty(),
-        &[python_idx, native_idx],
-    );
+    writer
+        .write_sample_raw(
+            native_thread_id(1),
+            profile_process_id(TEST_PROCESS_ID),
+            1_000_000,
+            StatusFlags::empty(),
+            &[python_idx, native_idx],
+        )
+        .expect("write profile sample");
     writer.finish().expect("finish writing");
 
     // WHEN: We read back
     let reader = ProfileReader::open(&path).expect("open reader");
-    let mut cursor = reader.samples();
-    let sample = cursor.next().unwrap().expect("read sample");
+    let mut cursor = reader.samples().expect("open sample stream");
+    let sample = cursor.next().expect("sample record").expect("read sample");
 
     // THEN: Frame kinds are preserved
     let python_frame = reader.get_frame(sample.frames[0]).expect("python frame");
@@ -1847,7 +1940,7 @@ fn test_same_name_different_kind_interned_separately() {
         ProfileWriter::create(&path, WriteOptions::no_compression()).expect("create writer");
     writer.set_python_version(3, 12, 0);
     writer.set_start_timestamp(1_000_000);
-    writer.set_sample_interval(1000);
+    writer.set_sample_interval(std::num::NonZeroU64::new(1000));
 
     let pos = ProfileFramePosition {
         lineno: 42,
@@ -1858,8 +1951,12 @@ fn test_same_name_different_kind_interned_separately() {
     };
 
     // Intern the same file/func/position as Python and as Native
-    let python_idx = writer.intern_frame_with_position("shared.py", "func", pos);
-    let native_idx = writer.intern_native_frame_with_position("shared.py", "func", pos);
+    let python_idx = writer
+        .intern_frame_with_position("shared.py", "func", pos)
+        .expect("intern profile entry");
+    let native_idx = writer
+        .intern_native_frame_with_position("shared.py", "func", pos)
+        .expect("intern profile entry");
 
     // THEN: They must produce different intern indices
     assert_ne!(
@@ -1868,18 +1965,20 @@ fn test_same_name_different_kind_interned_separately() {
     );
 
     // Write both and verify the roundtrip
-    writer.write_sample_raw(
-        1,
-        0,
-        1_000_000,
-        StatusFlags::empty(),
-        &[python_idx, native_idx],
-    );
+    writer
+        .write_sample_raw(
+            native_thread_id(1),
+            profile_process_id(TEST_PROCESS_ID),
+            1_000_000,
+            StatusFlags::empty(),
+            &[python_idx, native_idx],
+        )
+        .expect("write profile sample");
     writer.finish().expect("finish writing");
 
     let reader = ProfileReader::open(&path).expect("open reader");
-    let mut cursor = reader.samples();
-    let sample = cursor.next().unwrap().expect("read sample");
+    let mut cursor = reader.samples().expect("open sample stream");
+    let sample = cursor.next().expect("sample record").expect("read sample");
 
     let f0 = reader.get_frame(sample.frames[0]).expect("frame 0");
     let f1 = reader.get_frame(sample.frames[1]).expect("frame 1");

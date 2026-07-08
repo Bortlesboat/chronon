@@ -15,7 +15,7 @@ Chronon exposes three ways to collect and analyze profiling data from
 Python, each designed for a fundamentally different workflow.
 
 [**`profile_process()`**](reference.md#chronon.profile_process) is the
-batch API. You give it a PID, an output path, and a duration; it
+batch API. You give it a PID, an output path, and an optional duration; it
 launches a background sampling job, writes a binary file, and returns a
 [`ProfileProcessJob`](reference.md#chronon.types.ProfileProcessJob) that you
 can poll, cancel, or wait on. This is "profile now, analyze later." The
@@ -63,7 +63,7 @@ The distinction mirrors a real difference in how people use profilers:
 
 The three layers share the same underlying engine. `profile_process()`
 does the same attach, the same memory reads, the same frame walking as
-`stream_process()` and `Profiler`; it just wraps it in a timed loop,
+`stream_process()` and `Profiler`; it just wraps it in a background loop,
 pipes the output through the binary format writer, and runs it in a
 background thread. Choosing between them is about your workflow, not
 about capability.
@@ -127,7 +127,7 @@ state was at the moment of capture:
 
 - **`has_gil`**; the thread held the Global Interpreter Lock.
   Chronon determines this differently depending on the Python version:
-  on 3.15+ it reads a field directly from the thread state; on earlier
+  on 3.15 it reads a field directly from the thread state; on earlier
   versions it compares the thread's address against the interpreter's
   `gil_holder_tstate` pointer.
 
@@ -175,11 +175,11 @@ layers:
   [`read_profile()`](reference.md#chronon.read_profile)) are iterable
   over [`Sample`](reference.md#chronon.types.Sample) objects, each containing
   [`Frame`](reference.md#chronon.types.Frame) objects. The recorded
-  representation carries richer data: `Frame` objects have `column`,
-  `end_line`, `end_column`, and `opcode` properties that live snapshots
-  do not carry. These extra fields come from the binary format, which
-  stores the full position information that CPython's line table
-  provides.
+  representation retains `is_native` and carries richer position data:
+  `Frame` objects have `column`, `end_line`, `end_column`, and `opcode`
+  properties that live snapshots do not carry. These extra fields come
+  from the binary format, which stores the full position information
+  that CPython's line table provides.
 
 The trade-off is intentional. The live API optimizes for speed and
 simplicity at the point of capture. The recorded API optimizes for
@@ -313,7 +313,7 @@ GIL mode while `python_aggregation` (pure Python, holds GIL) dominates.
 ### [`SamplingMode.Exception`](reference.md#chronon.types.SamplingMode)
 
 Keeps only samples where the thread has an active exception. This
-requires Python 3.15+, because earlier versions do not expose the
+requires Python 3.15, because earlier versions do not expose the
 necessary thread state fields through the debug offsets. Exception mode
 is specialized but valuable: it isolates the fraction of your program's
 execution that involves exception handling, which can be surprisingly
@@ -465,18 +465,18 @@ snapshot contains the thread's ID, status flags, and a list of
 [`FrameSnapshot`](reference.md#chronon.types.FrameSnapshot) entries.
 
 A `FrameSnapshot` has four fields: `function`, `file`, `line`, and
-`is_native`. The `is_native` flag is unique to the live API; it tells
-you whether a frame came from Python code or from a native (C/C++/Rust)
-extension. This is useful in live monitoring scenarios where you want to
-distinguish "thread is in Python code" from "thread is deep in a C
-library."
+`is_native`. The flag tells you whether a frame came from Python code or
+from a native (C/C++/Rust) extension. This is useful in live monitoring
+scenarios where you want to distinguish "thread is in Python code" from
+"thread is deep in a C library."
 
 ### Recorded API: classes with rich data
 
 Iterating over a `Profile` yields
 [`Sample`](reference.md#chronon.types.Sample) objects, each containing
-[`Frame`](reference.md#chronon.types.Frame) objects. These carry data that
-live frames do not: `end_line`, `column`, `end_column`, and `opcode`.
+[`Frame`](reference.md#chronon.types.Frame) objects. They also expose
+`is_native` and carry data that live frames do not: `end_line`, `column`,
+`end_column`, and `opcode`.
 This information comes from the binary format's frame table, which
 stores the full source position extracted from CPython's line table.
 

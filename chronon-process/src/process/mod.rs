@@ -12,6 +12,7 @@ pub mod macos;
 use crate::types::address::RemoteAddress;
 use crate::types::error::{Error, Result};
 use bytemuck::Pod;
+use nix::unistd::Pid;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem;
@@ -102,7 +103,7 @@ pub trait ProcessMemory {
     fn write(&self, addr: RemoteAddress, data: &[u8]) -> Result<()>;
 
     /// Get the process ID.
-    fn pid(&self) -> i32;
+    fn pid(&self) -> Pid;
 
     /// Read a value of type T from the target process.
     ///
@@ -114,11 +115,11 @@ pub trait ProcessMemory {
         if size <= 64 {
             let mut buf = [0u8; 64];
             self.read(addr, &mut buf[..size])?;
-            Ok(*bytemuck::from_bytes(&buf[..size]))
+            Ok(bytemuck::pod_read_unaligned(&buf[..size]))
         } else {
             let mut buf = vec![0u8; size];
             self.read(addr, &mut buf)?;
-            Ok(*bytemuck::from_bytes(&buf))
+            Ok(bytemuck::pod_read_unaligned(&buf))
         }
     }
 
@@ -315,8 +316,8 @@ impl ProcessMemory for MockProcess {
         Ok(())
     }
 
-    fn pid(&self) -> i32 {
-        self.pid
+    fn pid(&self) -> Pid {
+        Pid::from_raw(self.pid)
     }
 
     #[cfg(target_os = "macos")]
@@ -375,7 +376,7 @@ impl ProcessMemory for Process {
         }
     }
 
-    fn pid(&self) -> i32 {
+    fn pid(&self) -> Pid {
         match self {
             #[cfg(target_os = "linux")]
             Process::Linux(p) => p.pid(),
@@ -414,8 +415,8 @@ impl Process {
 /// # Errors
 /// Returns an error if attaching to the process fails (permission denied, process not found, etc.).
 #[cfg(target_os = "linux")]
-pub fn attach(pid: i32) -> Result<Process> {
-    Ok(Process::Linux(linux::LinuxProcess::new(pid)?))
+pub fn attach(pid: Pid) -> Result<Process> {
+    Ok(Process::Linux(linux::LinuxProcess::new(pid.as_raw())?))
 }
 
 /// Create a process handle for the given PID.
@@ -423,8 +424,8 @@ pub fn attach(pid: i32) -> Result<Process> {
 /// # Errors
 /// Returns an error if attaching to the process fails (permission denied, process not found, etc.).
 #[cfg(target_os = "macos")]
-pub fn attach(pid: i32) -> Result<Process> {
-    Ok(Process::MacOS(macos::MacOSProcess::new(pid)?))
+pub fn attach(pid: Pid) -> Result<Process> {
+    Ok(Process::MacOS(macos::MacOSProcess::new(pid.as_raw())?))
 }
 
 /// Read one environment variable from a live target process.
@@ -466,7 +467,7 @@ mod tests {
     #[test]
     fn test_mock_process_basic() {
         let mock = MockProcess::new(1234);
-        assert_eq!(mock.pid(), 1234);
+        assert_eq!(mock.pid(), Pid::from_raw(1234));
 
         mock.set_memory(0x1000, &[1, 2, 3, 4]);
 

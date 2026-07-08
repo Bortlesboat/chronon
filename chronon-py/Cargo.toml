@@ -17,6 +17,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.27", features = ["multiple-pymethods"] }
+thiserror.workspace = true
+pyo3 = "0.27"
 chronon = { path = ".." }
 chronon-formats = { path = "../chronon-formats" }

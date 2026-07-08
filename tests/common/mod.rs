@@ -330,6 +330,10 @@ impl PythonFixture {
         self.pid
     }
 
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        self.child.kill()
+    }
+
     fn dump_output(&mut self) {
         let mut out = Vec::new();
         if let Some(mut stdout) = self.child.stdout.take() {
@@ -363,9 +367,7 @@ impl Drop for PythonFixture {
     fn drop(&mut self) {
         let panicking = std::thread::panicking();
 
-        unsafe {
-            libc::kill(self.pid, libc::SIGKILL);
-        }
+        let _ = self.kill();
 
         let start = std::time::Instant::now();
         loop {

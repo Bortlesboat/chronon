@@ -1,9 +1,10 @@
-use super::common::{normalize_index, opt_pos, SharedProfileData};
+use super::common::{normalize_index, SharedProfileData};
 use crate::error::binary_err_to_py;
-use crate::profiler_types::impl_thread_flag_getters;
-use crate::thread_flags::ThreadFlags;
-use chronon_formats::collectors::binary_format::{LendingIterator, ProfileSample, SampleCursor};
-use pyo3::exceptions::PyRuntimeError;
+use crate::thread_flags::{impl_thread_flag_getters, repr_fields};
+use chronon_formats::collectors::binary_format::{
+    LendingIterator, ProfileSample, ResolvedFrame, SampleCursor, StatusCounts, StatusFlags,
+};
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -14,45 +15,30 @@ use std::sync::Arc;
 /// A single frame from a stored sample.
 pub struct Frame {
     pub(super) shared: Arc<SharedProfileData>,
-    pub(super) file_idx: u32,
-    pub(super) function_idx: u32,
-    #[pyo3(get)]
-    pub line: i32,
-    #[pyo3(get)]
-    pub end_line: Option<i32>,
-    #[pyo3(get)]
-    pub column: Option<i32>,
-    #[pyo3(get)]
-    pub end_column: Option<i32>,
-    #[pyo3(get)]
-    pub opcode: Option<u8>,
+    pub(super) frame_idx: u32,
 }
 
 impl Frame {
-    fn resolved_file(&self) -> &str {
-        self.shared
-            .reader
-            .get_string(self.file_idx)
-            .unwrap_or("<invalid-file>")
+    fn resolved(
+        &self,
+    ) -> Result<ResolvedFrame<'_>, chronon_formats::collectors::binary_format::Error> {
+        self.shared.reader.resolve(self.frame_idx)
     }
 
-    fn resolved_function(&self) -> &str {
-        self.shared
-            .reader
-            .get_string(self.function_idx)
-            .unwrap_or("<invalid-function>")
+    fn resolved_or_error(&self) -> PyResult<ResolvedFrame<'_>> {
+        self.resolved().map_err(binary_err_to_py)
     }
 }
 
 impl PartialEq for Frame {
     fn eq(&self, other: &Self) -> bool {
-        self.resolved_file() == other.resolved_file()
-            && self.resolved_function() == other.resolved_function()
-            && self.line == other.line
-            && self.end_line == other.end_line
-            && self.column == other.column
-            && self.end_column == other.end_column
-            && self.opcode == other.opcode
+        match (self.resolved(), other.resolved()) {
+            (Ok(left), Ok(right)) => left == right,
+            (Err(_), Err(_)) => {
+                self.frame_idx == other.frame_idx && Arc::ptr_eq(&self.shared, &other.shared)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -60,53 +46,78 @@ impl Eq for Frame {}
 
 impl Hash for Frame {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.resolved_file().hash(state);
-        self.resolved_function().hash(state);
-        self.line.hash(state);
-        self.end_line.hash(state);
-        self.column.hash(state);
-        self.end_column.hash(state);
-        self.opcode.hash(state);
+        match self.resolved() {
+            Ok(frame) => frame.hash(state),
+            Err(_) => {
+                self.frame_idx.hash(state);
+                Arc::as_ptr(&self.shared).hash(state);
+            }
+        }
     }
 }
 
 #[pymethods]
 impl Frame {
     #[getter]
-    fn file(&self) -> &str {
-        self.resolved_file()
+    fn file(&self) -> PyResult<&str> {
+        Ok(self.resolved_or_error()?.file_name)
     }
 
     #[getter]
-    fn function(&self) -> &str {
-        self.resolved_function()
+    fn function(&self) -> PyResult<&str> {
+        Ok(self.resolved_or_error()?.func_name)
     }
 
-    fn __repr__(&self) -> String {
-        match self.opcode {
-            Some(op) => format!(
+    #[getter]
+    fn line(&self) -> PyResult<i32> {
+        Ok(self.resolved_or_error()?.line)
+    }
+
+    #[getter]
+    fn end_line(&self) -> PyResult<Option<i32>> {
+        self.resolved_or_error().map(|frame| frame.end_line)
+    }
+
+    #[getter]
+    fn column(&self) -> PyResult<Option<i32>> {
+        self.resolved_or_error().map(|frame| frame.column)
+    }
+
+    #[getter]
+    fn end_column(&self) -> PyResult<Option<i32>> {
+        self.resolved_or_error().map(|frame| frame.end_column)
+    }
+
+    #[getter]
+    fn opcode(&self) -> PyResult<Option<u8>> {
+        self.resolved_or_error().map(|frame| frame.opcode)
+    }
+
+    #[getter]
+    fn is_native(&self) -> PyResult<bool> {
+        Ok(self.resolved_or_error()?.is_native())
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        let frame = self.resolved_or_error()?;
+        match frame.opcode {
+            Some(op) => Ok(format!(
                 "Frame({} at {}:{} op={})",
-                self.resolved_function(),
-                self.resolved_file(),
-                self.line,
-                op
-            ),
-            None => format!(
+                frame.func_name, frame.file_name, frame.line, op
+            )),
+            None => Ok(format!(
                 "Frame({} at {}:{})",
-                self.resolved_function(),
-                self.resolved_file(),
-                self.line
-            ),
+                frame.func_name, frame.file_name, frame.line
+            )),
         }
     }
 
-    fn __str__(&self) -> String {
-        format!(
+    fn __str__(&self) -> PyResult<String> {
+        let frame = self.resolved_or_error()?;
+        Ok(format!(
             "{} ({}:{})",
-            self.resolved_function(),
-            self.resolved_file(),
-            self.line
-        )
+            frame.func_name, frame.file_name, frame.line
+        ))
     }
 }
 
@@ -116,12 +127,11 @@ impl Frame {
 pub struct Sample {
     pub(super) shared: Arc<SharedProfileData>,
     pub(super) sample: ProfileSample,
-    pub(super) flags: ThreadFlags,
 }
 
 impl PartialEq for Sample {
     fn eq(&self, other: &Self) -> bool {
-        self.sample == other.sample && self.flags == other.flags
+        self.sample == other.sample
     }
 }
 
@@ -129,36 +139,32 @@ impl Eq for Sample {}
 
 impl Sample {
     fn resolve_frame(&self, frame_idx: u32) -> PyResult<Frame> {
-        let frame =
-            self.shared.reader.get_frame(frame_idx).ok_or_else(|| {
-                PyRuntimeError::new_err(format!("Invalid frame index {frame_idx}"))
-            })?;
+        self.shared
+            .reader
+            .resolve(frame_idx)
+            .map_err(binary_err_to_py)?;
 
         Ok(Frame {
             shared: Arc::clone(&self.shared),
-            file_idx: frame.file_name_idx,
-            function_idx: frame.func_name_idx,
-            line: frame.position.lineno,
-            end_line: opt_pos(frame.position.end_lineno),
-            column: opt_pos(frame.position.column),
-            end_column: opt_pos(frame.position.end_column),
-            opcode: frame.position.opcode,
+            frame_idx,
         })
     }
 }
 
-impl_thread_flag_getters!(Sample);
-
-#[pymethods]
-impl Sample {
+impl_thread_flag_getters!(Sample, sample.status;
     #[getter]
     fn thread_id(&self) -> u64 {
-        self.sample.thread_id
+        self.sample.thread_id.as_u64()
     }
 
     #[getter]
     fn timestamp_us(&self) -> u64 {
         self.sample.timestamp_us
+    }
+
+    #[getter]
+    fn process_id(&self) -> u32 {
+        self.sample.process_id.as_u32()
     }
 
     fn __iter__(&self) -> FrameIter {
@@ -183,10 +189,10 @@ impl Sample {
             "Sample(thread={}, frames={}, {})",
             self.sample.thread_id,
             self.sample.frames.len(),
-            self.flags.repr_fields()
+            repr_fields(self.sample.status)
         )
     }
-}
+);
 
 #[pyclass(module = "chronon.types")]
 #[derive(Clone)]
@@ -212,8 +218,13 @@ impl FrameIter {
         self.sample.resolve_frame(frame_idx).map(Some)
     }
 
-    fn __length_hint__(&self) -> usize {
-        self.sample.sample.frames.len().saturating_sub(self.index)
+    fn __length_hint__(&self) -> PyResult<usize> {
+        self.sample
+            .sample
+            .frames
+            .len()
+            .checked_sub(self.index)
+            .ok_or_else(|| PyRuntimeError::new_err("frame iterator position exceeds frame count"))
     }
 }
 
@@ -271,6 +282,20 @@ pub struct RuntimeStats {
     pub has_exception: u64,
     #[pyo3(get)]
     pub gc_samples: u64,
+}
+
+impl From<StatusCounts> for RuntimeStats {
+    fn from(counts: StatusCounts) -> Self {
+        Self {
+            total_samples: counts.total_samples,
+            gil_held: counts.gil_held,
+            gil_requested: counts.gil_requested,
+            on_cpu: counts.on_cpu,
+            cpu_unknown: counts.cpu_unknown,
+            has_exception: counts.has_exception,
+            gc_samples: counts.gc_samples,
+        }
+    }
 }
 
 #[pymethods]
@@ -371,18 +396,21 @@ impl SampleIter {
             return Ok(None);
         };
         let sample = sample_res.map_err(binary_err_to_py)?.to_owned();
-        self.yielded = self.yielded.saturating_add(1);
-        let flags = ThreadFlags::from_binary(sample.status);
+        self.yielded = self
+            .yielded
+            .checked_add(1)
+            .ok_or_else(|| PyOverflowError::new_err("sample iterator count overflowed usize"))?;
         Ok(Some(Sample {
             shared: Arc::clone(&self.shared),
             sample,
-            flags,
         }))
     }
 
-    fn __length_hint__(&self) -> usize {
-        usize::try_from(self.shared.sample_count)
-            .unwrap_or(usize::MAX)
-            .saturating_sub(self.yielded)
+    fn __length_hint__(&self) -> PyResult<usize> {
+        let sample_count = usize::try_from(self.shared.sample_count)
+            .map_err(|_| PyOverflowError::new_err("profile sample count exceeds platform usize"))?;
+        sample_count.checked_sub(self.yielded).ok_or_else(|| {
+            PyRuntimeError::new_err("sample iterator position exceeds profile sample count")
+        })
     }
 }

@@ -8,7 +8,7 @@ use clap::{ArgGroup, Args, ValueHint};
 
 use super::commands;
 use super::config::CaptureOptions;
-use super::duration::{parse_millis_default, parse_positive_millis_default, parse_seconds_default};
+use super::duration::{parse_positive_millis_default, parse_seconds_default};
 use super::enums::{
     CoreLibMethod, LocalsDisplayMode, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod,
     StatsFormat, ThreadMode,
@@ -91,15 +91,15 @@ pub(crate) struct PythonAwareArgs {
     pub native_only: bool,
 
     /// Show Python runtime frames (libpython internals) in native mode
-    #[arg(long, help_heading = "Stack Unwinding")]
+    #[arg(long, requires = "native", help_heading = "Stack Unwinding")]
     pub show_python_runtime: bool,
 
     /// Exclude GC frames from output
-    #[arg(long, help_heading = "Stack Unwinding")]
+    #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]
     pub no_gc: bool,
 
     /// Disable the Python frame cache
-    #[arg(long, help_heading = "Stack Unwinding")]
+    #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]
     pub no_cache: bool,
 
     /// Show raw importlib bootstrap frames (off by default).
@@ -111,7 +111,7 @@ pub(crate) struct PythonAwareArgs {
     /// `_find_and_load_unlocked` / `_gcd_import` /
     /// `_call_with_frames_removed` tower instead — useful for debugging
     /// the import machinery itself.
-    #[arg(long, help_heading = "Stack Unwinding")]
+    #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]
     pub show_importlib: bool,
 }
 
@@ -125,17 +125,17 @@ pub(crate) struct NativeTuningArgs {
         value_parser = parse_stack_size,
         help_heading = "Stack Unwinding"
     )]
-    pub native_stack_size: Option<usize>,
+    pub native_stack_size: Option<chronon::NativeStackSize>,
 
     /// Maximum number of native frames to unwind before truncating (requires --native or --native-only)
     #[arg(
         long,
         requires = "native_mode",
         value_name = "FRAMES",
-        value_parser = parse_positive_usize,
+        value_parser = parse_nonzero_usize,
         help_heading = "Stack Unwinding"
     )]
-    pub native_max_frames: Option<usize>,
+    pub native_max_frames: Option<NonZeroUsize>,
 }
 
 #[derive(Args, Clone, Copy, Debug, Default)]
@@ -154,7 +154,7 @@ pub(crate) struct RunCaptureArgs {
     pub native_all_threads: bool,
 
     /// Insert synthetic per-frame opcode frames into the collected stack output
-    #[arg(long, help_heading = "Stack Unwinding")]
+    #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]
     pub opcodes: bool,
 }
 
@@ -381,12 +381,11 @@ pub(crate) struct RunArgs {
     /// Compress binary output with zstd (--format binary only)
     #[arg(
         long,
-        default_value_t = DEFAULT_BINARY_COMPRESSION,
         action = clap::ArgAction::Set,
         help_heading = "Output",
         value_name = "BOOL"
     )]
-    binary_compression: bool,
+    binary_compression: Option<bool>,
 
     #[command(flatten)]
     pyroscope: Box<PyroscopeArgs>,
@@ -411,7 +410,7 @@ pub(crate) struct RunArgs {
         help_heading = "Sampling",
         value_name = "RATE"
     )]
-    pub(crate) rate: u64,
+    pub(crate) rate: commands::run::SampleRate,
 
     /// Profiling mode
     #[arg(long, value_enum, default_value_t = ProfileMode::Wall, help_heading = "Sampling")]
@@ -484,7 +483,7 @@ pub(crate) struct RunArgs {
     #[arg(
         long,
         default_value = "500ms",
-        value_parser = parse_millis_default,
+        value_parser = parse_positive_millis_default,
         help_heading = "Advanced",
         value_name = "DURATION"
     )]
@@ -551,6 +550,7 @@ pub(crate) struct DumpArgs {
         value_enum,
         num_args = 0..=1,
         require_equals = true,
+        conflicts_with = "native_only",
         // Clap requires a literal for the default missing value.
         default_missing_value = "normal",
         help_heading = "Display",
@@ -559,7 +559,7 @@ pub(crate) struct DumpArgs {
     pub(crate) locals: Option<LocalsDisplayMode>,
 
     /// Show bytecode opcodes for Python frames
-    #[arg(long, help_heading = "Display")]
+    #[arg(long, conflicts_with = "native_only", help_heading = "Display")]
     pub(crate) opcodes: bool,
 
     #[command(flatten)]
@@ -663,8 +663,20 @@ pub(crate) struct BenchmarkArgs {
     show_stats: bool,
 }
 
+pub(crate) struct ResolvedRunArgs {
+    pub target: commands::run::RunTarget,
+    pub config: commands::run::RunConfig,
+}
+
+pub(crate) struct ResolvedDumpArgs {
+    pub target: commands::dump::DumpTarget,
+    pub lib_method: CoreLibMethod,
+    pub options: commands::dump::DumpOptions,
+}
+
 impl RunArgs {
-    pub(crate) fn into_parts(self) -> (Option<i32>, Vec<String>, commands::run::RunConfig) {
+    pub(crate) fn resolve(self) -> ResolvedRunArgs {
+        let binary_compression_explicit = self.binary_compression.is_some();
         let formats = self.format;
         let primary_format = OutputFormat::primary(&formats);
         let output = self
@@ -691,7 +703,7 @@ impl RunArgs {
         let config = commands::run::RunConfig {
             output,
             formats,
-            duration: self.duration,
+            duration: (!self.duration.is_zero()).then_some(self.duration),
             rate: self.rate,
             control: self.control,
             stats_format,
@@ -700,7 +712,10 @@ impl RunArgs {
             poll_interval: self.poll_interval,
             opts: commands::run::RunOptions {
                 capture,
-                binary_compression: self.binary_compression,
+                binary_compression: self
+                    .binary_compression
+                    .unwrap_or(DEFAULT_BINARY_COMPRESSION),
+                binary_compression_explicit,
                 gecko_skip_idle: self.gecko_skip_idle,
                 full_filenames: self.full_filenames,
                 pyroscope,
@@ -709,20 +724,19 @@ impl RunArgs {
             bundle,
             startup_method: self.startup_method,
         };
-        (self.pid, self.command, config)
+        let target = match (self.pid, self.command.is_empty()) {
+            (Some(pid), true) => commands::run::RunTarget::Attach(pid),
+            (None, false) => commands::run::RunTarget::Spawn(self.command),
+            (None, true) => commands::run::RunTarget::Missing,
+            (Some(_), false) => commands::run::RunTarget::Conflicting,
+        };
+        ResolvedRunArgs { target, config }
     }
 }
 
 impl DumpArgs {
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Option<i32>,
-        Option<std::path::PathBuf>,
-        CoreLibMethod,
-        commands::dump::DumpOptions,
-    ) {
-        let opts = commands::dump::DumpOptions {
+    pub(crate) fn resolve(self) -> ResolvedDumpArgs {
+        let options = commands::dump::DumpOptions {
             display: commands::dump::DumpDisplayOptions {
                 no_source: self.no_source,
                 source_context: self.source_context,
@@ -739,9 +753,18 @@ impl DumpArgs {
             ),
             subprocesses: self.subprocesses,
         };
-        // At most one PID form is set (the `target` group enforces it).
         let pid = self.pid.or(self.pid_positional);
-        (pid, self.core, self.lib_method, opts)
+        let target = match (pid, self.core) {
+            (Some(pid), None) => commands::dump::DumpTarget::Pid(pid),
+            (None, Some(core)) => commands::dump::DumpTarget::Core(core),
+            (None, None) => commands::dump::DumpTarget::Missing,
+            (Some(_), Some(_)) => commands::dump::DumpTarget::Conflicting,
+        };
+        ResolvedDumpArgs {
+            target,
+            lib_method: self.lib_method,
+            options,
+        }
     }
 }
 

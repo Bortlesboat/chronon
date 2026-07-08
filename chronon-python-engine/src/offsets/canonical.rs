@@ -1,136 +1,240 @@
-//! Canonical debug offsets structure (Python 3.15+).
+//! Canonical debug offsets normalized across supported Python versions.
 //!
 //! This is the "target" format that all version-specific structs are converted to.
 
-use bytemuck::{Pod, Zeroable};
+use std::num::NonZeroUsize;
 
-use super::common::{
-    BytesObjectOffsets, DebuggerSupportOffsets, DictObjectOffsets, ErrStackItemOffsets,
-    FloatObjectOffsets, GenObjectOffsets, ListObjectOffsets, LlistNodeOffsets, LongObjectOffsets,
-    PyObjectOffsets, RuntimeStateOffsets, SetObjectOffsets, TupleObjectOffsets,
-    UnicodeObjectOffsets, PY_DEBUG_COOKIE,
-};
+use chronon_process::StructOffset;
+
+use super::common::PY_DEBUG_COOKIE;
 
 pub const PY_TAG_BITS: usize = 0b11;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteStructSize(NonZeroUsize);
+
+impl RemoteStructSize {
+    pub(crate) fn from_wire(value: u64) -> Option<Self> {
+        usize::try_from(value)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .map(Self)
+    }
+
+    #[must_use]
+    pub const fn try_new(value: usize) -> Option<Self> {
+        match NonZeroUsize::new(value) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn new(value: NonZeroUsize) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0.get()
+    }
+}
+
+macro_rules! canonical_offsets {
+    ($name:ident { size, $($field:ident),* $(,)? }) => {
+        #[derive(Debug, Clone, Copy)]
+        pub struct $name {
+            pub size: RemoteStructSize,
+            $(pub $field: StructOffset,)*
+        }
+    };
+    ($name:ident { $($field:ident),* $(,)? }) => {
+        #[derive(Debug, Clone, Copy)]
+        pub struct $name {
+            $(pub $field: StructOffset,)*
+        }
+    };
+}
+
+canonical_offsets!(RuntimeStateOffsets {
+    size,
+    finalizing,
+    interpreters_head
+});
+canonical_offsets!(ErrStackItemOffsets { exc_value });
+canonical_offsets!(PyObjectOffsets { size, ob_type });
+canonical_offsets!(TypeObjectOffsets {
+    size,
+    tp_name,
+    tp_repr,
+    tp_flags
+});
+canonical_offsets!(TupleObjectOffsets {
+    size,
+    ob_item,
+    ob_size
+});
+canonical_offsets!(ListObjectOffsets {
+    size,
+    ob_item,
+    ob_size
+});
+canonical_offsets!(SetObjectOffsets {
+    size,
+    used,
+    table,
+    mask
+});
+canonical_offsets!(DictObjectOffsets {
+    size,
+    ma_keys,
+    ma_values
+});
+canonical_offsets!(FloatObjectOffsets { size, ob_fval });
+canonical_offsets!(LongObjectOffsets {
+    size,
+    lv_tag,
+    ob_digit
+});
+canonical_offsets!(BytesObjectOffsets {
+    size,
+    ob_size,
+    ob_sval
+});
+canonical_offsets!(UnicodeObjectOffsets {
+    size,
+    state,
+    length,
+    asciiobject_size
+});
+canonical_offsets!(GenObjectOffsets {
+    size,
+    gi_name,
+    gi_iframe,
+    gi_frame_state
+});
+canonical_offsets!(LlistNodeOffsets { next, prev });
+canonical_offsets!(DebuggerSupportOffsets {
+    eval_breaker,
+    remote_debugger_support,
+    remote_debugging_enabled,
+    debugger_pending_call,
+    debugger_script_path,
+    debugger_script_path_size,
+});
+
+#[derive(Debug, Clone, Copy)]
 pub struct InterpreterStateOffsets {
-    pub size: u64,
-    pub id: u64,
-    pub next: u64,
-    pub threads_head: u64,
-    pub threads_main: u64,
-    pub gc: u64,
-    pub imports_modules: u64,
-    pub sysdict: u64,
-    pub builtins: u64,
-    pub ceval_gil: u64,
-    pub gil_runtime_state: u64,
-    pub gil_runtime_state_enabled: u64,
-    pub gil_runtime_state_locked: u64,
-    pub gil_runtime_state_holder: u64,
-    pub code_object_generation: u64,
-    pub tlbc_generation: u64,
+    pub size: RemoteStructSize,
+    pub id: StructOffset,
+    pub next: StructOffset,
+    pub threads_head: StructOffset,
+    pub threads_main: Option<StructOffset>,
+    pub gc: StructOffset,
+    pub imports_modules: Option<StructOffset>,
+    pub sysdict: StructOffset,
+    pub builtins: StructOffset,
+    pub ceval_gil: StructOffset,
+    pub gil_runtime_state: StructOffset,
+    pub gil_runtime_state_enabled: Option<StructOffset>,
+    pub gil_runtime_state_locked: StructOffset,
+    pub gil_runtime_state_holder: StructOffset,
+    pub code_object_generation: Option<StructOffset>,
+    pub tlbc_generation: Option<StructOffset>,
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy)]
 pub struct ThreadStateOffsets {
-    pub size: u64,
-    pub prev: u64,
-    pub next: u64,
-    pub interp: u64,
-    pub current_frame: u64,
-    pub base_frame: u64,
-    pub last_profiled_frame: u64,
-    pub thread_id: u64,
-    pub native_thread_id: u64,
-    pub datastack_chunk: u64,
-    pub status: u64,
-    pub holds_gil: u64,
-    pub gil_requested: u64,
-    pub gc_frame: u64,
-    pub current_exception: u64,
-    pub exc_state: u64,
+    pub size: RemoteStructSize,
+    pub prev: StructOffset,
+    pub next: StructOffset,
+    pub interp: StructOffset,
+    pub current_frame: StructOffset,
+    pub base_frame: Option<StructOffset>,
+    pub last_profiled_frame: Option<StructOffset>,
+    pub thread_id: StructOffset,
+    pub native_thread_id: StructOffset,
+    pub datastack_chunk: StructOffset,
+    pub status: Option<StructOffset>,
+    pub holds_gil: Option<StructOffset>,
+    pub gil_requested: Option<StructOffset>,
+    pub gc_frame: Option<StructOffset>,
+    pub current_exception: Option<StructOffset>,
+    pub exc_state: Option<StructOffset>,
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy)]
 pub struct InterpreterFrameOffsets {
-    pub size: u64,
-    pub previous: u64,
-    pub executable: u64,
-    pub instr_ptr: u64,
-    pub localsplus: u64,
-    pub owner: u64,
-    pub stackpointer: u64,
-    pub tlbc_index: u64,
+    pub size: RemoteStructSize,
+    pub previous: StructOffset,
+    pub executable: StructOffset,
+    pub instr_ptr: StructOffset,
+    pub localsplus: StructOffset,
+    pub owner: StructOffset,
+    pub stackpointer: Option<StructOffset>,
+    pub tlbc_index: Option<StructOffset>,
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy)]
 pub struct CodeObjectOffsets {
-    pub size: u64,
-    pub filename: u64,
-    pub name: u64,
-    pub qualname: u64,
-    pub linetable: u64,
-    pub firstlineno: u64,
-    pub argcount: u64,
-    pub localsplusnames: u64,
-    pub localspluskinds: u64,
-    pub co_code_adaptive: u64,
-    pub co_tlbc: u64,
+    pub size: RemoteStructSize,
+    pub filename: StructOffset,
+    pub name: StructOffset,
+    pub qualname: StructOffset,
+    pub linetable: StructOffset,
+    pub firstlineno: StructOffset,
+    pub argcount: StructOffset,
+    pub localsplusnames: StructOffset,
+    pub localspluskinds: StructOffset,
+    pub co_code_adaptive: StructOffset,
+    pub co_tlbc: Option<StructOffset>,
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy)]
 pub struct GCOffsets {
-    pub size: u64,
-    pub collecting: u64,
-    pub frame: u64,
-    pub generation_stats_size: u64,
-    pub generation_stats: u64,
+    pub size: RemoteStructSize,
+    pub collecting: StructOffset,
+    pub frame: Option<StructOffset>,
+    pub generation_stats_size: Option<StructOffset>,
+    pub generation_stats: Option<StructOffset>,
 }
 
-/// Internal normalized type offsets. Older wire layouts leave the tail fields
-/// zero because their debug-offset structs do not carry them.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+/// Internal normalized type offsets. Older wire layouts omit the tail fields.
+#[derive(Debug, Clone, Copy)]
 pub struct CanonicalTypeObjectOffsets {
-    pub size: u64,
-    pub tp_name: u64,
-    pub tp_repr: u64,
-    pub tp_flags: u64,
-    pub tp_basicsize: u64,
-    pub tp_dictoffset: u64,
+    pub size: RemoteStructSize,
+    pub tp_name: StructOffset,
+    pub tp_repr: StructOffset,
+    pub tp_flags: StructOffset,
+    pub tp_basicsize: Option<StructOffset>,
+    pub tp_dictoffset: Option<StructOffset>,
 }
 
-impl From<super::common::TypeObjectOffsets> for CanonicalTypeObjectOffsets {
-    fn from(offsets: super::common::TypeObjectOffsets) -> Self {
+impl From<TypeObjectOffsets> for CanonicalTypeObjectOffsets {
+    fn from(offsets: TypeObjectOffsets) -> Self {
         Self {
             size: offsets.size,
             tp_name: offsets.tp_name,
             tp_repr: offsets.tp_repr,
             tp_flags: offsets.tp_flags,
-            tp_basicsize: 0,
-            tp_dictoffset: 0,
+            tp_basicsize: None,
+            tp_dictoffset: None,
         }
     }
 }
 
-/// Internal normalized heap-type offsets. They are zero for older wire layouts
-/// that do not expose heap-type-specific fields.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+/// Internal normalized heap-type offsets.
+#[derive(Debug, Clone, Copy)]
 pub struct CanonicalHeapTypeObjectOffsets {
-    pub size: u64,
-    pub ht_cached_keys: u64,
+    pub size: RemoteStructSize,
+    pub ht_cached_keys: StructOffset,
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+/// Debug offsets normalized across wire versions.
+///
+/// Version-dependent fields and field groups are `None` when the source wire
+/// layout does not provide them.
+#[derive(Debug, Clone, Copy)]
 pub struct PyDebugOffsets {
     pub cookie: [u8; 8],
     pub version: u64,
@@ -138,24 +242,24 @@ pub struct PyDebugOffsets {
     pub runtime_state: RuntimeStateOffsets,
     pub interpreter_state: InterpreterStateOffsets,
     pub thread_state: ThreadStateOffsets,
-    pub err_stackitem: ErrStackItemOffsets,
+    pub err_stackitem: Option<ErrStackItemOffsets>,
     pub interpreter_frame: InterpreterFrameOffsets,
     pub code_object: CodeObjectOffsets,
     pub pyobject: PyObjectOffsets,
     pub type_object: CanonicalTypeObjectOffsets,
-    pub heap_type_object: CanonicalHeapTypeObjectOffsets,
+    pub heap_type_object: Option<CanonicalHeapTypeObjectOffsets>,
     pub tuple_object: TupleObjectOffsets,
     pub list_object: ListObjectOffsets,
-    pub set_object: SetObjectOffsets,
+    pub set_object: Option<SetObjectOffsets>,
     pub dict_object: DictObjectOffsets,
     pub float_object: FloatObjectOffsets,
     pub long_object: LongObjectOffsets,
     pub bytes_object: BytesObjectOffsets,
     pub unicode_object: UnicodeObjectOffsets,
     pub gc: GCOffsets,
-    pub gen_object: GenObjectOffsets,
-    pub llist_node: LlistNodeOffsets,
-    pub debugger_support: DebuggerSupportOffsets,
+    pub gen_object: Option<GenObjectOffsets>,
+    pub llist_node: Option<LlistNodeOffsets>,
+    pub debugger_support: Option<DebuggerSupportOffsets>,
 }
 
 impl PyDebugOffsets {
@@ -193,7 +297,7 @@ impl PyDebugOffsets {
     /// Check if GIL detection is available (`holds_gil` offset exists)
     #[must_use]
     pub fn supports_gil_detection(&self) -> bool {
-        self.thread_state.holds_gil != 0
+        self.thread_state.holds_gil.is_some()
     }
 
     /// Check if exception detection is available (`current_exception` offset exists).
@@ -201,7 +305,7 @@ impl PyDebugOffsets {
     /// (`exc_state.exc_value` contains None instead of NULL when no exception).
     #[must_use]
     pub fn supports_exception_detection(&self) -> bool {
-        self.thread_state.current_exception != 0 && self.minor_version() != 12
+        self.thread_state.current_exception.is_some() && self.minor_version() != 12
     }
 
     /// Check if `exc_state.exc_value` can be used for exception detection.
@@ -209,6 +313,8 @@ impl PyDebugOffsets {
     /// when no exception, which would cause false positives.
     #[must_use]
     pub fn supports_exc_state_detection(&self) -> bool {
-        self.thread_state.exc_state != 0 && self.minor_version() != 12
+        self.thread_state.exc_state.is_some()
+            && self.err_stackitem.is_some()
+            && self.minor_version() != 12
     }
 }

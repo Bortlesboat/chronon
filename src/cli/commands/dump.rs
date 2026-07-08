@@ -6,7 +6,6 @@ use std::path::PathBuf;
 
 use colored::Colorize;
 
-#[cfg(feature = "native")]
 use chronon::FrameList;
 #[cfg(target_os = "linux")]
 use chronon::UnwinderConfig;
@@ -15,11 +14,8 @@ use chronon::{ActivityRank, NativeThreadId, ProfilingMode, ThreadSelection, Thre
 use chronon::{CoreFileUnwinder, InitializedHybridCoreFileUnwinder, RemoteUnwinder};
 
 use crate::cli::formatter::{DisplayFilters, FrameFormatter};
-#[cfg(all(feature = "native", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use crate::cli::native_unwinder::CoreNativeOnlyUnwinder;
-#[cfg(not(feature = "native"))]
-use crate::cli::output::native_feature_required_diagnostic;
-#[cfg(feature = "native")]
 use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::{
     detected_unsupported_python_runtime, fatal_with, non_python_summary, print_no_frames,
@@ -27,17 +23,18 @@ use crate::cli::output::{
     with_buffered_stdout, write_summary_line, CliDiagnostic, UnsupportedPythonRuntimeMessage,
 };
 use crate::cli::source::SourceProvider;
-use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, UninitUnwinder};
+use crate::cli::unwinder::AnyUnwinder;
+use crate::cli::unwinder::{InitUnwinder, UninitUnwinder};
 use crate::cli::CoreLibMethod;
 use crate::cli::PythonVersion;
 use crate::subprocess_tracker::log_subprocess_warning;
-use chronon_process::state::process_exists;
+use chronon_process::state::{process_liveness, ProcessLiveness};
+use chronon_process::Pid;
 use std::fmt::Display;
 use std::io::{self, Write};
 
 const DUMP_MAX_ITERATIONS: u32 = 1024;
 
-#[cfg(feature = "native")]
 fn dump_native_only_live(
     out: &mut impl Write,
     pid: i32,
@@ -89,11 +86,6 @@ fn dump_native_only_live(
     run_dump_native_only(out, &mut unwinder, &header, opts, role)
 }
 
-#[cfg(not(feature = "native"))]
-fn fatal_native_feature_required() {
-    fatal_with(native_feature_required_diagnostic());
-}
-
 #[cfg(target_os = "linux")]
 fn try_create_python_aware_core_native_unwinder(
     core_path: &Path,
@@ -101,12 +93,12 @@ fn try_create_python_aware_core_native_unwinder(
     config: UnwinderConfig,
 ) -> chronon::Result<InitializedHybridCoreFileUnwinder> {
     let mut unwinder = CoreFileUnwinder::from_core_file_with_native(core_path, lib_method)?;
-    unwinder.apply_config(config);
+    unwinder.apply_config(config)?;
     let unwinder = unwinder.into_native()?;
     unwinder.init(ThreadSelection::AllThreads)
 }
 
-#[cfg(all(feature = "native", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn create_core_native_unwinder(
     core_path: &Path,
     lib_method: chronon::LibDiscoveryMethod,
@@ -125,7 +117,7 @@ fn create_core_native_unwinder(
         })
 }
 
-#[cfg(all(feature = "native", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn run_core_native_only_dump(
     out: &mut impl Write,
     core_path: &Path,
@@ -175,6 +167,13 @@ pub struct DumpOptions {
     pub capture: crate::cli::CaptureOptions,
     /// Also dump every descendant process (one stack dump per process).
     pub subprocesses: bool,
+}
+
+pub(crate) enum DumpTarget {
+    Pid(i32),
+    Core(PathBuf),
+    Missing,
+    Conflicting,
 }
 
 /// Whether a live-process dump is the user's explicit target or a descendant
@@ -237,11 +236,55 @@ fn warn_or_fatal(
     }
 }
 
-#[cfg(feature = "native")]
 struct RenderedThread {
     thread_id: NativeThreadId,
     status: ThreadStatus,
     frames: Vec<String>,
+    incomplete_reason: Option<chronon::IncompleteFrameWalkReason>,
+}
+
+struct RenderedInterpreter {
+    interpreter_id: Option<i64>,
+    threads: Vec<RenderedThread>,
+}
+
+struct RenderedDump {
+    interpreters: Vec<RenderedInterpreter>,
+}
+
+trait CollectedDump {
+    fn has_frames(&self) -> bool;
+}
+
+impl CollectedDump for Vec<chronon::InterpreterResult> {
+    fn has_frames(&self) -> bool {
+        self.iter().any(|interpreter| {
+            interpreter
+                .threads
+                .iter()
+                .any(|thread| !thread.stack.is_empty())
+        })
+    }
+}
+
+impl CollectedDump for RenderedDump {
+    fn has_frames(&self) -> bool {
+        self.interpreters
+            .iter()
+            .flat_map(|interpreter| &interpreter.threads)
+            .any(|thread| !thread.frames.is_empty())
+    }
+}
+
+impl RenderedDump {
+    fn counts(&self) -> (usize, usize) {
+        self.interpreters
+            .iter()
+            .flat_map(|interpreter| &interpreter.threads)
+            .fold((0, 0), |(threads, frames), thread| {
+                (threads + 1, frames + thread.frames.len())
+            })
+    }
 }
 
 fn should_filter_runtime(opts: &DumpOptions) -> bool {
@@ -249,7 +292,7 @@ fn should_filter_runtime(opts: &DumpOptions) -> bool {
 }
 
 fn display_filters(opts: &DumpOptions) -> DisplayFilters {
-    DisplayFilters::new(should_filter_runtime(opts), opts.capture.hide_importlib)
+    DisplayFilters::new(should_filter_runtime(opts), opts.capture.hide_importlib())
 }
 
 fn build_frame_formatter<'a>(
@@ -287,20 +330,26 @@ fn run_with_retries<T, E>(
 where
     E: Display,
 {
-    let mut result = None;
-    let mut last_error = None;
-    let mut found_complete = false;
-    let mut attempts_taken = 0u32;
+    enum Attempt<T, E> {
+        Value(T),
+        Error(E),
+    }
 
-    for _ in 0..DUMP_MAX_ITERATIONS {
+    let mut last_attempt = attempt_dump().map_or_else(Attempt::Error, Attempt::Value);
+    let mut found_complete = false;
+    let mut attempts_taken = 1u32;
+
+    for _ in 1..DUMP_MAX_ITERATIONS {
+        if let Attempt::Value(value) = &last_attempt {
+            found_complete = is_complete(value);
+            if found_complete {
+                break;
+            }
+        }
         attempts_taken += 1;
         match attempt_dump() {
             Ok(value) => {
-                found_complete = is_complete(&value);
-                result = Some(value);
-                if found_complete {
-                    break;
-                }
+                last_attempt = Attempt::Value(value);
             }
             Err(e) => {
                 tracing::trace!(
@@ -311,16 +360,17 @@ where
                 );
                 // Drop any earlier partial trace: the most recent attempt
                 // failed, so there is no current snapshot to show.
-                result = None;
-                last_error = Some(e);
+                last_attempt = Attempt::Error(e);
             }
         }
     }
 
-    match result {
-        Some(value) => Ok((value, attempts_taken, found_complete)),
-        None => Err(last_error
-            .expect("retry loop runs at least once, so a missing value implies a recorded error")),
+    match last_attempt {
+        Attempt::Value(value) => {
+            let complete = found_complete || is_complete(&value);
+            Ok((value, attempts_taken, complete))
+        }
+        Attempt::Error(error) => Err(error),
     }
 }
 
@@ -431,11 +481,15 @@ fn print_dump_header(out: &mut impl Write, header: &DumpHeader) -> io::Result<()
 #[cfg(target_os = "linux")]
 fn live_cmdline_for_pid(pid: i32) -> Option<String> {
     chronon_process::process::linux::command_line(pid)
+        .ok()
+        .flatten()
 }
 
 #[cfg(target_os = "macos")]
 fn live_cmdline_for_pid(pid: i32) -> Option<String> {
     chronon_process::process::macos::command_line(pid)
+        .ok()
+        .flatten()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -444,45 +498,36 @@ fn live_cmdline_for_pid(_pid: i32) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn core_file_cmdline(core_path: &Path) -> Option<String> {
-    chronon::CoreFileProcess::command_line_from_path(core_path)
-        .ok()
-        .flatten()
+fn core_file_cmdline(core_path: &Path) -> io::Result<Option<String>> {
+    chronon::CoreFileProcess::command_line_from_path(core_path).map_err(io::Error::other)
 }
 
-pub fn run(
-    pid: Option<i32>,
-    core: Option<PathBuf>,
-    lib_method: &CoreLibMethod,
-    opts: &DumpOptions,
-) -> io::Result<()> {
-    with_buffered_stdout(|out| dispatch_dump(out, pid, core, lib_method, opts))
+pub fn run(target: DumpTarget, lib_method: &CoreLibMethod, opts: &DumpOptions) -> io::Result<()> {
+    with_buffered_stdout(|out| dispatch_dump(out, target, lib_method, opts))
 }
 
 fn dispatch_dump(
     out: &mut impl Write,
-    pid: Option<i32>,
-    core: Option<PathBuf>,
+    target: DumpTarget,
     #[allow(unused)] lib_method: &CoreLibMethod,
     opts: &DumpOptions,
 ) -> io::Result<()> {
     let config = opts.capture.to_unwinder_config(ProfilingMode::All);
 
-    if let (Some(p), None) = (pid, core.as_ref()) {
-        dump_live_pid(out, p, opts, &config, TargetRole::Primary)?;
-        if opts.subprocesses {
-            dump_descendants(out, p, opts, &config)?;
+    match target {
+        DumpTarget::Pid(pid) => {
+            dump_live_pid(out, pid, opts, &config, TargetRole::Primary)?;
+            if opts.subprocesses {
+                dump_descendants(out, pid, opts, &config)?;
+            }
+            Ok(())
         }
-        return Ok(());
-    }
-
-    match (pid, core) {
-        (None, Some(core_path)) => {
+        DumpTarget::Core(core_path) => {
             tracing::debug!(
                 target: "chronon::dump",
                 core = %core_path.display(),
-                native = opts.capture.native,
-                native_only = opts.capture.native_only,
+                native = opts.capture.native(),
+                native_only = opts.capture.native_only(),
                 "core file dump requested"
             );
             writeln!(
@@ -504,24 +549,16 @@ fn dispatch_dump(
 
                 let header = DumpHeader::new(
                     format!("core file {}", core_path.display()),
-                    core_file_cmdline(&core_path),
+                    core_file_cmdline(&core_path)?,
                 );
 
-                if opts.capture.native_only {
-                    #[cfg(feature = "native")]
-                    {
-                        return run_core_native_only_dump(
-                            out, &core_path, method, config, &header, opts,
-                        );
-                    }
-
-                    #[cfg(not(feature = "native"))]
-                    {
-                        fatal_native_feature_required();
-                    }
+                if opts.capture.native_only() {
+                    return run_core_native_only_dump(
+                        out, &core_path, method, config, &header, opts,
+                    );
                 }
 
-                if opts.capture.native {
+                if opts.capture.native() {
                     let mut unwinder =
                         try_create_python_aware_core_native_unwinder(&core_path, method, config)
                             .unwrap_or_else(|e| {
@@ -547,7 +584,14 @@ fn dispatch_dump(
                                 .fix("Check that the core-file path is correct and readable."),
                             )
                         });
-                    unwinder.apply_config(config);
+                    if let Err(error) = unwinder.apply_config(config) {
+                        fatal_with(
+                            CliDiagnostic::error(
+                                "Chronon couldn't apply the core-file configuration.",
+                            )
+                            .cause(error.to_string()),
+                        );
+                    }
                     let mut unwinder = unwinder
                         .init(ThreadSelection::AllThreads)
                         .unwrap_or_else(|e| {
@@ -571,17 +615,20 @@ fn dispatch_dump(
                 );
             }
         }
-        (None, None) => {
+        DumpTarget::Missing => {
             fatal_with(
                 CliDiagnostic::error("`chronon dump` needs a target to inspect.")
                     .detail("You did not provide a PID or core file.")
                     .fix("Pass `chronon dump [--pid] <PID>` for a live process, or `--core <PATH>` for a Linux core file."),
             );
         }
-        (Some(_), Some(_)) => {
-            unreachable!("--pid and --core are mutually exclusive")
+        DumpTarget::Conflicting => {
+            fatal_with(
+                CliDiagnostic::error("`chronon dump` received conflicting targets.")
+                    .detail("A live PID and a core file were both provided.")
+                    .fix("Pass either a PID or `--core <PATH>`, but not both."),
+            );
         }
-        _ => unreachable!(),
     }
 }
 
@@ -604,7 +651,7 @@ fn dump_live_pid(
     config: &chronon::UnwinderConfig,
     role: TargetRole,
 ) -> io::Result<LiveDumpOutcome> {
-    if !process_exists(p) {
+    if process_liveness(Pid::from_raw(p)).map_err(io::Error::other)? == ProcessLiveness::Gone {
         return Ok(skip_or_fatal(
             role,
             p,
@@ -616,48 +663,29 @@ fn dump_live_pid(
     tracing::debug!(
         target: "chronon::dump",
         pid = p,
-        native = opts.capture.native,
-        native_only = opts.capture.native_only,
+        native = opts.capture.native(),
+        native_only = opts.capture.native_only(),
         "live process dump requested"
     );
 
-    if opts.capture.native_only {
-        #[cfg(feature = "native")]
-        {
-            return dump_native_only_live(out, p, config.native, opts, role);
-        }
-
-        #[cfg(not(feature = "native"))]
-        {
-            return Ok(warn_or_fatal(
-                role,
-                p,
-                opts.capture,
-                "native unwinding is not built into this Chronon",
-                native_feature_required_diagnostic,
-            ));
-        }
+    if opts.capture.native_only() {
+        return dump_native_only_live(out, p, config.native, opts, role);
     }
 
     tracing::debug!(target: "chronon::dump", pid = p, "probing for Python runtime");
-    match chronon::try_is_python_process(p) {
-        Ok(()) => {
+    match chronon::is_python_process(p) {
+        Ok(true) => {
             tracing::debug!(
                 target: "chronon::dump",
                 pid = p,
                 "target confirmed as Python process"
             );
         }
-        Err(err) => {
-            let not_python = err.is_not_python();
-            #[cfg(feature = "native")]
-            if not_python && opts.capture.native {
+        Ok(false) => {
+            if opts.capture.native() {
                 return dump_native_only_live(out, p, config.native, opts, role);
             }
-            // Order matters: warn-and-skip runs *before* the runtime-search
-            // diagnostic below, so debug-tracing users don't pay for noise on
-            // a root we're about to drop. (Policy lives on `dump_live_pid`.)
-            if not_python && matches!(role, TargetRole::Primary) && opts.subprocesses {
+            if matches!(role, TargetRole::Primary) && opts.subprocesses {
                 warn_with(
                     CliDiagnostic::warning(non_python_summary(p))
                         .detail("`--subprocesses` will sweep its descendants for Python processes.")
@@ -665,20 +693,16 @@ fn dump_live_pid(
                 );
                 return Ok(LiveDumpOutcome::Skipped);
             }
-            // Primary target only: this verbose runtime-search report helps the
-            // one process the user named, but would be noise if repeated for
-            // every non-Python descendant when sweeping a tree.
             if matches!(role, TargetRole::Primary) {
                 dump_python_runtime_diagnostics_for_failure(p);
             }
-            if not_python {
-                // `non_python_summary` reads /proc/<pid>/exe; defer it to the
-                // primary (fatal) path so a sweep over many non-Python
-                // descendants doesn't pay one readlink each just to feed a
-                // debug log.
-                return Ok(skip_or_fatal(role, p, "not a Python process", || {
-                    non_python_dump_diagnostic(p)
-                }));
+            return Ok(skip_or_fatal(role, p, "not a Python process", || {
+                non_python_dump_diagnostic(p)
+            }));
+        }
+        Err(err) => {
+            if matches!(role, TargetRole::Primary) {
+                dump_python_runtime_diagnostics_for_failure(p);
             }
             return Ok(warn_or_fatal(
                 role,
@@ -701,7 +725,7 @@ fn dump_live_pid(
     tracing::debug!(
         target: "chronon::dump",
         pid = p,
-        native = opts.capture.native,
+        native = opts.capture.native(),
         "attaching to process for dump"
     );
     let unwinder = match AnyUnwinder::create(p, *config) {
@@ -769,10 +793,16 @@ fn dump_descendants(
     opts: &DumpOptions,
     config: &chronon::UnwinderConfig,
 ) -> io::Result<()> {
-    let mut descendants = chronon_process::children::discover_all_descendants(root);
+    let mut descendants: Vec<i32> =
+        chronon_process::children::discover_all_descendants(Pid::from_raw(root))
+            .map_err(io::Error::other)?
+            .into_iter()
+            .map(Pid::as_raw)
+            .collect();
     // Never dump Chronon itself: when the target is an ancestor of this process,
     // discovery includes our own PID and we'd try to attach to ourselves.
-    let self_pid = std::process::id() as i32;
+    let self_pid =
+        chronon_process::process_id_from_u32(std::process::id()).map_err(io::Error::other)?;
     descendants.retain(|&pid| pid != self_pid);
     // Sort for stable, predictable output regardless of discovery order.
     descendants.sort_unstable();
@@ -827,7 +857,7 @@ fn run_dump<U: InitUnwinder>(
     opts: &DumpOptions,
     role: TargetRole,
 ) -> io::Result<LiveDumpOutcome> {
-    let v: PythonVersion = unwinder.python_version().into();
+    let v = unwinder.python_version().map_err(io::Error::other)?;
     let python_version = if v.major > 0 {
         tracing::debug!(
             target: "chronon::dump",
@@ -839,57 +869,17 @@ fn run_dump<U: InitUnwinder>(
     } else {
         None
     };
-    let (result, attempts, complete) = match run_with_retries(
-        || unwinder.get_stack_trace(),
-        |trace| {
-            trace
-                .iter()
-                .any(|interp| interp.threads.iter().any(|thread| !thread.stack.is_empty()))
-        },
-    ) {
-        Ok(collected) => collected,
-        Err(err) => {
-            return Ok(warn_or_fatal(
-                role,
-                unwinder.pid(),
-                opts.capture,
-                &err.to_string(),
-                || unstable_trace_diagnostic().cause(err.to_string()),
-            ))
-        }
-    };
-    let (thread_count, frame_count) = result
-        .iter()
-        .flat_map(|i| i.threads.iter())
-        .fold((0usize, 0usize), |(t, f), thread| {
-            (t + 1, f + thread.stack.len())
-        });
-    tracing::debug!(
-        target: "chronon::dump",
-        source = header.source_desc,
-        interpreters = result.len(),
-        threads = thread_count,
-        frames = frame_count,
-        attempts,
-        "stack trace collected"
-    );
-    let pid = unwinder.pid();
-    print_results(
+    run_dump_driver(
         out,
-        &result,
+        unwinder,
         header,
         opts,
-        python_version,
-        primary_thread_id_for_pid(pid),
-    )?;
-    // Flush the frames before the instability warning (stderr) so the warning
-    // follows the dump it describes on a merged stream, not precedes it.
-    out.flush()?;
-    warn_if_unstable(role, unwinder.pid(), opts.capture, complete);
-    Ok(LiveDumpOutcome::Dumped)
+        role,
+        |unwinder| unwinder.get_stack_trace(),
+        |result| render_python_results(result, opts, python_version),
+    )
 }
 
-#[cfg(feature = "native")]
 fn run_dump_native_only<U: InitUnwinder>(
     out: &mut impl Write,
     unwinder: &mut U,
@@ -897,41 +887,56 @@ fn run_dump_native_only<U: InitUnwinder>(
     opts: &DumpOptions,
     role: TargetRole,
 ) -> io::Result<LiveDumpOutcome> {
-    let (rendered_threads, attempts, complete) = match run_with_retries(
-        || {
-            let mut rendered_threads = Vec::new();
-            collect_native_only_threads(unwinder, opts, &mut rendered_threads)?;
-            Ok::<_, chronon::Error>(rendered_threads)
-        },
-        |threads| threads.iter().any(|thread| !thread.frames.is_empty()),
-    ) {
-        Ok(collected) => collected,
-        Err(err) => {
-            return Ok(warn_or_fatal(
-                role,
-                unwinder.pid(),
-                opts.capture,
-                &err.to_string(),
-                || unstable_trace_diagnostic().cause(err.to_string()),
-            ))
-        }
-    };
-    let frame_count: usize = rendered_threads.iter().map(|t| t.frames.len()).sum();
+    run_dump_driver(
+        out,
+        unwinder,
+        header,
+        opts,
+        role,
+        |unwinder| collect_native_only_threads(unwinder, opts),
+        std::convert::identity,
+    )
+}
+
+fn run_dump_driver<U, T>(
+    out: &mut impl Write,
+    unwinder: &mut U,
+    header: &DumpHeader,
+    opts: &DumpOptions,
+    role: TargetRole,
+    mut collect: impl FnMut(&mut U) -> chronon::Result<T>,
+    render: impl FnOnce(T) -> RenderedDump,
+) -> io::Result<LiveDumpOutcome>
+where
+    U: InitUnwinder,
+    T: CollectedDump,
+{
+    let (result, attempts, complete) =
+        match run_with_retries(|| collect(unwinder), CollectedDump::has_frames) {
+            Ok(collected) => collected,
+            Err(err) => {
+                return Ok(warn_or_fatal(
+                    role,
+                    unwinder.pid(),
+                    opts.capture,
+                    &err.to_string(),
+                    || unstable_trace_diagnostic().cause(err.to_string()),
+                ))
+            }
+        };
+    let rendered = render(result);
+    let (thread_count, frame_count) = rendered.counts();
     tracing::debug!(
         target: "chronon::dump",
         source = header.source_desc,
-        threads = rendered_threads.len(),
+        interpreters = rendered.interpreters.len(),
+        threads = thread_count,
         frames = frame_count,
         attempts,
-        "native stack trace collected"
+        "stack trace collected"
     );
     let pid = unwinder.pid();
-    print_native_only_results(
-        out,
-        &rendered_threads,
-        header,
-        primary_thread_id_for_pid(pid),
-    )?;
+    print_results(out, &rendered, header, primary_thread_id_for_pid(pid))?;
     // Flush the frames before the instability warning (stderr) so the warning
     // follows the dump it describes on a merged stream, not precedes it.
     out.flush()?;
@@ -939,29 +944,33 @@ fn run_dump_native_only<U: InitUnwinder>(
     Ok(LiveDumpOutcome::Dumped)
 }
 
-#[cfg(feature = "native")]
 fn collect_native_only_threads<U: InitUnwinder>(
     unwinder: &mut U,
     opts: &DumpOptions,
-    rendered_threads: &mut Vec<RenderedThread>,
-) -> chronon::Result<()> {
+) -> chronon::Result<RenderedDump> {
     let mut source_provider = SourceProvider::new();
     let filters = display_filters(opts).for_native_only();
     let mut formatter = build_frame_formatter(opts, &mut source_provider, None);
+    let mut threads = Vec::new();
 
-    unwinder.for_each_thread_stack(|tid, stack, status| {
-        rendered_threads.push(RenderedThread {
-            thread_id: NativeThreadId::new(tid),
-            status,
-            frames: render_native_only_stack(&mut formatter, stack, filters),
+    unwinder.for_each_thread_sample(|sample| {
+        threads.push(RenderedThread {
+            thread_id: sample.thread_id,
+            status: sample.status,
+            frames: render_native_only_stack(&mut formatter, sample.frames, filters),
+            incomplete_reason: sample.incomplete_reason.copied(),
         });
         Ok(())
     })?;
 
-    Ok(())
+    Ok(RenderedDump {
+        interpreters: vec![RenderedInterpreter {
+            interpreter_id: None,
+            threads,
+        }],
+    })
 }
 
-#[cfg(feature = "native")]
 fn render_native_only_stack(
     formatter: &mut FrameFormatter<'_>,
     stack: &FrameList,
@@ -978,94 +987,132 @@ fn render_native_only_stack(
     rendered
 }
 
-fn print_results(
-    out: &mut impl Write,
-    result: &[chronon::InterpreterResult],
-    header: &DumpHeader,
+fn render_python_results(
+    result: Vec<chronon::InterpreterResult>,
     opts: &DumpOptions,
     python_version: Option<PythonVersion>,
+) -> RenderedDump {
+    let filters = display_filters(opts);
+    let mut source_provider = SourceProvider::new();
+    let mut formatter = build_frame_formatter(opts, &mut source_provider, python_version);
+    let interpreters = result
+        .into_iter()
+        .map(|interpreter| RenderedInterpreter {
+            interpreter_id: Some(interpreter.interpreter_id),
+            threads: interpreter
+                .threads
+                .into_iter()
+                .map(|thread| {
+                    let frames = render_python_stack(
+                        &mut formatter,
+                        &thread.stack,
+                        thread.python_frame_locals.as_deref(),
+                        filters,
+                        opts.display.locals,
+                        opts.capture.locals_mode() == Some(chronon::LocalRenderMode::Verbose),
+                    );
+                    RenderedThread {
+                        thread_id: thread.thread_id,
+                        status: thread.status,
+                        frames,
+                        incomplete_reason: thread.incomplete_reason,
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+
+    RenderedDump { interpreters }
+}
+
+fn render_python_stack(
+    formatter: &mut FrameFormatter<'_>,
+    stack: &FrameList,
+    all_python_locals: Option<&[chronon::python::FrameLocals]>,
+    filters: DisplayFilters,
+    show_locals: bool,
+    locals_no_truncate: bool,
+) -> Vec<String> {
+    let visible_frame_count = stack
+        .iter_all()
+        .filter(|frame| !FrameFormatter::should_skip_frame_ref_with_filter(frame, filters))
+        .count();
+    let mut rendered = Vec::with_capacity(visible_frame_count);
+    let mut python_locals_index = 0usize;
+
+    // python_locals_index advances for every non-synthetic Python frame even
+    // when --hide-importlib is about to skip it, because locals are paired 1:1
+    // with non-synthetic Python frames regardless of display filters.
+    for frame in stack.iter_all() {
+        let mut locals_for_frame = None;
+        if let Some(py_frame) = frame.as_python() {
+            if !py_frame.is_synthetic() {
+                locals_for_frame =
+                    all_python_locals.and_then(|locals| locals.get(python_locals_index));
+                python_locals_index += 1;
+            }
+        }
+
+        if FrameFormatter::should_skip_frame_ref_with_filter(&frame, filters) {
+            continue;
+        }
+
+        let rendered_frame = formatter.format_frame_ref_detailed(rendered.len(), &frame);
+        let mut block = rendered_frame.text().to_owned();
+        if show_locals {
+            if let Some(frame_locals) = locals_for_frame {
+                let local_lines = super::dump_locals::format_frame_locals(
+                    frame_locals,
+                    rendered.len() + 1 == visible_frame_count,
+                    locals_no_truncate,
+                );
+                if !local_lines.is_empty() {
+                    block.push('\n');
+                    if rendered_frame.has_source() {
+                        block.push('\n');
+                    }
+                    block.push_str(&local_lines.join("\n"));
+                }
+            }
+        }
+        rendered.push(block);
+    }
+
+    rendered
+}
+
+fn print_results(
+    out: &mut impl Write,
+    result: &RenderedDump,
+    header: &DumpHeader,
     primary_thread_id: Option<NativeThreadId>,
 ) -> io::Result<()> {
     print_dump_header(out, header)?;
 
-    let filters = display_filters(opts);
-    let locals_no_truncate = opts.capture.locals_mode == Some(chronon::LocalRenderMode::Verbose);
-    let mut source_provider = SourceProvider::new();
-    let mut formatter = build_frame_formatter(opts, &mut source_provider, python_version);
+    for interpreter in &result.interpreters {
+        if let Some(interpreter_id) = interpreter.interpreter_id {
+            writeln!(
+                out,
+                "\n  {} {}",
+                "Interpreter".bright_black(),
+                format!("#{interpreter_id}").white().bold()
+            )?;
+        }
 
-    for interp in result {
-        writeln!(
-            out,
-            "\n  {} {}",
-            "Interpreter".bright_black(),
-            format!("#{}", interp.interpreter_id).white().bold()
-        )?;
-
-        let mut threads: Vec<&_> = interp.threads.iter().collect();
+        let mut threads: Vec<_> = interpreter.threads.iter().collect();
         threads.sort_by_key(|t| dump_thread_sort_key(t.status, t.thread_id, primary_thread_id));
 
         for thread in threads {
             print_thread_header(out, thread.thread_id, thread.status)?;
 
-            if thread.stack.is_empty() {
+            if thread.frames.is_empty() {
                 print_no_frames(out)?;
             } else {
-                let visible_frame_count = thread
-                    .stack
-                    .iter()
-                    .filter(|frame| !FrameFormatter::should_skip_frame_with_filter(frame, filters))
-                    .count();
-
-                if visible_frame_count == 0 {
-                    print_no_frames(out)?;
-                } else {
-                    let mut rendered_index = 0usize;
-                    let mut python_locals_index = 0usize;
-                    let all_python_locals = thread.python_frame_locals.as_ref();
-
-                    // python_locals_index advances for every non-synthetic Python
-                    // frame even when --hide-importlib is about to skip it, because
-                    // collect_thread_frame_locals pairs locals 1:1 with non-synthetic
-                    // Python frames regardless of display filters.
-                    for frame in thread.stack.iter() {
-                        let mut locals_for_frame = None;
-                        if let Some(py_frame) = frame.as_python() {
-                            if !py_frame.is_synthetic() {
-                                locals_for_frame = all_python_locals
-                                    .and_then(|locals| locals.get(python_locals_index));
-                                python_locals_index += 1;
-                            }
-                        }
-
-                        if FrameFormatter::should_skip_frame_with_filter(&frame, filters) {
-                            continue;
-                        }
-
-                        if rendered_index > 0 {
-                            writeln!(out)?;
-                        }
-                        let rendered_frame =
-                            formatter.format_stack_frame_detailed(rendered_index, &frame);
-                        writeln!(out, "{}", rendered_frame.text())?;
-                        if opts.display.locals {
-                            if let Some(frame_locals) = locals_for_frame {
-                                let is_last_frame = rendered_index + 1 == visible_frame_count;
-                                let local_lines = super::dump_locals::format_frame_locals(
-                                    frame_locals,
-                                    is_last_frame,
-                                    locals_no_truncate,
-                                );
-                                if rendered_frame.has_source() && !local_lines.is_empty() {
-                                    writeln!(out)?;
-                                }
-                                for line in local_lines {
-                                    writeln!(out, "{line}")?;
-                                }
-                            }
-                        }
-
-                        rendered_index += 1;
+                for (index, frame) in thread.frames.iter().enumerate() {
+                    if index > 0 {
+                        writeln!(out)?;
                     }
+                    writeln!(out, "{frame}")?;
                 }
             }
 
@@ -1076,36 +1123,6 @@ fn print_results(
                     symbols::WARNING.yellow(),
                     format!("Warning: incomplete stack trace - {reason}").yellow()
                 )?;
-            }
-        }
-    }
-
-    writeln!(out)
-}
-
-#[cfg(feature = "native")]
-fn print_native_only_results(
-    out: &mut impl Write,
-    threads: &[RenderedThread],
-    header: &DumpHeader,
-    primary_thread_id: Option<NativeThreadId>,
-) -> io::Result<()> {
-    print_dump_header(out, header)?;
-
-    let mut threads: Vec<&RenderedThread> = threads.iter().collect();
-    threads.sort_by_key(|t| dump_thread_sort_key(t.status, t.thread_id, primary_thread_id));
-
-    for thread in threads {
-        print_thread_header(out, thread.thread_id, thread.status)?;
-
-        if thread.frames.is_empty() {
-            print_no_frames(out)?;
-        } else {
-            for (idx, frame) in thread.frames.iter().enumerate() {
-                if idx > 0 {
-                    writeln!(out)?;
-                }
-                writeln!(out, "{frame}")?;
             }
         }
     }
@@ -1128,7 +1145,7 @@ fn dump_thread_sort_key(
 fn primary_thread_id_for_pid(target_pid: i32) -> Option<NativeThreadId> {
     u32::try_from(target_pid)
         .ok()
-        .map(|pid| NativeThreadId::new(u64::from(pid)))
+        .and_then(|pid| NativeThreadId::try_from(pid).ok())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1147,6 +1164,13 @@ mod tests {
     use crate::cli::CaptureOptions;
     use chronon::{NativeThreadId, ThreadStatus};
     use chronon_python_engine::runtime::{DetectedPythonVersion, VersionSource};
+
+    fn native_tid(raw: u64) -> NativeThreadId {
+        let Ok(tid) = NativeThreadId::try_from(raw) else {
+            panic!("test native thread id must be nonzero");
+        };
+        tid
+    }
 
     fn dump_opts_from_flags(python: PythonAwareArgs) -> DumpOptions {
         // Route the args through CaptureOptions::for_dump so the
@@ -1169,12 +1193,11 @@ mod tests {
 
     #[test]
     fn runtime_filter_applies_in_native_mode() {
+        let mut capture = CaptureOptions::default();
+        capture.enable_native();
         let opts = DumpOptions {
             display: DumpDisplayOptions::default(),
-            capture: CaptureOptions {
-                native: true,
-                ..Default::default()
-            },
+            capture,
             subprocesses: false,
         };
 
@@ -1198,12 +1221,11 @@ mod tests {
 
     #[test]
     fn runtime_filter_does_not_apply_in_native_only_mode() {
+        let mut capture = CaptureOptions::default();
+        capture.enable_native_only();
         let opts = DumpOptions {
             display: DumpDisplayOptions::default(),
-            capture: CaptureOptions {
-                native_only: true,
-                ..Default::default()
-            },
+            capture,
             subprocesses: false,
         };
 
@@ -1212,13 +1234,12 @@ mod tests {
 
     #[test]
     fn runtime_filter_is_disabled_when_runtime_frames_are_requested() {
+        let mut capture = CaptureOptions::default();
+        capture.enable_native();
+        capture.unwinder_mut().native.hide_python_runtime = false;
         let opts = DumpOptions {
             display: DumpDisplayOptions::default(),
-            capture: CaptureOptions {
-                native: true,
-                show_python_runtime: true,
-                ..Default::default()
-            },
+            capture,
             subprocesses: false,
         };
 
@@ -1232,8 +1253,8 @@ mod tests {
         let default = dump_opts_from_flags(PythonAwareArgs::default());
 
         assert!(display_filters(&default).importlib);
-        assert!(default.capture.track_imports);
-        assert!(default.capture.hide_importlib);
+        assert!(default.capture.track_imports());
+        assert!(default.capture.hide_importlib());
     }
 
     #[test]
@@ -1247,38 +1268,38 @@ mod tests {
         });
 
         assert!(!display_filters(&raw).importlib);
-        assert!(!raw.capture.track_imports);
-        assert!(!raw.capture.hide_importlib);
+        assert!(!raw.capture.track_imports());
+        assert!(!raw.capture.hide_importlib());
     }
 
     #[test]
     fn dump_thread_sort_prefers_primary_thread_with_equal_activity() {
         let mut threads = [
-            (NativeThreadId::new(54235), ThreadStatus::empty()),
-            (NativeThreadId::new(49898), ThreadStatus::empty()),
-            (NativeThreadId::new(34304), ThreadStatus::empty()),
-            (NativeThreadId::new(32468), ThreadStatus::empty()),
+            (native_tid(54235), ThreadStatus::empty()),
+            (native_tid(49898), ThreadStatus::empty()),
+            (native_tid(34304), ThreadStatus::empty()),
+            (native_tid(32468), ThreadStatus::empty()),
         ];
 
         threads.sort_by_key(|(thread_id, status)| {
-            dump_thread_sort_key(*status, *thread_id, Some(NativeThreadId::new(32468)))
+            dump_thread_sort_key(*status, *thread_id, Some(native_tid(32468)))
         });
 
-        assert_eq!(threads[0].0, NativeThreadId::new(32468));
+        assert_eq!(threads[0].0, native_tid(32468));
     }
 
     #[test]
     fn dump_thread_sort_keeps_activity_above_idle_primary_thread() {
         let mut threads = [
-            (NativeThreadId::new(32468), ThreadStatus::empty()),
-            (NativeThreadId::new(34304), ThreadStatus::ON_CPU),
+            (native_tid(32468), ThreadStatus::empty()),
+            (native_tid(34304), ThreadStatus::ON_CPU),
         ];
 
         threads.sort_by_key(|(thread_id, status)| {
-            dump_thread_sort_key(*status, *thread_id, Some(NativeThreadId::new(32468)))
+            dump_thread_sort_key(*status, *thread_id, Some(native_tid(32468)))
         });
 
-        assert_eq!(threads[0].0, NativeThreadId::new(34304));
+        assert_eq!(threads[0].0, native_tid(34304));
     }
 
     #[test]

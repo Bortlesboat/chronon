@@ -6,7 +6,8 @@
 
 use std::process::Child;
 
-use chronon_process::state::process_exists;
+use chronon_process::state::{process_liveness, ProcessLiveness};
+use chronon_process::Pid;
 use chronon_suspend::spawn_tracing::{SpawnTraceEvent, SpawnTraceSession};
 use chronon_suspend::ProcessExit;
 
@@ -50,9 +51,7 @@ impl StartupEventSource for UntracedStartupAdapter<'_> {
                 ProcessExit::from_exit_status(status),
             ))),
             Ok(None) => Ok(StartupEvent::Idle),
-            Err(err) => Err(StartupError::message(format!(
-                "Failed checking child status during startup: {err}"
-            ))),
+            Err(source) => Err(StartupError::ChildStatus { source }),
         }
     }
 
@@ -71,12 +70,15 @@ impl StartupEventSource for AttachedPidStartupAdapter {
     }
 
     fn poll_event(&mut self) -> StartupResult<StartupEvent> {
-        if process_exists(self.pid) {
-            Ok(StartupEvent::Idle)
-        } else {
-            Ok(StartupEvent::ProcessGone(StartupError::process_gone(
+        match process_liveness(Pid::from_raw(self.pid)) {
+            Ok(ProcessLiveness::Alive) => Ok(StartupEvent::Idle),
+            Ok(ProcessLiveness::Gone) => Ok(StartupEvent::ProcessGone(StartupError::process_gone(
                 ProcessExit::Disappeared,
-            )))
+            ))),
+            Err(source) => Err(StartupError::Operation {
+                step: "checking attached process liveness",
+                source: Box::new(source),
+            }),
         }
     }
 

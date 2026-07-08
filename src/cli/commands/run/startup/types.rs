@@ -4,6 +4,7 @@
 //! create unwinders and decide on fallback behavior. [`StartupTarget`] is
 //! what a successful probe returns.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chronon::error_messages::program_display_name;
@@ -37,19 +38,16 @@ const MIN_INITIAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) type StartupResult<T> = Result<T, StartupError>;
 
 pub(super) enum StartupProbeFailure {
-    Other(String),
-    PermissionDenied(String),
+    Unwinder(Arc<chronon::Error>),
+    RuntimeNotReady,
 }
 
 impl StartupProbeFailure {
-    fn as_str(&self) -> &str {
+    fn message(&self) -> String {
         match self {
-            Self::Other(error) | Self::PermissionDenied(error) => error,
+            Self::Unwinder(error) => error.to_string(),
+            Self::RuntimeNotReady => "detected loaded libpython, but Python unwinder initialization did not succeed before startup timeout".to_string(),
         }
-    }
-
-    fn is_permission_denied(&self) -> bool {
-        matches!(self, Self::PermissionDenied(_))
     }
 }
 
@@ -81,18 +79,12 @@ pub(crate) enum ForkedChildPolicy {
 }
 
 impl ForkedChildPolicy {
-    /// Spawn-mode default: follow forked children unless the spawned target was
-    /// already classified as Python (no wrapper to fork through).
     pub(crate) fn for_launch_kind(launch_kind: ExecutableKind) -> Self {
         if matches!(launch_kind, ExecutableKind::PythonBinary) {
             Self::Ignore
         } else {
             Self::Follow
         }
-    }
-
-    pub(super) fn should_follow(self) -> bool {
-        matches!(self, Self::Follow)
     }
 }
 
@@ -154,11 +146,13 @@ impl<'a> StartupProbeContext<'a> {
         AnyUnwinder::create(pid, self.unwinder_config)
     }
 
-    fn effective_executable_kind(self, pid: i32) -> ExecutableKind {
-        match classify_process_executable(pid) {
+    fn effective_executable_kind(self, pid: i32) -> StartupResult<ExecutableKind> {
+        let kind = classify_process_executable(pid)
+            .map_err(|source| StartupError::Classification { pid, source })?;
+        Ok(match kind {
             ExecutableKind::Unknown if self.direct_binary_launch => self.launch_kind,
             kind => kind,
-        }
+        })
     }
 
     pub(super) fn recover_initial_attach_timeout(
@@ -169,8 +163,9 @@ impl<'a> StartupProbeContext<'a> {
             return None;
         }
         let executable_kind = match classify_process_executable(pid) {
-            ExecutableKind::Unknown => self.launch_kind,
-            kind => kind,
+            Err(source) => return Some(Err(StartupError::Classification { pid, source })),
+            Ok(ExecutableKind::Unknown) => self.launch_kind,
+            Ok(kind) => kind,
         };
         matches!(executable_kind, ExecutableKind::NativeBinary)
             .then(|| self.fallback_with_kind(pid, executable_kind, None))
@@ -188,7 +183,7 @@ impl<'a> StartupProbeContext<'a> {
         pid: i32,
         last_python_err: Option<StartupProbeFailure>,
     ) -> StartupResult<AnyUnwinder> {
-        let executable_kind = self.effective_executable_kind(pid);
+        let executable_kind = self.effective_executable_kind(pid)?;
         self.fallback_with_kind(pid, executable_kind, last_python_err)
     }
 
@@ -198,21 +193,23 @@ impl<'a> StartupProbeContext<'a> {
         executable_kind: ExecutableKind,
         last_python_err: Option<StartupProbeFailure>,
     ) -> StartupResult<AnyUnwinder> {
-        if let Some(err) = last_python_err
-            .as_ref()
-            .filter(|err| err.is_permission_denied())
+        if let Some(err) = last_python_err.as_ref().filter(|err| {
+            matches!(err, StartupProbeFailure::Unwinder(error) if error.is_permission_denied())
+        })
         {
+            let detail = err.message();
             return Err(StartupError::permission_denied(
                 "Chronon did not have permission to inspect the target process.",
-                err.as_str(),
+                detail,
             ));
         }
-        let last_python_err = last_python_err.as_ref().map(StartupProbeFailure::as_str);
+        let last_python_err = last_python_err.as_ref().map(StartupProbeFailure::message);
+        let last_python_err = last_python_err.as_deref();
         // Probe once and reuse across all branches. Permission failures seen
         // during startup probing must win over follow-up runtime checks.
         let unsupported = detected_unsupported_python_runtime(pid);
 
-        if self.opts.capture.mode.requires_python() {
+        if self.opts.capture.mode().requires_python() {
             if let Some(message) = unsupported {
                 return Err(StartupError::unsupported_python(message));
             }
@@ -220,18 +217,18 @@ impl<'a> StartupProbeContext<'a> {
                 ExecutableKind::PythonBinary | ExecutableKind::Unknown => {
                     let summary = format!(
                         "The target process never became the Python runtime required by `--mode {}`.",
-                        self.opts.capture.mode.name()
+                        self.opts.capture.mode().name()
                     );
                     let detail = match last_python_err {
                         Some(e) => format!(
                             "Chronon observed `{}`, but startup probing never found a Python runtime suitable for `--mode {}`. {e}",
                             self.executable,
-                            self.opts.capture.mode.name(),
+                            self.opts.capture.mode().name(),
                         ),
                         None => format!(
                             "Chronon observed `{}`, but startup probing never found a Python runtime suitable for `--mode {}`.",
                             self.executable,
-                            self.opts.capture.mode.name()
+                            self.opts.capture.mode().name()
                         ),
                     };
                     StartupError::direct(summary, detail, FIX_RETRY_PYTHON_OR_NATIVE)
@@ -241,18 +238,18 @@ impl<'a> StartupProbeContext<'a> {
                         Some(e) => format!(
                             "`{}` did not expose a Python runtime for `--mode {}`. {e}",
                             self.executable,
-                            self.opts.capture.mode.name(),
+                            self.opts.capture.mode().name(),
                         ),
                         None => format!(
                             "`{}` is a native executable, not a Python process, so `--mode {}` cannot work.",
                             self.executable,
-                            self.opts.capture.mode.name(),
+                            self.opts.capture.mode().name(),
                         ),
                     };
                     StartupError::direct(
                         format!(
                             "The target process is not a Python process, so `--mode {}` cannot work.",
-                            self.opts.capture.mode.name()
+                            self.opts.capture.mode().name()
                         ),
                         detail,
                         FIX_USE_NATIVE_MODE,
@@ -260,7 +257,7 @@ impl<'a> StartupProbeContext<'a> {
                 }
             });
         }
-        if !self.opts.capture.native {
+        if !self.opts.capture.native() {
             if let Some(message) = unsupported {
                 return Err(StartupError::unsupported_python(message));
             }

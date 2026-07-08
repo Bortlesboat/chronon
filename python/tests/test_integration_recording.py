@@ -256,13 +256,23 @@ class TestProfileRecording:
                 )
 
                 profile = read_profile(str(output_path))
-                stacks = profile._heatmap_data(str(script)).collapsed_stacks
+                payload = profile._heatmap_data(str(script))
+                stacks = payload.collapsed_stacks
 
                 # THEN
 
                 assert output_path.exists()
                 assert len(stacks) > 0
                 assert sum(row.count for row in stacks) == profile.sample_count
+                matching_stack = next(
+                    row.stack
+                    for row in stacks
+                    if all(name in row.stack for name in ("outer", "middle", "leaf"))
+                )
+                names = [frame.split(" (", 1)[0] for frame in matching_stack.split(";")]
+                assert names.index("outer") < names.index("middle") < names.index("leaf")
+                assert payload.self_line_times.get(9, 0) > 0
+                assert 15 not in payload.self_line_times
 
                 for row in stacks:
                     stack_str = row.stack
@@ -451,6 +461,39 @@ class TestNativeStack:
                             assert type(frame.line) is int
                             assert frame.line > 0
 
+            finally:
+                client.close()
+
+    def test_profile_process_preserves_native_frame_kind(
+        self, server_socket: ServerSocketFixture, tmp_path: Path
+    ) -> None:
+        require_native_attach_permissions()
+        sock, port = server_socket
+        fixture = build_rust_hybrid_fixture(tmp_path, port, scenario="single_thread")
+        output_path = tmp_path / "native_profile.bin"
+
+        with managed_subprocess([sys.executable, str(fixture.script)]) as proc:
+            client, _ = sock.accept()
+            try:
+                _wait_for_signal(client, b"ready")
+                profile_process_blocking(
+                    proc.pid,
+                    str(output_path),
+                    duration_secs=0.5,
+                    sample_interval_us=10000,
+                    native=True,
+                )
+                profile = read_profile(str(output_path))
+                frames = [frame for sample in profile for frame in sample]
+
+                assert any(
+                    frame.function == "rust_leaf" and frame.is_native
+                    for frame in frames
+                )
+                assert any(
+                    frame.function == "py_callback" and not frame.is_native
+                    for frame in frames
+                )
             finally:
                 client.close()
 

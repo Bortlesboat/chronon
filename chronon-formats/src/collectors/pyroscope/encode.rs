@@ -366,11 +366,11 @@ fn arc_from_rc(value: &Rc<str>) -> Arc<str> {
     Arc::from(value.as_ref())
 }
 
-fn arc_display_path(value: &Rc<str>, basename: u16, full: bool) -> Arc<str> {
+fn arc_display_path(value: &Rc<str>, basename: usize, full: bool) -> Arc<str> {
     if full {
         Arc::from(value.as_ref())
     } else {
-        Arc::from(&value[usize::from(basename)..])
+        Arc::from(&value[basename..])
     }
 }
 

@@ -313,7 +313,6 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber",
- "zstd",
 ]
 
 [[package]]
@@ -334,6 +333,9 @@ dependencies = [
  "prost",
  "reqwest",
  "rustc-hash",
+ "serde_json",
+ "tempfile",
+ "thiserror",
  "tracing",
  "uuid",
  "zstd",
@@ -358,6 +360,7 @@ dependencies = [
  "object 0.37.3",
  "rustc-hash",
  "scroll",
+ "thiserror",
  "tokio",
  "tracing",
  "uuid",
@@ -376,7 +379,10 @@ dependencies = [
  "memchr",
  "memmap2",
  "nix 0.29.0",
+ "scroll",
  "smallvec",
+ "tempfile",
+ "thiserror",
  "tracing",
  "tracing-error",
 ]
@@ -388,6 +394,7 @@ dependencies = [
  "chronon",
  "chronon-formats",
  "pyo3",
+ "thiserror",
 ]
 
 [[package]]
@@ -403,6 +410,8 @@ dependencies = [
  "memmap2",
  "object 0.37.3",
  "regex",
+ "rustc-hash",
+ "thiserror",
  "tracing",
 ]
 
@@ -414,6 +423,7 @@ dependencies = [
  "libc",
  "mach2",
  "nix 0.29.0",
+ "thiserror",
  "tracing",
 ]
 
@@ -432,6 +442,7 @@ dependencies = [
  "mach2",
  "memchr",
  "rustc-hash",
+ "thiserror",
  "tracing",
 ]
 
@@ -806,14 +817,14 @@ dependencies = [
 
 [[package]]
 name = "framehop"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78a7d65f75e837647bf8b1594ad3b559a929ee9a58d956d9f46999749957b6b9"
+checksum = "6f54fe4785e899d4d6f43793b151c63c5647240fc630b005509d2614a939f693"
 dependencies = [
  "arrayvec",
  "cfg-if",
  "fallible-iterator",
- "gimli 0.32.3",
+ "gimli 0.33.0",
  "macho-unwind-info",
  "pe-unwind-info",
 ]
@@ -1284,15 +1295,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf64c2edc8226891a71f127587a2861b132d2b942310843814d5001d99a1d307"
 dependencies = [
  "smallvec",
-]
-
-[[package]]
-name = "inventory"
-version = "0.3.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8062b737e5389949f477d4760a2ebbff0c366f97798f2419b8d8f366363d3342"
-dependencies = [
- "rustversion",
 ]
 
 [[package]]
@@ -1917,7 +1919,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab53c047fcd1a1d2a8820fe84f05d6be69e9526be40cb03b73f86b6b03e6d87d"
 dependencies = [
  "indoc",
- "inventory",
  "libc",
  "memoffset",
  "once_cell",

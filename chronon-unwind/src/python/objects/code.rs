@@ -12,22 +12,23 @@ use chronon_process::debug_log;
 use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
 pub use chronon_python_engine::objects::code::parse_linetable;
 use chronon_python_engine::objects::reading::{read_py_bytes_raw, read_py_str_raw};
-use chronon_python_engine::objects::remote::RemoteCodeObject;
+use chronon_python_engine::objects::remote::{RemoteCodeObject, TlbcArrayError};
 use chronon_python_engine::{CodeObjectAddr, FrameInfo, LocationInfo, TLBCIndex};
 
 /// Specific error types for TLBC operations.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum TlbcError {
-    /// `co_tlbc` field or array pointer is NULL
-    NullPointer,
-    /// TLBC array size is invalid (<=0 or too large)
-    InvalidSize,
-    /// Failed to read code object
-    CodeObjectRead,
-    /// Failed to read memory
-    MemoryRead,
-    /// Failed to parse data
-    ParseError,
+    #[error("failed to read code object")]
+    CodeObjectRead(#[source] Error),
+    #[error(transparent)]
+    Array(#[from] TlbcArrayError),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("code object at 0x{address:x} contains an interior NUL in {field}")]
+struct TornCodeObject {
+    address: usize,
+    field: &'static str,
 }
 
 /// Get the TLBC bytecode address for a given code object and `tlbc_index`.
@@ -42,43 +43,45 @@ fn get_tlbc_bytecode_addr<
     code_addr: CodeObjectAddr,
     tlbc_index: TLBCIndex,
 ) -> Option<RemoteAddress> {
-    debug_assert!(unwinder.runtime.is_free_threaded());
+    debug_assert!(unwinder.core.runtime.is_free_threaded());
     debug_assert!(tlbc_index.is_thread_local());
 
-    let current_generation = unwinder.tlbc_generation;
+    let current_generation = unwinder.tlbc_generation();
     let tlbc_idx_usize = tlbc_index.as_usize();
 
     if let Some(cache) = unwinder.tlbc_cache_mut() {
         if let Some(entry) = cache.get(code_addr, current_generation) {
-            return entry.get(tlbc_idx_usize);
+            return entry.get(tlbc_index);
         }
     }
 
-    let (tlbc_array, tlbc_size) = match read_tlbc_array(unwinder, code_addr) {
+    let tlbc_array = match read_tlbc_array(unwinder, code_addr) {
         Ok(result) => result,
         Err(e) => {
             debug_log!("TLBC lookup failed", "TLBC lookup failed: {:?}", e);
-            if unwinder.debug_config.collect_stats {
-                unwinder.stats.tlbc_lookup_failures += 1;
+            if unwinder.core.debug_config.collect_stats {
+                unwinder.core.stats.tlbc_lookup_failures += 1;
             }
             let code_addr_raw = code_addr.as_usize();
             match e {
-                TlbcError::NullPointer => {
-                    unwinder.stats.error_stats.record_with_log(
+                TlbcError::Array(TlbcArrayError::Unavailable) => {
+                    unwinder.core.stats.error_stats.record_with_log(
                         SampleErrorKind::CodeObjectTlbcNull,
                         || format!("TLBC array pointer is NULL for code object 0x{code_addr_raw:x} (tlbc_idx={tlbc_idx_usize})"),
                     );
                 }
-                TlbcError::InvalidSize => {
+                TlbcError::Array(TlbcArrayError::InvalidSize) => {
                     unwinder
+                        .core
                         .stats
                         .error_stats
                         .record_with_log(SampleErrorKind::CodeObjectTlbcInvalidSize, || {
                             format!("TLBC array size invalid for code object 0x{code_addr_raw:x}")
                         });
                 }
-                TlbcError::CodeObjectRead | TlbcError::MemoryRead | TlbcError::ParseError => {
+                TlbcError::CodeObjectRead(_) | TlbcError::Array(TlbcArrayError::Read(_)) => {
                     unwinder
+                        .core
                         .stats
                         .error_stats
                         .record_with_log(SampleErrorKind::CodeObjectReadFailure, || {
@@ -100,7 +103,6 @@ fn get_tlbc_bytecode_addr<
             code_addr,
             crate::cache::TLBCCacheEntry {
                 tlbc_array,
-                tlbc_array_size: tlbc_size,
                 generation: current_generation,
             },
         );
@@ -110,69 +112,20 @@ fn get_tlbc_bytecode_addr<
 }
 
 /// Read the TLBC array for a code object from remote memory.
-/// Returns (array of bytecode addresses, array size).
 fn read_tlbc_array<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &RemoteUnwinder<P, C, S, N>,
     code_addr: CodeObjectAddr,
-) -> std::result::Result<(Vec<RemoteAddress>, usize), TlbcError> {
-    let code_object = RemoteCodeObject::read(&unwinder.handle, code_addr, &unwinder.debug_offsets)
-        .map_err(|_| TlbcError::CodeObjectRead)?;
+) -> std::result::Result<Vec<RemoteAddress>, TlbcError> {
+    let code_object = RemoteCodeObject::read(
+        &unwinder.core.handle,
+        code_addr,
+        &unwinder.core.debug_offsets,
+    )
+    .map_err(TlbcError::CodeObjectRead)?;
 
-    let tlbc_field_addr = code_object.addr_co_tlbc();
-    if tlbc_field_addr.is_null() {
-        return Err(TlbcError::NullPointer);
-    }
-
-    let tlbc_array_ptr = unwinder
-        .handle
-        .read_ptr(tlbc_field_addr)
-        .map_err(|_| TlbcError::MemoryRead)?;
-
-    if tlbc_array_ptr.is_null() {
-        return Err(TlbcError::NullPointer);
-    }
-
-    let size_bytes = unwinder
-        .handle
-        .read_memory(tlbc_array_ptr, std::mem::size_of::<isize>())
-        .map_err(|_| TlbcError::MemoryRead)?;
-
-    let tlbc_size: isize = isize::from_ne_bytes(
-        size_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| TlbcError::ParseError)?,
-    );
-    // tlbc_size <= 0 is checked first, short-circuiting the as usize
-    if tlbc_size <= 0 || tlbc_size as usize > crate::cache::MAX_TLBC_SIZE {
-        return Err(TlbcError::InvalidSize);
-    }
-    let tlbc_size = tlbc_size as usize;
-
-    let ptr_size = std::mem::size_of::<usize>();
-    let total_size = std::mem::size_of::<isize>() + tlbc_size * ptr_size;
-
-    let tlbc_data = unwinder
-        .handle
-        .read_memory(tlbc_array_ptr, total_size)
-        .map_err(|_| TlbcError::MemoryRead)?;
-
-    let entries_start = std::mem::size_of::<isize>();
-    let tlbc_array: Vec<RemoteAddress> = (0..tlbc_size)
-        .map(|i| {
-            let offset = entries_start + i * ptr_size;
-            if offset + ptr_size <= tlbc_data.len() {
-                tlbc_data[offset..offset + ptr_size]
-                    .try_into()
-                    .map(|bytes| RemoteAddress::new(usize::from_ne_bytes(bytes)))
-                    .unwrap_or(RemoteAddress::NULL)
-            } else {
-                RemoteAddress::NULL
-            }
-        })
-        .collect();
-
-    Ok((tlbc_array, tlbc_size))
+    code_object
+        .read_tlbc_array(&unwinder.core.handle, crate::cache::MAX_TLBC_SIZE)
+        .map_err(TlbcError::from)
 }
 
 /// Return the name of the first field containing an interior NUL byte, if any.
@@ -197,26 +150,29 @@ fn get_or_read_code_metadata<
     N: NativeState,
 >(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
-    cache_key: usize,
+    cache_key: CodeObjectAddr,
     real_address: CodeObjectAddr,
 ) -> Result<CachedCodeMetadata> {
     if let Some(cached) = unwinder.code_object_cache_mut().get(cache_key).cloned() {
         return Ok(cached);
     }
 
-    let code_object =
-        RemoteCodeObject::read(&unwinder.handle, real_address, &unwinder.debug_offsets)
-            .with_context(|| {
-                format!(
-                    "failed to read code object at 0x{:x}",
-                    real_address.as_usize()
-                )
-            })?;
+    let code_object = RemoteCodeObject::read(
+        &unwinder.core.handle,
+        real_address,
+        &unwinder.core.debug_offsets,
+    )
+    .with_context(|| {
+        format!(
+            "failed to read code object at 0x{:x}",
+            real_address.as_usize()
+        )
+    })?;
 
-    let qualname_addr = code_object.qualname();
+    let qualname_addr = code_object.qualname()?;
     let func = read_py_str_raw(
-        &unwinder.handle,
-        &unwinder.debug_offsets,
+        &unwinder.core.handle,
+        &unwinder.core.debug_offsets,
         qualname_addr,
         1024,
     )
@@ -227,10 +183,10 @@ fn get_or_read_code_metadata<
         )
     })?;
 
-    let filename_addr = code_object.filename();
+    let filename_addr = code_object.filename()?;
     let file = read_py_str_raw(
-        &unwinder.handle,
-        &unwinder.debug_offsets,
+        &unwinder.core.handle,
+        &unwinder.core.debug_offsets,
         filename_addr,
         1024,
     )
@@ -241,10 +197,10 @@ fn get_or_read_code_metadata<
         )
     })?;
 
-    let linetable_addr = code_object.linetable();
+    let linetable_addr = code_object.linetable()?;
     let linetable = read_py_bytes_raw(
-        &unwinder.handle,
-        &unwinder.debug_offsets,
+        &unwinder.core.handle,
+        &unwinder.core.debug_offsets,
         linetable_addr,
         4096,
     )
@@ -261,15 +217,18 @@ fn get_or_read_code_metadata<
     // treat one as proof the read was torn and reject the whole sample rather than
     // letting the garbage frame into the profile.
     if let Some(field) = nul_tainted_field(&func, &file) {
-        return Err(Error::RuntimeError(format!(
-            "code object at 0x{:x} has NUL byte in {field}; rejecting torn read",
-            real_address.as_usize()
-        )));
+        return Err(Error::InvalidPythonStructure {
+            structure: "code object",
+            source: Box::new(TornCodeObject {
+                address: real_address.as_usize(),
+                field,
+            }),
+        });
     }
 
-    let first_lineno = code_object.firstlineno();
-    let addr_code_adaptive = code_object.addr_code_adaptive();
-    let basename_start = memchr::memrchr(b'/', file.as_bytes()).map_or(0, |i| (i + 1) as u16);
+    let first_lineno = code_object.firstlineno()?;
+    let addr_code_adaptive = code_object.addr_code_adaptive()?;
+    let basename_start = chronon_process::basename_start(&file);
 
     let new_meta = CachedCodeMetadata {
         func_name: func.into(),
@@ -302,8 +261,8 @@ fn calculate_bytecode_offset<
     instruction_pointer: RemoteAddress,
     tlbc_index: TLBCIndex,
     addr_code_adaptive: RemoteAddress,
-) -> isize {
-    if unwinder.runtime.is_free_threaded() && tlbc_index.is_thread_local() {
+) -> Result<isize> {
+    if unwinder.core.runtime.is_free_threaded() && tlbc_index.is_thread_local() {
         let code_obj_addr = CodeObjectAddr::from_remote(real_address.as_remote());
         let tlbc_bytecode_addr = get_tlbc_bytecode_addr(unwinder, code_obj_addr, tlbc_index);
 
@@ -314,17 +273,18 @@ fn calculate_bytecode_offset<
                 bytecode_addr,
                 tlbc_index
             );
-            (instruction_pointer - bytecode_addr).as_instruction_offset()
+            isize::try_from((instruction_pointer - bytecode_addr).as_instruction_offset())
         } else {
             debug_log!(
                 "TLBC fallback to main bytecode",
                 "calculate_bytecode_offset: TLBC lookup failed, falling back to main bytecode"
             );
-            (instruction_pointer - addr_code_adaptive).as_instruction_offset()
+            isize::try_from((instruction_pointer - addr_code_adaptive).as_instruction_offset())
         }
     } else {
-        (instruction_pointer - addr_code_adaptive).as_instruction_offset()
+        isize::try_from((instruction_pointer - addr_code_adaptive).as_instruction_offset())
     }
+    .map_err(|_| Error::InvalidData("bytecode instruction offset exceeds isize".to_string()))
 }
 
 /// Parse a code object from remote memory and extract frame information.
@@ -347,19 +307,19 @@ pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
     );
 
     // In free-threaded builds, code object addresses have low bit set as immortal flag
-    let real_address = unwinder.runtime.normalize_code_addr(address);
+    let real_address = unwinder.core.runtime.normalize_code_addr(address);
 
-    let meta =
-        get_or_read_code_metadata(unwinder, address.as_usize(), real_address).inspect_err(|e| {
-            let raw = address.as_usize();
-            let real = real_address;
-            unwinder
-                .stats
-                .error_stats
-                .record_with_log(SampleErrorKind::CodeObjectReadFailure, || {
-                    format!("code object read failed for 0x{raw:x} (normalized 0x{real:x}): {e}")
-                });
-        })?;
+    let meta = get_or_read_code_metadata(unwinder, address, real_address).inspect_err(|e| {
+        let raw = address.as_usize();
+        let real = real_address;
+        unwinder
+            .core
+            .stats
+            .error_stats
+            .record_with_log(SampleErrorKind::CodeObjectReadFailure, || {
+                format!("code object read failed for 0x{raw:x} (normalized 0x{real:x}): {e}")
+            });
+    })?;
 
     // Calculate bytecode offset for line table lookup (division by 2 converts byte offset
     // to instruction offset since Python 3.11+ uses 16-bit instruction words)
@@ -369,7 +329,7 @@ pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
         instruction_pointer,
         tlbc_index,
         meta.addr_code_adaptive,
-    );
+    )?;
 
     debug_log!(
         "Bytecode offset calculated",
@@ -385,7 +345,7 @@ pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
 
     let location = if let Some(cached_info) = unwinder
         .code_object_cache_mut()
-        .get_location(address.as_usize(), addrq_usize)
+        .get_location(address, addrq_usize)
     {
         *cached_info
     } else {
@@ -408,13 +368,13 @@ pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
 
         unwinder
             .code_object_cache_mut()
-            .insert_location(address.as_usize(), addrq_usize, location);
+            .insert_location(address, addrq_usize, location);
 
         location
     };
 
-    let opcode_obj = if unwinder.python_config.opcodes {
-        match unwinder.handle.read_memory(instruction_pointer, 2) {
+    let opcode_obj = if unwinder.core.python_config.opcodes {
+        match unwinder.core.handle.read_memory(instruction_pointer, 2) {
             Ok(data) => {
                 let instruction_word = u16::from_ne_bytes([data[0], data[1]]);
                 // Opcode is in low byte, high byte contains inline cache/operand data

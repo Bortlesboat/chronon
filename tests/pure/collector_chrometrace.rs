@@ -2,17 +2,16 @@
 
 use chronon::python::stack::ThreadStatus;
 use chronon::types::FrameList;
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon::HybridStack;
 use chronon_formats::collectors::{ChrometraceCollector, Collector};
 
-mod collector_common;
-use collector_common::*;
+use crate::collector_common::*;
 mod chrometrace_collector {
     use super::*;
 
     fn new_chrometrace_collector(output_path: &str) -> ChrometraceCollector {
-        ChrometraceCollector::new(output_path, 1_000_000, 1000)
+        ChrometraceCollector::new(output_path, 1_000_000, std::num::NonZeroU64::new(1000))
             .expect("create chrometrace collector")
     }
 
@@ -503,7 +502,7 @@ mod chrometrace_collector {
         assert_eq!(flow_count, 0, "Single sample should have no flow events");
     }
 
-    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_chrometrace_filter_python_runtime() {
         // GIVEN
@@ -839,7 +838,7 @@ mod chrometrace_collector {
         );
     }
 
-    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_chrometrace_native_metadata_includes_source_column_module_and_offset() {
         let (_temp, output_path) = temp_output_path();

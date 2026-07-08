@@ -1,12 +1,11 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon::ThreadInfo;
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
-use chronon::{InterpreterResult, StackFrame};
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use chronon::{FrameList, FrameRef, HybridFrame, HybridStack, InterpreterResult};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
-#[cfg(feature = "native")]
 use std::sync::OnceLock;
 
 use super::support::*;
@@ -88,19 +87,19 @@ first_func()
 fn get_python_funcs(thread: &ThreadInfo) -> Vec<String> {
     thread
         .stack
-        .frames()
-        .filter(chronon::stack::StackFrameView::is_python)
+        .iter_all()
+        .filter(FrameRef::is_python)
         .map(|f| f.func_name().to_string())
         .collect()
 }
 
 /// Extract Python function names from stack frames
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn get_hybrid_python_funcs(thread: &ThreadInfo) -> Option<Vec<String>> {
     let funcs: Vec<String> = thread
         .stack
-        .frames()
-        .filter(chronon::stack::StackFrameView::is_python)
+        .iter_all()
+        .filter(FrameRef::is_python)
         .map(|f| f.func_name().to_string())
         .collect();
     if funcs.is_empty() {
@@ -111,16 +110,12 @@ fn get_hybrid_python_funcs(thread: &ThreadInfo) -> Option<Vec<String>> {
 }
 
 /// Count native frames in stack
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn count_native_frames(thread: &ThreadInfo) -> usize {
-    thread
-        .stack
-        .frames()
-        .filter(chronon::stack::StackFrameView::is_native)
-        .count()
+    thread.stack.iter_all().filter(FrameRef::is_native).count()
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn hybrid_all_threads_config() -> chronon::UnwinderConfig {
     chronon::UnwinderConfig {
         profiling: chronon::ProfilingConfig {
@@ -136,14 +131,14 @@ fn hybrid_all_threads_config() -> chronon::UnwinderConfig {
     }
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 struct ExpectedHybridFrame {
     function: &'static str,
     is_native: bool,
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const EXPECTED_RUST_HYBRID_STACK: &[ExpectedHybridFrame] = &[
     ExpectedHybridFrame {
         function: "rust_leaf",
@@ -167,7 +162,7 @@ const EXPECTED_RUST_HYBRID_STACK: &[ExpectedHybridFrame] = &[
     },
 ];
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const EXPECTED_RUST_MIXED_THREAD_STACK: &[ExpectedHybridFrame] = &[
     ExpectedHybridFrame {
         function: "rust_leaf",
@@ -187,13 +182,13 @@ const EXPECTED_RUST_MIXED_THREAD_STACK: &[ExpectedHybridFrame] = &[
     },
 ];
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const RUST_HYBRID_SOURCE_SUFFIX: &str = "tests/fixtures/rust_hybrid_ctypes/lib.rs";
 
 /// Line expectation for frame metadata assertions.
 /// Currently only `Range` is used; `Exact(u32)` will be added once
 /// line-number stability permits exact matching.
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum LineExpectation {
     Range(LineRange),
 }
@@ -202,23 +197,26 @@ enum LineExpectation {
 // and python/tests/test_integration_recording.py (for `FrameSnapshot`).
 // Keep in sync when modifying expected frame data or assertion logic.
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn extract_expected_hybrid_subsequence(
-    frames: &[StackFrame],
+    frames: &FrameList,
     expected: &[ExpectedHybridFrame],
-) -> Option<Vec<StackFrame>> {
+) -> Option<FrameList> {
     let mut matched = Vec::with_capacity(expected.len());
     let mut next = 0;
 
-    for frame in frames {
+    for frame in frames.iter_all() {
         let expected_frame = expected.get(next)?;
         if frame.func_name() == expected_frame.function
             && frame.is_native() == expected_frame.is_native
         {
-            matched.push(frame.clone());
+            matched.push(match frame {
+                FrameRef::Python(frame) => HybridFrame::Python(frame.clone()),
+                FrameRef::Native(frame) => HybridFrame::Native(frame.clone()),
+            });
             next += 1;
             if next == expected.len() {
-                return Some(matched);
+                return Some(FrameList::from_hybrid(HybridStack::with_frames(matched)));
             }
         }
     }
@@ -226,34 +224,31 @@ fn extract_expected_hybrid_subsequence(
     None
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn find_rust_hybrid_frames(
     traces: &[InterpreterResult],
     expected: &[ExpectedHybridFrame],
-) -> Option<Vec<StackFrame>> {
+) -> Option<FrameList> {
     traces
         .iter()
         .flat_map(|interp| &interp.threads)
-        .find_map(|thread| {
-            let frames = thread.stack.to_stack_frames();
-            extract_expected_hybrid_subsequence(&frames, expected)
-        })
+        .find_map(|thread| extract_expected_hybrid_subsequence(&thread.stack, expected))
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn find_rust_module_thread(
     traces: &[InterpreterResult],
     script_path: &Path,
     module_line: u32,
-) -> Option<Vec<StackFrame>> {
+) -> Option<FrameList> {
     let expected_path = script_path.to_string_lossy();
     traces
         .iter()
         .flat_map(|interp| &interp.threads)
         .find_map(|thread| {
-            let frames = thread.stack.to_stack_frames();
-            frames
-                .iter()
+            thread
+                .stack
+                .iter_all()
                 .any(|frame| {
                     frame.is_python()
                         && frame.func_name() == "<module>"
@@ -262,71 +257,72 @@ fn find_rust_module_thread(
                                 && py.location.lineno == module_line as i32
                         })
                 })
-                .then_some(frames)
+                .then(|| thread.stack.clone())
         })
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn find_native_thread_with_frame(
     traces: &[InterpreterResult],
     function: &str,
-) -> Option<Vec<StackFrame>> {
+) -> Option<FrameList> {
     traces
         .iter()
         .flat_map(|interp| &interp.threads)
         .find_map(|thread| {
-            let frames = thread.stack.to_stack_frames();
-            let has_anchor = frames
-                .iter()
+            let has_anchor = thread
+                .stack
+                .iter_all()
                 .any(|frame| frame.is_native() && frame.func_name() == function);
-            let has_python = frames.iter().any(StackFrame::is_python);
+            let has_python = thread.stack.iter_all().any(|frame| frame.is_python());
             if has_anchor && !has_python {
-                Some(frames)
+                Some(thread.stack.clone())
             } else {
                 None
             }
         })
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn assert_native_frame_metadata(
-    frame: &StackFrame,
+    frame: &FrameRef<'_>,
     library_file_name: &str,
     line_expectation: LineExpectation,
 ) {
     let native = frame.as_native().expect("native frame");
-    assert_eq!(native.func_name.as_ref(), frame.func_name());
+    let symbol = native.symbol.as_ref().expect("symbolized native frame");
+    assert_eq!(symbol.name.as_ref(), frame.func_name());
     assert!(native.pc > 0, "Expected native PC to be non-zero");
     assert!(
-        !native.should_ignore,
+        !native.is_python_runtime && !symbol.should_ignore,
         "Expected Rust fixture frame {} to be retained",
-        native.func_name,
+        symbol.name,
     );
     assert!(
-        !native.module.is_empty() && !native.module.contains("<unknown>"),
+        !symbol.module.is_empty() && !symbol.module.contains("<unknown>"),
         "Expected native module path, got {}",
-        native.module,
+        symbol.module,
     );
     assert!(
-        native.module.ends_with(library_file_name),
+        symbol.module.ends_with(library_file_name),
         "Expected native module path to end with {library_file_name}, got {}",
-        native.module,
+        symbol.module,
     );
     assert!(
-        native
+        symbol
             .file
             .as_deref()
             .is_some_and(|file| !file.is_empty() && file.ends_with(RUST_HYBRID_SOURCE_SUFFIX)),
         "Expected native frame {} to point at {}, got {:?}",
-        native.func_name,
+        symbol.name,
         RUST_HYBRID_SOURCE_SUFFIX,
-        native.file,
+        symbol.file,
     );
 
-    let line = native.line.unwrap_or_else(|| {
+    let line = symbol.line.unwrap_or_else(|| {
         panic!(
             "Expected native frame {} to have a line number",
-            native.func_name
+            symbol.name
         )
     });
     match line_expectation {
@@ -334,7 +330,7 @@ fn assert_native_frame_metadata(
             assert!(
                 range.contains(line),
                 "Expected native frame {} line {} to be within {}..={}",
-                native.func_name,
+                symbol.name,
                 line,
                 range.start,
                 range.end,
@@ -343,8 +339,13 @@ fn assert_native_frame_metadata(
     }
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
-fn assert_python_frame_metadata(frame: &StackFrame, function: &str, script_path: &Path, line: u32) {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_python_frame_metadata(
+    frame: &FrameRef<'_>,
+    function: &str,
+    script_path: &Path,
+    line: u32,
+) {
     let python = frame.as_python().expect("python frame");
     let expected_path = script_path.to_string_lossy();
     let expected_basename_start = expected_path.rfind('/').map_or(0, |index| index + 1);
@@ -352,22 +353,29 @@ fn assert_python_frame_metadata(frame: &StackFrame, function: &str, script_path:
     assert_eq!(python.func_name.as_ref(), function);
     assert_eq!(python.file_name.as_ref(), expected_path.as_ref());
     assert_eq!(python.location.lineno, line as i32);
-    assert_eq!(python.basename_start as usize, expected_basename_start);
+    assert_eq!(python.basename_start, expected_basename_start);
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
-fn assert_rust_hybrid_anchor_frames(fixture: &PythonRustHybridFixture, frames: &[StackFrame]) {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_rust_hybrid_anchor_frames(fixture: &PythonRustHybridFixture, stack: &FrameList) {
+    let frames: Vec<_> = stack.iter_all().collect();
     let markers = fixture.source_markers();
     assert_eq!(frames.len(), EXPECTED_RUST_HYBRID_STACK.len());
     assert_eq!(
-        frames.iter().map(StackFrame::func_name).collect::<Vec<_>>(),
+        frames
+            .iter()
+            .map(|frame| frame.func_name())
+            .collect::<Vec<_>>(),
         EXPECTED_RUST_HYBRID_STACK
             .iter()
             .map(|frame| frame.function)
             .collect::<Vec<_>>()
     );
     assert_eq!(
-        frames.iter().map(StackFrame::is_native).collect::<Vec<_>>(),
+        frames
+            .iter()
+            .map(|frame| frame.is_native())
+            .collect::<Vec<_>>(),
         EXPECTED_RUST_HYBRID_STACK
             .iter()
             .map(|frame| frame.is_native)
@@ -411,22 +419,26 @@ fn assert_rust_hybrid_anchor_frames(fixture: &PythonRustHybridFixture, frames: &
     );
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
-fn assert_rust_mixed_thread_hybrid_frames(
-    fixture: &PythonRustHybridFixture,
-    frames: &[StackFrame],
-) {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_rust_mixed_thread_hybrid_frames(fixture: &PythonRustHybridFixture, stack: &FrameList) {
+    let frames: Vec<_> = stack.iter_all().collect();
     let markers = fixture.source_markers();
     assert_eq!(frames.len(), EXPECTED_RUST_MIXED_THREAD_STACK.len());
     assert_eq!(
-        frames.iter().map(StackFrame::func_name).collect::<Vec<_>>(),
+        frames
+            .iter()
+            .map(|frame| frame.func_name())
+            .collect::<Vec<_>>(),
         EXPECTED_RUST_MIXED_THREAD_STACK
             .iter()
             .map(|frame| frame.function)
             .collect::<Vec<_>>()
     );
     assert_eq!(
-        frames.iter().map(StackFrame::is_native).collect::<Vec<_>>(),
+        frames
+            .iter()
+            .map(|frame| frame.is_native())
+            .collect::<Vec<_>>(),
         EXPECTED_RUST_MIXED_THREAD_STACK
             .iter()
             .map(|frame| frame.is_native)
@@ -462,8 +474,9 @@ fn assert_rust_mixed_thread_hybrid_frames(
     );
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
-fn assert_rust_mixed_main_thread(fixture: &PythonRustHybridFixture, frames: &[StackFrame]) {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_rust_mixed_main_thread(fixture: &PythonRustHybridFixture, stack: &FrameList) {
+    let frames: Vec<_> = stack.iter_all().collect();
     let module_line = fixture
         .module_line()
         .expect("mixed-thread fixture should have module line");
@@ -485,12 +498,16 @@ fn assert_rust_mixed_main_thread(fixture: &PythonRustHybridFixture, frames: &[St
             )
         }),
         "Main Python thread should not contain Rust hybrid worker anchors: {:?}",
-        frames.iter().map(StackFrame::func_name).collect::<Vec<_>>(),
+        frames
+            .iter()
+            .map(|frame| frame.func_name())
+            .collect::<Vec<_>>(),
     );
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
-fn assert_rust_mixed_native_only_thread(fixture: &PythonRustHybridFixture, frames: &[StackFrame]) {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_rust_mixed_native_only_thread(fixture: &PythonRustHybridFixture, stack: &FrameList) {
+    let frames: Vec<_> = stack.iter_all().collect();
     let native_leaf = frames
         .iter()
         .find(|frame| frame.is_native() && frame.func_name() == "rust_native_leaf")
@@ -504,7 +521,10 @@ fn assert_rust_mixed_native_only_thread(fixture: &PythonRustHybridFixture, frame
     assert!(
         frames.iter().all(|frame| !frame.is_python()),
         "Native-only worker thread should not contain Python frames: {:?}",
-        frames.iter().map(StackFrame::func_name).collect::<Vec<_>>(),
+        frames
+            .iter()
+            .map(|frame| frame.func_name())
+            .collect::<Vec<_>>(),
     );
 }
 
@@ -548,14 +568,14 @@ fn generate_core_file(pid: i32) -> Option<PathBuf> {
     run_gcore(pid).map(|core| core.path)
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 struct GcoreThreadedCoreSupport {
     supported: bool,
     gdb_version: String,
     probe_summary: String,
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn gdb_version_string() -> Option<String> {
     let output = std::process::Command::new("gdb")
         .arg("--version")
@@ -575,7 +595,7 @@ fn gdb_version_string() -> Option<String> {
     )
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn inspect_core_with_gdb(core_path: &Path) -> Option<String> {
     let output = std::process::Command::new("gdb")
         .args([
@@ -601,7 +621,7 @@ fn inspect_core_with_gdb(core_path: &Path) -> Option<String> {
     Some(text)
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn parse_gdb_thread_backtraces(gdb_output: &str) -> Vec<Vec<&str>> {
     let mut threads = Vec::new();
     let mut current = Vec::new();
@@ -625,14 +645,14 @@ fn parse_gdb_thread_backtraces(gdb_output: &str) -> Vec<Vec<&str>> {
     threads
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn thread_contains_any(lines: &[&str], markers: &[&str]) -> bool {
     lines
         .iter()
         .any(|line| markers.iter().any(|marker| line.contains(marker)))
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn thread_has_ordered_markers(lines: &[&str], groups: &[&[&str]]) -> bool {
     let mut start = 0;
     for group in groups {
@@ -647,7 +667,7 @@ fn thread_has_ordered_markers(lines: &[&str], groups: &[&[&str]]) -> bool {
     true
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn gdb_thread_has_hybrid_worker_stack(lines: &[&str]) -> bool {
     thread_has_ordered_markers(
         lines,
@@ -663,14 +683,14 @@ fn gdb_thread_has_hybrid_worker_stack(lines: &[&str]) -> bool {
     )
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn gdb_output_has_hybrid_worker_stack(gdb_output: &str) -> bool {
     parse_gdb_thread_backtraces(gdb_output)
         .iter()
         .any(|thread| gdb_thread_has_hybrid_worker_stack(thread))
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn gdb_thread_has_native_only_worker_stack(lines: &[&str]) -> bool {
     thread_has_ordered_markers(
         lines,
@@ -696,14 +716,14 @@ fn gdb_thread_has_native_only_worker_stack(lines: &[&str]) -> bool {
     )
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn gdb_output_has_native_only_worker_stack(gdb_output: &str) -> bool {
     parse_gdb_thread_backtraces(gdb_output)
         .iter()
         .any(|thread| gdb_thread_has_native_only_worker_stack(thread))
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn probe_gcore_threaded_core_support() -> Option<GcoreThreadedCoreSupport> {
     let gdb_version = gdb_version_string()?;
 
@@ -783,7 +803,7 @@ fn probe_gcore_threaded_core_support() -> Option<GcoreThreadedCoreSupport> {
 /// Returns `None` if gcore/gdb is not installed.
 /// Returns `Some(support)` where `support.supported` indicates whether the
 /// installed gcore can produce valid threaded core dumps.
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn gcore_supports_threaded_cores() -> Option<&'static GcoreThreadedCoreSupport> {
     static SUPPORT: OnceLock<Option<GcoreThreadedCoreSupport>> = OnceLock::new();
     SUPPORT
@@ -793,7 +813,7 @@ fn gcore_supports_threaded_cores() -> Option<&'static GcoreThreadedCoreSupport> 
 
 /// Test native unwinding with a simple 4-deep call stack using functools.partial.
 #[test]
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn test_native_unwinding_single_thread() {
     // GIVEN
     let (listener, port) = create_server_socket_ephemeral();
@@ -846,7 +866,7 @@ fn test_native_unwinding_single_thread() {
 
 /// Test native unwinding with 3 threads (main + 2 workers).
 #[test]
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn test_native_unwinding_multiple_threads() {
     // GIVEN
     let (listener, port) = create_server_socket_ephemeral();
@@ -901,7 +921,7 @@ fn test_native_unwinding_multiple_threads() {
 
 /// Test native unwinding through a real Python -> Rust -> Python -> Rust hybrid stack.
 #[test]
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn test_native_unwinding_python_rust_interleaving() {
     // GIVEN
     let (listener, port) = create_server_socket_ephemeral();
@@ -929,7 +949,7 @@ fn test_native_unwinding_python_rust_interleaving() {
 
 /// Test native unwinding through mixed Rust-spawned hybrid and native-only worker threads.
 #[test]
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn test_native_unwinding_python_rust_mixed_threads() {
     // GIVEN
     let (listener, port) = create_server_socket_ephemeral();
@@ -1014,7 +1034,7 @@ fn test_core_file_analysis() {
 /// Verifies that `from_core_file_with_native` + `into_native` produces hybrid stacks
 /// containing both Python frames and native C frames from the interpreter.
 #[test]
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn test_core_file_native_unwinding() {
     use chronon::{CoreFileUnwinder, LibDiscoveryMethod};
 
@@ -1068,7 +1088,7 @@ fn test_core_file_native_unwinding() {
 
 /// Test core-file hybrid unwinding through a real Python -> Rust -> Python -> Rust stack.
 #[test]
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn test_core_file_native_unwinding_python_rust_interleaving() {
     use chronon::{CoreFileUnwinder, LibDiscoveryMethod};
 
@@ -1108,7 +1128,7 @@ fn test_core_file_native_unwinding_python_rust_interleaving() {
 /// demonstrably corrupts threaded cores, we skip this contract test rather than
 /// report a false Chronon failure.
 #[test]
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn test_core_file_native_unwinding_python_rust_mixed_threads() {
     use chronon::{CoreFileUnwinder, LibDiscoveryMethod};
 
@@ -1141,7 +1161,9 @@ fn test_core_file_native_unwinding_python_rust_mixed_threads() {
 
     let mut unwinder =
         CoreFileUnwinder::from_core_file_with_native(&core_path, LibDiscoveryMethod::Auto).unwrap();
-    unwinder.apply_config(hybrid_all_threads_config());
+    if let Err(error) = unwinder.apply_config(hybrid_all_threads_config()) {
+        panic!("failed to apply hybrid config: {error}");
+    }
     let unwinder = unwinder.into_native().unwrap();
     let mut unwinder = unwinder.init(chronon::ThreadSelection::AllThreads).unwrap();
 
@@ -1172,7 +1194,7 @@ fn test_core_file_native_unwinding_python_rust_mixed_threads() {
 ///
 /// Ground truth is the live mapping, not `sysconfig`. Some interpreters set
 /// `Py_ENABLE_SHARED=1` yet do not actually have libpython mapped at runtime.
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn discover_python_runtime_file() -> Option<&'static Path> {
     static RUNTIME_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
     RUNTIME_FILE
@@ -1221,7 +1243,7 @@ print(os.path.realpath(mapped))
 /// mapped but the on-disk file gone. This is the same state chronon must
 /// handle for mid-deploy services, dlopen'd temp libraries, and post-mortem
 /// forensics.
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 struct DeletedRuntimePythonFixture {
     child: std::process::Child,
     pid: i32,
@@ -1229,7 +1251,7 @@ struct DeletedRuntimePythonFixture {
     to_unlink: PathBuf,
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 impl DeletedRuntimePythonFixture {
     fn spawn(port: u16) -> Option<Self> {
         use std::os::unix::fs::PermissionsExt;
@@ -1380,7 +1402,7 @@ first_func()
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 impl Drop for DeletedRuntimePythonFixture {
     fn drop(&mut self) {
         let panicking = std::thread::panicking();
@@ -1401,7 +1423,7 @@ impl Drop for DeletedRuntimePythonFixture {
 /// locate `_PyRuntime`. All three fire when the file backing the Python
 /// runtime is unlinked while still mapped.
 #[test]
-#[cfg(all(target_os = "linux", feature = "native"))]
+#[cfg(target_os = "linux")]
 fn test_native_unwinding_deleted_python_runtime() {
     // GIVEN: python running with its own runtime file deleted from disk.
     let (listener, port) = create_server_socket_ephemeral();
@@ -1456,8 +1478,8 @@ fn test_native_unwinding_deleted_python_runtime() {
                 let native_count = count_native_frames(thread);
                 let native_funcs: Vec<String> = thread
                     .stack
-                    .frames()
-                    .filter(chronon::stack::StackFrameView::is_native)
+                    .iter_all()
+                    .filter(FrameRef::is_native)
                     .map(|f| f.func_name().to_string())
                     .collect();
                 return Some((funcs, native_count, native_funcs));
@@ -1610,7 +1632,6 @@ time.sleep(1000)
 }
 
 /// Module patterns to check for
-#[cfg(feature = "native")]
 const EXPECTED_MODULES: &[(&str, &[&str])] = &[
     ("core", &["python", "libc"]),
     ("json", &["_json"]),
@@ -1622,7 +1643,6 @@ const EXPECTED_MODULES: &[(&str, &[&str])] = &[
 /// depending on how the target CPython was built. Builtins have no mapped
 /// shared object, so native module discovery should not be expected to list
 /// them.
-#[cfg(feature = "native")]
 fn json_backend_is_builtin() -> bool {
     static JSON_IS_BUILTIN: OnceLock<bool> = OnceLock::new();
     *JSON_IS_BUILTIN.get_or_init(|| {
@@ -1638,7 +1658,6 @@ fn json_backend_is_builtin() -> bool {
 }
 
 /// Assert all expected modules are present
-#[cfg(feature = "native")]
 fn assert_modules_present(modules: &[String], expected: &[&str]) {
     for name in expected {
         if *name == "json" && json_backend_is_builtin() {
@@ -1660,7 +1679,6 @@ fn assert_modules_present(modules: &[String], expected: &[&str]) {
 }
 
 /// Run a module discovery test with the given script and expected modules
-#[cfg(feature = "native")]
 fn run_module_discovery_test(script: &str, expected: &[&str], test_name: &str) {
     let (listener, port) = create_server_socket_ephemeral();
     let script = script.replace("{port}", &port.to_string());
@@ -1675,12 +1693,12 @@ fn run_module_discovery_test(script: &str, expected: &[&str], test_name: &str) {
     .unwrap();
     let mut unwinder = unwinder.init(chronon::ThreadSelection::AllThreads).unwrap();
 
-    let modules_before = unwinder.loaded_module_names_opt().unwrap_or_default();
+    let modules_before = unwinder.loaded_module_names();
     eprintln!("{test_name} modules BEFORE: {modules_before:?}");
 
     let _traces = unwinder.get_stack_trace().expect("get_stack_trace");
 
-    let modules_after = unwinder.loaded_module_names_opt().unwrap_or_default();
+    let modules_after = unwinder.loaded_module_names();
     eprintln!("{test_name} modules AFTER: {modules_after:?}");
 
     assert_modules_present(&modules_after, expected);
@@ -1688,7 +1706,6 @@ fn run_module_discovery_test(script: &str, expected: &[&str], test_name: &str) {
 }
 
 #[test]
-#[cfg(feature = "native")]
 fn test_module_discovery_main_thread() {
     run_module_discovery_test(
         module_scripts::MAIN_THREAD_IMPORTS,
@@ -1698,7 +1715,6 @@ fn test_module_discovery_main_thread() {
 }
 
 #[test]
-#[cfg(feature = "native")]
 fn test_module_discovery_worker_thread() {
     run_module_discovery_test(
         module_scripts::WORKER_THREAD_IMPORTS,
@@ -1708,7 +1724,6 @@ fn test_module_discovery_worker_thread() {
 }
 
 #[test]
-#[cfg(feature = "native")]
 fn test_module_discovery_mixed_threads() {
     run_module_discovery_test(
         module_scripts::MIXED_THREAD_IMPORTS,

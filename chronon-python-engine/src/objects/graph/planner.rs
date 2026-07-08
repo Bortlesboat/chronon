@@ -1,6 +1,6 @@
 use super::model::{NodeId, NodeKind, NodeSummary, PlannedEdge, PlannedGraph, PlannedNode};
 use super::quota::{TraversalQuota, TraversalQuotaState};
-use super::traits::GraphAdapter;
+use super::traits::{CursorItem, GraphAdapter};
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 use std::collections::HashSet;
 
@@ -107,7 +107,11 @@ impl GraphPlanner {
         let summary = &graph
             .nodes
             .get(&parent_id)
-            .expect("parent exists when selected from frontier")
+            .ok_or_else(|| {
+                chronon_process::Error::InvalidData(format!(
+                    "planner frontier references missing node {parent_id:?}"
+                ))
+            })?
             .summary;
         let max_children = self.max_children_for_summary(summary);
 
@@ -136,28 +140,47 @@ impl GraphPlanner {
                 break;
             }
 
-            let Some(first_id) =
-                self.try_insert_child(handle, adapter, graph, parent_id, cursor_item.first)?
-            else {
-                break;
-            };
-
-            let second_id = match cursor_item.second {
-                Some(addr) => {
+            let (edge, first_id, second_id) = match cursor_item {
+                CursorItem::Value(addr) => {
                     let Some(id) =
                         self.try_insert_child(handle, adapter, graph, parent_id, addr)?
                     else {
                         break;
                     };
-                    Some(id)
+                    (PlannedEdge::Value(id), id, None)
                 }
-                None => None,
+                CursorItem::KeyValue { key, value } => {
+                    let Some(key_id) =
+                        self.try_insert_child(handle, adapter, graph, parent_id, key)?
+                    else {
+                        break;
+                    };
+                    let Some(value_id) =
+                        self.try_insert_child(handle, adapter, graph, parent_id, value)?
+                    else {
+                        break;
+                    };
+                    (
+                        PlannedEdge::KeyValue {
+                            key: key_id,
+                            value: value_id,
+                        },
+                        key_id,
+                        Some(value_id),
+                    )
+                }
+                CursorItem::Attribute { label, value } => {
+                    let Some(id) =
+                        self.try_insert_child(handle, adapter, graph, parent_id, value)?
+                    else {
+                        break;
+                    };
+                    (PlannedEdge::Attribute { label, value: id }, id, None)
+                }
             };
 
             if let Some(parent) = graph.nodes.get_mut(&parent_id) {
-                parent
-                    .edges
-                    .push(PlannedEdge::new(cursor_item.label, first_id, second_id));
+                parent.edges.push(edge);
             }
 
             self.enqueue_container_child(graph, frontier, first_id, depth + 1);

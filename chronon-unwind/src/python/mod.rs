@@ -32,7 +32,7 @@ pub mod stack {
     pub(crate) mod prefetch;
     pub mod threads;
 
-    pub use frames::{clear_last_profiled_frames, copy_stack_chunks};
+    pub use frames::copy_stack_chunks;
     pub use threads::{
         populate_initial_state_data, ActivityRank, CpuState, ThreadInfo, ThreadSampleContext,
         ThreadStatus, ThreadUnwindResult,

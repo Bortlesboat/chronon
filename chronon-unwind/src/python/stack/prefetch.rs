@@ -1,5 +1,6 @@
 //! Typed snapshots from speculative batched Python reads.
 
+use chronon_process::Result;
 use chronon_python_engine::constants::{SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE};
 use chronon_python_engine::objects::remote::{
     RemoteInterpreterFrame, RemoteThreadState, RemoteThreadStateReadSpec,
@@ -40,20 +41,21 @@ impl ThreadStateSnapshot {
         thread_state: RemoteThreadStateReadSpec,
         frame_read: Option<FrameReadBuffer>,
         debug_offsets: &PyDebugOffsets,
-    ) -> Self {
+    ) -> Result<Self> {
         let state = thread_state.parse_array(thread_buffer);
+        let current_frame = state.current_frame()?;
         let top_frame = frame_read
-            .filter(|frame_read| state.current_frame() == frame_read.addr)
+            .filter(|frame_read| current_frame == frame_read.addr)
             .map(|frame_read| FrameSnapshot {
                 addr: frame_read.addr,
                 frame: RemoteInterpreterFrame::from_buffer(frame_read.buffer, debug_offsets),
             });
 
-        Self {
+        Ok(Self {
             tstate_addr,
             state,
             top_frame,
-        }
+        })
     }
 
     #[must_use]
@@ -73,17 +75,20 @@ mod tests {
     use chronon_python_engine::constants::{SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE};
 
     #[test]
-    fn thread_snapshot_ignores_stale_predicted_frame() {
-        let mut debug_offsets = PyDebugOffsets::default();
-        debug_offsets.thread_state.size = SIZEOF_THREAD_STATE as u64;
-        debug_offsets.thread_state.current_frame = 16;
+    fn thread_snapshot_ignores_stale_predicted_frame() -> chronon_process::Result<()> {
+        let mut debug_offsets = crate::test_debug_offsets();
+        debug_offsets.thread_state.size = chronon_python_engine::offsets::RemoteStructSize::new(
+            std::num::NonZeroUsize::new(SIZEOF_THREAD_STATE)
+                .expect("nonzero thread-state test size"),
+        );
+        debug_offsets.thread_state.current_frame = chronon_process::StructOffset::new(16);
 
         let tstate_addr = ThreadStateAddr::new(0xCAFE);
         let current_frame = FrameAddr::new(0x1000);
         let predicted_frame = FrameAddr::new(0x2000);
-        let read_spec = RemoteThreadState::read_spec(&debug_offsets);
+        let read_spec = RemoteThreadState::read_spec(&debug_offsets)?;
         let mut thread_buffer = [0; SIZEOF_THREAD_STATE];
-        let frame_offset = debug_offsets.thread_state.current_frame as usize;
+        let frame_offset = debug_offsets.thread_state.current_frame.as_usize();
         thread_buffer[frame_offset..frame_offset + std::mem::size_of::<usize>()]
             .copy_from_slice(&current_frame.as_usize().to_ne_bytes());
         let frame_buffer = [0u8; SIZEOF_INTERP_FRAME];
@@ -94,10 +99,11 @@ mod tests {
             read_spec,
             Some(FrameReadBuffer::new(predicted_frame, frame_buffer)),
             &debug_offsets,
-        );
+        )?;
         let (state, top_frame) = snapshot.into_parts();
 
-        assert_eq!(state.current_frame(), current_frame);
+        assert_eq!(state.current_frame()?, current_frame);
         assert!(top_frame.is_none());
+        Ok(())
     }
 }

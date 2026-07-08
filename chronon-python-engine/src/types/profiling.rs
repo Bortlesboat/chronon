@@ -25,3 +25,15 @@ pub enum ThreadSelection {
     /// Profile only the currently active thread (GIL holder)
     OnlyActive,
 }
+
+impl From<ProfilingMode> for ThreadSelection {
+    fn from(mode: ProfilingMode) -> Self {
+        match mode {
+            ProfilingMode::Gil => Self::OnlyActive,
+            ProfilingMode::Wall
+            | ProfilingMode::Cpu
+            | ProfilingMode::All
+            | ProfilingMode::Exception => Self::AllThreads,
+        }
+    }
+}

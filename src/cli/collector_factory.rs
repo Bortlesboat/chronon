@@ -3,6 +3,9 @@
 //! Centralizes output-format selection so `run` and `replay` build collectors
 //! with the same opcode-label and runtime-frame-filter behavior.
 
+use std::io;
+use std::num::NonZeroU64;
+
 use chronon_formats::collectors::{
     BinaryCollector, ChrometraceCollector, Collector, FlamegraphCollector, GeckoCollector,
     GeckoOptions, MultiplexCollector, OpcodeLabels, OpcodeNameTable, SpeedscopeCollector,
@@ -59,7 +62,7 @@ pub struct CollectorContext<'a> {
     pub output: &'a str,
     pub python_version: PythonVersion,
     pub start_timestamp_us: u64,
-    pub sample_interval_us: u64,
+    pub sample_interval_us: Option<NonZeroU64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -107,7 +110,7 @@ struct FormatCollectorParams<'a> {
     pid: i32,
     output: &'a str,
     start_timestamp_us: u64,
-    sample_interval_us: u64,
+    sample_interval_us: Option<NonZeroU64>,
     filter_python_runtime: bool,
     hide_importlib: bool,
     full_filenames: bool,
@@ -120,7 +123,7 @@ struct FormatCollectorParams<'a> {
 fn build_format_collector(
     format: OutputFormat,
     p: FormatCollectorParams,
-) -> Result<Box<dyn Collector>, String> {
+) -> io::Result<Box<dyn Collector>> {
     match format {
         OutputFormat::Flamegraph => {
             let mut c = FlamegraphCollector::new(p.pid)
@@ -142,7 +145,7 @@ fn build_format_collector(
                     full_filenames: p.full_filenames,
                 },
             )
-            .map_err(|e| format!("Failed to create gecko collector: {e}"))?
+            .map_err(|error| collector_io_error("Gecko", error))?
             .with_filter_python_runtime(p.filter_python_runtime)
             .with_hide_importlib(p.hide_importlib);
             if let Some(l) = p.opcode_labels {
@@ -153,7 +156,7 @@ fn build_format_collector(
         OutputFormat::Speedscope => {
             let mut c =
                 SpeedscopeCollector::new(p.output, p.start_timestamp_us, p.sample_interval_us)
-                    .map_err(|e| format!("Failed to create speedscope collector: {e}"))?
+                    .map_err(|error| collector_io_error("Speedscope", error))?
                     .with_filter_python_runtime(p.filter_python_runtime)
                     .with_hide_importlib(p.hide_importlib)
                     .with_full_filenames(p.full_filenames);
@@ -165,7 +168,7 @@ fn build_format_collector(
         OutputFormat::Chrometrace => {
             let mut c =
                 ChrometraceCollector::new(p.output, p.start_timestamp_us, p.sample_interval_us)
-                    .map_err(|e| format!("Failed to create chrometrace collector: {e}"))?
+                    .map_err(|error| collector_io_error("Chrome trace", error))?
                     .with_filter_python_runtime(p.filter_python_runtime)
                     .with_hide_importlib(p.hide_importlib)
                     .with_full_filenames(p.full_filenames);
@@ -184,12 +187,14 @@ fn build_format_collector(
             }
             Ok(Box::new(c))
         }
-        OutputFormat::Pyroscope => {
-            Err("pyroscope format is handled by build_run_collector".to_string())
-        }
-        OutputFormat::Binary => {
-            Err("binary format is not handled by build_format_collector".to_string())
-        }
+        OutputFormat::Pyroscope => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pyroscope format is handled by the run collector builder",
+        )),
+        OutputFormat::Binary => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "binary format is not handled by the streaming collector builder",
+        )),
     }
 }
 
@@ -197,9 +202,9 @@ pub fn build_run_collector(
     ctx: &CollectorContext,
     opts: &RunOptions,
     opcode_labels: Option<OpcodeLabels>,
-) -> Result<Box<dyn Collector>, String> {
+) -> io::Result<Box<dyn Collector>> {
     let filter_runtime = opts.capture.filters_python_runtime();
-    let hide_importlib = opts.capture.hide_importlib;
+    let hide_importlib = opts.capture.hide_importlib();
     let mut collectors = Vec::with_capacity(ctx.formats.len());
 
     for &format in ctx.formats {
@@ -212,25 +217,25 @@ pub fn build_run_collector(
                     ctx.sample_interval_us,
                     opts.binary_compression,
                 )
-                .map_err(|e| format!("Failed to create binary collector: {e}"))?
+                .map_err(|error| collector_io_error("binary", error))?
                 .with_filter_python_runtime(filter_runtime)
                 .with_hide_importlib(hide_importlib);
                 Box::new(c)
             }
             OutputFormat::Pyroscope => {
-                let options =
-                    resolve_pyroscope_environment_labels(opts.pyroscope.clone(), ctx.pid)?;
+                let options = resolve_pyroscope_environment_labels(opts.pyroscope.clone(), ctx.pid)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
                 let config = PyroscopeConfig::new(
                     options,
                     pyroscope_fallback_service_name(ctx.pid),
-                    pyroscope_profile_kind(opts.capture.mode),
-                    (!opts.capture.native_only)
+                    pyroscope_profile_kind(opts.capture.mode()),
+                    (!opts.capture.native_only())
                         .then(|| PyroscopeRuntime::python(ctx.python_version.to_string())),
                 )
-                .map_err(|err| err.to_string())?;
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
                 let c = PyroscopeCollector::new(
                     config,
-                    ctx.sample_interval_us,
+                    ctx.sample_interval_us.map_or(0, NonZeroU64::get),
                     FrameFilters {
                         python_runtime: filter_runtime,
                         importlib: hide_importlib,
@@ -238,7 +243,7 @@ pub fn build_run_collector(
                     opts.full_filenames,
                     opcode_labels.clone(),
                 )
-                .map_err(|err| err.to_string())?;
+                .map_err(io::Error::other)?;
                 Box::new(c)
             }
             format => build_format_collector(
@@ -260,8 +265,11 @@ pub fn build_run_collector(
     }
 
     match collectors.len() {
-        0 => Err("at least one output format is required".to_string()),
-        1 => Ok(collectors.pop().unwrap()),
+        0 => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "at least one output format is required",
+        )),
+        1 => Ok(collectors.pop().expect("collector length checked")),
         _ => Ok(Box::new(MultiplexCollector::new(collectors))),
     }
 }
@@ -270,14 +278,17 @@ pub fn build_replay_collector_with_options(
     format: OutputFormat,
     output: &str,
     start_timestamp_us: u64,
-    sample_interval_us: u64,
+    sample_interval_us: Option<NonZeroU64>,
     opcode_labels: Option<OpcodeLabels>,
     options: &ReplayOptions,
-) -> Result<Box<dyn Collector>, String> {
+) -> io::Result<Box<dyn Collector>> {
     const REPLAY_PID: i32 = 0;
 
     match format {
-        OutputFormat::Binary => Err("replay does not support --format binary".to_string()),
+        OutputFormat::Binary => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "replay does not support binary output",
+        )),
         format => build_format_collector(
             format,
             FormatCollectorParams {
@@ -293,6 +304,13 @@ pub fn build_replay_collector_with_options(
             },
         ),
     }
+}
+
+fn collector_io_error(format: &str, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("failed to create {format} collector: {error}"),
+    )
 }
 
 #[cfg(test)]

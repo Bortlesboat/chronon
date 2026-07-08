@@ -2,7 +2,7 @@
 
 pub mod common;
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
 
 use chronon::ApiThreadStatus;
@@ -12,8 +12,8 @@ use chronon::{sample, Frame, ProfilingMode, Sampler, SamplerError, SamplingMode}
 use std::time::Duration;
 
 pub use common::{
-    accept_with_timeout, create_server_socket_ephemeral, wait_for_signal, wait_for_signals,
-    PythonFixture,
+    accept_with_timeout, create_server_socket_ephemeral, setup_python_with_socket, wait_for_signal,
+    wait_for_signals, PythonFixture,
 };
 
 const MAX_TRIES: usize = 10;
@@ -38,19 +38,19 @@ where
     unreachable!()
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "common/rust_hybrid_fixture.rs"]
 mod rust_hybrid_fixture;
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rust_hybrid_fixture::CompiledRustHybridFixture;
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rust_hybrid_fixture::{LineRange, RustHybridScenario, SourceLineMarkers};
 
 // NOTE: This struct is duplicated in tests/integration/support.rs because the two
 // test binaries use different `PythonFixture` types with incompatible module structures.
 // Keep both copies in sync when modifying fields or method signatures.
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct PythonRustHybridFixture {
     python: PythonFixture,
     compiled: CompiledRustHybridFixture,
@@ -58,7 +58,7 @@ struct PythonRustHybridFixture {
     module_line: Option<u32>,
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl PythonRustHybridFixture {
     fn spawn(port: u16, scenario: RustHybridScenario) -> Self {
         let compiled = CompiledRustHybridFixture::build();
@@ -130,9 +130,9 @@ time.sleep(10)
         );
     }
 
-    /// Test that native+blocking is not allowed
+    /// Test that native+blocking matches the CLI configuration.
     #[test]
-    fn test_native_blocking_conflict() {
+    fn test_native_blocking_is_supported() {
         // GIVEN
         let (listener, port) = create_server_socket_ephemeral();
         let script = format!(
@@ -152,13 +152,8 @@ time.sleep(10)
         let result = Sampler::builder().native().blocking().attach(fixture.pid());
 
         // THEN
-        assert!(result.is_err(), "native + blocking should error");
-        if let Err(err) = result {
-            let msg = format!("{err}");
-            assert!(
-                msg.contains("native") || msg.contains("blocking"),
-                "Error should mention native or blocking: {msg}"
-            );
+        if let Err(error) = result {
+            panic!("native + blocking should attach: {error}");
         }
     }
 
@@ -234,6 +229,93 @@ time.sleep(10)
         // THEN
         assert!(major == 3, "Major version should be 3, got {major}");
         assert!(minor >= 12, "Minor version should be >= 12, got {minor}");
+    }
+}
+
+mod recorder_api {
+    use super::*;
+    use chronon::Recorder;
+    use chronon_formats::collectors::binary_format::ProfileReader;
+    use chronon_formats::collectors::BinaryCollector;
+    use std::num::NonZeroU64;
+
+    fn attached_sampler() -> (PythonFixture, std::net::TcpStream, Sampler) {
+        let (fixture, stream) = setup_python_with_socket(10);
+        let sampler = retry_with_backoff(MAX_TRIES, || {
+            Sampler::attach(fixture.pid()).map_err(|error| error.to_string())
+        })
+        .expect("Failed to attach");
+        (fixture, stream, sampler)
+    }
+
+    fn binary_collector(sampler: &Sampler, output: &Path) -> BinaryCollector {
+        let (major, minor, micro) = sampler.python_version();
+        let python_version = (
+            u8::try_from(major).expect("Python major version fits the profile format"),
+            u8::try_from(minor).expect("Python minor version fits the profile format"),
+            u8::try_from(micro).expect("Python micro version fits the profile format"),
+        );
+        BinaryCollector::new(
+            output,
+            python_version,
+            1_000_000,
+            NonZeroU64::new(1_000),
+            false,
+        )
+        .expect("Failed to create binary collector")
+    }
+
+    #[test]
+    fn recorder_snapshots_and_finishes_readable_profiles() {
+        let (_fixture, _stream, sampler) = attached_sampler();
+        let temp = tempfile::tempdir().expect("Failed to create temp directory");
+        let output = temp.path().join("profile.bin");
+        // Linux filesystems accept arbitrary non-NUL path bytes, so exercise
+        // the Path-based API with a non-UTF-8 filename there. Darwin rejects
+        // that byte sequence at open(2) with EILSEQ; keep the same snapshot
+        // coverage on macOS using a valid filesystem name.
+        #[cfg(target_os = "linux")]
+        let snapshot = {
+            use std::os::unix::ffi::OsStringExt;
+            temp.path()
+                .join(std::ffi::OsString::from_vec(b"snapshot-\xff.bin".to_vec()))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let snapshot = temp.path().join("snapshot.bin");
+        let collector = binary_collector(&sampler, &output);
+        let mut recorder = Recorder::new(sampler, collector);
+
+        recorder.sample_once(1_001_000).expect("Failed to sample");
+        let missing_parent = temp.path().join("missing").join("snapshot.bin");
+        let error = recorder
+            .snapshot(&missing_parent)
+            .expect_err("Missing snapshot parent should fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        recorder.snapshot(&snapshot).expect("Failed to snapshot");
+
+        let snapshot_reader = ProfileReader::open(&snapshot).expect("Failed to read snapshot");
+        let snapshot_count = u64::from(snapshot_reader.sample_count());
+        assert!(snapshot_count > 0);
+
+        recorder.sample_once(1_002_000).expect("Failed to sample");
+        let final_count = recorder.finish().expect("Failed to finish");
+        let final_reader = ProfileReader::open(&output).expect("Failed to read final profile");
+        assert_eq!(u64::from(final_reader.sample_count()), final_count);
+        assert!(final_count > snapshot_count);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recorder_propagates_finalize_errors() {
+        let (_fixture, _stream, sampler) = attached_sampler();
+        let collector = binary_collector(&sampler, Path::new("/dev/full"));
+        let recorder = Recorder::new(sampler, collector);
+
+        let error = recorder
+            .finish()
+            .expect_err("Finalizing to /dev/full should fail");
+
+        assert_eq!(error.raw_os_error(), Some(nix::errno::Errno::ENOSPC as i32));
     }
 }
 
@@ -583,10 +665,14 @@ mod error_api {
     fn test_sampler_error_display() {
         // GIVEN
         let not_python_err = SamplerError::NotPython;
-        let permission_err = SamplerError::PermissionDenied("test permission".to_string());
-        let attach_err = SamplerError::Attach("test attach".to_string());
+        let permission_err = SamplerError::PermissionDenied {
+            source: chronon::Error::PermissionDenied("test permission".to_string()),
+        };
+        let attach_err = SamplerError::Attach {
+            source: chronon::Error::InvalidData("test attach".to_string()),
+        };
         let sample_err = SamplerError::Sample {
-            message: "test sample".to_string(),
+            source: chronon::Error::InvalidData("test sample".to_string()),
             kind: None,
         };
 
@@ -626,7 +712,7 @@ time.sleep(10)
 
         // WHEN
         let result = retry_with_backoff(MAX_TRIES, || {
-            if is_python_process(fixture.pid()) {
+            if matches!(is_python_process(fixture.pid()), Ok(true)) {
                 Ok(())
             } else {
                 Err("Not detected as Python process")
@@ -688,39 +774,6 @@ time.sleep(10)
 
         // WHEN / THEN
         for i in 0..5 {
-            let trace = sampler
-                .sample()
-                .unwrap_or_else(|_| panic!("Sample {i} failed"));
-            assert!(!trace.is_empty(), "Sample {i} should have threads");
-        }
-    }
-
-    #[test]
-    fn test_multiple_samples_without_cache() {
-        // GIVEN
-        let (listener, port) = create_server_socket_ephemeral();
-        let script = format!(
-            r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-time.sleep(10)
-"
-        );
-        let fixture = PythonFixture::spawn_script(&script);
-        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
-        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
-        let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            Sampler::builder()
-                .no_cache()
-                .attach(fixture.pid())
-                .map_err(|e| e.to_string())
-        })
-        .expect("Failed to attach");
-
-        // WHEN / THEN
-        for i in 0..3 {
             let trace = sampler
                 .sample()
                 .unwrap_or_else(|_| panic!("Sample {i} failed"));
@@ -1003,25 +1056,6 @@ mod native_mode {
         );
     }
 
-    fn assert_mixed_native_only_thread(fixture: &PythonRustHybridFixture, frames: &[Frame]) {
-        let markers = fixture.source_markers();
-        let leaf = frames
-            .iter()
-            .find(|frame| frame.is_native() && frame.func_name() == "rust_native_leaf")
-            .expect("Expected native-only Rust worker thread to include rust_native_leaf");
-
-        assert_native_frame_metadata(
-            leaf,
-            fixture.library_file_name(),
-            LineExpectation::Range(markers.rust_native_leaf_line_range),
-        );
-        assert!(
-            frames.iter().all(Frame::is_native),
-            "Native-only worker should not contain Python frames: {:?}",
-            frames.iter().map(Frame::func_name).collect::<Vec<_>>(),
-        );
-    }
-
     #[test]
     fn test_native_mode_sampling() {
         // GIVEN
@@ -1041,7 +1075,6 @@ time.sleep(10)
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
             Sampler::builder()
                 .native()
-                .include_native_threads()
                 .attach(fixture.pid())
                 .map_err(|e| e.to_string())
         })
@@ -1058,7 +1091,7 @@ time.sleep(10)
     }
 
     #[test]
-    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_native_mode_sampling_python_rust_interleaving() {
         // GIVEN
         let (listener, port) = create_server_socket_ephemeral();
@@ -1069,7 +1102,6 @@ time.sleep(10)
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
             Sampler::builder()
                 .native()
-                .include_native_threads()
                 .attach(fixture.pid())
                 .map_err(|e| e.to_string())
         })
@@ -1096,7 +1128,7 @@ time.sleep(10)
     }
 
     #[test]
-    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "native"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_native_mode_sampling_python_rust_mixed_threads() {
         // GIVEN
         let (listener, port) = create_server_socket_ephemeral();
@@ -1107,7 +1139,6 @@ time.sleep(10)
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
             Sampler::builder()
                 .native()
-                .include_native_threads()
                 .attach(fixture.pid())
                 .map_err(|e| e.to_string())
         })
@@ -1117,54 +1148,32 @@ time.sleep(10)
         let module_line = fixture
             .module_line()
             .expect("mixed-thread fixture should have module line");
-        let (hybrid_frames, main_thread_frames, native_only_thread_frames) =
-            retry_with_backoff(MAX_TRIES, || {
-                let trace = sampler.sample().map_err(|e| e.to_string())?;
-                let hybrid_frames = trace.threads().iter().find_map(|thread| {
-                    extract_expected_subsequence(
-                        thread.frames(),
-                        EXPECTED_MIXED_THREAD_HYBRID_STACK,
-                    )
-                });
-                let main_thread_frames = trace.threads().iter().find_map(|thread| {
-                    let frames = thread.frames();
-                    frames
-                        .iter()
-                        .any(|frame| {
-                            frame.is_python()
-                                && frame.func_name() == "<module>"
-                                && frame.file_name() == fixture.script_path().to_string_lossy()
-                                && frame.line() == Some(module_line as i32)
-                        })
-                        .then(|| frames.to_vec())
-                });
-                let native_only_thread_frames = trace.threads().iter().find_map(|thread| {
-                    let frames = thread.frames();
-                    let has_anchor = frames
-                        .iter()
-                        .any(|frame| frame.is_native() && frame.func_name() == "rust_native_leaf");
-                    let has_python = frames.iter().any(Frame::is_python);
-                    (has_anchor && !has_python).then(|| frames.to_vec())
-                });
-
-                hybrid_frames
-                    .zip(main_thread_frames)
-                    .zip(native_only_thread_frames)
-                    .map(
-                        |((hybrid_frames, main_thread_frames), native_only_thread_frames)| {
-                            (hybrid_frames, main_thread_frames, native_only_thread_frames)
-                        },
-                    )
-                    .ok_or_else(|| {
-                        "Expected mixed hybrid/main/native-only thread shapes not found".to_string()
+        let (hybrid_frames, main_thread_frames) = retry_with_backoff(MAX_TRIES, || {
+            let trace = sampler.sample().map_err(|e| e.to_string())?;
+            let hybrid_frames = trace.threads().iter().find_map(|thread| {
+                extract_expected_subsequence(thread.frames(), EXPECTED_MIXED_THREAD_HYBRID_STACK)
+            });
+            let main_thread_frames = trace.threads().iter().find_map(|thread| {
+                let frames = thread.frames();
+                frames
+                    .iter()
+                    .any(|frame| {
+                        frame.is_python()
+                            && frame.func_name() == "<module>"
+                            && frame.file_name() == fixture.script_path().to_string_lossy()
+                            && frame.line() == Some(module_line as i32)
                     })
-            })
-            .expect("Failed to sample expected mixed-thread Python/Rust hybrid stacks");
+                    .then(|| frames.to_vec())
+            });
+            hybrid_frames
+                .zip(main_thread_frames)
+                .ok_or_else(|| "Expected mixed hybrid/main thread shapes not found".to_string())
+        })
+        .expect("Failed to sample expected mixed-thread Python/Rust hybrid stacks");
 
         // THEN
         assert_mixed_thread_hybrid_frames(&fixture, &hybrid_frames);
         assert_mixed_main_thread(&fixture, &main_thread_frames);
-        assert_mixed_native_only_thread(&fixture, &native_only_thread_frames);
     }
 }
 
@@ -1180,7 +1189,7 @@ mod runtime_selection {
     fn duplicate_libpython_script(port: u16) -> String {
         format!(
             r#"
-import os, socket, sysconfig
+import os, socket, sysconfig, time
 soname = sysconfig.get_config_var("INSTSONAME")
 libdir = sysconfig.get_config_var("LIBDIR")
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1188,8 +1197,10 @@ sock.connect(("localhost", {port}))
 src = os.path.join(libdir, soname) if soname and libdir else None
 if src is None or not os.path.exists(src):
     sock.sendall(b"no-shared-libpython\n")
+    while True:
+        time.sleep(0.05)
 else:
-    import ctypes, shutil, tempfile, time
+    import ctypes, shutil, tempfile
     with tempfile.TemporaryDirectory() as tmpdir:
         dup = os.path.join(tmpdir, soname)
         shutil.copy2(src, dup)

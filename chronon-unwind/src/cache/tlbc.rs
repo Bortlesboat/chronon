@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use chronon_process::RemoteAddress;
-use chronon_python_engine::CodeObjectAddr;
+use chronon_python_engine::{CodeObjectAddr, TLBCIndex};
 
 /// Maximum TLBC array size to prevent unbounded memory reads from malformed data.
 pub const MAX_TLBC_SIZE: usize = 2048;
@@ -33,16 +33,16 @@ pub const DEFAULT_TLBC_CACHE_CAPACITY: usize = 128;
 pub struct TLBCCacheEntry {
     /// Array of bytecode addresses (one per thread index).
     pub tlbc_array: Vec<RemoteAddress>,
-    pub tlbc_array_size: usize,
     pub generation: u32,
 }
 
 impl TLBCCacheEntry {
     /// Looks up bytecode address for a thread's TLBC index (NULL entries mean unallocated).
     #[must_use]
-    pub fn get(&self, tlbc_index: usize) -> Option<RemoteAddress> {
-        if tlbc_index < self.tlbc_array.len() {
-            let addr = self.tlbc_array[tlbc_index];
+    pub fn get(&self, tlbc_index: TLBCIndex) -> Option<RemoteAddress> {
+        let index = tlbc_index.as_usize();
+        if index < self.tlbc_array.len() {
+            let addr = self.tlbc_array[index];
             if !addr.is_null() {
                 return Some(addr);
             }
@@ -190,7 +190,6 @@ mod tests {
             code_addr(0x1000),
             TLBCCacheEntry {
                 tlbc_array: vec![bytecode_addr(0x2000), bytecode_addr(0x3000)],
-                tlbc_array_size: 2,
                 generation: 0,
             },
         );
@@ -217,7 +216,6 @@ mod tests {
             code_addr(0x1000),
             TLBCCacheEntry {
                 tlbc_array: vec![bytecode_addr(0x2000)],
-                tlbc_array_size: 1,
                 generation: 0,
             },
         );
@@ -247,7 +245,6 @@ mod tests {
 
         let entry = TLBCCacheEntry {
             tlbc_array: vec![bytecode_addr(0x1000), bytecode_addr(0x2000)],
-            tlbc_array_size: 2,
             generation: 0,
         };
 
@@ -257,7 +254,7 @@ mod tests {
         assert!(result.is_some());
         let entry = result.unwrap();
         assert_eq!(entry.tlbc_array.len(), 2);
-        assert_eq!(entry.get(0), Some(bytecode_addr(0x1000)));
-        assert_eq!(entry.get(1), Some(bytecode_addr(0x2000)));
+        assert_eq!(entry.get(TLBCIndex::main()), Some(bytecode_addr(0x1000)));
+        assert_eq!(entry.get(TLBCIndex::new(1)), Some(bytecode_addr(0x2000)));
     }
 }

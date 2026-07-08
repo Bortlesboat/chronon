@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use chronon::{
-    InitializedPythonUnwinder, InterpreterResult, PythonUnwinder, StackFrame, ThreadInfo,
+    FrameInfo, InitializedPythonUnwinder, InterpreterResult, PythonUnwinder, ThreadInfo,
     ThreadStatus, UnwinderConfig,
 };
 
@@ -132,7 +132,7 @@ pub fn supports_concurrent_interpreters() -> bool {
     matches!(output, Ok(o) if o.status.success())
 }
 
-/// Check if the Python interpreter supports exception detection (Python 3.15+)
+/// Check if the Python interpreter supports exception detection (Python 3.15)
 /// Exception detection requires the `current_exception` offset in thread state
 pub fn supports_exception_detection() -> bool {
     let python = python_path();
@@ -512,7 +512,7 @@ pub fn find_frame_in_trace(trace: &[InterpreterResult], predicate: impl Fn(&str)
     trace
         .iter()
         .flat_map(|interp| &interp.threads)
-        .flat_map(|thread| thread.stack.frames())
+        .flat_map(|thread| thread.stack.iter_all())
         .any(|frame| predicate(frame.func_name()))
 }
 
@@ -524,7 +524,7 @@ pub fn find_thread_with_frame(
     trace
         .iter()
         .flat_map(|interp| &interp.threads)
-        .find(|thread| thread.stack.frames().any(|f| predicate(f.func_name())))
+        .find(|thread| thread.stack.iter_all().any(|f| predicate(f.func_name())))
 }
 
 /// Extract `thread_id` -> status mapping from stack trace
@@ -582,18 +582,18 @@ pub fn parse_exception_tids(response: &[u8]) -> (u64, u64) {
 pub fn get_frames_with_retry(
     unwinder: &mut InitializedPythonUnwinder,
     required_funcs: &[&str],
-) -> Option<Vec<StackFrame>> {
+) -> Option<Vec<FrameInfo>> {
     poll_with_backoff(MAX_TRIES, || {
         let traces = unwinder.get_stack_trace().ok()?;
         for interp in &traces {
             for thread in &interp.threads {
                 let funcs: std::collections::HashSet<String> = thread
                     .stack
-                    .frames()
-                    .map(|f| f.func_name().to_string())
+                    .iter()
+                    .map(|f| f.func_name.to_string())
                     .collect();
                 if required_funcs.iter().all(|f| funcs.iter().any(|s| s == *f)) {
-                    return Some(thread.stack.to_stack_frames());
+                    return Some(thread.stack.iter().cloned().collect());
                 }
             }
         }
@@ -608,7 +608,7 @@ pub fn sample_frames(
     wait_signal: &[u8],
     send_ack: &[u8],
     required_funcs: &[&str],
-) -> Option<Vec<StackFrame>> {
+) -> Option<Vec<FrameInfo>> {
     wait_for_signal(stream, wait_signal).ok()?;
     let frames = get_frames_with_retry(unwinder, required_funcs);
     let _ = stream.write_all(send_ack);
@@ -682,7 +682,7 @@ pub fn collect_sync_snapshots(
         if let Some(frames) = frames {
             results.insert(
                 msg_str,
-                frames.iter().map(|f| f.func_name().to_string()).collect(),
+                frames.iter().map(|f| f.func_name.to_string()).collect(),
             );
         }
         stream.write_all(b"k").expect("Write failed");

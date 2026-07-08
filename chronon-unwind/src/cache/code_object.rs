@@ -20,6 +20,7 @@ use std::rc::Rc;
 
 use crate::types::LocationInfo;
 use chronon_process::RemoteAddress;
+use chronon_python_engine::CodeObjectAddr;
 
 /// Default initial capacity for the code object cache.
 pub const DEFAULT_CODE_OBJECT_CACHE_CAPACITY: usize = 256;
@@ -29,13 +30,13 @@ pub const DEFAULT_LOCATION_CACHE_CAPACITY: usize = 1024;
 
 /// Cached metadata for a Python code object.
 ///
-/// Uses Rc<str> and Rc<[u8]> for O(1) cloning - critical since this is cloned
+/// Uses `Rc<str>` and `Rc<[u8]>` for O(1) cloning - critical since this is cloned
 /// on every cache hit in the hot path of stack unwinding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedCodeMetadata {
     pub func_name: Rc<str>,
     pub file_name: Rc<str>,
-    pub basename_start: u16,
+    pub basename_start: usize,
     pub first_lineno: i32,
     pub linetable: Rc<[u8]>,
     pub addr_code_adaptive: RemoteAddress,
@@ -57,10 +58,10 @@ pub struct CodeObjectCacheStats {
 /// Also caches location lookups (`code_addr`, `bytecode_offset`) -> `LocationInfo` to avoid
 /// re-parsing linetables for the same bytecode position.
 pub struct CodeObjectCache {
-    entries: FxHashMap<usize, CachedCodeMetadata>,
+    entries: FxHashMap<CodeObjectAddr, CachedCodeMetadata>,
     /// Cache for (`code_addr`, `bytecode_offset`) -> `LocationInfo`
     /// Avoids re-parsing linetable for the same bytecode position
-    location_cache: FxHashMap<(usize, usize), LocationInfo>,
+    location_cache: FxHashMap<(CodeObjectAddr, usize), LocationInfo>,
     generation: u64,
     stats: CodeObjectCacheStats,
 }
@@ -87,7 +88,11 @@ impl CodeObjectCache {
     /// Get cached location info for (`code_addr`, `bytecode_offset`)
     #[inline]
     #[must_use]
-    pub fn get_location(&self, code_addr: usize, bytecode_offset: usize) -> Option<&LocationInfo> {
+    pub fn get_location(
+        &self,
+        code_addr: CodeObjectAddr,
+        bytecode_offset: usize,
+    ) -> Option<&LocationInfo> {
         self.location_cache.get(&(code_addr, bytecode_offset))
     }
 
@@ -95,7 +100,7 @@ impl CodeObjectCache {
     #[inline]
     pub fn insert_location(
         &mut self,
-        code_addr: usize,
+        code_addr: CodeObjectAddr,
         bytecode_offset: usize,
         info: LocationInfo,
     ) {
@@ -130,7 +135,7 @@ impl CodeObjectCache {
         }
     }
 
-    pub fn get(&mut self, address: usize) -> Option<&CachedCodeMetadata> {
+    pub fn get(&mut self, address: CodeObjectAddr) -> Option<&CachedCodeMetadata> {
         match self.entries.get(&address) {
             Some(entry) => {
                 self.stats.hits += 1;
@@ -143,12 +148,7 @@ impl CodeObjectCache {
         }
     }
 
-    #[must_use]
-    pub fn get_no_stats(&self, address: usize) -> Option<&CachedCodeMetadata> {
-        self.entries.get(&address)
-    }
-
-    pub fn insert(&mut self, address: usize, metadata: CachedCodeMetadata) {
+    pub fn insert(&mut self, address: CodeObjectAddr, metadata: CachedCodeMetadata) {
         self.entries.insert(address, metadata);
     }
 
@@ -168,7 +168,7 @@ impl CodeObjectCache {
     }
 
     #[must_use]
-    pub fn contains(&self, address: usize) -> bool {
+    pub fn contains(&self, address: CodeObjectAddr) -> bool {
         self.entries.contains_key(&address)
     }
 }
@@ -182,6 +182,10 @@ impl Default for CodeObjectCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn code_addr(value: usize) -> CodeObjectAddr {
+        CodeObjectAddr::new(value)
+    }
 
     fn make_metadata(name: &str) -> CachedCodeMetadata {
         CachedCodeMetadata {
@@ -197,12 +201,12 @@ mod tests {
     #[test]
     fn test_insert_and_get() {
         let mut cache = CodeObjectCache::new();
-        cache.insert(0x1000, make_metadata("foo"));
+        cache.insert(code_addr(0x1000), make_metadata("foo"));
 
         assert_eq!(cache.len(), 1);
-        assert!(cache.contains(0x1000));
+        assert!(cache.contains(code_addr(0x1000)));
 
-        let meta = cache.get(0x1000).unwrap();
+        let meta = cache.get(code_addr(0x1000)).unwrap();
         assert_eq!(meta, &make_metadata("foo"));
 
         assert_eq!(cache.stats().hits, 1);
@@ -212,15 +216,15 @@ mod tests {
     #[test]
     fn test_miss() {
         let mut cache = CodeObjectCache::new();
-        assert!(cache.get(0x1000).is_none());
+        assert!(cache.get(code_addr(0x1000)).is_none());
         assert_eq!(cache.stats().misses, 1);
     }
 
     #[test]
     fn test_generation_invalidation() {
         let mut cache = CodeObjectCache::new();
-        cache.insert(0x1000, make_metadata("foo"));
-        cache.insert(0x2000, make_metadata("bar"));
+        cache.insert(code_addr(0x1000), make_metadata("foo"));
+        cache.insert(code_addr(0x2000), make_metadata("bar"));
 
         assert_eq!(cache.len(), 2);
 

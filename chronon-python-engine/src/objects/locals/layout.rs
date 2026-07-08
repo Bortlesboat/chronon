@@ -1,4 +1,5 @@
 use crate::offsets::PyDebugOffsets;
+use chronon_process::StructOffset;
 
 // CPython 3.13 introduced the dk_mutex byte in dict keys headers (used by both
 // GIL and free-threaded builds).
@@ -382,12 +383,11 @@ pub(crate) fn dict_entry_layout(kind: u8) -> DictEntryLayout {
 }
 
 pub(crate) fn set_object_layout(offsets: &PyDebugOffsets) -> SetObjectLayout {
-    if offsets.set_object.used != 0 && offsets.set_object.mask != 0 && offsets.set_object.table != 0
-    {
+    if let Some(set_object) = offsets.set_object {
         SetObjectLayout {
-            used: offsets.set_object.used as usize,
-            mask: offsets.set_object.mask as usize,
-            table: offsets.set_object.table as usize,
+            used: set_object.used.as_usize(),
+            mask: set_object.mask.as_usize(),
+            table: set_object.table.as_usize(),
         }
     } else {
         // Fallback for runtimes where set debug offsets are unavailable. This
@@ -412,23 +412,21 @@ pub(crate) fn set_entry_layout() -> SetEntryLayout {
 pub(crate) fn type_object_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
     let fallback = type_object_fallback_layout(offsets);
     TypeObjectLayout {
-        tp_name: nonzero_offset(offsets.type_object.tp_name, fallback.tp_name),
-        tp_basicsize: nonzero_offset(offsets.type_object.tp_basicsize, fallback.tp_basicsize),
-        tp_flags: nonzero_offset(offsets.type_object.tp_flags, fallback.tp_flags),
-        tp_flags_from_debug_offsets: offsets.type_object.tp_flags != 0,
+        tp_name: offsets.type_object.tp_name.as_usize(),
+        tp_basicsize: offsets
+            .type_object
+            .tp_basicsize
+            .map_or(fallback.tp_basicsize, StructOffset::as_usize),
+        tp_flags: offsets.type_object.tp_flags.as_usize(),
+        tp_flags_from_debug_offsets: true,
         tp_dict: fallback.tp_dict,
         tp_descr_set: fallback.tp_descr_set,
-        tp_dictoffset: nonzero_offset(offsets.type_object.tp_dictoffset, fallback.tp_dictoffset),
+        tp_dictoffset: offsets
+            .type_object
+            .tp_dictoffset
+            .map_or(fallback.tp_dictoffset, StructOffset::as_usize),
         tp_mro: fallback.tp_mro,
     }
-}
-
-fn nonzero_offset(offset: u64, fallback: usize) -> usize {
-    nonzero_usize(offset).unwrap_or(fallback)
-}
-
-fn nonzero_usize(offset: u64) -> Option<usize> {
-    (offset != 0).then_some(offset as usize)
 }
 
 fn type_object_fallback_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
@@ -449,14 +447,12 @@ fn type_object_fallback_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
     }
 }
 
-fn pyobject_payload_offset(offsets: &PyDebugOffsets, fallback: usize) -> usize {
-    nonzero_offset(offsets.pyobject.size, fallback)
+fn pyobject_payload_offset(offsets: &PyDebugOffsets, _fallback: usize) -> usize {
+    offsets.pyobject.size.as_usize()
 }
 
-fn pyvar_object_payload_offset(offsets: &PyDebugOffsets, fallback: usize) -> usize {
-    nonzero_usize(offsets.pyobject.size)
-        .map(|size| size + ISIZE_BYTES)
-        .unwrap_or(fallback)
+fn pyvar_object_payload_offset(offsets: &PyDebugOffsets, _fallback: usize) -> usize {
+    offsets.pyobject.size.as_usize() + ISIZE_BYTES
 }
 
 pub(crate) fn member_descriptor_layout(offsets: &PyDebugOffsets) -> MemberDescriptorLayout {
@@ -490,19 +486,23 @@ pub(crate) fn member_def_is_absolute_object_slot(
         && member_offset >= 0
 }
 
-pub(crate) fn heap_type_cached_keys_offset(offsets: &PyDebugOffsets) -> Option<usize> {
+pub(crate) fn heap_type_cached_keys_offset(offsets: &PyDebugOffsets) -> usize {
     // Python 3.15 exports this directly. Older layouts do not, but they do
     // export `PyTypeObject` size, so the heap-type payload prefix can still
     // locate `ht_cached_keys` without baking in byte offsets.
-    nonzero_usize(offsets.heap_type_object.ht_cached_keys).or_else(|| {
-        nonzero_usize(offsets.type_object.size)
-            .map(|size| size + std::mem::offset_of!(HeapTypeObjectPayload, ht_cached_keys))
-    })
+    offsets.heap_type_object.map_or_else(
+        || {
+            offsets.type_object.size.as_usize()
+                + std::mem::offset_of!(HeapTypeObjectPayload, ht_cached_keys)
+        },
+        |offsets| offsets.ht_cached_keys.as_usize(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroUsize;
 
     #[repr(C)]
     struct FreeThreadedPyObjectPrefix {
@@ -518,7 +518,7 @@ mod tests {
     #[test]
     fn type_object_fallback_offsets_cover_descriptor_fields() {
         // GIVEN
-        let offsets = PyDebugOffsets::default();
+        let offsets = crate::offsets::test_offsets();
 
         // WHEN
         let layout = type_object_layout(&offsets);
@@ -526,22 +526,26 @@ mod tests {
         // THEN
         assert_eq!(
             layout.tp_dict,
-            std::mem::offset_of!(TypeObjectPrefixFallback, payload)
+            offsets.pyobject.size.as_usize()
+                + ISIZE_BYTES
                 + std::mem::offset_of!(TypeObjectPayload, tp_dict)
         );
         assert_eq!(
             layout.tp_descr_set,
-            std::mem::offset_of!(TypeObjectPrefixFallback, payload)
+            offsets.pyobject.size.as_usize()
+                + ISIZE_BYTES
                 + std::mem::offset_of!(TypeObjectPayload, tp_descr_set)
         );
         assert_eq!(
             layout.tp_dictoffset,
-            std::mem::offset_of!(TypeObjectPrefixFallback, payload)
+            offsets.pyobject.size.as_usize()
+                + ISIZE_BYTES
                 + std::mem::offset_of!(TypeObjectPayload, tp_dictoffset)
         );
         assert_eq!(
             layout.tp_mro,
-            std::mem::offset_of!(TypeObjectPrefixFallback, payload)
+            offsets.pyobject.size.as_usize()
+                + ISIZE_BYTES
                 + std::mem::offset_of!(TypeObjectPayload, tp_mro)
         );
         assert!(layout.tp_dict < layout.tp_descr_set);
@@ -552,8 +556,12 @@ mod tests {
     #[test]
     fn type_object_fallback_offsets_follow_pyobject_header_size() {
         // GIVEN
-        let mut offsets = PyDebugOffsets::default();
-        offsets.pyobject.size = std::mem::size_of::<FreeThreadedPyObjectPrefix>() as u64;
+        let mut offsets = crate::offsets::test_offsets();
+        let Some(size) = NonZeroUsize::new(std::mem::size_of::<FreeThreadedPyObjectPrefix>())
+        else {
+            panic!("test object prefix must be nonempty");
+        };
+        offsets.pyobject.size = crate::offsets::RemoteStructSize::new(size);
 
         // WHEN
         let layout = type_object_layout(&offsets);
@@ -561,28 +569,12 @@ mod tests {
         // THEN
         let payload = std::mem::size_of::<FreeThreadedPyObjectPrefix>() + ISIZE_BYTES;
         assert_eq!(
-            layout.tp_name,
-            payload + std::mem::offset_of!(TypeObjectPayload, tp_name)
-        );
-        assert_eq!(
-            layout.tp_basicsize,
-            payload + std::mem::offset_of!(TypeObjectPayload, tp_basicsize)
-        );
-        assert_eq!(
-            layout.tp_flags,
-            payload + std::mem::offset_of!(TypeObjectPayload, tp_flags)
-        );
-        assert_eq!(
             layout.tp_dict,
             payload + std::mem::offset_of!(TypeObjectPayload, tp_dict)
         );
         assert_eq!(
             layout.tp_descr_set,
             payload + std::mem::offset_of!(TypeObjectPayload, tp_descr_set)
-        );
-        assert_eq!(
-            layout.tp_dictoffset,
-            payload + std::mem::offset_of!(TypeObjectPayload, tp_dictoffset)
         );
         assert_eq!(
             layout.tp_mro,
@@ -593,12 +585,13 @@ mod tests {
     #[test]
     fn member_descriptor_layout_points_to_member_def_pointer() {
         // GIVEN / WHEN
-        let layout = member_descriptor_layout(&PyDebugOffsets::default());
+        let offsets = crate::offsets::test_offsets();
+        let layout = member_descriptor_layout(&offsets);
 
         // THEN
         assert_eq!(
             layout.d_member,
-            std::mem::offset_of!(PyMemberDescrObjectPrefix, payload)
+            offsets.pyobject.size.as_usize()
                 + std::mem::offset_of!(PyMemberDescrObjectPayload, d_member)
         );
         assert_eq!(layout.size, layout.d_member + PTR_BYTES);
@@ -607,8 +600,12 @@ mod tests {
     #[test]
     fn member_descriptor_layout_follows_pyobject_header_size() {
         // GIVEN
-        let mut offsets = PyDebugOffsets::default();
-        offsets.pyobject.size = std::mem::size_of::<FreeThreadedPyObjectPrefix>() as u64;
+        let mut offsets = crate::offsets::test_offsets();
+        let Some(size) = NonZeroUsize::new(std::mem::size_of::<FreeThreadedPyObjectPrefix>())
+        else {
+            panic!("test object prefix must be nonempty");
+        };
+        offsets.pyobject.size = crate::offsets::RemoteStructSize::new(size);
 
         // WHEN
         let layout = member_descriptor_layout(&offsets);
@@ -625,16 +622,18 @@ mod tests {
     #[test]
     fn heap_type_cached_keys_fallback_uses_named_payload_field() {
         // GIVEN
-        let mut offsets = PyDebugOffsets::default();
-        offsets.type_object.size = std::mem::size_of::<TypeObjectPrefixFallback>() as u64;
+        let mut offsets = crate::offsets::test_offsets();
+        offsets.heap_type_object = None;
+        let Some(size) = NonZeroUsize::new(std::mem::size_of::<TypeObjectPrefixFallback>()) else {
+            panic!("test type object prefix must be nonempty");
+        };
+        offsets.type_object.size = crate::offsets::RemoteStructSize::new(size);
 
         // WHEN / THEN
         assert_eq!(
             heap_type_cached_keys_offset(&offsets),
-            Some(
-                std::mem::size_of::<TypeObjectPrefixFallback>()
-                    + std::mem::offset_of!(HeapTypeObjectPayload, ht_cached_keys)
-            )
+            std::mem::size_of::<TypeObjectPrefixFallback>()
+                + std::mem::offset_of!(HeapTypeObjectPayload, ht_cached_keys)
         );
     }
 

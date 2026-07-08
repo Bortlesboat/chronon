@@ -57,7 +57,7 @@ def _is_permission_like_attach_error(message: str) -> bool:
 
 
 def _probe_attach_permission(
-    action: Callable[[int], None],
+    action: Callable[[int], object],
     timeout: float = 2.0,
 ) -> str | None:
     """Probe whether *action(pid)* succeeds on a child process.

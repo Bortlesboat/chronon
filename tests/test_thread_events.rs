@@ -16,10 +16,18 @@ use std::io::{Read, Write};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use chronon_process::NativeThreadId;
 use chronon_suspend::ProcessController;
 use common::{accept_with_timeout, create_server_socket_ephemeral, wait_for_signal, PythonFixture};
 
 static TEST_SERIAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn native_tid(raw: i32) -> NativeThreadId {
+    let Ok(tid) = NativeThreadId::try_from(raw) else {
+        panic!("test native thread id must be positive");
+    };
+    tid
+}
 
 fn test_serial_guard() -> MutexGuard<'static, ()> {
     TEST_SERIAL_LOCK
@@ -472,7 +480,9 @@ time.sleep(1)
     // This must complete without hanging — if a CLONE event arrives during
     // detach, the child must be detached too.
     let detach_start = Instant::now();
-    controller.detach_all();
+    controller
+        .detach_all()
+        .expect("detach should converge while threads are being created");
     let detach_duration = detach_start.elapsed();
 
     // THEN
@@ -556,8 +566,8 @@ fn test_stop_thread_returns_when_process_exits() {
 
     let start = Instant::now();
     loop {
-        match controller.stop_thread(pid) {
-            Err(chronon_suspend::Error::ProcessNotFound(_)) => break,
+        match controller.stop_thread(native_tid(pid)) {
+            Err(chronon_suspend::Error::ThreadNotFound { .. }) => break,
             Ok(stopped) => {
                 let _ = controller.continue_thread(stopped, None);
             }

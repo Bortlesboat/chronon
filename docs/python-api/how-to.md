@@ -90,6 +90,7 @@ slightly more overhead:
 job = chronon.profile_process(
     pid=proc.pid,
     output_path="profile.bin",
+    duration_secs=10.0,
     sample_interval_us=100,  # 10 kHz
 )
 ```
@@ -130,8 +131,8 @@ profile = chronon.read_profile("self.bin")
 print(f"Captured {profile.sample_count} samples")
 ```
 
-`profile_self()` calls `profile_process(os.getpid(), ...)` with a long
-duration and automatically cancels and waits on exit. You get a
+`profile_self()` calls `profile_process(os.getpid(), duration_secs=None, ...)`
+and automatically cancels and waits on exit. You get a
 `ProfileProcessJob` as the context variable, which you can also poll or
 cancel early if needed.
 
@@ -180,13 +181,15 @@ from collections import Counter
 
 profile = chronon.read_profile("profile.bin")
 line_times = Counter()
+interval_us = profile.sample_interval_us
+assert interval_us is not None
 
 for sample in profile:
     if len(sample) == 0:
         continue
     leaf = sample[0]
     if "my_module.py" in leaf.file:
-        line_times[leaf.line] += profile.sample_interval_us
+        line_times[leaf.line] += interval_us
 
 print("Hottest lines (self time):")
 for line, time_us in line_times.most_common(10):
@@ -198,11 +201,13 @@ gets credit):
 
 ```python
 cumulative = Counter()
+interval_us = profile.sample_interval_us
+assert interval_us is not None
 for sample in profile:
     seen = set()
     for frame in sample:
         if "my_module.py" in frame.file and frame.line not in seen:
-            cumulative[frame.line] += profile.sample_interval_us
+            cumulative[frame.line] += interval_us
             seen.add(frame.line)
 
 print("\nCumulative time:")
@@ -319,18 +324,21 @@ from collections import Counter
 job = chronon.profile_process(
     pid=12345,
     output_path="cpu_only.bin",
+    duration_secs=10.0,
     mode=chronon.types.SamplingMode.CpuOnly,
 )
 result = job.wait(timeout=30.0)
 
 cpu_profile = chronon.read_profile("cpu_only.bin")
 line_times = Counter()
+interval_us = cpu_profile.sample_interval_us
+assert interval_us is not None
 for sample in cpu_profile:
     if len(sample) == 0:
         continue
     leaf = sample[0]
     if "my_module.py" in leaf.file:
-        line_times[leaf.line] += cpu_profile.sample_interval_us
+        line_times[leaf.line] += interval_us
 
 for line, time_us in line_times.most_common(5):
     print(f"  line {line}: {time_us / 1000:.0f}ms on-CPU self time")
@@ -361,6 +369,7 @@ import chronon
 job = chronon.profile_process(
     pid=12345,
     output_path="gil.bin",
+    duration_secs=10.0,
     mode=chronon.types.SamplingMode.GilOnly,
 )
 result = job.wait(timeout=30.0)
@@ -417,11 +426,13 @@ from collections import Counter
 
 gil_profile = chronon.read_profile("gil.bin")
 line_times = Counter()
+interval_us = gil_profile.sample_interval_us
+assert interval_us is not None
 for sample in gil_profile:
     if len(sample) == 0:
         continue
     leaf = sample[0]
-    line_times[leaf.line] += gil_profile.sample_interval_us
+    line_times[leaf.line] += interval_us
 
 print("\nHottest lines under GIL (self time):")
 for line, time_us in line_times.most_common(5):
@@ -459,6 +470,7 @@ import chronon
 job = chronon.profile_process(
     pid=12345,
     output_path="native.bin",
+    duration_secs=10.0,
     native=True,
 )
 result = job.wait(timeout=30.0)
@@ -560,12 +572,15 @@ profiles of different lengths are comparable:
 ```python
 def self_line_times(profile, source_file):
     times = Counter()
+    interval_us = profile.sample_interval_us
+    if interval_us is None:
+        raise ValueError("profile has no sample interval")
     for sample in profile:
         if len(sample) == 0:
             continue
         leaf = sample[0]
         if source_file in leaf.file:
-            times[leaf.line] += profile.sample_interval_us
+            times[leaf.line] += interval_us
     return times
 
 bt = before.sample_count or 1
@@ -574,8 +589,11 @@ before_times = self_line_times(before, "my_module.py")
 after_times = self_line_times(after, "my_module.py")
 
 # Normalize to percentages
-before_total_us = bt * before.sample_interval_us
-after_total_us = at * after.sample_interval_us
+before_interval_us = before.sample_interval_us
+after_interval_us = after.sample_interval_us
+assert before_interval_us is not None and after_interval_us is not None
+before_total_us = bt * before_interval_us
+after_total_us = at * after_interval_us
 
 before_pct = {ln: t / before_total_us * 100 for ln, t in before_times.items()}
 after_pct = {ln: t / after_total_us * 100 for ln, t in after_times.items()}
@@ -633,6 +651,7 @@ import chronon
 job = chronon.profile_process(
     pid=12345,
     output_path="opcodes.bin",
+    duration_secs=10.0,
     opcodes=True,
 )
 result = job.wait(timeout=30.0)
@@ -705,6 +724,7 @@ import chronon
 job = chronon.profile_process(
     pid=12345,
     output_path="profile.bin",
+    duration_secs=10.0,
     blocking=True,
 )
 result = job.wait(timeout=30.0)
@@ -735,6 +755,7 @@ You can combine blocking with any other option:
 job = chronon.profile_process(
     pid=12345,
     output_path="profile.bin",
+    duration_secs=10.0,
     blocking=True,
     native=True,
     mode=chronon.types.SamplingMode.CpuOnly,
@@ -1052,7 +1073,7 @@ import chronon
 
 pid = 12345
 if chronon.is_python_process(pid):
-    job = chronon.profile_process(pid, "profile.bin")
+    job = chronon.profile_process(pid, "profile.bin", duration_secs=10.0)
     result = job.wait(timeout=30.0)
     print(f"Profiled {result.sample_count} samples")
 else:
@@ -1150,14 +1171,16 @@ total = profile.sample_count or 1
 from collections import Counter
 
 line_times = Counter()
+interval_us = profile.sample_interval_us
+assert interval_us is not None
 for sample in profile:
     if len(sample) == 0:
         continue
     leaf = sample[0]
     if "main_benchmark.py" in leaf.file:
-        line_times[leaf.line] += profile.sample_interval_us
+        line_times[leaf.line] += interval_us
 
-total_us = total * profile.sample_interval_us
+total_us = total * interval_us
 thresholds = {
     42: 30.0,  # line 42 should be < 30% of total time
     67: 10.0,  # line 67 should be < 10% of total time

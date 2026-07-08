@@ -11,12 +11,12 @@
 //!
 //! ```rust,no_run
 //! use chronon_python_engine::{is_python_process, runtime, offsets};
-//! use chronon_process::{attach, ProcessMemory, RemoteAddress};
+//! use chronon_process::{attach, Pid, ProcessMemory, RemoteAddress};
 //!
 //! let pid = 12345;
 //!
 //! // Quick check: does this PID expose CPython's runtime marker?
-//! if !is_python_process(pid) {
+//! if !is_python_process(pid)? {
 //!     println!("not a Python process");
 //!     return Ok(());
 //! }
@@ -29,8 +29,10 @@
 //! // This table (available in upstream CPython 3.13+ and Chronon's patched
 //! // 3.12 runtime) also tells us the byte offset of every internal field we
 //! // need for frame walking.
-//! let handle = attach(pid)?;
-//! let size = offsets::debug_offsets_size_for_version(3, 13).unwrap();
+//! let handle = attach(Pid::from_raw(pid))?;
+//! let Some(size) = offsets::debug_offsets_size_for_version(3, 13) else {
+//!     return Ok(());
+//! };
 //! let raw = handle.read_memory(RemoteAddress::new(runtime_addr), size)?;
 //! if let Some(parsed) = offsets::parse_debug_offsets(&raw) {
 //!     println!("Python {}.{}.{}",
@@ -74,8 +76,9 @@
 //!
 //! The types in this crate map directly to these steps:
 //! [`runtime::search`] handles step 1, [`offsets`] handles step 2, and the
-//! typed readers in [`objects`] ([`RemoteInterpreterFrame`],
-//! [`RemoteThreadState`], [`RemoteCodeObject`]) handle steps 3-5. All
+//! typed readers in [`objects`] ([`RemoteInterpreterState`],
+//! [`RemoteInterpreterFrame`], [`RemoteThreadState`], [`RemoteCodeObject`])
+//! handle steps 3-5. All
 //! memory reads go through `chronon-process`'s `ProcessMemory` trait, so
 //! the same code works against live processes and Linux core files.
 //!
@@ -88,9 +91,9 @@
 //! [`PythonRuntime`] is an enum that encodes version-specific behavior
 //! (GIL vs free-threaded, 3.13 vs 3.14+). It's constructed from the debug
 //! offsets and provides methods like `is_free_threaded()`,
-//! `normalize_code_addr()`, and `is_thread_active()` that abstract over
-//! version differences. The typed readers ([`RemoteInterpreterFrame`],
-//! [`RemoteCodeObject`], [`RemoteThreadState`])
+//! `normalize_code_addr()`, and `thread_has_gil()` that abstract over
+//! version differences. The typed readers ([`RemoteInterpreterState`],
+//! [`RemoteInterpreterFrame`], [`RemoteCodeObject`], [`RemoteThreadState`])
 //! know how to read their respective CPython structs from process memory
 //! given the debug offsets.
 //!
@@ -99,17 +102,20 @@
 //!
 //! ```rust
 //! use chronon_python_engine::buffer::{get_member_u64, get_member_i32};
+//! # fn main() -> chronon_process::Result<()> {
 //!
 //! // Simulate a struct read from process memory into a local buffer.
 //! let mut buf = vec![0u8; 0x28];
 //! buf[0x10..0x18].copy_from_slice(&42u64.to_ne_bytes());
 //! buf[0x20..0x24].copy_from_slice(&(-1i32).to_ne_bytes());
 //!
-//! let val = get_member_u64(&buf, 0x10);
+//! let val = get_member_u64(&buf, 0x10)?;
 //! assert_eq!(val, 42);
 //!
-//! let neg = get_member_i32(&buf, 0x20);
+//! let neg = get_member_i32(&buf, 0x20)?;
 //! assert_eq!(neg, -1);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Version handling
@@ -131,21 +137,25 @@ pub mod types;
 // Re-export key types at crate root for convenience
 pub use buffer::{
     get_member_address, get_member_i32, get_member_i64, get_member_i8, get_member_isize,
-    get_member_u32, get_member_u64, get_member_usize, BufferReadable, RemoteStructReadSize,
+    get_member_u32, get_member_u64, get_member_usize, read_member, BufferReadable,
+    RemoteStructReadSize,
 };
 pub use objects::preview;
+pub use objects::{
+    clear_last_profiled_frames, read_interpreters_head, InterpreterStateWalk, LinkedListWalkError,
+    RemoteBytesObject, RemoteCodeObject, RemoteGcRuntimeState, RemoteInterpreterFrame,
+    RemoteInterpreterState, RemoteInterpreterStateReadSpec, RemoteThreadState, ThreadStateWalk,
+    TlbcArrayError,
+};
 pub use objects::{
     parse_linetable, read_ptr, read_py_bytes_preview, read_py_bytes_raw, read_py_long,
     read_py_str_preview, read_py_str_raw, LocalBinding, LocalRenderMode, NodeKind,
 };
-pub use objects::{
-    RemoteBytesObject, RemoteCodeObject, RemoteGcRuntimeState, RemoteInterpreterFrame,
-    RemoteThreadState,
-};
 pub use runtime::PythonRuntime;
 pub use types::address::{
     CodeObjectAddr, CodeObjectMarker, FrameAddr, FrameMarker, InterpreterStateAddr,
-    InterpreterStateMarker, ObjectAddr, ObjectType, ThreadStateAddr, ThreadStateMarker,
+    InterpreterStateMarker, ObjectAddr, ObjectType, PythonThreadId, ThreadStateAddr,
+    ThreadStateMarker,
 };
 pub use types::frame::{
     FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList, SYNTHETIC_FILENAME,
@@ -170,9 +180,7 @@ pub fn validate_debug_offsets(
     debug_offsets: &offsets::PyDebugOffsets,
 ) -> chronon_process::Result<()> {
     if !debug_offsets.validate_cookie() {
-        return Err(Error::RuntimeError(
-            "Can't determine the Python version of the remote process".to_string(),
-        ));
+        return Err(Error::InvalidDebugOffsetsCookie);
     }
 
     Ok(())
@@ -180,18 +188,14 @@ pub fn validate_debug_offsets(
 
 /// Check if a process is a Python process by looking for `PyRuntime`.
 ///
-/// Returns `false` for any error including EACCES; use
-/// [`try_is_python_process`] to distinguish "not Python" from "couldn't tell".
-#[must_use]
-pub fn is_python_process(pid: libc::pid_t) -> bool {
-    try_is_python_process(pid).is_ok()
-}
-
-/// Fallible variant of [`is_python_process`]: `Ok(())` is Python,
-/// `Err(_)` with `is_not_python()` is genuinely not Python, any other
-/// `Err(_)` is a probe failure (typically EACCES on `/proc/<pid>/maps`).
-pub fn try_is_python_process(pid: libc::pid_t) -> chronon_process::Result<()> {
-    runtime::search::get_py_runtime_address(pid).map(|_| ())
+/// # Errors
+/// Returns an error when the process cannot be inspected.
+pub fn is_python_process(pid: libc::pid_t) -> chronon_process::Result<bool> {
+    match runtime::search::get_py_runtime_address(pid) {
+        Ok(_) => Ok(true),
+        Err(error) if error.is_not_python() => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub use chronon_process::startup::is_python_module;

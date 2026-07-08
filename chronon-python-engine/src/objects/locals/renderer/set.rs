@@ -14,6 +14,7 @@
 //! leaves empty and deleted slots interleaved with live entries. That is why
 //! traversal scans the full table region and filters entry state per slot.
 
+use super::nonnegative_size;
 use crate::buffer::{get_member_isize, get_member_usize};
 use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::{set_entry_layout, set_object_layout, SetObjectLayout};
@@ -26,7 +27,9 @@ const ISIZE_BYTES: usize = std::mem::size_of::<isize>();
 const SET_DUMMY_HASH: isize = -1;
 
 fn set_object_read_size(offsets: &PyDebugOffsets, layout: SetObjectLayout) -> usize {
-    (offsets.set_object.size as usize)
+    offsets
+        .set_object
+        .map_or(0, |offsets| offsets.size.as_usize())
         .max(layout.used + ISIZE_BYTES)
         .max(layout.mask + ISIZE_BYTES)
         .max(layout.table + PTR_BYTES)
@@ -40,7 +43,7 @@ pub(super) fn read_set_used_hint<P: ProcessMemory>(
     let layout = set_object_layout(offsets);
     let read_size = set_object_read_size(offsets, layout);
     let buf = handle.read_memory(addr, read_size)?;
-    Ok(get_member_isize(&buf, layout.used).max(0) as usize)
+    nonnegative_size(get_member_isize(&buf, layout.used)?, "set used count")
 }
 
 pub(super) struct SetCursor {
@@ -62,13 +65,13 @@ impl SetCursor {
         let read_size = set_object_read_size(offsets, layout);
         let buf = handle.read_memory(addr, read_size)?;
 
-        let mask = get_member_isize(&buf, layout.mask);
-        let table = RemoteAddress::new(get_member_usize(&buf, layout.table));
-        let slots = if mask < 0 {
-            0
-        } else {
-            (mask as usize).saturating_add(1)
-        };
+        let mask = get_member_isize(&buf, layout.mask)?;
+        let table = RemoteAddress::new(get_member_usize(&buf, layout.table)?);
+        let slots = nonnegative_size(mask, "set table mask")?
+            .checked_add(1)
+            .ok_or_else(|| {
+                chronon_process::Error::InvalidData("set slot count overflow".to_string())
+            })?;
         let entry = set_entry_layout();
         Ok(Self {
             table,
@@ -90,13 +93,13 @@ impl<P: ProcessMemory> ChildCursor<P> for SetCursor {
         while self.idx < self.slots {
             let i = self.idx;
             self.idx += 1;
-            let entry_addr = self.table + i * self.entry_size;
+            let entry_addr = crate::types::checked_remote_add(self.table, i * self.entry_size)?;
             let entry_buf = match handle.read_memory(entry_addr, self.entry_size) {
                 Ok(buf) => buf,
                 Err(_) => return Ok(None),
             };
-            let key_addr = RemoteAddress::new(get_member_usize(&entry_buf, self.key_off));
-            let hash = get_member_isize(&entry_buf, self.hash_off);
+            let key_addr = RemoteAddress::new(get_member_usize(&entry_buf, self.key_off)?);
+            let hash = get_member_isize(&entry_buf, self.hash_off)?;
             if key_addr.is_null() || hash == SET_DUMMY_HASH {
                 continue;
             }

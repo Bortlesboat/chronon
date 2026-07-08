@@ -56,12 +56,14 @@ result = job.wait(timeout=30.0)
 profile = chronon.read_profile("profile.bin")
 from collections import Counter
 line_times = Counter()
+interval_us = profile.sample_interval_us
+assert interval_us is not None
 for sample in profile:
     if len(sample) == 0:
         continue
     leaf = sample[0]
     if "my_module.py" in leaf.file:
-        line_times[leaf.line] += profile.sample_interval_us
+        line_times[leaf.line] += interval_us
 
 for line, time_us in line_times.most_common(5):
     print(f"  line {line}: {time_us / 1000:.1f}ms self")

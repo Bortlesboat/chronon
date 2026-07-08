@@ -1,27 +1,31 @@
 //! Binary collector for Chronon's binary sample format (`.chronon` or `.bin`).
 //!
 //! `--hide-importlib` and runtime filtering are applied at write time. The
-//! binary frame record does not carry `should_ignore`, so the runtime filter
+//! binary frame record does not carry `is_python_runtime`, so the runtime filter
 //! can't be reapplied on replay — applying it here keeps capture and replay
 //! in agreement.
 
 use std::fs::File;
 use std::io::BufWriter;
+use std::path::Path;
 
-use super::binary_format::{ProfileFramePosition, ProfileWriter, StatusFlags, WriteOptions};
+use super::binary_format::{
+    Error as BinaryError, ProfileFramePosition, ProfileProcessId, ProfileWriter,
+    Result as BinaryResult, StatusFlags, WriteOptions,
+};
 use super::stacks::FrameFilters;
-use super::utils::write_unknown_pc_name;
+use super::utils::unknown_pc_name;
 use chronon_unwind::types::{FrameList, FrameRef};
 
-use super::Collector;
+use super::{Collector, SampleInterval};
 
 /// Binary collector that writes stack samples to the binary format.
 pub struct BinaryCollector {
     writer: ProfileWriter<BufWriter<File>>,
     frame_indices: Vec<u32>,
-    unknown_pc_scratch: String,
     sample_count: u64,
     filters: FrameFilters,
+    positions: bool,
 }
 
 impl BinaryCollector {
@@ -30,31 +34,19 @@ impl BinaryCollector {
     /// # Errors
     /// Returns an I/O error if the output file cannot be created.
     pub fn new(
-        output: &str,
+        output: impl AsRef<Path>,
         python_version: (u8, u8, u8),
         start_timestamp_us: u64,
-        sample_interval_us: u64,
+        sample_interval_us: SampleInterval,
         compression: bool,
     ) -> std::io::Result<Self> {
-        #[cfg(feature = "compression")]
         let write_options = if compression {
             WriteOptions::zstd()
         } else {
             WriteOptions::no_compression()
         };
 
-        #[cfg(not(feature = "compression"))]
-        let write_options = {
-            if compression {
-                return Err(std::io::Error::other(
-                    "binary compression requested, but compression feature is not enabled",
-                ));
-            }
-            WriteOptions::no_compression()
-        };
-
-        let mut writer = ProfileWriter::create(output, write_options)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut writer = ProfileWriter::create(output, write_options)?;
 
         writer.set_python_version(python_version.0, python_version.1, python_version.2);
         writer.set_start_timestamp(start_timestamp_us);
@@ -63,24 +55,49 @@ impl BinaryCollector {
         Ok(Self {
             writer,
             frame_indices: Vec::with_capacity(128),
-            unknown_pc_scratch: String::with_capacity(32),
             sample_count: 0,
             filters: FrameFilters::default(),
+            positions: false,
         })
     }
 
-    /// Drop native frames marked as Python runtime internals.
+    super::frame_filter_builders!();
+
+    /// Preserve complete Python source ranges in the frame table.
     #[must_use]
-    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
-        self.filters.python_runtime = filter;
+    pub fn with_positions(mut self, positions: bool) -> Self {
+        self.positions = positions;
         self
     }
 
-    /// Drop importlib bootstrap frames from collected stacks.
-    #[must_use]
-    pub fn with_hide_importlib(mut self, hide: bool) -> Self {
-        self.filters.importlib = hide;
-        self
+    /// Write a snapshot to a filesystem path while keeping the collector open.
+    pub fn snapshot_path(&mut self, output: &Path) -> std::io::Result<()> {
+        self.writer.snapshot(output)?;
+        Ok(())
+    }
+
+    /// Record one sample, dropping empty or fully filtered stacks.
+    pub fn record_sample(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        timestamp_us: u64,
+        frame_list: &FrameList,
+        status: chronon_unwind::python::stack::ThreadStatus,
+    ) -> BinaryResult<()> {
+        if self.write_frame_list(
+            process_id,
+            thread_id,
+            timestamp_us,
+            frame_list,
+            status.into(),
+        )? {
+            self.sample_count = self
+                .sample_count
+                .checked_add(1)
+                .ok_or(BinaryError::IntegerOverflow("collector sample count"))?;
+        }
+        Ok(())
     }
 
     /// Returns true if a sample was actually written; empty (or fully filtered)
@@ -92,7 +109,7 @@ impl BinaryCollector {
         timestamp_us: u64,
         frame_list: &FrameList,
         status: StatusFlags,
-    ) -> bool {
+    ) -> BinaryResult<bool> {
         self.frame_indices.clear();
 
         for frame_ref in frame_list.iter_all_flamegraph_order() {
@@ -100,33 +117,56 @@ impl BinaryCollector {
                 continue;
             }
             let frame_idx = match frame_ref {
-                FrameRef::Python(pf) => self.writer.intern_frame_with_opcode(
-                    pf.file_name.as_ref(),
-                    pf.func_name.as_ref(),
-                    pf.location.lineno,
-                    pf.opcode,
-                ),
+                FrameRef::Python(pf) => {
+                    if self.positions {
+                        self.writer.intern_frame_with_position(
+                            pf.file_name.as_ref(),
+                            pf.func_name.as_ref(),
+                            ProfileFramePosition {
+                                lineno: pf.location.lineno,
+                                end_lineno: pf.location.end_lineno,
+                                column: pf.location.column,
+                                end_column: pf.location.end_column,
+                                opcode: pf.opcode,
+                            },
+                        )?
+                    } else {
+                        self.writer.intern_frame_with_opcode(
+                            pf.file_name.as_ref(),
+                            pf.func_name.as_ref(),
+                            pf.location.lineno,
+                            pf.opcode,
+                        )?
+                    }
+                }
                 FrameRef::Native(nf) => {
                     if let Some(ref sym) = nf.symbol {
                         self.writer.intern_native_frame_with_position(
                             sym.file.as_deref().unwrap_or(sym.module.as_ref()),
                             sym.name.as_ref(),
                             ProfileFramePosition {
-                                column: sym.column.map_or(-1, |c| c as i32),
+                                column: sym
+                                    .column
+                                    .map(i32::try_from)
+                                    .transpose()
+                                    .map_err(|_| BinaryError::IntegerOverflow("frame column"))?
+                                    .unwrap_or(-1),
                                 ..ProfileFramePosition::line_only(
-                                    // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX.
-                                    sym.line.map_or(-1, |l| l as i32),
+                                    sym.line
+                                        .map(i32::try_from)
+                                        .transpose()
+                                        .map_err(|_| BinaryError::IntegerOverflow("frame line"))?
+                                        .unwrap_or(-1),
                                 )
                             },
-                        )
+                        )?
                     } else {
-                        self.unknown_pc_scratch.clear();
-                        let _ = write_unknown_pc_name(&mut self.unknown_pc_scratch, nf.pc);
+                        let unknown_pc = unknown_pc_name(nf.pc);
                         self.writer.intern_native_frame_with_position(
                             "<unknown>",
-                            &self.unknown_pc_scratch,
+                            &unknown_pc,
                             ProfileFramePosition::line_only(-1),
-                        )
+                        )?
                     }
                 }
             };
@@ -134,17 +174,20 @@ impl BinaryCollector {
         }
 
         if self.frame_indices.is_empty() {
-            return false;
+            return Ok(false);
         }
 
+        let thread_id = chronon_unwind::NativeThreadId::try_from(thread_id)
+            .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;
+        let process_id = ProfileProcessId::try_from(process_id)?;
         self.writer.write_sample_raw(
             thread_id,
-            process_id as u32,
+            process_id,
             timestamp_us,
             status,
             &self.frame_indices,
-        );
-        true
+        )?;
+        Ok(true)
     }
 }
 
@@ -157,28 +200,17 @@ impl Collector for BinaryCollector {
         frame_list: &FrameList,
         status: chronon_unwind::python::stack::ThreadStatus,
     ) -> std::io::Result<()> {
-        if self.write_frame_list(
-            process_id,
-            thread_id,
-            timestamp_us,
-            frame_list,
-            status.into(),
-        ) {
-            self.sample_count += 1;
-        }
+        self.record_sample(process_id, thread_id, timestamp_us, frame_list, status)?;
         Ok(())
     }
 
     fn snapshot(&mut self, output: &str) -> std::io::Result<()> {
-        self.writer
-            .snapshot(output)
-            .map_err(|e| std::io::Error::other(e.to_string()))
+        self.snapshot_path(Path::new(output))
     }
 
     fn finish(self: Box<Self>, _output: &str) -> std::io::Result<()> {
-        self.writer
-            .finish()
-            .map_err(|e| std::io::Error::other(e.to_string()))
+        self.writer.finish()?;
+        Ok(())
     }
 
     fn sample_count(&self) -> u64 {

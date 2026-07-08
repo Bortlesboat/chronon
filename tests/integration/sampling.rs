@@ -138,7 +138,7 @@ fn assert_interpreter_has_func(interp: &InterpreterResult, func_names: &[&str], 
     let has_func = interp
         .threads
         .iter()
-        .flat_map(|t| t.stack.frames())
+        .flat_map(|t| t.stack.iter_all())
         .any(|f| func_names.iter().any(|name| f.is_func(name)));
     assert!(
         has_func,
@@ -267,7 +267,7 @@ fn collect_all_funcnames(trace: &[InterpreterResult]) -> std::collections::HashS
     trace
         .iter()
         .flat_map(|i| i.threads.iter())
-        .flat_map(|t| t.stack.frames())
+        .flat_map(|t| t.stack.iter_all())
         .map(|f| f.func_name().to_string())
         .collect()
 }

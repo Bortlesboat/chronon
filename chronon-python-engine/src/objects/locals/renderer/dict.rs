@@ -21,11 +21,7 @@
 //! or in `ma_values` (split case). Null keys are unused slots, and null values
 //! in either mode are treated as deleted entries and skipped.
 //!
-//! Offset availability also varies by runtime build. When dict object offsets
-//! for `ma_keys` and `ma_values` are present in debug offsets, those are used.
-//! When they are absent, parsing falls back to the compatible dict-object field
-//! layout declared in this module so the same traversal still works.
-
+use super::nonnegative_size;
 use crate::buffer::{get_member_i8, get_member_isize, get_member_usize};
 use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::{
@@ -38,16 +34,6 @@ const U8_FIELD_WIDTH: usize = std::mem::size_of::<u8>();
 const ISIZE_FIELD_WIDTH: usize = std::mem::size_of::<isize>();
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 
-#[repr(C)]
-struct DictObjectFallback {
-    ob_refcnt: usize,
-    ob_type: usize,
-    ma_used: isize,
-    ma_version_tag: u64,
-    ma_keys: usize,
-    ma_values: usize,
-}
-
 struct DictKeysHeader {
     dk_kind: u8,
     nentries: usize,
@@ -59,23 +45,13 @@ pub(super) fn dict_keys_and_values_addrs<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
 ) -> chronon_process::Result<(RemoteAddress, RemoteAddress)> {
-    let ma_keys_off = if offsets.dict_object.ma_keys != 0 {
-        offsets.dict_object.ma_keys as usize
-    } else {
-        // Fallback when dict object offsets are unavailable in debug offsets.
-        std::mem::offset_of!(DictObjectFallback, ma_keys)
-    };
-    let ma_values_off = if offsets.dict_object.ma_values != 0 {
-        offsets.dict_object.ma_values as usize
-    } else {
-        // Fallback when dict object offsets are unavailable in debug offsets.
-        std::mem::offset_of!(DictObjectFallback, ma_values)
-    };
+    let ma_keys_off = offsets.dict_object.ma_keys.as_usize();
+    let ma_values_off = offsets.dict_object.ma_values.as_usize();
     let min_size = ma_values_off + PTR_BYTES;
-    let dict_size = (offsets.dict_object.size as usize).max(min_size);
+    let dict_size = offsets.dict_object.size.as_usize().max(min_size);
     let dict_buf = handle.read_memory(addr, dict_size)?;
-    let keys_addr = RemoteAddress::new(get_member_usize(&dict_buf, ma_keys_off));
-    let values_addr = RemoteAddress::new(get_member_usize(&dict_buf, ma_values_off));
+    let keys_addr = RemoteAddress::new(get_member_usize(&dict_buf, ma_keys_off)?);
+    let values_addr = RemoteAddress::new(get_member_usize(&dict_buf, ma_values_off)?);
     Ok((keys_addr, values_addr))
 }
 
@@ -130,7 +106,10 @@ impl DictCursor {
     ) -> chronon_process::Result<Self> {
         let keys_layout = dict_keys_layout(offsets);
         let header = read_dict_keys_header(handle, offsets, keys_addr)?;
-        let entries_base = keys_addr + keys_layout.dk_indices + header.indices_bytes;
+        let entries_base = crate::types::checked_remote_add(
+            crate::types::checked_remote_add(keys_addr, keys_layout.dk_indices)?,
+            header.indices_bytes,
+        )?;
         let entry_layout = dict_entry_layout(header.dk_kind);
         let values_offset = dict_values_values_offset(offsets);
 
@@ -167,7 +146,10 @@ fn read_dict_keys_header<P: ProcessMemory>(
     let keys_layout = dict_keys_layout(offsets);
     let keys_buf = handle.read_memory(keys_addr, dict_keys_header_read_len(keys_layout))?;
 
-    let log2_index_bytes = get_member_i8(&keys_buf, keys_layout.dk_log2_index_bytes) as u8;
+    let log2_index_bytes = u8::try_from(get_member_i8(&keys_buf, keys_layout.dk_log2_index_bytes)?)
+        .map_err(|_| {
+            chronon_process::Error::InvalidData("negative dict index size exponent".to_string())
+        })?;
     let indices_bytes = if log2_index_bytes >= usize::BITS as u8 {
         0usize
     } else {
@@ -175,8 +157,13 @@ fn read_dict_keys_header<P: ProcessMemory>(
     };
 
     Ok(DictKeysHeader {
-        dk_kind: get_member_i8(&keys_buf, keys_layout.dk_kind) as u8,
-        nentries: get_member_isize(&keys_buf, keys_layout.dk_nentries).max(0) as usize,
+        dk_kind: u8::try_from(get_member_i8(&keys_buf, keys_layout.dk_kind)?).map_err(|_| {
+            chronon_process::Error::InvalidData("negative dict key kind".to_string())
+        })?,
+        nentries: nonnegative_size(
+            get_member_isize(&keys_buf, keys_layout.dk_nentries)?,
+            "dict entry count",
+        )?,
         indices_bytes,
     })
 }
@@ -196,19 +183,23 @@ impl<P: ProcessMemory> ChildCursor<P> for DictCursor {
         while self.idx < self.nentries {
             let i = self.idx;
             self.idx += 1;
-            let entry_addr = self.entries_base + i * self.entry_size;
+            let entry_addr =
+                crate::types::checked_remote_add(self.entries_base, i * self.entry_size)?;
             let entry_buf = match handle.read_memory(entry_addr, self.entry_size) {
                 Ok(buf) => buf,
                 Err(_) => return Ok(None),
             };
 
-            let key_addr = RemoteAddress::new(get_member_usize(&entry_buf, self.entry_key_off));
+            let key_addr = RemoteAddress::new(get_member_usize(&entry_buf, self.entry_key_off)?);
             if key_addr.is_null() {
                 continue;
             }
 
             let value_addr = if !self.values_addr.is_null() {
-                let slot = self.values_addr + self.values_offset + i * PTR_BYTES;
+                let slot = crate::types::checked_remote_add(
+                    crate::types::checked_remote_add(self.values_addr, self.values_offset)?,
+                    i * PTR_BYTES,
+                )?;
                 let value_addr = handle.read_ptr(slot)?;
                 // Split dicts store values out-of-line; null value means a deleted entry.
                 if value_addr.is_null() {
@@ -219,7 +210,7 @@ impl<P: ProcessMemory> ChildCursor<P> for DictCursor {
                 // Combined dicts (general keys) may keep a non-null dummy key with null value
                 // for deleted entries. Skip those tombstones.
                 let value_addr =
-                    RemoteAddress::new(get_member_usize(&entry_buf, self.entry_value_off));
+                    RemoteAddress::new(get_member_usize(&entry_buf, self.entry_value_off)?);
                 if value_addr.is_null() {
                     continue;
                 }

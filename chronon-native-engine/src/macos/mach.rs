@@ -11,12 +11,12 @@ use super::check_kern_return;
 use super::remote_memory::ForeignMemory;
 use crate::capture::CapturedThreadState;
 use crate::error::{Error, Result};
+use chronon_process::capture::CapturedThreadIdentity;
 #[cfg(target_arch = "aarch64")]
 use chronon_process::Aarch64Regs;
-use chronon_process::CapturedRegs;
 #[cfg(target_arch = "x86_64")]
 use chronon_process::X86_64Regs;
-use chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE;
+use chronon_process::{CapturedRegs, LibprocThreadHandle, NativeThreadId};
 use mach2::mach_types::thread_act_t;
 use mach2::message::mach_msg_type_number_t;
 use mach2::port::mach_port_t;
@@ -27,6 +27,7 @@ use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_deallocate;
 use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
 use std::mem;
+use std::num::NonZeroUsize;
 
 #[cfg(target_arch = "x86_64")]
 use mach2::{structs::x86_thread_state64_t, thread_status::x86_THREAD_STATE64};
@@ -60,26 +61,15 @@ pub(crate) struct MachCapture {
 impl MachCapture {
     /// Create a new Mach capture for the given task.
     #[must_use]
-    pub fn new(task: mach_port_t) -> Self {
+    pub fn new(task: mach_port_t, stack_size: NonZeroUsize) -> Self {
         Self {
             task,
-            stack_size: DEFAULT_NATIVE_STACK_SIZE,
+            stack_size: stack_size.get(),
         }
     }
 
-    /// Set the stack capture size.
-    #[must_use]
-    pub fn with_stack_size(mut self, size: usize) -> Self {
-        self.set_stack_size(size);
-        self
-    }
-
-    pub fn set_stack_size(&mut self, size: usize) {
-        self.stack_size = if size == 0 {
-            DEFAULT_NATIVE_STACK_SIZE
-        } else {
-            size
-        };
+    pub fn set_stack_size(&mut self, size: NonZeroUsize) {
+        self.stack_size = size.get();
     }
 
     /// Get the Mach task port.
@@ -160,8 +150,7 @@ impl MachCapture {
             stack_data,
             stack_len,
             stack_base: sp,
-            // Mach thread_act_t (u32) reinterpreted as i32 thread id
-            tid: thread_act as i32,
+            thread_identity: CapturedThreadIdentity::MachPort(thread_act),
         })
     }
 
@@ -233,14 +222,14 @@ impl MachCapture {
             .map_err(|source| Error::MemoryRead {
                 address: sp as usize,
                 size: self.stack_size,
-                source: std::io::Error::other(source.to_string()),
+                source: Box::new(source),
             })
     }
 }
 
 /// Find the Mach thread port matching the given thread ID.
 #[must_use]
-pub fn find_thread_act(thread_acts: &[thread_act_t], tid: u64) -> Option<thread_act_t> {
+pub fn find_thread_act(thread_acts: &[thread_act_t], tid: NativeThreadId) -> Option<thread_act_t> {
     thread_acts
         .iter()
         .copied()
@@ -254,9 +243,9 @@ pub fn find_thread_act(thread_acts: &[thread_act_t], tid: u64) -> Option<thread_
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadIdentifierInfo {
     /// System-wide unique thread identifier.
-    pub thread_id: u64,
+    pub thread_id: NativeThreadId,
     /// libproc thread handle used by `proc_pidinfo(PROC_PIDTHREADINFO, ...)`.
-    pub thread_handle: u64,
+    pub thread_handle: LibprocThreadHandle,
 }
 
 /// Get thread identifier info for a Mach thread.
@@ -310,8 +299,8 @@ pub fn get_thread_identifier(thread_act: thread_act_t) -> Result<ThreadIdentifie
     check_kern_return(kr, "thread_info(THREAD_IDENTIFIER_INFO) failed")?;
 
     Ok(ThreadIdentifierInfo {
-        thread_id: info.thread_id,
-        thread_handle: info.thread_handle,
+        thread_id: NativeThreadId::try_from(info.thread_id)?,
+        thread_handle: LibprocThreadHandle::new(info.thread_handle),
     })
 }
 
@@ -319,7 +308,7 @@ pub fn get_thread_identifier(thread_act: thread_act_t) -> Result<ThreadIdentifie
 ///
 /// # Errors
 /// Returns an error if the Mach `thread_info` call fails.
-pub fn get_thread_id(thread_act: thread_act_t) -> Result<u64> {
+pub fn get_thread_id(thread_act: thread_act_t) -> Result<NativeThreadId> {
     Ok(get_thread_identifier(thread_act)?.thread_id)
 }
 
@@ -327,6 +316,14 @@ pub fn get_thread_id(thread_act: thread_act_t) -> Result<u64> {
 mod tests {
     use super::*;
     use chronon_process::X86_64Regs;
+
+    #[test]
+    fn stack_size_is_explicit() {
+        let mut capture = MachCapture::new(0, NonZeroUsize::MIN);
+        assert_eq!(capture.stack_size, 1);
+        capture.set_stack_size(NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN));
+        assert_eq!(capture.stack_size, 4096);
+    }
 
     #[test]
     fn test_captured_thread_state_read_stack() {
@@ -338,7 +335,7 @@ mod tests {
             ],
             stack_len: 16,
             stack_base: 0x7fff0000,
-            tid: 1234,
+            thread_identity: CapturedThreadIdentity::MachPort(1234),
         };
 
         // Read first u64

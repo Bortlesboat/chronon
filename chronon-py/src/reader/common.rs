@@ -1,7 +1,8 @@
 use crate::error::binary_err_to_py;
 use chronon_formats::collectors::binary_format::ProfileReader;
-use pyo3::exceptions::PyIndexError;
+use pyo3::exceptions::{PyIndexError, PyOverflowError};
 use pyo3::prelude::*;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -15,7 +16,7 @@ pub(super) struct SharedProfileData {
     pub(super) reader: ProfileReader,
     pub(super) python_version: (u8, u8, u8),
     pub(super) start_timestamp_us: u64,
-    pub(super) sample_interval_us: u64,
+    pub(super) sample_interval_us: Option<NonZeroU64>,
     pub(super) sample_count: u64,
     has_opcodes: AtomicU8,
 }
@@ -42,15 +43,6 @@ impl SharedProfileData {
 }
 
 #[inline]
-pub(super) fn opt_pos(val: i32) -> Option<i32> {
-    if val < 0 {
-        None
-    } else {
-        Some(val)
-    }
-}
-
-#[inline]
 pub(super) fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
@@ -61,7 +53,8 @@ pub(super) fn normalize_index(index: isize, len: usize) -> PyResult<usize> {
         return Err(PyIndexError::new_err("index out of range"));
     }
 
-    let len_isize = isize::try_from(len).unwrap_or(isize::MAX);
+    let len_isize = isize::try_from(len)
+        .map_err(|_| PyOverflowError::new_err("sequence length exceeds Python index range"))?;
     let normalized = if index < 0 { len_isize + index } else { index };
     if normalized < 0 || normalized >= len_isize {
         return Err(PyIndexError::new_err("index out of range"));

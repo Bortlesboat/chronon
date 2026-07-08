@@ -4,32 +4,35 @@
 mod command_line;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::File;
+#[cfg(test)]
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use goblin::elf::dynamic::{DT_DEBUG, DT_NULL};
+use goblin::container::Ctx;
+use goblin::elf::dynamic::{Dyn, DT_DEBUG, DT_NULL};
 use goblin::elf::header::ET_CORE;
 use goblin::elf::note::{NT_FILE, NT_PRPSINFO, NT_PRSTATUS};
 use goblin::elf::program_header::{ProgramHeader, PT_DYNAMIC, PT_LOAD, PT_PHDR};
 use goblin::elf::Elf;
-#[cfg(target_pointer_width = "32")]
-use goblin::elf32::dynamic::Dyn as ElfDyn;
-#[cfg(target_pointer_width = "64")]
-use goblin::elf64::dynamic::Dyn as ElfDyn;
-#[cfg(target_pointer_width = "32")]
-use libc::Elf32_Phdr;
-#[cfg(target_pointer_width = "64")]
-use libc::Elf64_Phdr;
-use libc::{AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, NT_AUXV};
+use libc::{AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, NT_AUXV};
 #[cfg(target_arch = "x86_64")]
 use libc::{RBP, RIP, RSP};
 use memmap2::Mmap;
+use scroll::{Endian, Pread};
+
+#[cfg(target_endian = "little")]
+const NATIVE_ENDIAN: Endian = scroll::LE;
+#[cfg(target_endian = "big")]
+const NATIVE_ENDIAN: Endian = scroll::BE;
 
 use crate::debug_log;
-use crate::types::address::RemoteAddress;
-use crate::types::error::{Error, Result};
+use crate::types::address::{NativeThreadId, RemoteAddress};
+use crate::types::error::{BinaryFormat, Error, Result};
 #[cfg(target_arch = "aarch64")]
 use crate::types::registers::Aarch64Regs;
 use crate::types::registers::CapturedRegs;
@@ -111,11 +114,6 @@ struct ElfPrstatus {
 const PRSTATUS_PR_PID_OFFSET: usize = std::mem::offset_of!(ElfPrstatus, pr_pid);
 const PRSTATUS_PR_REG_OFFSET: usize = std::mem::offset_of!(ElfPrstatus, pr_reg);
 
-#[cfg(target_pointer_width = "64")]
-type ElfPhdr = Elf64_Phdr;
-#[cfg(target_pointer_width = "32")]
-type ElfPhdr = Elf32_Phdr;
-
 #[cfg(target_arch = "x86_64")]
 const X86_64_REG_RBP: usize = RBP as usize;
 #[cfg(target_arch = "x86_64")]
@@ -176,7 +174,7 @@ pub struct SharedLibrary {
 /// Thread state extracted from `NT_PRSTATUS` notes in core files
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreThreadState {
-    pub tid: i32,
+    pub tid: NativeThreadId,
     pub regs: CapturedRegs,
 }
 
@@ -187,7 +185,7 @@ struct CachedElf {
 
 #[cfg(target_pointer_width = "64")]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct RDebug {
     r_version: i32,
     _pad: i32,
@@ -200,7 +198,7 @@ struct RDebug {
 
 #[cfg(target_pointer_width = "32")]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct RDebug {
     r_version: i32,
     r_map: u32,
@@ -211,7 +209,7 @@ struct RDebug {
 
 #[cfg(target_pointer_width = "64")]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct LinkMap {
     addr: u64,
     name: u64,
@@ -222,7 +220,7 @@ struct LinkMap {
 
 #[cfg(target_pointer_width = "32")]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct LinkMap {
     addr: u32,
     name: u32,
@@ -233,7 +231,9 @@ struct LinkMap {
 
 /// Core file process handle implementing `ProcessMemory`
 pub struct CoreFileProcess {
+    source_path: PathBuf,
     mmap: Arc<Mmap>,
+    ctx: Ctx,
     program_headers: Vec<ProgramHeader>,
     segments: Vec<ProgramHeader>,
     pub shared_libs: Vec<SharedLibrary>,
@@ -245,7 +245,9 @@ pub struct CoreFileProcess {
 impl Clone for CoreFileProcess {
     fn clone(&self) -> Self {
         Self {
+            source_path: self.source_path.clone(),
             mmap: Arc::clone(&self.mmap),
+            ctx: self.ctx,
             program_headers: self.program_headers.clone(),
             segments: self.segments.clone(),
             shared_libs: self.shared_libs.clone(),
@@ -264,10 +266,13 @@ impl CoreFileProcess {
     }
 
     /// Return the command line recorded in this core file, if present.
-    #[must_use]
-    pub fn command_line(&self) -> Option<String> {
-        let prpsinfo = self.find_note_descriptor(NT_PRPSINFO);
-        command_line::from_core_image(&self.segments, &self.mmap, prpsinfo.as_deref())
+    pub fn command_line(&self) -> Result<Option<String>> {
+        let prpsinfo = self.find_note_descriptor(NT_PRPSINFO)?;
+        Ok(command_line::from_core_image(
+            &self.segments,
+            &self.mmap,
+            prpsinfo.as_deref(),
+        ))
     }
 
     /// Return the command line recorded in a core file without fully opening it.
@@ -276,27 +281,20 @@ impl CoreFileProcess {
     /// Returns an error if the file cannot be opened, mapped, or parsed as an ELF core.
     pub fn command_line_from_path(core_path: &Path) -> Result<Option<String>> {
         let file = File::open(core_path).map_err(|e| {
-            Error::OsError(format!(
-                "Cannot open core file '{}': {}",
-                core_path.display(),
-                e
-            ))
+            Error::Io(e).with_context(format!("cannot open core file '{}'", core_path.display()))
         })?;
 
         let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
-            Error::OsError(format!(
-                "Cannot memory map core file '{}': {}",
-                core_path.display(),
-                e
+            Error::Io(e).with_context(format!(
+                "cannot memory map core file '{}'",
+                core_path.display()
             ))
         })?;
 
-        let elf = Elf::parse(&mmap).map_err(|e| {
-            Error::InvalidData(format!(
-                "Cannot parse core file '{}': {}",
-                core_path.display(),
-                e
-            ))
+        let elf = Elf::parse(&mmap).map_err(|source| Error::BinaryParse {
+            format: BinaryFormat::ElfCore,
+            path: Some(core_path.to_path_buf()),
+            source,
         })?;
 
         if elf.header.e_type != ET_CORE {
@@ -309,7 +307,7 @@ impl CoreFileProcess {
         }
 
         let segments = Self::parse_load_segments(&elf);
-        let prpsinfo = Self::find_note_descriptor_in_elf(&elf, &mmap, NT_PRPSINFO);
+        let prpsinfo = Self::find_note_descriptor_in_elf(&elf, &mmap, NT_PRPSINFO)?;
         Ok(command_line::from_core_image(
             &segments,
             &mmap,
@@ -323,35 +321,44 @@ impl CoreFileProcess {
     /// Returns an error if the core file cannot be opened, parsed, or is not a valid ELF core.
     pub fn open(core_path: &Path, lib_method: LibDiscoveryMethod) -> Result<Self> {
         let file = File::open(core_path).map_err(|e| {
-            Error::OsError(format!(
-                "Cannot open core file '{}': {}",
-                core_path.display(),
-                e
-            ))
+            Error::Io(e).with_context(format!("cannot open core file '{}'", core_path.display()))
         })?;
 
         let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
-            Error::OsError(format!(
-                "Cannot memory map core file '{}': {}",
-                core_path.display(),
-                e
+            Error::Io(e).with_context(format!(
+                "cannot memory map core file '{}'",
+                core_path.display()
             ))
         })?;
 
-        let (segments, program_headers, e_type) = {
-            let elf = Elf::parse(&mmap).map_err(|e| {
-                Error::InvalidData(format!(
-                    "Cannot parse core file '{}': {}",
-                    core_path.display(),
-                    e
-                ))
+        let (segments, program_headers, e_type, ctx) = {
+            let elf = Elf::parse(&mmap).map_err(|source| Error::BinaryParse {
+                format: BinaryFormat::ElfCore,
+                path: Some(core_path.to_path_buf()),
+                source,
             })?;
 
             let e_type = elf.header.e_type;
             let segments = Self::parse_load_segments(&elf);
             let program_headers = elf.program_headers.clone();
+            let ctx = Ctx::new(
+                elf.header
+                    .container()
+                    .map_err(|source| Error::BinaryParse {
+                        format: BinaryFormat::ElfCore,
+                        path: Some(core_path.to_path_buf()),
+                        source,
+                    })?,
+                elf.header
+                    .endianness()
+                    .map_err(|source| Error::BinaryParse {
+                        format: BinaryFormat::ElfCore,
+                        path: Some(core_path.to_path_buf()),
+                        source,
+                    })?,
+            );
 
-            (segments, program_headers, e_type)
+            (segments, program_headers, e_type, ctx)
         };
 
         if e_type != ET_CORE {
@@ -362,9 +369,28 @@ impl CoreFileProcess {
                 ET_CORE
             )));
         }
+        #[cfg(target_pointer_width = "64")]
+        if !ctx.is_big() {
+            return Err(Error::InvalidData(
+                "Cannot read a 32-bit core file from a 64-bit build".into(),
+            ));
+        }
+        #[cfg(target_pointer_width = "32")]
+        if ctx.is_big() {
+            return Err(Error::InvalidData(
+                "Cannot read a 64-bit core file from a 32-bit build".into(),
+            ));
+        }
+        if ctx.le != NATIVE_ENDIAN {
+            return Err(Error::InvalidData(
+                "Cannot read a core file with non-native endianness".into(),
+            ));
+        }
 
         let mut process = Self {
+            source_path: core_path.to_path_buf(),
             mmap: Arc::new(mmap),
+            ctx,
             program_headers,
             segments,
             shared_libs: Vec::new(),
@@ -373,7 +399,7 @@ impl CoreFileProcess {
             executable_path: None,
         };
 
-        process.extract_executable_path_from_nt_file();
+        process.extract_executable_path_from_nt_file()?;
 
         debug_log!(
             "Library discovery method",
@@ -420,17 +446,33 @@ impl CoreFileProcess {
 
     fn find_shared_libraries(&mut self) -> Result<()> {
         let phdr_info = self.find_phdr_info_from_auxv()?;
+        let phdr_size = ProgramHeader::size(self.ctx);
+        if phdr_info.phent < phdr_size as u64 {
+            return Err(Error::InvalidData(format!(
+                "ELF program header size {} is smaller than expected {phdr_size}",
+                phdr_info.phent
+            )));
+        }
 
         let mut pt_dynamic_vaddr = 0u64;
         let mut pt_phdr_vaddr = 0u64;
+        let mut phdr_buf = [0u8; goblin::elf64::program_header::SIZEOF_PHDR];
 
         for i in 0..phdr_info.phnum {
-            let phdr_addr = phdr_info.phdr + (i * phdr_info.phent);
-            let mut phdr_buf = [0u8; std::mem::size_of::<ElfPhdr>()];
-            self.read_from_core(phdr_addr, &mut phdr_buf)?;
-
-            let phdr: ElfPhdr =
-                unsafe { std::ptr::read_unaligned(phdr_buf.as_ptr().cast::<ElfPhdr>()) };
+            let phdr_offset = i
+                .checked_mul(phdr_info.phent)
+                .ok_or_else(|| Error::InvalidData("Program header offset overflow".into()))?;
+            let phdr_addr = phdr_info
+                .phdr
+                .checked_add(phdr_offset)
+                .ok_or_else(|| Error::InvalidData("Program header address overflow".into()))?;
+            self.read_from_core(phdr_addr, &mut phdr_buf[..phdr_size])?;
+            let phdr: ProgramHeader = phdr_buf[..phdr_size].pread_with(0, self.ctx).map_err(
+                |source: goblin::error::Error| Error::CoreDataParse {
+                    context: "program header".to_string(),
+                    source: Box::new(source),
+                },
+            )?;
 
             if phdr.p_type == PT_PHDR {
                 pt_phdr_vaddr = phdr.p_vaddr;
@@ -444,12 +486,17 @@ impl CoreFileProcess {
         }
 
         let relocation = if pt_phdr_vaddr != 0 {
-            phdr_info.phdr.wrapping_sub(pt_phdr_vaddr)
+            phdr_info
+                .phdr
+                .checked_sub(pt_phdr_vaddr)
+                .ok_or_else(|| Error::InvalidData("Program header relocation underflow".into()))?
         } else {
             0
         };
 
-        let dynamic_addr = pt_dynamic_vaddr.wrapping_add(relocation);
+        let dynamic_addr = pt_dynamic_vaddr
+            .checked_add(relocation)
+            .ok_or_else(|| Error::InvalidData("Dynamic section address overflow".into()))?;
         let dt_debug_ptr = self.find_dt_debug(dynamic_addr)?;
 
         if dt_debug_ptr == 0 {
@@ -457,56 +504,76 @@ impl CoreFileProcess {
         }
 
         let r_debug = self.read_r_debug(dt_debug_ptr)?;
-        self.walk_link_map(r_debug.r_map)?;
+        self.shared_libs.extend(self.walk_link_map(r_debug.r_map)?);
 
         Ok(())
     }
 
-    fn find_note_descriptor_in_bytes(bytes: &[u8], note_type: u32) -> Option<Vec<u8>> {
-        let elf = Elf::parse(bytes).ok()?;
+    fn find_note_descriptor_in_bytes(bytes: &[u8], note_type: u32) -> Result<Option<Vec<u8>>> {
+        let elf = Elf::parse(bytes).map_err(|source| Error::BinaryParse {
+            format: BinaryFormat::ElfCore,
+            path: None,
+            source,
+        })?;
         Self::find_note_descriptor_in_elf(&elf, bytes, note_type)
     }
 
-    fn find_note_descriptor_in_elf(elf: &Elf<'_>, bytes: &[u8], note_type: u32) -> Option<Vec<u8>> {
-        let notes = elf.iter_note_headers(bytes)?;
+    fn find_note_descriptor_in_elf(
+        elf: &Elf<'_>,
+        bytes: &[u8],
+        note_type: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(notes) = elf.iter_note_headers(bytes) else {
+            return Ok(None);
+        };
 
-        for note in notes.flatten() {
+        for note in notes {
+            let note = note.map_err(|source| Error::CoreNoteParse { source })?;
             if note.n_type == note_type && note.name == "CORE" {
-                return Some(note.desc.to_vec());
+                return Ok(Some(note.desc.to_vec()));
             }
         }
-        None
+        Ok(None)
     }
 
-    fn find_note_descriptor(&self, note_type: u32) -> Option<Vec<u8>> {
+    fn find_note_descriptor(&self, note_type: u32) -> Result<Option<Vec<u8>>> {
         Self::find_note_descriptor_in_bytes(&self.mmap, note_type)
     }
 
     fn find_shared_libraries_from_nt_file(&mut self) -> Result<()> {
         let desc_data = self
-            .find_note_descriptor(NT_FILE)
+            .find_note_descriptor(NT_FILE)?
             .ok_or_else(|| Error::InvalidData("NT_FILE note not found".into()))?;
         self.parse_nt_file_content(&desc_data)
     }
 
-    fn extract_executable_path_from_nt_file(&mut self) {
-        let Some(desc_data) = self.find_note_descriptor(NT_FILE) else {
-            return;
+    fn extract_executable_path_from_nt_file(&mut self) -> Result<()> {
+        let Some(desc_data) = self.find_note_descriptor(NT_FILE)? else {
+            return Ok(());
         };
 
         if desc_data.len() < NT_FILE_HEADER_SIZE {
-            return;
+            return Ok(());
         }
 
-        // 64-bit only target: NT_FILE count fits in usize
-        let count = u64::from_ne_bytes(desc_data[0..8].try_into().unwrap_or([0; 8])) as usize;
+        let Ok(count) = desc_data.pread_with::<u64>(0, self.ctx.le) else {
+            return Ok(());
+        };
+        let Ok(count) = usize::try_from(count) else {
+            return Ok(());
+        };
         if count == 0 {
-            return;
+            return Ok(());
         }
 
-        let entries_end = NT_FILE_HEADER_SIZE + count * NT_FILE_ENTRY_SIZE;
+        let Some(entries_end) = count
+            .checked_mul(NT_FILE_ENTRY_SIZE)
+            .and_then(|size| NT_FILE_HEADER_SIZE.checked_add(size))
+        else {
+            return Ok(());
+        };
         if entries_end >= desc_data.len() {
-            return;
+            return Ok(());
         }
 
         let str_end = desc_data[entries_end..]
@@ -514,21 +581,22 @@ impl CoreFileProcess {
             .position(|&b| b == 0)
             .map_or(desc_data.len(), |p| entries_end + p);
 
-        if let Ok(path_str) = std::str::from_utf8(&desc_data[entries_end..str_end]) {
-            if !path_str.is_empty() {
-                self.executable_path = Some(PathBuf::from(path_str));
-            }
+        let path = &desc_data[entries_end..str_end];
+        if !path.is_empty() {
+            self.executable_path = Some(PathBuf::from(OsString::from_vec(path.to_vec())));
         }
+        Ok(())
     }
 
     fn parse_nt_file_content(&mut self, data: &[u8]) -> Result<()> {
-        let nt_file_offset_unit = nt_file_offset_unit(data)?;
-        let target_page_size = self.nt_file_mapping_page_size(nt_file_offset_unit);
+        let nt_file_offset_unit = nt_file_offset_unit(data, self.ctx.le)?;
+        let target_page_size = self.nt_file_mapping_page_size(nt_file_offset_unit)?;
         self.shared_libs
             .extend(Self::parse_shared_libraries_from_nt_file(
                 data,
                 nt_file_offset_unit,
                 target_page_size,
+                self.ctx.le,
             )?);
         Ok(())
     }
@@ -537,6 +605,7 @@ impl CoreFileProcess {
         data: &[u8],
         nt_file_offset_unit: u64,
         target_page_size: u64,
+        endian: Endian,
     ) -> Result<Vec<SharedLibrary>> {
         const MAX_NT_FILE_ENTRIES: usize = 65536;
 
@@ -544,8 +613,14 @@ impl CoreFileProcess {
             return Err(Error::InvalidData("NT_FILE too small".into()));
         }
 
-        // 64-bit only target: NT_FILE count fits in usize
-        let count = u64::from_ne_bytes(data[0..8].try_into().unwrap()) as usize;
+        let count = data
+            .pread_with::<u64>(0, endian)
+            .map_err(|source| Error::CoreDataParse {
+                context: "NT_FILE header".to_string(),
+                source: Box::new(source),
+            })?;
+        let count = usize::try_from(count)
+            .map_err(|_| Error::InvalidData("NT_FILE count does not fit in usize".into()))?;
 
         if count > MAX_NT_FILE_ENTRIES {
             return Err(Error::InvalidData(format!(
@@ -553,18 +628,37 @@ impl CoreFileProcess {
             )));
         }
 
-        let entries_end = NT_FILE_HEADER_SIZE + count * NT_FILE_ENTRY_SIZE;
+        let entries_size = count
+            .checked_mul(NT_FILE_ENTRY_SIZE)
+            .ok_or_else(|| Error::InvalidData("NT_FILE entries size overflow".into()))?;
+        let entries_end = NT_FILE_HEADER_SIZE
+            .checked_add(entries_size)
+            .ok_or_else(|| Error::InvalidData("NT_FILE entries offset overflow".into()))?;
         if entries_end > data.len() {
             return Err(Error::InvalidData("NT_FILE entries truncated".into()));
         }
 
-        // Parse all entries: (start, end, page_offset)
         let mut entries = Vec::with_capacity(count);
+        let mut offset = NT_FILE_HEADER_SIZE;
         for i in 0..count {
-            let base = NT_FILE_HEADER_SIZE + i * NT_FILE_ENTRY_SIZE;
-            let start = u64::from_ne_bytes(data[base..base + 8].try_into().unwrap());
-            let end = u64::from_ne_bytes(data[base + 8..base + 16].try_into().unwrap());
-            let page_offset = u64::from_ne_bytes(data[base + 16..base + 24].try_into().unwrap());
+            let start: u64 =
+                data.gread_with(&mut offset, endian)
+                    .map_err(|source| Error::CoreDataParse {
+                        context: format!("NT_FILE entry {i} start"),
+                        source: Box::new(source),
+                    })?;
+            let end: u64 =
+                data.gread_with(&mut offset, endian)
+                    .map_err(|source| Error::CoreDataParse {
+                        context: format!("NT_FILE entry {i} end"),
+                        source: Box::new(source),
+                    })?;
+            let page_offset: u64 =
+                data.gread_with(&mut offset, endian)
+                    .map_err(|source| Error::CoreDataParse {
+                        context: format!("NT_FILE entry {i} page offset"),
+                        source: Box::new(source),
+                    })?;
             entries.push((start, end, page_offset));
         }
 
@@ -581,9 +675,9 @@ impl CoreFileProcess {
                 .position(|&b| b == 0)
                 .map_or(data.len(), |p| str_offset + p);
 
-            let path_str = std::str::from_utf8(&data[str_offset..str_end]).unwrap_or("");
+            let path = &data[str_offset..str_end];
 
-            if !path_str.is_empty() {
+            if !path.is_empty() {
                 let file_off_start =
                     page_offset
                         .checked_mul(nt_file_offset_unit)
@@ -594,7 +688,7 @@ impl CoreFileProcess {
                         })?;
 
                 shared_libs.push(SharedLibrary {
-                    path: PathBuf::from(path_str),
+                    path: PathBuf::from(OsString::from_vec(path.to_vec())),
                     avma_start: start,
                     avma_end: end,
                     file_off_start,
@@ -603,53 +697,38 @@ impl CoreFileProcess {
                 });
             }
 
-            str_offset = str_end + 1;
-            if str_offset >= data.len() {
+            if str_end == data.len() {
                 break;
             }
+            str_offset = str_end + 1;
         }
 
         Ok(shared_libs)
     }
 
-    fn nt_file_mapping_page_size(&self, nt_file_offset_unit: u64) -> u64 {
-        nt_file_target_page_size(nt_file_offset_unit, self.find_auxv_entry(AT_PAGESZ))
+    fn nt_file_mapping_page_size(&self, nt_file_offset_unit: u64) -> Result<u64> {
+        Ok(nt_file_target_page_size(
+            nt_file_offset_unit,
+            self.find_auxv_entry(AT_PAGESZ)?,
+        ))
     }
 
-    fn find_auxv_entry(&self, target_type: u64) -> Option<u64> {
-        let desc_data = self.find_note_descriptor(NT_AUXV as u32)?;
-        Self::find_auxv_entry_in_descriptor(&desc_data, target_type)
+    fn find_auxv_entry(&self, target_type: u64) -> Result<Option<u64>> {
+        let Some(desc_data) = self.find_note_descriptor(NT_AUXV as u32)? else {
+            return Ok(None);
+        };
+        Ok(Self::find_auxv_entry_in_descriptor(&desc_data, target_type))
     }
 
     fn find_auxv_entry_in_descriptor(desc_data: &[u8], target_type: u64) -> Option<u64> {
-        let mut found = None;
-        let mut auxv_offset = 0;
-        while auxv_offset + 16 <= desc_data.len() {
-            let a_type =
-                u64::from_ne_bytes(desc_data[auxv_offset..auxv_offset + 8].try_into().unwrap());
-            let a_val = u64::from_ne_bytes(
-                desc_data[auxv_offset + 8..auxv_offset + 16]
-                    .try_into()
-                    .unwrap(),
-            );
-
-            if a_type == AT_NULL {
-                break;
-            }
-
-            if a_type == target_type {
-                found = Some(a_val);
-            }
-
-            auxv_offset += 16;
-        }
-
-        found
+        crate::auxv::AuxvEntries::new(desc_data, 8)?
+            .filter_map(|(entry_type, value)| (entry_type == target_type).then_some(value))
+            .last()
     }
 
     fn find_phdr_info_from_auxv(&self) -> Result<ProgramHeaderInfo> {
         let desc_data = self
-            .find_note_descriptor(NT_AUXV as u32)
+            .find_note_descriptor(NT_AUXV as u32)?
             .ok_or_else(|| Error::InvalidData("NT_AUXV note not found".into()))?;
 
         let at_phdr = Self::find_auxv_entry_in_descriptor(&desc_data, AT_PHDR);
@@ -666,21 +745,24 @@ impl CoreFileProcess {
 
     fn find_dt_debug(&self, dynamic_addr: u64) -> Result<u64> {
         const MAX_DYNAMIC_ENTRIES: usize = 4096;
+        let dyn_size = Dyn::size(self.ctx.container);
+        let mut buf = [0u8; goblin::elf64::dynamic::SIZEOF_DYN];
 
-        let mut addr = dynamic_addr;
-        let mut count = 0;
-
-        loop {
-            count += 1;
-            if count > MAX_DYNAMIC_ENTRIES {
-                return Err(Error::InvalidData("Too many dynamic entries".into()));
-            }
-
-            let mut buf = [0u8; std::mem::size_of::<ElfDyn>()];
-            self.read_from_core(addr, &mut buf)?;
-
-            let dyn_entry: ElfDyn =
-                unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<ElfDyn>()) };
+        for index in 0..MAX_DYNAMIC_ENTRIES {
+            let offset = u64::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_mul(dyn_size as u64))
+                .ok_or_else(|| Error::InvalidData("Dynamic entry offset overflow".into()))?;
+            let addr = dynamic_addr
+                .checked_add(offset)
+                .ok_or_else(|| Error::InvalidData("Dynamic entry address overflow".into()))?;
+            self.read_from_core(addr, &mut buf[..dyn_size])?;
+            let dyn_entry: Dyn = buf[..dyn_size].pread_with(0, self.ctx).map_err(
+                |source: goblin::error::Error| Error::CoreDataParse {
+                    context: "dynamic entry".to_string(),
+                    source: Box::new(source),
+                },
+            )?;
 
             if dyn_entry.d_tag == DT_NULL {
                 break;
@@ -689,38 +771,36 @@ impl CoreFileProcess {
             if dyn_entry.d_tag == DT_DEBUG {
                 return Ok(dyn_entry.d_val);
             }
-
-            addr += std::mem::size_of::<ElfDyn>() as u64;
         }
 
         Err(Error::InvalidData("DT_DEBUG not found".into()))
     }
 
     fn read_r_debug(&self, addr: u64) -> Result<RDebug> {
-        let mut buf = [0u8; std::mem::size_of::<RDebug>()];
-        self.read_from_core(addr, &mut buf)?;
-        Ok(unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<RDebug>()) })
+        self.read_struct_from_core(addr)
     }
 
-    fn walk_link_map(&mut self, mut link_map_ptr: u64) -> Result<()> {
+    fn walk_link_map(&self, mut link_map_ptr: u64) -> Result<Vec<SharedLibrary>> {
         const MAX_LINK_MAP_ENTRIES: usize = 4096;
 
         let mut is_first = true;
-        let mut count = 0;
+        let mut shared_libs = Vec::new();
+        let mut visited = HashSet::new();
 
         while link_map_ptr != 0 {
-            let prev_ptr = link_map_ptr;
+            if visited.len() >= MAX_LINK_MAP_ENTRIES {
+                return Err(Error::InvalidData("Too many link_map entries".into()));
+            }
+            if !visited.insert(link_map_ptr) {
+                return Err(Error::InvalidData("link_map cycle detected".into()));
+            }
 
-            let mut buf = [0u8; std::mem::size_of::<LinkMap>()];
-            self.read_from_core(link_map_ptr, &mut buf)?;
-            let link_map: LinkMap =
-                unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<LinkMap>()) };
+            let link_map: LinkMap = self.read_struct_from_core(link_map_ptr)?;
 
             let name = if link_map.name != 0 {
-                self.read_string_from_core(link_map.name)
-                    .unwrap_or_default()
+                self.read_string_from_core(link_map.name)?
             } else {
-                String::new()
+                OsString::new()
             };
 
             let path = if name.is_empty() && is_first {
@@ -732,8 +812,19 @@ impl CoreFileProcess {
             };
 
             if let Some(p) = path {
-                let avma_end = Self::compute_library_extent(&p, link_map.addr);
-                self.shared_libs.push(SharedLibrary {
+                let avma_end = match self.compute_library_extent(&p, link_map.addr) {
+                    Ok(avma_end) => avma_end,
+                    Err(error) => {
+                        debug_log!(
+                            "Core library extent unavailable",
+                            "Could not determine extent for '{}': {}",
+                            p.display(),
+                            error
+                        );
+                        0
+                    }
+                };
+                shared_libs.push(SharedLibrary {
                     path: p,
                     avma_start: link_map.addr,
                     avma_end,
@@ -744,42 +835,38 @@ impl CoreFileProcess {
             }
 
             is_first = false;
-            count += 1;
             link_map_ptr = link_map.next;
-
-            if link_map_ptr == prev_ptr {
-                return Err(Error::InvalidData("link_map cycle detected".into()));
-            }
-
-            if count > MAX_LINK_MAP_ENTRIES {
-                return Err(Error::InvalidData("Too many link_map entries".into()));
-            }
         }
 
-        Ok(())
+        Ok(shared_libs)
     }
 
     /// Compute a library's end address from its PT_LOAD segments on disk.
-    /// Returns 0 if the ELF file cannot be opened or parsed.
-    fn compute_library_extent(path: &Path, base_addr: u64) -> u64 {
-        let elf = match Self::load_elf_file(path) {
-            Ok(e) => e,
-            Err(_) => return 0,
-        };
-        let max_vaddr_end = elf
-            .load_segments
-            .iter()
-            .map(|seg| seg.p_vaddr + seg.p_memsz)
-            .max()
-            .unwrap_or(0);
-        if max_vaddr_end > 0 {
-            base_addr + max_vaddr_end
-        } else {
-            0
-        }
+    fn compute_library_extent(&self, path: &Path, base_addr: u64) -> Result<u64> {
+        self.with_cached_elf(path, |elf| {
+            let mut max_vaddr_end: Option<u64> = None;
+            for segment in &elf.load_segments {
+                let end = segment
+                    .p_vaddr
+                    .checked_add(segment.p_memsz)
+                    .ok_or_else(|| Error::CoreLibraryExtentOverflow {
+                        path: path.to_path_buf(),
+                    })?;
+                max_vaddr_end = Some(max_vaddr_end.map_or(end, |maximum| maximum.max(end)));
+            }
+            let max_vaddr_end =
+                max_vaddr_end.ok_or_else(|| Error::CoreLibraryHasNoLoadSegments {
+                    path: path.to_path_buf(),
+                })?;
+            base_addr
+                .checked_add(max_vaddr_end)
+                .ok_or_else(|| Error::CoreLibraryExtentOverflow {
+                    path: path.to_path_buf(),
+                })
+        })
     }
 
-    fn read_string_from_core(&self, addr: u64) -> Result<String> {
+    fn read_string_from_core(&self, addr: u64) -> Result<OsString> {
         const CHUNK_SIZE: usize = 256;
         const MAX_STRING_LEN: usize = 4096;
 
@@ -798,15 +885,16 @@ impl CoreFileProcess {
                         break;
                     }
                     result.extend_from_slice(&chunk[..read_size]);
-                    current_addr += read_size as u64;
+                    current_addr = current_addr
+                        .checked_add(read_size as u64)
+                        .ok_or_else(|| Error::InvalidData("String address overflow".into()))?;
                 }
                 Err(_) if !result.is_empty() => break,
                 Err(e) => return Err(e),
             }
         }
 
-        String::from_utf8(result)
-            .map_err(|_| Error::InvalidData("Invalid UTF-8 in library name".into()))
+        Ok(OsString::from_vec(result))
     }
 
     fn find_segment(&self, addr: u64) -> Option<&ProgramHeader> {
@@ -815,9 +903,32 @@ impl CoreFileProcess {
             .binary_search_by(|seg| seg.p_vaddr.cmp(&addr))
             .unwrap_or_else(|insert_pos| insert_pos.saturating_sub(1));
 
-        self.segments
-            .get(idx)
-            .filter(|seg| addr >= seg.p_vaddr && addr < seg.p_vaddr + seg.p_memsz)
+        self.segments.get(idx).filter(|seg| {
+            addr.checked_sub(seg.p_vaddr)
+                .is_some_and(|offset| offset < seg.p_memsz)
+        })
+    }
+
+    fn segment_bytes<'a>(
+        &'a self,
+        segment: &ProgramHeader,
+        addr: u64,
+        len: usize,
+    ) -> Option<&'a [u8]> {
+        let offset = addr.checked_sub(segment.p_vaddr)?;
+        let len = u64::try_from(len).ok()?;
+        if offset.checked_add(len)? > segment.p_filesz {
+            return None;
+        }
+        let start = usize::try_from(segment.p_offset.checked_add(offset)?).ok()?;
+        let end = start.checked_add(usize::try_from(len).ok()?)?;
+        self.mmap.get(start..end)
+    }
+
+    fn read_struct_from_core<T: bytemuck::Pod + bytemuck::Zeroable>(&self, addr: u64) -> Result<T> {
+        let mut value = T::zeroed();
+        self.read_from_core(addr, bytemuck::bytes_of_mut(&mut value))?;
+        Ok(value)
     }
 
     // 64-bit only target: ELF u64 addresses and offsets fit in usize
@@ -831,18 +942,13 @@ impl CoreFileProcess {
             ),
         })?;
 
-        let offset_in_segment = addr - segment.p_vaddr;
-
-        if offset_in_segment + buf.len() as u64 > segment.p_filesz {
-            return Err(Error::MemoryRead {
+        let src = self
+            .segment_bytes(segment, addr, buf.len())
+            .ok_or_else(|| Error::MemoryRead {
                 address: addr as usize,
                 size: buf.len(),
                 source: std::io::Error::new(std::io::ErrorKind::NotFound, "Address beyond filesz"),
-            });
-        }
-
-        let file_offset = segment.p_offset + offset_in_segment;
-        let src = &self.mmap[file_offset as usize..file_offset as usize + buf.len()];
+            })?;
         buf.copy_from_slice(src);
 
         Ok(())
@@ -851,11 +957,7 @@ impl CoreFileProcess {
     // 64-bit only target: ELF u64 addresses and offsets fit in usize
     fn read_impl(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         if let Some(segment) = self.find_segment(addr) {
-            let offset_in_segment = addr - segment.p_vaddr;
-
-            if offset_in_segment + buf.len() as u64 <= segment.p_filesz {
-                let file_offset = segment.p_offset + offset_in_segment;
-                let src = &self.mmap[file_offset as usize..file_offset as usize + buf.len()];
+            if let Some(src) = self.segment_bytes(segment, addr, buf.len()) {
                 buf.copy_from_slice(src);
                 return Ok(());
             }
@@ -883,7 +985,10 @@ impl CoreFileProcess {
         // Rendezvous entries use base_addr-relative lookup through the library's
         // PT_LOAD segments.
         if !lib.is_rendezvous {
-            let file_off = (addr - lib.avma_start) + lib.file_off_start;
+            let file_off = addr
+                .checked_sub(lib.avma_start)
+                .and_then(|offset| offset.checked_add(lib.file_off_start))
+                .ok_or_else(|| Error::InvalidData("Library file offset overflow".into()))?;
             self.read_from_elf_file_at_offset(&lib.path, file_off, buf)
         } else {
             self.read_from_elf_file(&lib.path, lib.avma_start, addr, buf)
@@ -902,7 +1007,10 @@ impl CoreFileProcess {
             cache.insert(path.to_path_buf(), elf);
         }
 
-        f(cache.get(path).unwrap())
+        let elf = cache.get(path).ok_or_else(|| Error::ElfCacheEntryMissing {
+            path: path.to_path_buf(),
+        })?;
+        f(elf)
     }
 
     // 64-bit only target: ELF u64 addresses and offsets fit in usize
@@ -914,19 +1022,35 @@ impl CoreFileProcess {
         buf: &mut [u8],
     ) -> Result<()> {
         self.with_cached_elf(path, |elf| {
-            let runtime_offset = addr.wrapping_sub(base_addr);
+            let runtime_offset = addr
+                .checked_sub(base_addr)
+                .ok_or_else(|| Error::MemoryRead {
+                    address: addr as usize,
+                    size: buf.len(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "Address precedes library base",
+                    ),
+                })?;
 
             for load_seg in &elf.load_segments {
-                if runtime_offset >= load_seg.p_vaddr
-                    && runtime_offset < load_seg.p_vaddr + load_seg.p_filesz
+                if runtime_offset
+                    .checked_sub(load_seg.p_vaddr)
+                    .is_some_and(|offset| offset < load_seg.p_filesz)
                 {
                     let offset_in_seg = runtime_offset - load_seg.p_vaddr;
-                    let file_offset = load_seg.p_offset + offset_in_seg;
+                    let Some(file_offset) = load_seg.p_offset.checked_add(offset_in_seg) else {
+                        continue;
+                    };
+                    let Ok(start) = usize::try_from(file_offset) else {
+                        continue;
+                    };
+                    let Some(end) = start.checked_add(buf.len()) else {
+                        continue;
+                    };
 
-                    if file_offset as usize + buf.len() <= elf.mmap.len() {
-                        buf.copy_from_slice(
-                            &elf.mmap[file_offset as usize..file_offset as usize + buf.len()],
-                        );
+                    if let Some(src) = elf.mmap.get(start..end) {
+                        buf.copy_from_slice(src);
                         return Ok(());
                     }
                 }
@@ -952,11 +1076,11 @@ impl CoreFileProcess {
         buf: &mut [u8],
     ) -> Result<()> {
         self.with_cached_elf(path, |elf| {
-            let start = file_offset as usize;
-            let end = start + buf.len();
+            let start = usize::try_from(file_offset).ok();
+            let range = start.and_then(|start| start.checked_add(buf.len()).map(|end| start..end));
 
-            if end <= elf.mmap.len() {
-                buf.copy_from_slice(&elf.mmap[start..end]);
+            if let Some(src) = range.and_then(|range| elf.mmap.get(range)) {
+                buf.copy_from_slice(src);
                 Ok(())
             } else {
                 Err(Error::MemoryRead {
@@ -977,19 +1101,17 @@ impl CoreFileProcess {
 
     fn load_elf_file(path: &Path) -> Result<CachedElf> {
         let file = File::open(path).map_err(|e| {
-            Error::OsError(format!("Cannot open ELF file '{}': {}", path.display(), e))
+            Error::Io(e).with_context(format!("cannot open ELF file '{}'", path.display()))
         })?;
 
         let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
-            Error::OsError(format!(
-                "Cannot memory map ELF file '{}': {}",
-                path.display(),
-                e
-            ))
+            Error::Io(e).with_context(format!("cannot memory map ELF file '{}'", path.display()))
         })?;
 
-        let elf = Elf::parse(&mmap).map_err(|e| {
-            Error::InvalidData(format!("Cannot parse ELF file '{}': {}", path.display(), e))
+        let elf = Elf::parse(&mmap).map_err(|source| Error::BinaryParse {
+            format: BinaryFormat::Elf,
+            path: Some(path.to_path_buf()),
+            source,
         })?;
 
         let load_segments: Vec<ProgramHeader> = elf
@@ -1041,15 +1163,17 @@ impl CoreFileProcess {
     pub fn parse_thread_states(&self) -> Result<Vec<CoreThreadState>> {
         let mut thread_states = Vec::new();
 
-        let elf = Elf::parse(&self.mmap)
-            .map_err(|e| Error::InvalidData(format!("Failed to parse ELF: {e}")))?;
+        let elf = Elf::parse(&self.mmap).map_err(|source| Error::BinaryParse {
+            format: BinaryFormat::ElfCore,
+            path: Some(self.source_path.clone()),
+            source,
+        })?;
 
         if let Some(notes) = elf.iter_note_headers(&self.mmap) {
-            for note in notes.flatten() {
+            for note in notes {
+                let note = note.map_err(|source| Error::CoreNoteParse { source })?;
                 if note.n_type == NT_PRSTATUS && note.name == "CORE" {
-                    if let Ok(thread_state) = Self::parse_prstatus(note.desc) {
-                        thread_states.push(thread_state);
-                    }
+                    thread_states.push(Self::parse_prstatus(note.desc, self.ctx.le)?);
                 }
             }
         }
@@ -1058,7 +1182,7 @@ impl CoreFileProcess {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn parse_prstatus(data: &[u8]) -> Result<CoreThreadState> {
+    fn parse_prstatus(data: &[u8], endian: Endian) -> Result<CoreThreadState> {
         let min_size = PRSTATUS_PR_REG_OFFSET + (X86_64_REG_RSP + 1) * 8;
         if data.len() < min_size {
             return Err(Error::InvalidData(format!(
@@ -1067,37 +1191,34 @@ impl CoreFileProcess {
             )));
         }
 
-        let tid = i32::from_ne_bytes(
-            data[PRSTATUS_PR_PID_OFFSET..PRSTATUS_PR_PID_OFFSET + 4]
-                .try_into()
-                .unwrap(),
-        );
-
-        let regs = &data[PRSTATUS_PR_REG_OFFSET..];
-        let rbp = u64::from_ne_bytes(
-            regs[X86_64_REG_RBP * 8..X86_64_REG_RBP * 8 + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let rip = u64::from_ne_bytes(
-            regs[X86_64_REG_RIP * 8..X86_64_REG_RIP * 8 + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let rsp = u64::from_ne_bytes(
-            regs[X86_64_REG_RSP * 8..X86_64_REG_RSP * 8 + 8]
-                .try_into()
-                .unwrap(),
-        );
+        let invalid = |source| Error::CoreThreadStateParse { source };
+        let tid: i32 = data
+            .pread_with(PRSTATUS_PR_PID_OFFSET, endian)
+            .map_err(&invalid)?;
+        if tid <= 0 {
+            return Err(Error::InvalidCoreThreadId { tid });
+        }
+        let native_tid = u64::try_from(tid).map_err(|_| Error::InvalidCoreThreadId { tid })?;
+        let native_tid =
+            std::num::NonZeroU64::new(native_tid).ok_or(Error::InvalidCoreThreadId { tid })?;
+        let rbp: u64 = data
+            .pread_with(PRSTATUS_PR_REG_OFFSET + X86_64_REG_RBP * 8, endian)
+            .map_err(&invalid)?;
+        let rip: u64 = data
+            .pread_with(PRSTATUS_PR_REG_OFFSET + X86_64_REG_RIP * 8, endian)
+            .map_err(&invalid)?;
+        let rsp: u64 = data
+            .pread_with(PRSTATUS_PR_REG_OFFSET + X86_64_REG_RSP * 8, endian)
+            .map_err(&invalid)?;
 
         Ok(CoreThreadState {
-            tid,
+            tid: NativeThreadId::new(native_tid),
             regs: CapturedRegs::X86_64(X86_64Regs::new(rip, rsp, rbp)),
         })
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn parse_prstatus(data: &[u8]) -> Result<CoreThreadState> {
+    fn parse_prstatus(data: &[u8], endian: Endian) -> Result<CoreThreadState> {
         let min_size = PRSTATUS_PR_REG_OFFSET + (AARCH64_REG_PC + 1) * 8;
         if data.len() < min_size {
             return Err(Error::InvalidData(format!(
@@ -1106,36 +1227,31 @@ impl CoreFileProcess {
             )));
         }
 
-        let tid = i32::from_ne_bytes(
-            data[PRSTATUS_PR_PID_OFFSET..PRSTATUS_PR_PID_OFFSET + 4]
-                .try_into()
-                .unwrap(),
-        );
-
-        let regs = &data[PRSTATUS_PR_REG_OFFSET..];
-        let fp = u64::from_ne_bytes(
-            regs[AARCH64_REG_FP * 8..AARCH64_REG_FP * 8 + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let lr = u64::from_ne_bytes(
-            regs[AARCH64_REG_LR * 8..AARCH64_REG_LR * 8 + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let sp = u64::from_ne_bytes(
-            regs[AARCH64_REG_SP * 8..AARCH64_REG_SP * 8 + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let pc = u64::from_ne_bytes(
-            regs[AARCH64_REG_PC * 8..AARCH64_REG_PC * 8 + 8]
-                .try_into()
-                .unwrap(),
-        );
+        let invalid = |source| Error::CoreThreadStateParse { source };
+        let tid: i32 = data
+            .pread_with(PRSTATUS_PR_PID_OFFSET, endian)
+            .map_err(&invalid)?;
+        if tid <= 0 {
+            return Err(Error::InvalidCoreThreadId { tid });
+        }
+        let native_tid = u64::try_from(tid).map_err(|_| Error::InvalidCoreThreadId { tid })?;
+        let native_tid =
+            std::num::NonZeroU64::new(native_tid).ok_or(Error::InvalidCoreThreadId { tid })?;
+        let fp: u64 = data
+            .pread_with(PRSTATUS_PR_REG_OFFSET + AARCH64_REG_FP * 8, endian)
+            .map_err(&invalid)?;
+        let lr: u64 = data
+            .pread_with(PRSTATUS_PR_REG_OFFSET + AARCH64_REG_LR * 8, endian)
+            .map_err(&invalid)?;
+        let sp: u64 = data
+            .pread_with(PRSTATUS_PR_REG_OFFSET + AARCH64_REG_SP * 8, endian)
+            .map_err(&invalid)?;
+        let pc: u64 = data
+            .pread_with(PRSTATUS_PR_REG_OFFSET + AARCH64_REG_PC * 8, endian)
+            .map_err(&invalid)?;
 
         Ok(CoreThreadState {
-            tid,
+            tid: NativeThreadId::new(native_tid),
             regs: CapturedRegs::Aarch64(Aarch64Regs::new(pc, sp, fp, lr)),
         })
     }
@@ -1147,11 +1263,12 @@ impl ProcessMemory for CoreFileProcess {
     }
 
     fn write(&self, _addr: RemoteAddress, _data: &[u8]) -> Result<()> {
-        Err(Error::RuntimeError("Cannot write to core file".to_string()))
+        Err(Error::CoreFileWriteUnsupported)
     }
 
-    fn pid(&self) -> i32 {
-        0 // Core files don't have a live PID
+    fn pid(&self) -> nix::unistd::Pid {
+        // Core files do not have a live process ID.
+        nix::unistd::Pid::from_raw(0)
     }
 }
 
@@ -1167,12 +1284,17 @@ fn is_plausible_page_size(page_size: u64) -> bool {
         && page_size.is_power_of_two()
 }
 
-fn nt_file_offset_unit(data: &[u8]) -> Result<u64> {
+fn nt_file_offset_unit(data: &[u8], endian: Endian) -> Result<u64> {
     if data.len() < NT_FILE_HEADER_SIZE {
         return Err(Error::InvalidData("NT_FILE too small".into()));
     }
 
-    let unit = u64::from_ne_bytes(data[8..16].try_into().unwrap());
+    let unit = data
+        .pread_with::<u64>(std::mem::size_of::<u64>(), endian)
+        .map_err(|source| Error::CoreDataParse {
+            context: "NT_FILE header".to_string(),
+            source: Box::new(source),
+        })?;
     if unit == 0 {
         return Err(Error::InvalidData(
             "NT_FILE file offset unit is zero".into(),
@@ -1184,9 +1306,27 @@ fn nt_file_offset_unit(data: &[u8]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use goblin::elf::program_header::PF_R;
+    use memmap2::MmapMut;
 
     fn push_u64(data: &mut Vec<u8>, value: u64) {
         data.extend_from_slice(&value.to_ne_bytes());
+    }
+
+    #[test]
+    fn duplicate_auxv_entries_preserve_last_value() {
+        let mut data = Vec::new();
+        push_u64(&mut data, AT_PAGESZ);
+        push_u64(&mut data, 0x1000);
+        push_u64(&mut data, AT_PAGESZ);
+        push_u64(&mut data, 0x4000);
+        push_u64(&mut data, libc::AT_NULL);
+        push_u64(&mut data, 0);
+
+        assert_eq!(
+            CoreFileProcess::find_auxv_entry_in_descriptor(&data, AT_PAGESZ),
+            Some(0x4000)
+        );
     }
 
     fn single_nt_file_entry(offset_unit: u64, page_offset: u64, path: &str) -> Vec<u8> {
@@ -1199,6 +1339,53 @@ mod tests {
         data.extend_from_slice(path.as_bytes());
         data.push(0);
         data
+    }
+
+    fn write_link_map(mmap: &mut MmapMut, offset: usize, link_map: LinkMap) {
+        let bytes = bytemuck::bytes_of(&link_map);
+        mmap[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn rendezvous_process_for_path(path: &Path) -> CoreFileProcess {
+        const LINK_MAP_ADDR: u64 = 0x1000;
+        const PATH_ADDR: u64 = 0x1100;
+
+        let path_bytes = path.as_os_str().as_bytes();
+        let mut mmap = MmapMut::map_anon(0x200).unwrap();
+        write_link_map(
+            &mut mmap,
+            0,
+            LinkMap {
+                addr: 0x4000,
+                name: PATH_ADDR as _,
+                ld: 0,
+                next: 0,
+                prev: 0,
+            },
+        );
+        mmap[0x100..0x100 + path_bytes.len()].copy_from_slice(path_bytes);
+        let process_mmap = mmap.make_read_only().unwrap();
+        let segment = ProgramHeader {
+            p_type: PT_LOAD,
+            p_flags: PF_R,
+            p_offset: 0,
+            p_vaddr: LINK_MAP_ADDR,
+            p_paddr: 0,
+            p_filesz: process_mmap.len() as u64,
+            p_memsz: process_mmap.len() as u64,
+            p_align: 0x1000,
+        };
+        CoreFileProcess {
+            source_path: PathBuf::from("/tmp/test.core"),
+            mmap: Arc::new(process_mmap),
+            ctx: Ctx::new(goblin::container::CONTAINER, NATIVE_ENDIAN),
+            program_headers: vec![segment.clone()],
+            segments: vec![segment],
+            shared_libs: Vec::new(),
+            elf_cache: RefCell::new(HashMap::new()),
+            python_binary_path: None,
+            executable_path: None,
+        }
     }
 
     #[test]
@@ -1234,7 +1421,9 @@ mod tests {
     fn nt_file_parse_keeps_offset_unit_separate_from_mapping_page_size() {
         let data = single_nt_file_entry(1, 0x2000, "/tmp/example_program");
 
-        let libs = CoreFileProcess::parse_shared_libraries_from_nt_file(&data, 1, 0x10000).unwrap();
+        let libs =
+            CoreFileProcess::parse_shared_libraries_from_nt_file(&data, 1, 0x10000, NATIVE_ENDIAN)
+                .unwrap();
 
         assert_eq!(libs.len(), 1);
         assert_eq!(libs[0].file_off_start, 0x2000);
@@ -1247,7 +1436,8 @@ mod tests {
     fn nt_file_parse_rejects_zero_offset_unit() {
         let data = single_nt_file_entry(0, 1, "/tmp/lib.so");
 
-        let err = nt_file_offset_unit(&data).expect_err("zero offset unit must be rejected");
+        let err = nt_file_offset_unit(&data, NATIVE_ENDIAN)
+            .expect_err("zero offset unit must be rejected");
 
         assert!(matches!(err, Error::InvalidData(msg) if msg.contains("offset unit is zero")));
     }
@@ -1256,9 +1446,117 @@ mod tests {
     fn nt_file_parse_rejects_file_offset_overflow() {
         let data = single_nt_file_entry(2, u64::MAX, "/tmp/lib.so");
 
-        let err = CoreFileProcess::parse_shared_libraries_from_nt_file(&data, 2, 0x1000)
-            .expect_err("file offset overflow must be rejected");
+        let err =
+            CoreFileProcess::parse_shared_libraries_from_nt_file(&data, 2, 0x1000, NATIVE_ENDIAN)
+                .expect_err("file offset overflow must be rejected");
 
         assert!(matches!(err, Error::InvalidData(msg) if msg.contains("overflows")));
+    }
+
+    #[test]
+    fn failed_rendezvous_walk_does_not_pollute_modules() {
+        const FIRST_LINK_MAP: u64 = 0x1000;
+        const SECOND_LINK_MAP: u64 = 0x1100;
+
+        let mut mmap = MmapMut::map_anon(0x200).unwrap();
+        write_link_map(
+            &mut mmap,
+            0,
+            LinkMap {
+                addr: 0x4000,
+                name: 0,
+                ld: 0,
+                next: SECOND_LINK_MAP as _,
+                prev: 0,
+            },
+        );
+        write_link_map(
+            &mut mmap,
+            0x100,
+            LinkMap {
+                addr: 0x8000,
+                name: 0,
+                ld: 0,
+                next: SECOND_LINK_MAP as _,
+                prev: FIRST_LINK_MAP as _,
+            },
+        );
+        let process_mmap = mmap.make_read_only().unwrap();
+        let segment = ProgramHeader {
+            p_type: PT_LOAD,
+            p_flags: PF_R,
+            p_offset: 0,
+            p_vaddr: FIRST_LINK_MAP,
+            p_paddr: 0,
+            p_filesz: process_mmap.len() as u64,
+            p_memsz: process_mmap.len() as u64,
+            p_align: 0x1000,
+        };
+        let process = CoreFileProcess {
+            source_path: PathBuf::from("/tmp/test.core"),
+            mmap: Arc::new(process_mmap),
+            ctx: Ctx::new(goblin::container::CONTAINER, NATIVE_ENDIAN),
+            program_headers: vec![segment.clone()],
+            segments: vec![segment],
+            shared_libs: Vec::new(),
+            elf_cache: RefCell::new(HashMap::new()),
+            python_binary_path: None,
+            executable_path: Some(PathBuf::from("/tmp/rendezvous-entry")),
+        };
+
+        let error = process
+            .walk_link_map(FIRST_LINK_MAP)
+            .expect_err("cyclic rendezvous must fail");
+        assert!(matches!(error, Error::InvalidData(message) if message.contains("cycle")));
+
+        assert!(process.shared_libs.is_empty());
+    }
+
+    #[test]
+    fn rendezvous_walk_keeps_library_with_missing_backing_file() {
+        const LINK_MAP_ADDR: u64 = 0x1000;
+        let parent = tempfile::tempdir().unwrap();
+        let missing_path = parent.path().join("missing-library.so");
+        let process = rendezvous_process_for_path(&missing_path);
+
+        let libraries = process.walk_link_map(LINK_MAP_ADDR).unwrap();
+
+        assert_eq!(libraries.len(), 1);
+        assert_eq!(libraries[0].path, missing_path);
+        assert_eq!(libraries[0].avma_start, 0x4000);
+        assert_eq!(libraries[0].avma_end, 0);
+    }
+
+    #[test]
+    fn rendezvous_walk_keeps_library_with_unusable_backing_file() {
+        const LINK_MAP_ADDR: u64 = 0x1000;
+        let parent = tempfile::tempdir().unwrap();
+        let unusable_path = parent.path().join("replaced-library.so");
+        std::fs::write(&unusable_path, b"not an ELF image").unwrap();
+        let process = rendezvous_process_for_path(&unusable_path);
+
+        let libraries = process.walk_link_map(LINK_MAP_ADDR).unwrap();
+
+        assert_eq!(libraries.len(), 1);
+        assert_eq!(libraries[0].path, unusable_path);
+        assert_eq!(libraries[0].avma_start, 0x4000);
+        assert_eq!(libraries[0].avma_end, 0);
+    }
+
+    #[test]
+    fn rendezvous_walk_preserves_non_utf8_library_path() {
+        const LINK_MAP_ADDR: u64 = 0x1000;
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent
+            .path()
+            .join(OsString::from_vec(b"lib-\xff.so".to_vec()));
+        let process = rendezvous_process_for_path(&path);
+
+        let libraries = process.walk_link_map(LINK_MAP_ADDR).unwrap();
+
+        assert_eq!(libraries.len(), 1);
+        assert_eq!(libraries[0].path, path);
+        assert_eq!(libraries[0].avma_start, 0x4000);
+        assert_eq!(libraries[0].avma_end, 0);
     }
 }

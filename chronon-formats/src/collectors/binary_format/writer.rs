@@ -6,21 +6,102 @@
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::rc::Rc;
 
+use chronon_unwind::NativeThreadId;
 use rustc_hash::FxHashMap;
 
+use super::copy_string;
 use super::encoding::{self, ThreadEncoderState};
-use super::error::Result;
-use super::header::{Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, HEADER_SIZE};
+use super::error::{Error, Result};
+use super::header::COMPRESSION_ZSTD;
+use super::header::{Footer, Header, COMPRESSION_NONE, FOOTER_SIZE, HEADER_SIZE};
 use super::sample_sink::SampleSink;
 use super::tables;
-use super::types::{FrameKind, ProfileFrame, ProfileFramePosition, StatusFlags};
+use super::types::{FrameKind, ProfileFrame, ProfileFramePosition, ProfileProcessId, StatusFlags};
 
 /// Buffer size for writing (512KB, same as C implementation).
 const WRITE_BUFFER_SIZE: usize = 512 * 1024;
 
 /// Default zstd compression level (balance of speed vs ratio).
 const DEFAULT_ZSTD_LEVEL: i32 = 3;
+
+struct FinalizeParts<'a> {
+    compression: Compression,
+    zstd_level: i32,
+    header: Header,
+    strings: &'a [Rc<str>],
+    frames: &'a [ProfileFrame],
+    sample_sink: &'a mut SampleSink,
+    table_scratch: &'a mut Vec<u8>,
+    sample_count: u32,
+    thread_count: u32,
+}
+
+fn write_finalized<W: Write + Seek>(out: &mut W, parts: FinalizeParts<'_>) -> Result<()> {
+    let FinalizeParts {
+        compression,
+        zstd_level: _zstd_level,
+        mut header,
+        strings,
+        frames,
+        sample_sink,
+        table_scratch,
+        sample_count,
+        thread_count,
+    } = parts;
+
+    let sample_data_size = match compression {
+        Compression::None => sample_sink.copy_plain_into(out)?,
+        Compression::Zstd => sample_sink.copy_zstd_into(out, _zstd_level)?,
+    };
+    let string_table_offset = u64::try_from(HEADER_SIZE)
+        .map_err(|_| Error::IntegerOverflow("header size"))?
+        .checked_add(sample_data_size)
+        .ok_or(Error::IntegerOverflow("string table offset"))?;
+
+    table_scratch.clear();
+    tables::write_string_table(strings, table_scratch)?;
+    out.write_all(table_scratch)?;
+
+    let string_table_size = u64::try_from(table_scratch.len())
+        .map_err(|_| Error::IntegerOverflow("string table size"))?;
+    let frame_table_offset = string_table_offset
+        .checked_add(string_table_size)
+        .ok_or(Error::IntegerOverflow("frame table offset"))?;
+
+    table_scratch.clear();
+    tables::write_frame_table(frames, table_scratch)?;
+    out.write_all(table_scratch)?;
+
+    let frame_table_size = u64::try_from(table_scratch.len())
+        .map_err(|_| Error::IntegerOverflow("frame table size"))?;
+    let footer_offset = frame_table_offset
+        .checked_add(frame_table_size)
+        .ok_or(Error::IntegerOverflow("footer offset"))?;
+    let total_file_size = footer_offset
+        .checked_add(u64::try_from(FOOTER_SIZE).map_err(|_| Error::IntegerOverflow("footer size"))?)
+        .ok_or(Error::IntegerOverflow("file size"))?;
+    let string_count =
+        u32::try_from(strings.len()).map_err(|_| Error::IntegerOverflow("string count"))?;
+    let frame_count =
+        u32::try_from(frames.len()).map_err(|_| Error::IntegerOverflow("frame count"))?;
+    Footer::new(string_count, frame_count, total_file_size).write(out)?;
+
+    header.sample_count = sample_count;
+    header.thread_count = thread_count;
+    header.string_table_offset = string_table_offset;
+    header.frame_table_offset = frame_table_offset;
+    header.compression = match compression {
+        Compression::None => COMPRESSION_NONE,
+        Compression::Zstd => COMPRESSION_ZSTD,
+    };
+
+    out.seek(SeekFrom::Start(0))?;
+    header.write(out)?;
+    out.flush()?;
+    Ok(())
+}
 
 /// Write options for profile output.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +115,7 @@ pub struct WriteOptions {
 impl Default for WriteOptions {
     fn default() -> Self {
         Self {
-            compression: Compression::None,
+            compression: Compression::Zstd,
             zstd_level: DEFAULT_ZSTD_LEVEL,
         }
     }
@@ -51,7 +132,6 @@ impl WriteOptions {
     }
 
     /// Create options with zstd compression.
-    #[cfg(feature = "compression")]
     #[must_use]
     pub fn zstd() -> Self {
         Self {
@@ -61,7 +141,6 @@ impl WriteOptions {
     }
 
     /// Create options with zstd compression at specified level.
-    #[cfg(feature = "compression")]
     #[must_use]
     pub fn zstd_level(level: i32) -> Self {
         Self {
@@ -75,7 +154,6 @@ impl WriteOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compression {
     None,
-    #[cfg(feature = "compression")]
     Zstd,
 }
 
@@ -88,9 +166,9 @@ pub struct ProfileWriter<W: Write + Seek> {
     /// Header to be finalized at end.
     header: Header,
     /// String interning: string -> index.
-    string_intern: FxHashMap<String, u32>,
+    string_intern: FxHashMap<Rc<str>, u32>,
     /// Strings in order of interning.
-    strings: Vec<String>,
+    strings: Vec<Rc<str>>,
     /// Frame interning: (`file_idx`, `func_idx`, position, kind) -> index.
     frame_intern: FxHashMap<(u32, u32, ProfileFramePosition, FrameKind), u32>,
     /// Frames in order of interning.
@@ -104,11 +182,11 @@ pub struct ProfileWriter<W: Write + Seek> {
     /// Shared reusable frame-index buffer for convenience write methods.
     frame_indices_scratch: Vec<u32>,
     /// Per-thread encoder state.
-    thread_states: FxHashMap<(u64, u32), ThreadEncoderState>,
+    thread_states: FxHashMap<(NativeThreadId, ProfileProcessId), ThreadEncoderState>,
     /// Sample count.
     sample_count: u32,
     /// Last thread key written to (for RLE ordering).
-    last_thread_key: Option<(u64, u32)>,
+    last_thread_key: Option<(NativeThreadId, ProfileProcessId)>,
 }
 
 impl ProfileWriter<BufWriter<File>> {
@@ -153,12 +231,13 @@ impl<W: Write + Seek> ProfileWriter<W> {
         })
     }
 
-    fn flush_encode_buffer_to_sink(&mut self) {
+    fn flush_encode_buffer_to_sink(&mut self) -> Result<()> {
         if self.sample_encode_buffer.is_empty() {
-            return;
+            return Ok(());
         }
-        self.sample_sink.write_chunk(&self.sample_encode_buffer);
+        self.sample_sink.write_chunk(&self.sample_encode_buffer)?;
         self.sample_encode_buffer.clear();
+        Ok(())
     }
 
     /// Set Python version.
@@ -172,34 +251,38 @@ impl<W: Write + Seek> ProfileWriter<W> {
     }
 
     /// Set sample interval (microseconds).
-    pub fn set_sample_interval(&mut self, us: u64) {
-        self.header.sample_interval_us = us;
+    pub fn set_sample_interval(&mut self, interval: Option<std::num::NonZeroU64>) {
+        self.header.sample_interval_us = interval.map_or(0, std::num::NonZeroU64::get);
     }
 
     /// Intern a string, returning its index.
     ///
     /// If the string was already interned, returns the existing index.
     #[inline]
-    pub fn intern_string(&mut self, s: &str) -> u32 {
+    pub fn intern_string(&mut self, s: &str) -> Result<u32> {
         if let Some(&idx) = self.string_intern.get(s) {
-            return idx;
+            return Ok(idx);
         }
-
-        // String count fits in u32
-        let idx = self.strings.len() as u32;
-        let owned = s.to_owned();
-        // Insert clone into hashmap first, then move original into vec
-        // This eliminates one allocation compared to calling to_owned() twice
-        self.string_intern.insert(owned.clone(), idx);
-        self.strings.push(owned);
-        idx
+        u32::try_from(s.len()).map_err(|_| Error::IntegerOverflow("string byte length"))?;
+        let idx = u32::try_from(self.strings.len())
+            .map_err(|_| Error::IntegerOverflow("string count"))?;
+        self.strings
+            .try_reserve(1)
+            .map_err(|_| Error::ResourceLimit("string table"))?;
+        self.string_intern
+            .try_reserve(1)
+            .map_err(|_| Error::ResourceLimit("string table"))?;
+        let string = Rc::<str>::from(copy_string(s)?);
+        self.string_intern.insert(string.clone(), idx);
+        self.strings.push(string);
+        Ok(idx)
     }
 
     /// Intern a frame, returning its index.
     ///
     /// Automatically interns the file and function names.
     #[inline]
-    pub fn intern_frame(&mut self, file_name: &str, func_name: &str, lineno: i32) -> u32 {
+    pub fn intern_frame(&mut self, file_name: &str, func_name: &str, lineno: i32) -> Result<u32> {
         self.intern_frame_with_position(
             file_name,
             func_name,
@@ -217,7 +300,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
         func_name: &str,
         lineno: i32,
         opcode: Option<u8>,
-    ) -> u32 {
+    ) -> Result<u32> {
         self.intern_frame_with_position(
             file_name,
             func_name,
@@ -234,7 +317,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
         file_name: &str,
         func_name: &str,
         pos: ProfileFramePosition,
-    ) -> u32 {
+    ) -> Result<u32> {
         self.intern_frame_with_position_and_kind(file_name, func_name, pos, FrameKind::Python)
     }
 
@@ -245,7 +328,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
         file_name: &str,
         func_name: &str,
         pos: ProfileFramePosition,
-    ) -> u32 {
+    ) -> Result<u32> {
         self.intern_frame_with_position_and_kind(file_name, func_name, pos, FrameKind::Native)
     }
 
@@ -255,22 +338,28 @@ impl<W: Write + Seek> ProfileWriter<W> {
         func_name: &str,
         pos: ProfileFramePosition,
         kind: FrameKind,
-    ) -> u32 {
-        let file_idx = self.intern_string(file_name);
-        let func_idx = self.intern_string(func_name);
+    ) -> Result<u32> {
+        let file_idx = self.intern_string(file_name)?;
+        let func_idx = self.intern_string(func_name)?;
 
         let key = (file_idx, func_idx, pos, kind);
         if let Some(&idx) = self.frame_intern.get(&key) {
-            return idx;
+            return Ok(idx);
         }
 
-        // Frame count fits in u32
-        let idx = self.frames.len() as u32;
+        let idx =
+            u32::try_from(self.frames.len()).map_err(|_| Error::IntegerOverflow("frame count"))?;
+        self.frames
+            .try_reserve(1)
+            .map_err(|_| Error::ResourceLimit("frame table"))?;
+        self.frame_intern
+            .try_reserve(1)
+            .map_err(|_| Error::ResourceLimit("frame table"))?;
         self.frames.push(ProfileFrame::with_position_and_kind(
             file_idx, func_idx, pos, kind,
         ));
         self.frame_intern.insert(key, idx);
-        idx
+        Ok(idx)
     }
 
     /// Write a sample with pre-interned frame indices.
@@ -278,15 +367,16 @@ impl<W: Write + Seek> ProfileWriter<W> {
     /// `frame_indices` should be innermost-first (leaf function at index 0).
     pub fn write_sample_raw(
         &mut self,
-        thread_id: u64,
-        process_id: u32,
+        thread_id: NativeThreadId,
+        process_id: ProfileProcessId,
         timestamp_us: u64,
         status: StatusFlags,
         frame_indices: &[u32],
-    ) {
-        if self.sample_sink.has_write_error() {
-            return;
-        }
+    ) -> Result<()> {
+        let next_sample_count = self
+            .sample_count
+            .checked_add(1)
+            .ok_or(Error::IntegerOverflow("sample count"))?;
         let key = (thread_id, process_id);
 
         // Flush RLE of previous thread if switching threads to maintain sample order
@@ -298,20 +388,25 @@ impl<W: Write + Seek> ProfileWriter<W> {
                         prev_key.0,
                         prev_key.1,
                         prev_state,
-                    );
-                    self.flush_encode_buffer_to_sink();
+                    )?;
+                    self.flush_encode_buffer_to_sink()?;
                 }
             }
         }
         self.last_thread_key = Some(key);
 
+        if !self.thread_states.contains_key(&key) {
+            self.thread_states
+                .try_reserve(1)
+                .map_err(|_| Error::ResourceLimit("thread state table"))?;
+        }
         let state = self
             .thread_states
             .entry(key)
             .or_insert_with(|| ThreadEncoderState {
                 prev_timestamp: self.header.start_timestamp_us,
-                prev_stack: Vec::with_capacity(64),
-                pending_rle: Vec::with_capacity(64),
+                prev_stack: Vec::new(),
+                pending_rle: Vec::new(),
             });
 
         let delta = timestamp_us.saturating_sub(state.prev_timestamp);
@@ -323,10 +418,11 @@ impl<W: Write + Seek> ProfileWriter<W> {
             status,
             frame_indices,
             state,
-        );
-        self.flush_encode_buffer_to_sink();
+        )?;
+        self.flush_encode_buffer_to_sink()?;
 
-        self.sample_count += 1;
+        self.sample_count = next_sample_count;
+        Ok(())
     }
 
     /// Write a sample with string frame data.
@@ -335,21 +431,25 @@ impl<W: Write + Seek> ProfileWriter<W> {
     /// `frames` should be innermost-first, each tuple is (`file_name`, `func_name`, lineno).
     pub fn write_sample(
         &mut self,
-        thread_id: u64,
-        process_id: u32,
+        thread_id: NativeThreadId,
+        process_id: ProfileProcessId,
         timestamp_us: u64,
         status: StatusFlags,
         frames: &[(&str, &str, i32)],
-    ) {
+    ) -> Result<()> {
         let mut frame_indices = std::mem::take(&mut self.frame_indices_scratch);
         frame_indices.clear();
-        frame_indices.extend(
-            frames
-                .iter()
-                .map(|(file, func, line)| self.intern_frame(file, func, *line)),
-        );
-        self.write_sample_raw(thread_id, process_id, timestamp_us, status, &frame_indices);
+        let result = (|| {
+            frame_indices
+                .try_reserve(frames.len())
+                .map_err(|_| Error::ResourceLimit("sample frame indices"))?;
+            for (file, func, line) in frames {
+                frame_indices.push(self.intern_frame(file, func, *line)?);
+            }
+            self.write_sample_raw(thread_id, process_id, timestamp_us, status, &frame_indices)
+        })();
         self.frame_indices_scratch = frame_indices;
+        result
     }
 
     /// Write a sample with string frame data including opcodes.
@@ -358,19 +458,25 @@ impl<W: Write + Seek> ProfileWriter<W> {
     /// `frames` should be innermost-first, each tuple is (`file_name`, `func_name`, lineno, opcode).
     pub fn write_sample_with_opcodes(
         &mut self,
-        thread_id: u64,
-        process_id: u32,
+        thread_id: NativeThreadId,
+        process_id: ProfileProcessId,
         timestamp_us: u64,
         status: StatusFlags,
         frames: &[(&str, &str, i32, Option<u8>)],
-    ) {
+    ) -> Result<()> {
         let mut frame_indices = std::mem::take(&mut self.frame_indices_scratch);
         frame_indices.clear();
-        frame_indices.extend(frames.iter().map(|(file, func, line, opcode)| {
-            self.intern_frame_with_opcode(file, func, *line, *opcode)
-        }));
-        self.write_sample_raw(thread_id, process_id, timestamp_us, status, &frame_indices);
+        let result = (|| {
+            frame_indices
+                .try_reserve(frames.len())
+                .map_err(|_| Error::ResourceLimit("sample frame indices"))?;
+            for (file, func, line, opcode) in frames {
+                frame_indices.push(self.intern_frame_with_opcode(file, func, *line, *opcode)?);
+            }
+            self.write_sample_raw(thread_id, process_id, timestamp_us, status, &frame_indices)
+        })();
         self.frame_indices_scratch = frame_indices;
+        result
     }
 
     /// Write a sample with string frame data including full position info.
@@ -379,21 +485,32 @@ impl<W: Write + Seek> ProfileWriter<W> {
     /// `frames` should be innermost-first, each tuple is (`file_name`, `func_name`, position).
     pub fn write_sample_with_positions(
         &mut self,
-        thread_id: u64,
-        process_id: u32,
+        thread_id: NativeThreadId,
+        process_id: ProfileProcessId,
         timestamp_us: u64,
         status: StatusFlags,
         frames: &[(&str, &str, ProfileFramePosition)],
-    ) {
+    ) -> Result<()> {
         let mut frame_indices = std::mem::take(&mut self.frame_indices_scratch);
         frame_indices.clear();
-        frame_indices.extend(
-            frames
-                .iter()
-                .map(|(file, func, pos)| self.intern_frame_with_position(file, func, *pos)),
-        );
-        self.write_sample_raw(thread_id, process_id, timestamp_us, status, &frame_indices);
+        let result = (|| {
+            frame_indices
+                .try_reserve(frames.len())
+                .map_err(|_| Error::ResourceLimit("sample frame indices"))?;
+            for (file, func, pos) in frames {
+                frame_indices.push(self.intern_frame_with_position(file, func, *pos)?);
+            }
+            self.write_sample_raw(thread_id, process_id, timestamp_us, status, &frame_indices)
+        })();
         self.frame_indices_scratch = frame_indices;
+        result
+    }
+
+    fn flush_pending_samples(&mut self) -> Result<()> {
+        for (key, state) in &mut self.thread_states {
+            encoding::flush_rle(&mut self.sample_encode_buffer, key.0, key.1, state)?;
+        }
+        self.flush_encode_buffer_to_sink()
     }
 
     /// Write a complete snapshot of the profile to a separate file.
@@ -406,70 +523,25 @@ impl<W: Write + Seek> ProfileWriter<W> {
     ///
     /// Returns an error if writing the snapshot file fails.
     pub fn snapshot<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
-        if let Some(err) = self.sample_sink.take_write_error() {
-            return Err(err);
-        }
-
-        // Flush pending RLE for all threads into the sample sink
-        for ((thread_id, process_id), state) in &mut self.thread_states {
-            encoding::flush_rle(
-                &mut self.sample_encode_buffer,
-                *thread_id,
-                *process_id,
-                state,
-            );
-        }
-        self.flush_encode_buffer_to_sink();
-        if let Some(err) = self.sample_sink.take_write_error() {
-            return Err(err);
-        }
-
+        self.flush_pending_samples()?;
         let file = File::create(path)?;
         let mut out = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
         Header::write_placeholder(&mut out)?;
-
-        let sample_data_size = match self.options.compression {
-            Compression::None => self.sample_sink.copy_plain_into(&mut out)?,
-            #[cfg(feature = "compression")]
-            Compression::Zstd => self
-                .sample_sink
-                .copy_zstd_into(&mut out, self.options.zstd_level)?,
-        };
-        let string_table_offset = HEADER_SIZE as u64 + sample_data_size;
-
-        self.table_scratch.clear();
-        tables::write_string_table(&self.strings, &mut self.table_scratch);
-        out.write_all(&self.table_scratch)?;
-
-        let frame_table_offset = string_table_offset + self.table_scratch.len() as u64;
-
-        self.table_scratch.clear();
-        tables::write_frame_table(&self.frames, &mut self.table_scratch);
-        out.write_all(&self.table_scratch)?;
-
-        let footer_offset = frame_table_offset + self.table_scratch.len() as u64;
-        let total_file_size = footer_offset + super::header::FOOTER_SIZE as u64;
-        let string_count = self.strings.len() as u32;
-        let frame_count = self.frames.len() as u32;
-        let footer = Footer::new(string_count, frame_count, total_file_size);
-        footer.write(&mut out)?;
-
-        let mut header = self.header;
-        header.sample_count = self.sample_count;
-        header.thread_count = self.thread_states.len() as u32;
-        header.string_table_offset = string_table_offset;
-        header.frame_table_offset = frame_table_offset;
-        header.compression = match self.options.compression {
-            Compression::None => COMPRESSION_NONE,
-            #[cfg(feature = "compression")]
-            Compression::Zstd => COMPRESSION_ZSTD,
-        };
-
-        out.seek(SeekFrom::Start(0))?;
-        header.write(&mut out)?;
-        out.flush()?;
-
-        Ok(())
+        write_finalized(
+            &mut out,
+            FinalizeParts {
+                compression: self.options.compression,
+                zstd_level: self.options.zstd_level,
+                header: self.header,
+                strings: &self.strings,
+                frames: &self.frames,
+                sample_sink: &mut self.sample_sink,
+                table_scratch: &mut self.table_scratch,
+                sample_count: self.sample_count,
+                thread_count: u32::try_from(self.thread_states.len())
+                    .map_err(|_| Error::IntegerOverflow("thread count"))?,
+            },
+        )
     }
 
     /// Finish writing and finalize the file.
@@ -480,71 +552,34 @@ impl<W: Write + Seek> ProfileWriter<W> {
     ///
     /// Returns an error if flushing, writing tables, or updating the header fails.
     pub fn finish(mut self) -> Result<()> {
-        if let Some(err) = self.sample_sink.take_write_error() {
-            return Err(err);
-        }
-
-        // Flush pending RLE for all threads
-        for ((thread_id, process_id), state) in &mut self.thread_states {
-            encoding::flush_rle(
-                &mut self.sample_encode_buffer,
-                *thread_id,
-                *process_id,
-                state,
-            );
-        }
-        self.flush_encode_buffer_to_sink();
-        if let Some(err) = self.sample_sink.take_write_error() {
-            return Err(err);
-        }
-
-        let sample_data_size = match self.options.compression {
-            Compression::None => self.sample_sink.copy_plain_into(&mut self.writer)?,
-            #[cfg(feature = "compression")]
-            Compression::Zstd => self
-                .sample_sink
-                .copy_zstd_into(&mut self.writer, self.options.zstd_level)?,
-        };
-        let string_table_offset = HEADER_SIZE as u64 + sample_data_size;
-
-        self.table_scratch.clear();
-        tables::write_string_table(&self.strings, &mut self.table_scratch);
-        self.writer.write_all(&self.table_scratch)?;
-
-        let frame_table_offset = string_table_offset + self.table_scratch.len() as u64;
-
-        self.table_scratch.clear();
-        tables::write_frame_table(&self.frames, &mut self.table_scratch);
-        self.writer.write_all(&self.table_scratch)?;
-
-        let footer_offset = frame_table_offset + self.table_scratch.len() as u64;
-        let total_file_size = footer_offset + super::header::FOOTER_SIZE as u64;
-        // String/frame count fits in u32
-        let string_count = self.strings.len() as u32;
-        // String/frame count fits in u32
-        let frame_count = self.frames.len() as u32;
-        let footer = Footer::new(string_count, frame_count, total_file_size);
-        footer.write(&mut self.writer)?;
-
-        // Update header with final values
-        self.header.sample_count = self.sample_count;
-        // Thread count fits in u32
-        let thread_count = self.thread_states.len() as u32;
-        self.header.thread_count = thread_count;
-        self.header.string_table_offset = string_table_offset;
-        self.header.frame_table_offset = frame_table_offset;
-        self.header.compression = match self.options.compression {
-            Compression::None => COMPRESSION_NONE,
-            #[cfg(feature = "compression")]
-            Compression::Zstd => COMPRESSION_ZSTD,
-        };
-
-        // Seek back and write header
-        self.writer.seek(SeekFrom::Start(0))?;
-        self.header.write(&mut self.writer)?;
-        self.writer.flush()?;
-
-        Ok(())
+        self.flush_pending_samples()?;
+        let Self {
+            mut writer,
+            options,
+            header,
+            strings,
+            frames,
+            mut sample_sink,
+            mut table_scratch,
+            thread_states,
+            sample_count,
+            ..
+        } = self;
+        write_finalized(
+            &mut writer,
+            FinalizeParts {
+                compression: options.compression,
+                zstd_level: options.zstd_level,
+                header,
+                strings: &strings,
+                frames: &frames,
+                sample_sink: &mut sample_sink,
+                table_scratch: &mut table_scratch,
+                sample_count,
+                thread_count: u32::try_from(thread_states.len())
+                    .map_err(|_| Error::IntegerOverflow("thread count"))?,
+            },
+        )
     }
 
     /// Get current sample count.
@@ -571,14 +606,26 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn tid(value: u64) -> NativeThreadId {
+        NativeThreadId::try_from(value).expect("nonzero test thread ID")
+    }
+
+    fn pid(value: u32) -> ProfileProcessId {
+        ProfileProcessId::from_wire(value).expect("valid test process ID")
+    }
+
     #[test]
     fn test_intern_string() {
         let cursor = Cursor::new(Vec::new());
         let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
 
-        let idx1 = writer.intern_string("test.py");
-        let idx2 = writer.intern_string("main");
-        let idx3 = writer.intern_string("test.py"); // Duplicate
+        let idx1 = writer
+            .intern_string("test.py")
+            .expect("intern profile entry");
+        let idx2 = writer.intern_string("main").expect("intern profile entry");
+        let idx3 = writer
+            .intern_string("test.py")
+            .expect("intern profile entry"); // Duplicate
 
         assert_eq!(idx1, 0);
         assert_eq!(idx2, 1);
@@ -591,9 +638,15 @@ mod tests {
         let cursor = Cursor::new(Vec::new());
         let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
 
-        let idx1 = writer.intern_frame("test.py", "main", 10);
-        let idx2 = writer.intern_frame("test.py", "helper", 20);
-        let idx3 = writer.intern_frame("test.py", "main", 10); // Duplicate
+        let idx1 = writer
+            .intern_frame("test.py", "main", 10)
+            .expect("intern profile entry");
+        let idx2 = writer
+            .intern_frame("test.py", "helper", 20)
+            .expect("intern profile entry");
+        let idx3 = writer
+            .intern_frame("test.py", "main", 10)
+            .expect("intern profile entry"); // Duplicate
 
         assert_eq!(idx1, 0);
         assert_eq!(idx2, 1);
@@ -612,23 +665,27 @@ mod tests {
             let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
             writer.set_python_version(3, 12, 0);
             writer.set_start_timestamp(1_000_000);
-            writer.set_sample_interval(1000);
+            writer.set_sample_interval(std::num::NonZeroU64::new(1000));
 
             // Write samples
-            writer.write_sample(
-                123,
-                0,
-                1_001_000,
-                StatusFlags::HAS_GIL,
-                &[("test.py", "main", 10), ("test.py", "helper", 20)],
-            );
-            writer.write_sample(
-                123,
-                0,
-                1_002_000,
-                StatusFlags::ON_CPU,
-                &[("test.py", "main", 10), ("test.py", "helper", 25)],
-            );
+            writer
+                .write_sample(
+                    tid(123),
+                    pid(1),
+                    1_001_000,
+                    StatusFlags::HAS_GIL,
+                    &[("test.py", "main", 10), ("test.py", "helper", 20)],
+                )
+                .expect("write profile sample");
+            writer
+                .write_sample(
+                    tid(123),
+                    pid(1),
+                    1_002_000,
+                    StatusFlags::ON_CPU,
+                    &[("test.py", "main", 10), ("test.py", "helper", 25)],
+                )
+                .expect("write profile sample");
 
             writer.finish().unwrap();
         }
@@ -643,15 +700,15 @@ mod tests {
         let reader = ProfileReader::open(&temp_path).unwrap();
         assert_eq!(reader.python_version(), (3, 12, 0));
         assert_eq!(reader.start_timestamp(), 1_000_000);
-        assert_eq!(reader.sample_interval(), 1000);
+        assert_eq!(reader.sample_interval(), std::num::NonZeroU64::new(1000));
         assert_eq!(reader.sample_count(), 2);
 
-        let mut cursor = reader.samples();
+        let mut cursor = reader.samples().expect("open sample stream");
         let first = cursor.next().unwrap().unwrap();
-        assert_eq!(first.thread_id, 123);
+        assert_eq!(first.thread_id.as_u64(), 123);
         assert_eq!(first.frames.len(), 2);
         let second = cursor.next().unwrap().unwrap();
-        assert!(second.thread_id > 0);
+        assert!(second.thread_id.as_u64() > 0);
         assert!(cursor.next().is_none());
 
         // Clean up
@@ -669,7 +726,11 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "compression")]
+    fn test_write_options_default_to_zstd() {
+        assert_eq!(WriteOptions::default(), WriteOptions::zstd());
+    }
+
+    #[test]
     fn test_write_options_zstd() {
         let opts = WriteOptions::zstd();
         let expected = WriteOptions {
@@ -680,7 +741,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "compression")]
     fn test_write_options_zstd_level() {
         let opts = WriteOptions::zstd_level(10);
         let expected = WriteOptions {
@@ -695,11 +755,11 @@ mod tests {
         let cursor = Cursor::new(Vec::new());
         let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
 
-        let idx = writer.intern_string("");
+        let idx = writer.intern_string("").expect("intern profile entry");
         assert_eq!(idx, 0);
 
         // Interning empty string again should return same index
-        let idx2 = writer.intern_string("");
+        let idx2 = writer.intern_string("").expect("intern profile entry");
         assert_eq!(idx2, 0);
         assert_eq!(writer.string_count(), 1);
     }
@@ -709,10 +769,16 @@ mod tests {
         let cursor = Cursor::new(Vec::new());
         let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
 
-        let idx1 = writer.intern_string("日本語.py");
-        let idx2 = writer.intern_string("функция");
-        let idx3 = writer.intern_string("🦀");
-        let idx4 = writer.intern_string("日本語.py"); // Duplicate
+        let idx1 = writer
+            .intern_string("日本語.py")
+            .expect("intern profile entry");
+        let idx2 = writer
+            .intern_string("функция")
+            .expect("intern profile entry");
+        let idx3 = writer.intern_string("🦀").expect("intern profile entry");
+        let idx4 = writer
+            .intern_string("日本語.py")
+            .expect("intern profile entry"); // Duplicate
 
         assert_eq!(idx1, 0);
         assert_eq!(idx2, 1);
@@ -728,8 +794,8 @@ mod tests {
 
         // Very long string (over 16KB)
         let large = "x".repeat(20000);
-        let idx1 = writer.intern_string(&large);
-        let idx2 = writer.intern_string(&large); // Duplicate
+        let idx1 = writer.intern_string(&large).expect("intern profile entry");
+        let idx2 = writer.intern_string(&large).expect("intern profile entry"); // Duplicate
 
         assert_eq!(idx1, 0);
         assert_eq!(idx2, 0);
@@ -744,7 +810,7 @@ mod tests {
         // Intern 1000 unique strings
         for i in 0..1000_u32 {
             let s = format!("string_{i}");
-            let idx = writer.intern_string(&s);
+            let idx = writer.intern_string(&s).expect("intern profile entry");
             assert_eq!(idx, i);
         }
         assert_eq!(writer.string_count(), 1000);
@@ -755,9 +821,15 @@ mod tests {
         let cursor = Cursor::new(Vec::new());
         let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
 
-        let idx1 = writer.intern_frame_with_opcode("test.py", "func", 10, Some(100));
-        let idx2 = writer.intern_frame_with_opcode("test.py", "func", 10, Some(100)); // Duplicate
-        let idx3 = writer.intern_frame_with_opcode("test.py", "func", 10, None); // Different opcode
+        let idx1 = writer
+            .intern_frame_with_opcode("test.py", "func", 10, Some(100))
+            .expect("intern profile entry");
+        let idx2 = writer
+            .intern_frame_with_opcode("test.py", "func", 10, Some(100))
+            .expect("intern profile entry"); // Duplicate
+        let idx3 = writer
+            .intern_frame_with_opcode("test.py", "func", 10, None)
+            .expect("intern profile entry"); // Different opcode
 
         assert_eq!(idx1, 0);
         assert_eq!(idx2, 0); // Same
@@ -770,39 +842,45 @@ mod tests {
         let cursor = Cursor::new(Vec::new());
         let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
 
-        let idx1 = writer.intern_frame_with_position(
-            "test.py",
-            "func",
-            ProfileFramePosition {
-                lineno: 10,
-                end_lineno: 15,
-                column: 5,
-                end_column: 20,
-                opcode: Some(42),
-            },
-        );
-        let idx2 = writer.intern_frame_with_position(
-            "test.py",
-            "func",
-            ProfileFramePosition {
-                lineno: 10,
-                end_lineno: 15,
-                column: 5,
-                end_column: 20,
-                opcode: Some(42),
-            },
-        ); // Duplicate
-        let idx3 = writer.intern_frame_with_position(
-            "test.py",
-            "func",
-            ProfileFramePosition {
-                lineno: 10,
-                end_lineno: 15,
-                column: 5,
-                end_column: 25,
-                opcode: Some(42),
-            },
-        ); // Different end_column
+        let idx1 = writer
+            .intern_frame_with_position(
+                "test.py",
+                "func",
+                ProfileFramePosition {
+                    lineno: 10,
+                    end_lineno: 15,
+                    column: 5,
+                    end_column: 20,
+                    opcode: Some(42),
+                },
+            )
+            .expect("intern profile entry");
+        let idx2 = writer
+            .intern_frame_with_position(
+                "test.py",
+                "func",
+                ProfileFramePosition {
+                    lineno: 10,
+                    end_lineno: 15,
+                    column: 5,
+                    end_column: 20,
+                    opcode: Some(42),
+                },
+            )
+            .expect("intern profile entry"); // Duplicate
+        let idx3 = writer
+            .intern_frame_with_position(
+                "test.py",
+                "func",
+                ProfileFramePosition {
+                    lineno: 10,
+                    end_lineno: 15,
+                    column: 5,
+                    end_column: 25,
+                    opcode: Some(42),
+                },
+            )
+            .expect("intern profile entry"); // Different end_column
 
         assert_eq!(idx1, 0);
         assert_eq!(idx2, 0); // Same
@@ -816,10 +894,18 @@ mod tests {
         let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
 
         // Same file, func, line but different opcodes = different frames
-        let idx1 = writer.intern_frame_with_opcode("test.py", "main", 10, Some(0));
-        let idx2 = writer.intern_frame_with_opcode("test.py", "main", 10, Some(1));
-        let idx3 = writer.intern_frame_with_opcode("test.py", "main", 10, Some(254));
-        let idx4 = writer.intern_frame_with_opcode("test.py", "main", 10, None);
+        let idx1 = writer
+            .intern_frame_with_opcode("test.py", "main", 10, Some(0))
+            .expect("intern profile entry");
+        let idx2 = writer
+            .intern_frame_with_opcode("test.py", "main", 10, Some(1))
+            .expect("intern profile entry");
+        let idx3 = writer
+            .intern_frame_with_opcode("test.py", "main", 10, Some(254))
+            .expect("intern profile entry");
+        let idx4 = writer
+            .intern_frame_with_opcode("test.py", "main", 10, None)
+            .expect("intern profile entry");
 
         assert_eq!(idx1, 0);
         assert_eq!(idx2, 1);
@@ -836,8 +922,12 @@ mod tests {
         let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
 
         // Synthetic frame (lineno = -1)
-        let idx1 = writer.intern_frame("test.py", "<module>", -1);
-        let idx2 = writer.intern_frame("test.py", "<module>", -1); // Duplicate
+        let idx1 = writer
+            .intern_frame("test.py", "<module>", -1)
+            .expect("intern profile entry");
+        let idx2 = writer
+            .intern_frame("test.py", "<module>", -1)
+            .expect("intern profile entry"); // Duplicate
 
         assert_eq!(idx1, 0);
         assert_eq!(idx2, 0);
@@ -852,13 +942,37 @@ mod tests {
 
         assert_eq!(writer.sample_count(), 0);
 
-        writer.write_sample(1, 0, 1_001_000, StatusFlags::empty(), &[("a.py", "f", 1)]);
+        writer
+            .write_sample(
+                tid(1),
+                pid(1),
+                1_001_000,
+                StatusFlags::empty(),
+                &[("a.py", "f", 1)],
+            )
+            .expect("write profile sample");
         assert_eq!(writer.sample_count(), 1);
 
-        writer.write_sample(1, 0, 1_002_000, StatusFlags::empty(), &[("a.py", "f", 1)]);
+        writer
+            .write_sample(
+                tid(1),
+                pid(1),
+                1_002_000,
+                StatusFlags::empty(),
+                &[("a.py", "f", 1)],
+            )
+            .expect("write profile sample");
         assert_eq!(writer.sample_count(), 2);
 
-        writer.write_sample(2, 0, 1_003_000, StatusFlags::empty(), &[("b.py", "g", 2)]);
+        writer
+            .write_sample(
+                tid(2),
+                pid(1),
+                1_003_000,
+                StatusFlags::empty(),
+                &[("b.py", "g", 2)],
+            )
+            .expect("write profile sample");
         assert_eq!(writer.sample_count(), 3);
     }
 
@@ -869,17 +983,53 @@ mod tests {
         writer.set_start_timestamp(1_000_000);
 
         // Pre-intern strings and frames
-        let file_idx = writer.intern_string("test.py");
-        let func_idx = writer.intern_string("main");
-        let frame_idx = writer.intern_frame("test.py", "main", 10);
+        let file_idx = writer
+            .intern_string("test.py")
+            .expect("intern profile entry");
+        let func_idx = writer.intern_string("main").expect("intern profile entry");
+        let frame_idx = writer
+            .intern_frame("test.py", "main", 10)
+            .expect("intern profile entry");
 
         assert_eq!(file_idx, 0);
         assert_eq!(func_idx, 1);
         assert_eq!(frame_idx, 0);
 
         // Write sample with raw frame indices
-        writer.write_sample_raw(123, 0, 1_001_000, StatusFlags::HAS_GIL, &[frame_idx]);
+        writer
+            .write_sample_raw(
+                tid(123),
+                pid(1),
+                1_001_000,
+                StatusFlags::HAS_GIL,
+                &[frame_idx],
+            )
+            .expect("write profile sample");
         assert_eq!(writer.sample_count(), 1);
+    }
+
+    #[test]
+    fn public_mutation_methods_return_results() {
+        let cursor = Cursor::new(Vec::new());
+        let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
+        let frame: u32 = writer
+            .intern_frame("test.py", "main", 1)
+            .expect("intern profile entry");
+        let result: Result<()> =
+            writer.write_sample_raw(tid(1), pid(1), 1, StatusFlags::empty(), &[frame]);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn sample_count_overflow_is_reported_by_write() {
+        let cursor = Cursor::new(Vec::new());
+        let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
+        writer.sample_count = u32::MAX;
+
+        assert!(matches!(
+            writer.write_sample_raw(tid(1), pid(1), 1, StatusFlags::empty(), &[]),
+            Err(Error::IntegerOverflow("sample count"))
+        ));
     }
 
     #[test]
@@ -892,7 +1042,7 @@ mod tests {
             let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
             writer.set_python_version(3, 13, 0);
             writer.set_start_timestamp(5_000_000);
-            writer.set_sample_interval(500);
+            writer.set_sample_interval(std::num::NonZeroU64::new(500));
             // No samples written
             writer.finish().unwrap();
         }
@@ -906,16 +1056,55 @@ mod tests {
         let reader = ProfileReader::open(&temp_path).unwrap();
         assert_eq!(reader.python_version(), (3, 13, 0));
         assert_eq!(reader.start_timestamp(), 5_000_000);
-        assert_eq!(reader.sample_interval(), 500);
+        assert_eq!(reader.sample_interval(), std::num::NonZeroU64::new(500));
         assert_eq!(reader.sample_count(), 0);
         assert_eq!(reader.thread_count(), 0);
 
-        let mut cursor = reader.samples();
+        let mut cursor = reader.samples().expect("open sample stream");
         assert!(cursor.next().is_none());
         assert!(reader.strings().is_empty());
         assert!(reader.frames().is_empty());
 
         std::fs::remove_file(&temp_path).ok();
+    }
+
+    #[test]
+    fn test_snapshot_matches_finish_without_new_samples() {
+        let mut output = Cursor::new(Vec::new());
+        let snapshot_path = std::env::temp_dir().join(format!(
+            "test_snapshot_matches_finish_{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut writer =
+                ProfileWriter::new(&mut output, WriteOptions::no_compression()).unwrap();
+            writer.set_python_version(3, 13, 0);
+            writer.set_start_timestamp(1_000_000);
+            writer.set_sample_interval(std::num::NonZeroU64::new(1000));
+            writer
+                .write_sample(
+                    tid(1),
+                    pid(1),
+                    1_001_000,
+                    StatusFlags::HAS_GIL,
+                    &[("test.py", "main", 10)],
+                )
+                .expect("write profile sample");
+            writer
+                .write_sample(
+                    tid(1),
+                    pid(1),
+                    1_002_000,
+                    StatusFlags::HAS_GIL,
+                    &[("test.py", "main", 10)],
+                )
+                .expect("write profile sample");
+            writer.snapshot(&snapshot_path).unwrap();
+            writer.finish().unwrap();
+        }
+
+        assert_eq!(std::fs::read(&snapshot_path).unwrap(), output.into_inner());
+        std::fs::remove_file(snapshot_path).ok();
     }
 
     #[test]
@@ -927,18 +1116,20 @@ mod tests {
             let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
             writer.set_python_version(3, 12, 0);
             writer.set_start_timestamp(1_000_000);
-            writer.set_sample_interval(1000);
+            writer.set_sample_interval(std::num::NonZeroU64::new(1000));
 
-            writer.write_sample_with_opcodes(
-                1,
-                0,
-                1_001_000,
-                StatusFlags::empty(),
-                &[
-                    ("test.py", "func1", 10, Some(100)),
-                    ("test.py", "func2", 20, None),
-                ],
-            );
+            writer
+                .write_sample_with_opcodes(
+                    tid(1),
+                    pid(1),
+                    1_001_000,
+                    StatusFlags::empty(),
+                    &[
+                        ("test.py", "func1", 10, Some(100)),
+                        ("test.py", "func2", 20, None),
+                    ],
+                )
+                .expect("write profile sample");
             writer.finish().unwrap();
         }
 
@@ -973,25 +1164,27 @@ mod tests {
             let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
             writer.set_python_version(3, 12, 0);
             writer.set_start_timestamp(1_000_000);
-            writer.set_sample_interval(1000);
+            writer.set_sample_interval(std::num::NonZeroU64::new(1000));
 
-            writer.write_sample_with_positions(
-                1,
-                0,
-                1_001_000,
-                StatusFlags::empty(),
-                &[(
-                    "test.py",
-                    "func",
-                    ProfileFramePosition {
-                        lineno: 10,
-                        end_lineno: 15,
-                        column: 5,
-                        end_column: 20,
-                        opcode: Some(42),
-                    },
-                )],
-            );
+            writer
+                .write_sample_with_positions(
+                    tid(1),
+                    pid(1),
+                    1_001_000,
+                    StatusFlags::empty(),
+                    &[(
+                        "test.py",
+                        "func",
+                        ProfileFramePosition {
+                            lineno: 10,
+                            end_lineno: 15,
+                            column: 5,
+                            end_column: 20,
+                            opcode: Some(42),
+                        },
+                    )],
+                )
+                .expect("write profile sample");
             writer.finish().unwrap();
         }
 
@@ -1018,16 +1211,18 @@ mod tests {
             let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
             writer.set_python_version(3, 12, 0);
             writer.set_start_timestamp(1_000_000);
-            writer.set_sample_interval(1000);
+            writer.set_sample_interval(std::num::NonZeroU64::new(1000));
 
             // Write samples with multiple unique frames
-            writer.write_sample(
-                1,
-                0,
-                1_001_000,
-                StatusFlags::empty(),
-                &[("a.py", "f1", 1), ("b.py", "f2", 2), ("c.py", "f3", 3)],
-            );
+            writer
+                .write_sample(
+                    tid(1),
+                    pid(1),
+                    1_001_000,
+                    StatusFlags::empty(),
+                    &[("a.py", "f1", 1), ("b.py", "f2", 2), ("c.py", "f3", 3)],
+                )
+                .expect("write profile sample");
             writer.finish().unwrap();
         }
 

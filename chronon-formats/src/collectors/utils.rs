@@ -1,10 +1,12 @@
 //! Common utilities for collectors.
 
 use std::fmt::Write as FmtWrite;
+use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::io::{self, Read, Write as IoWrite};
+use std::io::{self, BufWriter, Read, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chronon_unwind::native::{NativeFrame, NativeSymbol};
 use chronon_unwind::types::FrameInfo;
@@ -60,8 +62,6 @@ impl Eq for InternedString {}
 impl Hash for InternedString {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // Hash the bytes, not the pointer, so distinct allocations of the
-        // same content land in the same bucket.
         (*self.0).hash(state);
     }
 }
@@ -210,9 +210,6 @@ impl<'a> FrameKeyRef<'a> {
         }
     }
 
-    /// Native line/column come from DWARF/MachO as `u32` and won't exceed
-    /// `i32::MAX` in any real binary; clamp `None` to `-1` to share the
-    /// `(i32, i32)` shape with Python frames.
     #[inline]
     #[must_use]
     pub fn from_native_symbol(sym: &'a NativeSymbol) -> Self {
@@ -220,8 +217,14 @@ impl<'a> FrameKeyRef<'a> {
             name: InternedString::from_rc(&sym.name),
             module: InternedString::from_rc(&sym.module),
             file: sym.file.as_ref().map(InternedString::from_rc),
-            line: sym.line.map_or(-1, |l| l as i32),
-            col: sym.column.map_or(-1, |c| c as i32),
+            line: sym
+                .line
+                .and_then(|line| i32::try_from(line).ok())
+                .unwrap_or(-1),
+            col: sym
+                .column
+                .and_then(|column| i32::try_from(column).ok())
+                .unwrap_or(-1),
         }
     }
 
@@ -243,9 +246,7 @@ impl<'a> FrameKeyRef<'a> {
 #[inline]
 #[must_use]
 pub fn unknown_pc_name(pc: u64) -> String {
-    let mut s = String::new();
-    write_unknown_pc_name(&mut s, pc).expect("writing to String never fails");
-    s
+    format!("<0x{pc:x}>")
 }
 
 /// Write the unresolved-PC display name into an existing `fmt::Write` buffer.
@@ -274,9 +275,16 @@ pub type FrameKeyTable = HashTable<FrameSlot>;
 ///
 /// The stored strong `Rc<str>` pins each allocation so an address cannot be
 /// reused for different contents while its memo entry is still live.
-#[derive(Default)]
 pub(crate) struct RcStrPtrCache<T> {
     map: FxHashMap<*const (), (Rc<str>, T)>,
+}
+
+impl<T> Default for RcStrPtrCache<T> {
+    fn default() -> Self {
+        Self {
+            map: FxHashMap::default(),
+        }
+    }
 }
 
 impl<T> RcStrPtrCache<T> {
@@ -329,10 +337,18 @@ pub struct StringHashCache {
     map: RcStrPtrCache<u64>,
 }
 
+const STRING_HASH_CACHE_CAPACITY: usize = 4096;
+
 impl StringHashCache {
     /// Hash `s` once per unique `Rc<str>` pointer.
     #[inline]
     pub fn hash_str(&mut self, s: &Rc<str>) -> u64 {
+        if let Some(hash) = self.map.get(s) {
+            return *hash;
+        }
+        if self.map.len() >= STRING_HASH_CACHE_CAPACITY {
+            self.map.clear();
+        }
         *self
             .map
             .get_or_insert_with(s, |s| FxBuildHasher.hash_one::<&str>(s))
@@ -477,24 +493,126 @@ pub fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(base)
 }
 
-/// Packs a (process_id, thread_id) pair into a single u128 key for use as
-/// a HashMap key in multi-process merged profiles.
-///
-/// Layout: `[process_id:u32 | thread_id:u64]`
-///
-/// The intermediate `i32 -> u32` cast on process_id prevents sign-extension
-/// that would corrupt the upper 32 bits (where process_id lives).
-#[inline]
-#[must_use]
-pub fn process_thread_key(process_id: i32, thread_id: u64) -> u128 {
-    ((process_id as u32 as u128) << 64) | u128::from(thread_id)
+static NEXT_TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn create_unique_sidecar<T>(
+    destination: &Path,
+    suffix: &str,
+    mut create: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
+    loop {
+        let id = NEXT_TEMPORARY_ID.fetch_add(1, Ordering::Relaxed);
+        let unique_suffix = format!("{suffix}.{}.{id}", std::process::id());
+        let path = sidecar_path(destination, &unique_suffix);
+        match create(&path) {
+            Ok(value) => return Ok((path, value)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
-/// Extract the thread ID (lower 64 bits) from a composite process-thread key.
-#[inline]
-#[must_use]
-pub fn thread_id_from_key(key: u128) -> u64 {
-    key as u64
+pub(crate) fn write_atomic(
+    destination: &Path,
+    temporary_suffix: &str,
+    capacity: usize,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
+    let (temporary, file) = create_unique_sidecar(destination, temporary_suffix, |path| {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    })?;
+    let mut cleanup = TemporaryFileGuard::new(temporary);
+    let mut writer = BufWriter::with_capacity(capacity, file);
+    write(&mut writer)?;
+    writer.flush()?;
+    drop(writer);
+
+    std::fs::rename(cleanup.path(), destination)?;
+    cleanup.disarm();
+    Ok(())
+}
+
+struct TemporaryFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TemporaryFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TemporaryFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_file_quiet(&self.path);
+        }
+    }
+}
+
+/// Process-scoped thread identity used as a collector map key.
+///
+/// The packed representation is `[process_id:u32 | thread_id:u64]`. Converting
+/// the process id through `u32` prevents negative ids from sign-extending into
+/// the unused high bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ThreadKey(u128);
+
+impl ThreadKey {
+    pub(crate) fn from_profile_ids(
+        thread_id: chronon_unwind::NativeThreadId,
+        process_id: crate::collectors::binary_format::ProfileProcessId,
+    ) -> Self {
+        Self::from_wire(process_id.as_u32(), thread_id.as_u64())
+    }
+
+    /// Combine a process id and its native thread id.
+    #[inline]
+    #[must_use]
+    pub fn new(process_id: i32, thread_id: u64) -> Self {
+        Self::from_wire(process_id as u32, thread_id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_wire(process_id: u32, thread_id: u64) -> Self {
+        Self((u128::from(process_id) << 64) | u128::from(thread_id))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn process_id(self) -> u32 {
+        (self.0 >> 64) as u32
+    }
+
+    /// Return the native thread id stored in this key.
+    #[inline]
+    #[must_use]
+    pub fn tid(self) -> u64 {
+        self.0 as u64
+    }
+
+    /// Return whether the thread id matches its process id.
+    #[inline]
+    #[must_use]
+    pub fn is_main_thread(self) -> bool {
+        self.tid() == u64::from(self.process_id())
+    }
+}
+
+impl std::fmt::Display for ThreadKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 #[inline]
@@ -589,48 +707,147 @@ pub fn insert_process_name<S: std::hash::BuildHasher>(
 mod tests {
     use super::*;
 
+    fn temporary_files(parent: &Path, destination: &Path, suffix: &str) -> Vec<PathBuf> {
+        let prefix = format!(
+            "{destination}.{suffix}.",
+            destination = destination.file_name().unwrap().to_string_lossy()
+        );
+        parent
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            })
+            .collect()
+    }
+
     #[test]
-    fn test_process_thread_key_basic() {
+    fn write_atomic_removes_temporary_file_after_write_error() {
+        let parent = tempfile::tempdir().unwrap();
+        let destination = parent.path().join("profile.json");
+
+        let error = write_atomic(&destination, "final.tmp", 16, |writer| {
+            writer.write_all(b"partial")?;
+            Err(io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "injected write failure");
+        assert!(temporary_files(parent.path(), &destination, "final.tmp").is_empty());
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn write_atomic_removes_temporary_file_after_rename_error() {
+        let parent = tempfile::tempdir().unwrap();
+        let destination = parent.path().join("profile.json");
+        std::fs::create_dir(&destination).unwrap();
+
+        write_atomic(&destination, "final.tmp", 16, |writer| {
+            writer.write_all(b"complete")
+        })
+        .unwrap_err();
+
+        assert!(temporary_files(parent.path(), &destination, "final.tmp").is_empty());
+        assert!(destination.is_dir());
+    }
+
+    #[test]
+    fn write_atomic_keeps_destination_and_removes_temporary_file_on_success() {
+        let parent = tempfile::tempdir().unwrap();
+        let destination = parent.path().join("profile.json");
+
+        write_atomic(&destination, "final.tmp", 16, |writer| {
+            writer.write_all(b"complete")
+        })
+        .unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), b"complete");
+        assert!(temporary_files(parent.path(), &destination, "final.tmp").is_empty());
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_own_separate_temporary_files() {
+        let parent = tempfile::tempdir().unwrap();
+        let destination = parent.path().join("profile.json");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        let handles: Vec<_> = [b"first".as_slice(), b"second".as_slice()]
+            .into_iter()
+            .map(|content| {
+                let destination = destination.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    write_atomic(&destination, "final.tmp", 16, |writer| {
+                        writer.write_all(content)?;
+                        barrier.wait();
+                        Ok(())
+                    })
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+
+        assert!(results.iter().any(Result::is_ok));
+        assert!(matches!(
+            std::fs::read(&destination).unwrap().as_slice(),
+            b"first" | b"second"
+        ));
+        assert!(temporary_files(parent.path(), &destination, "final.tmp").is_empty());
+    }
+
+    #[test]
+    fn thread_key_preserves_ids() {
         // Normal positive values
-        let key = process_thread_key(100, 200);
-        assert_eq!(key >> 64, 100); // upper bits = pid
-        assert_eq!(thread_id_from_key(key), 200);
+        let key = ThreadKey::new(100, 200);
+        assert_eq!(key.0 >> 64, 100);
+        assert_eq!(key.tid(), 200);
     }
 
     #[test]
-    fn test_process_thread_key_zero() {
-        let key = process_thread_key(0, 0);
-        assert_eq!(key, 0);
+    fn thread_key_accepts_zero_ids() {
+        let key = ThreadKey::new(0, 0);
+        assert_eq!(key.0, 0);
     }
 
     #[test]
-    fn test_process_thread_key_no_collision() {
+    fn thread_key_distinguishes_id_pairs() {
         // Different (pid, tid) pairs must produce different keys
-        let k1 = process_thread_key(1, 2);
-        let k2 = process_thread_key(2, 1);
+        let k1 = ThreadKey::new(1, 2);
+        let k2 = ThreadKey::new(2, 1);
         assert_ne!(k1, k2);
 
         // Same tid, different pid
-        let k3 = process_thread_key(100, 1);
-        let k4 = process_thread_key(200, 1);
+        let k3 = ThreadKey::new(100, 1);
+        let k4 = ThreadKey::new(200, 1);
         assert_ne!(k3, k4);
     }
 
     #[test]
-    fn test_process_thread_key_negative_pid() {
+    fn thread_key_preserves_negative_process_id_bits() {
         // Negative pid wraps via u32 cast (should not sign-extend)
-        let key = process_thread_key(-1, 1);
-        // -1i32 as u32 = 0xFFFF_FFFF, so upper bits = 0xFFFF_FFFF
-        assert_eq!(key >> 64, 0xFFFF_FFFF);
-        assert_eq!(thread_id_from_key(key), 1);
+        let key = ThreadKey::new(-1, 1);
+        assert_eq!(key.process_id(), u32::MAX);
+        assert_eq!(key.tid(), 1);
     }
 
     #[test]
-    fn test_process_thread_key_preserves_full_64_bit_thread_id() {
+    fn thread_key_preserves_wire_process_id() {
+        let key = ThreadKey::from_wire(u32::MAX, 1);
+        assert_eq!(key.process_id(), u32::MAX);
+    }
+
+    #[test]
+    fn thread_key_preserves_full_64_bit_thread_id() {
         let thread_id = 0x1_0000_0001;
-        let key = process_thread_key(123, thread_id);
-        assert_eq!(key >> 64, 123);
-        assert_eq!(thread_id_from_key(key), thread_id);
+        let key = ThreadKey::new(123, thread_id);
+        assert_eq!(key.0 >> 64, 123);
+        assert_eq!(key.tid(), thread_id);
     }
 
     #[test]
@@ -823,5 +1040,19 @@ mod tests {
         let hb = cache.hash_str(&b);
         assert_eq!(ha, hb);
         assert_eq!(ha, FxBuildHasher.hash_one::<&str>("alpha"));
+    }
+
+    #[test]
+    fn string_hash_cache_is_bounded() {
+        let mut cache = StringHashCache::default();
+        let strings: Vec<Rc<str>> = (0..=STRING_HASH_CACHE_CAPACITY)
+            .map(|index| Rc::from(index.to_string()))
+            .collect();
+
+        for string in &strings {
+            cache.hash_str(string);
+        }
+
+        assert_eq!(cache.map.len(), 1);
     }
 }

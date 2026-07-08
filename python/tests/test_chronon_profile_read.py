@@ -60,7 +60,10 @@ while True:
         assert sample_count > 0
         assert output_path.exists()
         assert output_path.stat().st_size > 0
-        assert read_profile(str(output_path)).sample_count == sample_count
+        profile = read_profile(str(output_path))
+        samples = list(profile)
+        assert profile.sample_count == sample_count
+        assert all(sample.process_id == target_process.pid for sample in samples)
 
     def test_profile_process_with_mode(
         self, target_process: AnyPopen, tmp_path: Path
@@ -126,6 +129,25 @@ while True:
         assert profile.sample_count > 0
         assert profile.sample_interval_us == 10000
         assert len(profile) == profile.sample_count
+
+    def test_read_profile_without_sample_interval(
+        self, target_process: AnyPopen, tmp_path: Path
+    ) -> None:
+        output_path = tmp_path / "profile_without_interval.bin"
+        profile_process_blocking(
+            target_process.pid,
+            str(output_path),
+            duration_secs=0.1,
+            sample_interval_us=10000,
+        )
+        profile_bytes = bytearray(output_path.read_bytes())
+        profile_bytes[20:28] = bytes(8)
+        output_path.write_bytes(profile_bytes)
+
+        profile = read_profile(output_path)
+
+        assert profile.sample_interval_us is None
+        assert "interval=unspecified" in repr(profile)
 
     def test_profile_samples_access(
         self, target_process: AnyPopen, tmp_path: Path
@@ -238,7 +260,7 @@ while True:
 
         sample_with_frames = None
         for sample in samples:
-            if len(sample) > 0:
+            if any(frame.function == "fib" for frame in sample):
                 sample_with_frames = sample
                 break
 
@@ -246,10 +268,15 @@ while True:
 
         assert sample_with_frames is not None
 
+        functions = [frame.function for frame in sample_with_frames]
+        assert functions[0] == "fib"
+        assert functions[-1] == "<module>"
+
         frame = sample_with_frames[0]
         assert type(frame) is Frame
         assert type(frame.file) is str
         assert frame.file != ""
+        assert frame.line in profile._heatmap_data(frame.file).self_line_times
         assert type(frame.function) is str
         assert frame.function != ""
         assert type(frame.line) is int
@@ -259,6 +286,7 @@ while True:
         assert frame.column is None or type(frame.column) is int
         assert frame.end_column is None or type(frame.end_column) is int
         assert frame.opcode is None or type(frame.opcode) is int
+        assert frame.is_native is False
 
         if frame.end_line is not None:
             assert frame.end_line >= frame.line
@@ -266,6 +294,29 @@ while True:
             assert frame.column >= 0
         if frame.end_column is not None:
             assert frame.end_column >= 0
+
+    def test_profile_preserves_opcode_positions(
+        self, target_process: AnyPopen, tmp_path: Path
+    ) -> None:
+        output_path = tmp_path / "profile_positions.bin"
+        profile_process_blocking(
+            target_process.pid,
+            str(output_path),
+            duration_secs=0.5,
+            sample_interval_us=10000,
+            opcodes=True,
+        )
+
+        positioned_frames = [
+            frame
+            for sample in read_profile(str(output_path))
+            for frame in sample
+            if frame.opcode is not None
+            and frame.column is not None
+            and frame.end_column is not None
+        ]
+
+        assert positioned_frames
 
     def test_profile_heatmap_data(
         self, target_process: AnyPopen, tmp_path: Path

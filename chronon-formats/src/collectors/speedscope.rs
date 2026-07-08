@@ -1,45 +1,67 @@
 //! Collector for Speedscope JSON output.
 
-use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use chronon_unwind::native::NativeFrame;
-use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
+use chronon_unwind::types::{FrameList, FrameRef};
 
+use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
+use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
 use super::utils::{
-    insert_process_name, intern_frame, process_thread_key, read_and_validate_magic, read_u32,
-    read_u64_opt, remove_file_quiet, sidecar_path, stream_file, unknown_pc_name,
-    write_escaped_json, FrameKeyRef, FrameKeyTable, StringHashCache, FNV_OFFSET_BASIS, FNV_PRIME,
+    insert_process_name, read_u32, read_u64_opt, remove_file_quiet, write_atomic,
+    write_escaped_json, ThreadKey,
 };
-use super::{Collector, OpcodeLabels, DEFAULT_SAMPLE_INTERVAL_US};
+use super::FrameFilters;
+use super::{Collector, OpcodeLabels};
 const THREAD_SPOOL_MAGIC: &[u8] = b"CHSSTSPL2";
-const IO_BUF_CAPACITY: usize = 256 * 1024;
 
-/// A frame in the speedscope format.
-#[derive(Clone)]
-struct SpeedscopeFrame {
-    name: Rc<str>,
-    file: Option<Rc<str>>,
-    module: Option<Rc<str>>,
-    file_basename_start: u16,
-    module_basename_start: u16,
-    line: Option<i32>,
-    col: Option<i32>,
-    offset: Option<u64>,
+type SpeedscopeFrame = FrameMetadata<()>;
+
+#[derive(Default)]
+struct RunRecord {
+    weight_us: u64,
+    stack: Vec<u32>,
 }
 
-/// Pending per-thread run state.
+impl SpoolRecord for RunRecord {
+    const MAGIC: &'static [u8] = THREAD_SPOOL_MAGIC;
+    const INVALID_MAGIC: &'static str = "invalid speedscope thread spool header";
+
+    fn write_to<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(&self.weight_us.to_le_bytes())?;
+        let depth = u32::try_from(self.stack.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SpeedScope stack depth exceeds u32",
+            )
+        })?;
+        writer.write_all(&depth.to_le_bytes())?;
+        for &frame_idx in &self.stack {
+            writer.write_all(&frame_idx.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn read_from<R: Read>(reader: &mut R, record: &mut Self) -> io::Result<bool> {
+        let Some(weight_us) = read_u64_opt(reader, "truncated spool record (u64)")? else {
+            return Ok(false);
+        };
+        let depth = read_u32(reader)? as usize;
+        record.weight_us = weight_us;
+        record.stack.clear();
+        record.stack.reserve(depth);
+        for _ in 0..depth {
+            record.stack.push(read_u32(reader)?);
+        }
+        Ok(true)
+    }
+}
+
 struct ProfileData {
     name: String,
-    spool_path: PathBuf,
-    spool_writer: BufWriter<File>,
-    last_stack: Option<Box<[u32]>>,
-    last_hash: u64,
-    pending_weight_us: u64,
+    spool: ThreadSpool<RunRecord>,
     end_value_us: u64,
     // Wall-clock of the last accepted sample. Each sample's weight is the
     // delta from the previous one so endValue tracks real time even when the
@@ -49,20 +71,11 @@ struct ProfileData {
 }
 
 impl ProfileData {
-    fn create(spool_dir: &Path, process_id: i32, thread_id: u64) -> io::Result<Self> {
-        let key = process_thread_key(process_id, thread_id);
-        let spool_path = spool_dir.join(format!("{key}.runs"));
-        let file = File::create(&spool_path)?;
-        let mut spool_writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
-        spool_writer.write_all(THREAD_SPOOL_MAGIC)?;
-
+    fn create(spool_dir: &SpoolDir, process_id: i32, thread_id: u64) -> io::Result<Self> {
+        let key = ThreadKey::new(process_id, thread_id);
         Ok(Self {
             name: format!("PID {process_id} / Thread-{thread_id}"),
-            spool_path,
-            spool_writer,
-            last_stack: None,
-            last_hash: 0,
-            pending_weight_us: 0,
+            spool: spool_dir.create_spool(format!("{key}.runs"))?,
             end_value_us: 0,
             last_timestamp_us: None,
         })
@@ -74,7 +87,6 @@ impl ProfileData {
         timestamp_us: u64,
         default_weight_us: u64,
         frames: &[u32],
-        stack_hash: u64,
     ) -> io::Result<()> {
         // First sample on this thread uses the configured interval, not the
         // gap from t=0, so a late first sample doesn't gift a runaway weight
@@ -86,36 +98,22 @@ impl ProfileData {
         self.last_timestamp_us = Some(timestamp_us);
         self.end_value_us = self.end_value_us.saturating_add(weight_us);
 
-        // Fast-path fingerprint: most of the time a different hash means a different stack,
-        // so we can skip the full slice equality walk and let the CPU keep its dignity.
-        // If hashes match, we still check full stack equality for correctness,
-        // because collisions are possible.
-        if let Some(ref prev) = self.last_stack {
-            if self.last_hash == stack_hash && **prev == *frames {
-                self.pending_weight_us = self.pending_weight_us.saturating_add(weight_us);
-                return Ok(());
+        if self.spool.coalesce_pending_with(|pending| {
+            if pending.stack == frames {
+                pending.weight_us = pending.weight_us.saturating_add(weight_us);
+                true
+            } else {
+                false
             }
+        })? {
+            return Ok(());
         }
 
-        self.flush_pending()?;
-        self.last_stack = Some(Box::from(frames));
-        self.last_hash = stack_hash;
-        self.pending_weight_us = weight_us;
+        self.spool.replace_pending_with(|| RunRecord {
+            weight_us,
+            stack: frames.to_vec(),
+        })?;
         Ok(())
-    }
-
-    #[inline]
-    fn flush_pending(&mut self) -> io::Result<()> {
-        if let Some(stack) = self.last_stack.take() {
-            write_run_record(&mut self.spool_writer, self.pending_weight_us, &stack)?;
-            self.pending_weight_us = 0;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn flush_writer(&mut self) -> io::Result<()> {
-        self.spool_writer.flush()
     }
 }
 
@@ -125,37 +123,19 @@ impl ProfileData {
 /// must not assemble the full profile JSON or a profile's full run history in
 /// memory.
 pub struct SpeedscopeCollector {
-    // We stream run records straight to disk while collecting, then assemble final JSON in
-    // `finish()`. This keeps RAM bounded to frame interning + one pending run per thread.
-    // Yes, finalization does extra I/O passes, but that's deliberate: disks are cheaper than
-    // surprise memory cliffs.
     output_path: PathBuf,
-    spool_dir: PathBuf,
 
-    frames: Vec<SpeedscopeFrame>,
-    frame_cache: FrameKeyTable,
-    string_hashes: StringHashCache,
-    profiles: FxHashMap<u128, ProfileData>,
+    frames: FrameInternTable<()>,
+    profiles: FxHashMap<ThreadKey, ProfileData>,
+    spool_dir: SpoolDir,
 
     sample_interval_us: u64,
     sample_count: u64,
     sample_buf: Vec<u32>,
-    filter_python_runtime: bool,
-    hide_importlib: bool,
+    filters: FrameFilters,
     opcode_labels: Option<Box<OpcodeLabels>>,
     full_filenames: bool,
     process_names: FxHashMap<i32, String>,
-}
-
-#[inline]
-fn write_run_record(writer: &mut impl Write, weight_us: u64, stack: &[u32]) -> io::Result<()> {
-    writer.write_all(&weight_us.to_le_bytes())?;
-    let depth = stack.len() as u32;
-    writer.write_all(&depth.to_le_bytes())?;
-    for &frame_idx in stack {
-        writer.write_all(&frame_idx.to_le_bytes())?;
-    }
-    Ok(())
 }
 
 impl SpeedscopeCollector {
@@ -166,55 +146,36 @@ impl SpeedscopeCollector {
     pub fn new(
         output: &str,
         _start_timestamp_us: u64,
-        sample_interval_us: u64,
+        sample_interval_us: super::SampleInterval,
     ) -> io::Result<Self> {
         let output_path = PathBuf::from(output);
-        let spool_dir = sidecar_path(&output_path, "spool.d");
-        let _ = std::fs::remove_dir_all(&spool_dir);
-        std::fs::create_dir_all(&spool_dir)?;
+        let spool_dir = SpoolDir::create(&output_path)?;
 
         Ok(Self {
             output_path,
             spool_dir,
-            frames: Vec::with_capacity(256),
-            frame_cache: FrameKeyTable::new(),
-            string_hashes: StringHashCache::default(),
+            // Speedscope omits synthetic filenames and retains basename
+            // offsets so `full_filenames` remains a rendering-time choice.
+            frames: FrameInternTable::new(
+                (),
+                (),
+                PythonFramePolicy {
+                    drop_synthetic_file: true,
+                    full_path: false,
+                },
+            ),
             profiles: FxHashMap::default(),
-            sample_interval_us: if sample_interval_us == 0 {
-                DEFAULT_SAMPLE_INTERVAL_US
-            } else {
-                sample_interval_us
-            },
+            sample_interval_us: super::effective_sample_interval_us(sample_interval_us),
             sample_count: 0,
             sample_buf: Vec::with_capacity(64),
-            filter_python_runtime: false,
-            hide_importlib: false,
+            filters: FrameFilters::default(),
             opcode_labels: None,
             full_filenames: false,
             process_names: FxHashMap::default(),
         })
     }
 
-    /// Set whether to filter Python runtime frames.
-    #[must_use]
-    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
-        self.filter_python_runtime = filter;
-        self
-    }
-
-    /// Drop importlib bootstrap frames from collected stacks.
-    #[must_use]
-    pub fn with_hide_importlib(mut self, hide: bool) -> Self {
-        self.hide_importlib = hide;
-        self
-    }
-
-    /// Enable opcode frame expansion.
-    #[must_use]
-    pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
-        self.opcode_labels = Some(Box::new(labels));
-        self
-    }
+    super::frame_filter_builders!(opcodes);
 
     /// Show full file paths instead of basenames.
     #[must_use]
@@ -224,13 +185,13 @@ impl SpeedscopeCollector {
     }
 
     fn get_or_create_profile<'a>(
-        profiles: &'a mut FxHashMap<u128, ProfileData>,
-        spool_dir: &Path,
+        profiles: &'a mut FxHashMap<ThreadKey, ProfileData>,
+        spool_dir: &SpoolDir,
         process_names: &FxHashMap<i32, String>,
         process_id: i32,
         thread_id: u64,
     ) -> io::Result<&'a mut ProfileData> {
-        let key = process_thread_key(process_id, thread_id);
+        let key = ThreadKey::new(process_id, thread_id);
         match profiles.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -246,143 +207,27 @@ impl SpeedscopeCollector {
     #[inline]
     fn flush_pending_runs(&mut self) -> io::Result<()> {
         for profile in self.profiles.values_mut() {
-            profile.flush_pending()?;
-            profile.flush_writer()?;
+            profile.spool.flush()?;
         }
         Ok(())
     }
 
-    fn cleanup_spool(&mut self) {
-        self.profiles.clear();
-        let _ = std::fs::remove_dir_all(&self.spool_dir);
-    }
-
-    #[inline]
-    fn get_or_create_python_frame(&mut self, frame: &FrameInfo) -> u32 {
-        let frames = &mut self.frames;
-        intern_frame(
-            &mut self.frame_cache,
-            &mut self.string_hashes,
-            &FrameKeyRef::from_python(frame),
-            || {
-                let idx = frames.len() as u32;
-                let (file, file_basename_start) = if frame.is_synthetic() {
-                    (None, 0)
-                } else {
-                    (Some(frame.file_name.clone()), frame.basename_start)
-                };
-                frames.push(SpeedscopeFrame {
-                    name: frame.func_name.clone(),
-                    file,
-                    module: None,
-                    file_basename_start,
-                    module_basename_start: 0,
-                    line: Some(frame.location.lineno),
-                    col: (frame.location.column >= 0).then_some(frame.location.column),
-                    offset: None,
-                });
-                idx
-            },
-        )
-    }
-
-    #[inline]
-    fn get_or_create_native_frame(&mut self, frame: &NativeFrame) -> u32 {
-        let frames = &mut self.frames;
-        let key = FrameKeyRef::from_native_frame(frame);
-        intern_frame(&mut self.frame_cache, &mut self.string_hashes, &key, || {
-            let idx = frames.len() as u32;
-            let speedscope_frame = match frame.symbol.as_ref() {
-                Some(sym) => {
-                    let module = sym.module.clone();
-                    let (file, file_basename_start) = match sym.file.as_ref() {
-                        Some(file) => (file.clone(), sym.file_basename_start),
-                        None => (Rc::clone(&module), sym.module_basename_start),
-                    };
-                    SpeedscopeFrame {
-                        name: sym.name.clone(),
-                        file: Some(file),
-                        module: Some(module),
-                        file_basename_start,
-                        module_basename_start: sym.module_basename_start,
-                        line: sym.line.map(|l| l as i32),
-                        col: sym.column.map(|c| c as i32),
-                        offset: Some(sym.offset),
-                    }
-                }
-                None => SpeedscopeFrame {
-                    name: Rc::from(unknown_pc_name(frame.pc).as_str()),
-                    file: None,
-                    module: None,
-                    file_basename_start: 0,
-                    module_basename_start: 0,
-                    line: None,
-                    col: None,
-                    offset: None,
-                },
-            };
-            frames.push(speedscope_frame);
-            idx
-        })
-    }
-
     /// Process frames into the sample buffer.
     #[inline]
-    fn process_frames<'a>(&mut self, frames: impl Iterator<Item = FrameRef<'a>>) -> u64 {
+    fn process_frames<'a>(&mut self, frames: impl Iterator<Item = FrameRef<'a>>) -> io::Result<()> {
         self.sample_buf.clear();
         let (lower_bound, _) = frames.size_hint();
         self.sample_buf.reserve(lower_bound);
-        let mut hash = FNV_OFFSET_BASIS;
 
-        let filters = super::stacks::FrameFilters {
-            python_runtime: self.filter_python_runtime,
-            importlib: self.hide_importlib,
-        };
         for frame_ref in frames {
-            if filters.skip_frame(&frame_ref) {
+            if self.filters.skip_frame(&frame_ref) {
                 continue;
             }
-            let idx = match frame_ref {
-                FrameRef::Python(pf) => self.get_or_create_python_frame(pf),
-                FrameRef::Native(nf) => self.get_or_create_native_frame(nf),
-            };
+            let idx = self.frames.intern_ref(frame_ref)?;
             self.sample_buf.push(idx);
-            hash ^= idx as u64;
-            hash = hash.wrapping_mul(FNV_PRIME);
         }
 
-        hash
-    }
-
-    fn for_each_spool_run(
-        spool_path: &Path,
-        mut f: impl FnMut(u64, &[u32]) -> io::Result<()>,
-    ) -> io::Result<usize> {
-        let file = File::open(spool_path)?;
-        let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
-
-        read_and_validate_magic(
-            &mut reader,
-            THREAD_SPOOL_MAGIC,
-            "invalid speedscope thread spool header",
-        )?;
-
-        let mut count = 0usize;
-        let mut frames = Vec::with_capacity(128);
-        while let Some(weight_us) = read_u64_opt(&mut reader, "truncated spool record (u64)")? {
-            let depth = read_u32(&mut reader)? as usize;
-
-            frames.clear();
-            frames.reserve(depth);
-            for _ in 0..depth {
-                frames.push(read_u32(&mut reader)?);
-            }
-
-            f(weight_us, &frames)?;
-            count += 1;
-        }
-
-        Ok(count)
+        Ok(())
     }
 
     fn write_frames_json(
@@ -402,7 +247,7 @@ impl SpeedscopeCollector {
                 let display = if full_filenames {
                     file.as_ref()
                 } else {
-                    &file[frame.file_basename_start as usize..]
+                    &file[frame.file_basename_start..]
                 };
                 write!(writer, r#","file":""#)?;
                 write_escaped_json(writer, display)?;
@@ -412,7 +257,7 @@ impl SpeedscopeCollector {
                 let display = if full_filenames {
                     module.as_ref()
                 } else {
-                    &module[frame.module_basename_start as usize..]
+                    &module[frame.module_basename_start..]
                 };
                 write!(writer, r#","module":""#)?;
                 write_escaped_json(writer, display)?;
@@ -434,8 +279,8 @@ impl SpeedscopeCollector {
     }
 
     fn write_profiles_json(
-        profiles: &FxHashMap<u128, ProfileData>,
-        thread_ids: &[u128],
+        profiles: &FxHashMap<ThreadKey, ProfileData>,
+        thread_ids: &[ThreadKey],
         writer: &mut impl Write,
     ) -> io::Result<()> {
         write!(writer, r#""profiles":["#)?;
@@ -460,39 +305,34 @@ impl SpeedscopeCollector {
             write!(writer, r#""endValue":{},"#, profile.end_value_us)?;
 
             write!(writer, r#""samples":["#)?;
-            let weights_sidecar = sidecar_path(&profile.spool_path, "weights.json");
-            let mut weights_writer =
-                BufWriter::with_capacity(IO_BUF_CAPACITY, File::create(&weights_sidecar)?);
             let mut first_run = true;
-            let mut first_weight = true;
-            Self::for_each_spool_run(&profile.spool_path, |weight_us, stack| {
+            profile.spool.for_each_record(|record| {
                 if !first_run {
                     write!(writer, ",")?;
                 }
                 first_run = false;
                 write!(writer, "[")?;
-                for (j, frame_idx) in stack.iter().enumerate() {
+                for (j, frame_idx) in record.stack.iter().enumerate() {
                     if j > 0 {
                         write!(writer, ",")?;
                     }
                     write!(writer, "{frame_idx}")?;
                 }
                 write!(writer, "]")?;
-
-                if !first_weight {
-                    write!(weights_writer, ",")?;
-                }
-                first_weight = false;
-                write!(weights_writer, "{weight_us}")?;
                 Ok(())
             })?;
-            weights_writer.flush()?;
             write!(writer, "],")?;
 
             write!(writer, r#""weights":["#)?;
-            stream_file(writer, &weights_sidecar)?;
+            let mut first_weight = true;
+            profile.spool.for_each_record(|record| {
+                if !first_weight {
+                    write!(writer, ",")?;
+                }
+                first_weight = false;
+                write!(writer, "{}", record.weight_us)
+            })?;
             write!(writer, "]}}")?;
-            remove_file_quiet(&weights_sidecar);
         }
         write!(writer, "]")?;
         Ok(())
@@ -500,20 +340,16 @@ impl SpeedscopeCollector {
 
     fn write_final_json(
         frames: &[SpeedscopeFrame],
-        profiles: &FxHashMap<u128, ProfileData>,
+        profiles: &FxHashMap<ThreadKey, ProfileData>,
         full_filenames: bool,
         writer: &mut impl Write,
     ) -> io::Result<()> {
-        let mut thread_ids: Vec<u128> = profiles.keys().copied().collect();
+        let mut thread_ids: Vec<ThreadKey> = profiles.keys().copied().collect();
         thread_ids.sort_unstable();
         let active_profile_index = thread_ids
             .iter()
-            .position(|&thread_key| {
-                let process_id = u64::from((thread_key >> 64) as u32);
-                let thread_id = thread_key as u64;
-                thread_id == process_id
-            })
-            .unwrap_or(0);
+            .position(|thread_key| thread_key.is_main_thread())
+            .or_else(|| (!thread_ids.is_empty()).then_some(0));
 
         write!(writer, r#"{{"exporter":"chronon","#)?;
         write!(
@@ -521,7 +357,9 @@ impl SpeedscopeCollector {
             r#""$schema":"https://www.speedscope.app/file-format-schema.json","#
         )?;
         write!(writer, r#""name":"Python Profile","#)?;
-        write!(writer, r#""activeProfileIndex":{active_profile_index},"#)?;
+        if let Some(active_profile_index) = active_profile_index {
+            write!(writer, r#""activeProfileIndex":{active_profile_index},"#)?;
+        }
         Self::write_profiles_json(profiles, &thread_ids, writer)?;
         write!(writer, ",")?;
         Self::write_frames_json(frames, full_filenames, writer)?;
@@ -545,11 +383,11 @@ impl Collector for SpeedscopeCollector {
         }
 
         let labels = self.opcode_labels.take();
-        let stack_hash = if let Some(ref labels) = labels {
-            self.process_frames(labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()))
+        if let Some(ref labels) = labels {
+            self.process_frames(labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()))?
         } else {
-            self.process_frames(frame_list.iter_all_flamegraph_order())
-        };
+            self.process_frames(frame_list.iter_all_flamegraph_order())?
+        }
         self.opcode_labels = labels;
         if self.sample_buf.is_empty() {
             return Ok(());
@@ -566,7 +404,7 @@ impl Collector for SpeedscopeCollector {
             process_id,
             thread_id,
         )?;
-        profile.push_sample(timestamp_us, sample_interval_us, sample_buf, stack_hash)?;
+        profile.push_sample(timestamp_us, sample_interval_us, sample_buf)?;
 
         self.sample_count += 1;
         Ok(())
@@ -579,23 +417,14 @@ impl Collector for SpeedscopeCollector {
             return Ok(());
         }
 
-        let snap_path = PathBuf::from(output);
-        let tmp_path = sidecar_path(&snap_path, "snap.tmp");
-        remove_file_quiet(&tmp_path);
-
-        let file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
-        Self::write_final_json(
-            &self.frames,
-            &self.profiles,
-            self.full_filenames,
-            &mut writer,
-        )?;
-        writer.flush()?;
-        drop(writer);
-
-        std::fs::rename(&tmp_path, &snap_path)?;
-        Ok(())
+        write_atomic(Path::new(output), "snap.tmp", IO_BUF_CAPACITY, |writer| {
+            Self::write_final_json(
+                self.frames.frames(),
+                &self.profiles,
+                self.full_filenames,
+                writer,
+            )
+        })
     }
 
     fn finish(self: Box<Self>, _output: &str) -> io::Result<()> {
@@ -604,26 +433,17 @@ impl Collector for SpeedscopeCollector {
 
         if this.sample_count == 0 {
             remove_file_quiet(&this.output_path);
-            this.cleanup_spool();
             return Ok(());
         }
 
-        let final_path = sidecar_path(&this.output_path, "final.tmp");
-        remove_file_quiet(&final_path);
-
-        let final_file = File::create(&final_path)?;
-        let mut final_writer = BufWriter::with_capacity(IO_BUF_CAPACITY, final_file);
-        Self::write_final_json(
-            &this.frames,
-            &this.profiles,
-            this.full_filenames,
-            &mut final_writer,
-        )?;
-        final_writer.flush()?;
-        drop(final_writer);
-
-        std::fs::rename(&final_path, &this.output_path)?;
-        this.cleanup_spool();
+        write_atomic(&this.output_path, "final.tmp", IO_BUF_CAPACITY, |writer| {
+            Self::write_final_json(
+                this.frames.frames(),
+                &this.profiles,
+                this.full_filenames,
+                writer,
+            )
+        })?;
 
         Ok(())
     }
@@ -638,5 +458,22 @@ impl Collector for SpeedscopeCollector {
 
     fn sample_count(&self) -> u64 {
         self.sample_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_profile_set_has_no_active_profile_index() {
+        let mut output = Vec::new();
+        SpeedscopeCollector::write_final_json(&[], &FxHashMap::default(), false, &mut output)
+            .expect("serialize empty profile set");
+
+        let json: serde_json::Value =
+            serde_json::from_slice(&output).expect("parse speedscope output");
+        assert!(json.get("activeProfileIndex").is_none());
+        assert_eq!(json["profiles"].as_array().map(Vec::len), Some(0));
     }
 }

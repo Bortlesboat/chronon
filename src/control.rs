@@ -59,7 +59,11 @@ enum Transport {
 /// - `unix:<path>` (Unix domain socket)
 /// - `fifo:<path>` (Named pipe / FIFO)
 /// - `<path>` (defaults to FIFO)
-pub fn parse_control_spec(spec: &str) -> Result<ControlChannel, String> {
+///
+/// # Errors
+///
+/// Returns an I/O error when the endpoint cannot be created or configured.
+pub fn parse_control_spec(spec: &str) -> io::Result<ControlChannel> {
     let (transport, path) = if let Some(rest) = spec.strip_prefix("unix:") {
         (Transport::UnixSocket(PathBuf::from(rest)), rest)
     } else if let Some(rest) = spec.strip_prefix("fifo:") {
@@ -69,13 +73,17 @@ pub fn parse_control_spec(spec: &str) -> Result<ControlChannel, String> {
     };
 
     if path.is_empty() {
-        return Err("Control channel path cannot be empty".to_string());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "control channel path cannot be empty",
+        ));
     }
 
     ControlChannel::new(transport)
 }
 
 /// A control channel that receives commands from an external process.
+#[must_use]
 pub struct ControlChannel {
     inner: ControlChannelInner,
     /// Path to clean up on drop.
@@ -98,21 +106,28 @@ enum ControlChannelInner {
 }
 
 impl ControlChannel {
-    fn new(transport: Transport) -> Result<Self, String> {
+    fn new(transport: Transport) -> io::Result<Self> {
         match transport {
             Transport::UnixSocket(path) => {
                 // Remove stale socket if it exists.
                 if path.exists() {
-                    std::fs::remove_file(&path).map_err(|e| {
-                        format!("Failed to remove stale socket {}: {e}", path.display())
+                    std::fs::remove_file(&path).map_err(|error| {
+                        contextual_io_error(
+                            error,
+                            format!("failed to remove stale socket {}", path.display()),
+                        )
                     })?;
                 }
 
-                let listener = UnixListener::bind(&path)
-                    .map_err(|e| format!("Failed to bind Unix socket {}: {e}", path.display()))?;
-                listener
-                    .set_nonblocking(true)
-                    .map_err(|e| format!("Failed to set socket non-blocking: {e}"))?;
+                let listener = UnixListener::bind(&path).map_err(|error| {
+                    contextual_io_error(
+                        error,
+                        format!("failed to bind Unix socket {}", path.display()),
+                    )
+                })?;
+                listener.set_nonblocking(true).map_err(|error| {
+                    contextual_io_error(error, "failed to set control socket non-blocking")
+                })?;
 
                 Ok(Self {
                     inner: ControlChannelInner::UnixSocket {
@@ -145,9 +160,12 @@ impl ControlChannel {
         }
     }
 
-    /// Try to read a command without blocking. Returns `None` if no command
-    /// is available, or `Some(command)` if one was received.
-    pub fn try_recv(&mut self) -> Option<ControlCommand> {
+    /// Try to read a command without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when accepting or reading from a client fails.
+    pub fn try_recv(&mut self) -> io::Result<Option<ControlCommand>> {
         match &mut self.inner {
             ControlChannelInner::UnixSocket {
                 listener,
@@ -158,23 +176,17 @@ impl ControlChannel {
                 if reader.is_none() {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            if let Err(e) = stream.set_nonblocking(true) {
-                                tracing::warn!(
-                                    target: "chronon::control",
-                                    error = %e,
-                                    "failed to set control socket to non-blocking; dropping connection to avoid blocking the profiling loop"
-                                );
-                            } else {
-                                *reader = Some(BufReader::new(stream));
-                            }
+                            stream.set_nonblocking(true).map_err(|error| {
+                                contextual_io_error(
+                                    error,
+                                    "failed to set accepted control connection non-blocking",
+                                )
+                            })?;
+                            *reader = Some(BufReader::new(stream));
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(e) => {
-                            tracing::debug!(
-                                target: "chronon::control",
-                                error = %e,
-                                "control socket accept failed"
-                            );
+                        Err(error) => {
+                            return Err(contextual_io_error(error, "control socket accept failed"))
                         }
                     }
                 }
@@ -182,46 +194,49 @@ impl ControlChannel {
                 if let Some(r) = reader {
                     match try_read_line(r, line_buf) {
                         Ok(PollRead::Line(line)) => match line.parse::<ControlCommand>() {
-                            Ok(cmd) => Some(cmd),
+                            Ok(cmd) => Ok(Some(cmd)),
                             Err(ParseControlCommandError) => {
                                 self.response_buf.clear();
                                 write_invalid_err_into(line, &mut self.response_buf);
-                                if write_response(r.get_mut(), &self.response_buf).is_err() {
+                                if !write_response_best_effort(
+                                    r.get_mut(),
+                                    &self.response_buf,
+                                    "invalid command",
+                                ) {
                                     *reader = None;
                                 }
-                                None
+                                Ok(None)
                             }
                         },
-                        Ok(PollRead::WouldBlock) => None,
-                        Ok(PollRead::Eof) | Err(_) => {
-                            // Connection closed or errored, so drop it and
-                            // accept a new one.
+                        Ok(PollRead::WouldBlock) => Ok(None),
+                        Ok(PollRead::Eof) => {
                             *reader = None;
-                            None
+                            Ok(None)
+                        }
+                        Err(error) => {
+                            *reader = None;
+                            Err(contextual_io_error(error, "control socket read failed"))
                         }
                     }
                 } else {
-                    None
+                    Ok(None)
                 }
             }
             ControlChannelInner::Fifo { reader, line_buf } => {
                 match try_read_line(reader, line_buf) {
                     Ok(PollRead::Line(line)) => match line.parse() {
-                        Ok(cmd) => Some(cmd),
+                        Ok(cmd) => Ok(Some(cmd)),
                         Err(_) => {
                             tracing::debug!(
                                 target: "chronon::control",
                                 line = %line,
                                 "invalid control command on FIFO; ignoring"
                             );
-                            None
+                            Ok(None)
                         }
                     },
-                    Ok(PollRead::WouldBlock | PollRead::Eof) => None,
-                    Err(e) => {
-                        tracing::debug!(target: "chronon::control", error = %e, "FIFO read error");
-                        None
-                    }
+                    Ok(PollRead::WouldBlock | PollRead::Eof) => Ok(None),
+                    Err(error) => Err(contextual_io_error(error, "control FIFO read failed")),
                 }
             }
         }
@@ -244,7 +259,7 @@ impl ControlChannel {
     fn respond_unix(&mut self) {
         if let ControlChannelInner::UnixSocket { reader, .. } = &mut self.inner {
             if let Some(r) = reader {
-                if write_response(r.get_mut(), &self.response_buf).is_err() {
+                if !write_response_best_effort(r.get_mut(), &self.response_buf, "command") {
                     *reader = None;
                 }
             }
@@ -254,6 +269,25 @@ impl ControlChannel {
     /// Return the path of the control channel endpoint.
     pub fn path(&self) -> &Path {
         &self.cleanup_path
+    }
+}
+
+fn write_response_best_effort(
+    stream: &mut UnixStream,
+    response: &str,
+    response_kind: &'static str,
+) -> bool {
+    match write_response(stream, response) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::debug!(
+                target: "chronon::control",
+                %error,
+                response_kind,
+                "control client disconnected before response"
+            );
+            false
+        }
     }
 }
 
@@ -376,27 +410,28 @@ impl FromStr for ControlCommand {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("invalid control command")]
 pub struct ParseControlCommandError;
 
-impl fmt::Display for ParseControlCommandError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("invalid control command")
-    }
-}
-
-impl std::error::Error for ParseControlCommandError {}
-
 /// Create a FIFO at the given path.
-fn create_fifo(path: &Path) -> Result<(), String> {
+fn create_fifo(path: &Path) -> io::Result<()> {
     // Remove stale FIFO if it exists.
     if path.exists() {
-        std::fs::remove_file(path)
-            .map_err(|e| format!("Failed to remove stale FIFO {}: {e}", path.display()))?;
+        std::fs::remove_file(path).map_err(|error| {
+            contextual_io_error(
+                error,
+                format!("failed to remove stale FIFO {}", path.display()),
+            )
+        })?;
     }
 
-    mkfifo(path, Mode::from_bits_truncate(FIFO_MODE_BITS))
-        .map_err(|e| format!("Failed to create FIFO {}: {e}", path.display()))
+    mkfifo(path, Mode::from_bits_truncate(FIFO_MODE_BITS)).map_err(|error| {
+        contextual_io_error(
+            io::Error::from_raw_os_error(error as i32),
+            format!("failed to create FIFO {}", path.display()),
+        )
+    })
 }
 
 /// Open a FIFO for non-blocking reading.
@@ -407,13 +442,34 @@ fn create_fifo(path: &Path) -> Result<(), String> {
 ///
 /// FIFO open semantics are documented in `fifo(7)`:
 /// https://man7.org/linux/man-pages/man7/fifo.7.html
-fn open_fifo_nonblocking(path: &Path) -> Result<std::fs::File, String> {
+fn open_fifo_nonblocking(path: &Path) -> io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
-        .map_err(|e| format!("Failed to open FIFO {}: {e}", path.display()))
+        .map_err(|error| {
+            contextual_io_error(error, format!("failed to open FIFO {}", path.display()))
+        })
+}
+
+fn contextual_io_error(error: io::Error, context: impl fmt::Display) -> io::Error {
+    let kind = error.kind();
+    io::Error::new(
+        kind,
+        ContextualIoError {
+            context: context.to_string(),
+            source: error,
+        },
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{context}: {source}")]
+struct ContextualIoError {
+    context: String,
+    #[source]
+    source: io::Error,
 }
 
 pub use chronon_formats::output::snapshot_filename;

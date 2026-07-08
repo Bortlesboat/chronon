@@ -39,7 +39,7 @@ pub fn write_flamegraph_svg<S: BuildHasher>(
         .map(std::string::String::as_str)
         .collect();
     inferno::flamegraph::from_lines(&mut options, lines, &mut output_file)
-        .map_err(|e| io::Error::other(e.to_string()))?;
+        .map_err(io::Error::other)?;
 
     Ok(())
 }

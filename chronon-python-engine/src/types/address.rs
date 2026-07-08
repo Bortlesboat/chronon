@@ -9,9 +9,33 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::ops::{Add, Sub};
+use std::ops::Sub;
 
-use chronon_process::{AddressDiff, RemoteAddress};
+use chronon_process::{AddressDiff, Error, RemoteAddress, Result, StructOffset};
+
+pub(crate) fn checked_remote_add(address: RemoteAddress, bytes: usize) -> Result<RemoteAddress> {
+    address
+        .checked_add(bytes)
+        .ok_or_else(|| Error::InvalidData(format!("remote address overflow: {address} + {bytes}")))
+}
+
+pub(crate) fn checked_remote_sub(address: RemoteAddress, bytes: usize) -> Result<RemoteAddress> {
+    address
+        .checked_sub(bytes)
+        .ok_or_else(|| Error::InvalidData(format!("remote address underflow: {address} - {bytes}")))
+}
+
+pub(crate) fn checked_remote_offset(
+    address: RemoteAddress,
+    offset: StructOffset,
+) -> Result<RemoteAddress> {
+    address.checked_offset(offset).ok_or_else(|| {
+        Error::InvalidData(format!(
+            "remote address overflow: {address} + {}",
+            offset.as_usize()
+        ))
+    })
+}
 
 /// Marker trait for Python object types.
 ///
@@ -101,6 +125,18 @@ impl<T: ObjectType> ObjectAddr<T> {
             _marker: PhantomData,
         }
     }
+
+    #[inline]
+    #[must_use]
+    pub fn checked_add(self, bytes: usize) -> Option<Self> {
+        self.addr.checked_add(bytes).map(Self::from_remote)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn checked_sub(self, bytes: usize) -> Option<Self> {
+        self.addr.checked_sub(bytes).map(Self::from_remote)
+    }
 }
 
 impl<T: ObjectType> Default for ObjectAddr<T> {
@@ -127,24 +163,6 @@ impl<T: ObjectType> Sub for ObjectAddr<T> {
     #[inline]
     fn sub(self, rhs: Self) -> AddressDiff {
         self.addr - rhs.addr
-    }
-}
-
-impl<T: ObjectType> Sub<usize> for ObjectAddr<T> {
-    type Output = Self;
-
-    #[inline]
-    fn sub(self, rhs: usize) -> Self {
-        Self::from_remote(self.addr - rhs)
-    }
-}
-
-impl<T: ObjectType> Add<usize> for ObjectAddr<T> {
-    type Output = Self;
-
-    #[inline]
-    fn add(self, rhs: usize) -> Self {
-        Self::from_remote(self.addr + rhs)
     }
 }
 
@@ -180,6 +198,34 @@ pub type CodeObjectAddr = ObjectAddr<CodeObjectMarker>;
 pub type FrameAddr = ObjectAddr<FrameMarker>;
 pub type ThreadStateAddr = ObjectAddr<ThreadStateMarker>;
 pub type InterpreterStateAddr = ObjectAddr<InterpreterStateMarker>;
+
+/// The identifier stored in `PyThreadState.thread_id` and returned by
+/// `PyThread_get_thread_ident` (pthread-derived on macOS).
+///
+/// This is distinct from the operating system's native thread identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct PythonThreadId(u64);
+
+impl PythonThreadId {
+    #[inline]
+    #[must_use]
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for PythonThreadId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -262,12 +308,12 @@ mod tests {
 
         // WHEN / THEN
         let diff = code1 - code2;
-        assert_eq!(diff.as_isize(), 0x1000);
+        assert_eq!(diff.as_i128(), 0x1000);
 
-        let result = code1 - 0x500;
+        let result = code1.checked_sub(0x500).expect("address remains valid");
         assert_eq!(result.as_usize(), 0x2b00);
 
-        let result = code2 + 0x500;
+        let result = code2.checked_add(0x500).expect("address remains valid");
         assert_eq!(result.as_usize(), 0x2500);
     }
 }

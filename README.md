@@ -31,20 +31,14 @@ development build, you can ad-hoc sign `chronon` like this:
 ./scripts/codesign_macos_debugger.sh ./target/debug/chronon
 ```
 
-## Build Features
+## Build Capabilities
 
-Chronon uses Cargo feature flags to control optional functionality. All features below are enabled by default:
-
-| Feature | Default | Description |
-|---------|---------|-------------|
-| `native` | Yes | Native stack unwinding via framehop/wholesym for hybrid Python + C traces |
-| `compression` | Yes | Binary format compression via zstd |
-| `debuginfod` | Yes | Fetch debug symbols from debuginfod servers (Linux only) |
-Build with specific features:
+Native stack unwinding and binary compression are always available. Binary compression is
+enabled by default and can be disabled per recording with `--binary-compression=false`.
+On Linux, debuginfod support activates when `DEBUGINFOD_URLS` is set.
 
 ```bash
-cargo build --release                                  # All defaults
-cargo build --release --no-default-features            # Python-only, no native unwinding
+cargo build --release
 ```
 
 ## Quick Start

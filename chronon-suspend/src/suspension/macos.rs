@@ -5,7 +5,7 @@
 //!
 //! All these APIs are an abomination and ridiculously undocumented but here we are :)
 
-use chronon_process::{Error, Result};
+use chronon_process::{Error, NativeThreadId, Result};
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::mach_types::thread_act_t;
 use mach2::port::mach_port_t;
@@ -41,6 +41,7 @@ enum ThreadState {
     Stopped(StopReason),
 }
 
+#[must_use]
 pub struct ProcessController {
     pid: i32,
     task: mach_port_t,
@@ -53,7 +54,6 @@ pub struct ProcessController {
 unsafe impl Send for ProcessController {}
 
 impl ProcessController {
-    #[must_use]
     pub fn new(pid: i32, task: mach_port_t) -> Self {
         Self {
             pid,
@@ -108,9 +108,12 @@ impl ProcessController {
         }
     }
 
-    #[must_use]
-    pub fn enumerate_threads(&self) -> Vec<u32> {
-        get_task_threads(self.task, false).unwrap_or_default()
+    /// Return currently tracked thread IDs.
+    ///
+    /// # Errors
+    /// Returns an error if thread enumeration fails.
+    pub fn enumerate_threads(&self) -> Result<Vec<u32>> {
+        get_task_threads(self.task, false)
     }
     pub fn seize_all_threads(&mut self) -> Result<()> {
         let threads = get_task_threads(self.task, true)?;
@@ -140,18 +143,22 @@ impl ProcessController {
             }
         }
 
-        let thread_port = self
-            .threads
-            .get(&tid)
-            .map(|info| info.port)
-            .ok_or_else(|| Error::RuntimeError(format!("Unknown thread {tid}")))?;
+        let thread_port =
+            self.threads
+                .get(&tid)
+                .map(|info| info.port)
+                .ok_or(Error::ThreadNotFound {
+                    tid: NativeThreadId::try_from(tid)?,
+                })?;
 
         trace!(target: "chronon::mach::thread", tid, "suspending thread");
         let kr = unsafe { thread_suspend(thread_port) };
         if kr != KERN_SUCCESS {
-            return Err(Error::RuntimeError(format!(
-                "thread_suspend failed for {tid}: kern_return {kr}"
-            )));
+            return Err(Error::NativeOperationFailed {
+                operation: "thread_suspend",
+                target: Some(u64::from(tid)),
+                code: kr,
+            });
         }
 
         let reason = StopReason::Interrupted;
@@ -164,12 +171,14 @@ impl ProcessController {
             self.record_event(Some(tid), EventKind::ThreadStopped { reason });
             return Ok(token);
         }
-        Err(Error::RuntimeError(format!("Unknown thread {tid}")))
+        Err(Error::ThreadNotFound {
+            tid: NativeThreadId::try_from(tid)?,
+        })
     }
     pub fn continue_thread(
         &mut self,
         stopped: ThreadStopped,
-        _signal: Option<i32>,
+        _signal: Option<nix::sys::signal::Signal>,
     ) -> Result<ThreadResumed> {
         let tid = stopped.tid();
         let generation = stopped.generation();
@@ -196,22 +205,23 @@ impl ProcessController {
                 self.record_event(Some(tid), EventKind::ThreadResumed);
                 Ok(ThreadResumed::new(tid, generation))
             }
-            Some(_) => Err(Error::RuntimeError(format!(
-                "stale or mismatched stop token for tid {tid}"
-            ))),
+            Some(_) => Err(Error::StaleThreadStopToken {
+                tid: u64::from(tid),
+            }),
             None => Ok(ThreadResumed::new(tid, generation)),
         }
     }
     pub fn drain_events(&mut self) -> Result<PollResult> {
-        self.refresh_threads()
-    }
-    pub fn refresh_threads(&mut self) -> Result<PollResult> {
-        let new_threads = self.refresh_thread_list();
+        let new_threads = self.refresh_thread_list()?;
         Ok(PollResult { new_threads })
     }
 
-    fn refresh_thread_list(&mut self) -> usize {
-        let current_threads: Vec<u32> = get_task_threads(self.task, true).unwrap_or_default();
+    pub fn refresh_threads(&mut self) -> Result<PollResult> {
+        self.drain_events()
+    }
+
+    fn refresh_thread_list(&mut self) -> Result<usize> {
+        let current_threads = get_task_threads(self.task, true)?;
 
         let current_set: BTreeSet<u32> = current_threads.iter().copied().collect();
 
@@ -253,10 +263,10 @@ impl ProcessController {
             }
         }
 
-        new_count
+        Ok(new_count)
     }
 
-    pub fn try_detach_all(&mut self) -> Result<DetachReport> {
+    pub fn detach_all(&mut self) -> Result<DetachReport> {
         let mut report = DetachReport::default();
         for (&tid, info) in &self.threads {
             trace!(target: "chronon::mach::thread", tid, "detaching thread");
@@ -269,8 +279,8 @@ impl ProcessController {
         Ok(report)
     }
 
-    pub fn detach_all(&mut self) {
-        if let Err(error) = self.try_detach_all() {
+    fn detach_all_best_effort(&mut self) {
+        if let Err(error) = self.detach_all() {
             debug!(
                 target: "chronon::mach::thread",
                 pid = self.pid,
@@ -280,16 +290,16 @@ impl ProcessController {
         }
     }
 
-    pub fn detach_and_take_root_process_exit(&mut self) -> Option<crate::ProcessExit> {
-        self.detach_all();
-        None
+    pub fn detach_and_take_root_process_exit(&mut self) -> Result<Option<crate::ProcessExit>> {
+        self.detach_all()?;
+        Ok(None)
     }
 }
 
 impl Drop for ProcessController {
     fn drop(&mut self) {
         if !self.threads.is_empty() {
-            self.detach_all();
+            self.detach_all_best_effort();
         }
     }
 }
@@ -307,28 +317,79 @@ fn get_task_threads(task: mach_port_t, retain_rights: bool) -> Result<Vec<u32>> 
     let kr = unsafe { task_threads(task, &raw mut thread_list, &raw mut thread_count) };
 
     if kr != KERN_SUCCESS {
-        return Err(Error::RuntimeError(format!(
-            "task_threads failed: kern_return {kr}"
-        )));
+        return Err(Error::NativeOperationFailed {
+            operation: "task_threads",
+            target: Some(u64::from(task)),
+            code: kr,
+        });
     }
 
-    let threads =
-        unsafe { std::slice::from_raw_parts(thread_list, thread_count as usize) }.to_vec();
+    let thread_count = usize::try_from(thread_count)
+        .map_err(|_| Error::InvalidData("task_threads count exceeds usize".to_string()))?;
+    if thread_count > 0 && thread_list.is_null() {
+        return Err(Error::InvalidData(
+            "task_threads returned a null array with a nonzero count".to_string(),
+        ));
+    }
+    let array_size = thread_count
+        .checked_mul(mem::size_of::<thread_act_t>())
+        .ok_or_else(|| Error::InvalidData("task_threads array size overflow".to_string()))?;
+    let threads = if thread_count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(thread_list, thread_count) }.to_vec()
+    };
+
+    let mut cleanup_error = None;
 
     if !retain_rights {
-        // Release send rights on each thread port
         for &thread in &threads {
-            unsafe { mach_port_deallocate(mach_task_self(), thread) };
+            let code = unsafe { mach_port_deallocate(mach_task_self(), thread) };
+            if code != KERN_SUCCESS && cleanup_error.is_none() {
+                cleanup_error = Some(Error::NativeOperationFailed {
+                    operation: "mach_port_deallocate task thread",
+                    target: Some(u64::from(thread)),
+                    code,
+                });
+            }
         }
     }
 
-    // Free the kernel-allocated array (this is separate from the port rights)
-    unsafe {
-        mach_vm_deallocate(
-            mach_task_self(),
-            thread_list as usize as mach_vm_address_t,
-            (thread_count as usize * mem::size_of::<thread_act_t>()) as u64,
-        );
+    if array_size != 0 {
+        let code = unsafe {
+            mach_vm_deallocate(
+                mach_task_self(),
+                mach_vm_address_t::try_from(thread_list.addr()).map_err(|_| {
+                    Error::InvalidData("task_threads array address exceeds u64".to_string())
+                })?,
+                u64::try_from(array_size).map_err(|_| {
+                    Error::InvalidData("task_threads array size exceeds u64".to_string())
+                })?,
+            )
+        };
+        if code != KERN_SUCCESS && cleanup_error.is_none() {
+            cleanup_error = Some(Error::NativeOperationFailed {
+                operation: "mach_vm_deallocate task thread array",
+                target: None,
+                code,
+            });
+        }
+    }
+
+    if let Some(error) = cleanup_error {
+        if retain_rights {
+            for &thread in &threads {
+                let code = unsafe { mach_port_deallocate(mach_task_self(), thread) };
+                if code != KERN_SUCCESS {
+                    tracing::warn!(
+                        thread,
+                        code,
+                        "failed to release task thread port after cleanup error"
+                    );
+                }
+            }
+        }
+        return Err(error);
     }
 
     Ok(threads)
@@ -337,13 +398,30 @@ fn get_task_threads(task: mach_port_t, retain_rights: bool) -> Result<Vec<u32>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mach2::port::MACH_PORT_NULL;
 
     #[test]
     fn test_process_controller_enumerate_threads() {
         let task = unsafe { mach_task_self() };
         let pid = std::process::id() as i32;
         let controller = ProcessController::new(pid, task);
-        let threads = controller.enumerate_threads();
+        let threads = controller.enumerate_threads().unwrap();
         assert!(!threads.is_empty(), "should have at least one thread");
+    }
+
+    #[test]
+    fn refresh_error_preserves_tracked_threads() {
+        let tid = 42;
+        let thread = ThreadInfo {
+            port: MACH_PORT_NULL,
+            state: ThreadState::Running,
+            generation: 7,
+        };
+        let mut controller = ProcessController::new(std::process::id() as i32, MACH_PORT_NULL);
+        controller.threads.insert(tid, thread);
+
+        assert!(controller.drain_events().is_err());
+        assert_eq!(controller.threads.get(&tid), Some(&thread));
+        controller.threads.clear();
     }
 }

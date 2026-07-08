@@ -1,6 +1,9 @@
 //! Native engine shared model types.
 
+use std::num::NonZeroUsize;
 use std::rc::Rc;
+
+pub use chronon_process::basename_start;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeFrame {
@@ -31,16 +34,6 @@ pub struct SourceLocation {
     pub function_start_column: Option<u32>,
 }
 
-/// Index of the basename within a path string, or 0 if no `/` is present.
-#[inline]
-#[must_use]
-pub fn basename_start(path: &str) -> u16 {
-    path.as_bytes()
-        .iter()
-        .rposition(|&b| b == b'/')
-        .map_or(0, |i| (i + 1) as u16)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeSymbol {
     pub name: Rc<str>,
@@ -52,11 +45,17 @@ pub struct NativeSymbol {
     pub module: Rc<str>,
     /// Precomputed once during symbolization so writers can slice without
     /// rescanning the path on every emitted frame.
-    pub module_basename_start: u16,
-    pub file_basename_start: u16,
+    pub module_basename_start: usize,
+    pub file_basename_start: usize,
     pub offset: u64,
     pub is_eval_frame: bool,
     pub should_ignore: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativeSymbolFlags {
+    pub is_eval_frame: bool,
+    pub is_python_runtime: bool,
 }
 
 impl NativeSymbol {
@@ -85,6 +84,23 @@ impl NativeSymbol {
             is_eval_frame,
             should_ignore,
         }
+    }
+
+    pub fn with_flags(
+        name: impl Into<Rc<str>>,
+        source: SourceLocation,
+        module: impl Into<Rc<str>>,
+        offset: u64,
+        flags: NativeSymbolFlags,
+    ) -> Self {
+        Self::new(
+            name,
+            source,
+            module,
+            offset,
+            flags.is_eval_frame,
+            flags.is_python_runtime,
+        )
     }
 }
 
@@ -120,6 +136,11 @@ impl NativeStack {
             truncated: false,
             stop_reason: NativeUnwindStopReason::Complete,
         }
+    }
+
+    #[must_use]
+    pub fn complete(frames: Vec<NativeFrame>) -> Self {
+        Self::with_frames(frames, false)
     }
 
     #[must_use]
@@ -270,65 +291,36 @@ impl NativeUnwinderStats {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeConfig {
-    pub stack_size: u32,
     pub symbolize: bool,
     pub inline_frames: bool,
-    pub max_frames: usize,
+    pub max_frames: NonZeroUsize,
     pub hide_python_runtime: bool,
 }
 
 impl Default for NativeConfig {
     fn default() -> Self {
         Self {
-            stack_size: chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE as u32,
             symbolize: true,
             inline_frames: true,
-            max_frames: 1024,
+            max_frames: match NonZeroUsize::new(1024) {
+                Some(value) => value,
+                None => NonZeroUsize::MIN,
+            },
             hide_python_runtime: false,
         }
-    }
-}
-
-impl NativeConfig {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub fn with_stack_size(mut self, size: u32) -> Self {
-        self.stack_size = size;
-        self
-    }
-
-    #[must_use]
-    pub fn with_symbolize(mut self, enable: bool) -> Self {
-        self.symbolize = enable;
-        self
-    }
-
-    #[must_use]
-    pub fn with_inline_frames(mut self, enable: bool) -> Self {
-        self.inline_frames = enable;
-        self
-    }
-
-    #[must_use]
-    pub fn with_max_frames(mut self, max: usize) -> Self {
-        self.max_frames = max;
-        self
-    }
-
-    #[must_use]
-    pub fn with_hide_python_runtime(mut self, hide: bool) -> Self {
-        self.hide_python_runtime = hide;
-        self
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basename_offset_preserves_long_paths() {
+        let path = format!("{}/module.so", "a".repeat(70_000));
+
+        assert_eq!(basename_start(&path), 70_001);
+    }
 
     #[test]
     fn test_framehop_error_kind_extraction() {
@@ -344,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn test_with_stop_reason_sets_truncated_flag() {
+    fn test_stop_reason_determines_truncation() {
         let complete = NativeStack::with_stop_reason(Vec::new(), NativeUnwindStopReason::Complete);
         assert!(!complete.is_truncated());
 

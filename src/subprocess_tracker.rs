@@ -4,6 +4,7 @@
 //! instance for each one.  Uses the library's [`ChildProcessMonitor`] for
 //! polling and [`discover_children`] for platform-specific enumeration.
 
+use std::io;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,7 @@ use crate::cli::{merge_bundle, CaptureOptions, OutputFormat, ProfileMode};
 use crate::pyroscope::{PyroscopeAuth, PyroscopeOptions};
 
 use chronon::children::{self, ChildProcessMonitor};
+use chronon_process::Pid;
 
 const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CHILD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -88,24 +90,39 @@ impl PendingPythonSubprocesses {
         &mut self,
         now: Instant,
         grace_timeout: Duration,
-        mut pid_exists: impl FnMut(i32) -> bool,
-        mut is_python_process: impl FnMut(i32) -> chronon_process::Result<()>,
+        mut process_liveness: impl FnMut(
+            i32,
+        ) -> chronon_process::Result<
+            chronon_process::state::ProcessLiveness,
+        >,
+        mut is_python_process: impl FnMut(i32) -> chronon_process::Result<bool>,
     ) -> PendingPythonPollOutcome {
         let mut outcome = PendingPythonPollOutcome::default();
 
         self.subprocesses.retain(|pending| {
-            if !pid_exists(pending.pid) {
-                tracing::debug!(
-                    target: "chronon::subprocess",
-                    child_pid = pending.pid,
-                    "dropping disappeared subprocess before Python readiness"
-                );
-                outcome.disappeared.push(pending.pid);
-                return false;
+            match process_liveness(pending.pid) {
+                Ok(chronon_process::state::ProcessLiveness::Gone) => {
+                    tracing::debug!(
+                        target: "chronon::subprocess",
+                        child_pid = pending.pid,
+                        "dropping disappeared subprocess before Python readiness"
+                    );
+                    outcome.disappeared.push(pending.pid);
+                    return false;
+                }
+                Ok(chronon_process::state::ProcessLiveness::Alive) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        target: "chronon::subprocess",
+                        child_pid = pending.pid,
+                        %error,
+                        "could not determine subprocess liveness"
+                    );
+                }
             }
 
             match is_python_process(pending.pid) {
-                Ok(()) => {
+                Ok(true) => {
                     tracing::debug!(
                         target: "chronon::subprocess",
                         child_pid = pending.pid,
@@ -115,7 +132,7 @@ impl PendingPythonSubprocesses {
                     outcome.ready.push(pending.pid);
                     return false;
                 }
-                Err(err) if !err.is_not_python() => {
+                Err(err) => {
                     tracing::warn!(
                         target: "chronon::subprocess",
                         child_pid = pending.pid,
@@ -123,7 +140,7 @@ impl PendingPythonSubprocesses {
                         "could not probe subprocess for Python readiness"
                     );
                 }
-                Err(_) => {}
+                Ok(false) => {}
             }
 
             if now.saturating_duration_since(pending.first_seen_at) >= grace_timeout {
@@ -156,8 +173,8 @@ pub struct SubprocessConfig {
     pub output: String,
     /// Output formats for child profiles.
     pub formats: Vec<OutputFormat>,
-    /// Target sample rate per captured thread in Hz (0 = max speed).
-    pub rate: u64,
+    /// Target sample rate per captured thread.
+    pub rate: crate::cli::commands::run::SampleRate,
     /// Shared capture options copied from the parent profiling session.
     pub capture: CaptureOptions,
     /// Compress binary output with zstd (`--format binary` only).
@@ -187,9 +204,9 @@ pub(crate) fn child_control_dir() -> std::path::PathBuf {
 
 #[must_use]
 pub(crate) fn subprocess_mode_tag(capture: CaptureOptions) -> &'static str {
-    if capture.native_only {
+    if capture.native_only() {
         "--native-only"
-    } else if capture.native {
+    } else if capture.native() {
         "--native"
     } else {
         "python"
@@ -198,7 +215,7 @@ pub(crate) fn subprocess_mode_tag(capture: CaptureOptions) -> &'static str {
 
 fn subprocess_tracker_mode_label(capture: CaptureOptions) -> String {
     let tag = subprocess_mode_tag(capture);
-    if capture.native_only || capture.native {
+    if capture.native_only() || capture.native() {
         tag.to_string()
     } else {
         format!("{tag} attach")
@@ -206,8 +223,8 @@ fn subprocess_tracker_mode_label(capture: CaptureOptions) -> String {
 }
 
 pub(crate) fn subprocess_tracking_enabled_message(config: &SubprocessConfig) -> String {
-    let mode_name = config.capture.mode.name();
-    if config.capture.native_only {
+    let mode_name = config.capture.mode().name();
+    if config.capture.native_only() {
         format!(
             "Subprocess tracking enabled ({}; --mode {}; all children; no Python readiness wait)",
             subprocess_tracker_mode_label(config.capture),
@@ -356,8 +373,8 @@ fn finalize_pending_python(
     let drained = pending_python.take_ready(
         Instant::now(),
         grace_timeout,
-        chronon_process::state::process_exists,
-        chronon::try_is_python_process,
+        |pid| chronon_process::state::process_liveness(Pid::from_raw(pid)),
+        chronon::is_python_process,
     );
     let ready = record_pre_attach_outcome(run, drained, grace_timeout, config.capture);
     let ready_on_shutdown = ready.len();
@@ -464,7 +481,7 @@ fn build_profiler_command(
     let (child_formats, child_capture) = match bundle_dir {
         Some(_) if config.formats.contains(&OutputFormat::Gecko) => {
             let mut capture = config.capture;
-            capture.mode = ProfileMode::All;
+            capture.set_mode(ProfileMode::All);
             (vec![OutputFormat::Binary], capture)
         }
         Some(_) => (vec![OutputFormat::Binary], config.capture),
@@ -477,7 +494,7 @@ fn build_profiler_command(
         .arg("--output")
         .arg(output)
         .arg("--rate")
-        .arg(config.rate.to_string())
+        .arg(config.rate.cli_value())
         .arg("--subprocesses")
         .arg("--poll-interval")
         .arg(crate::cli::duration::format_for_round_trip(
@@ -500,10 +517,11 @@ fn build_profiler_command(
             .arg(format!("unix:{}", socket.display()));
     }
 
-    if config.binary_compression {
-        cmd.arg("--binary-compression").arg("true");
+    if child_formats.contains(&OutputFormat::Binary) {
+        cmd.arg("--binary-compression")
+            .arg(config.binary_compression.to_string());
     }
-    if config.gecko_skip_idle {
+    if config.gecko_skip_idle && child_formats.contains(&OutputFormat::Gecko) {
         cmd.arg("--gecko-skip-idle");
     }
     if config.full_filenames {
@@ -529,9 +547,9 @@ fn build_profiler_command(
     cmd
 }
 
-fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Result<Child, String> {
+fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> io::Result<Child> {
     let output = config.bundle_dir.as_ref().map_or_else(
-        || children::subprocess_output_path(&config.output, child_pid),
+        || children::subprocess_output_path(&config.output, Pid::from_raw(child_pid)),
         |bundle_dir| {
             merge_bundle::spool_path_for_process(bundle_dir, child_pid)
                 .to_string_lossy()
@@ -555,12 +573,12 @@ fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Result<Child, St
         ),
     );
 
-    let chronon_exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(e) => {
-            return Err(format!("couldn't resolve chronon executable: {e}"));
-        }
-    };
+    let chronon_exe = std::env::current_exe().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("couldn't resolve chronon executable: {error}"),
+        )
+    })?;
 
     let mut cmd = build_profiler_command(&chronon_exe, child_pid, &output, config);
     tracing::debug!(
@@ -571,9 +589,52 @@ fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Result<Child, St
         "spawning internal subprocess profiler"
     );
 
-    match cmd.spawn() {
-        Ok(child) => Ok(child),
-        Err(e) => Err(format!("couldn't start internal profiler: {e}")),
+    cmd.spawn().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("couldn't start internal profiler: {error}"),
+        )
+    })
+}
+
+#[derive(Default)]
+struct SubprocessPollRecovery {
+    failing: bool,
+}
+
+impl SubprocessPollRecovery {
+    fn recover(&mut self, root_pid: i32, result: chronon_process::Result<Vec<Pid>>) -> Vec<Pid> {
+        match result {
+            Ok(pids) => {
+                if std::mem::take(&mut self.failing) {
+                    tracing::debug!(
+                        target: "chronon::subprocess",
+                        root_pid,
+                        "subprocess discovery polling recovered"
+                    );
+                }
+                pids
+            }
+            Err(error) => {
+                if self.failing {
+                    tracing::trace!(
+                        target: "chronon::subprocess",
+                        root_pid,
+                        %error,
+                        "subprocess discovery poll still failing"
+                    );
+                } else {
+                    self.failing = true;
+                    tracing::warn!(
+                        target: "chronon::subprocess",
+                        root_pid,
+                        %error,
+                        "subprocess discovery poll failed; retrying"
+                    );
+                }
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -590,7 +651,7 @@ pub fn spawn_tracker(
 ) -> std::io::Result<JoinHandle<TrackerRun>> {
     let poll_interval = config.poll_interval;
     let subprocess_startup_timeout = python_readiness_grace_window(config.startup_timeout);
-    let mut monitor = ChildProcessMonitor::new(root_pid, poll_interval);
+    let mut monitor = ChildProcessMonitor::new(Pid::from_raw(root_pid), poll_interval)?;
 
     std::thread::Builder::new()
         .name(format!("subprocess-tracker-{root_pid}"))
@@ -600,14 +661,16 @@ pub fn spawn_tracker(
                 summary: SubprocessSummary::default(),
             };
             let mut pending_python = PendingPythonSubprocesses::default();
+            let mut poll_recovery = SubprocessPollRecovery::default();
 
             while running.load(Ordering::SeqCst) {
                 let now = Instant::now();
-                let new_pids = monitor.poll();
+                let new_pids = poll_recovery.recover(root_pid, monitor.poll());
                 for child_pid in new_pids {
+                    let child_pid = child_pid.as_raw();
                     run.summary.discovered += 1;
 
-                    if config.capture.native_only {
+                    if config.capture.native_only() {
                         record_profiler_spawn_result(&mut run, child_pid, &config);
                         continue;
                     }
@@ -624,8 +687,8 @@ pub fn spawn_tracker(
                 let outcome = pending_python.take_ready(
                     now,
                     subprocess_startup_timeout,
-                    chronon_process::state::process_exists,
-                    chronon::try_is_python_process,
+                    |pid| chronon_process::state::process_liveness(Pid::from_raw(pid)),
+                    chronon::is_python_process,
                 );
                 record_python_poll_outcome(&mut run, outcome, &config, subprocess_startup_timeout);
 
@@ -710,7 +773,7 @@ pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
             return;
         };
 
-        if let Err(err) = chronon_process::state::interrupt_process(chronon_pid) {
+        if let Err(err) = chronon_process::state::interrupt_process(Pid::from_raw(chronon_pid)) {
             tracing::debug!(
                 target: "chronon::subprocess::shutdown",
                 "Failed to send SIGINT to subprocess profiler {} for target pid {}: {}",
@@ -728,6 +791,7 @@ pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
         .collect();
     let mut exited_with_errors = 0usize;
     let mut wait_failures = 0usize;
+    let mut forced_cleanup_failures = 0usize;
 
     // Reap any already-exited profilers, recording their status and dropping
     // them from `pending`; live ones are retained.
@@ -751,7 +815,7 @@ pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
                     error = %error,
                     "error waiting for subprocess profiler"
                 );
-                false
+                true
             }
         });
     }
@@ -788,8 +852,24 @@ pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
             target_pid = profiler.target_pid,
             "subprocess profiler timed out during shutdown; killing"
         );
-        let _ = profiler.child.kill();
-        let _ = profiler.child.wait();
+        if let Err(error) = profiler.child.kill() {
+            forced_cleanup_failures += 1;
+            tracing::warn!(
+                target: "chronon::subprocess::shutdown",
+                target_pid = profiler.target_pid,
+                %error,
+                "failed to kill timed-out subprocess profiler"
+            );
+        }
+        if let Err(error) = profiler.child.wait() {
+            forced_cleanup_failures += 1;
+            tracing::warn!(
+                target: "chronon::subprocess::shutdown",
+                target_pid = profiler.target_pid,
+                %error,
+                "failed to reap timed-out subprocess profiler"
+            );
+        }
     }
 
     if exited_with_errors > 0 {
@@ -813,6 +893,13 @@ pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
             timed_out.to_string().yellow().bold()
         ));
     }
+    if forced_cleanup_failures > 0 {
+        write_warning_line(format_args!(
+            "{} {} forced subprocess cleanup operation(s) failed",
+            symbols::WARNING.yellow(),
+            forced_cleanup_failures.to_string().yellow().bold()
+        ));
+    }
 
     if total_children > 0 {
         write_status_line(format_args!(
@@ -834,11 +921,34 @@ pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn subprocess_poll_recovers_after_transient_error() {
+        let mut recovery = SubprocessPollRecovery::default();
+        let failed = recovery.recover(
+            123,
+            Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "transient").into()),
+        );
+        assert!(recovery.failing);
+        let repeated = recovery.recover(
+            123,
+            Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "transient").into()),
+        );
+        let recovered = recovery.recover(123, Ok(vec![Pid::from_raw(456)]));
+
+        assert!(failed.is_empty());
+        assert!(repeated.is_empty());
+        assert_eq!(recovered, vec![Pid::from_raw(456)]);
+        assert!(!recovery.failing);
+    }
+
     fn subprocess_config(format: OutputFormat) -> SubprocessConfig {
+        let Ok(rate) = crate::cli::commands::run::parse_rate_arg("150") else {
+            panic!("valid test rate was rejected");
+        };
         SubprocessConfig {
             output: format.default_filename().to_string(),
             formats: vec![format],
-            rate: 150,
+            rate,
             capture: CaptureOptions::default(),
             binary_compression: false,
             gecko_skip_idle: false,
@@ -861,12 +971,12 @@ mod tests {
         let ready = pending.take_ready(
             now + Duration::from_millis(500),
             Duration::from_millis(1_500),
-            |_pid| true,
+            |_pid| Ok(chronon_process::state::ProcessLiveness::Alive),
             |pid| {
                 if pid == 42 {
-                    Ok(())
+                    Ok(true)
                 } else {
-                    Err(chronon_process::Error::NotPython("test".into()))
+                    Ok(false)
                 }
             },
         );
@@ -877,8 +987,8 @@ mod tests {
         let second = pending.take_ready(
             now + Duration::from_millis(600),
             Duration::from_millis(1_500),
-            |_pid| true,
-            |_pid| Ok(()),
+            |_pid| Ok(chronon_process::state::ProcessLiveness::Alive),
+            |_pid| Ok(true),
         );
         assert!(
             second.ready.is_empty(),
@@ -895,8 +1005,8 @@ mod tests {
         let ready = pending.take_ready(
             now + Duration::from_millis(250),
             Duration::from_millis(1_500),
-            |_pid| false,
-            |_pid| Err(chronon_process::Error::NotPython("test".into())),
+            |_pid| Ok(chronon_process::state::ProcessLiveness::Gone),
+            |_pid| Ok(false),
         );
 
         assert!(ready.ready.is_empty());
@@ -913,8 +1023,8 @@ mod tests {
         let ready = pending.take_ready(
             now + Duration::from_millis(1_500),
             Duration::from_millis(1_500),
-            |_pid| true,
-            |_pid| Err(chronon_process::Error::NotPython("test".into())),
+            |_pid| Ok(chronon_process::state::ProcessLiveness::Alive),
+            |_pid| Ok(false),
         );
 
         assert!(ready.ready.is_empty());
@@ -931,7 +1041,7 @@ mod tests {
         let outcome = pending.take_ready(
             now + Duration::from_millis(500),
             Duration::from_millis(1_500),
-            |_pid| true,
+            |_pid| Ok(chronon_process::state::ProcessLiveness::Alive),
             |_pid| Err(chronon_process::Error::PermissionDenied("EACCES".into())),
         );
 
@@ -974,8 +1084,11 @@ mod tests {
     #[test]
     fn tracking_enabled_message_describes_native_only_mode() {
         let mut config = subprocess_config(OutputFormat::Binary);
-        config.rate = 1_000;
-        config.capture.native_only = true;
+        let Ok(rate) = crate::cli::commands::run::parse_rate_arg("1000") else {
+            panic!("valid test rate was rejected");
+        };
+        config.rate = rate;
+        config.capture.enable_native_only();
         config.binary_compression = true;
 
         assert_eq!(
@@ -1018,11 +1131,25 @@ mod tests {
 
         let cmd =
             build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile.4242.svg", &config);
+
         let args: Vec<_> = cmd.get_args().collect();
 
         assert!(args
             .windows(2)
             .any(|arg| arg[0] == "--control" && arg[1] == "unix:/tmp/chronon-ctl-99/4242.sock"));
+    }
+
+    #[test]
+    fn profiler_command_inherits_disabled_binary_compression() {
+        let config = subprocess_config(OutputFormat::Binary);
+
+        let cmd =
+            build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile.4242.bin", &config);
+        let args: Vec<_> = cmd.get_args().collect();
+
+        assert!(args
+            .windows(2)
+            .any(|arg| arg[0] == "--binary-compression" && arg[1] == "false"));
     }
 
     #[test]

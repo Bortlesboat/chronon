@@ -11,6 +11,7 @@
 //! This inline layout makes tuple iteration a single contiguous region walk
 //! once `ob_size` and the `ob_item` start offset are known.
 
+use super::nonnegative_size;
 use crate::buffer::get_member_isize;
 use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::offsets::PyDebugOffsets;
@@ -23,9 +24,12 @@ pub(super) fn read_tuple_len<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
 ) -> chronon_process::Result<usize> {
-    let obj_size = offsets.tuple_object.size as usize;
+    let obj_size = offsets.tuple_object.size.as_usize();
     let buf = handle.read_memory(addr, obj_size)?;
-    Ok(get_member_isize(&buf, offsets.tuple_object.ob_size as usize).max(0) as usize)
+    nonnegative_size(
+        get_member_isize(&buf, offsets.tuple_object.ob_size.as_usize())?,
+        "tuple size",
+    )
 }
 
 pub(super) struct TupleCursor {
@@ -40,11 +44,17 @@ impl TupleCursor {
         offsets: &PyDebugOffsets,
         addr: RemoteAddress,
     ) -> chronon_process::Result<Self> {
-        let obj_size = offsets.tuple_object.size as usize;
+        let obj_size = offsets.tuple_object.size.as_usize();
         let buf = handle.read_memory(addr, obj_size)?;
-        let len = get_member_isize(&buf, offsets.tuple_object.ob_size as usize).max(0) as usize;
+        let len = nonnegative_size(
+            get_member_isize(&buf, offsets.tuple_object.ob_size.as_usize())?,
+            "tuple size",
+        )?;
         Ok(Self {
-            items_base: addr + offsets.tuple_object.ob_item as usize,
+            items_base: crate::types::checked_remote_add(
+                addr,
+                offsets.tuple_object.ob_item.as_usize(),
+            )?,
             len,
             idx: 0,
         })
@@ -56,7 +66,8 @@ impl<P: ProcessMemory> ChildCursor<P> for TupleCursor {
         if self.idx >= self.len {
             return Ok(None);
         }
-        let addr = handle.read_ptr(self.items_base + self.idx * PTR_BYTES)?;
+        let item_addr = crate::types::checked_remote_add(self.items_base, self.idx * PTR_BYTES)?;
+        let addr = handle.read_ptr(item_addr)?;
         self.idx += 1;
         Ok(Some(CursorItem::single(addr)))
     }

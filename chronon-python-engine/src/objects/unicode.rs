@@ -6,7 +6,10 @@
 use crate::buffer::{get_member_u32, get_member_usize};
 use crate::offsets::PyDebugOffsets;
 use crate::preview::{Bounded, Omitted};
-use chronon_process::{Error, ErrorContext, ProcessMemory, RemoteAddress, Result};
+use chronon_process::{
+    Error, ErrorContext, ProcessMemory, RemoteAddress, RemoteObjectErrorCause, RemoteObjectKind,
+    Result,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct UnicodeState {
@@ -28,16 +31,20 @@ struct UnicodeLayout {
 
 impl UnicodeLayout {
     fn new(offsets: &PyDebugOffsets) -> Self {
-        let state_offset = offsets.unicode_object.state as usize;
-        let length_offset = offsets.unicode_object.length as usize;
-        let ascii_data_offset = offsets.unicode_object.asciiobject_size as usize;
+        let state_offset = offsets.unicode_object.state.as_usize();
+        let length_offset = offsets.unicode_object.length.as_usize();
+        let ascii_data_offset = offsets.unicode_object.asciiobject_size.as_usize();
         let compact_data_offset = ascii_data_offset
             + compact_unicode_extra_words(offsets.minor_version()) * std::mem::size_of::<usize>();
         let noncompact_data_ptr_offset = compact_data_offset;
 
         let ptr_end = noncompact_data_ptr_offset + std::mem::size_of::<usize>();
         let state_end = state_offset + std::mem::size_of::<u32>();
-        let header_size = (offsets.unicode_object.size as usize).max(ptr_end.max(state_end));
+        let header_size = offsets
+            .unicode_object
+            .size
+            .as_usize()
+            .max(ptr_end.max(state_end));
 
         Self {
             state_offset,
@@ -52,19 +59,22 @@ impl UnicodeLayout {
 
     fn parse_state(self, header: &[u8], address: RemoteAddress) -> Result<UnicodeState> {
         if self.free_threaded_state {
-            let ft_raw = get_member_u32(header, self.state_offset);
+            let ft_raw = get_member_u32(header, self.state_offset)?;
             let ft = parse_free_threaded_unicode_state(ft_raw);
             if is_supported_kind(ft.kind) {
                 return Ok(ft);
             }
-            return Err(Error::RuntimeError(format!(
-                "Unsupported free-threaded PyUnicode kind ({}) at 0x{:x}",
-                ft.kind,
-                address.as_usize()
-            )));
+            return Err(Error::InvalidRemoteObject {
+                object: RemoteObjectKind::Unicode,
+                address: address.as_usize(),
+                cause: RemoteObjectErrorCause::UnsupportedUnicodeKind {
+                    kind: ft.kind,
+                    free_threaded: true,
+                },
+            });
         }
 
-        let legacy_raw = get_member_u32(header, self.state_offset);
+        let legacy_raw = get_member_u32(header, self.state_offset)?;
         Ok(parse_legacy_unicode_state(legacy_raw))
     }
 
@@ -76,17 +86,18 @@ impl UnicodeLayout {
     ) -> Result<RemoteAddress> {
         if state.compact {
             if state.ascii {
-                return Ok(address + self.ascii_data_offset);
+                return crate::types::checked_remote_add(address, self.ascii_data_offset);
             }
-            return Ok(address + self.compact_data_offset);
+            return crate::types::checked_remote_add(address, self.compact_data_offset);
         }
 
-        let ptr = get_member_usize(header, self.noncompact_data_ptr_offset);
+        let ptr = get_member_usize(header, self.noncompact_data_ptr_offset)?;
         if ptr == 0 {
-            return Err(Error::RuntimeError(format!(
-                "PyUnicode data pointer is null at 0x{:x}",
-                address.as_usize()
-            )));
+            return Err(Error::InvalidRemoteObject {
+                object: RemoteObjectKind::Unicode,
+                address: address.as_usize(),
+                cause: RemoteObjectErrorCause::NullUnicodeData,
+            });
         }
         Ok(RemoteAddress::new(ptr))
     }
@@ -129,11 +140,10 @@ fn is_supported_kind(kind: u8) -> bool {
 }
 
 fn checked_bytes_len(len: usize, width: usize, address: RemoteAddress) -> Result<usize> {
-    len.checked_mul(width).ok_or_else(|| {
-        Error::RuntimeError(format!(
-            "unicode byte length overflow ({len} x {width}) at 0x{:x}",
-            address.as_usize()
-        ))
+    len.checked_mul(width).ok_or(Error::InvalidRemoteObject {
+        object: RemoteObjectKind::Unicode,
+        address: address.as_usize(),
+        cause: RemoteObjectErrorCause::ByteLengthOverflow { length: len, width },
     })
 }
 
@@ -182,12 +192,13 @@ fn read_unicode_header<P: ProcessMemory>(
     let layout = UnicodeLayout::new(offsets);
     let header = handle.read_memory(address, layout.header_size)?;
 
-    let total_len = crate::buffer::get_member_isize(&header, layout.length_offset);
+    let total_len = crate::buffer::get_member_isize(&header, layout.length_offset)?;
     if total_len < 0 {
-        return Err(Error::RuntimeError(format!(
-            "Invalid string length ({total_len}) at 0x{:x}",
-            address.as_usize()
-        )));
+        return Err(Error::InvalidRemoteObject {
+            object: RemoteObjectKind::Unicode,
+            address: address.as_usize(),
+            cause: RemoteObjectErrorCause::NegativeLength { length: total_len },
+        });
     }
     Ok(UnicodeHeader {
         layout,
@@ -242,11 +253,14 @@ fn decode_unicode_body<P: ProcessMemory>(
             decode_ucs4(raw, read_len)
         }
         _ => {
-            return Err(Error::RuntimeError(format!(
-                "Unsupported PyUnicode kind ({}) at 0x{:x}",
-                state.kind,
-                address.as_usize()
-            )));
+            return Err(Error::InvalidRemoteObject {
+                object: RemoteObjectKind::Unicode,
+                address: address.as_usize(),
+                cause: RemoteObjectErrorCause::UnsupportedUnicodeKind {
+                    kind: state.kind,
+                    free_threaded: false,
+                },
+            });
         }
     };
 

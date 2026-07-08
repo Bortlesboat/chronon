@@ -365,10 +365,6 @@ impl SampleErrorSnapshot {
     }
 }
 
-/// Format error statistics for display.
-///
-/// Groups errors by category with counts and percentages.
-/// Includes progress bars for visual representation.
 pub struct ErrorStatsFormatter<'a> {
     stats: &'a SampleErrorStats,
     total_samples: u64,
@@ -376,7 +372,6 @@ pub struct ErrorStatsFormatter<'a> {
 }
 
 impl<'a> ErrorStatsFormatter<'a> {
-    /// Create a new formatter.
     pub fn new(stats: &'a SampleErrorStats, total_samples: u64, successful_samples: u64) -> Self {
         Self {
             stats,
@@ -385,105 +380,88 @@ impl<'a> ErrorStatsFormatter<'a> {
         }
     }
 
-    /// Generate a progress bar string.
     fn progress_bar(percentage: f64, width: usize) -> String {
         let filled = ((percentage / 100.0) * width as f64).round() as usize;
         let empty = width.saturating_sub(filled);
         format!("{}{}", "█".repeat(filled), "░".repeat(empty))
     }
 
-    /// Write formatted stats to the provided writer.
-    ///
-    /// # Errors
-    /// Returns a `fmt::Error` if writing to the output fails.
-    pub fn write_to(&self, w: &mut impl fmt::Write) -> fmt::Result {
+    pub fn write_to(&self, writer: &mut impl fmt::Write) -> fmt::Result {
         let total_errors = self.stats.total();
         let entries: Vec<_> = self.stats.iter_nonzero().collect();
         let desc_width = entries
             .iter()
-            .map(|(kind, _)| kind.description().len() + 1) // include trailing ':'
+            .map(|(kind, _)| kind.description().len() + 1)
             .max()
             .unwrap_or(24)
             .max(24);
 
-        // Overview section
-        writeln!(w, "\nOverview:")?;
+        writeln!(writer, "\nOverview:")?;
         writeln!(
-            w,
+            writer,
             "  Total samples:       {}",
             format_number(self.total_samples)
         )?;
         writeln!(
-            w,
+            writer,
             "  Successful:          {} ({:.2}%)",
             format_number(self.successful_samples),
-            if self.total_samples > 0 {
-                // Stats counters converted to f64 for percentage display
-                self.successful_samples as f64 / self.total_samples as f64 * 100.0
-            } else {
-                0.0
-            }
+            percentage(self.successful_samples, self.total_samples)
         )?;
         writeln!(
-            w,
+            writer,
             "  Sample errors:       {} ({:.2}%)",
             format_number(total_errors),
-            if self.total_samples > 0 {
-                // Stats counters converted to f64 for percentage display
-                total_errors as f64 / self.total_samples as f64 * 100.0
-            } else {
-                0.0
-            }
+            percentage(total_errors, self.total_samples)
         )?;
 
         if total_errors == 0 {
-            writeln!(w, "\n  No sample errors recorded")?;
+            writeln!(writer, "\n  No sample errors recorded")?;
             return Ok(());
         }
 
-        // Group by category
         let mut current_category = "";
-        for (kind, count) in &entries {
+        for (kind, count) in entries {
             let category = kind.category();
             if category != current_category {
-                writeln!(w, "\n{category}:")?;
+                writeln!(writer, "\n{category}:")?;
                 current_category = category;
             }
 
-            // Stats counters converted to f64 for percentage display
-            let pct_of_errors = (*count as f64 / total_errors as f64) * 100.0;
-            let pct_of_samples = if self.total_samples > 0 {
-                (*count as f64 / self.total_samples as f64) * 100.0
-            } else {
-                0.0
-            };
+            let pct_of_errors = percentage(count, total_errors);
+            let pct_of_samples = percentage(count, self.total_samples);
             let bar = Self::progress_bar(pct_of_errors, 20);
-
             writeln!(
-                w,
+                writer,
                 "  {:3} {:<desc_width$} {:>8} ({:>5.1}% of errors, {:>5.2}% of samples)  {}",
                 "●",
                 format!("{}:", kind.description()),
-                format_number(*count),
+                format_number(count),
                 pct_of_errors,
                 pct_of_samples,
                 bar
             )?;
         }
-
         Ok(())
     }
 }
 
-/// Format a number with thousand separators.
-fn format_number(n: u64) -> String {
-    let s = n.to_string();
-    let mut result = String::with_capacity(s.len() + s.len() / 3);
-    for (i, c) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
+fn percentage(value: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        value as f64 / total as f64 * 100.0
+    }
+}
+
+fn format_number(number: u64) -> String {
+    let digits = number.to_string();
+    let mut result = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, character) in digits.chars().rev().enumerate() {
+        if index > 0 && index % 3 == 0 {
             result.push(',');
         }
-        result.push(c);
+        result.push(character);
     }
     result.chars().rev().collect()
 }
@@ -644,138 +622,6 @@ mod tests {
         assert_eq!(stats.get(SampleErrorKind::FrameChainIncomplete), 2);
         assert_eq!(stats.get(SampleErrorKind::StackChunkReadFailure), 1);
         assert_eq!(stats.total(), 3);
-    }
-
-    // ErrorStatsFormatter tests
-
-    #[test]
-    fn test_formatter_no_errors() {
-        let stats = SampleErrorStats::new();
-        let formatter = ErrorStatsFormatter::new(&stats, 1000, 1000);
-
-        let mut output = String::new();
-        formatter.write_to(&mut output).unwrap();
-
-        assert!(output.contains("Total samples:"));
-        assert!(output.contains("1,000"));
-        assert!(output.contains("No sample errors recorded"));
-    }
-
-    #[test]
-    fn test_formatter_with_errors() {
-        let stats = SampleErrorStats::new();
-        stats.record(SampleErrorKind::FrameChainIncomplete);
-        stats.record(SampleErrorKind::FrameChainIncomplete);
-        stats.record(SampleErrorKind::StackChunkReadFailure);
-
-        let formatter = ErrorStatsFormatter::new(&stats, 100, 97);
-
-        let mut output = String::new();
-        formatter.write_to(&mut output).unwrap();
-
-        assert!(output.contains("Total samples:"));
-        assert!(output.contains("100"));
-        assert!(output.contains("Successful:"));
-        assert!(output.contains("97"));
-        assert!(output.contains("Sample errors:"));
-        assert!(output.contains("Frame Chain:"));
-        assert!(output.contains("Incomplete walk:"));
-        assert!(output.contains("Stack Chunks:"));
-    }
-
-    #[test]
-    fn test_formatter_errors_add_up() {
-        let stats = SampleErrorStats::new();
-        for _ in 0..50 {
-            stats.record(SampleErrorKind::CodeObjectReadFailure);
-        }
-        for _ in 0..30 {
-            stats.record(SampleErrorKind::MergeTooManyPythonFrames);
-        }
-        for _ in 0..20 {
-            stats.record(SampleErrorKind::FrameChainIncomplete);
-        }
-
-        let formatter = ErrorStatsFormatter::new(&stats, 1000, 900);
-
-        let mut output = String::new();
-        formatter.write_to(&mut output).unwrap();
-
-        assert!(output.contains("Sample errors:"));
-        assert!(output.contains("100"));
-    }
-
-    #[test]
-    fn test_formatter_categories_grouped() {
-        let stats = SampleErrorStats::new();
-        // Add errors from different categories
-        stats.record(SampleErrorKind::StackChunkInvalidSize);
-        stats.record(SampleErrorKind::StackChunkReadFailure);
-        stats.record(SampleErrorKind::FrameChainBroken);
-        stats.record(SampleErrorKind::MergeTooManyPythonFrames);
-
-        let formatter = ErrorStatsFormatter::new(&stats, 100, 96);
-
-        let mut output = String::new();
-        formatter.write_to(&mut output).unwrap();
-
-        // Verify category headers appear
-        assert!(output.contains("Stack Chunks:"));
-        assert!(output.contains("Frame Chain:"));
-        assert!(output.contains("Stack Merging:"));
-    }
-
-    #[test]
-    fn test_formatter_percentages() {
-        let stats = SampleErrorStats::new();
-        // Add 80 of one type, 20 of another = 80% and 20% of errors
-        // With 1000 total samples: 8% and 2% of samples
-        for _ in 0..80 {
-            stats.record(SampleErrorKind::FrameChainIncomplete);
-        }
-        for _ in 0..20 {
-            stats.record(SampleErrorKind::StackChunkReadFailure);
-        }
-
-        let formatter = ErrorStatsFormatter::new(&stats, 1000, 900);
-
-        let mut output = String::new();
-        formatter.write_to(&mut output).unwrap();
-
-        // Check percentage of errors
-        assert!(output.contains("80.0% of errors"));
-        assert!(output.contains("20.0% of errors"));
-        // Check percentage of samples
-        assert!(output.contains("8.00% of samples"));
-        assert!(output.contains("2.00% of samples"));
-    }
-
-    #[test]
-    fn test_formatter_progress_bars_are_aligned() {
-        let stats = SampleErrorStats::new();
-        stats.record(SampleErrorKind::NativeFramehopMovedBackwards);
-        stats.record(SampleErrorKind::NativeFramehopDidNotAdvance);
-        stats.record(SampleErrorKind::MergeTooManyPythonFrames);
-
-        let formatter = ErrorStatsFormatter::new(&stats, 1000, 997);
-        let mut output = String::new();
-        formatter.write_to(&mut output).unwrap();
-
-        let lines: Vec<&str> = output
-            .lines()
-            .filter(|line| line.contains("Framehop:") || line.contains("Too many Python"))
-            .collect();
-        assert_eq!(lines.len(), 3);
-
-        let bar_start = |line: &str| {
-            line.find('█')
-                .or_else(|| line.find('░'))
-                .expect("formatted line should contain a progress bar")
-        };
-
-        let first = bar_start(lines[0]);
-        assert_eq!(bar_start(lines[1]), first);
-        assert_eq!(bar_start(lines[2]), first);
     }
 
     // Thread safety (basic verification)

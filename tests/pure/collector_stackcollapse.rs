@@ -4,8 +4,7 @@ use chronon::python::stack::ThreadStatus;
 use chronon::types::FrameInfo;
 use chronon_formats::collectors::{Collector, StackCollapseCollector};
 
-mod collector_common;
-use collector_common::*;
+use crate::collector_common::*;
 mod stackcollapse_collector {
     use super::*;
 

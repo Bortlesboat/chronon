@@ -21,7 +21,7 @@ pub struct LocationInfo {
 
 /// Python stack frame information.
 ///
-/// Uses Rc<str> for strings so cloning is just an atomic ref-count increment.
+/// Uses `Rc<str>` for strings so cloning only increments a reference count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameInfo {
     pub file_name: Rc<str>,
@@ -33,17 +33,10 @@ pub struct FrameInfo {
     pub is_entry: bool,
     /// Cached offset where the basename starts in `file_name` (after last '/').
     /// Pre-computed to avoid memrchr in hot path.
-    pub basename_start: u16,
+    pub basename_start: usize,
 }
 
 impl FrameInfo {
-    /// Compute the basename start offset for a file path.
-    #[inline]
-    fn compute_basename_start(file_name: &str) -> u16 {
-        // File paths are short; index+1 fits in u16
-        memchr::memrchr(b'/', file_name.as_bytes()).map_or(0, |i| (i + 1) as u16)
-    }
-
     #[must_use]
     pub fn new(
         file_name: &str,
@@ -52,7 +45,7 @@ impl FrameInfo {
         opcode: Option<u8>,
         is_entry: bool,
     ) -> Self {
-        let basename_start = Self::compute_basename_start(file_name);
+        let basename_start = chronon_process::basename_start(file_name);
         Self {
             file_name: file_name.into(),
             location,
@@ -84,7 +77,7 @@ impl FrameInfo {
     #[inline]
     #[must_use]
     pub fn basename(&self) -> &str {
-        &self.file_name[self.basename_start as usize..]
+        &self.file_name[self.basename_start..]
     }
 
     #[inline]
@@ -101,7 +94,7 @@ impl FrameInfo {
 
     /// Check if this is a synthetic (marker) frame.
     ///
-    /// Synthetic frames are placeholders like "<native>" or "<GC>" that mark
+    /// Synthetic frames are placeholders like `<native>` or `<GC>` that mark
     /// transitions or special states in the stack trace. They have no real
     /// file location.
     #[inline]
@@ -125,8 +118,7 @@ pub type StackChunkList = Vec<StackChunkInfo>;
 /// Context for walking a frame chain.
 ///
 /// All fields are public for struct literal construction.
-/// Use `..Default::default()` for fields you don't need to set.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameWalkContext {
     pub initial_frame: FrameAddr,
     pub base_frame: FrameAddr,
@@ -165,6 +157,15 @@ mod tests {
     }
 
     #[test]
+    fn basename_offset_preserves_long_paths() {
+        let path = format!("{}/file.py", "a".repeat(70_000));
+        let frame = FrameInfo::new(&path, LocationInfo::default(), "func", None, false);
+
+        assert_eq!(frame.basename_start, 70_001);
+        assert_eq!(frame.basename(), "file.py");
+    }
+
+    #[test]
     fn test_is_func_match() {
         // GIVEN
         let frame = FrameInfo::new(
@@ -196,15 +197,19 @@ mod tests {
     }
 
     #[test]
-    fn test_frame_walk_context_default() {
-        // GIVEN
+    fn test_frame_walk_context_fields() {
+        let Ok(thread_id) = NativeThreadId::try_from(42) else {
+            panic!("valid native thread id was rejected");
+        };
         let ctx = FrameWalkContext {
             initial_frame: FrameAddr::new(0x1000),
-            thread_id: NativeThreadId::new(42),
-            ..Default::default()
+            base_frame: FrameAddr::NULL,
+            gc_frame: FrameAddr::NULL,
+            last_profiled_frame: FrameAddr::NULL,
+            thread_id,
+            max_addrs: crate::constants::FRAME_CACHE_MAX_FRAMES,
         };
 
-        // WHEN / THEN
         assert_eq!(ctx.initial_frame, FrameAddr::new(0x1000));
         assert_eq!(ctx.base_frame, FrameAddr::NULL);
     }

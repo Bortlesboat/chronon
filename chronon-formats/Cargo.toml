@@ -27,13 +27,12 @@ memchr = "2.7"
 prost = { version = "0.14", optional = true }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-native-roots", "blocking"] }
 rustc-hash = "2.1"
+thiserror.workspace = true
 tracing = { version = "0.1", optional = true, features = ["release_max_level_debug"] }
 uuid = { version = "1", optional = true, features = ["v4"] }
-zstd = { version = "0.13", optional = true }
+zstd = "0.13"
 
 [features]
-default = ["compression"]
-compression = ["zstd"]
 pyroscope = [
     "dep:bytes",
     "dep:fastrand",
@@ -45,3 +44,7 @@ pyroscope = [
     "dep:tracing",
     "dep:uuid",
 ]
+
+[dev-dependencies]
+serde_json = "1.0"
+tempfile = "3.10"

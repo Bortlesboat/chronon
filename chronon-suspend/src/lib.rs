@@ -17,6 +17,7 @@
 //! use chronon_native_engine::{
 //!     LinuxLiveCapture, LiveNativeCapture, NativeConfig, NativeUnwinderCore,
 //! };
+//! use std::num::NonZeroUsize;
 //!
 //! let pid = 12345;
 //! let mut ctl = ProcessController::new(pid);
@@ -31,30 +32,29 @@
 //! println!("{} threads seized", tids.len());
 //!
 //! // 3. Stop each thread individually before capturing.
-//! let capture = LinuxLiveCapture::new(pid, 32 * 1024);
-//! let mut unwinder = NativeUnwinderCore::new(pid, NativeConfig::default());
+//! let capture = LinuxLiveCapture::new(
+//!     pid,
+//!     NonZeroUsize::new(32 * 1024).unwrap_or(NonZeroUsize::MIN),
+//! );
+//! let mut unwinder = NativeUnwinderCore::new(pid, NativeConfig::default())?;
 //!
 //! for &tid_raw in &tids {
-//!     let stop_token = ctl.stop_thread(tid_raw)?;
-//!     println!("thread {} stopped: {:?}", tid_raw, stop_token.reason());
+//!     let stopped = ctl.stop_thread_scoped(tid_raw)?;
+//!     println!("thread {} stopped: {:?}", tid_raw, stopped.token()?.reason());
 //!
 //!     // 4. Capture registers + stack while stopped.
-//!     if let Some(captured) = LiveNativeCapture::capture(&capture, stop_token) {
+//!     if let Ok(captured) = LiveNativeCapture::capture(&capture, stopped.token()?) {
 //!         // 5. Resume before any native unwind or symbolization.
-//!         let resumed = ctl.continue_thread(stop_token, None)?;
-//!         let mut captured = captured
-//!             .after_resume(resumed)
-//!             .expect("resume token must match stopped capture");
+//!         let resumed = stopped.resume(None)?;
+//!         let mut captured = captured.after_resume(resumed)?;
 //!         let raw = unwinder.unwind_live_raw(&mut captured, |_| false)?;
 //!         let stack = unwinder.symbolize_stack(raw);
 //!         println!("  {} frames", stack.len());
-//!     } else {
-//!         let _ = ctl.continue_thread(stop_token, None)?;
 //!     }
 //! }
 //!
 //! // 6. Detach from all threads. Also runs automatically on Drop.
-//! ctl.try_detach_all()?;
+//! ctl.detach_all()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -77,9 +77,9 @@
 //!     }
 //!
 //!     for &tid in &ctl.enumerate_threads()? {
-//!         let stopped = ctl.stop_thread(tid)?;
+//!         let stopped = ctl.stop_thread_scoped(tid)?;
 //!         // ... capture and unwind ...
-//!         ctl.continue_thread(stopped, None)?;
+//!         stopped.resume(None)?;
 //!     }
 //!
 //!     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -92,9 +92,9 @@
 //! Both platforms export [`ProcessController`] with similar APIs. On Linux
 //! the constructor takes just a PID (`ProcessController::new(pid)`); on
 //! macOS it also needs a Mach task port
-//! (`ProcessController::new(pid, task)`). Thread IDs are `i32` on Linux
-//! and `u32` on macOS. On Linux, ptrace `SEIZE` + `INTERRUPT` keeps
-//! threads seized across samples. On macOS, `thread_suspend` +
+//! (`ProcessController::new(pid, task)`). Linux uses [`NativeThreadId`],
+//! while macOS uses a `u32` Mach thread port name. On Linux, ptrace
+//! `SEIZE` + `INTERRUPT` keeps threads seized across samples. On macOS, `thread_suspend` +
 //! `thread_resume` pauses individual Mach threads (requires the
 //! `task-for-pid` entitlement).
 //!
@@ -104,17 +104,23 @@
 //! debugging missed captures or unexpected hangs:
 //!
 //! ```rust
-//! use chronon_suspend::{EventQueue, EventKind};
+//! use chronon_suspend::{EventKind, EventQueue, ThreadId};
+//!
+//! #[cfg(target_os = "linux")]
+//! let tid = ThreadId::try_from(42_u64)?;
+//! #[cfg(target_os = "macos")]
+//! let tid: ThreadId = 42;
 //!
 //! let events = EventQueue::new();
-//! events.record(Some(42), EventKind::ThreadSeized);
-//! events.record(Some(42), EventKind::ThreadStopped {
+//! events.record(Some(tid), EventKind::ThreadSeized);
+//! events.record(Some(tid), EventKind::ThreadStopped {
 //!     reason: chronon_suspend::StopReason::Interrupted,
 //! });
-//! events.record(Some(42), EventKind::ThreadResumed);
+//! events.record(Some(tid), EventKind::ThreadResumed);
 //!
 //! assert_eq!(events.len(), 3);
-//! assert_eq!(events.events_for_thread(42).len(), 3);
+//! assert_eq!(events.events_for_thread(tid).len(), 3);
+//! # Ok::<(), chronon_suspend::Error>(())
 //! ```
 //!
 //! When a thread is stopped, the controller reports why via [`StopReason`]:
@@ -133,13 +139,15 @@ pub use suspension::drain_and_confirm_exit;
 pub use suspension::{
     ControllerEvent, ControllerLivenessHint, DetachReport, EventKind, EventQueue,
 };
-pub use suspension::{PollResult, StopReason, ThreadId, ThreadResumed, ThreadStopped};
+pub use suspension::{
+    PollResult, StopReason, StoppedThread, ThreadId, ThreadResumed, ThreadStopped,
+};
 
 #[cfg(target_os = "linux")]
 pub use suspension::linux::ProcessController;
 
 #[cfg(target_os = "linux")]
-pub use suspension::linux::reap_process;
+pub use suspension::linux::{reap_process, ReapProcessOutcome};
 
 #[cfg(target_os = "macos")]
 pub use suspension::macos::ProcessController;

@@ -5,7 +5,7 @@ use crate::types::address::RemoteAddress;
 use crate::types::error::{Error, Result};
 use nix::sys::uio::{process_vm_readv, process_vm_writev, RemoteIoVec};
 use smallvec::SmallVec;
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::fs::{File, OpenOptions};
 use std::io::{IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
 
@@ -13,7 +13,7 @@ use std::io::{IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
 #[inline]
 fn map_proc_file_error(pid: i32, e: std::io::Error) -> Error {
     if e.kind() == std::io::ErrorKind::NotFound {
-        Error::ProcessNotFound(format!("pid {pid}"))
+        Error::ProcessNotFound { pid }
     } else if e.kind() == std::io::ErrorKind::PermissionDenied {
         Error::PermissionDenied(format!("pid {pid}"))
     } else {
@@ -26,7 +26,7 @@ pub struct LinuxProcess {
     /// Target process ID.
     pid: i32,
     /// File handle for /proc/[pid]/mem (fallback method).
-    mem_file: RefCell<Option<File>>,
+    mem_file: RefCell<Option<(File, bool)>>,
     /// Whether to use the fallback method.
     use_fallback: RefCell<bool>,
 }
@@ -54,7 +54,7 @@ impl LinuxProcess {
     pub fn new(pid: i32) -> Result<Self> {
         let proc_path = format!("/proc/{pid}");
         if !std::path::Path::new(&proc_path).exists() {
-            return Err(Error::ProcessNotFound(format!("pid {pid}")));
+            return Err(Error::ProcessNotFound { pid });
         }
 
         Ok(Self {
@@ -62,6 +62,41 @@ impl LinuxProcess {
             mem_file: RefCell::new(None),
             use_fallback: RefCell::new(false),
         })
+    }
+
+    fn mem_file(&self, need_write: bool) -> Result<RefMut<'_, (File, bool)>> {
+        let mut mem_file = self.mem_file.borrow_mut();
+        let should_open = match mem_file.as_ref() {
+            Some((_, writable)) => need_write && !writable,
+            None => true,
+        };
+        if should_open {
+            let path = format!("/proc/{}/mem", self.pid);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(need_write)
+                .open(&path)
+                .map_err(|e| map_proc_file_error(self.pid, e))?;
+            *mem_file = Some((file, need_write));
+        }
+        RefMut::filter_map(mem_file, Option::as_mut)
+            .map_err(|_| Error::ProcessMemoryFileUnavailable)
+    }
+
+    fn with_enosys_fallback<T>(
+        &self,
+        primary: Result<T>,
+        fallback: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        match primary {
+            Err(Error::MemoryRead { ref source, .. } | Error::MemoryWrite { ref source, .. })
+                if source.raw_os_error() == Some(libc::ENOSYS) =>
+            {
+                *self.use_fallback.borrow_mut() = true;
+                fallback()
+            }
+            result => result,
+        }
     }
 
     /// Read using `process_vm_readv` (primary method).
@@ -165,14 +200,8 @@ impl LinuxProcess {
 
     /// Read using /proc/[pid]/mem (fallback method).
     fn read_via_proc_mem(&self, addr: usize, buf: &mut [u8]) -> Result<()> {
-        let mut mem_file = self.mem_file.borrow_mut();
-        if mem_file.is_none() {
-            let path = format!("/proc/{}/mem", self.pid);
-            let file = File::open(&path).map_err(|e| map_proc_file_error(self.pid, e))?;
-            *mem_file = Some(file);
-        }
-
-        let file = mem_file.as_mut().unwrap();
+        let mut mem_file = self.mem_file(false)?;
+        let file = &mut mem_file.0;
 
         file.seek(SeekFrom::Start(addr as u64))
             .map_err(|e| Error::MemoryRead {
@@ -236,18 +265,8 @@ impl LinuxProcess {
 
     /// Write using /proc/[pid]/mem (fallback method).
     fn write_via_proc_mem(&self, addr: usize, data: &[u8]) -> Result<()> {
-        let mut mem_file = self.mem_file.borrow_mut();
-        if mem_file.is_none() {
-            let path = format!("/proc/{}/mem", self.pid);
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(|e| map_proc_file_error(self.pid, e))?;
-            *mem_file = Some(file);
-        }
-
-        let file = mem_file.as_mut().unwrap();
+        let mut mem_file = self.mem_file(true)?;
+        let file = &mut mem_file.0;
 
         file.seek(SeekFrom::Start(addr as u64))
             .map_err(|e| Error::MemoryWrite {
@@ -272,10 +291,19 @@ fn format_nul_separated_cmdline(bytes: &[u8]) -> Option<String> {
     (!command_line.is_empty()).then_some(command_line)
 }
 
-#[must_use]
-pub fn command_line(pid: i32) -> Option<String> {
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    format_nul_separated_cmdline(&bytes)
+pub fn command_line(pid: i32) -> Result<Option<String>> {
+    let bytes = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(bytes) => bytes,
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(
+                Error::Io(error).with_context(format!("failed to read command line for pid {pid}"))
+            );
+        }
+    };
+    Ok(format_nul_separated_cmdline(&bytes))
 }
 
 /// Read one environment variable from a live target process.
@@ -296,17 +324,8 @@ impl ProcessMemory for LinuxProcess {
             return self.read_via_proc_mem(addr, buf);
         }
 
-        match self.read_via_process_vm_readv(addr, buf) {
-            Ok(()) => Ok(()),
-            Err(Error::MemoryRead { source, .. })
-                if source.raw_os_error() == Some(libc::ENOSYS) =>
-            {
-                // process_vm_readv not available, switch to fallback
-                *self.use_fallback.borrow_mut() = true;
-                self.read_via_proc_mem(addr, buf)
-            }
-            Err(e) => Err(e),
-        }
+        let result = self.read_via_process_vm_readv(addr, buf);
+        self.with_enosys_fallback(result, || self.read_via_proc_mem(addr, buf))
     }
 
     fn read_vectored(&self, reads: &mut [RemoteRead<'_>]) -> Result<()> {
@@ -314,16 +333,8 @@ impl ProcessMemory for LinuxProcess {
             return read_each(self, reads);
         }
 
-        match self.read_vectored_via_process_vm_readv(reads) {
-            Ok(()) => Ok(()),
-            Err(Error::MemoryRead { source, .. })
-                if source.raw_os_error() == Some(libc::ENOSYS) =>
-            {
-                *self.use_fallback.borrow_mut() = true;
-                read_each(self, reads)
-            }
-            Err(e) => Err(e),
-        }
+        let result = self.read_vectored_via_process_vm_readv(reads);
+        self.with_enosys_fallback(result, || read_each(self, reads))
     }
 
     fn write(&self, addr: RemoteAddress, data: &[u8]) -> Result<()> {
@@ -332,21 +343,12 @@ impl ProcessMemory for LinuxProcess {
             return self.write_via_proc_mem(addr, data);
         }
 
-        match self.write_via_process_vm_writev(addr, data) {
-            Ok(()) => Ok(()),
-            Err(Error::MemoryWrite { source, .. })
-                if source.raw_os_error() == Some(libc::ENOSYS) =>
-            {
-                // process_vm_writev not available, switch to fallback
-                *self.use_fallback.borrow_mut() = true;
-                self.write_via_proc_mem(addr, data)
-            }
-            Err(e) => Err(e),
-        }
+        let result = self.write_via_process_vm_writev(addr, data);
+        self.with_enosys_fallback(result, || self.write_via_proc_mem(addr, data))
     }
 
-    fn pid(&self) -> i32 {
-        self.pid
+    fn pid(&self) -> nix::unistd::Pid {
+        nix::unistd::Pid::from_raw(self.pid)
     }
 }
 
@@ -363,14 +365,14 @@ mod tests {
     #[test]
     fn test_linux_process_nonexistent() {
         let result = LinuxProcess::new(999_999_999);
-        assert!(matches!(result, Err(Error::ProcessNotFound(_))));
+        assert!(matches!(result, Err(Error::ProcessNotFound { .. })));
     }
 
     #[test]
     fn test_linux_process_self() {
         let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
         let process = LinuxProcess::new(pid).unwrap();
-        assert_eq!(process.pid(), pid);
+        assert_eq!(process.pid(), nix::unistd::Pid::from_raw(pid));
     }
 
     #[test]
@@ -434,6 +436,79 @@ mod tests {
         let result = process.read_vectored(&mut reads);
 
         assert!(matches!(result, Err(Error::MemoryRead { .. })));
+    }
+
+    #[test]
+    fn proc_mem_handle_reopens_for_writes() {
+        let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
+        let process = LinuxProcess::new(pid).unwrap();
+        let mut value = Box::new(0x1234_5678_9abc_def0_u64.to_ne_bytes());
+        let addr = value.as_mut_ptr() as usize;
+        let mut readback = [0u8; 8];
+
+        process.read_via_proc_mem(addr, &mut readback).unwrap();
+        assert_eq!(readback, *value);
+        assert!(!process.mem_file.borrow().as_ref().unwrap().1);
+
+        let replacement = 0xfedc_ba98_7654_3210_u64.to_ne_bytes();
+        process.write_via_proc_mem(addr, &replacement).unwrap();
+        assert!(process.mem_file.borrow().as_ref().unwrap().1);
+
+        process.read_via_proc_mem(addr, &mut readback).unwrap();
+        assert_eq!(readback, replacement);
+    }
+
+    #[test]
+    fn read_and_write_enosys_errors_use_fallback() {
+        let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
+        let process = LinuxProcess::new(pid).unwrap();
+        let errors = [
+            Error::MemoryRead {
+                address: 0x1234,
+                size: 8,
+                source: std::io::Error::from_raw_os_error(libc::ENOSYS),
+            },
+            Error::MemoryWrite {
+                address: 0x5678,
+                size: 4,
+                source: std::io::Error::from_raw_os_error(libc::ENOSYS),
+            },
+        ];
+
+        for error in errors {
+            *process.use_fallback.borrow_mut() = false;
+            let result = process.with_enosys_fallback::<u8>(Err(error), || Ok(42));
+            assert_eq!(result.unwrap(), 42);
+            assert!(*process.use_fallback.borrow());
+        }
+    }
+
+    #[test]
+    fn non_enosys_memory_error_is_preserved() {
+        let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
+        let process = LinuxProcess::new(pid).unwrap();
+        let result = process.with_enosys_fallback::<()>(
+            Err(Error::MemoryWrite {
+                address: 0x5678,
+                size: 4,
+                source: std::io::Error::from_raw_os_error(libc::EFAULT),
+            }),
+            || panic!("fallback must not run"),
+        );
+
+        match result {
+            Err(Error::MemoryWrite {
+                address,
+                size,
+                source,
+            }) => {
+                assert_eq!(address, 0x5678);
+                assert_eq!(size, 4);
+                assert_eq!(source.raw_os_error(), Some(libc::EFAULT));
+            }
+            _ => panic!("memory write error was not preserved"),
+        }
+        assert!(!*process.use_fallback.borrow());
     }
 
     #[test]

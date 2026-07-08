@@ -4,15 +4,17 @@
 //! stacks and produce `"frame1;frame2;...;frameN" -> count` mappings. This
 //! module provides the common data structures for that.
 
+use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
 
+use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use chronon_unwind::native::NativeFrame;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
 use super::opcode_labels::OpcodeLabels;
-use super::utils::{RcStrPtrCache, FNV_PRIME};
+use super::utils::{RcStrPtrCache, StringHashCache};
 
 const FRAME_BUF_CAPACITY: usize = 32;
 
@@ -118,19 +120,79 @@ pub(crate) enum FrameData {
     Python {
         func_name: Rc<str>,
         file_name: Rc<str>,
-        basename_start: u16,
+        basename_start: usize,
         lineno: i32,
         is_synthetic: bool,
     },
     Native {
         func_name: Rc<str>,
         module: Rc<str>,
-        basename_start: u16,
+        basename_start: usize,
         line: Option<i32>,
     },
     Unsymbolized {
         pc: u64,
     },
+}
+
+impl FrameData {
+    fn matches_frame(&self, other: &FrameRef<'_>, full_filenames: bool) -> bool {
+        match (self, other) {
+            (
+                Self::Python {
+                    func_name,
+                    file_name,
+                    basename_start,
+                    lineno,
+                    is_synthetic,
+                },
+                FrameRef::Python(frame),
+            ) => {
+                (Rc::ptr_eq(func_name, &frame.func_name) || func_name == &frame.func_name)
+                    && (Rc::ptr_eq(file_name, &frame.file_name) || file_name == &frame.file_name)
+                    && *basename_start
+                        == if full_filenames {
+                            0
+                        } else {
+                            frame.basename_start
+                        }
+                    && *lineno == frame.location.lineno
+                    && *is_synthetic == frame.is_synthetic()
+            }
+            (
+                Self::Native {
+                    func_name,
+                    module,
+                    basename_start,
+                    line,
+                },
+                FrameRef::Native(NativeFrame {
+                    symbol: Some(symbol),
+                    ..
+                }),
+            ) => {
+                (Rc::ptr_eq(func_name, &symbol.name) || func_name == &symbol.name)
+                    && (Rc::ptr_eq(module, &symbol.module) || module == &symbol.module)
+                    && *basename_start
+                        == if full_filenames {
+                            0
+                        } else {
+                            symbol.module_basename_start
+                        }
+                    && *line == symbol.line.and_then(|line| i32::try_from(line).ok())
+            }
+            (Self::Unsymbolized { pc }, FrameRef::Native(frame)) => {
+                frame.symbol.is_none() && *pc == frame.pc
+            }
+            _ => false,
+        }
+    }
+}
+
+struct StackSlot {
+    frames: Vec<FrameData>,
+    count: u64,
+    hash: u64,
 }
 
 impl FrameData {
@@ -144,7 +206,7 @@ impl FrameData {
                 lineno,
                 is_synthetic,
             } => {
-                let basename = &file_name[*basename_start as usize..];
+                let basename = &file_name[*basename_start..];
                 crate::output::formatting::write_python_frame_collapsed(
                     func_name,
                     basename,
@@ -159,7 +221,7 @@ impl FrameData {
                 basename_start,
                 line,
             } => {
-                let basename = &module[*basename_start as usize..];
+                let basename = &module[*basename_start..];
                 crate::output::formatting::write_native_frame_collapsed(
                     func_name, basename, *line, buf,
                 );
@@ -171,67 +233,27 @@ impl FrameData {
     }
 }
 
-/// Two-phase stack aggregation optimised for the hot sampling path.
-///
-/// During collection, stacks are keyed by a hash of their `Rc` pointer
-/// addresses (not string content), making the common case — re-seeing an
-/// identical stack — an O(1) lookup with no string formatting at all.
-/// Yes, we hash pointers. No, we are not sorry.
-///
-/// Because distinct `Rc` allocations can carry identical string content,
-/// the pointer-hash is *not* a correctness invariant: [`into_collapsed_counts`]
-/// performs a final string-keyed merge that sums any entries whose rendered
-/// output is identical, so no samples are lost.
-pub(crate) struct PointerHashedCounts {
-    stacks: FxHashMap<u64, (Vec<FrameData>, u64)>,
-    hash_buf: u64,
+pub(crate) struct StackCounts {
+    stacks: HashTable<StackSlot>,
     frame_buf: Vec<FrameData>,
     importlib_cache: ImportlibFrameCache,
+    string_hashes: StringHashCache,
     full_filenames: bool,
 }
 
-impl PointerHashedCounts {
+impl StackCounts {
     pub(crate) fn new() -> Self {
         Self {
-            stacks: FxHashMap::with_capacity_and_hasher(4096, FxBuildHasher),
-            hash_buf: 0,
+            stacks: HashTable::with_capacity(4096),
             frame_buf: Vec::with_capacity(FRAME_BUF_CAPACITY),
             importlib_cache: ImportlibFrameCache::default(),
+            string_hashes: StringHashCache::default(),
             full_filenames: false,
         }
     }
 
     pub(crate) fn set_full_filenames(&mut self, full_filenames: bool) {
         self.full_filenames = full_filenames;
-    }
-
-    #[inline]
-    fn hash_mix(&mut self, value: u64) {
-        self.hash_buf = self.hash_buf.wrapping_mul(FNV_PRIME);
-        self.hash_buf ^= value;
-    }
-
-    // Hash by Rc pointer identity, not string content. You will not catch
-    // me formatting strings in a sampling loop. Two distinct Rc's with the
-    // same text will land in different buckets here, but that's fine:
-    // into_collapsed_counts() merges by rendered string so nothing is lost.
-    // See test_into_collapsed_counts_sums_on_string_collision.
-
-    #[inline]
-    fn hash_python_frame(&mut self, f: &FrameInfo) {
-        self.hash_mix(f.func_name.as_ptr() as u64);
-        self.hash_mix(f.file_name.as_ptr() as u64);
-        self.hash_mix(f.location.lineno as u64);
-    }
-
-    #[inline]
-    fn hash_native_frame(&mut self, f: &NativeFrame) {
-        if let Some(ref sym) = f.symbol {
-            self.hash_mix(sym.name.as_ptr() as u64);
-            self.hash_mix(sym.module.as_ptr() as u64);
-        } else {
-            self.hash_mix(f.pc);
-        }
     }
 
     #[inline]
@@ -261,7 +283,7 @@ impl PointerHashedCounts {
                 func_name: sym.name.clone(),
                 module: sym.module.clone(),
                 basename_start,
-                line: sym.line.map(|l| l as i32),
+                line: sym.line.and_then(|line| i32::try_from(line).ok()),
             });
         } else {
             self.frame_buf.push(FrameData::Unsymbolized { pc: nf.pc });
@@ -269,44 +291,10 @@ impl PointerHashedCounts {
     }
 
     #[inline]
-    fn try_increment_existing(&mut self) -> bool {
-        self.stacks
-            .get_mut(&self.hash_buf)
-            .map(|(_, count)| *count += 1)
-            .is_some()
-    }
-
-    #[inline]
     fn skip_frame(&mut self, filters: FrameFilters, frame: &FrameRef<'_>) -> bool {
         skip_frame_with_importlib(filters, frame, |file_name| {
             self.importlib_cache.is_importlib_frame(file_name)
         })
-    }
-
-    #[inline]
-    fn insert_and_reset_buffer(&mut self) {
-        let data = std::mem::replace(&mut self.frame_buf, Vec::with_capacity(FRAME_BUF_CAPACITY));
-        self.stacks.insert(self.hash_buf, (data, 1));
-    }
-
-    #[inline]
-    fn hash_frames<'a>(
-        &mut self,
-        frames: impl Iterator<Item = FrameRef<'a>>,
-        filters: FrameFilters,
-    ) -> bool {
-        let mut seen_visible = false;
-        for frame_ref in frames {
-            if self.skip_frame(filters, &frame_ref) {
-                continue;
-            }
-            match frame_ref {
-                FrameRef::Python(pf) => self.hash_python_frame(pf),
-                FrameRef::Native(nf) => self.hash_native_frame(nf),
-            }
-            seen_visible = true;
-        }
-        seen_visible
     }
 
     #[inline]
@@ -327,6 +315,56 @@ impl PointerHashedCounts {
         }
     }
 
+    #[inline]
+    fn frame_list_hash<'a>(
+        &mut self,
+        frames: impl Iterator<Item = FrameRef<'a>>,
+        filters: FrameFilters,
+    ) -> Option<u64> {
+        let mut hasher = FxBuildHasher.build_hasher();
+        let mut seen = false;
+        for frame in frames {
+            if self.skip_frame(filters, &frame) {
+                continue;
+            }
+            seen = true;
+            match frame {
+                FrameRef::Python(frame) => {
+                    hasher.write_u8(0);
+                    hasher.write_u64(self.string_hashes.hash_str(&frame.func_name));
+                    hasher.write_u64(self.string_hashes.hash_str(&frame.file_name));
+                    hasher.write_usize(if self.full_filenames {
+                        0
+                    } else {
+                        frame.basename_start
+                    });
+                    hasher.write_i32(frame.location.lineno);
+                    hasher.write_u8(u8::from(frame.is_synthetic()));
+                }
+                FrameRef::Native(frame) => match &frame.symbol {
+                    Some(symbol) => {
+                        hasher.write_u8(1);
+                        hasher.write_u64(self.string_hashes.hash_str(&symbol.name));
+                        hasher.write_u64(self.string_hashes.hash_str(&symbol.module));
+                        hasher.write_usize(if self.full_filenames {
+                            0
+                        } else {
+                            symbol.module_basename_start
+                        });
+                        let line = symbol.line.and_then(|line| i32::try_from(line).ok());
+                        hasher.write_i32(line.unwrap_or(i32::MIN));
+                        hasher.write_u8(u8::from(line.is_some()));
+                    }
+                    None => {
+                        hasher.write_u8(2);
+                        hasher.write_u64(frame.pc);
+                    }
+                },
+            }
+        }
+        seen.then(|| hasher.finish())
+    }
+
     /// Returns true if the sample was recorded (or aggregated into an
     /// existing entry). Returns false when every frame was filtered out, so
     /// callers can avoid inflating their `sample_count` with empty samples.
@@ -338,31 +376,48 @@ impl PointerHashedCounts {
         filters: FrameFilters,
         opcode_labels: Option<&OpcodeLabels>,
     ) -> bool {
-        if frame_list.is_empty() {
-            return false;
+        self.record_frame_list_count(frame_list, filters, opcode_labels, 1) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn record_frame_list_count(
+        &mut self,
+        frame_list: &FrameList,
+        filters: FrameFilters,
+        opcode_labels: Option<&OpcodeLabels>,
+        count: u64,
+    ) -> u64 {
+        if count == 0 || frame_list.is_empty() {
+            return 0;
         }
 
-        self.hash_buf = 0;
-
-        // First pass: compute hash
-        let seen = if let Some(labels) = opcode_labels {
-            self.hash_frames(
+        let hash = if let Some(labels) = opcode_labels {
+            self.frame_list_hash(
                 labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
                 filters,
             )
         } else {
-            self.hash_frames(frame_list.iter_all_flamegraph_order(), filters)
+            self.frame_list_hash(frame_list.iter_all_flamegraph_order(), filters)
         };
-        if !seen {
-            return false;
+        let Some(hash) = hash else { return 0 };
+        let full_filenames = self.full_filenames;
+        let stacks = &mut self.stacks;
+        let importlib_cache = &mut self.importlib_cache;
+        if let Some(slot) = stacks.find_mut(hash, |slot| {
+            stack_matches_frame_list(
+                &slot.frames,
+                frame_list,
+                filters,
+                opcode_labels,
+                full_filenames,
+                importlib_cache,
+            )
+        }) {
+            slot.count += count;
+            return count;
         }
 
-        // Check if we've seen this stack before
-        if self.try_increment_existing() {
-            return true;
-        }
-
-        // Second pass: collect frame data
         if let Some(labels) = opcode_labels {
             self.collect_frames(
                 labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
@@ -371,11 +426,17 @@ impl PointerHashedCounts {
         } else {
             self.collect_frames(frame_list.iter_all_flamegraph_order(), filters);
         }
-        if self.frame_buf.is_empty() {
-            return false;
-        }
-        self.insert_and_reset_buffer();
-        true
+        let frames = std::mem::replace(&mut self.frame_buf, Vec::with_capacity(FRAME_BUF_CAPACITY));
+        self.stacks.insert_unique(
+            hash,
+            StackSlot {
+                frames,
+                count,
+                hash,
+            },
+            |slot| slot.hash,
+        );
+        count
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -386,14 +447,14 @@ impl PointerHashedCounts {
         let mut result = FxHashMap::with_capacity_and_hasher(self.stacks.len(), FxBuildHasher);
         let mut buf = String::with_capacity(4096);
 
-        for (frames, count) in self.stacks.values() {
-            for (i, frame) in frames.iter().enumerate() {
+        for slot in &self.stacks {
+            for (i, frame) in slot.frames.iter().enumerate() {
                 if i > 0 {
                     buf.push(';');
                 }
                 frame.write_collapsed(&mut buf);
             }
-            *result.entry(buf.clone()).or_insert(0) += *count;
+            *result.entry(buf.clone()).or_insert(0) += slot.count;
             buf.clear();
         }
 
@@ -406,9 +467,57 @@ impl PointerHashedCounts {
     }
 }
 
+fn stack_matches_frame_list(
+    stored: &[FrameData],
+    frame_list: &FrameList,
+    filters: FrameFilters,
+    opcode_labels: Option<&OpcodeLabels>,
+    full_filenames: bool,
+    importlib_cache: &mut ImportlibFrameCache,
+) -> bool {
+    let frames = frame_list.iter_all_flamegraph_order();
+    match opcode_labels {
+        Some(labels) => stack_matches_frames(
+            stored,
+            labels.expand_flamegraph(frames),
+            filters,
+            full_filenames,
+            importlib_cache,
+        ),
+        None => stack_matches_frames(stored, frames, filters, full_filenames, importlib_cache),
+    }
+}
+
+fn stack_matches_frames<'a>(
+    stored: &[FrameData],
+    frames: impl Iterator<Item = FrameRef<'a>>,
+    filters: FrameFilters,
+    full_filenames: bool,
+    importlib_cache: &mut ImportlibFrameCache,
+) -> bool {
+    let mut stored = stored.iter();
+    for frame in frames {
+        if skip_frame_with_importlib(filters, &frame, |file_name| {
+            importlib_cache.is_importlib_frame(file_name)
+        }) {
+            continue;
+        }
+        if !stored
+            .next()
+            .is_some_and(|data| data.matches_frame(&frame, full_filenames))
+        {
+            return false;
+        }
+    }
+    stored.next().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chronon_unwind::native::{
+        HybridFrame, HybridStack, NativeSymbol, NativeSymbolFlags, SourceLocation,
+    };
     use chronon_unwind::types::{FrameInfo, LocationInfo};
 
     fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
@@ -428,6 +537,28 @@ mod tests {
 
     fn make_frame_list(frames: &[FrameInfo]) -> chronon_unwind::types::FrameList {
         chronon_unwind::types::FrameList::owned(frames.to_vec())
+    }
+
+    fn make_native_frame_list(line: u32) -> FrameList {
+        let frame = NativeFrame {
+            pc: 0x1234,
+            sp: 0,
+            symbol: Some(
+                NativeSymbol::with_flags(
+                    "native",
+                    SourceLocation {
+                        line: Some(line),
+                        ..SourceLocation::default()
+                    },
+                    "libexample.so",
+                    0,
+                    NativeSymbolFlags::default(),
+                )
+                .into(),
+            ),
+            is_python_runtime: false,
+        };
+        FrameList::from_hybrid(HybridStack::with_frames(vec![HybridFrame::Native(frame)]))
     }
 
     #[test]
@@ -467,7 +598,7 @@ mod tests {
     #[test]
     fn test_new_is_empty() {
         // GIVEN
-        let counts = PointerHashedCounts::new();
+        let counts = StackCounts::new();
 
         // WHEN / THEN
         assert!(counts.is_empty());
@@ -476,7 +607,7 @@ mod tests {
     #[test]
     fn test_record_single_frame_list() {
         // GIVEN
-        let mut counts = PointerHashedCounts::new();
+        let mut counts = StackCounts::new();
         let frames = vec![make_frame("func_a", "a.py", 1)];
         let frame_list = make_frame_list(&frames);
 
@@ -495,7 +626,7 @@ mod tests {
     #[test]
     fn test_identical_stacks_aggregate() {
         // GIVEN
-        let mut counts = PointerHashedCounts::new();
+        let mut counts = StackCounts::new();
         let frames = vec![make_frame("func_a", "a.py", 1)];
         let frame_list = make_frame_list(&frames);
 
@@ -512,9 +643,36 @@ mod tests {
     }
 
     #[test]
+    fn repeated_filtered_stacks_use_the_same_visible_key() {
+        let mut counts = StackCounts::new();
+        let frames = vec![
+            make_frame(
+                "bootstrap",
+                "/usr/lib/python3.15/importlib/_bootstrap.py",
+                1,
+            ),
+            make_frame("main", "/srv/app.py", 2),
+        ];
+        let frame_list = make_frame_list(&frames);
+        let filters = FrameFilters {
+            importlib: true,
+            ..FrameFilters::default()
+        };
+
+        assert!(counts.record_frame_list(&frame_list, filters, None));
+        assert!(counts.record_frame_list(&frame_list, filters, None));
+
+        assert_eq!(counts.stacks.len(), 1);
+        let collapsed = counts.into_collapsed_counts();
+        assert_eq!(collapsed.values().next(), Some(&2));
+        assert!(collapsed.keys().next().unwrap().contains("main"));
+        assert!(!collapsed.keys().next().unwrap().contains("bootstrap"));
+    }
+
+    #[test]
     fn test_distinct_stacks_separate() {
         // GIVEN
-        let mut counts = PointerHashedCounts::new();
+        let mut counts = StackCounts::new();
         let frames_a = vec![make_frame("func_a", "a.py", 1)];
         let frames_b = vec![make_frame("func_b", "b.py", 2)];
 
@@ -541,7 +699,7 @@ mod tests {
     #[test]
     fn test_collapsed_format_semicolons() {
         // GIVEN
-        let mut counts = PointerHashedCounts::new();
+        let mut counts = StackCounts::new();
         let frames = vec![
             make_frame("outer", "outer.py", 1),
             make_frame("middle", "middle.py", 2),
@@ -561,7 +719,7 @@ mod tests {
     #[test]
     fn test_empty_frame_list_ignored() {
         // GIVEN
-        let mut counts = PointerHashedCounts::new();
+        let mut counts = StackCounts::new();
         let frame_list = make_frame_list(&[]);
 
         // WHEN
@@ -572,11 +730,9 @@ mod tests {
     }
 
     #[test]
-    fn test_into_collapsed_counts_sums_on_string_collision() {
-        // GIVEN -- two separate FrameList allocations with identical string
-        // content but fresh Rc<str> pointers, so they hash to different
-        // pointer-hash keys but collapse to the same output string.
-        let mut counts = PointerHashedCounts::new();
+    fn content_equal_stacks_with_distinct_allocations_are_deduplicated() {
+        // GIVEN -- two separate FrameList allocations with identical content.
+        let mut counts = StackCounts::new();
         let frames_a = vec![make_frame("func", "f.py", 1)];
         let frame_list_a = make_frame_list(&frames_a);
         let frames_b = vec![make_frame("func", "f.py", 1)];
@@ -591,6 +747,7 @@ mod tests {
         assert!(counts.record_frame_list(&frame_list_b, FrameFilters::default(), None));
 
         // THEN
+        assert_eq!(counts.stacks.len(), 1);
         let collapsed = counts.into_collapsed_counts();
         assert_eq!(
             collapsed.len(),
@@ -598,6 +755,19 @@ mod tests {
             "Same string content should collapse to one entry"
         );
         let &count = collapsed.values().next().unwrap();
-        assert_eq!(count, 2, "Counts from both pointer-hash entries should sum");
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn native_lines_outside_i32_range_use_the_stored_none_hash() {
+        let mut counts = StackCounts::new();
+        let first = make_native_frame_list(i32::MAX as u32 + 1);
+        let second = make_native_frame_list(u32::MAX);
+
+        assert!(counts.record_frame_list(&first, FrameFilters::default(), None));
+        assert!(counts.record_frame_list(&second, FrameFilters::default(), None));
+
+        assert_eq!(counts.stacks.len(), 1);
+        assert_eq!(counts.into_collapsed_counts().values().next(), Some(&2));
     }
 }

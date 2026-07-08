@@ -5,6 +5,7 @@ Uses socket-based synchronization for deterministic sampling.
 
 import os
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -331,7 +332,12 @@ class TestSamplingModes:
 
         # WHEN
 
-        with managed_subprocess([sys.executable, str(script)]) as proc:
+        command = [sys.executable]
+        if mode == SamplingMode.GilOnly and sysconfig.get_config_var("Py_GIL_DISABLED"):
+            command.extend(["-X", "gil=1"])
+        command.append(str(script))
+
+        with managed_subprocess(command) as proc:
             client, _ = sock.accept()
             try:
                 _wait_for_signal(client, b"ready")

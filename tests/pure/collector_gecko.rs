@@ -1,17 +1,17 @@
 //! Integration tests for `GeckoCollector`.
 
 use chronon::python::stack::ThreadStatus;
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon::{FrameList, HybridStack};
 use chronon_formats::collectors::{Collector, GeckoCollector, GeckoOptions};
 
-mod collector_common;
-use collector_common::*;
+use crate::collector_common::*;
 mod gecko_collector {
     use super::*;
 
     fn new_gecko_collector(output_path: &str) -> GeckoCollector {
-        GeckoCollector::new(output_path, 1_000_000, 1000).expect("create gecko collector")
+        GeckoCollector::new(output_path, 1_000_000, std::num::NonZeroU64::new(1000))
+            .expect("create gecko collector")
     }
 
     #[test]
@@ -74,23 +74,29 @@ mod gecko_collector {
             .expect("categories array");
         assert_eq!(categories.len(), 9, "Should have exactly 9 categories");
 
-        let names: Vec<&str> = categories
+        let serialized: Vec<(&str, &str)> = categories
             .iter()
-            .map(|c| c["name"].as_str().unwrap())
+            .map(|category| {
+                (
+                    category["name"].as_str().unwrap(),
+                    category["color"].as_str().unwrap(),
+                )
+            })
             .collect();
-        for expected in &[
-            "Other",
-            "Python",
-            "Native",
-            "GC",
-            "GIL",
-            "CPU",
-            "Code Type",
-            "Opcodes",
-            "Exception",
-        ] {
-            assert!(names.contains(expected), "Missing category: {expected}");
-        }
+        assert_eq!(
+            serialized,
+            [
+                ("Other", "grey"),
+                ("Python", "yellow"),
+                ("Native", "blue"),
+                ("GC", "orange"),
+                ("GIL", "green"),
+                ("CPU", "purple"),
+                ("Code Type", "red"),
+                ("Opcodes", "magenta"),
+                ("Exception", "lightblue"),
+            ]
+        );
     }
 
     #[test]
@@ -451,9 +457,10 @@ mod gecko_collector {
         // the fix last_sample_time_ms jumps to 104 ms while sample_count stays
         // at 5 (interval ≈ 21 ms).
         let (_temp, output_path) = temp_output_path();
-        let mut collector = GeckoCollector::new(&output_path, 1_000_000, 1000)
-            .expect("collector")
-            .with_hide_importlib(true);
+        let mut collector =
+            GeckoCollector::new(&output_path, 1_000_000, std::num::NonZeroU64::new(1000))
+                .expect("collector")
+                .with_hide_importlib(true);
         let filtered = make_frame_list(&importlib_only_frames());
         let surviving = make_frame_list(&[make_frame("user_func", "app.py", 10)]);
 
@@ -690,7 +697,7 @@ mod gecko_collector {
         let mut collector = GeckoCollector::with_options(
             &output_path,
             1_000_000,
-            1000,
+            std::num::NonZeroU64::new(1000),
             GeckoOptions {
                 skip_idle: true,
                 ..Default::default()
@@ -732,7 +739,7 @@ mod gecko_collector {
         );
     }
 
-    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_gecko_native_metadata_includes_source_column_offset_and_function_start() {
         let (_temp, output_path) = temp_output_path();
@@ -746,7 +753,7 @@ mod gecko_collector {
                 column: Some(7),
                 function_start_line: Some(40),
                 function_start_column: Some(3),
-                offset: 0x123,
+                offset: 0x1_0000_0123,
                 pc: 0x7fff_1234,
             },
         )]);
@@ -761,7 +768,10 @@ mod gecko_collector {
 
         let json = read_json_file(&output_path);
         let thread = &json["threads"][0];
-        assert_eq!(thread["frameTable"]["address"][0].as_i64(), Some(0x123));
+        assert_eq!(
+            thread["frameTable"]["address"][0].as_u64(),
+            Some(0x1_0000_0123)
+        );
         assert_eq!(thread["frameTable"]["line"][0].as_i64(), Some(42));
         assert_eq!(thread["frameTable"]["column"][0].as_i64(), Some(7));
         assert_eq!(thread["funcTable"]["lineNumber"][0].as_i64(), Some(40));

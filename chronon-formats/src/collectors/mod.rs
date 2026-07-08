@@ -3,12 +3,14 @@
 mod binary;
 mod chrometrace;
 mod flamegraph;
+mod frame_intern;
 pub mod gecko;
 mod multiplex;
 pub mod opcode_labels;
 #[cfg(feature = "pyroscope")]
 pub mod pyroscope;
 mod speedscope;
+mod spool;
 mod stackcollapse;
 pub(crate) mod stacks;
 pub mod utils;
@@ -23,10 +25,45 @@ pub use speedscope::SpeedscopeCollector;
 pub use stackcollapse::StackCollapseCollector;
 pub use stacks::{is_importlib_frame, FrameFilters};
 
+macro_rules! frame_filter_builders {
+    () => {
+        /// Drop native frames marked as Python runtime internals.
+        #[must_use]
+        pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
+            self.filters.python_runtime = filter;
+            self
+        }
+
+        /// Drop importlib bootstrap frames from collected stacks.
+        #[must_use]
+        pub fn with_hide_importlib(mut self, hide: bool) -> Self {
+            self.filters.importlib = hide;
+            self
+        }
+    };
+    (opcodes) => {
+        $crate::collectors::frame_filter_builders!();
+
+        /// Enable opcode frame expansion.
+        #[must_use]
+        pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
+            self.opcode_labels = Some(Box::new(labels));
+            self
+        }
+    };
+}
+pub(crate) use frame_filter_builders;
+
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::FrameList;
+use std::num::NonZeroU64;
 
 pub(crate) const DEFAULT_SAMPLE_INTERVAL_US: u64 = 1_000;
+pub type SampleInterval = Option<NonZeroU64>;
+
+pub(crate) fn effective_sample_interval_us(interval: SampleInterval) -> u64 {
+    interval.map_or(DEFAULT_SAMPLE_INTERVAL_US, NonZeroU64::get)
+}
 
 /// Replay metadata for one logical sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,9 +146,9 @@ pub trait Collector {
 
     /// Replay hook for one or more samples that share the same stack.
     ///
-    /// The default path replays them one by one through [`collect`]. Replay
+    /// The default path replays them one by one through [`Self::collect`]. Replay
     /// implementations can override this to reuse work across repeated-stack
-    /// runs after calling [`replay_prepare_sample`] for each logical sample.
+    /// runs after calling [`Self::replay_prepare_sample`] for each logical sample.
     /// The replay driver may split a large repeated-stack run into multiple
     /// bounded batches, so implementations must not assume they receive the
     /// full run in one callback.
@@ -139,3 +176,20 @@ pub trait Collector {
 }
 
 pub mod binary_format;
+
+#[cfg(test)]
+mod tests {
+    use super::{effective_sample_interval_us, DEFAULT_SAMPLE_INTERVAL_US};
+
+    #[test]
+    fn unspecified_sample_interval_uses_rendering_default() {
+        assert_eq!(
+            effective_sample_interval_us(None),
+            DEFAULT_SAMPLE_INTERVAL_US
+        );
+        assert_eq!(
+            effective_sample_interval_us(std::num::NonZeroU64::new(250)),
+            250
+        );
+    }
+}

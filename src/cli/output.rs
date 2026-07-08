@@ -4,7 +4,8 @@ use chronon::error_messages::{
     permission_guidance, program_display_name, summarize_permission_detail,
 };
 use chronon::{Error as ChrononError, NativeThreadId, ThreadStatus};
-use chronon_process::state::{process_exists, process_image_identity};
+use chronon_process::state::{process_image_identity, process_liveness, ProcessLiveness};
+use chronon_process::Pid;
 use chronon_python_engine::runtime::{detect_live_python_version, DetectedPythonVersion};
 use colored::Colorize;
 use miette::{Diagnostic, GraphicalReportHandler, GraphicalTheme, Severity};
@@ -29,7 +30,6 @@ pub(crate) const PYROSCOPE_BASIC_AUTH_ENV: &str = "CHRONON_PYROSCOPE_BASIC_AUTH"
 pub(crate) const PYROSCOPE_BEARER_TOKEN_ENV: &str = "CHRONON_PYROSCOPE_BEARER_TOKEN";
 pub(crate) const PYROSCOPE_HEADERS_ENV: &str = "CHRONON_INTERNAL_PYROSCOPE_HEADERS";
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiVerbosity {
     Normal,
@@ -98,9 +98,9 @@ impl CliDiagnostic {
 
     pub fn render(&self) -> String {
         let mut rendered = String::new();
-        render_handler()
-            .render_report(&mut rendered, self)
-            .expect("rendering diagnostic should succeed");
+        if render_handler().render_report(&mut rendered, self).is_err() {
+            return self.summary.clone();
+        }
         let trimmed_len = rendered.trim_end().len();
         rendered.truncate(trimmed_len);
         rendered
@@ -327,9 +327,12 @@ pub(crate) fn emit_diagnostic(message: &CliDiagnostic) {
     }
     let _ = std::io::stdout().flush();
     let mut rendered = String::new();
-    report_handler()
+    if report_handler()
         .render_report(&mut rendered, message)
-        .expect("rendering diagnostic should succeed");
+        .is_err()
+    {
+        rendered = message.to_string();
+    }
     let mut stderr = std::io::stderr().lock();
     write_best_effort_line(&mut stderr, format_args!("{}", rendered.trim_end()));
 }
@@ -389,16 +392,15 @@ pub fn process_missing_diagnostic(pid: i32) -> CliDiagnostic {
 }
 
 pub fn ensure_process_exists(pid: i32) {
-    if !process_exists(pid) {
-        fatal_with(process_missing_diagnostic(pid));
+    match process_liveness(Pid::from_raw(pid)) {
+        Ok(ProcessLiveness::Alive) => {}
+        Ok(ProcessLiveness::Gone) => fatal_with(process_missing_diagnostic(pid)),
+        Err(error) => fatal_with(
+            CliDiagnostic::error(format!("Chronon couldn't inspect process {pid}."))
+                .cause(error.to_string())
+                .fix("Check the PID and process permissions, then retry."),
+        ),
     }
-}
-
-#[cfg(not(feature = "native"))]
-pub fn native_feature_required_diagnostic() -> CliDiagnostic {
-    CliDiagnostic::error("`--native-only` is not available in this build of Chronon.")
-        .detail("The binary was compiled without the `native` feature.")
-        .fix("Rebuild Chronon with default features or `--features native`.")
 }
 
 fn add_permission_guidance(mut message: CliDiagnostic) -> CliDiagnostic {
@@ -623,7 +625,7 @@ pub fn snapshot_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagno
 }
 
 pub fn pid_program_name(pid: i32) -> Option<String> {
-    let identity = process_image_identity(pid)?;
+    let identity = process_image_identity(Pid::from_raw(pid)).ok().flatten()?;
     Some(program_display_name(identity.executable_path()))
 }
 
@@ -867,13 +869,13 @@ mod tests {
 
     #[test]
     fn non_permission_diagnostic_has_no_guidance() {
-        let err = ChrononError::ProcessNotFound("pid 1234".to_string());
+        let err = ChrononError::ProcessNotFound { pid: 1234 };
         let rendered =
             super::target_error_diagnostic("Chronon couldn't attach to process 1234.", &err)
                 .render();
 
         assert!(rendered.contains("Chronon couldn't attach to process 1234."));
-        assert!(rendered.contains("Process not found: pid 1234"));
+        assert!(rendered.contains("process 1234 not found"));
         assert!(!rendered.contains("sudo"));
     }
 

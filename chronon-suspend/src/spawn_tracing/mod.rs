@@ -6,11 +6,12 @@
 //! - observe later `exec` or exit events during startup probing
 //! - detach cleanly on drop, forcing a stop first when needed
 
-use std::fmt;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ProcessExit;
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::unistd::Pid;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -51,22 +52,44 @@ pub struct SpawnTraceConfig {
 }
 
 /// Error from a spawn-tracing operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error)]
 pub enum SpawnTraceError {
     /// A specific tracing step failed (e.g. ptrace call, waitpid).
-    Operation { step: &'static str, detail: String },
+    #[error("{step} failed: {source}")]
+    Operation {
+        step: &'static str,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// A deadline expired while waiting for a trace event.
+    #[error("timed out waiting for {}", wait.description())]
     TimedOut { wait: SpawnTraceWait },
     /// The traced child exited before startup tracing finished.
+    #[error("process {0} during startup tracing")]
     ProcessGone(ProcessExit),
+    #[error("{operation}; detach cleanup also failed: {cleanup}")]
+    Cleanup {
+        #[source]
+        operation: Box<SpawnTraceError>,
+        cleanup: Box<SpawnTraceError>,
+    },
+    #[error("expected a terminal wait status, received {status:?}")]
+    UnexpectedWaitStatus { status: WaitStatus },
+}
+
+fn terminal_process_exit(status: WaitStatus) -> Result<ProcessExit> {
+    ProcessExit::from_wait_status(status).ok_or(SpawnTraceError::UnexpectedWaitStatus { status })
 }
 
 impl SpawnTraceError {
-    /// Create an [`Operation`](Self::Operation) error from a step name and detail message.
-    pub fn operation(step: &'static str, detail: impl fmt::Display) -> Self {
+    /// Create an [`Operation`](Self::Operation) error from a step name and source.
+    pub fn operation(
+        step: &'static str,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
         Self::Operation {
             step,
-            detail: detail.to_string(),
+            source: Box::new(source),
         }
     }
 
@@ -79,21 +102,14 @@ impl SpawnTraceError {
     pub fn process_gone(exit: ProcessExit) -> Self {
         Self::ProcessGone(exit)
     }
-}
 
-impl fmt::Display for SpawnTraceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Operation { step, detail } => write!(f, "{step} failed: {detail}"),
-            Self::TimedOut { wait } => {
-                write!(f, "timed out waiting for {}", wait.description())
-            }
-            Self::ProcessGone(exit) => write!(f, "process {exit} during startup tracing"),
+    pub fn with_cleanup(self, cleanup: SpawnTraceError) -> Self {
+        Self::Cleanup {
+            operation: Box::new(self),
+            cleanup: Box::new(cleanup),
         }
     }
 }
-
-impl std::error::Error for SpawnTraceError {}
 
 /// An event observed while tracing a spawned child during startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,10 +128,119 @@ fn is_benign_detach_error(err: nix::errno::Errno) -> bool {
     matches!(err, nix::errno::Errno::ESRCH | nix::errno::Errno::ECHILD)
 }
 
+fn wait_for_startup_stop(
+    pid: Pid,
+    deadline: Instant,
+    wait_flags: WaitPidFlag,
+    is_startup_stop: fn(&WaitStatus) -> bool,
+) -> Result<Option<ProcessExit>> {
+    loop {
+        match waitpid(pid, Some(wait_flags)) {
+            Ok(status) if is_startup_stop(&status) => {
+                tracing::trace!(
+                    target: "chronon::ptrace::startup",
+                    pid = pid.as_raw(),
+                    "startup trace stop reached"
+                );
+                return Ok(None);
+            }
+            Ok(WaitStatus::StillAlive | WaitStatus::Continued(_)) => {}
+            Ok(status @ (WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _))) => {
+                tracing::debug!(
+                    target: "chronon::ptrace::startup",
+                    pid = pid.as_raw(),
+                    ?status,
+                    "startup tracee exited before initial stop"
+                );
+                return terminal_process_exit(status).map(Some);
+            }
+            Ok(status) => {
+                tracing::trace!(
+                    target: "chronon::ptrace::startup",
+                    pid = pid.as_raw(),
+                    ?status,
+                    "startup observed an unrelated wait status"
+                );
+            }
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(nix::errno::Errno::ECHILD) => {
+                return Ok(Some(ProcessExit::Disappeared));
+            }
+            Err(err) => {
+                return Err(SpawnTraceError::operation(
+                    "waitpid during startup tracing",
+                    err,
+                ));
+            }
+        }
+
+        if Instant::now() >= deadline {
+            tracing::debug!(
+                target: "chronon::ptrace::startup",
+                pid = pid.as_raw(),
+                "startup timed out waiting for initial trace stop"
+            );
+            return Err(SpawnTraceError::timed_out(SpawnTraceWait::InitialTraceStop));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn stop_tracee_for_cleanup(
+    pid: Pid,
+    deadline: Instant,
+    wait_flags: WaitPidFlag,
+    is_startup_stop: fn(&WaitStatus) -> bool,
+) -> Result<Option<ProcessExit>> {
+    match waitpid(pid, Some(wait_flags)) {
+        Ok(status) if is_startup_stop(&status) => {
+            tracing::trace!(
+                target: "chronon::ptrace::startup",
+                pid = pid.as_raw(),
+                "startup cleanup found tracee already stopped"
+            );
+            return Ok(None);
+        }
+        Ok(status @ (WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _))) => {
+            return terminal_process_exit(status).map(Some);
+        }
+        Err(nix::errno::Errno::ECHILD) => return Ok(Some(ProcessExit::Disappeared)),
+        Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+        Err(err) => {
+            return Err(SpawnTraceError::operation(
+                "waitpid during startup tracing",
+                err,
+            ));
+        }
+    }
+
+    // SAFETY: `pid` is the traced child managed by this session. We only send
+    // SIGSTOP to force a trace-stop before detach cleanup.
+    tracing::trace!(
+        target: "chronon::ptrace::startup",
+        pid = pid.as_raw(),
+        "startup forcing tracee stop for cleanup"
+    );
+    let ret = unsafe { libc::kill(pid.as_raw(), libc::SIGSTOP) };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(Some(ProcessExit::Disappeared));
+        }
+        return Err(SpawnTraceError::operation(
+            "kill(SIGSTOP) before trace detach",
+            err,
+        ));
+    }
+
+    wait_for_startup_stop(pid, deadline, wait_flags, is_startup_stop)
+}
+
 /// A platform-independent trace session attached to a spawned child.
 ///
 /// The session observes `exec` and exit events during startup probing and
 /// detaches cleanly when dropped.
+#[must_use]
 pub struct SpawnTraceSession {
     inner: platform::SpawnTraceSessionImpl,
 }
@@ -158,8 +283,7 @@ impl SpawnTraceSession {
     }
 
     /// Detach and return any terminal wait status consumed during cleanup.
-    #[must_use]
-    pub fn detach_and_take_exit(mut self) -> Option<ProcessExit> {
+    pub fn detach_and_take_exit(mut self) -> Result<Option<ProcessExit>> {
         self.inner.detach_and_take_exit()
     }
 }

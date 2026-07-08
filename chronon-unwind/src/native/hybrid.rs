@@ -12,48 +12,26 @@
 
 use crate::native::{NativeFrame, NativeStack};
 use crate::types::FrameInfo;
-use std::fmt;
 use std::fmt::Write as _;
 
 /// Error that can occur during stack merging.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MergeError {
     /// More Python frame groups than eval frames in native stack.
     /// This indicates the Python stack has frames that cannot be placed.
+    #[error("Too many Python frame groups ({python_groups}) for eval frames ({eval_frames})")]
     TooManyPythonFrames {
         python_groups: usize,
         eval_frames: usize,
     },
     /// Fewer Python frame groups than eval frames in native stack.
     /// This indicates missing Python frames that should have been captured.
+    #[error("Too few Python frame groups ({python_groups}) for eval frames ({eval_frames})")]
     TooFewPythonFrames {
         python_groups: usize,
         eval_frames: usize,
     },
 }
-
-impl fmt::Display for MergeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MergeError::TooManyPythonFrames {
-                python_groups,
-                eval_frames,
-            } => write!(
-                f,
-                "Too many Python frame groups ({python_groups}) for eval frames ({eval_frames})"
-            ),
-            MergeError::TooFewPythonFrames {
-                python_groups,
-                eval_frames,
-            } => write!(
-                f,
-                "Too few Python frame groups ({python_groups}) for eval frames ({eval_frames})"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for MergeError {}
 
 /// A frame that can be either Python or Native.
 #[derive(Debug, Clone)]
@@ -93,7 +71,7 @@ impl HybridFrame {
     #[must_use]
     pub fn line(&self) -> Option<u32> {
         match self {
-            HybridFrame::Python(f) => Some(f.location.lineno as u32),
+            HybridFrame::Python(f) => u32::try_from(f.location.lineno).ok(),
             HybridFrame::Native(f) => f.symbol.as_ref().and_then(|s| s.line),
         }
     }
@@ -276,7 +254,7 @@ fn print_merge_diagnostic(
 ///
 /// # Returns
 /// * `Ok(())` - Successfully merged into `output`
-/// * `Err((MergeError, Vec<FrameInfo>))` - Frame mismatch plus filtered Python frames for fallback
+/// * `Err((MergeError, Vec<FrameInfo>))` - Frame mismatch plus Python frames for fallback
 ///
 /// # Errors
 /// Returns `MergeError::TooManyPythonFrames` if there are more Python frame groups
@@ -326,7 +304,7 @@ pub fn merge_stacks_into(
             &native_stack,
             &python_frames,
         );
-        let filtered = python_frames
+        let fallback = python_frames
             .into_iter()
             .filter(|frame| !is_synthetic(frame))
             .collect();
@@ -335,7 +313,7 @@ pub fn merge_stacks_into(
                 python_groups,
                 eval_frames,
             },
-            filtered,
+            fallback,
         ));
     }
 
@@ -347,7 +325,7 @@ pub fn merge_stacks_into(
             &native_stack,
             &python_frames,
         );
-        let filtered = python_frames
+        let fallback = python_frames
             .into_iter()
             .filter(|frame| !is_synthetic(frame))
             .collect();
@@ -356,7 +334,7 @@ pub fn merge_stacks_into(
                 python_groups,
                 eval_frames,
             },
-            filtered,
+            fallback,
         ));
     }
 
@@ -428,7 +406,7 @@ pub fn merge_stacks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::{NativeSymbol, SourceLocation};
+    use crate::native::{NativeSymbol, NativeSymbolFlags, SourceLocation};
     use crate::types::LocationInfo;
     use std::rc::Rc;
 
@@ -457,7 +435,7 @@ mod tests {
         is_entry: bool,
     ) -> FrameInfo {
         // File paths are short; index+1 fits in u16
-        let basename_start = memchr::memrchr(b'/', file.as_bytes()).map_or(0, |i| (i + 1) as u16);
+        let basename_start = chronon_process::basename_start(file);
         FrameInfo {
             file_name: Rc::from(file),
             location: LocationInfo {
@@ -479,13 +457,15 @@ mod tests {
             pc: 0x1000,
             sp: 0x7fff_0000,
             symbol: Some(
-                NativeSymbol::new(
+                NativeSymbol::with_flags(
                     name,
                     SourceLocation::default(),
                     "test.so",
                     0,
-                    is_eval,
-                    false,
+                    NativeSymbolFlags {
+                        is_eval_frame: is_eval,
+                        ..Default::default()
+                    },
                 )
                 .into(),
             ),
@@ -558,7 +538,7 @@ mod tests {
             make_native_frame("main", false),
         ];
 
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
         // Expected: some_c_func, my_python_func, <module>, main
@@ -588,7 +568,7 @@ mod tests {
             make_native_frame("malloc", false),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
@@ -662,7 +642,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
@@ -685,6 +665,7 @@ mod tests {
     fn test_merge_stacks_too_many_python_groups_errors() {
         // 2 Python frame groups but only 1 eval frame - should error
         let python_frames = vec![
+            FrameInfo::synthetic("<native>"),
             make_python_frame("func1", "test.py", 10),
             make_python_frame_with_entry("func2", "test.py", 20, true), // Second group starts
         ];
@@ -693,18 +674,20 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let result = merge_stacks(python_frames, native_stack);
 
-        assert!(result.is_err());
+        let (error, fallback) = result.unwrap_err();
         assert_eq!(
-            result.unwrap_err().0,
+            error,
             MergeError::TooManyPythonFrames {
                 python_groups: 2,
                 eval_frames: 1,
             }
         );
+        assert_eq!(fallback.len(), 2);
+        assert!(fallback.iter().all(|frame| !frame.is_synthetic()));
     }
 
     #[test]
@@ -720,7 +703,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let result = merge_stacks(python_frames, native_stack);
 
@@ -745,7 +728,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
@@ -773,7 +756,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true), // Second eval
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
@@ -812,7 +795,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
@@ -838,7 +821,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
@@ -863,7 +846,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
@@ -886,7 +869,7 @@ mod tests {
             make_native_frame("_TAIL_CALL_BINARY_OP.llvm.1234567890", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
@@ -911,7 +894,7 @@ mod tests {
             make_native_frame("some_c_func", false),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let result = merge_stacks(python_frames, native_stack);
 
@@ -936,7 +919,7 @@ mod tests {
             make_native_frame("malloc", false),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
         let hybrid = merge_stacks(python_frames.clone(), native_stack).unwrap();
         assert_eq!(hybrid.frames[0].func_name(), "py_func");
         assert_eq!(hybrid.frames[1].func_name(), "malloc");
@@ -948,7 +931,7 @@ mod tests {
             make_native_frame("main", false),
             make_native_frame("_PyEval_EvalFrameDefault", true),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
         assert_eq!(hybrid.frames[0].func_name(), "malloc");
         assert_eq!(hybrid.frames[1].func_name(), "main");
@@ -968,7 +951,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true), // Consecutive
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::with_frames(native_frames, false);
+        let native_stack = NativeStack::complete(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
@@ -1025,7 +1008,7 @@ mod tests {
             make_native_frame("malloc", false),
             make_native_frame("main", false),
         ];
-        let stack = NativeStack::with_frames(frames, false);
+        let stack = NativeStack::complete(frames);
         assert_eq!(count_eval_frames(&stack), 0);
 
         // One eval frame
@@ -1034,7 +1017,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let stack = NativeStack::with_frames(frames, false);
+        let stack = NativeStack::complete(frames);
         assert_eq!(count_eval_frames(&stack), 1);
 
         // Multiple eval frames
@@ -1044,7 +1027,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let stack = NativeStack::with_frames(frames, false);
+        let stack = NativeStack::complete(frames);
         assert_eq!(count_eval_frames(&stack), 2);
     }
 }

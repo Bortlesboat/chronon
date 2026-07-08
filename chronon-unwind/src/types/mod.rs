@@ -14,13 +14,11 @@ pub use chronon_python_engine::TLBCIndex;
 pub use chronon_python_engine::{
     CodeObjectAddr, FrameAddr, InterpreterStateAddr, ObjectAddr, ObjectType, ThreadStateAddr,
 };
-pub use chronon_python_engine::{
-    FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList, SYNTHETIC_FILENAME,
-};
+pub use chronon_python_engine::{FrameInfo, LocationInfo, SYNTHETIC_FILENAME};
 pub use chronon_python_engine::{ProfilingMode, ThreadSelection};
 pub use frame::{
     FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter, FrameListIter,
-    FrameRef,
+    FrameRef, FrameWalkContext, StackChunkInfo, StackChunkList,
 };
 
 /// Helper module for address-related utilities used by internal APIs.
@@ -40,6 +38,13 @@ mod tests {
     use crate::unwinder::{
         DebugConfig, NativeUnwindConfig, ProfilingConfig, PythonUnwindConfig, UnwinderConfig,
     };
+
+    fn thread_id() -> NativeThreadId {
+        let Ok(thread_id) = NativeThreadId::try_from(42) else {
+            panic!("valid native thread id was rejected");
+        };
+        thread_id
+    }
 
     #[test]
     fn test_unwinder_config_partial_update() {
@@ -65,7 +70,7 @@ mod tests {
             },
             native: NativeUnwindConfig {
                 enabled: false,
-                stack_size: native_defaults.stack_size as usize,
+                stack_size: crate::NativeStackSize::default(),
                 symbolize: native_defaults.symbolize,
                 inline_frames: native_defaults.inline_frames,
                 max_frames: native_defaults.max_frames,
@@ -92,8 +97,11 @@ mod tests {
     fn test_frame_walk_context_struct_literal() {
         let ctx = FrameWalkContext {
             initial_frame: FrameAddr::new(0x1000),
-            thread_id: NativeThreadId::new(42),
-            ..Default::default()
+            base_frame: FrameAddr::NULL,
+            gc_frame: FrameAddr::NULL,
+            last_profiled_frame: FrameAddr::NULL,
+            thread_id: thread_id(),
+            max_addrs: FRAME_CACHE_MAX_FRAMES,
         };
 
         let expected = FrameWalkContext {
@@ -101,8 +109,8 @@ mod tests {
             base_frame: FrameAddr::NULL,
             gc_frame: FrameAddr::NULL,
             last_profiled_frame: FrameAddr::NULL,
-            thread_id: NativeThreadId::new(42),
-            max_addrs: 0,
+            thread_id: thread_id(),
+            max_addrs: FRAME_CACHE_MAX_FRAMES,
         };
         assert_eq!(ctx, expected);
     }
@@ -111,8 +119,11 @@ mod tests {
     fn test_frame_walk_context_debug() {
         let ctx = FrameWalkContext {
             initial_frame: FrameAddr::new(0x1000),
-            thread_id: NativeThreadId::new(42),
-            ..Default::default()
+            base_frame: FrameAddr::NULL,
+            gc_frame: FrameAddr::NULL,
+            last_profiled_frame: FrameAddr::NULL,
+            thread_id: thread_id(),
+            max_addrs: FRAME_CACHE_MAX_FRAMES,
         };
 
         let debug_str = format!("{ctx:?}");

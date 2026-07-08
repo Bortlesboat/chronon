@@ -1,9 +1,11 @@
 """Tests for the chronon profiler extension."""
 
+import inspect
 import os
 import time
 from pathlib import Path
 
+import chronon
 import pytest
 
 from chronon import (
@@ -23,6 +25,12 @@ from .helpers import (
 class TestProcessCaptureAPI:
     """Test non-blocking process capture and stream APIs."""
 
+    def test_profile_process_default_duration(self) -> None:
+        parameters = inspect.signature(profile_process).parameters
+
+        assert parameters["duration_secs"].default == 5.0
+        assert parameters["compression"].default is True
+
     def test_profile_process_non_blocking(self, tmp_path: Path) -> None:
         output_path = tmp_path / "profile_async.bin"
         with spawn_test_subprocess(
@@ -40,12 +48,49 @@ class TestProcessCaptureAPI:
             assert job.pid == proc.pid
             _ = job.poll()
 
-            result = job.wait(timeout=5.0)
+            result = job.wait()
             assert result.sample_count > 0
             assert result.sample_count == read_profile(str(output_path)).sample_count
             assert Path(result.output_path) == output_path
             assert Path(result.output_path).exists()
             assert output_path.exists()
+            assert int.from_bytes(output_path.read_bytes()[52:56], "little") == 1
+
+    def test_profile_process_can_disable_compression(self, tmp_path: Path) -> None:
+        output_path = tmp_path / "profile_uncompressed.bin"
+        with spawn_test_subprocess(
+            '_test_sock.sendall(b"working")\nwhile True:\n    pass\n',
+            wait_for_working=True,
+        ) as subproc:
+            profile_process(
+                subproc.process.pid,
+                output_path,
+                duration_secs=0.1,
+                sample_interval_us=10_000,
+                compression=False,
+            ).wait()
+
+        assert int.from_bytes(output_path.read_bytes()[52:56], "little") == 0
+
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+    def test_profile_process_preserves_non_utf8_output_path(
+        self, tmp_path: Path
+    ) -> None:
+        output_bytes = os.fsencode(tmp_path) + b"/profile-\xff.bin"
+        output_path = os.fsdecode(output_bytes)
+        with spawn_test_subprocess(
+            '_test_sock.sendall(b"working")\nwhile True:\n    pass\n',
+            wait_for_working=True,
+        ) as subproc:
+            result = profile_process(
+                subproc.process.pid,
+                output_path,
+                duration_secs=0.1,
+                sample_interval_us=10_000,
+            ).wait()
+
+        assert os.fsencode(result.output_path) == output_bytes
+        assert os.path.exists(output_bytes)
 
     def test_profile_process_wait_rejects_invalid_timeout(self, tmp_path: Path) -> None:
         output_path = tmp_path / "profile_invalid_timeout.bin"
@@ -88,9 +133,20 @@ class TestProcessCaptureAPI:
                 sample_interval_us=10000,
             )
 
+    def test_profile_process_reports_attach_failure_before_returning(
+        self, tmp_path: Path
+    ) -> None:
+        output_path = tmp_path / "profile_missing_process.bin"
+
+        with pytest.raises(RuntimeError, match="failed to attach to target process"):
+            profile_process(999999999, output_path, duration_secs=0.1)
+
+        assert not output_path.exists()
+
     def test_profile_self_context(self, tmp_path: Path) -> None:
         output_path = tmp_path / "self_profile.bin"
-        with profile_self(str(output_path), interval_us=10000):
+        context = profile_self(str(output_path), interval_us=10000)
+        with context:
             deadline = time.monotonic() + 0.2
             while time.monotonic() < deadline:
                 _ = sum(range(50000))
@@ -99,15 +155,64 @@ class TestProcessCaptureAPI:
         profile = read_profile(str(output_path))
         assert profile.sample_count > 0
         assert profile.sample_count == len(profile)
+        assert context.result.sample_count == profile.sample_count
 
-    def test_profile_process_cancel_marks_cancelled_and_returns_result(
+    @pytest.mark.parametrize(
+        ("duration_secs", "wait_timeout", "job_done", "cancel_calls"),
+        [(None, 10.0, False, 1), (2.0, 7.0, True, 0)],
+    )
+    def test_profile_self_owns_job_lifecycle(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        duration_secs: float | None,
+        wait_timeout: float,
+        job_done: bool,
+        cancel_calls: int,
+    ) -> None:
+        result = object()
+
+        class FakeJob:
+            def __init__(self) -> None:
+                self.done = job_done
+                self.cancel_calls = 0
+                self.wait_timeouts: list[float] = []
+
+            def cancel(self) -> None:
+                self.cancel_calls += 1
+                self.done = True
+
+            def wait(self, timeout: float) -> object:
+                self.wait_timeouts.append(timeout)
+                return result
+
+        job = FakeJob()
+        captured: dict[str, object] = {}
+
+        def fake_profile_process(*args: object, **kwargs: object) -> FakeJob:
+            captured["args"] = args
+            captured.update(kwargs)
+            return job
+
+        monkeypatch.setattr(chronon, "profile_process", fake_profile_process)
+
+        context = chronon.profile_self("profile.bin", duration_secs=duration_secs)
+        with context as entered_job:
+            assert entered_job is job
+
+        assert captured["duration_secs"] == duration_secs
+        assert captured["compression"] is True
+        assert job.cancel_calls == cancel_calls
+        assert job.wait_timeouts == [wait_timeout]
+        assert context.result is result
+
+    def test_profile_process_without_duration_runs_until_cancelled(
         self, tmp_path: Path
     ) -> None:
         output_path = tmp_path / "profile_cancelled.bin"
         job = profile_process(
             os.getpid(),
             str(output_path),
-            duration_secs=2.0,
+            duration_secs=None,
             sample_interval_us=10_000,
         )
         time.sleep(0.05)

@@ -1,13 +1,6 @@
 //! Unified frame formatting.
 
-#[cfg(feature = "native")]
-use std::borrow::Cow;
-
-#[cfg(any(feature = "native", test))]
-use chronon::FrameRef;
-#[cfg(feature = "native")]
-use chronon::NativeFrame;
-use chronon::{FrameInfo, StackFrame, StackFrameRef};
+use chronon::{FrameInfo, FrameRef, NativeFrame};
 use chronon_formats::collectors::is_importlib_frame;
 use colored::Colorize;
 
@@ -30,7 +23,6 @@ impl DisplayFilters {
 
     /// Clear filters that only act on Python frames — they're dead weight in
     /// native-only mode and would silently drift if new ones get added.
-    #[cfg(feature = "native")]
     #[must_use]
     pub fn for_native_only(mut self) -> Self {
         self.importlib = false;
@@ -106,7 +98,6 @@ impl FormattedFrame {
         self.has_source
     }
 
-    #[cfg(feature = "native")]
     fn into_text(self) -> String {
         self.text
     }
@@ -153,27 +144,6 @@ impl<'a> FrameFormatter<'a> {
         self
     }
 
-    pub fn should_skip_frame_with_filter(
-        frame: &StackFrameRef<'_>,
-        filters: DisplayFilters,
-    ) -> bool {
-        if filters.runtime {
-            if let StackFrameRef::Hybrid(StackFrame::Native(nf)) = frame {
-                if nf.should_ignore {
-                    return true;
-                }
-            }
-        }
-        if filters.importlib {
-            if let Some(py) = frame.as_python() {
-                if !py.is_synthetic() && is_importlib_frame(py.file_name.as_ref()) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     pub fn format_frame_info_detailed(
         &mut self,
         index: usize,
@@ -194,11 +164,6 @@ impl<'a> FrameFormatter<'a> {
         }
 
         FormattedFrame::new(base, false)
-    }
-
-    #[cfg(feature = "native")]
-    fn format_frame_info(&mut self, index: usize, frame: &FrameInfo) -> String {
-        self.format_frame_info_detailed(index, frame).into_text()
     }
 
     fn format_frame_info_basic(&self, index: usize, frame: &FrameInfo) -> String {
@@ -239,23 +204,6 @@ impl<'a> FrameFormatter<'a> {
         }
     }
 
-    pub fn format_stack_frame_detailed(
-        &mut self,
-        index: usize,
-        frame: &StackFrameRef<'_>,
-    ) -> FormattedFrame {
-        match *frame {
-            StackFrameRef::Python(f) => self.format_frame_info_detailed(index, f),
-            StackFrameRef::Hybrid(sf) => match sf {
-                StackFrame::Python(f) => self.format_frame_info_detailed(index, f),
-                StackFrame::Native(f) => {
-                    FormattedFrame::new(Self::format_native_frame(index, f), false)
-                }
-            },
-        }
-    }
-
-    #[cfg(any(feature = "native", test))]
     pub fn should_skip_frame_ref_with_filter(
         frame: &FrameRef<'_>,
         filters: DisplayFilters,
@@ -272,46 +220,33 @@ impl<'a> FrameFormatter<'a> {
         }
     }
 
-    #[cfg(feature = "native")]
-    pub fn format_frame_ref(&mut self, index: usize, frame: &FrameRef<'_>) -> String {
+    pub fn format_frame_ref_detailed(
+        &mut self,
+        index: usize,
+        frame: &FrameRef<'_>,
+    ) -> FormattedFrame {
         match frame {
-            FrameRef::Python(f) => self.format_frame_info(index, f),
-            FrameRef::Native(f) => Self::format_native_frame_ref(index, f),
+            FrameRef::Python(f) => self.format_frame_info_detailed(index, f),
+            FrameRef::Native(f) => {
+                FormattedFrame::new(Self::format_native_frame_ref(index, f), false)
+            }
         }
     }
 
-    fn format_native_frame(index: usize, frame: &chronon::NativeFrameInfo) -> String {
-        Self::format_native_parts(
-            index,
-            NativeFrameDisplay {
-                func_name: frame.func_name.as_ref(),
-                file: frame.file.as_deref(),
-                module: frame.module.as_ref(),
-                line: frame.line,
-                column: frame.column,
-                function_start_line: frame.function_start_line,
-                function_start_column: frame.function_start_column,
-                offset: frame.offset,
-            },
-        )
+    pub fn format_frame_ref(&mut self, index: usize, frame: &FrameRef<'_>) -> String {
+        self.format_frame_ref_detailed(index, frame).into_text()
     }
 
-    #[cfg(feature = "native")]
     fn format_native_frame_ref(index: usize, frame: &NativeFrame) -> String {
-        let func_name = frame.symbol.as_ref().map_or_else(
-            || Cow::Owned(format!("<0x{:x}>", frame.pc)),
-            |sym| Cow::Borrowed(sym.name.as_ref()),
-        );
+        let frame_ref = FrameRef::Native(frame);
+        let func_name = frame_ref.display_name();
 
         Self::format_native_parts(
             index,
             NativeFrameDisplay {
                 func_name: func_name.as_ref(),
                 file: frame.symbol.as_ref().and_then(|sym| sym.file.as_deref()),
-                module: frame
-                    .symbol
-                    .as_ref()
-                    .map_or("<unknown>", |sym| sym.module.as_ref()),
+                module: frame_ref.module_or_unknown(),
                 line: frame.symbol.as_ref().and_then(|sym| sym.line),
                 column: frame.symbol.as_ref().and_then(|sym| sym.column),
                 function_start_line: frame
@@ -386,14 +321,17 @@ impl Default for FrameFormatter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon::{LocationInfo, NativeSymbol, SourceLocation};
+    use chronon::{LocationInfo, NativeSymbol, NativeSymbolFlags, SourceLocation};
 
-    fn make_native_frame(is_python_runtime: bool, should_ignore: Option<bool>) -> NativeFrame {
+    fn make_native_frame(
+        is_python_runtime: bool,
+        symbol_is_python_runtime: Option<bool>,
+    ) -> NativeFrame {
         NativeFrame {
             pc: 0x1234,
             sp: 0,
-            symbol: should_ignore.map(|should_ignore| {
-                NativeSymbol::new(
+            symbol: symbol_is_python_runtime.map(|is_python_runtime| {
+                NativeSymbol::with_flags(
                     "test_symbol",
                     SourceLocation {
                         line: Some(42),
@@ -401,8 +339,10 @@ mod tests {
                     },
                     "libtest.dylib",
                     0x10,
-                    false,
-                    should_ignore,
+                    NativeSymbolFlags {
+                        is_python_runtime,
+                        ..Default::default()
+                    },
                 )
                 .into()
             }),
@@ -495,33 +435,6 @@ mod tests {
     }
 
     #[test]
-    fn importlib_filter_drops_real_and_preserves_synthetic_for_stack_frame_ref() {
-        // Exercise both Python and Hybrid(Python) — the Hybrid arm is the only
-        // one that goes through StackFrame::as_python, so a regression there
-        // would only be caught by the Hybrid case.
-        let real = make_importlib_frame();
-        let synth = FrameInfo::synthetic("<import foo.bar>");
-        let real_hybrid = StackFrame::Python(make_importlib_frame());
-        let synth_hybrid = StackFrame::Python(FrameInfo::synthetic("<import baz>"));
-        assert!(FrameFormatter::should_skip_frame_with_filter(
-            &StackFrameRef::Python(&real),
-            importlib_only(),
-        ));
-        assert!(!FrameFormatter::should_skip_frame_with_filter(
-            &StackFrameRef::Python(&synth),
-            importlib_only(),
-        ));
-        assert!(FrameFormatter::should_skip_frame_with_filter(
-            &StackFrameRef::Hybrid(&real_hybrid),
-            importlib_only(),
-        ));
-        assert!(!FrameFormatter::should_skip_frame_with_filter(
-            &StackFrameRef::Hybrid(&synth_hybrid),
-            importlib_only(),
-        ));
-    }
-
-    #[test]
     fn formats_native_frame_ref_with_column_start_and_offset() {
         colored::control::set_override(false);
 
@@ -529,7 +442,7 @@ mod tests {
             pc: 0x1234,
             sp: 0,
             symbol: Some(
-                NativeSymbol::new(
+                NativeSymbol::with_flags(
                     "native_func",
                     SourceLocation {
                         file: Some("src/native.c".into()),
@@ -540,8 +453,7 @@ mod tests {
                     },
                     "libnative.so",
                     0x123,
-                    false,
-                    false,
+                    NativeSymbolFlags::default(),
                 )
                 .into(),
             ),

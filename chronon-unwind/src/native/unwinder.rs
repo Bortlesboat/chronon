@@ -27,6 +27,29 @@ use chronon_native_engine::macos::DyldModuleManager;
 #[cfg(target_os = "macos")]
 use mach2::port::mach_port_t;
 
+fn map_native_error(error: NativeError) -> Error {
+    Error::NativeUnwind {
+        source: Box::new(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn map_process_error_to_native(error: Error) -> NativeError {
+    match error {
+        Error::Io(error) => NativeError::Io(error),
+        Error::MemoryRead {
+            address,
+            size,
+            source,
+        } => NativeError::MemoryRead {
+            address,
+            size,
+            source: Box::new(source),
+        },
+        error => NativeError::Io(std::io::Error::other(error)),
+    }
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -38,16 +61,18 @@ struct RDebugReaderAdapter<'a, P>(&'a super::r_debug::RDebugReader<P>);
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl<P: crate::ProcessMemory> LinkMapReader for RDebugReaderAdapter<'_, P> {
-    fn is_consistent(&self) -> bool {
-        self.0.is_consistent()
+    fn is_consistent(&self) -> chronon_native_engine::error::Result<bool> {
+        self.0.is_consistent().map_err(map_process_error_to_native)
     }
 
-    fn read_link_map_next(&self, addr: u64) -> Option<u64> {
-        self.0.read_link_map_next(addr).ok()
+    fn read_link_map_next(&self, addr: u64) -> chronon_native_engine::error::Result<u64> {
+        self.0
+            .read_link_map_next(addr)
+            .map_err(map_process_error_to_native)
     }
 
-    fn link_map_tail(&self) -> Option<u64> {
-        self.0.link_map_tail().ok()
+    fn link_map_tail(&self) -> chronon_native_engine::error::Result<u64> {
+        self.0.link_map_tail().map_err(map_process_error_to_native)
     }
 }
 
@@ -86,7 +111,7 @@ impl NativeUnwinder {
             core_module_loader: None,
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
-            core: NativeUnwinderCore::new(pid, config),
+            core: NativeUnwinderCore::new(pid, config).map_err(map_native_error)?,
             stop_refresh_after_exit: false,
         })
     }
@@ -99,7 +124,7 @@ impl NativeUnwinder {
     pub fn new(pid: i32, task: mach_port_t, config: NativeConfig) -> Result<Self> {
         Ok(Self {
             module_manager: DyldModuleManager::new(task, pid),
-            core: NativeUnwinderCore::new(pid, config),
+            core: NativeUnwinderCore::new(pid, config).map_err(map_native_error)?,
             stop_refresh_after_exit: false,
         })
     }
@@ -110,10 +135,10 @@ impl NativeUnwinder {
     /// # Errors
     /// Returns an error if core module loading fails.
     pub fn for_core_file(shared_libs: &[SharedLibrary], config: NativeConfig) -> Result<Self> {
-        let core_loader = CoreModuleLoader::from_shared_libs(shared_libs)
-            .map_err(|e| Error::RuntimeError(e.to_string()))?;
+        let core_loader =
+            CoreModuleLoader::from_shared_libs(shared_libs).map_err(map_native_error)?;
 
-        let mut core = NativeUnwinderCore::new(-1, config);
+        let mut core = NativeUnwinderCore::new(-1, config).map_err(map_native_error)?;
         let sym_modules: Vec<SymModule> =
             core_loader.modules().iter().map(SymModule::from).collect();
         core.set_symbol_modules(sym_modules);
@@ -134,12 +159,13 @@ impl NativeUnwinder {
         self.core.stats()
     }
 
-    pub fn set_config(&mut self, config: NativeConfig) {
+    pub fn set_config(&mut self, config: NativeConfig) -> Result<()> {
         let enable_symbolization = !self.core.config().symbolize && config.symbolize;
-        self.core.set_config(config);
+        self.core.set_config(config).map_err(map_native_error)?;
         if enable_symbolization {
             self.sync_symbol_modules();
         }
+        Ok(())
     }
 
     fn sync_symbol_modules(&mut self) {
@@ -208,20 +234,7 @@ impl NativeUnwinder {
     /// # Errors
     /// Returns an error if module refresh fails.
     pub fn refresh_modules(&mut self) -> Result<()> {
-        let refreshed = self.module_manager.refresh().map_err(|e| match e {
-            NativeError::Io(err) => Error::Io(err),
-            NativeError::RuntimeError(msg) => Error::RuntimeError(msg),
-            NativeError::InvalidData(msg) => Error::InvalidData(msg),
-            NativeError::MemoryRead {
-                address,
-                size,
-                source,
-            } => Error::MemoryRead {
-                address,
-                size,
-                source,
-            },
-        })?;
+        let refreshed = self.module_manager.refresh().map_err(map_native_error)?;
 
         #[cfg(target_os = "linux")]
         {
@@ -234,6 +247,8 @@ impl NativeUnwinder {
                 self.core.remove_framehop_modules_for_paths(&stale_paths);
                 self.rebuild_python_ranges();
             }
+            self.core
+                .invalidate_symbol_paths(stale_paths.iter().map(PathBuf::as_path));
         }
 
         #[cfg(target_os = "macos")]
@@ -267,7 +282,7 @@ impl NativeUnwinder {
                 return self
                     .core
                     .unwind_live_raw(captured, |addr| loader.is_python_address(addr))
-                    .map_err(Error::RuntimeError);
+                    .map_err(map_native_error);
             }
 
             self.lazy_metadata_paths.clear();
@@ -287,7 +302,7 @@ impl NativeUnwinder {
                     },
                     |addr| python_ranges.iter().any(|range| range.contains(&addr)),
                 )
-                .map_err(Error::RuntimeError);
+                .map_err(map_native_error);
             let paths = std::mem::take(&mut self.lazy_metadata_paths);
             self.sync_symbol_modules_for_paths(&paths);
             self.lazy_metadata_paths = paths;
@@ -298,7 +313,7 @@ impl NativeUnwinder {
         {
             self.core
                 .unwind_live_raw(captured, |addr| self.module_manager.is_python_address(addr))
-                .map_err(Error::RuntimeError)
+                .map_err(map_native_error)
         }
     }
 
@@ -322,13 +337,13 @@ impl NativeUnwinder {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn unwind_with_memory_reader<F>(
+    pub fn unwind_with_memory_reader<F, E>(
         &mut self,
         regs: &CapturedRegs,
         mut read_memory: F,
     ) -> Result<NativeStack>
     where
-        F: FnMut(u64) -> std::result::Result<u64, ()>,
+        F: FnMut(u64) -> std::result::Result<u64, E>,
     {
         if let Some(ref loader) = self.core_module_loader {
             return self
@@ -336,7 +351,7 @@ impl NativeUnwinder {
                 .unwind_with_memory_reader(regs, &mut read_memory, |addr| {
                     loader.is_python_address(addr)
                 })
-                .map_err(Error::RuntimeError);
+                .map_err(map_native_error);
         }
 
         self.lazy_metadata_paths.clear();
@@ -357,7 +372,7 @@ impl NativeUnwinder {
                 },
                 |addr| python_ranges.iter().any(|range| range.contains(&addr)),
             )
-            .map_err(Error::RuntimeError);
+            .map_err(map_native_error);
         let paths = std::mem::take(&mut self.lazy_metadata_paths);
         self.sync_symbol_modules_for_paths(&paths);
         self.lazy_metadata_paths = paths;
@@ -385,81 +400,46 @@ impl NativeUnwinder {
     pub fn check_and_refresh_modules<P: crate::ProcessMemory>(
         &mut self,
         r_debug_reader: Option<&super::r_debug::RDebugReader<P>>,
-    ) -> bool {
+    ) -> Result<bool> {
         if self.stop_refresh_after_exit {
-            return false;
+            return Ok(false);
         }
 
-        if let Some(reader) = r_debug_reader {
-            let adapter = RDebugReaderAdapter(reader);
-            if self.module_manager.check_for_changes(Some(&adapter)) {
-                let generation_before = self.module_manager.generation();
-                match self.refresh_modules() {
-                    Ok(()) => {
-                        let generation_after = self.module_manager.generation();
-                        let modules_changed = generation_after != generation_before;
-                        self.module_manager.update_link_map_tail(Some(&adapter));
-                        tracing::debug!(
-                            target: "chronon::unwinder::native",
-                            generation_before,
-                            generation_after,
-                            modules_changed,
-                            num_modules = self.module_manager.modules().len(),
-                            "Library change detected via r_debug polling"
-                        );
-                        true
-                    }
-                    Err(err) => {
-                        if err.is_process_gone() || err.os_error_code() == Some(libc::ENOENT) {
-                            self.stop_refresh_after_exit = true;
-                            tracing::debug!(
-                                target: "chronon::unwinder::native",
-                                "Skipping native module refresh after target exit: {err}"
-                            );
-                        } else {
-                            tracing::warn!(
-                                target: "chronon::unwinder::native",
-                                "Failed to refresh native modules after change detection: {err}"
-                            );
-                        }
-                        false
-                    }
-                }
-            } else {
-                false
-            }
-        } else {
-            false
+        let Some(reader) = r_debug_reader else {
+            return Ok(false);
+        };
+        let adapter = RDebugReaderAdapter(reader);
+        if !self.module_manager.check_for_changes(Some(&adapter)) {
+            return Ok(false);
         }
+
+        let generation_before = self.module_manager.generation();
+        self.refresh_modules()?;
+        let generation_after = self.module_manager.generation();
+        let modules_changed = generation_after != generation_before;
+        self.module_manager.update_link_map_tail(Some(&adapter));
+        tracing::debug!(
+            target: "chronon::unwinder::native",
+            generation_before,
+            generation_after,
+            modules_changed,
+            num_modules = self.module_manager.modules().len(),
+            "Library change detected via r_debug polling"
+        );
+        Ok(true)
     }
 
     #[cfg(target_os = "macos")]
-    pub fn check_and_refresh_modules(&mut self) -> bool {
+    pub fn check_and_refresh_modules(&mut self) -> Result<bool> {
         if self.stop_refresh_after_exit {
-            return false;
+            return Ok(false);
         }
 
         if self.module_manager.check_for_changes() {
-            match self.refresh_modules() {
-                Ok(()) => true,
-                Err(err) => {
-                    if err.is_process_gone() || err.os_error_code() == Some(libc::ENOENT) {
-                        self.stop_refresh_after_exit = true;
-                        tracing::debug!(
-                            target: "chronon::unwinder::native",
-                            "Skipping native module refresh after target exit: {err}"
-                        );
-                    } else {
-                        tracing::warn!(
-                            target: "chronon::unwinder::native",
-                            "Failed to refresh native modules after change detection: {err}"
-                        );
-                    }
-                    false
-                }
-            }
+            self.refresh_modules()?;
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 }
@@ -471,12 +451,8 @@ mod tests {
     #[test]
     fn test_native_config_default() {
         let config = NativeConfig::default();
-        assert_eq!(
-            config.stack_size,
-            chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE as u32
-        );
         assert!(config.symbolize);
         assert!(config.inline_frames);
-        assert_eq!(config.max_frames, 1024);
+        assert_eq!(config.max_frames.get(), 1024);
     }
 }

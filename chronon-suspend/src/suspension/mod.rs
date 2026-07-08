@@ -8,9 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
-pub type ThreadId = i32;
+/// Linux suspension uses the kernel's native thread identifier.
+pub type ThreadId = chronon_process::NativeThreadId;
 
 #[cfg(target_os = "macos")]
+/// macOS suspension uses a Mach thread port name, not Darwin's native thread ID.
 pub type ThreadId = u32;
 
 #[cfg(target_os = "macos")]
@@ -49,6 +51,71 @@ pub struct ThreadStopped {
     tid: ThreadId,
     generation: u64,
     reason: StopReason,
+}
+
+/// A stopped thread that is resumed automatically when the guard is dropped.
+///
+/// Call [`StoppedThread::resume`] when resume failures must be handled by the
+/// caller. Dropping the guard performs a best-effort resume and logs failures.
+#[must_use = "dropping the guard immediately resumes the thread"]
+pub struct StoppedThread<'controller> {
+    controller: &'controller mut crate::ProcessController,
+    token: Option<ThreadStopped>,
+    resume_signal: Option<nix::sys::signal::Signal>,
+}
+
+impl crate::ProcessController {
+    /// Stop a thread and return a guard that resumes it on drop.
+    ///
+    /// # Errors
+    /// Returns an error if the thread cannot be stopped.
+    pub fn stop_thread_scoped(&mut self, tid: ThreadId) -> crate::Result<StoppedThread<'_>> {
+        let token = self.stop_thread(tid)?;
+        Ok(StoppedThread {
+            controller: self,
+            token: Some(token),
+            resume_signal: None,
+        })
+    }
+}
+
+impl StoppedThread<'_> {
+    /// Return the stop token needed to capture the thread's state.
+    pub fn token(&self) -> crate::Result<ThreadStopped> {
+        self.token.ok_or(crate::Error::ThreadGuardConsumed)
+    }
+
+    /// Resume the thread, returning evidence that it is running again.
+    ///
+    /// # Errors
+    /// Returns an error if the controller cannot resume the thread. The guard
+    /// remains armed and makes a best-effort retry before returning the error.
+    pub fn resume(
+        mut self,
+        signal: Option<nix::sys::signal::Signal>,
+    ) -> crate::Result<ThreadResumed> {
+        let token = self.token.ok_or(crate::Error::ThreadGuardConsumed)?;
+        self.resume_signal = signal;
+        let resumed = self.controller.continue_thread(token, signal)?;
+        self.token = None;
+        Ok(resumed)
+    }
+}
+
+impl Drop for StoppedThread<'_> {
+    fn drop(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        if let Err(error) = self.controller.continue_thread(token, self.resume_signal) {
+            tracing::warn!(
+                target: "chronon::suspend::thread",
+                tid = %token.tid(),
+                error = %error,
+                "failed to resume thread while dropping stop guard"
+            );
+        }
+    }
 }
 
 impl ThreadStopped {
@@ -194,25 +261,33 @@ impl EventQueue {
             thread_id,
             kind,
         };
-        if let Ok(mut events) = self.events.lock() {
-            events.push(event);
-        }
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event);
     }
 
     #[must_use]
     pub fn events(&self) -> Vec<ControllerEvent> {
-        self.events.lock().map(|e| e.clone()).unwrap_or_default()
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn clear(&self) {
-        if let Ok(mut events) = self.events.lock() {
-            events.clear();
-        }
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.events.lock().map(|e| e.len()).unwrap_or(0)
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     #[must_use]
@@ -229,9 +304,9 @@ impl EventQueue {
     }
 }
 
-/// Drain controller events and, if all tracked threads are gone, run
-/// two-tier exit confirmation (authoritative watcher then `process_exists`
-/// fallback).
+/// Drain controller events and run two-tier exit confirmation (authoritative
+/// watcher then process-liveness fallback) when all tracked threads are gone or
+/// draining fails.
 ///
 /// Returns `true` when the process is confirmed exited and the caller
 /// should stop sampling.
@@ -240,8 +315,8 @@ pub fn drain_and_confirm_exit(
     exit_watcher: &mut Option<chronon_process::state::ProcessExitWatcher>,
     pid: i32,
 ) -> bool {
-    let tracked_threads_gone = match controller.drain_events() {
-        Ok(_) => controller.liveness_hint() == ControllerLivenessHint::TrackedThreadsGone,
+    let drain_succeeded = match controller.drain_events() {
+        Ok(_) => true,
         Err(error) => {
             tracing::trace!(
                 target: "chronon::suspend::drain",
@@ -253,16 +328,35 @@ pub fn drain_and_confirm_exit(
         }
     };
 
-    if !tracked_threads_gone {
+    if !needs_exit_confirmation(drain_succeeded, controller.liveness_hint()) {
         return false;
     }
 
-    let confirmation_source = chronon_process::state::confirm_exit_immediate(exit_watcher, pid);
+    let confirmation_source = match chronon_process::state::confirm_exit_immediate(
+        exit_watcher,
+        chronon_process::Pid::from_raw(pid),
+    ) {
+        Ok(confirmation) => confirmation,
+        Err(error) => {
+            tracing::debug!(pid, error = %error, "process exit watcher failed");
+            *exit_watcher = None;
+            match chronon_process::state::process_liveness(chronon_process::Pid::from_raw(pid)) {
+                Ok(chronon_process::state::ProcessLiveness::Gone) => {
+                    Some("immediate process liveness fallback")
+                }
+                Ok(chronon_process::state::ProcessLiveness::Alive) => None,
+                Err(error) => {
+                    tracing::debug!(pid, error = %error, "process liveness check failed");
+                    None
+                }
+            }
+        }
+    };
     if let Some(source) = confirmation_source {
         tracing::debug!(
             target: "chronon::session",
             pid,
-            "controller exhausted tracked threads and exit was confirmed via {}",
+            "controller state required exit confirmation and exit was confirmed via {}",
             source
         );
         true
@@ -270,10 +364,14 @@ pub fn drain_and_confirm_exit(
         tracing::trace!(
             target: "chronon::suspend::drain",
             pid,
-            "controller exhausted tracked threads but process still appears alive; continuing"
+            "controller state required exit confirmation but process still appears alive; continuing"
         );
         false
     }
+}
+
+fn needs_exit_confirmation(drain_succeeded: bool, liveness_hint: ControllerLivenessHint) -> bool {
+    !drain_succeeded || liveness_hint == ControllerLivenessHint::TrackedThreadsGone
 }
 
 impl Default for EventQueue {
@@ -289,5 +387,26 @@ impl std::fmt::Debug for EventQueue {
             .field("event_count", &events.len())
             .field("events", &events)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_failure_requires_exit_confirmation_without_exhausting_threads() {
+        assert!(needs_exit_confirmation(
+            false,
+            ControllerLivenessHint::AliveOrUnknown
+        ));
+        assert!(!needs_exit_confirmation(
+            true,
+            ControllerLivenessHint::AliveOrUnknown
+        ));
+        assert!(needs_exit_confirmation(
+            true,
+            ControllerLivenessHint::TrackedThreadsGone
+        ));
     }
 }

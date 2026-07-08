@@ -7,7 +7,7 @@
 //!   `CHRONON_TEST_PYTHON=/path/to/python3.15` cargo test --test integration
 //!
 //! The `CHRONON_TEST_PYTHON` environment variable is required and must point
-//! to a Python 3.15+ interpreter with remote debugging support.
+//! to a Python 3.15 interpreter with remote debugging support.
 
 /// Assert that a list of function names contains all expected functions
 macro_rules! assert_has_funcs {
@@ -46,5 +46,5 @@ mod sampling;
 mod stack_unwinding;
 mod thread_status;
 
-#[cfg(any(target_os = "linux", feature = "native"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native;

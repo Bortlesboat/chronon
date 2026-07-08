@@ -13,6 +13,7 @@ categories = ["development-tools::profiling"]
 workspace = true
 
 [dependencies]
+thiserror.workspace = true
 chronon-process = { path = "../chronon-process" }
 libc = "0.2"
 nix = { version = "0.29", features = ["process", "ptrace", "event"] }

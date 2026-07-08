@@ -37,6 +37,10 @@ use core_file::generate_core_file;
 
 const STRESS_RESILIENT_STARTUP_ARGS: &[&str] = &["--startup-timeout", "10s"];
 
+fn preview(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
 /// Read a file and parse it as JSON.
 fn read_json_file(path: &str) -> serde_json::Value {
     let content = std::fs::read_to_string(path)
@@ -45,7 +49,7 @@ fn read_json_file(path: &str) -> serde_json::Value {
         panic!(
             "Failed to parse JSON: {}\nContent preview: {}",
             e,
-            &content[..content.len().min(500)]
+            preview(&content, 500)
         )
     })
 }
@@ -100,7 +104,7 @@ fn assert_output_contains_any(output: &Output, patterns: &[&str], context: &str)
         "{}: expected one of {:?} in output.\nGot: {}",
         context,
         patterns,
-        &combined[..combined.len().min(500)]
+        preview(&combined, 500)
     );
 }
 
@@ -112,7 +116,7 @@ fn assert_stderr_contains(output: &Output, pattern: &str, context: &str) {
     assert!(
         stderr_lower.contains(&pattern_lower),
         "{context}: expected '{pattern}' in stderr.\nGot stderr: {}",
-        &stderr[..stderr.len().min(800)]
+        preview(&stderr, 800)
     );
 }
 
@@ -122,7 +126,7 @@ fn assert_stderr_not_contains(output: &Output, pattern: &str, context: &str) {
     assert!(
         !stderr.contains(pattern),
         "{context}: did not expect '{pattern}' in stderr.\nGot stderr: {}",
-        &stderr[..stderr.len().min(800)]
+        preview(&stderr, 800)
     );
 }
 
@@ -132,7 +136,7 @@ fn assert_stderr_not_contains_any(output: &Output, patterns: &[&str], context: &
         assert!(
             !stderr.contains(pattern),
             "{context}: did not expect '{pattern}' in stderr.\nGot stderr: {}",
-            &stderr[..stderr.len().min(800)]
+            preview(&stderr, 800)
         );
     }
 }
@@ -142,7 +146,7 @@ fn assert_svg_output(path: &str) {
     assert!(
         content.contains("<svg"),
         "Output should be SVG flamegraph, got: {}",
-        &content[..content.len().min(200)]
+        preview(&content, 200)
     );
 }
 
@@ -151,7 +155,7 @@ fn assert_svg_has_python_frames(path: &str) {
     assert!(
         content.contains("&lt;module&gt;"),
         "Expected Python frames in SVG output. Preview: {}",
-        &content[..content.len().min(500)]
+        preview(&content, 500)
     );
 }
 
@@ -163,7 +167,7 @@ fn assert_file_contains(path: impl AsRef<std::path::Path>, expected: &str, conte
         content.contains(expected),
         "{context}: expected '{expected}' in '{}'. Preview: {}",
         path.display(),
-        &content[..content.len().min(500)]
+        preview(&content, 500)
     );
 }
 
@@ -187,7 +191,7 @@ const PROFILED_FUNC_NAME: &str = "profiled_sleep";
 const MIN_EXPECTED_PROFILE_ELAPSED: std::time::Duration = std::time::Duration::from_millis(1500);
 
 fn binary_sample_preview(reader: &ProfileReader, limit: usize) -> String {
-    let mut cursor = reader.samples();
+    let mut cursor = reader.samples().expect("open sample stream");
     let mut preview = String::new();
     let mut preview_count = 0;
 
@@ -205,7 +209,8 @@ fn binary_sample_preview(reader: &ProfileReader, limit: usize) -> String {
                 let _ = write!(
                     preview,
                     "tid={} ts={} [",
-                    sample.thread_id, sample.timestamp_us
+                    sample.thread_id.as_u64(),
+                    sample.timestamp_us
                 );
 
                 let mut wrote_frame = false;
@@ -267,7 +272,7 @@ fn binary_profile_summary(
     let reader = ProfileReader::open(path)
         .unwrap_or_else(|e| panic!("Failed to open binary profile '{}': {e}", path.display()));
     let total_samples = reader.sample_count();
-    let mut cursor = reader.samples();
+    let mut cursor = reader.samples().expect("open sample stream");
     let mut matching_samples = 0;
 
     while let Some(sample) = cursor.next() {
@@ -313,15 +318,18 @@ fn binary_sample_counts_by_thread_for_function(
     let path = path.as_ref();
     let reader = ProfileReader::open(path)
         .unwrap_or_else(|e| panic!("Failed to open binary profile '{}': {e}", path.display()));
-    let sample_interval_us = reader.sample_interval();
+    let sample_interval_us = reader
+        .sample_interval()
+        .map(std::num::NonZeroU64::get)
+        .expect("binary profile should contain a sample interval");
     let total_samples = reader.sample_count();
     let mut counts = HashMap::new();
-    let mut cursor = reader.samples();
+    let mut cursor = reader.samples().expect("open sample stream");
 
     while let Some(sample) = cursor.next() {
         let sample = sample.expect("Failed to decode binary sample");
         if binary_sample_has_function(&reader, &sample, expected_func) {
-            *counts.entry(sample.thread_id).or_insert(0) += 1;
+            *counts.entry(sample.thread_id.as_u64()).or_insert(0) += 1;
         }
     }
 
@@ -390,6 +398,27 @@ fn build_native_program(source_name: &str, source: &str) -> (PathBuf, TempDir) {
     (bin, temp_dir)
 }
 
+fn build_forking_wrapper(child_count: usize) -> (PathBuf, TempDir) {
+    build_native_program(
+        "forking_wrapper.c",
+        &format!(
+            "#include <sys/wait.h>\n#include <unistd.h>\n\
+             int main(int argc, char **argv) {{\n\
+                 if (argc != 3) return 2;\n\
+                 for (int i = 0; i < {child_count}; i++) {{\n\
+                     if (fork() == 0) {{\n\
+                         char *args[] = {{argv[1], argv[2], 0}};\n\
+                         execv(argv[1], args);\n\
+                         _exit(127);\n\
+                     }}\n\
+                 }}\n\
+                 while (wait(0) > 0) {{}}\n\
+                 return 0;\n\
+             }}\n"
+        ),
+    )
+}
+
 /// Compile a minimal C program that sleeps forever.
 /// Returns the child process and a guard that keeps the temp dir alive.
 /// Uses a compiled-from-source binary to avoid macOS SIP restrictions on
@@ -439,6 +468,32 @@ mod run_output_formats {
             "Binary output should contain actual profiling data, got only {} bytes",
             bytes.len()
         );
+        let reader = ProfileReader::open(&output_path).expect("Failed to open binary output");
+        assert_eq!(reader.compression_type(), "zstd");
+    }
+
+    #[test]
+    fn test_run_binary_compression_can_be_disabled() {
+        let (fixture, _stream) = setup_python_with_socket(10);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon(&[
+            "run",
+            "-p",
+            &fixture.pid().to_string(),
+            "-f",
+            "binary",
+            "-o",
+            &output_path,
+            "-d",
+            "1",
+            "--binary-compression=false",
+        ]);
+
+        assert_chronon_success(&output, "Uncompressed binary profiling");
+        let reader = ProfileReader::open(&output_path).expect("Failed to open binary output");
+        assert_eq!(reader.compression_type(), "none");
     }
 
     #[test]
@@ -620,12 +675,12 @@ target()
         assert!(
             content.contains("target"),
             "Output should contain the Python frame name.\nContent preview: {}",
-            &content[..content.len().min(500)]
+            preview(&content, 500)
         );
         assert!(
             content.contains("opcode:"),
             "Output should contain synthetic opcode frames.\nContent preview: {}",
-            &content[..content.len().min(500)]
+            preview(&content, 500)
         );
     }
 
@@ -684,9 +739,14 @@ mod replay_command {
     use super::*;
 
     fn write_binary_spool(path: &Path, pid: i32, func_name: &str) {
-        let output = path.to_string_lossy();
-        let mut collector = BinaryCollector::new(&output, (3, 14, 0), 1_000_000, 1_000, false)
-            .expect("Failed to create binary collector");
+        let mut collector = BinaryCollector::new(
+            path,
+            (3, 14, 0),
+            1_000_000,
+            std::num::NonZeroU64::new(1_000),
+            false,
+        )
+        .expect("Failed to create binary collector");
         let frames = FrameList::owned(vec![FrameInfo::new(
             "merge_test.py",
             LocationInfo {
@@ -703,7 +763,7 @@ mod replay_command {
             .collect(pid, 1, 1_001_000, &frames, ThreadStatus::ON_CPU)
             .expect("Failed to write sample");
         Box::new(collector)
-            .finish(&output)
+            .finish(path.to_str().expect("UTF-8 test path"))
             .expect("Failed to finish binary spool");
     }
 
@@ -799,12 +859,12 @@ target()
         assert!(
             content.contains("target"),
             "Replay output should contain the Python frame name.\nContent preview: {}",
-            &content[..content.len().min(500)]
+            preview(&content, 500)
         );
         assert!(
             content.contains("opcode:"),
             "Replay output should contain synthetic opcode frames.\nContent preview: {}",
-            &content[..content.len().min(500)]
+            preview(&content, 500)
         );
     }
 
@@ -844,11 +904,8 @@ target()
 mod run_error_cases {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     const PYTHON_EXIT_7_AFTER_DELAY: &str = "import time, sys; time.sleep(0.15); sys.exit(7)";
     const PYTHON_EXIT_42_AFTER_DELAY: &str = "import time, sys; time.sleep(0.15); sys.exit(42)";
-    #[cfg(all(feature = "native", target_os = "linux"))]
-    const SHELL_EXIT_7_AFTER_DELAY: &str = "sleep 0.15; exit 7";
 
     #[test]
     fn test_run_invalid_pid() {
@@ -866,7 +923,7 @@ mod run_error_cases {
     }
 
     #[test]
-    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_run_non_python_pid_with_native_requires_python_process() {
         let (child, _temp_dir) = spawn_native_sleeper();
         let pid = child.id();
@@ -920,7 +977,6 @@ mod run_error_cases {
     }
 
     #[test]
-    #[cfg(feature = "native")]
     fn test_run_native_blocking_warning() {
         let (fixture, _stream) = setup_python_with_socket(10);
         let tmp = NamedTempFile::new().expect("Failed to create temp file");
@@ -1016,7 +1072,6 @@ mod run_error_cases {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn test_run_spawn_blocking_propagates_child_exit_code() {
         let python = common::python_path();
         assert_run_spawn_exit_code(
@@ -1028,7 +1083,6 @@ mod run_error_cases {
     }
 
     #[test]
-    #[cfg(all(feature = "native", target_os = "linux"))]
     fn test_run_spawn_native_propagates_child_exit_code() {
         let python = common::python_path();
         assert_run_spawn_exit_code(
@@ -1040,7 +1094,6 @@ mod run_error_cases {
     }
 
     #[test]
-    #[cfg(all(feature = "native", target_os = "linux"))]
     fn test_run_spawn_blocking_native_propagates_child_exit_code() {
         let python = common::python_path();
         assert_run_spawn_exit_code(
@@ -1052,11 +1105,14 @@ mod run_error_cases {
     }
 
     #[test]
-    #[cfg(all(feature = "native", target_os = "linux"))]
     fn test_run_spawn_native_only_propagates_child_exit_code() {
+        let (program, _temp_dir) = build_native_program(
+            "exit_7.c",
+            "#include <unistd.h>\nint main(void) { usleep(150000); return 7; }\n",
+        );
         assert_run_spawn_exit_code(
             &["--native-only"],
-            &["sh", "-c", SHELL_EXIT_7_AFTER_DELAY],
+            &[program.to_str().unwrap()],
             7,
             "chronon run --native-only should propagate the child exit code",
         );
@@ -1102,6 +1158,7 @@ mod dump_command {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn combined_output(output: &Output) -> String {
         format!(
             "{}{}",
@@ -1110,6 +1167,7 @@ mod dump_command {
         )
     }
 
+    #[cfg(target_os = "linux")]
     fn assert_dump_header_reports_test_script_cmdline(output: &Output, context: &str) {
         let combined = combined_output(output);
         let preview: String = combined.chars().take(2000).collect();
@@ -1165,7 +1223,7 @@ outer_function()
             assert!(
                 combined.contains(func),
                 "Dump output should contain '{func}' in the call stack.\nGot: {}",
-                &combined[..combined.len().min(1000)]
+                preview(&combined, 1000)
             );
         }
     }
@@ -1422,27 +1480,27 @@ worker(21, 21)
         assert!(
             combined.contains("Arguments:"),
             "Dump --locals output should contain Arguments section.\nGot: {}",
-            &combined[..combined.len().min(1200)]
+            preview(&combined, 1200)
         );
         assert!(
             combined.contains("Locals:"),
             "Dump --locals output should contain Locals section.\nGot: {}",
-            &combined[..combined.len().min(1200)]
+            preview(&combined, 1200)
         );
         assert!(
             combined.contains("arg1"),
             "Dump --locals output should include argument names.\nGot: {}",
-            &combined[..combined.len().min(1200)]
+            preview(&combined, 1200)
         );
         assert!(
             combined.contains("local_value"),
             "Dump --locals output should include local variable names.\nGot: {}",
-            &combined[..combined.len().min(1200)]
+            preview(&combined, 1200)
         );
         assert!(
             combined.contains("Globals:") && combined.contains("module_marker"),
             "Dump --locals output should include module globals.\nGot: {}",
-            &combined[..combined.len().min(1200)]
+            preview(&combined, 1200)
         );
     }
 
@@ -1490,7 +1548,7 @@ t2.join()
         assert!(
             combined.contains("worker"),
             "Dump should show 'worker' function in thread stacks.\nGot: {}",
-            &combined[..combined.len().min(1000)]
+            preview(&combined, 1000)
         );
         #[cfg(target_os = "linux")]
         {
@@ -1500,7 +1558,7 @@ t2.join()
                 first_thread_id,
                 fixture.pid() as u64,
                 "Dump should show the primary thread first when threads have equal activity.\nGot: {}",
-                &combined[..combined.len().min(1000)]
+                preview(&combined, 1000)
             );
         }
     }
@@ -1521,7 +1579,7 @@ t2.join()
     }
 
     #[test]
-    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_dump_non_python_pid_falls_back_to_native_only() {
         let (child, _temp_dir) = spawn_native_sleeper();
         let pid = child.id();
@@ -1849,6 +1907,10 @@ mod benchmark_command {
         assert!(
             combined.contains("python unwind"),
             "benchmark stats should include the python unwind phase.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains("sample errors:"),
+            "failed-sample stats should preserve the sample-errors label.\nGot: {combined}"
         );
     }
 
@@ -2568,18 +2630,19 @@ mod run_spawn_process {
     }
 
     fn assert_spawn_trampoline_exec_chain_with_options(extra_args: &[&str], context: &str) {
-        let Some(shell) = require_executable("sh", context) else {
-            return;
-        };
-        let Some(env_bin) = require_executable("env", context) else {
-            return;
-        };
-
         let python = common::python_path();
         let (listener, port) = create_server_socket_ephemeral();
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let step1_path = temp_dir.path().join("step1.sh");
-        let step2_path = temp_dir.path().join("step2.sh");
+        let (step1_path, temp_dir) = build_native_program(
+            "exec_forwarder.c",
+            "#include <unistd.h>\n\
+             int main(int argc, char **argv) {\n\
+                 if (argc < 2) return 2;\n\
+                 execv(argv[1], &argv[1]);\n\
+                 return 127;\n\
+             }\n",
+        );
+        let step2_path = temp_dir.path().join("exec_forwarder_2");
+        std::fs::copy(&step1_path, &step2_path).expect("Failed to copy exec forwarder");
         let script_path = temp_dir.path().join("test_script.py");
         let sleep_secs = if is_binary_run_args(extra_args) {
             BINARY_CONTROL_TARGET_SLEEP_SECS
@@ -2592,32 +2655,16 @@ mod run_spawn_process {
         )
         .expect("Failed to write trampoline python script");
 
-        let step1 = format!(
-            "#!/bin/sh\n\
-             exec \"{}\" \"{}\" \"$@\"\n",
-            shell.display(),
-            step2_path.display()
-        );
-        write_script(&step1_path, &step1);
-
-        let step2 = format!(
-            "#!/bin/sh\n\
-             PYTHON_BIN=\"$1\"\n\
-             exec \"{}\" \"$PYTHON_BIN\" \"{}\"\n",
-            env_bin.display(),
-            script_path.display(),
-        );
-        write_script(&step2_path, &step2);
-
         run_spawn_test(
             extra_args,
             context,
             &temp_dir,
             &listener,
             &[
-                shell.to_str().unwrap(),
                 step1_path.to_str().unwrap(),
+                step2_path.to_str().unwrap(),
                 &python,
+                script_path.to_str().unwrap(),
             ],
             "Trampoline Python process did not connect",
             "Trampoline Python process did not send ready",
@@ -2625,24 +2672,12 @@ mod run_spawn_process {
     }
 
     fn assert_spawn_forking_shell_wrapper(context: &str) {
-        let Some(shell) = require_executable("sh", context) else {
-            return;
-        };
-
         let python = common::python_path();
         let (listener, port) = create_server_socket_ephemeral();
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let wrapper_path = temp_dir.path().join("wrapper.sh");
+        let (wrapper_path, temp_dir) = build_forking_wrapper(1);
         let script_path = temp_dir.path().join("test_script.py");
         std::fs::write(&script_path, socket_ready_profiled_sleep_script(port, 30))
             .expect("Failed to write wrapped Python script");
-
-        // `& wait` forces a real fork even on dash, which would otherwise
-        // exec-optimize the last command in the script and short-circuit the
-        // fork-following code path under test.
-        let wrapper =
-            "#!/bin/sh\nPYTHON_BIN=\"$1\"\nSCRIPT_PATH=\"$2\"\n\"$PYTHON_BIN\" \"$SCRIPT_PATH\" &\nwait\n";
-        write_script(&wrapper_path, wrapper);
 
         run_spawn_test(
             &[],
@@ -2650,7 +2685,6 @@ mod run_spawn_process {
             &temp_dir,
             &listener,
             &[
-                shell.to_str().unwrap(),
                 wrapper_path.to_str().unwrap(),
                 &python,
                 script_path.to_str().unwrap(),
@@ -2677,13 +2711,10 @@ mod run_spawn_process {
         }
     }
 
-    fn multi_forking_shell_wrapper(context: &str) -> Option<MultiForkingShellWrapper> {
-        let shell = require_executable("sh", context)?;
-
+    fn multi_forking_shell_wrapper(_context: &str) -> Option<MultiForkingShellWrapper> {
         let python = common::python_path();
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let (wrapper_path, temp_dir) = build_forking_wrapper(3);
         let output_path = temp_dir.path().join("profile.svg");
-        let wrapper_path = temp_dir.path().join("wrapper.sh");
         let script_path = temp_dir.path().join("child.py");
 
         std::fs::write(
@@ -2699,12 +2730,8 @@ profiled_sleep()
         )
         .expect("Failed to write child script");
 
-        let wrapper = "#!/bin/sh\nPYTHON_BIN=\"$1\"\nSCRIPT_PATH=\"$2\"\n\"$PYTHON_BIN\" \"$SCRIPT_PATH\" &\n\"$PYTHON_BIN\" \"$SCRIPT_PATH\" &\n\"$PYTHON_BIN\" \"$SCRIPT_PATH\" &\nwait\n";
-        write_script(&wrapper_path, wrapper);
-
         Some(MultiForkingShellWrapper {
             command: vec![
-                shell.to_string_lossy().into_owned(),
                 wrapper_path.to_string_lossy().into_owned(),
                 python,
                 script_path.to_string_lossy().into_owned(),
@@ -2872,8 +2899,10 @@ profiled_sleep()
             );
         }
 
-        let subprocess_output =
-            chronon::children::subprocess_output_path(&output_path_str, wrapper_pid);
+        let subprocess_output = chronon::children::subprocess_output_path(
+            &output_path_str,
+            chronon_process::Pid::from_raw(wrapper_pid),
+        );
         assert_svg_output(&subprocess_output);
         assert_svg_has_python_frames(&subprocess_output);
         super::assert_file_contains(
@@ -3027,8 +3056,10 @@ profiled_sleep()
             "stderr should not warn when an attached subprocess profiler already exited cleanly",
         );
 
-        let subprocess_output =
-            chronon::children::subprocess_output_path(&output_path_str, child_pid);
+        let subprocess_output = chronon::children::subprocess_output_path(
+            &output_path_str,
+            chronon_process::Pid::from_raw(child_pid),
+        );
         assert_svg_output(&subprocess_output);
         super::assert_file_contains(
             &subprocess_output,
@@ -3086,7 +3117,7 @@ profiled_sleep()
     }
 
     #[test]
-    #[cfg(all(feature = "native", unix))]
+    #[cfg(unix)]
     fn test_run_spawn_python_script_native() {
         assert_spawn_python_script_with_options(
             &["-f", "binary", "--native", "--startup-timeout", "10s"],
@@ -3095,7 +3126,7 @@ profiled_sleep()
     }
 
     #[test]
-    #[cfg(all(feature = "native", unix))]
+    #[cfg(unix)]
     fn test_run_spawn_python_script_blocking_native() {
         assert_spawn_python_script_with_options(
             &[
@@ -3131,7 +3162,7 @@ profiled_sleep()
     }
 
     #[test]
-    #[cfg(all(feature = "native", unix))]
+    #[cfg(unix)]
     fn test_run_spawn_trampoline_exec_chain_native() {
         assert_spawn_trampoline_exec_chain_with_options(
             &["-f", "binary", "--native", "--startup-timeout", "10s"],
@@ -3182,12 +3213,11 @@ profiled_sleep()
 
     #[test]
     fn test_run_spawn_fails_if_target_execs_after_init() {
-        // GIVEN
-        let Some(shell) = require_executable("sh", "exec-after-init test") else {
-            return;
-        };
-
-        let shell_escaped = escape_single_quoted_literal(&shell.to_string_lossy());
+        let (sleeper, _temp_dir) = build_native_program(
+            "sleeper.c",
+            "#include <unistd.h>\nint main(void) { for (;;) pause(); }\n",
+        );
+        let sleeper = escape_single_quoted_literal(&sleeper.to_string_lossy());
 
         assert_post_init_exec_failure(
             |port| {
@@ -3195,7 +3225,7 @@ profiled_sleep()
                     "import os,socket; \
                      s=socket.socket(); s.connect(('127.0.0.1',{port})); s.sendall(b'ready\\n'); \
                      s.recv(1); import time; time.sleep(1); \
-                     os.execv('{shell_escaped}', ['sh', '-c', 'sleep 30'])"
+                     os.execv('{sleeper}', ['{sleeper}'])"
                 )
             },
             "Python process did not connect",

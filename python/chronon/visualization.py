@@ -68,7 +68,7 @@ def _get_opcode_mapping() -> OpcodeMapping:
             names[op] = name
 
     # Build deopt mapping for specialized opcodes
-    deopt = {}
+    deopt: OpcodeDeopt = {}
     if hasattr(opcode_module, "_specializations") and hasattr(
         opcode_module, "_specialized_opmap"
     ):
@@ -263,14 +263,14 @@ def render_heatmap_html(
     gil_held_pct = gil_held / total * 100
     gil_released_pct = 100 - gil_held_pct
 
-    # GIL requested (waiting for GIL) - available in 3.15+
+    # GIL requested (waiting for GIL) - available in 3.15
     gil_requested_pct = gil_requested / total * 100
-    # Show GIL Wait bar for Python 3.15+ (when gil_requested offset is available)
+    # Show GIL Wait bar for Python 3.15 (when gil_requested offset is available)
     is_python_315_plus = (
         profile.python_version[1] >= 15 or profile.python_version[0] > 3
     )
 
-    # Exception stats - available in 3.15+
+    # Exception stats - available in 3.15
     exc_pct = has_exception / total * 100
 
     # GC stats - always available
@@ -321,7 +321,7 @@ def render_heatmap_html(
     runtime_stats_html += stat_bar(
         "GIL Free", gil_released_pct, "stat-bar--gil-free", "% of samples without GIL"
     )
-    # GIL Requested (Waiting) - show for Python 3.15+
+    # GIL Requested (Waiting) - show for Python 3.15
     if is_python_315_plus:
         runtime_stats_html += stat_bar(
             "GIL Wait",
@@ -331,7 +331,7 @@ def render_heatmap_html(
         )
     # GC - always show
     runtime_stats_html += stat_bar("GC", gc_pct, "stat-bar--gc", "% of samples in GC")
-    # Exception - always show (available in 3.15+)
+    # Exception - always show (available in 3.15)
     runtime_stats_html += stat_bar(
         "EXC", exc_pct, "stat-bar--exc", "% of samples with exception"
     )

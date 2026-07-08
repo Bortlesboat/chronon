@@ -1,7 +1,6 @@
 //! [`StartupError`] and the diagnostic builders that turn it into a
 //! [`CliDiagnostic`].
 
-use std::fmt;
 use std::time::Duration;
 
 use chronon::error_messages::program_display_name;
@@ -15,43 +14,169 @@ use crate::cli::output::{
 use super::types::{detect_unsupported_python_runtime_from_executable, StartupProbeContext};
 
 /// Error from startup probing.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum StartupError {
-    /// Free-form error message.
-    Message(String),
+    #[error("failed checking child status during startup: {source}")]
+    ChildStatus {
+        #[source]
+        source: std::io::Error,
+    },
     /// A specific startup step failed.
-    Operation { step: &'static str, detail: String },
+    #[error("{step} failed: {source}")]
+    Operation {
+        step: &'static str,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("startup invariant violated: {detail}")]
+    Invariant { detail: &'static str },
     /// The target process exited before profiling could start.
+    #[error("process {0} during startup")]
     ProcessGone(ProcessExit),
     /// A deadline expired while waiting for a startup event.
+    #[error("timed out waiting for {}", wait.description())]
     TimedOut { wait: SpawnTraceWait },
     /// A direct user-facing diagnostic with a clear summary/fix.
+    #[error("{detail}")]
     Direct {
         summary: String,
         detail: String,
         fix: String,
     },
     /// The OS denied access while probing the target process.
+    #[error("{detail}")]
     PermissionDenied { summary: String, detail: String },
     /// The original startup error, plus a secondary error from child cleanup.
+    #[error("{startup}; cleanup failed: {cleanup}")]
     Cleanup {
+        #[source]
         startup: Box<StartupError>,
-        cleanup: String,
+        cleanup: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("startup tracing failed: {0}")]
+    Trace(#[source] SpawnTraceError),
+    #[error("failed to discover children of process {root_pid}: {source}")]
+    ChildDiscovery {
+        root_pid: i32,
+        #[source]
+        source: chronon::Error,
+    },
+    #[error("failed to classify process {pid}: {source}")]
+    Classification {
+        pid: i32,
+        #[source]
+        source: chronon_process::startup::ExecutableClassificationError,
     },
 }
 
-impl StartupError {
-    /// Create a [`Message`](Self::Message) error.
-    pub(super) fn message(message: impl Into<String>) -> Self {
-        Self::Message(message.into())
+impl PartialEq for StartupError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::ChildStatus {
+                    source: left_source,
+                },
+                Self::ChildStatus {
+                    source: right_source,
+                },
+            ) => {
+                left_source.kind() == right_source.kind()
+                    && left_source.to_string() == right_source.to_string()
+            }
+            (
+                Self::Operation {
+                    step: left_step,
+                    source: left_source,
+                },
+                Self::Operation {
+                    step: right_step,
+                    source: right_source,
+                },
+            ) => left_step == right_step && left_source.to_string() == right_source.to_string(),
+            (Self::Invariant { detail: left }, Self::Invariant { detail: right }) => left == right,
+            (Self::ProcessGone(left), Self::ProcessGone(right)) => left == right,
+            (Self::TimedOut { wait: left }, Self::TimedOut { wait: right }) => left == right,
+            (
+                Self::Direct {
+                    summary: left_summary,
+                    detail: left_detail,
+                    fix: left_fix,
+                },
+                Self::Direct {
+                    summary: right_summary,
+                    detail: right_detail,
+                    fix: right_fix,
+                },
+            ) => {
+                left_summary == right_summary
+                    && left_detail == right_detail
+                    && left_fix == right_fix
+            }
+            (
+                Self::PermissionDenied {
+                    summary: left_summary,
+                    detail: left_detail,
+                },
+                Self::PermissionDenied {
+                    summary: right_summary,
+                    detail: right_detail,
+                },
+            ) => left_summary == right_summary && left_detail == right_detail,
+            (
+                Self::Cleanup {
+                    startup: left_startup,
+                    cleanup: left_cleanup,
+                },
+                Self::Cleanup {
+                    startup: right_startup,
+                    cleanup: right_cleanup,
+                },
+            ) => {
+                left_startup == right_startup
+                    && left_cleanup.to_string() == right_cleanup.to_string()
+            }
+            (Self::Trace(left), Self::Trace(right)) => left.to_string() == right.to_string(),
+            (
+                Self::ChildDiscovery {
+                    root_pid: left_pid,
+                    source: left_source,
+                },
+                Self::ChildDiscovery {
+                    root_pid: right_pid,
+                    source: right_source,
+                },
+            ) => left_pid == right_pid && left_source.to_string() == right_source.to_string(),
+            (
+                Self::Classification {
+                    pid: left_pid,
+                    source: left_source,
+                },
+                Self::Classification {
+                    pid: right_pid,
+                    source: right_source,
+                },
+            ) => left_pid == right_pid && left_source.to_string() == right_source.to_string(),
+            _ => false,
+        }
     }
+}
 
+impl Eq for StartupError {}
+
+impl StartupError {
     /// Create an [`Operation`](Self::Operation) error.
-    pub(super) fn operation(step: &'static str, detail: impl fmt::Display) -> Self {
+    pub(super) fn operation(
+        step: &'static str,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
         Self::Operation {
             step,
-            detail: detail.to_string(),
+            source: Box::new(source),
         }
+    }
+
+    pub(super) fn invariant(detail: &'static str) -> Self {
+        Self::Invariant { detail }
     }
 
     /// Create a [`ProcessGone`](Self::ProcessGone) error.
@@ -95,10 +220,13 @@ impl StartupError {
     }
 
     /// Wrap this error with an additional cleanup-failure message.
-    pub(super) fn with_cleanup(self, cleanup: impl Into<String>) -> Self {
+    pub(super) fn with_cleanup(
+        self,
+        cleanup: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
         Self::Cleanup {
             startup: Box::new(self),
-            cleanup: cleanup.into(),
+            cleanup: Box::new(cleanup),
         }
     }
 
@@ -112,27 +240,14 @@ impl StartupError {
     }
 }
 
-impl fmt::Display for StartupError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Message(message) => f.write_str(message),
-            Self::ProcessGone(exit) => write!(f, "process {exit} during startup"),
-            Self::Operation { step, detail } => write!(f, "{step} failed: {detail}"),
-            Self::TimedOut { wait } => write!(f, "timed out waiting for {}", wait.description()),
-            Self::Direct { detail, .. } => f.write_str(detail),
-            Self::PermissionDenied { detail, .. } => f.write_str(detail),
-            Self::Cleanup { startup, cleanup } => {
-                write!(f, "{startup}; cleanup failed: {cleanup}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for StartupError {}
-
 impl StartupError {
     pub(crate) fn into_diagnostic(self, command: &str, executable: &str) -> CliDiagnostic {
         match self {
+            Self::ChildStatus { source } => CliDiagnostic::error(
+                "Chronon couldn't check whether the spawned process was still running.",
+            )
+            .cause(source.to_string())
+            .fix("Retry the command. If this keeps happening, capture the full diagnostic and report it."),
             Self::ProcessGone(exit) => process_gone_diagnostic(command, executable, exit),
             Self::Cleanup { startup, cleanup } => startup
                 .into_diagnostic(command, executable)
@@ -156,16 +271,31 @@ impl StartupError {
                 CliDiagnostic::error(summary),
                 &chronon::Error::PermissionDenied(detail),
             ),
-            Self::Operation { step, detail } => CliDiagnostic::error(
+            Self::Operation { step, source } => CliDiagnostic::error(
                 "Chronon hit an operating-system error while preparing the spawned process for profiling.",
             )
-            .cause(format!("{step} failed: {detail}"))
+            .cause(format!("{step} failed: {source}"))
             .fix("Retry the command. If this keeps happening, capture the full diagnostic and report it."),
-            Self::Message(message) => CliDiagnostic::error(
-                "Chronon couldn't make the spawned process ready for profiling.",
+            Self::Invariant { detail } => CliDiagnostic::error(
+                "Chronon reached an invalid internal startup state.",
             )
-            .cause(message)
-            .fix("If the command is not Python, retry with `--native` or `--native-only`. If it exits quickly, run a longer-lived target or attach with `--pid`."),
+            .cause(detail)
+            .fix("Retry the command. If this keeps happening, capture the full diagnostic and report it."),
+            Self::Trace(error) => CliDiagnostic::error(
+                "Chronon hit an operating-system error while tracing the spawned process.",
+            )
+            .cause(error.to_string())
+            .fix("Retry the command. If this keeps happening, capture the full diagnostic and report it."),
+            Self::ChildDiscovery { root_pid, source } => CliDiagnostic::error(
+                "Chronon couldn't inspect the spawned process tree.",
+            )
+            .cause(format!("Failed to discover children of process {root_pid}: {source}"))
+            .fix("Retry the command. If this persists, check access to the target process tree."),
+            Self::Classification { pid, source } => CliDiagnostic::error(
+                "Chronon couldn't classify the spawned process executable.",
+            )
+            .cause(format!("Failed to classify process {pid}: {source}"))
+            .fix("Check that the target executable is readable and is a valid native binary."),
         }
     }
 }
@@ -214,19 +344,12 @@ fn process_gone_diagnostic(command: &str, executable: &str, exit: ProcessExit) -
 
 pub(super) fn map_spawn_trace_error(error: SpawnTraceError) -> StartupError {
     match error {
-        SpawnTraceError::Operation { step, detail } => StartupError::operation(step, detail),
         SpawnTraceError::TimedOut { wait } => StartupError::timed_out(wait),
         SpawnTraceError::ProcessGone(exit) => StartupError::process_gone(exit),
+        error @ (SpawnTraceError::Operation { .. }
+        | SpawnTraceError::Cleanup { .. }
+        | SpawnTraceError::UnexpectedWaitStatus { .. }) => StartupError::Trace(error),
     }
-}
-
-pub(super) fn is_initial_attach_timeout(err: &StartupError) -> bool {
-    matches!(
-        err,
-        StartupError::TimedOut {
-            wait: SpawnTraceWait::InitialTraceStop
-        }
-    )
 }
 
 pub(super) fn multiple_python_children_error(
@@ -283,17 +406,38 @@ pub(super) fn attached_pid_startup_diagnostic(
             CliDiagnostic::error(summary),
             &chronon::Error::PermissionDenied(detail),
         ),
-        StartupError::Operation { step, detail } => CliDiagnostic::error(
+        StartupError::Operation { step, source } => CliDiagnostic::error(
             "Chronon hit an operating-system error while probing the target process for startup readiness.",
         )
-        .cause(format!("{step} failed: {detail}"))
+        .cause(format!("{step} failed: {source}"))
         .fix("Retry the attach. If this keeps happening, capture the diagnostic and report it."),
-        StartupError::Message(message) => CliDiagnostic::error(
-            "Chronon couldn't make the target process ready for profiling.",
+        StartupError::Trace(error) => CliDiagnostic::error(
+            "Chronon hit an operating-system error while tracing the target during startup.",
         )
-        .cause(message)
+        .cause(error.to_string())
+        .fix("Retry the attach. If this keeps happening, capture the diagnostic and report it."),
+        StartupError::Invariant { detail } => CliDiagnostic::error(
+            "Chronon reached an invalid internal startup state.",
+        )
+        .cause(detail)
+        .fix("Retry the attach. If this keeps happening, capture the diagnostic and report it."),
+        StartupError::ChildDiscovery { root_pid, source } => CliDiagnostic::error(
+            "Chronon couldn't inspect the target process tree.",
+        )
+        .cause(format!("Failed to discover children of process {root_pid}: {source}"))
+        .fix("Retry the attach. If this persists, check access to the target process tree."),
+        StartupError::Classification {
+            pid: classified_pid,
+            source,
+        } => CliDiagnostic::error("Chronon couldn't classify the target process executable.")
+            .cause(format!("Failed to classify process {classified_pid}: {source}"))
+            .fix("Check that the process executable and memory mappings are readable."),
+        StartupError::ChildStatus { source } => CliDiagnostic::error(
+            "Chronon couldn't check whether the target process was still running.",
+        )
+        .cause(source.to_string())
         .fix(format!(
-            "If `{}` is not a Python process yet, retry with a longer startup timeout or use `--native-only` for native-only profiling.",
+            "Retry the attach to `{}`. If this keeps happening, capture the full diagnostic and report it.",
             program_display_name(executable)
         )),
         StartupError::Cleanup { startup, .. } => {

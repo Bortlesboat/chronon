@@ -8,7 +8,8 @@ use colored::Colorize;
 use crate::cli::output::{fatal_with, target_pid_diagnostic, with_buffered_stdout};
 use crate::cli::stats_output::{
     print_failed_sample_stats, print_sampling_stats_summary, print_unwinder_stats_summary,
-    success_rate_color, ImpactMetrics, SamplingCounts, SamplingStatsSummary,
+    success_rate_color, FailedSampleSummary, ImpactMetrics, SamplingCounts, SamplingStatsSummary,
+    UnwinderStatsSummary,
 };
 use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder, UninitUnwinder};
 use crate::cli::ThreadMode;
@@ -71,7 +72,7 @@ fn run_inner(
         out,
         "{} {}",
         "Frame caching:".cyan(),
-        if opts.capture.cache_frames {
+        if opts.capture.cache_frames() {
             "enabled"
         } else {
             "disabled"
@@ -81,7 +82,7 @@ fn run_inner(
         out,
         "{} {}",
         "Native unwinding:".cyan(),
-        if opts.capture.native {
+        if opts.capture.native() {
             "enabled"
         } else {
             "disabled"
@@ -91,7 +92,7 @@ fn run_inner(
         out,
         "{} {}",
         "Blocking mode:".cyan(),
-        if opts.capture.blocking {
+        if opts.capture.blocking() {
             "enabled"
         } else {
             "disabled"
@@ -232,9 +233,11 @@ fn print_unwinder_stats(
     sample_count: u64,
 ) {
     if let Ok(stats) = unwinder.get_stats() {
-        print_unwinder_stats_summary(unwinder);
+        let summary = UnwinderStatsSummary::new(unwinder, stats);
+        print_unwinder_stats_summary(&summary);
         if show_error_stats {
-            print_failed_sample_stats(stats, sample_count);
+            let failed_summary = FailedSampleSummary::new(stats, sample_count);
+            print_failed_sample_stats(&failed_summary);
         }
     }
 }

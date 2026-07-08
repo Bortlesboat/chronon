@@ -12,6 +12,7 @@
 //! slots. The object holds metadata and a pointer to a resizable external
 //! buffer, so iteration is a second memory walk after the initial object read.
 
+use super::nonnegative_size;
 use crate::buffer::{get_member_isize, get_member_usize};
 use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::offsets::PyDebugOffsets;
@@ -24,10 +25,10 @@ pub(super) fn read_list_len<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
 ) -> chronon_process::Result<usize> {
-    let size_off = offsets.list_object.ob_size as usize;
-    let obj_size = offsets.list_object.size as usize;
+    let size_off = offsets.list_object.ob_size.as_usize();
+    let obj_size = offsets.list_object.size.as_usize();
     let buf = handle.read_memory(addr, obj_size)?;
-    Ok(get_member_isize(&buf, size_off).max(0) as usize)
+    nonnegative_size(get_member_isize(&buf, size_off)?, "list size")
 }
 
 pub(super) struct ListCursor {
@@ -42,11 +43,16 @@ impl ListCursor {
         offsets: &PyDebugOffsets,
         addr: RemoteAddress,
     ) -> chronon_process::Result<Self> {
-        let obj_size = offsets.list_object.size as usize;
+        let obj_size = offsets.list_object.size.as_usize();
         let buf = handle.read_memory(addr, obj_size)?;
-        let len = get_member_isize(&buf, offsets.list_object.ob_size as usize).max(0) as usize;
-        let items_ptr =
-            RemoteAddress::new(get_member_usize(&buf, offsets.list_object.ob_item as usize));
+        let len = nonnegative_size(
+            get_member_isize(&buf, offsets.list_object.ob_size.as_usize())?,
+            "list size",
+        )?;
+        let items_ptr = RemoteAddress::new(get_member_usize(
+            &buf,
+            offsets.list_object.ob_item.as_usize(),
+        )?);
         Ok(Self {
             items_ptr,
             len,
@@ -64,7 +70,8 @@ impl<P: ProcessMemory> ChildCursor<P> for ListCursor {
         if self.items_ptr.is_null() || self.idx >= self.len {
             return Ok(None);
         }
-        let addr = handle.read_ptr(self.items_ptr + self.idx * PTR_BYTES)?;
+        let item_addr = crate::types::checked_remote_add(self.items_ptr, self.idx * PTR_BYTES)?;
+        let addr = handle.read_ptr(item_addr)?;
         self.idx += 1;
         Ok(Some(CursorItem::single(addr)))
     }

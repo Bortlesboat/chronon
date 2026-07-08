@@ -7,10 +7,32 @@
 
 use crate::{CapturedRegs, NativeThreadId};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("stack memory is unavailable at 0x{address:x}")]
+pub struct StackReadError {
+    pub address: u64,
+}
+
+/// Identity that ties captured registers and stack memory to the stopped thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturedThreadIdentity {
+    /// Native operating-system thread identifier.
+    Native(NativeThreadId),
+    /// Controller-scoped Mach thread port name.
+    #[cfg(target_os = "macos")]
+    MachPort(u32),
+}
+
+impl From<NativeThreadId> for CapturedThreadIdentity {
+    fn from(thread_id: NativeThreadId) -> Self {
+        Self::Native(thread_id)
+    }
+}
+
 /// Trait for reading thread state for native unwinding.
 pub trait ThreadCapture: Send {
     /// Capture thread state for a stopped thread.
-    fn capture_inner(&self, tid: NativeThreadId) -> Option<CapturedState>;
+    fn capture_inner(&self, tid: NativeThreadId) -> crate::Result<CapturedState>;
 
     /// Recycle captured state after consumers are done with it.
     ///
@@ -30,8 +52,8 @@ pub trait ThreadCapture: Send {
 
 /// Captured state that works for both live processes and core files.
 pub struct CapturedState {
-    /// Thread ID that was captured
-    pub tid: i32,
+    /// Identity of the thread that was captured.
+    pub thread_identity: CapturedThreadIdentity,
     /// Captured CPU registers (IP, SP, BP/FP, etc.)
     pub regs: CapturedRegs,
     /// How to read stack memory during unwinding
@@ -95,8 +117,7 @@ impl StackAccess {
         }
     }
 
-    /// Create a read function closure for use with framehop.
-    pub fn as_read_fn(&mut self) -> impl FnMut(u64) -> Result<u64, ()> + '_ {
-        move |addr| self.read_u64(addr).ok_or(())
+    pub fn as_detailed_read_fn(&mut self) -> impl FnMut(u64) -> Result<u64, StackReadError> + '_ {
+        move |address| self.read_u64(address).ok_or(StackReadError { address })
     }
 }

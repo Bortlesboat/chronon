@@ -10,6 +10,8 @@ use std::time::Instant;
 use scopeguard::guard;
 use tempfile::TempDir;
 
+use nix::sys::socket::{setsockopt, sockopt};
+
 use chronon_formats::collectors::binary_format::header::{FOOTER_SIZE, HEADER_SIZE};
 use chronon_formats::collectors::binary_format::{MAGIC, VERSION};
 use chronon_formats::output::snapshot_filename;
@@ -102,7 +104,7 @@ fn test_control_fifo_stop_ends_run_early() {
 
 #[test]
 fn test_control_disable_still_exits_when_target_dies() {
-    let (fixture, _stream) = setup_python_with_socket(30);
+    let (mut fixture, _stream) = setup_python_with_socket(30);
     let temp = TempDir::new().expect("temp dir");
     let output = temp.path().join("profile.folded");
     let control = temp.path().join("chronon.sock");
@@ -138,9 +140,7 @@ fn test_control_disable_still_exits_when_target_dies() {
     );
     assert_eq!(disable_reply, "ok disable\n");
 
-    unsafe {
-        libc::kill(fixture.pid(), libc::SIGKILL);
-    }
+    fixture.kill().expect("kill target");
 
     let status = chronon
         .wait_timeout(CONTROL_WAIT_TIMEOUT)
@@ -150,6 +150,64 @@ fn test_control_disable_still_exits_when_target_dies() {
         status.success(),
         "chronon failed after paused target exit with status {status}"
     );
+}
+
+#[test]
+fn test_control_reply_disconnect_does_not_abort_profiling() {
+    let (mut fixture, _stream) = setup_python_with_socket(30);
+    let temp = TempDir::new().expect("temp dir");
+    let output = temp.path().join("profile.bin");
+    let control = temp.path().join("chronon.sock");
+
+    let mut chronon = guard(
+        spawn_chronon_with_control(
+            fixture.pid(),
+            "binary",
+            &output,
+            &format!("unix:{}", control.display()),
+        ),
+        |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        },
+    );
+
+    let mut stream = connect_unix_with_retry(&control, CONTROL_WAIT_TIMEOUT, "control path");
+    stream.write_all(b"disable\n").expect("write disable");
+    stream.flush().expect("flush disable");
+    let linger = nix::libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    setsockopt(&stream, sockopt::Linger, &linger).expect("set SO_LINGER");
+    drop(stream);
+
+    let mut survivor = connect_unix_with_retry(&control, CONTROL_WAIT_TIMEOUT, "control path");
+    survivor
+        .set_read_timeout(Some(CONTROL_POLL_INTERVAL))
+        .expect("set read timeout");
+    let mut survivor_reader = BufReader::new(survivor.try_clone().expect("clone stream"));
+    survivor.write_all(b"enable\n").expect("write enable");
+    survivor.flush().expect("flush enable");
+    let mut enable_reply = String::new();
+    read_line_with_timeout(
+        &mut survivor_reader,
+        &mut enable_reply,
+        CONTROL_WAIT_TIMEOUT,
+        "[control enable after disconnect] reply",
+    );
+    assert_eq!(enable_reply, "ok enable\n");
+    assert!(
+        chronon.try_wait().expect("check chronon status").is_none(),
+        "chronon exited after the control client disconnected"
+    );
+
+    fixture.kill().expect("kill target");
+    let status = chronon
+        .wait_timeout(CONTROL_WAIT_TIMEOUT)
+        .expect("wait timeout check")
+        .expect("chronon did not exit after target died");
+    assert!(status.success(), "chronon failed with status {status}");
 }
 
 /// Read a file as text, panicking with a format-tagged message on failure.

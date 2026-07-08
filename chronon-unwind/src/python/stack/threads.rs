@@ -8,6 +8,7 @@ use bitflags::bitflags;
 use crate::python::stack::frames::{copy_stack_chunks, FrameWalker};
 use crate::python::stack::prefetch::{FrameReadBuffer, FrameSnapshot, ThreadStateSnapshot};
 use crate::stats::SampleErrorKind;
+use crate::types::FrameWalkContext;
 use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
@@ -18,8 +19,8 @@ use chronon_python_engine::constants::{
 };
 use chronon_python_engine::objects::remote::RemoteThreadState;
 use chronon_python_engine::{
-    FrameAddr, FrameWalkContext, InterpreterStateAddr, ProfilingMode, StackChunkList,
-    ThreadStateAddr,
+    read_interpreters_head, FrameAddr, InterpreterStateAddr, ProfilingMode, PythonThreadId,
+    RemoteInterpreterStateReadSpec, ThreadStateAddr,
 };
 
 /// CPU execution state of a thread, as reported by the OS.
@@ -108,11 +109,6 @@ pub enum ActivityRank {
     HasGil,
 }
 
-#[inline]
-pub(crate) fn has_usable_native_thread_id(tid: isize) -> bool {
-    tid > 0
-}
-
 /// Context for sampling a thread's stack. All fields public for struct literal construction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ThreadSampleContext {
@@ -146,38 +142,32 @@ pub fn populate_initial_state_data<
         runtime_start_address.as_usize()
     );
 
-    // CPython offset values fit in usize on 64-bit platforms
-    let interpreter_state_list_head =
-        unwinder.debug_offsets.runtime_state.interpreters_head as usize;
+    let interpreter_state_list_head = unwinder.core.debug_offsets.runtime_state.interpreters_head;
 
     debug_log!(
         "Interpreter head offset",
         "populate_initial_state_data: interpreter_state_list_head offset = 0x{:x}",
-        interpreter_state_list_head
+        interpreter_state_list_head.as_usize()
     );
 
-    let interpreter_state_raw = unwinder
-        .handle
-        .read_ptr(runtime_start_address + interpreter_state_list_head)
-        .with_context(|| {
-            format!(
-                "failed to read interpreter state address at runtime 0x{:x}",
-                runtime_start_address.as_usize()
-            )
-        })?;
+    let interpreter_state = read_interpreters_head(
+        &unwinder.core.handle,
+        runtime_start_address,
+        &unwinder.core.debug_offsets,
+    )?;
 
     debug_log!(
         "Interpreter state address",
         "populate_initial_state_data: interpreter_state = 0x{:x}",
-        interpreter_state_raw.as_usize()
+        interpreter_state.as_usize()
     );
 
-    if interpreter_state_raw.is_null() {
+    if interpreter_state.is_null() {
         // Mirrors the attach-time enrichment in unwinder/remote.rs: name the
         // address so the user can tell "interpreter finalized mid-profile"
         // apart from a chronon bug. We don't have the cookie variant at this
         // layer, so the message is shorter than the attach-time one.
-        return Err(Error::RuntimeError(format!(
+        return Err(Error::NotPython(format!(
             "No interpreter state found at _PyRuntime=0x{:x}; \
              `interpreters_head` is null. Most likely the interpreter \
              finalized between attach and this read, or was never initialized.",
@@ -185,31 +175,32 @@ pub fn populate_initial_state_data<
         )));
     }
 
-    let interpreter_state = InterpreterStateAddr::new(interpreter_state_raw.as_usize());
-
     if all_threads {
         return Ok((interpreter_state, ThreadStateAddr::NULL));
     }
 
+    let state = RemoteInterpreterStateReadSpec::new(
+        &unwinder.core.debug_offsets,
+        unwinder.core.runtime,
+        false,
+    )?
+    .read(&unwinder.core.handle, interpreter_state)?;
+    let tstate = state
+        .main_thread
+        .ok_or_else(|| Error::MainThreadSelectionUnsupported {
+            version: unwinder.core.debug_offsets.version_string(),
+        })?;
+
     debug_log!(
         "Thread main offset",
         "populate_initial_state_data: threads_main offset = 0x{:x}",
-        unwinder.debug_offsets.interpreter_state.threads_main
+        unwinder
+            .core
+            .debug_offsets
+            .interpreter_state
+            .threads_main
+            .map_or(0, |offset| offset.as_u64())
     );
-
-    // CPython offset values fit in usize on 64-bit platforms
-    let address_of_thread = interpreter_state.as_remote()
-        + unwinder.debug_offsets.interpreter_state.threads_main as usize;
-
-    let tstate = unwinder
-        .handle
-        .read_ptr(address_of_thread)
-        .with_context(|| {
-            format!(
-                "failed to read main thread state address at 0x{:x}",
-                address_of_thread.as_usize()
-            )
-        })?;
 
     debug_log!(
         "Main thread address",
@@ -217,65 +208,69 @@ pub fn populate_initial_state_data<
         tstate.as_usize()
     );
 
-    Ok((interpreter_state, ThreadStateAddr::new(tstate.as_usize())))
+    Ok((interpreter_state, tstate))
 }
 
 #[cfg(target_os = "linux")]
 pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &RemoteUnwinder<P, C, S, N>,
-    tid: u64,
-    pthread_id: u64,
+    tid: NativeThreadId,
+    _python_thread_id: PythonThreadId,
 ) -> CpuState {
-    let _ = pthread_id;
+    get_native_thread_status(unwinder, tid)
+}
 
+#[cfg(target_os = "linux")]
+pub fn get_native_thread_status<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &RemoteUnwinder<P, C, S, N>,
+    tid: NativeThreadId,
+) -> CpuState {
     // Core files don't have live process state - return unknown
-    if unwinder.handle.pid() < 0 {
-        tracing::trace!(name: "Core file no state", tid, "Core file - no live process state");
+    if unwinder.core.handle.pid().as_raw() < 0 {
+        tracing::trace!(name: "Core file no state", tid = %tid, "Core file - no live process state");
         return CpuState::Unknown;
     }
 
     // Chronon supports Python 3.12+, where native_thread_id is the OS TID.
     // /proc/<pid>/task/<tid>/stat must use that kernel thread id.
-    let candidate_tid = tid;
-    if candidate_tid == 0 {
-        return CpuState::Unknown;
-    }
-
-    let state = chronon_process::state::thread_cpu_state(
-        unwinder.handle.pid(),
-        NativeThreadId::new(candidate_tid),
-    );
-    tracing::trace!(name: "Thread CPU state", tid = candidate_tid, ?state, "Thread CPU state");
+    let state = chronon_process::state::thread_cpu_state(unwinder.core.handle.pid(), tid);
+    tracing::trace!(name: "Thread CPU state", tid = %tid, ?state, "Thread CPU state");
     map_process_cpu_state(state)
 }
 
 #[cfg(target_os = "macos")]
 pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
-    tid: u64,
-    pthread_id: u64,
+    _tid: NativeThreadId,
+    python_thread_id: PythonThreadId,
 ) -> CpuState {
-    let _ = tid; // Used only on Linux; kept for API consistency across platforms
+    use chronon_process::LibprocThreadHandle;
     use libc::proc_pidinfo;
 
     // These constants are not exported by libc, define them manually
     const PROC_PIDLISTTHREADS: i32 = 6;
     const MAX_NATIVE_THREADS: usize = 4096;
 
-    // On macOS, pthread_t (from PyThreadState) != kernel thread ID (from proc_pidinfo).
-    // We compute the offset once by finding the minimum delta between all kernel TIDs
-    // and the pthread_id, then use it to translate pthread_t to kernel TID for queries.
-    if unwinder.thread_id_offset == 0 {
+    // On macOS, PyThreadState.thread_id differs from the libproc thread handle.
+    // Compute the offset once from PROC_PIDLISTTHREADS, then reuse it for
+    // PROC_PIDTHREADINFO queries.
+    let source_id = python_thread_id.as_u64();
+    if unwinder.core.python_to_libproc_offset.is_none() {
         let mut tids: Vec<u64> = vec![0; MAX_NATIVE_THREADS];
 
         // SAFETY: proc_pidinfo is a macOS system call that:
-        // - Takes a valid PID from unwinder.handle.pid()
+        // - Takes a valid PID from unwinder.core.handle.pid()
         // - PROC_PIDLISTTHREADS returns an array of thread IDs
         // - tids is a valid mutable buffer of MAX_NATIVE_THREADS * 8 bytes
         // - The size parameter matches the buffer size
         let n = unsafe {
             proc_pidinfo(
-                unwinder.handle.pid(),
+                unwinder.core.handle.pid().as_raw(),
                 PROC_PIDLISTTHREADS,
                 0,
                 tids.as_mut_ptr().cast::<libc::c_void>(),
@@ -292,26 +287,43 @@ pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
         let mut min_offset: u64 = u64::MAX;
 
         for tid in tids.iter().take(n) {
-            let offset = tid.wrapping_sub(pthread_id);
+            let offset = tid.wrapping_sub(source_id);
             if offset < min_offset {
                 min_offset = offset;
             }
         }
 
-        unwinder.thread_id_offset = min_offset;
+        unwinder.core.python_to_libproc_offset = Some(min_offset);
     }
 
-    let tid_with_offset = pthread_id + unwinder.thread_id_offset;
-    let state = chronon_process::state::thread_cpu_state(
-        unwinder.handle.pid(),
-        NativeThreadId::new(tid_with_offset),
-    );
-    tracing::trace!(name: "Thread CPU state", tid = tid_with_offset, ?state, "Thread CPU state");
+    let Some(offset) = unwinder.core.python_to_libproc_offset else {
+        return CpuState::Unknown;
+    };
+    let thread_handle = LibprocThreadHandle::new(source_id + offset);
+    get_native_thread_status(unwinder, thread_handle)
+}
+
+#[cfg(target_os = "macos")]
+pub fn get_native_thread_status<
+    P: ProcessMemory,
+    C: ThreadCapture,
+    S: ControllerState,
+    N: NativeState,
+>(
+    unwinder: &RemoteUnwinder<P, C, S, N>,
+    thread_handle: chronon_process::LibprocThreadHandle,
+) -> CpuState {
+    let state = chronon_process::state::thread_cpu_state(unwinder.core.handle.pid(), thread_handle);
+    tracing::trace!(name: "Thread CPU state", %thread_handle, ?state, "Thread CPU state");
     map_process_cpu_state(state)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn get_thread_status(_unwinder: &RemoteUnwinder, _tid: u64, _pthread_id: u64) -> CpuState {
+pub fn get_thread_status(
+    _unwinder: &RemoteUnwinder,
+    _tid: NativeThreadId,
+    _python_thread_id: PythonThreadId,
+) -> CpuState {
     CpuState::Unknown
 }
 
@@ -320,9 +332,9 @@ pub struct ThreadInfo {
     pub thread_id: NativeThreadId,
     pub status: ThreadStatus,
     /// Stack frames (Python-only or hybrid Python+Native depending on config)
-    pub stack: crate::stack::Stack,
+    pub stack: crate::types::FrameList,
     /// Set when frame walk was incomplete (e.g., missing memory in core file)
-    pub incomplete_reason: Option<String>,
+    pub incomplete_reason: Option<crate::IncompleteFrameWalkReason>,
     /// Python-frame locals in stack order (one entry per non-synthetic Python frame).
     pub python_frame_locals: Option<Vec<crate::python::FrameLocals>>,
 }
@@ -332,6 +344,8 @@ pub struct ThreadInfo {
 pub struct ThreadUnwindResult {
     /// Thread information (None if thread was skipped).
     pub thread_info: Option<ThreadInfo>,
+    /// Valid native thread ID, including for threads filtered before frame walking.
+    pub traversed_thread_id: Option<NativeThreadId>,
     /// Address of the next thread state in the linked list.
     pub next_tstate: ThreadStateAddr,
 }
@@ -346,31 +360,19 @@ fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     ts: &RemoteThreadState,
     ctx: &ThreadSampleContext,
-    tid: isize,
+    tid: NativeThreadId,
     cpu_state_override: Option<CpuState>,
-) -> ThreadStatus {
+) -> Result<ThreadStatus> {
     let mut status = ThreadStatus::empty();
 
-    // GIL status detection:
-    // - Free-threaded: status.active bit indicates thread is actively executing
-    // - GIL builds (3.15+): read holds_gil directly from thread state
-    // - GIL builds (3.13/3.14): compare tstate_addr with gil_holder_tstate from interpreter
-    let has_gil = if unwinder.runtime.is_free_threaded() {
-        ts.status_active()
-    } else if unwinder.debug_offsets.thread_state.holds_gil != 0 {
-        // 3.15+: Read holds_gil directly from thread state
-        ts.holds_gil()
-    } else {
-        // 3.13/3.14: Compare thread address with GIL holder from interpreter state
-        !ctx.gil_holder_tstate.is_null() && ctx.tstate_addr == ctx.gil_holder_tstate
-    };
+    let has_gil =
+        unwinder
+            .core
+            .runtime
+            .thread_has_gil(ts, ctx.tstate_addr, ctx.gil_holder_tstate)?;
 
     // Track GIL_REQUESTED only in GIL builds when we have the offset
-    if !unwinder.runtime.is_free_threaded()
-        && !has_gil
-        && unwinder.debug_offsets.thread_state.gil_requested != 0
-        && ts.gil_requested()
-    {
+    if !unwinder.core.runtime.is_free_threaded() && !has_gil && ts.gil_requested()? {
         status |= ThreadStatus::GIL_REQUESTED;
     }
 
@@ -382,10 +384,10 @@ fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
     // current_exception: exception being raised/propagated
     // exc_state.exc_value: exception being handled in except block
     let has_exception = {
-        let has_current = unwinder.debug_offsets.supports_exception_detection()
-            && !ts.current_exception().is_null();
-        let has_exc_state = unwinder.debug_offsets.supports_exc_state_detection()
-            && !ts.exc_state_exc_value().is_null();
+        let has_current = unwinder.core.debug_offsets.supports_exception_detection()
+            && !ts.current_exception()?.is_null();
+        let has_exc_state = unwinder.core.debug_offsets.supports_exc_state_detection()
+            && !ts.exc_state_exc_value()?.is_null();
         has_current || has_exc_state
     };
     if has_exception {
@@ -399,13 +401,13 @@ fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
 
     // Check CPU state only for modes that need it (Cpu/All).
     // Reading /proc/PID/task/TID/stat is expensive - don't do it for Wall/Gil/Exception modes.
-    let pthread_id = ts.thread_id();
+    let pthread_id = ts.thread_id()?;
     // thread IDs from kernel APIs use signed types for unsigned values
     let cpu_state = cpu_state_override.unwrap_or_else(|| {
-        if unwinder.profiling_config.mode == ProfilingMode::Cpu
-            || unwinder.profiling_config.mode == ProfilingMode::All
+        if unwinder.core.profiling_config.mode == ProfilingMode::Cpu
+            || unwinder.core.profiling_config.mode == ProfilingMode::All
         {
-            get_thread_status(unwinder, tid as u64, pthread_id as u64)
+            get_thread_status(unwinder, tid, pthread_id)
         } else {
             CpuState::Unknown
         }
@@ -415,15 +417,14 @@ fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, 
         CpuState::Unknown => {
             // Only show ??? badge when mode is Cpu (where CPU state matters for filtering).
             // For All/Wall modes, unknown CPU state is not useful information.
-            if unwinder.profiling_config.mode == ProfilingMode::Cpu {
+            if unwinder.core.profiling_config.mode == ProfilingMode::Cpu {
                 status |= ThreadStatus::UNKNOWN;
             }
         }
         CpuState::Running => status |= ThreadStatus::ON_CPU,
         CpuState::Idle => {}
     }
-
-    status
+    Ok(status)
 }
 
 /// Per-thread inputs for `collect_frames_for_thread`.
@@ -434,7 +435,7 @@ struct CollectFramesContext {
     gc_frame: FrameAddr,
     last_profiled_frame: FrameAddr,
     frame_snapshot: Option<FrameSnapshot>,
-    tid: isize,
+    tid: NativeThreadId,
     interp_matches: bool,
 }
 
@@ -463,7 +464,7 @@ fn read_thread_state_for_sample<
         }
     }
 
-    let thread_state_read = unwinder.thread_state_read_spec;
+    let thread_state_read = unwinder.core.thread_state_read_spec;
     let read_len = thread_state_read.byte_len();
     let predicted_frame = if unwinder.is_frame_cache_enabled() {
         unwinder
@@ -481,20 +482,20 @@ fn read_thread_state_for_sample<
                 RemoteRead::new(current_tstate.as_remote(), &mut thread_buffer[..read_len]),
                 RemoteRead::new(frame_addr.as_remote(), &mut frame_buffer),
             ];
-            unwinder.handle.read_vectored(&mut reads)
+            unwinder.core.handle.read_vectored(&mut reads)
         };
 
         if read_result.is_ok() {
-            unwinder.stats.memory_reads += 2;
-            unwinder.stats.memory_bytes_read += (read_len + SIZEOF_INTERP_FRAME) as u64;
+            unwinder.core.stats.memory_reads += 2;
+            unwinder.core.stats.memory_bytes_read += (read_len + SIZEOF_INTERP_FRAME) as u64;
 
             let snapshot = ThreadStateSnapshot::from_buffers(
                 current_tstate,
                 thread_buffer,
                 thread_state_read,
                 Some(FrameReadBuffer::new(frame_addr, frame_buffer)),
-                &unwinder.debug_offsets,
-            );
+                &unwinder.core.debug_offsets,
+            )?;
             let (state, frame_snapshot) = snapshot.into_parts();
 
             return Ok(ThreadStateRead {
@@ -505,16 +506,17 @@ fn read_thread_state_for_sample<
     }
 
     let state = thread_state_read
-        .read(&unwinder.handle, current_tstate)
+        .read(&unwinder.core.handle, current_tstate)
         .inspect_err(|_| {
             unwinder
+                .core
                 .stats
                 .error_stats
                 .record(SampleErrorKind::ThreadStateReadFailure);
         })?;
 
-    unwinder.stats.memory_reads += 1;
-    unwinder.stats.memory_bytes_read += read_len as u64;
+    unwinder.core.stats.memory_reads += 1;
+    unwinder.core.stats.memory_bytes_read += read_len as u64;
 
     Ok(ThreadStateRead {
         state,
@@ -524,8 +526,6 @@ fn read_thread_state_for_sample<
 
 /// Collect frames for a thread, handling cache/uncached branching and error recovery.
 ///
-/// Shared by `unwind_stack_for_thread` and `unwind_frames_only` to avoid
-/// duplicating the stack chunk copying, frame walking, and cache pointer management.
 fn collect_frames_for_thread<
     P: ProcessMemory,
     C: ThreadCapture,
@@ -534,7 +534,10 @@ fn collect_frames_for_thread<
 >(
     unwinder: &mut RemoteUnwinder<P, C, S, N>,
     ctx: CollectFramesContext,
-) -> Result<(crate::types::FrameList, Option<String>)> {
+) -> Result<(
+    crate::types::FrameList,
+    Option<crate::IncompleteFrameWalkReason>,
+)> {
     let CollectFramesContext {
         current_tstate,
         frame_addr,
@@ -546,49 +549,73 @@ fn collect_frames_for_thread<
         interp_matches,
     } = ctx;
 
-    let mut chunks: StackChunkList = Vec::new();
-
-    if !unwinder.is_frame_cache_enabled() {
-        chunks = copy_stack_chunks(unwinder, current_tstate).with_context(|| {
+    let cache_enabled = unwinder.is_frame_cache_enabled();
+    let last_profiled_frame_offset = if cache_enabled {
+        Some(
+            unwinder
+                .core
+                .debug_offsets
+                .thread_state
+                .last_profiled_frame
+                .ok_or_else(|| {
+                    Error::InvalidData(
+                        "frame cache requires a last_profiled_frame offset".to_string(),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let chunks = if cache_enabled {
+        Vec::new()
+    } else {
+        copy_stack_chunks(unwinder, current_tstate).with_context(|| {
             format!(
                 "failed to copy stack chunks for thread {} at 0x{:x}",
                 tid,
                 current_tstate.as_usize()
             )
-        })?;
-    }
+        })?
+    };
 
     let walk_ctx = FrameWalkContext {
         initial_frame: frame_addr,
         base_frame: base_frame_addr,
         gc_frame,
         last_profiled_frame,
-        thread_id: NativeThreadId::new(tid as u64),
+        thread_id: tid,
         max_addrs: FRAME_CACHE_MAX_FRAMES,
     };
 
-    let (frame_list, incomplete_reason) = if unwinder.is_frame_cache_enabled() {
-        match FrameWalker::new(unwinder, walk_ctx, &chunks, current_tstate, frame_snapshot)
-            .collect()
+    let (frame_list, incomplete_reason) = if cache_enabled {
+        match FrameWalker::new(unwinder, walk_ctx, chunks, current_tstate, frame_snapshot).collect()
         {
             Ok(fl) => (fl, None),
             Err(e) => {
-                // CPython offset values fit in usize on 64-bit platforms
-                let lpf_addr = current_tstate.as_remote()
-                    + unwinder.debug_offsets.thread_state.last_profiled_frame as usize;
+                let lpf_addr = current_tstate
+                    .as_remote()
+                    .checked_offset(last_profiled_frame_offset.ok_or_else(|| {
+                        Error::InvalidData(
+                            "frame cache requires a last_profiled_frame offset".to_string(),
+                        )
+                    })?)
+                    .ok_or_else(|| {
+                        Error::InvalidData("last_profiled_frame address overflow".to_string())
+                    })?;
                 let zero: usize = 0;
                 if interp_matches {
-                    if let Err(write_err) =
-                        unwinder.handle.write_memory(lpf_addr, &zero.to_ne_bytes())
+                    if let Err(write_err) = unwinder
+                        .core
+                        .handle
+                        .write_memory(lpf_addr, &zero.to_ne_bytes())
                     {
                         tracing::warn!(
-                            tid,
+                            tid = %tid,
                             error = %write_err,
                             "failed to reset last_profiled_frame after frame walk error; frame cache may be stale"
                         );
                     }
                 }
-                chunks.clear();
                 return Err(e.with_context(format!(
                     "failed to collect frames for thread {} at 0x{:x}",
                     tid,
@@ -597,12 +624,11 @@ fn collect_frames_for_thread<
             }
         }
     } else {
-        match FrameWalker::new(unwinder, walk_ctx, &chunks, current_tstate, frame_snapshot)
+        match FrameWalker::new(unwinder, walk_ctx, chunks, current_tstate, frame_snapshot)
             .collect_uncached_with_status()
         {
             Ok((fl, reason)) => (fl, reason),
             Err(e) => {
-                chunks.clear();
                 return Err(e.with_context(format!(
                     "failed to collect frames for thread {} at 0x{:x}",
                     tid,
@@ -612,25 +638,29 @@ fn collect_frames_for_thread<
         }
     };
 
-    if unwinder.is_frame_cache_enabled() {
-        // CPython offset values fit in usize on 64-bit platforms
-        let lpf_addr = current_tstate.as_remote()
-            + unwinder.debug_offsets.thread_state.last_profiled_frame as usize;
+    if cache_enabled {
+        let lpf_addr = current_tstate
+            .as_remote()
+            .checked_offset(last_profiled_frame_offset.ok_or_else(|| {
+                Error::InvalidData("frame cache requires a last_profiled_frame offset".to_string())
+            })?)
+            .ok_or_else(|| {
+                Error::InvalidData("last_profiled_frame address overflow".to_string())
+            })?;
         if interp_matches && frame_addr != last_profiled_frame {
             if let Err(write_err) = unwinder
+                .core
                 .handle
                 .write_memory(lpf_addr, &frame_addr.as_usize().to_ne_bytes())
             {
                 tracing::warn!(
-                    tid,
+                    tid = %tid,
                     error = %write_err,
                     "failed to update last_profiled_frame; frame cache may be stale on next sample"
                 );
             }
         }
     }
-
-    chunks.clear();
 
     Ok((frame_list, incomplete_reason))
 }
@@ -649,6 +679,7 @@ pub(crate) fn unwind_stack_for_thread<
     ctx: ThreadSampleContext,
     cpu_state_override: Option<CpuState>,
     thread_snapshot: Option<ThreadStateSnapshot>,
+    collect_locals: bool,
 ) -> Result<ThreadUnwindResult> {
     let current_tstate = ctx.tstate_addr;
 
@@ -664,20 +695,31 @@ pub(crate) fn unwind_stack_for_thread<
     } = read_thread_state_for_sample(unwinder, current_tstate, thread_snapshot)?;
 
     // Per-thread gc_frame (3.12 fork) takes priority over per-interpreter gc_frame
-    let per_thread_gc_frame = ts.gc_frame();
+    let per_thread_gc_frame = ts.gc_frame()?;
     let gc_frame = if !per_thread_gc_frame.is_null() {
         per_thread_gc_frame
     } else {
         ctx.gc_frame
     };
 
-    let tid = ts.native_thread_id();
-    let next_tstate = ts.next();
-    let interp_matches = ts.interp() == ctx.interp_addr;
+    let next_tstate = ts.next()?;
+    let Some(tid) = ts.native_thread_id()? else {
+        tracing::debug!(
+            target: "chronon::sampler::thread",
+            tstate = format_args!("0x{:x}", current_tstate.as_usize()),
+            "skipping thread without a native tid"
+        );
+        return Ok(ThreadUnwindResult {
+            thread_info: None,
+            traversed_thread_id: None,
+            next_tstate,
+        });
+    };
+    let interp_matches = ts.interp()? == ctx.interp_addr;
 
     debug_log!("Thread ID", "unwind_stack_for_thread: tid = {}", tid);
 
-    let status = detect_thread_status(unwinder, &ts, &ctx, tid, cpu_state_override);
+    let status = detect_thread_status(unwinder, &ts, &ctx, tid, cpu_state_override)?;
 
     debug_log!(
         "Thread status",
@@ -685,27 +727,14 @@ pub(crate) fn unwind_stack_for_thread<
         status
     );
 
-    if !has_usable_native_thread_id(tid) {
-        tracing::debug!(
-            target: "chronon::sampler::thread",
-            tstate = format_args!("0x{:x}", current_tstate.as_usize()),
-            tid,
-            "skipping thread with unusable native tid"
-        );
-        return Ok(ThreadUnwindResult {
-            thread_info: None,
-            next_tstate,
-        });
-    }
-
-    let should_skip = if unwinder.profiling_config.skip_non_matching_threads {
-        let skip = status.should_skip(unwinder.profiling_config.mode);
+    let should_skip = if unwinder.core.profiling_config.skip_non_matching_threads {
+        let skip = status.should_skip(unwinder.core.profiling_config.mode);
         if skip {
             debug_log!(
                 "Thread skipped",
                 "unwind_stack_for_thread: skipping thread {} (mode {:?}, status {:?})",
                 tid,
-                unwinder.profiling_config.mode,
+                unwinder.core.profiling_config.mode,
                 status
             );
         }
@@ -717,11 +746,12 @@ pub(crate) fn unwind_stack_for_thread<
     if should_skip {
         return Ok(ThreadUnwindResult {
             thread_info: None,
+            traversed_thread_id: Some(tid),
             next_tstate,
         });
     }
 
-    let frame_addr = ts.current_frame();
+    let frame_addr = ts.current_frame()?;
 
     debug_log!(
         "Frame address",
@@ -729,10 +759,10 @@ pub(crate) fn unwind_stack_for_thread<
         frame_addr.as_usize()
     );
 
-    let base_frame_addr = ts.base_frame();
+    let base_frame_addr = ts.base_frame()?;
 
     let last_profiled_frame = if unwinder.is_frame_cache_enabled() {
-        ts.last_profiled_frame()
+        ts.last_profiled_frame()?
     } else {
         FrameAddr::NULL
     };
@@ -751,13 +781,13 @@ pub(crate) fn unwind_stack_for_thread<
         },
     )?;
 
-    let python_frame_locals = if unwinder.python_config.locals {
+    let python_frame_locals = if collect_locals && unwinder.core.python_config.locals {
         let expected_python_frames = frame_list.iter().filter(|f| !f.is_synthetic()).count();
         Some(crate::python::collect_thread_frame_locals(
             unwinder,
             frame_addr,
             expected_python_frames,
-            unwinder.python_config.locals_mode,
+            unwinder.core.python_config.locals_mode,
         ))
     } else {
         None
@@ -771,111 +801,23 @@ pub(crate) fn unwind_stack_for_thread<
     );
 
     let thread_info = ThreadInfo {
-        thread_id: NativeThreadId::from(tid),
+        thread_id: tid,
         status,
-        stack: crate::stack::Stack::from_frame_list(frame_list),
+        stack: frame_list,
         incomplete_reason,
         python_frame_locals,
     };
 
     Ok(ThreadUnwindResult {
         thread_info: Some(thread_info),
+        traversed_thread_id: Some(tid),
         next_tstate,
     })
 }
 
-/// Unwind a thread and return just the `FrameList` (zero-allocation path).
-///
-/// This skips building `ThreadInfo` and Stack, returning the raw `FrameList`
-/// that can be iterated or written to a buffer without any allocations.
-/// Also returns `ThreadStatus` for collectors that need status information.
-///
-/// # Errors
-/// Returns an error if reading thread or frame state from remote memory fails.
-pub(crate) fn unwind_frames_only<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
-    ctx: ThreadSampleContext,
-    cpu_state_override: Option<CpuState>,
-    thread_snapshot: Option<ThreadStateSnapshot>,
-) -> Result<(crate::types::FrameList, ThreadStateAddr, u64, ThreadStatus)> {
-    let current_tstate = ctx.tstate_addr;
-
-    let ThreadStateRead {
-        state: ts,
-        frame_snapshot,
-    } = read_thread_state_for_sample(unwinder, current_tstate, thread_snapshot)?;
-    let tid = ts.native_thread_id();
-    let next_tstate = ts.next();
-    let interp_matches = ts.interp() == ctx.interp_addr;
-
-    // Per-thread gc_frame (3.12 fork) takes priority over per-interpreter gc_frame
-    let per_thread_gc_frame = ts.gc_frame();
-    let gc_frame = if !per_thread_gc_frame.is_null() {
-        per_thread_gc_frame
-    } else {
-        ctx.gc_frame
-    };
-
-    let status = detect_thread_status(unwinder, &ts, &ctx, tid, cpu_state_override);
-
-    if !has_usable_native_thread_id(tid) {
-        return Ok((crate::types::FrameList::new(), next_tstate, 0, status));
-    }
-
-    if unwinder.profiling_config.skip_non_matching_threads
-        && status.should_skip(unwinder.profiling_config.mode)
-    {
-        return Ok((
-            crate::types::FrameList::new(),
-            next_tstate,
-            tid as u64,
-            status,
-        ));
-    }
-
-    let frame_addr = ts.current_frame();
-    let base_frame_addr = ts.base_frame();
-
-    let last_profiled_frame = if unwinder.is_frame_cache_enabled() {
-        ts.last_profiled_frame()
-    } else {
-        FrameAddr::NULL
-    };
-
-    let (frame_list, _) = collect_frames_for_thread(
-        unwinder,
-        CollectFramesContext {
-            current_tstate,
-            frame_addr,
-            base_frame_addr,
-            gc_frame,
-            last_profiled_frame,
-            frame_snapshot,
-            tid,
-            interp_matches,
-        },
-    )?;
-
-    // thread ID from kernel API uses signed type for unsigned value
-    Ok((frame_list, next_tstate, tid as u64, status))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{has_usable_native_thread_id, ActivityRank, ThreadStatus};
-
-    #[test]
-    fn test_has_usable_native_thread_id() {
-        assert!(!has_usable_native_thread_id(-1));
-        assert!(!has_usable_native_thread_id(0));
-        assert!(has_usable_native_thread_id(1));
-        assert!(has_usable_native_thread_id(42));
-    }
+    use super::{ActivityRank, ThreadStatus};
 
     #[test]
     fn activity_rank_classifies_each_flag() {

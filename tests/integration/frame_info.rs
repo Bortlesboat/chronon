@@ -32,7 +32,7 @@ target_function()
     let pf = trace
         .iter()
         .flat_map(|i| &i.threads)
-        .flat_map(|t| t.stack.frames())
+        .flat_map(|t| t.stack.iter_all())
         .find(|f| f.func_name() == "target_function")
         .and_then(|f| f.as_python().cloned())
         .expect("Expected Python frame");
@@ -78,7 +78,7 @@ my_special_function()
     let frame = trace
         .iter()
         .flat_map(|i| &i.threads)
-        .flat_map(|t| t.stack.frames())
+        .flat_map(|t| t.stack.iter_all())
         .find(|f| f.func_name() == "my_special_function")
         .expect("Frame should exist");
     assert!(
@@ -138,7 +138,7 @@ target_function()
         let frame = trace
             .iter()
             .flat_map(|i| &i.threads)
-            .flat_map(|t| t.stack.frames())
+            .flat_map(|t| t.stack.iter_all())
             .find(|f| f.func_name() == "target_function");
         if let Some(frame) = frame {
             let pf = frame.as_python().expect("Expected Python frame");
@@ -180,7 +180,7 @@ target_function()
     let frame = trace
         .iter()
         .flat_map(|i| &i.threads)
-        .flat_map(|t| t.stack.frames())
+        .flat_map(|t| t.stack.iter_all())
         .find(|f| f.func_name() == "target_function")
         .expect("target_function not found");
     let pf = frame.as_python().expect("Expected Python frame");
@@ -223,7 +223,7 @@ target_function()
     let frame = trace
         .iter()
         .flat_map(|i| &i.threads)
-        .flat_map(|t| t.stack.frames())
+        .flat_map(|t| t.stack.iter_all())
         .find(|f| f.func_name() == "target_function")
         .expect("target_function not found");
     let pf = frame.as_python().expect("Expected Python frame");

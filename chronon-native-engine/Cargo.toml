@@ -22,6 +22,8 @@ goblin = "0.9"
 scroll = "0.12"
 memmap2 = "0.9"
 rustc-hash = "2.1"
+bytemuck = { version = "1", features = ["derive"] }
+thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.29", features = ["ptrace", "uio"] }
@@ -29,15 +31,11 @@ gimli = "0.32"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
-bytemuck = { version = "1", features = ["derive"] }
 flate2 = "1"
 object = { version = "0.37", default-features = false, features = ["std", "read_core", "elf", "macho", "unaligned"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-framehop = "0.15"
+framehop = "0.16"
 tokio = { version = "1.38", features = ["rt", "io-util", "sync", "time", "net"] }
 wholesym = { version = "0.8.1", features = ["api"] }
 uuid = "1"
-
-[features]
-debuginfod = []

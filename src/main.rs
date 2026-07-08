@@ -111,7 +111,7 @@ fn load_log_filter() -> EnvFilter {
 }
 
 /// Initialize the tracing/logging subscriber.
-fn init_tracing() -> Result<(), String> {
+fn init_tracing() -> Result<(), tracing::subscriber::SetGlobalDefaultError> {
     LOG_START.get_or_init(Instant::now);
 
     let fmt_filter = load_log_filter();
@@ -124,20 +124,19 @@ fn init_tracing() -> Result<(), String> {
     let subscriber = Registry::default()
         .with(fmt_layer)
         .with(ErrorLayer::default());
-    tracing::subscriber::set_global_default(subscriber)
-        .map_err(|e| format!("Failed to set global tracing subscriber: {e}"))?;
+    tracing::subscriber::set_global_default(subscriber)?;
     Ok(())
 }
 
 fn dispatch_command(command: Commands) -> io::Result<ExitCode> {
     match command {
         Commands::Run(args) => {
-            let (pid, command, config) = args.into_parts();
-            Ok(commands::run::run(pid, &command, &config))
+            let args = args.resolve();
+            Ok(commands::run::run(&args.target, &args.config))
         }
         Commands::Dump(args) => {
-            let (pid, core, lib_method, opts) = args.into_parts();
-            commands::dump::run(pid, core, &lib_method, &opts)?;
+            let args = args.resolve();
+            commands::dump::run(args.target, &args.lib_method, &args.options)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Replay(args) => {
@@ -159,7 +158,7 @@ fn main() -> ExitCode {
         eprintln!(
             "{}",
             CliDiagnostic::error("Chronon couldn't initialize its tracing/logging pipeline.")
-                .cause(err)
+                .cause(err.to_string())
                 .fix("Check the `RUST_LOG` filter and retry.")
                 .render()
         );

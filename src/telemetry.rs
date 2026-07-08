@@ -23,8 +23,7 @@ pub(crate) struct RunEfficiency {
     pub(crate) iterations: u64,
     pub(crate) errors: u64,
     pub(crate) elapsed_secs: f64,
-    /// Configured per-thread sampling rate in Hz, or 0 for max-speed.
-    pub(crate) target_rate: u64,
+    pub(crate) target_rate: crate::cli::commands::run::SampleRate,
 }
 
 pub(crate) fn emit_invocation(cli: &Cli) {
@@ -69,10 +68,10 @@ pub(crate) fn emit_completion() {
             " samples={} iterations={} errors={} iter_hz={:.1}",
             eff.samples, eff.iterations, eff.errors, iter_hz,
         ));
-        if eff.target_rate > 0 {
+        if let Some(target_rate) = eff.target_rate.per_second() {
             message.push_str(&format!(
                 " efficiency={:.2}",
-                iter_hz / eff.target_rate as f64,
+                iter_hz / target_rate.get() as f64,
             ));
         }
     }

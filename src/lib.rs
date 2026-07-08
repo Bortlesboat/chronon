@@ -14,7 +14,7 @@
 //! ```rust,no_run
 //! use chronon::{sample, sample_with, SamplingMode};
 //!
-//! let pid = std::process::id() as i32;
+//! let pid = chronon_process::process_id_from_u32(std::process::id())?;
 //! let trace = sample(pid)?;
 //! let cpu = sample_with(pid, |b| b.mode(SamplingMode::CpuOnly))?;
 //!
@@ -76,7 +76,7 @@
 //! [`SamplingMode`] controls which threads appear in the result -- `All` for
 //! wall-clock profiling, `CpuOnly` to skip sleeping threads, `GilOnly` to
 //! focus on the GIL holder, or `Exception` to catch only threads with a
-//! live exception (Python 3.15+ only).
+//! live exception (Python 3.15 only).
 //!
 //! ```rust,no_run
 //! use chronon::{Sampler, SamplingMode};
@@ -94,7 +94,8 @@
 //! # Native (C/C++/Rust) frames
 //!
 //! `.native()` captures interleaved native stack frames alongside Python
-//! frames.  Native mode suspends threads, so `.blocking()` is redundant.
+//! frames. It can be combined with `.blocking()` just like the CLI's
+//! `--native --blocking` configuration.
 //!
 //! ```rust,no_run
 //! use chronon::Sampler;
@@ -165,7 +166,7 @@
 //!     println!("interpreter {}", interp.interpreter_id);
 //!     for thread in &interp.threads {
 //!         println!("  tid={} status={:?}", thread.thread_id, thread.status);
-//!         for frame in thread.stack.iter() {
+//!         for frame in thread.stack.iter_all() {
 //!             if let Some(py) = frame.as_python() {
 //!                 println!(
 //!                     "    {}:{} {} (cols {}..{})",
@@ -197,11 +198,11 @@
 //! let sample = unwinder.get_stack_trace()?;
 //! for thread in sample.into_iter().flat_map(|i| i.threads) {
 //!     println!("tid={} status={:?}", thread.thread_id, thread.status);
-//!     for frame in thread.stack.iter() {
+//!     for frame in thread.stack.iter_all() {
 //!         if let Some(py) = frame.as_python() {
 //!             println!("  [py]     {}:{} {}", py.file_name, py.location.lineno, py.func_name);
 //!         } else {
-//!             println!("  [native] {}:{}", frame.file_name(), frame.line_or_zero());
+//!             println!("  [native] {}:{:?}", frame.file_name(), frame.line());
 //!         }
 //!     }
 //! }
@@ -226,7 +227,7 @@
 //! let mut py_only = RemoteUnwinder::from_core_file(path, LibDiscoveryMethod::Auto)?
 //!     .init(ThreadSelection::AllThreads)?;
 //! for thread in py_only.get_stack_trace()?.into_iter().flat_map(|i| i.threads) {
-//!     for frame in thread.stack.iter() {
+//!     for frame in thread.stack.iter_all() {
 //!         if let Some(py) = frame.as_python() {
 //!             println!("{}:{} {}", py.file_name, py.location.lineno, py.func_name);
 //!         }
@@ -238,11 +239,11 @@
 //!     .into_native()?
 //!     .init(ThreadSelection::AllThreads)?;
 //! for thread in hybrid.get_stack_trace()?.into_iter().flat_map(|i| i.threads) {
-//!     for frame in thread.stack.iter() {
+//!     for frame in thread.stack.iter_all() {
 //!         if let Some(py) = frame.as_python() {
 //!             println!("[py]     {}:{} {}", py.file_name, py.location.lineno, py.func_name);
 //!         } else {
-//!             println!("[native] {}:{}", frame.file_name(), frame.line_or_zero());
+//!             println!("[native] {}:{:?}", frame.file_name(), frame.line());
 //!         }
 //!     }
 //! }
@@ -258,9 +259,12 @@
 //! use chronon::{Sampler, SamplerError};
 //!
 //! match Sampler::attach(12345) {
-//!     Ok(mut s) => { let _ = s.sample(); }
+//!     Ok(mut sampler) => match sampler.sample() {
+//!         Ok(trace) => println!("sampled {} threads", trace.threads().len()),
+//!         Err(error) => eprintln!("Sampling failed: {error}"),
+//!     },
 //!     Err(SamplerError::NotPython) => eprintln!("PID 12345 is not a Python process"),
-//!     Err(SamplerError::PermissionDenied(msg)) => eprintln!("Permission denied: {msg}"),
+//!     Err(error @ SamplerError::PermissionDenied { .. }) => eprintln!("{error}"),
 //!     Err(e) => eprintln!("Unexpected error: {e}"),
 //! }
 //! ```
@@ -268,31 +272,42 @@ pub mod api;
 pub mod error_messages;
 pub mod value_render;
 pub use chronon_process::children;
-pub use chronon_process::state::process_exists;
+pub use chronon_process::state::ProcessLiveness;
+
+/// Check whether a process is still alive.
+pub fn process_liveness(
+    pid: i32,
+) -> chronon_process::Result<chronon_process::state::ProcessLiveness> {
+    chronon_process::state::process_liveness(chronon_process::Pid::from_raw(pid))
+}
+
+/// Attach to a live process.
+pub fn attach(pid: i32) -> chronon_unwind::Result<chronon_unwind::Process> {
+    chronon_unwind::attach(chronon_unwind::Pid::from_raw(pid))
+}
 
 pub use api::{
-    Error as SamplerError, Frame, Sampler, SamplerBuilder, SamplingMode, StackTrace, Thread,
-    ThreadStatus as ApiThreadStatus,
+    Error as SamplerError, Frame, Recorder, Sampler, SamplerBuilder, SamplingMode, StackTrace,
+    Thread, ThreadStatus as ApiThreadStatus,
 };
 
 pub use api::{sample, sample_with};
 
 pub use chronon_unwind::{
-    attach, get_member_address, get_member_i32, get_member_i64, get_member_u32, get_member_u64,
-    is_prerelease_version, is_python_process, try_is_python_process, validate_debug_offsets,
-    ActivityRank, CodeObjectAddr, CodeObjectCache, CodeObjectCacheStats, DebugConfig, Error,
-    ErrorContext, ErrorStatsFormatter, FrameAddr, FrameCache, FrameCacheConfig, FrameCacheStats,
-    FrameInfo, FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter,
-    FrameListIter, FrameRef, FrameWalkContext, Initialized, InitializedPythonUnwinder,
-    InterpreterResult, InterpreterStateAddr, LocalRenderMode, LocationInfo, MockProcess,
-    NativeFrameInfo, NativeThreadId, NativeUnwindConfig, NoNativeCapture, NodeKind, ObjectAddr,
-    ObjectType, PhaseTimingStats, Process, ProcessMemory, ProfilingConfig, ProfilingMode,
-    PyDebugOffsets, PythonRuntime, PythonUnwindConfig, PythonUnwinder, RemoteAddress, RemoteRead,
-    RemoteUnwinder, Result, SampleErrorKind, SampleErrorSnapshot, SampleErrorStats, Stack,
-    StackChunkInfo, StackChunkList, StackFrame, StackFrameRef, StructOffset, TLBCCacheStats,
-    TLBCIndex, ThreadInfo, ThreadSelection, ThreadStateAddr, ThreadStatus, UnwinderConfig,
-    UnwinderStats, DEFAULT_NATIVE_STACK_SIZE, FRAME_CACHE_MAX_FRAMES, INTERP_STATE_BUFFER_SIZE,
-    MAX_PYLONG_DIGITS, SYNTHETIC_FILENAME,
+    get_member_address, get_member_i32, get_member_i64, get_member_u32, get_member_u64,
+    is_prerelease_version, is_python_process, validate_debug_offsets, ActivityRank, CodeObjectAddr,
+    CodeObjectCache, CodeObjectCacheStats, DebugConfig, Error, ErrorContext, ErrorStatsFormatter,
+    FrameAddr, FrameCache, FrameCacheConfig, FrameCacheStats, FrameInfo, FrameList, FrameRef,
+    IncompleteFrameWalkReason, Initialized, InitializedPythonUnwinder, InterpreterResult,
+    InterpreterStateAddr, LocalRenderMode, LocationInfo, MockProcess, NativeStackSize,
+    NativeStackSizeError, NativeThreadId, NativeUnwindConfig, NoNativeCapture, NodeKind,
+    ObjectAddr, ObjectType, PhaseTimingStats, Pid, Process, ProcessMemory, ProfilingConfig,
+    ProfilingMode, PyDebugOffsets, PythonRuntime, PythonUnwindConfig, PythonUnwinder,
+    RemoteAddress, RemoteRead, RemoteUnwinder, Result, SampleErrorKind, SampleErrorSnapshot,
+    SampleErrorStats, StructOffset, TLBCCacheStats, TLBCIndex, ThreadInfo, ThreadSample,
+    ThreadSelection, ThreadStateAddr, ThreadStatus, UnwinderConfig, UnwinderStats,
+    DEFAULT_NATIVE_STACK_SIZE, FRAME_CACHE_MAX_FRAMES, INTERP_STATE_BUFFER_SIZE,
+    MAX_NATIVE_STACK_SIZE, MAX_PYLONG_DIGITS, SYNTHETIC_FILENAME,
 };
 
 #[cfg(target_os = "linux")]
@@ -315,17 +330,15 @@ pub use chronon_process::CapturedRegs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use chronon_unwind::{
     CapturedWhileStopped, HybridFrame, HybridStack, LiveNativeCapture, NativeConfig, NativeFrame,
-    NativeStack, NativeSymbol, NativeUnwinder, NativeUnwinderStats, ReadyToUnwind, SourceLocation,
-    SymbolizerWrapper,
+    NativeStack, NativeSymbol, NativeSymbolFlags, NativeUnwinder, NativeUnwinderStats,
+    ReadyToUnwind, SourceLocation, SymbolizerWrapper,
 };
 
-pub use chronon_suspend as suspension;
 pub use chronon_unwind::cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use chronon_unwind::native;
 pub use chronon_unwind::preview;
 pub use chronon_unwind::python;
-pub use chronon_unwind::stack;
 pub use chronon_unwind::stats;
 pub use chronon_unwind::types;
 

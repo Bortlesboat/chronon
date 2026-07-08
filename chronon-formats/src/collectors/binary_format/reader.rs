@@ -9,14 +9,16 @@ use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 
+use super::super::utils::ThreadKey;
 use super::encoding::{
-    self, DecodedRecordKind, DecodedSample, ThreadDecoderState, MAX_REPEAT_RUN_LEN,
+    self, DecodedRecordKind, DecodedSample, RecordPrefix, ThreadDecoderState, MAX_REPEAT_RUN_LEN,
 };
 use super::error::{Error, Result};
 use super::header::{Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, FOOTER_SIZE, HEADER_SIZE};
 use super::tables;
 use super::types::{
-    ProfileFrame, RepeatRunRef, ReplayRecordRef, SampleRef, StackEncoding, StatusFlags,
+    ProfileFrame, RepeatRunRef, ReplayRecordRef, ResolvedFrame, SampleRef, StackEncoding,
+    StatusFlags,
 };
 use super::varint::{self, ReadCursor};
 
@@ -88,19 +90,37 @@ impl ProfileReader {
         let sample_data_size = header.string_table_offset - header_size;
         let string_table_size = header.frame_table_offset - header.string_table_offset;
         let frame_table_size = footer_start - header.frame_table_offset;
+        if u64::from(footer.string_count) > string_table_size {
+            return Err(Error::InvalidLayout(
+                "string count exceeds string table size",
+            ));
+        }
+        if u64::from(footer.frame_count) > frame_table_size / 8 {
+            return Err(Error::InvalidLayout("frame count exceeds frame table size"));
+        }
 
         reader.seek(SeekFrom::Start(header.string_table_offset))?;
         let mut string_reader = reader.by_ref().take(string_table_size);
         let strings =
-            tables::read_string_table_from_reader(&mut string_reader, footer.string_count)?;
+            tables::read_string_table_from_bounded_reader(&mut string_reader, footer.string_count)?;
 
         reader.seek(SeekFrom::Start(header.frame_table_offset))?;
         let mut frame_reader = reader.by_ref().take(frame_table_size);
-        let frames = tables::read_frame_table_from_reader_with_version(
-            &mut frame_reader,
-            footer.frame_count,
-            header.version,
-        )?;
+        let frames =
+            tables::read_frame_table_from_bounded_reader(&mut frame_reader, footer.frame_count)?;
+
+        let string_count = u32::try_from(strings.len())
+            .map_err(|_| Error::IntegerOverflow("string table length"))?;
+        for frame in &frames {
+            for index in [frame.file_name_idx, frame.func_name_idx] {
+                if index >= string_count {
+                    return Err(Error::InvalidStringIndex {
+                        index,
+                        count: string_count,
+                    });
+                }
+            }
+        }
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -137,8 +157,8 @@ impl ProfileReader {
     /// Get sample interval in microseconds.
     #[inline]
     #[must_use]
-    pub fn sample_interval(&self) -> u64 {
-        self.header.sample_interval_us
+    pub fn sample_interval(&self) -> Option<std::num::NonZeroU64> {
+        std::num::NonZeroU64::new(self.header.sample_interval_us)
     }
 
     /// Get total sample count.
@@ -183,6 +203,48 @@ impl ProfileReader {
         self.frames.get(idx as usize)
     }
 
+    /// Resolve a frame index against the frame and string tables without allocating.
+    ///
+    /// Returns an error when the frame or its string-table references are invalid.
+    #[inline]
+    pub fn resolve(&self, frame_idx: u32) -> Result<ResolvedFrame<'_>> {
+        let frame = self.get_frame(frame_idx).ok_or(Error::InvalidFrameIndex {
+            index: frame_idx,
+            count: u32::try_from(self.frames.len())
+                .map_err(|_| Error::IntegerOverflow("frame table length"))?,
+        })?;
+        self.resolve_frame(frame)
+    }
+
+    /// Resolve a stored frame against the string table without allocating.
+    #[inline]
+    pub fn resolve_frame<'a>(&'a self, frame: &ProfileFrame) -> Result<ResolvedFrame<'a>> {
+        let string_count = u32::try_from(self.strings.len())
+            .map_err(|_| Error::IntegerOverflow("string table length"))?;
+        let file_name = self
+            .get_string(frame.file_name_idx)
+            .ok_or(Error::InvalidStringIndex {
+                index: frame.file_name_idx,
+                count: string_count,
+            })?;
+        let func_name = self
+            .get_string(frame.func_name_idx)
+            .ok_or(Error::InvalidStringIndex {
+                index: frame.func_name_idx,
+                count: string_count,
+            })?;
+        Ok(ResolvedFrame {
+            kind: frame.kind,
+            file_name,
+            func_name,
+            line: frame.position.lineno,
+            end_line: optional_position(frame.position.end_lineno),
+            column: optional_position(frame.position.column),
+            end_column: optional_position(frame.position.end_column),
+            opcode: frame.position.opcode,
+        })
+    }
+
     /// Iterate over all samples (streaming, zero-copy).
     ///
     /// Returns a [`SampleCursor`] that yields [`SampleRef`] values whose
@@ -193,32 +255,33 @@ impl ProfileReader {
     /// # Usage
     ///
     /// ```ignore
-    /// let mut cursor = reader.samples();
+    /// let mut cursor = reader.samples()?;
     /// while let Some(Ok(sample)) = cursor.next() {
     ///     // sample.frames is &[u32] — zero allocation
     /// }
     /// ```
-    #[must_use]
-    pub fn samples(&self) -> SampleCursor {
-        SampleCursor {
-            core: self.new_core(),
-        }
+    pub fn samples(&self) -> Result<SampleCursor> {
+        Ok(SampleCursor {
+            core: self.new_core()?,
+        })
     }
 
     /// Iterate over replay records while preserving REPEAT boundaries.
-    #[must_use]
-    pub fn replay_records(&self) -> ReplayCursor {
-        ReplayCursor {
-            core: self.new_core(),
-        }
+    pub fn replay_records(&self) -> Result<ReplayCursor> {
+        Ok(ReplayCursor {
+            core: self.new_core()?,
+            primed: None,
+        })
     }
 
-    fn new_core(&self) -> IteratorCore {
-        IteratorCore::new(
-            self.open_sample_stream(),
+    fn new_core(&self) -> Result<IteratorCore> {
+        Ok(IteratorCore::new(
+            self.open_sample_stream()?,
             self.header.start_timestamp_us,
             self.needs_swap,
-        )
+            u32::try_from(self.frames.len())
+                .map_err(|_| Error::IntegerOverflow("frame table length"))?,
+        ))
     }
 
     /// Get compression type name.
@@ -261,20 +324,17 @@ impl ProfileReader {
         match compression {
             COMPRESSION_NONE => Ok(Box::new(sample_stream)),
             COMPRESSION_ZSTD => {
-                #[cfg(feature = "compression")]
-                {
-                    let decoder = zstd::Decoder::new(sample_stream)
-                        .map_err(|e| Error::Decompression(e.to_string()))?;
-                    Ok(Box::new(decoder))
-                }
-                #[cfg(not(feature = "compression"))]
-                {
-                    Err(Error::CompressionNotAvailable)
-                }
+                let decoder = zstd::Decoder::new(sample_stream).map_err(Error::Decompression)?;
+                Ok(Box::new(decoder))
             }
             code => Err(Error::UnsupportedCompression { code }),
         }
     }
+}
+
+#[inline]
+fn optional_position(value: i32) -> Option<i32> {
+    (value >= 0).then_some(value)
 }
 
 /// Statistics about a profile file.
@@ -322,7 +382,7 @@ impl LendingIterator for SampleCursor {
             Ok(d) => d,
             Err(e) => return Some(Err(e)),
         };
-        let key = (decoded.thread_id, decoded.process_id);
+        let key = ThreadKey::from_profile_ids(decoded.thread_id, decoded.process_id);
         Some(Ok(SampleRef {
             thread_id: decoded.thread_id,
             process_id: decoded.process_id,
@@ -336,18 +396,54 @@ impl LendingIterator for SampleCursor {
 /// Lending cursor over replay records.
 pub struct ReplayCursor {
     core: IteratorCore,
+    primed: Option<DecodedRecordKind>,
+}
+
+impl ReplayCursor {
+    /// Decode enough input to determine whether another replay record is available.
+    ///
+    /// The returned cursor preserves the decoded record for
+    /// [`LendingIterator::next`]. Consuming `self` ensures a decode failure also
+    /// consumes the unusable cursor instead of allowing a later call to mistake
+    /// the failure for EOF.
+    pub fn prime(mut self) -> Result<(Self, bool)> {
+        if self.primed.is_some() {
+            return Ok((self, true));
+        }
+        match self.core.decode_next_record() {
+            Some(Ok(kind)) => {
+                self.primed = Some(kind);
+                Ok((self, true))
+            }
+            Some(Err(error)) => Err(error),
+            None => Ok((self, false)),
+        }
+    }
 }
 
 impl LendingIterator for ReplayCursor {
     type Item<'a> = Result<ReplayRecordRef<'a>>;
 
     fn next(&mut self) -> Option<Self::Item<'_>> {
-        let kind = match self.core.decode_next_record()? {
-            Ok(kind) => kind,
-            Err(e) => return Some(Err(e)),
+        let kind = match self.primed.take() {
+            Some(kind) => kind,
+            None => match self.core.decode_next_record()? {
+                Ok(kind) => kind,
+                Err(e) => return Some(Err(e)),
+            },
         };
         let first = self.core.decode_out.first().copied()?;
-        let key = (first.thread_id, first.process_id);
+        let key = ThreadKey::from_profile_ids(first.thread_id, first.process_id);
+        if let Some(&index) = self.core.thread_states[&key]
+            .current_stack
+            .iter()
+            .find(|&&index| index >= self.core.frame_count)
+        {
+            return Some(Err(Error::InvalidFrameIndex {
+                index,
+                count: self.core.frame_count,
+            }));
+        }
         let frames = &self.core.thread_states[&key].current_stack;
 
         match kind {
@@ -387,8 +483,8 @@ struct IteratorCore {
     start_timestamp: u64,
     needs_swap: bool,
     stream_buf: StreamBuffer,
-    init_error: Option<Error>,
-    thread_states: FxHashMap<(u64, u32), ThreadDecoderState>,
+    frame_count: u32,
+    thread_states: FxHashMap<ThreadKey, ThreadDecoderState>,
     pending_repeat: Option<PendingRepeatState>,
     /// Reusable decode output buffer. Repeat records are filled in bounded
     /// forward-order chunks so both `samples()` and `replay_records()` stay
@@ -399,8 +495,9 @@ struct IteratorCore {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingRepeatState {
-    thread_id: u64,
-    process_id: u32,
+    key: ThreadKey,
+    thread_id: chronon_unwind::NativeThreadId,
+    process_id: super::types::ProfileProcessId,
     remaining: usize,
 }
 
@@ -446,22 +543,38 @@ impl StreamBuffer {
             self.eof = true;
             return Ok(());
         }
+        self.buf
+            .try_reserve(read)
+            .map_err(|_| Error::ResourceLimit("sample decode buffer"))?;
         self.buf.extend_from_slice(&self.read_buf[..read]);
         Ok(())
+    }
+
+    fn refill_for_retry(&mut self, decode_error: Error) -> Result<()> {
+        if self.is_eof() {
+            return Err(decode_error);
+        }
+        self.fill()?;
+        if self.is_eof() {
+            Err(decode_error)
+        } else {
+            Ok(())
+        }
     }
 }
 
 impl IteratorCore {
-    fn new(stream_result: Result<Box<dyn Read>>, start_timestamp: u64, needs_swap: bool) -> Self {
-        let (stream, init_error) = match stream_result {
-            Ok(s) => (Some(s), None),
-            Err(e) => (None, Some(e)),
-        };
+    fn new(
+        stream: Box<dyn Read>,
+        start_timestamp: u64,
+        needs_swap: bool,
+        frame_count: u32,
+    ) -> Self {
         Self {
             start_timestamp,
             needs_swap,
-            stream_buf: StreamBuffer::new(stream, READ_BUFFER_SIZE * 2, READ_BUFFER_SIZE),
-            init_error,
+            stream_buf: StreamBuffer::new(Some(stream), READ_BUFFER_SIZE * 2, READ_BUFFER_SIZE),
+            frame_count,
             thread_states: FxHashMap::default(),
             pending_repeat: None,
             decode_out: Vec::with_capacity(1),
@@ -469,34 +582,15 @@ impl IteratorCore {
         }
     }
 
-    fn read_record_prefix(&self, cursor: &mut ReadCursor) -> Result<(u64, u32, StackEncoding)> {
-        cursor.check_remaining(13)?;
-
-        let read_u64 = if self.needs_swap {
-            u64::from_be_bytes
-        } else {
-            u64::from_le_bytes
-        };
-        let read_u32 = if self.needs_swap {
-            u32::from_be_bytes
-        } else {
-            u32::from_le_bytes
-        };
-
-        let thread_id = read_u64(cursor.read_bytes(8)?.try_into().unwrap());
-        let process_id = read_u32(cursor.read_bytes(4)?.try_into().unwrap());
-        let encoding_byte = cursor.read_u8()?;
-        let encoding = StackEncoding::from_byte(encoding_byte).ok_or(Error::InvalidEncoding {
-            byte: encoding_byte,
-        })?;
-        Ok((thread_id, process_id, encoding))
-    }
-
     fn fill_pending_repeat_chunk(&mut self) -> Option<Result<DecodedRecordKind>> {
         let mut pending = self.pending_repeat?;
-        let key = (pending.thread_id, pending.process_id);
         let start_timestamp = self.start_timestamp;
-        let state = self.thread_states.entry(key).or_insert_with(|| {
+        if !self.thread_states.contains_key(&pending.key)
+            && self.thread_states.try_reserve(1).is_err()
+        {
+            return Some(Err(Error::ResourceLimit("thread state table")));
+        }
+        let state = self.thread_states.entry(pending.key).or_insert_with(|| {
             let mut state = ThreadDecoderState::default();
             state.prev_timestamp = start_timestamp;
             state.current_stack.reserve(64);
@@ -531,22 +625,26 @@ impl IteratorCore {
 
             match result {
                 Ok((next_pos, delta, status)) => {
+                    let Some(timestamp_us) = state.prev_timestamp.checked_add(delta) else {
+                        return Some(Err(Error::IntegerOverflow("sample timestamp")));
+                    };
+                    if self.decode_out.try_reserve(1).is_err() {
+                        return Some(Err(Error::ResourceLimit("decoded sample")));
+                    }
                     self.stream_buf.pos = next_pos;
-                    state.prev_timestamp += delta;
+                    state.prev_timestamp = timestamp_us;
                     self.decode_out.push(DecodedSample {
                         thread_id: pending.thread_id,
                         process_id: pending.process_id,
-                        timestamp_us: state.prev_timestamp,
+                        timestamp_us,
                         status,
                     });
                     pending.remaining -= 1;
                 }
-                Err(_err) if !self.stream_buf.is_eof() => {
-                    if let Err(fill_err) = self.stream_buf.fill() {
-                        return Some(Err(fill_err));
-                    }
-                }
-                Err(err) => return Some(Err(err)),
+                Err(err) => match self.stream_buf.refill_for_retry(err) {
+                    Ok(()) => continue,
+                    Err(err) => return Some(Err(err)),
+                },
             }
         }
 
@@ -559,10 +657,6 @@ impl IteratorCore {
 
     /// Low-level: decode the next encoded record into `decode_out`.
     fn decode_next_record(&mut self) -> Option<Result<DecodedRecordKind>> {
-        if let Some(err) = self.init_error.take() {
-            return Some(Err(err));
-        }
-
         self.decode_out.clear();
         self.decode_out_pos = 0;
 
@@ -575,28 +669,26 @@ impl IteratorCore {
                 let prefix = {
                     let mut cursor =
                         ReadCursor::from_offset(&self.stream_buf.buf, self.stream_buf.pos);
-                    self.read_record_prefix(&mut cursor)
+                    RecordPrefix::decode(&mut cursor, self.needs_swap)
                 };
 
-                let (thread_id, process_id, encoding) = match prefix {
+                let RecordPrefix {
+                    thread_id,
+                    process_id,
+                    encoding,
+                } = match prefix {
                     Ok(prefix) => prefix,
-                    Err(err) if !self.stream_buf.is_eof() => {
-                        if let Err(fill_err) = self.stream_buf.fill() {
-                            return Some(Err(fill_err));
-                        }
-                        if !self.stream_buf.is_eof() {
-                            continue;
-                        }
-                        return Some(Err(err));
-                    }
-                    Err(err) => return Some(Err(err)),
+                    Err(err) => match self.stream_buf.refill_for_retry(err) {
+                        Ok(()) => continue,
+                        Err(err) => return Some(Err(err)),
+                    },
                 };
 
                 if matches!(encoding, StackEncoding::Repeat) {
                     let header_result = {
                         let mut cursor =
                             ReadCursor::from_offset(&self.stream_buf.buf, self.stream_buf.pos);
-                        match self.read_record_prefix(&mut cursor) {
+                        match RecordPrefix::decode(&mut cursor, self.needs_swap) {
                             Ok(_) => match varint::decode_u32(&mut cursor) {
                                 Ok(count) => Ok::<_, Error>((cursor.pos(), count as usize)),
                                 Err(err) => Err(err),
@@ -612,22 +704,17 @@ impl IteratorCore {
                                 continue;
                             }
                             self.pending_repeat = Some(PendingRepeatState {
+                                key: ThreadKey::from_profile_ids(thread_id, process_id),
                                 thread_id,
                                 process_id,
                                 remaining: count,
                             });
                             continue;
                         }
-                        Err(err) if !self.stream_buf.is_eof() => {
-                            if let Err(fill_err) = self.stream_buf.fill() {
-                                return Some(Err(fill_err));
-                            }
-                            if !self.stream_buf.is_eof() {
-                                continue;
-                            }
-                            return Some(Err(err));
-                        }
-                        Err(err) => return Some(Err(err)),
+                        Err(err) => match self.stream_buf.refill_for_retry(err) {
+                            Ok(()) => continue,
+                            Err(err) => return Some(Err(err)),
+                        },
                     }
                 }
 
@@ -636,7 +723,7 @@ impl IteratorCore {
                 let result = {
                     let mut cursor =
                         ReadCursor::from_offset(&self.stream_buf.buf, self.stream_buf.pos);
-                    let r = encoding::decode_sample_record_into(
+                    let r = encoding::decode_sample_record_into_keyed(
                         &mut cursor,
                         self.start_timestamp,
                         &mut self.thread_states,
@@ -653,19 +740,10 @@ impl IteratorCore {
                         }
                         return Some(Ok(kind));
                     }
-                    Err(err) if !self.stream_buf.is_eof() => {
-                        // pos was restored by decode_sample_record_into.
-                        // Try to bring in more data; if we get some, retry.
-                        if let Err(fill_err) = self.stream_buf.fill() {
-                            return Some(Err(fill_err));
-                        }
-                        if !self.stream_buf.is_eof() {
-                            continue;
-                        }
-                        // No more data — the record is genuinely truncated/corrupt.
-                        return Some(Err(err));
-                    }
-                    Err(err) => return Some(Err(err)),
+                    Err(err) => match self.stream_buf.refill_for_retry(err) {
+                        Ok(()) => continue,
+                        Err(err) => return Some(Err(err)),
+                    },
                 }
             }
 
@@ -681,7 +759,7 @@ impl IteratorCore {
     /// Low-level: advance to the next decoded sample metadata.
     ///
     /// Frame indices are *not* included — they live in
-    /// `thread_states[(thread_id, process_id)].current_stack` and
+    /// `thread_states[ThreadKey].current_stack` and
     /// can be borrowed from there without allocation.
     fn next_decoded(&mut self) -> Option<Result<DecodedSample>> {
         if self.decode_out_pos < self.decode_out.len() {
@@ -699,6 +777,19 @@ impl IteratorCore {
             Err(e) => return Some(Err(e)),
         };
         let first = self.decode_out[self.decode_out_pos];
+        let key = ThreadKey::from_profile_ids(first.thread_id, first.process_id);
+        if let Some(&index) = self.thread_states[&key]
+            .current_stack
+            .iter()
+            .find(|&&index| index >= self.frame_count)
+        {
+            self.decode_out.clear();
+            self.decode_out_pos = 0;
+            return Some(Err(Error::InvalidFrameIndex {
+                index,
+                count: self.frame_count,
+            }));
+        }
         self.decode_out_pos += 1;
         if self.decode_out_pos == self.decode_out.len() {
             self.decode_out.clear();
@@ -718,6 +809,14 @@ mod tests {
     use crate::collectors::binary_format::StatusFlags;
     use std::io::Cursor;
 
+    fn tid(value: u64) -> chronon_unwind::NativeThreadId {
+        chronon_unwind::NativeThreadId::try_from(value).expect("nonzero test thread ID")
+    }
+
+    fn pid(value: u32) -> super::super::types::ProfileProcessId {
+        super::super::types::ProfileProcessId::from_wire(value).expect("valid test process ID")
+    }
+
     /// Helper to create a profile file for testing and return the reader
     fn create_test_profile(test_name: &str) -> (ProfileReader, std::path::PathBuf) {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -728,22 +827,26 @@ mod tests {
             let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
             writer.set_python_version(3, 12, 5);
             writer.set_start_timestamp(1_000_000);
-            writer.set_sample_interval(1000);
+            writer.set_sample_interval(std::num::NonZeroU64::new(1000));
 
-            writer.write_sample(
-                123,
-                0,
-                1_001_000,
-                StatusFlags::HAS_GIL,
-                &[("test.py", "main", 10), ("helper.py", "helper", 20)],
-            );
-            writer.write_sample(
-                456,
-                1,
-                1_002_000,
-                StatusFlags::ON_CPU,
-                &[("other.py", "other", 30)],
-            );
+            writer
+                .write_sample(
+                    tid(123),
+                    pid(1),
+                    1_001_000,
+                    StatusFlags::HAS_GIL,
+                    &[("test.py", "main", 10), ("helper.py", "helper", 20)],
+                )
+                .expect("write profile sample");
+            writer
+                .write_sample(
+                    tid(456),
+                    pid(1),
+                    1_002_000,
+                    StatusFlags::ON_CPU,
+                    &[("other.py", "other", 30)],
+                )
+                .expect("write profile sample");
             writer.finish().unwrap();
         }
 
@@ -760,6 +863,70 @@ mod tests {
 
         let reader = ProfileReader::open(&temp_path).unwrap();
         (reader, temp_path)
+    }
+
+    #[test]
+    fn test_complete_cross_endian_profile() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
+            writer.set_python_version(3, 15, 2);
+            writer.set_start_timestamp(1_000_000);
+            writer.set_sample_interval(std::num::NonZeroU64::new(250));
+            writer
+                .write_sample(
+                    tid(0x0102_0304_0506_0708),
+                    pid(0x1112_1314),
+                    1_000_250,
+                    StatusFlags::HAS_GIL | StatusFlags::ON_CPU,
+                    &[("worker.py", "run", 42)],
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+
+        let mut bytes = buf.into_inner();
+        for range in [
+            0..4,
+            4..8,
+            12..20,
+            20..28,
+            28..32,
+            32..36,
+            36..44,
+            44..52,
+            52..56,
+            64..72,
+            72..76,
+        ] {
+            bytes[range].reverse();
+        }
+        let footer = bytes.len() - super::FOOTER_SIZE;
+        for range in [
+            footer..footer + 4,
+            footer + 4..footer + 8,
+            footer + 8..footer + 16,
+        ] {
+            bytes[range].reverse();
+        }
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+
+        let reader = ProfileReader::open(file.path()).unwrap();
+        assert_eq!(reader.python_version(), (3, 15, 2));
+        assert_eq!(reader.sample_interval().unwrap().get(), 250);
+        assert_eq!(reader.strings(), ["worker.py", "run"]);
+        assert_eq!(reader.frames().len(), 1);
+
+        let mut samples = reader.samples().unwrap();
+        let sample = samples.next().unwrap().unwrap();
+        assert_eq!(sample.thread_id, tid(0x0102_0304_0506_0708));
+        assert_eq!(sample.process_id, pid(0x1112_1314));
+        assert_eq!(sample.timestamp_us, 1_000_250);
+        assert_eq!(sample.status, StatusFlags::HAS_GIL | StatusFlags::ON_CPU);
+        assert_eq!(sample.frames, [0]);
+        assert!(samples.next().is_none());
     }
 
     #[test]
@@ -812,6 +979,24 @@ mod tests {
     }
 
     #[test]
+    fn test_reader_resolves_frame() {
+        let (reader, path) = create_test_profile("resolve_frame");
+
+        let frame = reader.resolve(0).unwrap();
+
+        assert_eq!(frame.file_name, "test.py");
+        assert_eq!(frame.func_name, "main");
+        assert_eq!(frame.line, 10);
+        assert!(!frame.is_native());
+        assert!(matches!(
+            reader.resolve(u32::MAX),
+            Err(Error::InvalidFrameIndex { .. })
+        ));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn test_reader_stats() {
         let (reader, path) = create_test_profile("stats");
 
@@ -828,7 +1013,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "compression")]
     fn test_reader_compression_type_zstd() {
         use crate::collectors::binary_format::writer::WriteOptions;
 
@@ -837,8 +1021,16 @@ mod tests {
             let mut writer = ProfileWriter::new(&mut buf, WriteOptions::zstd()).unwrap();
             writer.set_python_version(3, 12, 0);
             writer.set_start_timestamp(1_000_000);
-            writer.set_sample_interval(1000);
-            writer.write_sample(1, 0, 1_001_000, StatusFlags::empty(), &[("a.py", "f", 1)]);
+            writer.set_sample_interval(std::num::NonZeroU64::new(1000));
+            writer
+                .write_sample(
+                    tid(1),
+                    pid(1),
+                    1_001_000,
+                    StatusFlags::empty(),
+                    &[("a.py", "f", 1)],
+                )
+                .expect("write profile sample");
             writer.finish().unwrap();
         }
 
@@ -857,15 +1049,15 @@ mod tests {
     fn test_iter_samples() {
         let (reader, path) = create_test_profile("iter_samples");
 
-        let mut cursor = reader.samples();
+        let mut cursor = reader.samples().expect("open sample stream");
         let first_sample = cursor.next().unwrap().unwrap();
-        assert_eq!(first_sample.thread_id, 123);
-        assert_eq!(first_sample.process_id, 0);
+        assert_eq!(first_sample.thread_id.as_u64(), 123);
+        assert_eq!(first_sample.process_id.as_u32(), 1);
         assert_eq!(first_sample.frames.len(), 2);
 
         let second_sample = cursor.next().unwrap().unwrap();
-        assert_eq!(second_sample.thread_id, 456);
-        assert_eq!(second_sample.process_id, 1);
+        assert_eq!(second_sample.thread_id.as_u64(), 456);
+        assert_eq!(second_sample.process_id.as_u32(), 1);
         assert_eq!(second_sample.frames.len(), 1);
 
         assert!(cursor.next().is_none());
@@ -880,28 +1072,34 @@ mod tests {
             let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
             writer.set_python_version(3, 12, 0);
             writer.set_start_timestamp(1_000_000);
-            writer.set_sample_interval(1000);
-            writer.write_sample(
-                7,
-                0,
-                1_001_000,
-                StatusFlags::HAS_GIL,
-                &[("test.py", "func", 1)],
-            );
-            writer.write_sample(
-                7,
-                0,
-                1_002_000,
-                StatusFlags::HAS_GIL,
-                &[("test.py", "func", 1)],
-            );
-            writer.write_sample(
-                7,
-                0,
-                1_003_000,
-                StatusFlags::ON_CPU,
-                &[("test.py", "func", 1)],
-            );
+            writer.set_sample_interval(std::num::NonZeroU64::new(1000));
+            writer
+                .write_sample(
+                    tid(7),
+                    pid(1),
+                    1_001_000,
+                    StatusFlags::HAS_GIL,
+                    &[("test.py", "func", 1)],
+                )
+                .expect("write profile sample");
+            writer
+                .write_sample(
+                    tid(7),
+                    pid(1),
+                    1_002_000,
+                    StatusFlags::HAS_GIL,
+                    &[("test.py", "func", 1)],
+                )
+                .expect("write profile sample");
+            writer
+                .write_sample(
+                    tid(7),
+                    pid(1),
+                    1_003_000,
+                    StatusFlags::ON_CPU,
+                    &[("test.py", "func", 1)],
+                )
+                .expect("write profile sample");
             writer.finish().unwrap();
         }
 
@@ -910,16 +1108,26 @@ mod tests {
         std::fs::write(&temp_path, buf.into_inner()).unwrap();
 
         let reader = ProfileReader::open(&temp_path).unwrap();
-        let mut cursor = reader.replay_records();
-
+        let (cursor, has_record) = reader
+            .replay_records()
+            .expect("open replay stream")
+            .prime()
+            .unwrap();
+        assert!(has_record);
+        let (mut cursor, has_record) = cursor.prime().unwrap();
+        assert!(has_record);
         match cursor.next().unwrap().unwrap() {
             ReplayRecordRef::Sample(_) => {}
             ReplayRecordRef::Repeat(_) => panic!("expected single sample"),
         }
+        let (cursor, has_record) = cursor.prime().unwrap();
+        assert!(has_record);
+        let (mut cursor, has_record) = cursor.prime().unwrap();
+        assert!(has_record);
         match cursor.next().unwrap().unwrap() {
             ReplayRecordRef::Repeat(run) => {
-                assert_eq!(run.thread_id, 7);
-                assert_eq!(run.process_id, 0);
+                assert_eq!(run.thread_id.as_u64(), 7);
+                assert_eq!(run.process_id.as_u32(), 1);
                 assert_eq!(run.frames.len(), 1);
                 assert_eq!(run.entries.len(), 2);
                 assert_eq!(run.entries[0].timestamp_us, 1_002_000);
@@ -930,8 +1138,53 @@ mod tests {
             ReplayRecordRef::Sample(_) => panic!("expected repeat run"),
         }
         assert!(cursor.next().is_none());
+        let (cursor, has_record) = cursor.prime().unwrap();
+        assert!(!has_record);
+        let (_, has_record) = cursor.prime().unwrap();
+        assert!(!has_record);
 
         std::fs::remove_file(&temp_path).ok();
+    }
+
+    #[test]
+    fn test_replay_cursor_priming_propagates_decode_errors() {
+        let mut record = vec![0; 13];
+        record[..8].copy_from_slice(&1_u64.to_le_bytes());
+        record[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        record[12] = u8::MAX;
+        let cursor = ReplayCursor {
+            core: IteratorCore::new(Box::new(Cursor::new(record)), 0, false, 0),
+            primed: None,
+        };
+
+        assert!(matches!(
+            cursor.prime(),
+            Err(Error::InvalidEncoding { byte: u8::MAX })
+        ));
+    }
+
+    #[test]
+    fn sample_cursor_does_not_yield_sample_after_invalid_frame_error() {
+        let mut record = Vec::new();
+        encode_sample(
+            &mut record,
+            tid(7),
+            pid(1),
+            1_000,
+            StatusFlags::HAS_GIL,
+            &[7],
+            &mut ThreadEncoderState::default(),
+        )
+        .unwrap();
+        let mut cursor = SampleCursor {
+            core: IteratorCore::new(Box::new(Cursor::new(record)), 0, false, 0),
+        };
+
+        assert!(matches!(
+            cursor.next(),
+            Some(Err(Error::InvalidFrameIndex { index: 7, count: 0 }))
+        ));
+        assert!(cursor.next().is_none());
     }
 
     #[test]
@@ -941,23 +1194,25 @@ mod tests {
 
         encode_sample(
             &mut buf,
-            7,
-            0,
+            tid(7),
+            pid(1),
             1_000,
             StatusFlags::HAS_GIL,
             &[42],
             &mut state,
-        );
+        )
+        .unwrap();
         state.pending_rle = vec![(1_000, StatusFlags::HAS_GIL); MAX_REPEAT_RUN_LEN + 3];
-        flush_rle(&mut buf, 7, 0, &mut state);
+        flush_rle(&mut buf, tid(7), pid(1), &mut state).unwrap();
 
         let mut cursor = ReplayCursor {
-            core: IteratorCore::new(Ok(Box::new(Cursor::new(buf))), 0, false),
+            core: IteratorCore::new(Box::new(Cursor::new(buf)), 0, false, u32::MAX),
+            primed: None,
         };
 
         match cursor.next().unwrap().unwrap() {
             ReplayRecordRef::Sample(sample) => {
-                assert_eq!(sample.thread_id, 7);
+                assert_eq!(sample.thread_id.as_u64(), 7);
                 assert_eq!(sample.frames, &[42]);
             }
             ReplayRecordRef::Repeat(_) => panic!("expected single sample"),
@@ -965,7 +1220,7 @@ mod tests {
 
         match cursor.next().unwrap().unwrap() {
             ReplayRecordRef::Repeat(run) => {
-                assert_eq!(run.thread_id, 7);
+                assert_eq!(run.thread_id.as_u64(), 7);
                 assert_eq!(run.entries.len(), MAX_REPEAT_RUN_LEN);
             }
             ReplayRecordRef::Sample(_) => panic!("expected repeat chunk"),
@@ -973,7 +1228,7 @@ mod tests {
 
         match cursor.next().unwrap().unwrap() {
             ReplayRecordRef::Repeat(run) => {
-                assert_eq!(run.thread_id, 7);
+                assert_eq!(run.thread_id.as_u64(), 7);
                 assert_eq!(run.entries.len(), 3);
                 assert_eq!(run.entries[0].timestamp_us, 4_098_000);
                 assert_eq!(run.entries[2].timestamp_us, 4_100_000);
@@ -1047,13 +1302,12 @@ mod tests {
 
         // WHEN
         let reader = ProfileReader::open(&path).unwrap();
-        let mut cursor = reader.samples();
-        let first = cursor.next();
+        let first = reader.samples();
 
         // THEN
         assert!(matches!(
             first,
-            Some(Err(Error::UnsupportedCompression { code: 99 }))
+            Err(Error::UnsupportedCompression { code: 99 })
         ));
 
         std::fs::remove_file(&path).ok();
@@ -1066,7 +1320,7 @@ mod tests {
             let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
             writer.set_python_version(3, 13, 0);
             writer.set_start_timestamp(5_000_000);
-            writer.set_sample_interval(500);
+            writer.set_sample_interval(std::num::NonZeroU64::new(500));
             // No samples
             writer.finish().unwrap();
         }
@@ -1082,7 +1336,7 @@ mod tests {
         assert!(reader.strings().is_empty());
         assert!(reader.frames().is_empty());
 
-        let mut cursor = reader.samples();
+        let mut cursor = reader.samples().expect("open sample stream");
         assert!(cursor.next().is_none());
 
         std::fs::remove_file(&temp_path).ok();
@@ -1129,22 +1383,24 @@ mod tests {
             let mut w = ProfileWriter::new(&mut file_buf, WriteOptions::no_compression()).unwrap();
             w.set_python_version(3, 12, 0);
             w.set_start_timestamp(0);
-            w.set_sample_interval(1000);
+            w.set_sample_interval(std::num::NonZeroU64::new(1000));
 
             for i in 0..20u64 {
                 let frames: Vec<(&str, &str, i32)> = (0..5)
                     .map(|j| ("file.py", "func", (i * 5 + j) as i32))
                     .collect();
-                w.write_sample(1, 0, i * 1000, StatusFlags::HAS_GIL, &frames);
+                w.write_sample(tid(1), pid(1), i * 1000, StatusFlags::HAS_GIL, &frames)
+                    .expect("write profile sample");
             }
             for i in 20..30u64 {
                 w.write_sample(
-                    1,
-                    0,
+                    tid(1),
+                    pid(1),
                     i * 1000,
                     StatusFlags::ON_CPU,
                     &[("file.py", "func", 999)],
-                );
+                )
+                .expect("write profile sample");
             }
             w.finish().unwrap();
         }
@@ -1155,7 +1411,7 @@ mod tests {
         let ref_path = temp_dir.join(format!("test_boundary_ref_{}.bin", std::process::id()));
         std::fs::write(&ref_path, &file_data).unwrap();
         let ref_reader = ProfileReader::open(&ref_path).unwrap();
-        let mut ref_cursor = ref_reader.samples();
+        let mut ref_cursor = ref_reader.samples().expect("open sample stream");
         let mut ref_samples = Vec::new();
         while let Some(Ok(sample)) = ref_cursor.next() {
             ref_samples.push(sample.to_owned());
@@ -1173,7 +1429,7 @@ mod tests {
                 start_timestamp: header.start_timestamp_us,
                 needs_swap: false,
                 stream_buf: StreamBuffer::new(Some(Box::new(trickle)), 64, 7),
-                init_error: None,
+                frame_count: u32::MAX,
                 thread_states: FxHashMap::default(),
                 pending_repeat: None,
                 decode_out: Vec::new(),

@@ -9,7 +9,7 @@
 use super::elf_loader;
 use super::types::{ElfSectionInfo, ModuleInfo};
 use crate::error::Result;
-use crate::module_traits::find_module_by_address_sorted;
+use crate::module_traits::SortedModules;
 use crate::FramehopSectionData;
 use crate::ModuleImageBase;
 use crate::{is_python_module, path_to_name, ModuleSource};
@@ -21,13 +21,13 @@ use std::sync::Arc;
 
 /// Module loader for core file analysis.
 ///
-/// Unlike `ModuleManager` which reads from /proc/[pid]/maps,
+/// Unlike `ModuleManager` which reads from `/proc/<pid>/maps`,
 /// `CoreModuleLoader` works with the `SharedLibrary` list from `CoreFileProcess`.
 ///
 /// Creates one `ModuleInfo` per memory mapping with image-wide bases.
 pub struct CoreModuleLoader {
     /// Loaded modules with DWARF info (one per mapping)
-    modules: Box<[ModuleInfo]>,
+    modules: SortedModules<ModuleInfo>,
 
     /// Cached ELF sections by path
     elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
@@ -42,19 +42,18 @@ impl CoreModuleLoader {
     ///   into per-segment mappings from ELF PT_LOAD segments
     ///
     /// # Errors
-    /// This function always succeeds but returns `Result` for API consistency.
-    /// Individual module loading failures are logged and skipped.
+    /// Returns an error if the loaded module address ranges are invalid or
+    /// overlap. Individual module loading failures are logged and skipped.
     pub fn from_shared_libs(libs: &[SharedLibrary]) -> Result<Self> {
         let mut loader = Self {
-            modules: Box::default(),
+            modules: SortedModules::default(),
             elf_cache: HashMap::with_capacity(libs.len()),
         };
         let mut modules = Vec::with_capacity(libs.len());
 
         loader.load_all_modules(libs, &mut modules);
-        crate::module_traits::sort_modules_by_avma_start(&mut modules);
         let module_count = modules.len();
-        loader.modules = modules.into_boxed_slice();
+        loader.modules = SortedModules::new(modules)?;
 
         tracing::debug!(
             name: "Core modules summary",
@@ -88,7 +87,7 @@ impl CoreModuleLoader {
     }
 
     fn module_for_address(&self, addr: u64) -> Option<&ModuleInfo> {
-        find_module_by_address_sorted(&self.modules, addr)
+        self.modules.find(addr)
     }
 
     /// Load a single per-mapping module (from NT_FILE entry).
@@ -259,6 +258,67 @@ mod tests {
     }
 
     #[test]
+    fn test_core_module_loader_rejects_invalid_module_range() {
+        let lib = SharedLibrary {
+            path: std::env::current_exe().unwrap(),
+            avma_start: 0x4000,
+            avma_end: 0x2000,
+            file_off_start: 0,
+            page_size: 0x1000,
+            is_rendezvous: false,
+        };
+
+        let error = match CoreModuleLoader::from_shared_libs(&[lib]) {
+            Ok(_) => panic!("invalid module range must be rejected"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(
+            error,
+            crate::Error::InvalidModuleRange {
+                start: 0x4000,
+                end: 0x2000
+            }
+        ));
+    }
+
+    #[test]
+    fn test_core_module_loader_rejects_overlapping_module_ranges() {
+        let path = std::env::current_exe().unwrap();
+        let libs = [
+            SharedLibrary {
+                path: path.clone(),
+                avma_start: 0x2000,
+                avma_end: 0x4000,
+                file_off_start: 0,
+                page_size: 0x1000,
+                is_rendezvous: false,
+            },
+            SharedLibrary {
+                path,
+                avma_start: 0x3000,
+                avma_end: 0x5000,
+                file_off_start: 0,
+                page_size: 0x1000,
+                is_rendezvous: false,
+            },
+        ];
+
+        let error = match CoreModuleLoader::from_shared_libs(&libs) {
+            Ok(_) => panic!("overlapping module ranges must be rejected"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(
+            error,
+            crate::Error::OverlappingModuleRange {
+                previous_end: 0x4000,
+                start: 0x3000
+            }
+        ));
+    }
+
+    #[test]
     fn test_elf_image_layout_marks_underflow_segment_non_executable() {
         let section_info = fake_underflow_section_info();
         let resolved = elf_loader::ElfImageLayout::new(&section_info)
@@ -274,7 +334,7 @@ mod tests {
         let path = PathBuf::from("/tmp/libshared-page.so");
         let section_info = shared_page_section_info();
         let mut loader = CoreModuleLoader {
-            modules: Box::default(),
+            modules: SortedModules::default(),
             elf_cache: HashMap::from([(path.clone(), Arc::clone(&section_info))]),
         };
         let lib = SharedLibrary {
@@ -296,7 +356,7 @@ mod tests {
     #[test]
     fn test_build_framehop_modules_skips_non_executable_core_mappings() {
         let loader = CoreModuleLoader {
-            modules: vec![
+            modules: SortedModules::new(vec![
                 ModuleInfo {
                     name: "libsodium.so".into(),
                     path: PathBuf::from("/lib/libsodium.so"),
@@ -317,8 +377,8 @@ mod tests {
                     is_executable: true,
                     section_info: Some(fake_exec_section_info()),
                 },
-            ]
-            .into_boxed_slice(),
+            ])
+            .unwrap(),
             elf_cache: HashMap::new(),
         };
 
@@ -330,7 +390,7 @@ mod tests {
 
     #[test]
     fn test_core_find_module_uses_sorted_address_lookup() {
-        let mut modules = vec![
+        let modules = vec![
             ModuleInfo {
                 name: "liblate.so".into(),
                 path: PathBuf::from("/lib/liblate.so"),
@@ -352,9 +412,8 @@ mod tests {
                 section_info: Some(fake_exec_section_info()),
             },
         ];
-        crate::module_traits::sort_modules_by_avma_start(&mut modules);
         let loader = CoreModuleLoader {
-            modules: modules.into_boxed_slice(),
+            modules: SortedModules::new(modules).unwrap(),
             elf_cache: HashMap::new(),
         };
 

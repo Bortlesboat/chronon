@@ -6,12 +6,8 @@ use std::io::{self, Write};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use chronon_formats::collectors::binary_format::{
-    Error as BinaryProfileError, LendingIterator, ProfileReader, ReplayRecordRef,
-};
-use chronon_formats::collectors::{Collector, ReplaySampleInfo};
-use chronon_unwind::native::{HybridFrame, HybridStack};
-use chronon_unwind::types::{FrameInfo, FrameList};
+use chronon_formats::collectors::binary_format::{Error as BinaryProfileError, ProfileReader};
+use chronon_formats::collectors::Collector;
 
 use crate::cli::collector_factory;
 use crate::cli::output::{
@@ -19,11 +15,9 @@ use crate::cli::output::{
 };
 use crate::cli::{OutputFormat, ReplayOutputFormat};
 
+use super::driver::{IdentityReplayPolicy, ReplayDriver, REPLAY_PREPARED_BATCH_LIMIT};
 use super::frame_table::build_frame_table;
-use super::types::{
-    new_replay_progress_bar, replay_effective_pid, statusflags_to_threadstatus, ReplayFrame,
-    ReplayProgress, REPLAY_PREPARED_BATCH_LIMIT,
-};
+use super::types::{new_replay_progress_bar, ReplayError, ReplayFrame};
 
 pub(super) fn run_single(
     out: &mut impl Write,
@@ -75,19 +69,25 @@ pub(super) fn run_single(
         Ok(collector) => collector,
         Err(err) => fatal_with(
             CliDiagnostic::error("Chronon couldn't create the requested replay output collector.")
-                .cause(err)
+                .cause(err.to_string())
                 .fix("Check the requested format and output path, then retry."),
         ),
     };
 
-    let frame_table = build_frame_table(&reader);
+    let frame_table = build_frame_table(&reader).unwrap_or_else(|error| {
+        fatal_with(
+            CliDiagnostic::error("Chronon couldn't read the profile frame table.")
+                .cause(error.to_string())
+                .fix("The profile may be truncated or corrupted."),
+        )
+    });
 
-    replay_with_collector(&reader, &frame_table, collector.as_mut(), 0).unwrap_or_else(|e| {
+    replay_with_collector(&reader, &frame_table, collector.as_mut()).unwrap_or_else(|e| {
         fatal_with(
             CliDiagnostic::error(
                 "Chronon couldn't replay the profile into the requested output format.",
             )
-            .cause(e)
+            .cause(e.to_string())
             .fix("The profile may be truncated or incompatible with the selected output format."),
         )
     });
@@ -100,14 +100,12 @@ fn replay_with_collector(
     reader: &ProfileReader,
     frame_table: &[ReplayFrame],
     collector: &mut dyn Collector,
-    process_id: i32,
-) -> Result<(), String> {
+) -> Result<(), ReplayError> {
     let pb = new_replay_progress_bar(reader.stats().sample_count as u64);
-    let result = replay_with_collector_progress_bounded(
+    let result = replay_with_collector_progress(
         reader,
         frame_table,
         collector,
-        process_id,
         Some(&pb),
         REPLAY_PREPARED_BATCH_LIMIT,
     );
@@ -120,151 +118,29 @@ pub(super) fn replay_with_collector_hidden(
     reader: &ProfileReader,
     frame_table: &[ReplayFrame],
     collector: &mut dyn Collector,
-    process_id: i32,
-) -> Result<(), String> {
-    replay_with_collector_progress_bounded(
+) -> Result<(), ReplayError> {
+    replay_with_collector_progress(
         reader,
         frame_table,
         collector,
-        process_id,
         None,
         REPLAY_PREPARED_BATCH_LIMIT,
     )
 }
 
-fn flush_prepared_samples(
-    collector: &mut dyn Collector,
-    process_id: i32,
-    thread_id: u64,
-    frame_list: &FrameList,
-    prepared: &mut Vec<ReplaySampleInfo>,
-) -> Result<(), String> {
-    if prepared.is_empty() {
-        return Ok(());
-    }
-
-    collector
-        .replay_collect_prepared(process_id, thread_id, frame_list, prepared)
-        .map_err(|e| format!("Failed to collect replay sample: {e}"))?;
-    prepared.clear();
-    Ok(())
-}
-
-fn replay_with_collector_progress_bounded(
+fn replay_with_collector_progress(
     reader: &ProfileReader,
     frame_table: &[ReplayFrame],
     collector: &mut dyn Collector,
-    process_id: i32,
     pb: Option<&ProgressBar>,
     prepared_batch_limit: usize,
-) -> Result<(), String> {
-    let prepared_batch_limit = prepared_batch_limit.max(1);
-    let mut prepared = Vec::with_capacity(prepared_batch_limit.min(8));
-    let mut cursor = reader.replay_records();
-    let mut progress = ReplayProgress::new(pb);
-    while let Some(result) = cursor.next() {
-        let record = result.map_err(|e| format!("Failed to read sample: {e}"))?;
-        match record {
-            ReplayRecordRef::Sample(sample) => {
-                let status = statusflags_to_threadstatus(sample.status);
-                let effective_pid = replay_effective_pid(sample.process_id, process_id);
-                if collector
-                    .replay_prepare_sample(
-                        effective_pid,
-                        sample.thread_id,
-                        sample.timestamp_us,
-                        status,
-                    )
-                    .map_err(|e| format!("Failed to prepare replay sample: {e}"))?
-                {
-                    let frame_list = sample_to_frame_list(frame_table, sample.frames);
-                    let info = [ReplaySampleInfo {
-                        timestamp_us: sample.timestamp_us,
-                        status,
-                    }];
-                    collector
-                        .replay_collect_prepared(
-                            effective_pid,
-                            sample.thread_id,
-                            &frame_list,
-                            &info,
-                        )
-                        .map_err(|e| format!("Failed to collect replay sample: {e}"))?;
-                }
-                progress.inc(1);
-            }
-            ReplayRecordRef::Repeat(run) => {
-                prepared.clear();
-                let effective_pid = replay_effective_pid(run.process_id, process_id);
-                let mut frame_list: Option<FrameList> = None;
-                for entry in run.entries {
-                    let status = statusflags_to_threadstatus(entry.status);
-                    if collector
-                        .replay_prepare_sample(
-                            effective_pid,
-                            run.thread_id,
-                            entry.timestamp_us,
-                            status,
-                        )
-                        .map_err(|e| format!("Failed to prepare replay sample: {e}"))?
-                    {
-                        let fl = frame_list
-                            .get_or_insert_with(|| sample_to_frame_list(frame_table, run.frames));
-                        prepared.push(ReplaySampleInfo {
-                            timestamp_us: entry.timestamp_us,
-                            status,
-                        });
-                        if prepared.len() >= prepared_batch_limit {
-                            flush_prepared_samples(
-                                collector,
-                                effective_pid,
-                                run.thread_id,
-                                fl,
-                                &mut prepared,
-                            )?;
-                        }
-                    }
-                }
-                if let Some(fl) = frame_list.as_ref() {
-                    flush_prepared_samples(
-                        collector,
-                        effective_pid,
-                        run.thread_id,
-                        fl,
-                        &mut prepared,
-                    )?;
-                }
-                progress.inc(run.entries.len() as u64);
-            }
-        }
-    }
-    progress.flush();
-    Ok(())
-}
-
-pub(super) fn sample_to_frame_list(
-    frame_table: &[ReplayFrame],
-    frame_indices: &[u32],
-) -> FrameList {
-    // The binary format stores frames in root→leaf (flamegraph) order,
-    // but FrameList::owned expects leaf→root (stack) order because
-    // iter_all_flamegraph_order() reverses with .iter().rev().
-    let frames: Vec<HybridFrame> = frame_indices
-        .iter()
-        .rev()
-        .map(|&idx| {
-            frame_table.get(idx as usize).cloned().map_or_else(
-                || HybridFrame::Python(FrameInfo::synthetic("<?>")),
-                |frame| match frame {
-                    ReplayFrame::Python(frame) => HybridFrame::Python(frame),
-                    ReplayFrame::Native(frame) => {
-                        super::merge::replay_native_frame_to_hybrid(frame)
-                    }
-                },
-            )
-        })
-        .collect();
-    FrameList::from_hybrid(HybridStack::with_frames(frames))
+) -> Result<(), ReplayError> {
+    let mut cursor = reader.replay_records()?;
+    let mut policy = IdentityReplayPolicy;
+    let mut driver = ReplayDriver::new(collector, pb, prepared_batch_limit);
+    let result = driver.run(&mut cursor, frame_table, &mut policy);
+    driver.flush_progress();
+    result
 }
 
 fn truncated_profile_diagnostic(input: &str) -> CliDiagnostic {
@@ -339,10 +215,11 @@ fn print_metadata(out: &mut impl Write, input: &str, reader: &ProfileReader) -> 
     )?;
     field("File size:", &format_args!("{} bytes", stats.file_size))?;
     field("Compression:", &stats.compression)?;
-    field(
-        "Sample interval:",
-        &format_args!("{} \u{03bc}s", reader.sample_interval()),
-    )
+    let sample_interval = reader.sample_interval().map_or_else(
+        || "unspecified".to_string(),
+        |value| format!("{value} \u{03bc}s"),
+    );
+    field("Sample interval:", &sample_interval)
 }
 
 pub(super) fn finish_replay_output(
@@ -356,11 +233,11 @@ pub(super) fn finish_replay_output(
         ProgressDrawTarget::hidden()
     };
     let spinner = ProgressBar::with_draw_target(None, draw_target);
-    spinner.set_style(
-        ProgressStyle::with_template("  {spinner:.cyan} Writing {msg}...")
-            .unwrap()
-            .tick_chars("\u{28fe}\u{28fd}\u{28fb}\u{28f7}\u{28ef}\u{28df}\u{28bf}\u{287f} "),
-    );
+    if let Ok(style) = ProgressStyle::with_template("  {spinner:.cyan} Writing {msg}...") {
+        spinner.set_style(
+            style.tick_chars("\u{28fe}\u{28fd}\u{28fb}\u{28f7}\u{28ef}\u{28df}\u{28bf}\u{287f} "),
+        );
+    }
     spinner.set_message(output.to_string());
     spinner.enable_steady_tick(std::time::Duration::from_millis(80));
 
@@ -385,14 +262,16 @@ pub(super) mod tests {
     use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader, StatusFlags};
     use chronon_formats::collectors::{BinaryCollector, Collector, GeckoCollector, GeckoOptions};
     use chronon_unwind::native::{
-        HybridFrame, HybridStack, NativeFrame, NativeSymbol, SourceLocation,
+        HybridFrame, HybridStack, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation,
     };
     use chronon_unwind::python::stack::ThreadStatus;
     use chronon_unwind::types::{FrameInfo, FrameList, FrameRef, LocationInfo};
     use tempfile::NamedTempFile;
 
+    use super::super::driver::materialize_frame_list;
     use super::super::frame_table::build_frame_table;
-    use super::{replay_with_collector_hidden, sample_to_frame_list, statusflags_to_threadstatus};
+    use super::super::types::statusflags_to_threadstatus;
+    use super::replay_with_collector_hidden;
 
     pub(in super::super) fn simple_frame_list(func: &str) -> FrameList {
         FrameList::owned(vec![FrameInfo::new(
@@ -414,7 +293,13 @@ pub(super) mod tests {
         samples: &[(i32, u64, u64, ThreadStatus, &str)],
     ) -> io::Result<()> {
         let output = path.to_string_lossy().into_owned();
-        let mut collector = BinaryCollector::new(&output, (3, 14, 0), 1_000_000, 1_000, false)?;
+        let mut collector = BinaryCollector::new(
+            &output,
+            (3, 14, 0),
+            1_000_000,
+            std::num::NonZeroU64::new(1_000),
+            false,
+        )?;
         for &(process_id, thread_id, timestamp_us, status, func_name) in samples {
             let frame_list = simple_frame_list(func_name);
             collector.collect(process_id, thread_id, timestamp_us, &frame_list, status)?;
@@ -436,8 +321,14 @@ pub(super) mod tests {
         let temp = NamedTempFile::new().expect("temp file");
         let output = temp.path().to_string_lossy().into_owned();
 
-        let mut collector = BinaryCollector::new(&output, (3, 14, 0), 1_000_000, 1_000, false)
-            .expect("binary collector");
+        let mut collector = BinaryCollector::new(
+            &output,
+            (3, 14, 0),
+            1_000_000,
+            std::num::NonZeroU64::new(1_000),
+            false,
+        )
+        .expect("binary collector");
         let python = FrameInfo::new(
             "test.py",
             LocationInfo {
@@ -454,7 +345,7 @@ pub(super) mod tests {
             pc: 0x1234,
             sp: 0,
             symbol: Some(
-                NativeSymbol::new(
+                NativeSymbol::with_flags(
                     "native_func",
                     SourceLocation {
                         file: Some(Rc::from("/src/native.c")),
@@ -464,8 +355,7 @@ pub(super) mod tests {
                     },
                     "libnative.so",
                     0,
-                    false,
-                    false,
+                    NativeSymbolFlags::default(),
                 )
                 .into(),
             ),
@@ -482,13 +372,13 @@ pub(super) mod tests {
         Box::new(collector).finish(&output).expect("finish binary");
 
         let reader = ProfileReader::open(&output).expect("open binary");
-        let frame_table = build_frame_table(&reader);
-        let mut samples = reader.samples();
+        let frame_table = build_frame_table(&reader).expect("build frame table");
+        let mut samples = reader.samples().expect("open sample stream");
         let sample = samples
             .next()
             .expect("sample result")
             .expect("decoded sample");
-        let rebuilt = sample_to_frame_list(&frame_table, sample.frames);
+        let rebuilt = materialize_frame_list(&frame_table, sample.frames);
         let frames: Vec<_> = rebuilt.iter_all().collect();
 
         assert_eq!(frames.len(), 2);
@@ -501,17 +391,23 @@ pub(super) mod tests {
         let spool = NamedTempFile::new().expect("temp spool");
         let spool_path = spool.path().to_string_lossy().into_owned();
 
-        let mut binary = BinaryCollector::new(&spool_path, (3, 14, 0), 1_000_000, 1_000, false)
-            .expect("binary collector");
+        let mut binary = BinaryCollector::new(
+            &spool_path,
+            (3, 14, 0),
+            1_000_000,
+            std::num::NonZeroU64::new(1_000),
+            false,
+        )
+        .expect("binary collector");
         let frame_list = simple_frame_list("func");
         binary
-            .collect(0, 7, 1_001_000, &frame_list, ThreadStatus::HAS_GIL)
+            .collect(7, 7, 1_001_000, &frame_list, ThreadStatus::HAS_GIL)
             .expect("collect active sample");
         binary
-            .collect(0, 7, 1_002_000, &frame_list, ThreadStatus::empty())
+            .collect(7, 7, 1_002_000, &frame_list, ThreadStatus::empty())
             .expect("collect idle sample");
         binary
-            .collect(0, 7, 1_003_000, &frame_list, ThreadStatus::HAS_GIL)
+            .collect(7, 7, 1_003_000, &frame_list, ThreadStatus::HAS_GIL)
             .expect("collect active sample");
         Box::new(binary).finish(&spool_path).expect("finish binary");
 
@@ -520,7 +416,7 @@ pub(super) mod tests {
         let mut gecko = GeckoCollector::with_options(
             &output_path,
             1_000_000,
-            1_000,
+            std::num::NonZeroU64::new(1_000),
             GeckoOptions {
                 skip_idle: true,
                 ..Default::default()
@@ -529,8 +425,8 @@ pub(super) mod tests {
         .expect("create gecko collector");
 
         let reader = ProfileReader::open(&spool_path).expect("open binary");
-        let frame_table = build_frame_table(&reader);
-        replay_with_collector_hidden(&reader, &frame_table, &mut gecko, 0).expect("replay binary");
+        let frame_table = build_frame_table(&reader).expect("build frame table");
+        replay_with_collector_hidden(&reader, &frame_table, &mut gecko).expect("replay binary");
         Box::new(gecko).finish(&output_path).expect("finish gecko");
 
         let json: serde_json::Value =

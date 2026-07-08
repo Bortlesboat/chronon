@@ -44,7 +44,8 @@ impl AsRef<[u8]> for SectionBytes {
 #[derive(Debug, Clone)]
 pub struct VmSubData {
     page_aligned_data: VmData,
-    address_range: Range<u64>,
+    slice_offset: usize,
+    slice_len: usize,
 }
 
 impl VmSubData {
@@ -54,32 +55,37 @@ impl VmSubData {
     /// Returns an error if the range overflows or the remap fails.
     pub fn map_from_task(task: mach_port_t, address: u64, size: u64) -> Result<Self> {
         if size == 0 {
-            return Err(Error::RuntimeError(
-                "Cannot remap an empty remote memory range".to_string(),
+            return Err(remote_memory_error(
+                "range validation",
+                "cannot remap an empty range",
             ));
         }
 
         let last_byte = address
             .checked_add(size - 1)
-            .ok_or_else(|| Error::RuntimeError("Remote memory range overflowed".to_string()))?;
+            .ok_or_else(|| remote_memory_error("range validation", "range overflowed"))?;
         let aligned_start_addr = trunc_page(address);
         let aligned_end_addr = page_end(last_byte)?;
         let aligned_size = aligned_end_addr
             .checked_sub(aligned_start_addr)
-            .ok_or_else(|| Error::RuntimeError("Remote memory range overflowed".to_string()))?;
-        let range_end = checked_range_end(address, size, "Remote memory range")?;
+            .ok_or_else(|| remote_memory_error("range alignment", "range overflowed"))?;
+        let slice_offset = usize::try_from(address - aligned_start_addr)
+            .map_err(|_| Error::IntegerOverflow("remote memory offset"))?;
+        let slice_len =
+            usize::try_from(size).map_err(|_| Error::IntegerOverflow("remote memory size"))?;
 
         Ok(Self {
             page_aligned_data: VmData::map_from_task(task, aligned_start_addr, aligned_size)?,
-            address_range: address..range_end,
+            slice_offset,
+            slice_len,
         })
     }
 
     /// Get the full byte slice for the original (pre-alignment) address range.
     pub fn get_full_slice(&self) -> &[u8] {
         self.page_aligned_data
-            .get_slice(self.address_range.clone())
-            .expect("VmSubData address range is validated during construction")
+            .mapping
+            .validated_slice(self.slice_offset, self.slice_len)
     }
 }
 
@@ -155,11 +161,19 @@ fn trunc_page(address: u64) -> u64 {
     unsafe { mach_vm_trunc_page(address) }
 }
 
+fn remote_memory_error(operation: &'static str, detail: impl Into<String>) -> Error {
+    Error::RemoteMemory {
+        operation,
+        detail: detail.into(),
+    }
+}
+
 fn checked_range_end(start: u64, len: u64, context: &str) -> Result<u64> {
     start.checked_add(len).ok_or_else(|| {
-        Error::RuntimeError(format!(
-            "{context} overflowed: start=0x{start:x}, len={len}"
-        ))
+        remote_memory_error(
+            "range calculation",
+            format!("{context} overflowed: start=0x{start:x}, len={len}"),
+        )
     })
 }
 
@@ -219,23 +233,26 @@ fn map_remote_range(
     let aligned_addr = trunc_page(original_address);
     let page_size = page_size_u64();
     if aligned_addr != original_address {
-        return Err(Error::RuntimeError(format!(
-            "mach_vm_remap requires a page-aligned address, got 0x{original_address:x}"
-        )));
+        return Err(remote_memory_error(
+            "range alignment",
+            format!("mach_vm_remap requires a page-aligned address, got 0x{original_address:x}"),
+        ));
     }
     if size == 0 || !size.is_multiple_of(page_size) {
-        return Err(Error::RuntimeError(format!(
-            "mach_vm_remap requires a non-zero page-aligned size, got {size}"
-        )));
+        return Err(remote_memory_error(
+            "range alignment",
+            format!("mach_vm_remap requires a non-zero page-aligned size, got {size}"),
+        ));
     }
 
     let remapped = remap_pages(task, original_address, size)?;
 
     if remapped.cur_protection & VM_PROT_READ == 0 {
         deallocate_pages(remapped.data, size);
-        return Err(Error::RuntimeError(format!(
-            "Remapped remote range 0x{original_address:x} is not readable"
-        )));
+        return Err(remote_memory_error(
+            "protection validation",
+            format!("Remapped remote range 0x{original_address:x} is not readable"),
+        ));
     }
 
     let range_end = checked_range_end(original_address, size, "Remote mapping range")?;
@@ -257,29 +274,41 @@ fn slice_from_mapping<'a>(
 
 fn resolve_subrange(base_range: &Range<u64>, address_range: &Range<u64>) -> Result<(usize, usize)> {
     if address_range.start > address_range.end {
-        return Err(Error::RuntimeError(format!(
-            "Remote subrange start exceeds end: 0x{:x}..0x{:x}",
-            address_range.start, address_range.end
-        )));
+        return Err(remote_memory_error(
+            "subrange validation",
+            format!(
+                "Remote subrange start exceeds end: 0x{:x}..0x{:x}",
+                address_range.start, address_range.end
+            ),
+        ));
     }
     if address_range.start < base_range.start || address_range.end > base_range.end {
-        return Err(Error::RuntimeError(format!(
-            "Remote subrange 0x{:x}..0x{:x} is outside mapping 0x{:x}..0x{:x}",
-            address_range.start, address_range.end, base_range.start, base_range.end
-        )));
+        return Err(remote_memory_error(
+            "subrange validation",
+            format!(
+                "Remote subrange 0x{:x}..0x{:x} is outside mapping 0x{:x}..0x{:x}",
+                address_range.start, address_range.end, base_range.start, base_range.end
+            ),
+        ));
     }
 
     let offset = usize::try_from(address_range.start - base_range.start).map_err(|_| {
-        Error::RuntimeError(format!(
-            "Remote subrange offset does not fit usize: 0x{:x}..0x{:x}",
-            address_range.start, address_range.end
-        ))
+        remote_memory_error(
+            "subrange conversion",
+            format!(
+                "Remote subrange offset does not fit usize: 0x{:x}..0x{:x}",
+                address_range.start, address_range.end
+            ),
+        )
     })?;
     let len = usize::try_from(address_range.end - address_range.start).map_err(|_| {
-        Error::RuntimeError(format!(
-            "Remote subrange length does not fit usize: 0x{:x}..0x{:x}",
-            address_range.start, address_range.end
-        ))
+        remote_memory_error(
+            "subrange conversion",
+            format!(
+                "Remote subrange length does not fit usize: 0x{:x}..0x{:x}",
+                address_range.start, address_range.end
+            ),
+        )
     })?;
 
     Ok((offset, len))
@@ -295,28 +324,43 @@ impl VmMapping {
     fn new(data: mach_vm_address_t, data_size: usize) -> Result<Self> {
         let data = NonNull::new(data as *mut u8).ok_or_else(|| {
             deallocate_pages(data, data_size as mach_vm_size_t);
-            Error::RuntimeError("mach_vm_remap returned a null mapping".to_string())
+            remote_memory_error("mapping", "mach_vm_remap returned a null mapping")
         })?;
         Ok(Self { data, data_size })
     }
 
     fn get_slice(&self, offset: usize, len: usize) -> Result<&[u8]> {
         let end = offset.checked_add(len).ok_or_else(|| {
-            Error::RuntimeError(format!(
-                "VmMapping slice overflow: offset={offset}, len={len}, size={}",
-                self.data_size
-            ))
+            remote_memory_error(
+                "slice validation",
+                format!(
+                    "VmMapping slice overflow: offset={offset}, len={len}, size={}",
+                    self.data_size
+                ),
+            )
         })?;
         if end > self.data_size {
-            return Err(Error::RuntimeError(format!(
-                "VmMapping slice out of bounds: offset={offset}, len={len}, size={}",
-                self.data_size
-            )));
+            return Err(remote_memory_error(
+                "slice validation",
+                format!(
+                    "VmMapping slice out of bounds: offset={offset}, len={len}, size={}",
+                    self.data_size
+                ),
+            ));
         }
 
         // SAFETY: `VmMapping` owns a readable Mach mapping for `data_size` bytes and
         // callers only request in-bounds subranges of that mapping.
         Ok(unsafe { std::slice::from_raw_parts(self.data.as_ptr().add(offset), len) })
+    }
+
+    fn validated_slice(&self, offset: usize, len: usize) -> &[u8] {
+        debug_assert!(offset
+            .checked_add(len)
+            .is_some_and(|end| end <= self.data_size));
+        // SAFETY: VmSubData computes this range from the successfully remapped
+        // page range and keeps the owning mapping alive for the returned slice.
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr().add(offset), len) }
     }
 }
 
@@ -364,7 +408,7 @@ impl ForeignMemory {
         let end = checked_range_end(address, 8, "Address overflow reading u64")?;
         let slice = self.get_slice(address..end)?;
         let bytes: [u8; 8] = slice.try_into().map_err(|_| {
-            Error::RuntimeError(format!("Failed to decode remote u64 at 0x{address:x}"))
+            remote_memory_error("decode", format!("failed to decode u64 at 0x{address:x}"))
         })?;
         Ok(u64::from_ne_bytes(bytes))
     }
@@ -386,7 +430,7 @@ impl ForeignMemory {
         let mut offset = 0usize;
         let requested_end = address
             .checked_add(max_len as u64)
-            .ok_or_else(|| Error::RuntimeError("Remote memory range overflowed".to_string()))?;
+            .ok_or_else(|| remote_memory_error("range validation", "range overflowed"))?;
 
         while offset < max_len {
             let start = address + offset as u64;
@@ -402,9 +446,10 @@ impl ForeignMemory {
         }
 
         if buffer.is_empty() {
-            Err(Error::RuntimeError(format!(
-                "Failed to remap any remote memory at 0x{address:x}"
-            )))
+            Err(remote_memory_error(
+                "remap",
+                format!("Failed to remap any remote memory at 0x{address:x}"),
+            ))
         } else {
             Ok(buffer)
         }
@@ -424,7 +469,7 @@ impl ForeignMemory {
         let last_byte_addr = address_range
             .end
             .checked_sub(1)
-            .ok_or_else(|| Error::RuntimeError("Empty remote memory range".to_string()))?;
+            .ok_or_else(|| remote_memory_error("range validation", "empty range"))?;
         if let Some(index) = self.data.iter().position(|data| {
             data.address_range.start <= first_byte_addr && data.address_range.end > last_byte_addr
         }) {
@@ -474,7 +519,9 @@ mod tests {
 
     #[test]
     fn resolve_subrange_rejects_reversed_ranges() {
-        let err = resolve_subrange(&(0x1000..0x2000), &(0x1100..0x1000)).unwrap_err();
+        let ascending = 0x1000..0x1100;
+        let reversed = ascending.end..ascending.start;
+        let err = resolve_subrange(&(0x1000..0x2000), &reversed).unwrap_err();
         assert!(err.to_string().contains("start exceeds end"));
     }
 

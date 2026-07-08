@@ -27,7 +27,7 @@ pub(super) use error::StartupError;
 pub(super) use types::{ForkedChildPolicy, StartupProbeContext, StartupTarget};
 
 use discovery::cleanup_failed_spawn_startup_child;
-use error::{attached_pid_startup_diagnostic, is_initial_attach_timeout};
+use error::attached_pid_startup_diagnostic;
 use event::{AttachedPidStartupAdapter, TracedStartupAdapter, UntracedStartupAdapter};
 use probe::{attach_traced_startup, finish_startup_probe, probe_startup, run_startup_loop};
 use types::{StartupProbeDeadline, StartupResult};
@@ -46,23 +46,31 @@ pub(super) fn run_spawn_startup(
     child: &mut Child,
     context: StartupProbeContext<'_>,
 ) -> StartupResult<StartupTarget> {
-    let pid = child.id() as i32;
+    let pid = super::lifecycle::child_pid(child).map_err(|source| StartupError::Operation {
+        step: "validate spawned process ID",
+        source: Box::new(source),
+    })?;
     tracing::debug!(
         target: "chronon::startup::probe",
         pid,
         executable = context.executable,
         launch_kind = ?context.launch_kind,
         direct_binary_launch = context.direct_binary_launch,
-        mode = context.opts.capture.mode.name(),
-        native = context.opts.capture.native,
-        native_only = context.opts.capture.native_only,
+        mode = context.opts.capture.mode().name(),
+        native = context.opts.capture.native(),
+        native_only = context.opts.capture.native_only(),
         "spawn startup probing requested"
     );
     let (session, deadlines) =
         match attach_traced_startup(pid, context, SpawnTraceSession::attach_traceme_child) {
             Ok(parts) => parts,
             Err(err) => {
-                if is_initial_attach_timeout(&err) {
+                if matches!(
+                    err,
+                    StartupError::TimedOut {
+                        wait: chronon_suspend::spawn_tracing::SpawnTraceWait::InitialTraceStop
+                    }
+                ) {
                     if let Some(recovered) = context.recover_initial_attach_timeout(pid) {
                         return match recovered {
                             Ok(unwinder) => Ok(StartupTarget::new(pid, unwinder)),
@@ -82,10 +90,16 @@ pub(super) fn run_spawn_startup(
     let mut adapter = TracedStartupAdapter { session };
     let probe = probe_startup(&mut adapter, context, &deadlines);
     let TracedStartupAdapter { session } = adapter;
-    let recorded_exit = session.detach_and_take_exit();
-    let result = match probe {
-        Ok(probe) => finish_startup_probe(pid, context, probe),
-        Err(err) => Err(err),
+    let (result, recorded_exit) = match (probe, session.detach_and_take_exit()) {
+        (Ok(probe), Ok(recorded_exit)) => {
+            (finish_startup_probe(pid, context, probe), recorded_exit)
+        }
+        (Ok(_), Err(error)) => (
+            Err(StartupError::operation("detach startup tracer", error)),
+            None,
+        ),
+        (Err(err), Ok(recorded_exit)) => (Err(err), recorded_exit),
+        (Err(err), Err(error)) => (Err(err.with_cleanup(error)), None),
     };
     match result {
         Ok(mut target) => {
@@ -128,7 +142,10 @@ pub(super) fn run_untraced_spawn_startup(
     child: &mut Child,
     context: StartupProbeContext<'_>,
 ) -> StartupResult<StartupTarget> {
-    let pid = child.id() as i32;
+    let pid = super::lifecycle::child_pid(child).map_err(|source| StartupError::Operation {
+        step: "validate spawned process ID",
+        source: Box::new(source),
+    })?;
     let deadlines = StartupProbeDeadline::from_deadline(Instant::now() + context.startup_timeout());
     let mut adapter = UntracedStartupAdapter { child, pid };
     run_startup_loop(&mut adapter, context, &deadlines)
@@ -142,9 +159,9 @@ pub(super) fn run_attached_pid_startup_raw(
         target: "chronon::startup::probe",
         pid,
         executable = context.executable,
-        mode = context.opts.capture.mode.name(),
-        native = context.opts.capture.native,
-        native_only = context.opts.capture.native_only,
+        mode = context.opts.capture.mode().name(),
+        native = context.opts.capture.native(),
+        native_only = context.opts.capture.native_only(),
         "attached pid startup probing requested"
     );
 

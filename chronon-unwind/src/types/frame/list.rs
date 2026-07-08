@@ -1,5 +1,6 @@
 //! Frame list types for efficient stack representation.
 
+use std::borrow::Cow;
 use std::iter::FusedIterator;
 use std::rc::Rc;
 
@@ -83,6 +84,76 @@ impl FrameRef<'_> {
             FrameRef::Native(f) => f.symbol.as_ref().map_or("<unknown>", |s| s.name.as_ref()),
         }
     }
+
+    /// Get the display name for this frame.
+    ///
+    /// Unsymbolized native frames use their program counter so callers do not
+    /// collapse distinct frames into a shared unknown label.
+    #[must_use]
+    pub fn display_name(&self) -> Cow<'_, str> {
+        match self {
+            FrameRef::Python(f) => Cow::Borrowed(f.func_name.as_ref()),
+            FrameRef::Native(f) => f.symbol.as_ref().map_or_else(
+                || Cow::Owned(format!("<0x{:x}>", f.pc)),
+                |s| Cow::Borrowed(s.name.as_ref()),
+            ),
+        }
+    }
+
+    /// Get the source file, falling back to the native module and then
+    /// `<unknown>` when no source information is available.
+    #[must_use]
+    pub fn file_name(&self) -> &str {
+        match self {
+            FrameRef::Python(f) => f.file_name.as_ref(),
+            FrameRef::Native(f) => match &f.symbol {
+                Some(symbol) => symbol.file.as_deref().unwrap_or(symbol.module.as_ref()),
+                None => "<unknown>",
+            },
+        }
+    }
+
+    /// Get the native module, or `<unknown>` for unsymbolized and Python frames.
+    #[must_use]
+    pub fn module_or_unknown(&self) -> &str {
+        match self {
+            FrameRef::Python(_) => "<unknown>",
+            FrameRef::Native(f) => f.symbol.as_ref().map_or("<unknown>", |s| s.module.as_ref()),
+        }
+    }
+
+    /// Get the line number for this frame, if available.
+    #[must_use]
+    pub fn line(&self) -> Option<u32> {
+        match self {
+            FrameRef::Python(f) => u32::try_from(f.location.lineno).ok(),
+            FrameRef::Native(f) => f.symbol.as_ref().and_then(|s| s.line),
+        }
+    }
+
+    /// Get the Python frame if this is a Python frame.
+    #[must_use]
+    pub fn as_python(&self) -> Option<&FrameInfo> {
+        match self {
+            FrameRef::Python(f) => Some(f),
+            FrameRef::Native(_) => None,
+        }
+    }
+
+    /// Get the native frame if this is a native frame.
+    #[must_use]
+    pub fn as_native(&self) -> Option<&NativeFrame> {
+        match self {
+            FrameRef::Python(_) => None,
+            FrameRef::Native(f) => Some(f),
+        }
+    }
+
+    /// Check whether the frame's function name exactly matches `name`.
+    #[must_use]
+    pub fn is_func(&self, name: &str) -> bool {
+        self.func_name() == name
+    }
 }
 
 impl FrameList {
@@ -105,10 +176,7 @@ impl FrameList {
         }
     }
 
-    /// Create a frame list from a fully cached stack (cache hit).
-    ///
-    /// Used internally by the frame cache. Not part of the public API.
-    #[doc(hidden)]
+    /// Wrap shared frames without copying them.
     #[inline]
     #[must_use]
     pub fn from_cache(cached: Rc<Vec<FrameInfo>>) -> Self {
@@ -121,14 +189,11 @@ impl FrameList {
         }
     }
 
-    /// Create a frame list with fresh frames and a cached tail (partial cache hit).
-    ///
-    /// Used internally by the frame cache. Not part of the public API.
+    /// Create a frame list with fresh frames and a shared tail.
     ///
     /// # Panics
     ///
     /// Panics in debug builds if `cached_start_idx > cached_tail.len()`.
-    #[doc(hidden)]
     #[inline]
     #[must_use]
     pub fn chain(
@@ -193,17 +258,7 @@ impl FrameList {
 
     /// Get a stable cache ID if this stack is fully cached.
     ///
-    /// Returns `Some(id)` if the stack is a pure cache hit (no fresh frames),
-    /// where `id` is a pointer-based identifier derived from the underlying `Rc`.
-    /// Different `FrameLists` with the same `cache_id` share identical frame data.
-    ///
-    /// Returns `None` for owned frames, partial cache hits, or hybrid stacks.
-    ///
-    /// # Lifetime and Validity
-    ///
-    /// The cache ID is only meaningful during the lifetime of the underlying `Rc`.
-    /// Use this for sample deduplication within a single profiling session,
-    /// not for persistent storage or cross-session comparison.
+    /// The ID is meaningful only while the underlying shared frame storage is alive.
     #[inline]
     #[must_use]
     pub fn cache_id(&self) -> Option<usize> {
@@ -240,7 +295,7 @@ impl FrameList {
     /// Iterate over Python frames in stack order (top to bottom).
     ///
     /// For hybrid stacks, this only returns Python frames (native frames are skipped).
-    /// Use `iter_all_flamegraph_order()` to iterate over all frames including native.
+    /// Use `iter_all()` to iterate over all frames including native.
     #[inline]
     #[must_use]
     pub fn iter(&self) -> FrameListIter<'_> {
@@ -351,35 +406,6 @@ impl FrameList {
                     HybridFrame::Native(_) => None,
                 })
                 .collect(),
-        }
-    }
-
-    /// Extract the underlying hybrid stack, if present.
-    #[inline]
-    pub(crate) fn into_hybrid(self) -> Option<HybridStack> {
-        match self.inner {
-            FrameListInner::Hybrid(h) => Some(h),
-            FrameListInner::Owned(_) | FrameListInner::Cached { .. } => None,
-        }
-    }
-
-    /// Get the cached Rc if this is a pure cache hit.
-    ///
-    /// Returns `Some(&Rc<Vec<FrameInfo>>)` if:
-    /// - This is a cached frame list
-    /// - There are no fresh frames
-    /// - The start index is 0 (full cache, not partial)
-    ///
-    /// This is used internally by the frame cache for storing frames.
-    #[inline]
-    pub(crate) fn as_cached_rc(&self) -> Option<&Rc<Vec<FrameInfo>>> {
-        match &self.inner {
-            FrameListInner::Cached {
-                fresh,
-                tail,
-                start_idx,
-            } if fresh.is_empty() && *start_idx == 0 => Some(tail),
-            _ => None,
         }
     }
 }
@@ -635,6 +661,7 @@ impl FusedIterator for FrameListAllStackIter<'_> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::{NativeSymbol, NativeSymbolFlags, SourceLocation};
     use chronon_python_engine::LocationInfo;
 
     /// Helper to create a test `FrameInfo`.
@@ -665,9 +692,6 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert!(!list.is_empty());
         assert!(!list.is_hybrid());
-
-        // Should have a cache_id (pure cache hit)
-        assert!(list.cache_id().is_some());
     }
 
     #[test]
@@ -683,9 +707,6 @@ mod tests {
 
         // fresh (1) + cached[1..] (2) = 3
         assert_eq!(list.len(), 3);
-
-        // Partial cache hit - no cache_id
-        assert!(list.cache_id().is_none());
     }
 
     #[test]
@@ -810,37 +831,6 @@ mod tests {
     }
 
     #[test]
-    fn test_frame_list_as_cached_rc_some() {
-        let cached = Rc::new(vec![
-            make_frame("a", "cache.py", 1),
-            make_frame("b", "cache.py", 2),
-        ]);
-
-        // Pure cache hit: empty fresh, start_idx = 0
-        let list = FrameList::from_cache(Rc::clone(&cached));
-
-        let result = list.as_cached_rc();
-        assert!(result.is_some());
-        assert!(Rc::ptr_eq(result.unwrap(), &cached));
-    }
-
-    #[test]
-    fn test_frame_list_as_cached_rc_none() {
-        // Owned variant - no cached Rc
-        let list1 = FrameList::owned(vec![make_frame("a", "test.py", 1)]);
-        assert!(list1.as_cached_rc().is_none());
-
-        // Chain with non-empty fresh
-        let cached = Rc::new(vec![make_frame("c", "cache.py", 1)]);
-        let list2 = FrameList::chain(vec![make_frame("f", "new.py", 1)], Rc::clone(&cached), 0);
-        assert!(list2.as_cached_rc().is_none());
-
-        // Chain with start_idx > 0
-        let list3 = FrameList::chain(vec![], cached, 1);
-        assert!(list3.as_cached_rc().is_none());
-    }
-
-    #[test]
     fn test_frame_list_iter_flamegraph_order_owned() {
         let list = FrameList::owned(vec![
             make_frame("top", "test.py", 1),
@@ -907,29 +897,6 @@ mod tests {
     }
 
     #[test]
-    fn test_frame_list_cache_id() {
-        // Pure cache hit should have cache_id
-        let cached = Rc::new(vec![make_frame("a", "test.py", 1)]);
-        let list1 = FrameList::from_cache(Rc::clone(&cached));
-        let id1 = list1.cache_id();
-        assert!(id1.is_some());
-
-        // Another reference to same cache should have same ID
-        let list2 = FrameList::from_cache(cached);
-        let id2 = list2.cache_id();
-        assert_eq!(id1, id2);
-
-        // Owned should have no cache_id
-        let list3 = FrameList::owned(vec![make_frame("a", "test.py", 1)]);
-        assert!(list3.cache_id().is_none());
-
-        // Chain with fresh frames should have no cache_id
-        let cached2 = Rc::new(vec![make_frame("a", "test.py", 1)]);
-        let list4 = FrameList::chain(vec![make_frame("b", "test.py", 2)], cached2, 0);
-        assert!(list4.cache_id().is_none());
-    }
-
-    #[test]
     fn test_frame_ref_methods() {
         let frame = make_frame("test_func", "test.py", 42);
         let py_ref = FrameRef::Python(&frame);
@@ -937,5 +904,63 @@ mod tests {
         assert!(py_ref.is_python());
         assert!(!py_ref.is_native());
         assert_eq!(py_ref.func_name(), "test_func");
+        assert_eq!(py_ref.display_name(), "test_func");
+        assert_eq!(py_ref.file_name(), "test.py");
+        assert_eq!(py_ref.module_or_unknown(), "<unknown>");
+        assert_eq!(py_ref.line(), Some(42));
+        assert!(py_ref.as_python().is_some());
+        assert!(py_ref.as_native().is_none());
+        assert!(py_ref.is_func("test_func"));
+    }
+
+    #[test]
+    fn test_symbolized_native_frame_ref_methods() {
+        let frame = NativeFrame {
+            pc: 0x1234,
+            sp: 0x5678,
+            symbol: Some(
+                NativeSymbol::with_flags(
+                    "native_func",
+                    SourceLocation {
+                        file: Some("src/native.rs".into()),
+                        line: Some(27),
+                        ..Default::default()
+                    },
+                    "libnative.so",
+                    0x10,
+                    NativeSymbolFlags::default(),
+                )
+                .into(),
+            ),
+            is_python_runtime: false,
+        };
+        let native_ref = FrameRef::Native(&frame);
+
+        assert_eq!(native_ref.func_name(), "native_func");
+        assert_eq!(native_ref.display_name(), "native_func");
+        assert_eq!(native_ref.file_name(), "src/native.rs");
+        assert_eq!(native_ref.module_or_unknown(), "libnative.so");
+        assert_eq!(native_ref.line(), Some(27));
+        assert_eq!(native_ref.line(), Some(27));
+        assert!(native_ref.as_python().is_none());
+        assert_eq!(native_ref.as_native().map(|frame| frame.pc), Some(0x1234));
+    }
+
+    #[test]
+    fn test_unsymbolized_native_frame_ref_fallbacks() {
+        let frame = NativeFrame {
+            pc: 0x1234,
+            sp: 0x5678,
+            symbol: None,
+            is_python_runtime: false,
+        };
+        let native_ref = FrameRef::Native(&frame);
+
+        assert_eq!(native_ref.func_name(), "<unknown>");
+        assert_eq!(native_ref.display_name(), "<0x1234>");
+        assert_eq!(native_ref.file_name(), "<unknown>");
+        assert_eq!(native_ref.module_or_unknown(), "<unknown>");
+        assert_eq!(native_ref.line(), None);
+        assert_eq!(native_ref.line(), None);
     }
 }

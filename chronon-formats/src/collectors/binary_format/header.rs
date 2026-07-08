@@ -6,6 +6,8 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use super::error::{Error, Result};
+use super::fields::FieldBuf;
+use super::varint::ReadCursor;
 
 /// File magic number: "TACH" = 0x54414348 in little-endian.
 pub const MAGIC: u32 = 0x5441_4348;
@@ -13,19 +15,8 @@ pub const MAGIC: u32 = 0x5441_4348;
 /// Byte-swapped magic for endianness detection.
 pub const MAGIC_SWAPPED: u32 = 0x4843_4154;
 
-/// Current format version.
-///
-/// Version history:
-///   v1: Initial format (no longer supported).
-///   v2: Added opcode field to frame table.
-///   v3: Added frame kind byte to frame table so replay preserves Python/native identity.
-///
-/// Versioning policy: bump `VERSION` for any frame-table or sample layout change.
-/// Advance `MIN_SUPPORTED_VERSION` when backward-compatible reading of older
-/// versions becomes unmaintainable or introduces correctness risk.
+/// Current format version. The reader accepts only this exact version.
 pub const VERSION: u32 = 3;
-/// Oldest frame-table version that is still supported for reading.
-pub const MIN_SUPPORTED_VERSION: u32 = 2;
 
 /// Header size in bytes.
 pub const HEADER_SIZE: usize = 64;
@@ -124,9 +115,9 @@ impl Header {
             });
         };
 
-        let header = Self::from_bytes(&buf, needs_swap);
+        let header = Self::from_bytes(&buf, needs_swap)?;
 
-        if !(MIN_SUPPORTED_VERSION..=VERSION).contains(&header.version) {
+        if header.version != VERSION {
             return Err(Error::UnsupportedVersion {
                 version: header.version,
             });
@@ -136,51 +127,22 @@ impl Header {
     }
 
     /// Parse header from bytes.
-    fn from_bytes(buf: &[u8; HEADER_SIZE], needs_swap: bool) -> Self {
-        let read_u32 = |offset: usize| -> u32 {
-            let val = u32::from_le_bytes([
-                buf[offset],
-                buf[offset + 1],
-                buf[offset + 2],
-                buf[offset + 3],
-            ]);
-            if needs_swap {
-                val.swap_bytes()
-            } else {
-                val
-            }
-        };
+    fn from_bytes(buf: &[u8; HEADER_SIZE], needs_swap: bool) -> Result<Self> {
+        let mut cursor = ReadCursor::new(buf);
+        let mut fields = FieldBuf::new(&mut cursor, needs_swap);
 
-        let read_u64 = |offset: usize| -> u64 {
-            let val = u64::from_le_bytes([
-                buf[offset],
-                buf[offset + 1],
-                buf[offset + 2],
-                buf[offset + 3],
-                buf[offset + 4],
-                buf[offset + 5],
-                buf[offset + 6],
-                buf[offset + 7],
-            ]);
-            if needs_swap {
-                val.swap_bytes()
-            } else {
-                val
-            }
-        };
-
-        Self {
-            magic: read_u32(0),
-            version: read_u32(4),
-            python_version: [buf[8], buf[9], buf[10], buf[11]],
-            start_timestamp_us: read_u64(12),
-            sample_interval_us: read_u64(20),
-            sample_count: read_u32(28),
-            thread_count: read_u32(32),
-            string_table_offset: read_u64(36),
-            frame_table_offset: read_u64(44),
-            compression: read_u32(52),
-        }
+        Ok(Self {
+            magic: fields.read_u32()?,
+            version: fields.read_u32()?,
+            python_version: fields.read_array()?,
+            start_timestamp_us: fields.read_u64()?,
+            sample_interval_us: fields.read_u64()?,
+            sample_count: fields.read_u32()?,
+            thread_count: fields.read_u32()?,
+            string_table_offset: fields.read_u64()?,
+            frame_table_offset: fields.read_u64()?,
+            compression: fields.read_u32()?,
+        })
     }
 
     /// Write header to a writer.
@@ -266,52 +228,20 @@ impl Footer {
         let mut buf = [0u8; FOOTER_SIZE];
         reader.read_exact(&mut buf)?;
 
-        Ok(Self::from_bytes(&buf, needs_swap))
+        Self::from_bytes(&buf, needs_swap)
     }
 
     /// Parse footer from bytes.
-    fn from_bytes(buf: &[u8; FOOTER_SIZE], needs_swap: bool) -> Self {
-        let read_u32 = |offset: usize| -> u32 {
-            let val = u32::from_le_bytes([
-                buf[offset],
-                buf[offset + 1],
-                buf[offset + 2],
-                buf[offset + 3],
-            ]);
-            if needs_swap {
-                val.swap_bytes()
-            } else {
-                val
-            }
-        };
+    fn from_bytes(buf: &[u8; FOOTER_SIZE], needs_swap: bool) -> Result<Self> {
+        let mut cursor = ReadCursor::new(buf);
+        let mut fields = FieldBuf::new(&mut cursor, needs_swap);
 
-        let read_u64 = |offset: usize| -> u64 {
-            let val = u64::from_le_bytes([
-                buf[offset],
-                buf[offset + 1],
-                buf[offset + 2],
-                buf[offset + 3],
-                buf[offset + 4],
-                buf[offset + 5],
-                buf[offset + 6],
-                buf[offset + 7],
-            ]);
-            if needs_swap {
-                val.swap_bytes()
-            } else {
-                val
-            }
-        };
-
-        Self {
-            string_count: read_u32(0),
-            frame_count: read_u32(4),
-            total_file_size: read_u64(8),
-            checksum: [
-                buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23], buf[24],
-                buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
-            ],
-        }
+        Ok(Self {
+            string_count: fields.read_u32()?,
+            frame_count: fields.read_u32()?,
+            total_file_size: fields.read_u64()?,
+            checksum: fields.read_array()?,
+        })
     }
 
     /// Write footer to a writer.
@@ -361,6 +291,35 @@ mod tests {
     }
 
     #[test]
+    fn accepts_current_profile_version() {
+        let mut header = Header::new();
+        header.version = VERSION;
+        let mut buf = Vec::new();
+        header.write(&mut buf).unwrap();
+
+        let (decoded, needs_swap) = Header::read(&mut Cursor::new(buf)).unwrap();
+
+        assert_eq!(decoded.version, VERSION);
+        assert!(!needs_swap);
+    }
+
+    #[test]
+    fn rejects_unsupported_profile_versions() {
+        for version in [VERSION - 1, VERSION + 1] {
+            let mut header = Header::new();
+            header.version = version;
+            let mut buf = Vec::new();
+            header.write(&mut buf).unwrap();
+
+            let error = Header::read(&mut Cursor::new(buf)).unwrap_err();
+
+            assert!(
+                matches!(error, Error::UnsupportedVersion { version: found } if found == version)
+            );
+        }
+    }
+
+    #[test]
     fn test_footer_roundtrip() {
         let footer = Footer::new(100, 200, 5000);
 
@@ -376,5 +335,48 @@ mod tests {
         let read_footer = Footer::read(&mut cursor, false).unwrap();
 
         assert_eq!(read_footer, footer);
+    }
+
+    #[test]
+    fn cross_endian_header_and_footer_roundtrip() {
+        let mut header = Header::new();
+        header.set_python_version(3, 15, 2);
+        header.start_timestamp_us = 0x0102_0304_0506_0708;
+        header.sample_interval_us = 0x1112_1314_1516_1718;
+        header.sample_count = 0x2122_2324;
+        header.thread_count = 0x3132_3334;
+        header.string_table_offset = 0x4142_4344_4546_4748;
+        header.frame_table_offset = 0x5152_5354_5556_5758;
+        header.compression = COMPRESSION_ZSTD;
+
+        let mut header_bytes = Vec::new();
+        header.write(&mut header_bytes).unwrap();
+        for range in [
+            0..4,
+            4..8,
+            12..20,
+            20..28,
+            28..32,
+            32..36,
+            36..44,
+            44..52,
+            52..56,
+        ] {
+            header_bytes[range].reverse();
+        }
+
+        let (decoded_header, needs_swap) = Header::read(&mut Cursor::new(header_bytes)).unwrap();
+        assert!(needs_swap);
+        assert_eq!(decoded_header, header);
+
+        let footer = Footer::new(0x6162_6364, 0x7172_7374, 0x8182_8384_8586_8788);
+        let mut footer_bytes = Vec::new();
+        footer.write(&mut footer_bytes).unwrap();
+        for range in [0..4, 4..8, 8..16] {
+            footer_bytes[range].reverse();
+        }
+
+        let decoded_footer = Footer::read(&mut Cursor::new(footer_bytes), true).unwrap();
+        assert_eq!(decoded_footer, footer);
     }
 }

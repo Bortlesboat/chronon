@@ -1,7 +1,5 @@
 //! Common offset structures shared across Python versions.
 
-use bytemuck::{Pod, Zeroable};
-
 pub const PY_DEBUG_COOKIE: &[u8; 8] = b"xdebugpy";
 
 pub const FRAME_SUSPENDED_YIELD_FROM: i8 = -1;
@@ -66,124 +64,62 @@ pub const STACK_CHUNK_SIZE_OFFSET: usize = std::mem::size_of::<usize>();
 pub const STACK_CHUNK_TOP_OFFSET: usize = std::mem::size_of::<usize>() * 2;
 pub const STACK_CHUNK_DATA_OFFSET: usize = std::mem::size_of::<usize>() * 3;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct RuntimeStateOffsets {
-    pub size: u64,
-    pub finalizing: u64,
-    pub interpreters_head: u64,
+wire_offset_group!(pub struct WireRuntimeStateOffsets { size, finalizing, interpreters_head });
+wire_offset_group!(pub struct WireErrStackItemOffsets { exc_value });
+wire_offset_group!(pub struct WirePyObjectOffsets { size, ob_type });
+wire_offset_group!(pub struct WireTypeObjectOffsets { size, tp_name, tp_repr, tp_flags });
+wire_offset_group!(pub struct WireTupleObjectOffsets { size, ob_item, ob_size });
+wire_offset_group!(pub struct WireListObjectOffsets { size, ob_item, ob_size });
+wire_offset_group!(pub struct WireSetObjectOffsets { size, used, table, mask });
+wire_offset_group!(pub struct WireDictObjectOffsets { size, ma_keys, ma_values });
+wire_offset_group!(pub struct WireFloatObjectOffsets { size, ob_fval });
+wire_offset_group!(pub struct WireLongObjectOffsets { size, lv_tag, ob_digit });
+wire_offset_group!(pub struct WireBytesObjectOffsets { size, ob_size, ob_sval });
+wire_offset_group!(pub struct WireUnicodeObjectOffsets { size, state, length, asciiobject_size });
+wire_offset_group!(pub struct WireGenObjectOffsets { size, gi_name, gi_iframe, gi_frame_state });
+wire_offset_group!(pub struct WireLlistNodeOffsets { next, prev });
+wire_offset_group!(pub struct WireDebuggerSupportOffsets {
+    eval_breaker,
+    remote_debugger_support,
+    remote_debugging_enabled,
+    debugger_pending_call,
+    debugger_script_path,
+    debugger_script_path_size,
+});
+
+macro_rules! convert_wire_group {
+    ($wire:ident -> $canonical:ident { $($field:ident),* $(,)? }) => {
+        impl TryFrom<$wire> for super::canonical::$canonical {
+            type Error = ();
+
+            fn try_from(src: $wire) -> Result<Self, Self::Error> {
+                Ok(Self {
+                    $($field: super::FromWireField::from_wire(src.$field).ok_or(())?,)*
+                })
+            }
+        }
+    };
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct ErrStackItemOffsets {
-    pub exc_value: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct PyObjectOffsets {
-    pub size: u64,
-    pub ob_type: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct TypeObjectOffsets {
-    pub size: u64,
-    pub tp_name: u64,
-    pub tp_repr: u64,
-    pub tp_flags: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct TupleObjectOffsets {
-    pub size: u64,
-    pub ob_item: u64,
-    pub ob_size: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct ListObjectOffsets {
-    pub size: u64,
-    pub ob_item: u64,
-    pub ob_size: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct SetObjectOffsets {
-    pub size: u64,
-    pub used: u64,
-    pub table: u64,
-    pub mask: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct DictObjectOffsets {
-    pub size: u64,
-    pub ma_keys: u64,
-    pub ma_values: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct FloatObjectOffsets {
-    pub size: u64,
-    pub ob_fval: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct LongObjectOffsets {
-    pub size: u64,
-    pub lv_tag: u64,
-    pub ob_digit: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct BytesObjectOffsets {
-    pub size: u64,
-    pub ob_size: u64,
-    pub ob_sval: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct UnicodeObjectOffsets {
-    pub size: u64,
-    pub state: u64,
-    pub length: u64,
-    pub asciiobject_size: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct GenObjectOffsets {
-    pub size: u64,
-    pub gi_name: u64,
-    pub gi_iframe: u64,
-    pub gi_frame_state: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct LlistNodeOffsets {
-    pub next: u64,
-    pub prev: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct DebuggerSupportOffsets {
-    pub eval_breaker: u64,
-    pub remote_debugger_support: u64,
-    pub remote_debugging_enabled: u64,
-    pub debugger_pending_call: u64,
-    pub debugger_script_path: u64,
-    pub debugger_script_path_size: u64,
-}
+convert_wire_group!(WireRuntimeStateOffsets -> RuntimeStateOffsets { size, finalizing, interpreters_head });
+convert_wire_group!(WireErrStackItemOffsets -> ErrStackItemOffsets { exc_value });
+convert_wire_group!(WirePyObjectOffsets -> PyObjectOffsets { size, ob_type });
+convert_wire_group!(WireTypeObjectOffsets -> TypeObjectOffsets { size, tp_name, tp_repr, tp_flags });
+convert_wire_group!(WireTupleObjectOffsets -> TupleObjectOffsets { size, ob_item, ob_size });
+convert_wire_group!(WireListObjectOffsets -> ListObjectOffsets { size, ob_item, ob_size });
+convert_wire_group!(WireSetObjectOffsets -> SetObjectOffsets { size, used, table, mask });
+convert_wire_group!(WireDictObjectOffsets -> DictObjectOffsets { size, ma_keys, ma_values });
+convert_wire_group!(WireFloatObjectOffsets -> FloatObjectOffsets { size, ob_fval });
+convert_wire_group!(WireLongObjectOffsets -> LongObjectOffsets { size, lv_tag, ob_digit });
+convert_wire_group!(WireBytesObjectOffsets -> BytesObjectOffsets { size, ob_size, ob_sval });
+convert_wire_group!(WireUnicodeObjectOffsets -> UnicodeObjectOffsets { size, state, length, asciiobject_size });
+convert_wire_group!(WireGenObjectOffsets -> GenObjectOffsets { size, gi_name, gi_iframe, gi_frame_state });
+convert_wire_group!(WireLlistNodeOffsets -> LlistNodeOffsets { next, prev });
+convert_wire_group!(WireDebuggerSupportOffsets -> DebuggerSupportOffsets {
+    eval_breaker,
+    remote_debugger_support,
+    remote_debugging_enabled,
+    debugger_pending_call,
+    debugger_script_path,
+    debugger_script_path_size,
+});

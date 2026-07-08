@@ -155,23 +155,31 @@ fn read_locals_layout<P: ProcessMemory>(
     render_policy: &RenderPolicy,
 ) -> Result<LocalsLayout> {
     let code = RemoteCodeObject::read(handle, code_addr, debug_offsets)?;
-    let names =
-        read_localsplus_names(handle, debug_offsets, code.localsplusnames(), render_policy)?;
+    let names = read_localsplus_names(
+        handle,
+        debug_offsets,
+        code.localsplusnames()?,
+        render_policy,
+    )?;
     // `co_localsplusnames` can be empty for module and class-body code. The
     // kind bytes tell us whether this code object has real fast-local slots or
     // whether locals must be read from the frame's locals mapping instead.
-    let has_fast_locals = !code.localspluskinds().is_null()
+    let localspluskinds = code.localspluskinds()?;
+    let has_fast_locals = !localspluskinds.is_null()
         && !names.is_empty()
         && crate::objects::reading::read_py_bytes_raw(
             handle,
             debug_offsets,
-            code.localspluskinds(),
+            localspluskinds,
             names.len().min(MAX_LOCALS),
         )?
         .iter()
         .any(|kind| kind & CO_FAST_LOCAL != 0);
+    let argcount = usize::try_from(code.argcount()?).map_err(|_| {
+        chronon_process::Error::InvalidData("negative code argument count".to_string())
+    })?;
     Ok(LocalsLayout {
-        argcount: code.argcount().max(0) as usize,
+        argcount,
         names,
         has_fast_locals,
     })
@@ -189,7 +197,7 @@ fn read_frame_mapping_bindings<P: ProcessMemory>(
     frame: &RemoteInterpreterFrame,
     render_policy: &RenderPolicy,
 ) -> Result<FrameBindings> {
-    let Some(mapping) = frame.locals_mapping(debug_offsets) else {
+    let Some(mapping) = frame.locals_mapping(debug_offsets)? else {
         return Ok(FrameBindings::empty_locals());
     };
 
@@ -208,22 +216,21 @@ fn read_localsplus_slots<P: ProcessMemory>(
     frame_addr: FrameAddr,
     slot_count: usize,
 ) -> Result<Vec<RemoteAddress>> {
-    if debug_offsets.interpreter_frame.localsplus == 0 {
-        return Ok(Vec::new());
-    }
-
     let count = slot_count.min(MAX_LOCALS);
     if count == 0 {
         return Ok(Vec::new());
     }
     let ptr_size = std::mem::size_of::<usize>();
-    let base = frame_addr.as_remote() + debug_offsets.interpreter_frame.localsplus as usize;
+    let base = crate::types::checked_remote_add(
+        frame_addr.as_remote(),
+        debug_offsets.interpreter_frame.localsplus.as_usize(),
+    )?;
     let bytes_len = count.saturating_mul(ptr_size);
     let buf = handle.read_memory(base, bytes_len)?;
     let mut out = Vec::with_capacity(count);
 
     for i in 0..count {
-        let ptr_raw = crate::buffer::get_member_usize(&buf, i * ptr_size);
+        let ptr_raw = crate::buffer::get_member_usize(&buf, i * ptr_size)?;
         let ptr = RemoteAddress::new(ptr_raw);
         out.push(ptr.clear_low_bits(PY_TAG_BITS));
     }
@@ -237,23 +244,30 @@ fn read_localsplus_names<P: ProcessMemory>(
     names_tuple_addr: RemoteAddress,
     render_policy: &RenderPolicy,
 ) -> Result<Vec<Bounded<String>>> {
-    if names_tuple_addr.is_null() || debug_offsets.tuple_object.ob_size == 0 {
+    if names_tuple_addr.is_null() {
         return Ok(Vec::new());
     }
 
-    let tuple_size = debug_offsets.tuple_object.size as usize;
+    let tuple_size = debug_offsets.tuple_object.size.as_usize();
     let tuple_buf = handle.read_memory(names_tuple_addr, tuple_size)?;
     let size =
-        crate::buffer::get_member_usize(&tuple_buf, debug_offsets.tuple_object.ob_size as usize);
-    let count = size.min(MAX_LOCALS);
+        crate::buffer::get_member_isize(&tuple_buf, debug_offsets.tuple_object.ob_size.as_usize())?;
+    let count = usize::try_from(size)
+        .map_err(|_| {
+            chronon_process::Error::InvalidData("negative locals name tuple size".to_string())
+        })?
+        .min(MAX_LOCALS);
     let ptr_size = std::mem::size_of::<usize>();
-    let items_addr = names_tuple_addr + debug_offsets.tuple_object.ob_item as usize;
+    let items_addr = crate::types::checked_remote_add(
+        names_tuple_addr,
+        debug_offsets.tuple_object.ob_item.as_usize(),
+    )?;
 
     let items_buf = handle.read_memory(items_addr, count.saturating_mul(ptr_size))?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let item_ptr =
-            RemoteAddress::new(crate::buffer::get_member_usize(&items_buf, i * ptr_size));
+            RemoteAddress::new(crate::buffer::get_member_usize(&items_buf, i * ptr_size)?);
         let name = if item_ptr.is_null() {
             Bounded::complete(format!("local_{i}"))
         } else {

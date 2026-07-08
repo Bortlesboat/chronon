@@ -21,6 +21,31 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+fn elf_recovery(pid: i32, stage: &'static str, detail: impl Into<String>) -> Error {
+    Error::ElfRecovery {
+        pid,
+        stage,
+        detail: detail.into(),
+        source: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn elf_recovery_with_source(
+    pid: i32,
+    stage: &'static str,
+    detail: impl Into<String>,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> Error {
+    Error::ElfRecovery {
+        pid,
+        stage,
+        detail: detail.into(),
+        source: Some(Box::new(source)),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SvmaFileRange {
     svma: u64,
@@ -186,8 +211,9 @@ pub(crate) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo>
     // Use lazy parsing rather than Elf::parse to avoid reading symbol tables
     // and relocation sections; on a cold page cache those can be several MB per
     // library and block the sample loop for seconds in CI containers.
-    let parse_err = |e: goblin::error::Error| {
-        Error::RuntimeError(format!("Failed to parse ELF {}: {}", path.display(), e))
+    let parse_err = |source: goblin::error::Error| Error::ElfParse {
+        path: path.to_path_buf(),
+        source,
     };
     let header = Elf::parse_header(bytes).map_err(&parse_err)?;
     let mut elf = Elf::lazy_parse(header).map_err(&parse_err)?;
@@ -206,10 +232,10 @@ pub(crate) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo>
 
     elf.program_headers =
         ProgramHeader::parse(bytes, header.e_phoff as usize, header.e_phnum as usize, ctx)
-            .unwrap_or_default();
+            .map_err(&parse_err)?;
     elf.section_headers =
         SectionHeader::parse(bytes, header.e_shoff as usize, header.e_shnum as usize, ctx)
-            .unwrap_or_default();
+            .map_err(&parse_err)?;
 
     // Resolve the section-name string table, handling the SHN_XINDEX overflow case.
     let mut strtab_idx = header.e_shstrndx as usize;
@@ -253,6 +279,7 @@ pub(crate) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo>
 /// reachable via `PT_LOAD`/`PT_DYNAMIC`/`PT_NOTE`/`PT_GNU_EH_FRAME` is available.
 #[cfg(target_os = "linux")]
 struct MappedImage {
+    pid: i32,
     process: chronon_process::LinuxProcess,
     elf: Elf<'static>,
     ctx: Ctx,
@@ -265,26 +292,38 @@ struct MappedImage {
 impl MappedImage {
     fn map(pid: i32, header_avma: u64) -> Result<Self> {
         use chronon_process::{LinuxProcess, ProcessMemory, RemoteAddress};
-        let oops =
-            |msg: String| Error::RuntimeError(format!("memory ELF recovery (pid {pid}): {msg}"));
-        let process = LinuxProcess::new(pid).map_err(|e| oops(e.to_string()))?;
+        let oops = |detail: String| elf_recovery(pid, "ELF", detail);
+        let process = LinuxProcess::new(pid).map_err(|source| {
+            elf_recovery_with_source(pid, "ELF", "failed to open process memory", source)
+        })?;
         let read = |avma: u64, len: u64| -> Result<Vec<u8>> {
             let len = usize::try_from(len).map_err(|_| oops("length overflow".into()))?;
             process
                 .read_memory(RemoteAddress::new(avma as usize), len)
-                .map_err(|e| oops(e.to_string()))
+                .map_err(|source| {
+                    elf_recovery_with_source(
+                        pid,
+                        "ELF",
+                        format!("failed to read {len} bytes at 0x{avma:x}"),
+                        source,
+                    )
+                })
         };
 
         // ELF header and program-header table both live at the start of the
         // first PT_LOAD, so file offsets == image offsets and we can let goblin
         // decode the phdrs straight from the read.
-        let header = Elf::parse_header(&read(header_avma, 64)?).map_err(|e| oops(e.to_string()))?;
+        let header = Elf::parse_header(&read(header_avma, 64)?).map_err(|source| {
+            elf_recovery_with_source(pid, "ELF", "failed to parse ELF header", source)
+        })?;
         if header.e_phnum == 0 {
             return Err(oops("no program headers".into()));
         }
         let phdr_end = header.e_phoff + u64::from(header.e_phnum) * u64::from(header.e_phentsize);
         let image = read(header_avma, phdr_end)?;
-        let mut elf = Elf::lazy_parse(header).map_err(|e| oops(e.to_string()))?;
+        let mut elf = Elf::lazy_parse(header).map_err(|source| {
+            elf_recovery_with_source(pid, "ELF", "failed to parse ELF metadata", source)
+        })?;
         let ctx = Ctx::new(
             if elf.is_64 {
                 Container::Big
@@ -303,11 +342,14 @@ impl MappedImage {
             header.e_phnum as usize,
             ctx,
         )
-        .map_err(|e| oops(e.to_string()))?;
+        .map_err(|source| {
+            elf_recovery_with_source(pid, "ELF", "failed to parse program headers", source)
+        })?;
 
         let base_svma = calculate_base_svma(&elf);
         let load_bias = header_avma.wrapping_sub(base_svma);
         Ok(Self {
+            pid,
             process,
             elf,
             ctx,
@@ -318,11 +360,17 @@ impl MappedImage {
 
     fn read(&self, avma: u64, len: u64) -> Result<Vec<u8>> {
         use chronon_process::{ProcessMemory, RemoteAddress};
-        let len = usize::try_from(len)
-            .map_err(|_| Error::RuntimeError("memory ELF recovery: length overflow".into()))?;
+        let len = usize::try_from(len).map_err(|_| Error::IntegerOverflow("ELF read length"))?;
         self.process
             .read_memory(RemoteAddress::new(avma as usize), len)
-            .map_err(|e| Error::RuntimeError(format!("memory ELF recovery: {e}")))
+            .map_err(|source| {
+                elf_recovery_with_source(
+                    self.pid,
+                    "ELF",
+                    format!("failed to read {len} bytes at 0x{avma:x}"),
+                    source,
+                )
+            })
     }
 
     fn read_svma(&self, svma: u64, len: u64) -> Result<Vec<u8>> {
@@ -339,7 +387,7 @@ pub(crate) fn load_elf_sections_from_memory(pid: i32, header_avma: u64) -> Resul
 
     const MAX_SECTION: u64 = 64 * 1024 * 1024;
 
-    let oops = |msg: String| Error::RuntimeError(format!("memory ELF recovery (pid {pid}): {msg}"));
+    let oops = |detail: String| elf_recovery(pid, "ELF", detail);
     let img = MappedImage::map(pid, header_avma)?;
     let elf = &img.elf;
 
@@ -428,8 +476,7 @@ pub(crate) fn load_dynamic_symbols_from_memory(
     const MAX_DYNSTR: u64 = 16 * 1024 * 1024;
     const MAX_SYMS: usize = 2_000_000;
 
-    let oops =
-        |msg: String| Error::RuntimeError(format!("memory dynsym recovery (pid {pid}): {msg}"));
+    let oops = |detail: String| elf_recovery(pid, "dynamic symbol", detail);
     let img = MappedImage::map(pid, header_avma)?;
     let ctx = img.ctx;
 
@@ -459,9 +506,17 @@ pub(crate) fn load_dynamic_symbols_from_memory(
     let dyn_size = Dyn::size_with(&ctx);
     let mut off = 0usize;
     while off + dyn_size <= dyn_bytes.len() {
-        let entry: Dyn = dyn_bytes
-            .gread_with(&mut off, ctx)
-            .map_err(|e: goblin::error::Error| oops(e.to_string()))?;
+        let entry: Dyn =
+            dyn_bytes
+                .gread_with(&mut off, ctx)
+                .map_err(|source: goblin::error::Error| {
+                    elf_recovery_with_source(
+                        pid,
+                        "dynamic symbol",
+                        "failed to parse dynamic entry",
+                        source,
+                    )
+                })?;
         match entry.d_tag {
             DT_NULL => break,
             DT_SYMTAB => symtab_avma = Some(to_avma(entry.d_val)),
@@ -481,9 +536,16 @@ pub(crate) fn load_dynamic_symbols_from_memory(
         // DT_HASH layout: [nbucket: u32, nchain: u32, ...]; nchain == count.
         img.read(hash + 4, 4)?
             .pread_with::<u32>(0, scroll::LE)
-            .map_err(|e| oops(e.to_string()))? as usize
+            .map_err(|source| {
+                elf_recovery_with_source(
+                    pid,
+                    "dynamic symbol",
+                    "failed to parse DT_HASH symbol count",
+                    source,
+                )
+            })? as usize
     } else if let Some(gh) = gnu_hash_avma {
-        gnu_hash_symbol_count(&img, gh, &oops)?
+        gnu_hash_symbol_count(&img, gh, pid)?
     } else {
         return Err(oops("no DT_HASH or DT_GNU_HASH".into()));
     };
@@ -493,13 +555,26 @@ pub(crate) fn load_dynamic_symbols_from_memory(
 
     let syment = Sym::size_with(&ctx) as u64;
     let symtab_bytes = img.read(symtab_avma, syment * sym_count as u64)?;
-    let syms = Sym::parse(&symtab_bytes, 0, sym_count, ctx).map_err(|e| oops(e.to_string()))?;
+    let syms = Sym::parse(&symtab_bytes, 0, sym_count, ctx).map_err(|source| {
+        elf_recovery_with_source(
+            pid,
+            "dynamic symbol",
+            "failed to parse symbol table",
+            source,
+        )
+    })?;
 
     let strsz = strsz.unwrap_or(MAX_DYNSTR).min(MAX_DYNSTR);
     let strtab_bytes = img.read(strtab_avma, strsz)?;
     // `Strtab::parse` builds the index `get_at` searches; `Strtab::new` doesn't.
-    let strtab = Strtab::parse(&strtab_bytes, 0, strtab_bytes.len(), 0x0)
-        .map_err(|e| oops(e.to_string()))?;
+    let strtab = Strtab::parse(&strtab_bytes, 0, strtab_bytes.len(), 0x0).map_err(|source| {
+        elf_recovery_with_source(
+            pid,
+            "dynamic symbol",
+            "failed to parse string table",
+            source,
+        )
+    })?;
 
     let mut out = Vec::new();
     for sym in &syms {
@@ -538,8 +613,7 @@ pub(crate) fn load_build_id_from_memory(pid: i32, header_avma: u64) -> Result<Re
 
     const NT_GNU_BUILD_ID: u32 = 3;
 
-    let oops =
-        |msg: String| Error::RuntimeError(format!("memory build-id recovery (pid {pid}): {msg}"));
+    let oops = |detail: String| elf_recovery(pid, "build ID", detail);
     let img = MappedImage::map(pid, header_avma)?;
     let little_endian = img.elf.little_endian;
     let ctx = img.ctx;
@@ -570,16 +644,14 @@ pub(crate) fn load_build_id_from_memory(pid: i32, header_avma: u64) -> Result<Re
 /// Size a `.dynsym` from `.gnu.hash`: highest bucket index, then walk that
 /// chain until the low bit of a chain word marks the terminator.
 #[cfg(target_os = "linux")]
-fn gnu_hash_symbol_count(
-    img: &MappedImage,
-    gnu_hash_avma: u64,
-    oops: &impl Fn(String) -> Error,
-) -> Result<usize> {
+fn gnu_hash_symbol_count(img: &MappedImage, gnu_hash_avma: u64, pid: i32) -> Result<usize> {
     use scroll::Pread;
 
+    let oops = |detail: String| elf_recovery(pid, "dynamic symbol", detail);
     let u32_at = |b: &[u8], i: usize| -> Result<u32> {
-        b.pread_with::<u32>(i, scroll::LE)
-            .map_err(|e| oops(format!("GNU hash: {e}")))
+        b.pread_with::<u32>(i, scroll::LE).map_err(|source| {
+            elf_recovery_with_source(pid, "dynamic symbol", "failed to parse GNU hash", source)
+        })
     };
 
     // Header: nbuckets, symoffset, bloom_size, bloom_shift (4 x u32).

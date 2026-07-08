@@ -2,7 +2,7 @@
 //! iterating samples, and deriving views such as collapsed stacks and
 //! heatmap payloads.
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,12 +18,12 @@ pub use types::{
     Sample, SampleIter,
 };
 
-fn make_sample_iter(shared: Arc<SharedProfileData>) -> SampleIter {
-    SampleIter {
-        stream: shared.reader.samples(),
+fn make_sample_iter(shared: Arc<SharedProfileData>) -> PyResult<SampleIter> {
+    Ok(SampleIter {
+        stream: shared.reader.samples().map_err(binary_err_to_py)?,
         shared,
         yielded: 0,
-    }
+    })
 }
 
 mod heatmap;
@@ -48,8 +48,10 @@ impl Profile {
     }
 
     #[getter]
-    fn sample_interval_us(&self) -> u64 {
-        self.shared.sample_interval_us
+    fn sample_interval_us(&self) -> Option<u64> {
+        self.shared
+            .sample_interval_us
+            .map(std::num::NonZeroU64::get)
     }
 
     #[getter]
@@ -57,7 +59,7 @@ impl Profile {
         self.shared.sample_count
     }
 
-    fn __iter__(&self) -> SampleIter {
+    fn __iter__(&self) -> PyResult<SampleIter> {
         make_sample_iter(Arc::clone(&self.shared))
     }
 
@@ -91,18 +93,21 @@ impl Profile {
         })
     }
 
-    fn __len__(&self) -> usize {
-        usize::try_from(self.shared.sample_count).unwrap_or(usize::MAX)
+    fn __len__(&self) -> PyResult<usize> {
+        usize::try_from(self.shared.sample_count)
+            .map_err(|_| PyOverflowError::new_err("profile sample count exceeds platform usize"))
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "Profile(python={}.{}.{}, samples={}, interval={}us)",
+            "Profile(python={}.{}.{}, samples={}, interval={})",
             self.shared.python_version.0,
             self.shared.python_version.1,
             self.shared.python_version.2,
             self.shared.sample_count,
-            self.shared.sample_interval_us
+            self.shared
+                .sample_interval_us
+                .map_or_else(|| "unspecified".to_string(), |value| format!("{value}us"))
         )
     }
 }

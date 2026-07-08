@@ -15,11 +15,10 @@ use colored::Colorize;
 use chronon_formats::collectors::Collector;
 
 use crate::cli::collector_factory;
-use crate::cli::commands::replay::{run_merge_from_bundle_dir, MergeReplayOptions};
+use crate::cli::commands::replay::{run_merge_from_bundle, MergeReplayOptions};
 use crate::cli::merge_bundle::{
-    build_manifest_from_bundle, ensure_bundle_dir, live_snapshot_dir,
-    manifest_has_replayable_samples, reset_bundle_dir, spool_path_for_process, write_manifest,
-    write_process_metadata, ProcessMetadata,
+    build_manifest_from_bundle, ensure_bundle_dir, live_snapshot_dir, reset_bundle_dir,
+    spool_path_for_process, write_manifest, write_process_metadata, MergeBundle, ProcessMetadata,
 };
 use crate::cli::output::{
     fatal_with, internal_subprocess_profiler_active, output_write_error_diagnostic,
@@ -29,13 +28,13 @@ use crate::cli::output::{
 use crate::cli::stats_output::{
     failed_sample_stats_json, print_failed_sample_stats, print_sampling_stats_summary,
     print_unwinder_stats_summary, sampling_stats_summary_json, unwinder_stats_summary_json,
-    ImpactMetrics, SamplingCounts, SamplingStatsSummary,
+    FailedSampleSummary, ImpactMetrics, SamplingCounts, SamplingStatsSummary, UnwinderStatsSummary,
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::cli::{OutputFormat, StatsFormat};
 use crate::control::{self, ControlCommand};
 
-use super::config::{calculate_sample_interval, format_rate};
+use super::config::{calculate_sample_interval, SampleRate};
 use super::lifecycle::{bundle_dir_create_error, start_subprocess_tracker};
 use super::sampling::{
     sample_loop, MergeSnapshotter, SampleLoopContext, SampleLoopResult, SampleTiming, SnapshotSink,
@@ -48,7 +47,7 @@ const MICROS_PER_SECOND: u64 = 1_000_000;
 /// Runtime state for an active profiling session.
 pub(super) struct ProfilingSession<'a> {
     pid: i32,
-    target_rate: u64,
+    target_rate: SampleRate,
     running: Arc<AtomicBool>,
     config: &'a RunConfig,
 }
@@ -57,7 +56,7 @@ impl<'a> ProfilingSession<'a> {
     /// Create a new session from a target PID, rate, interrupt flag, and config.
     pub(super) fn new(
         pid: i32,
-        target_rate: u64,
+        target_rate: SampleRate,
         running: Arc<AtomicBool>,
         config: &'a RunConfig,
     ) -> Self {
@@ -71,18 +70,17 @@ impl<'a> ProfilingSession<'a> {
 }
 
 /// Print a one-line banner showing the profiling duration and per-thread sample rate.
-pub(super) fn print_profiling_banner(duration: Duration, target_rate: u64) {
+pub(super) fn print_profiling_banner(duration: Option<Duration>, target_rate: SampleRate) {
     if internal_subprocess_profiler_active() {
         return;
     }
 
-    let rate_msg = if target_rate > 0 {
-        format!(" at {}/thread", format_rate(target_rate))
-    } else {
-        " at max speed".to_string()
+    let rate_msg = match target_rate {
+        SampleRate::Unlimited => " at max speed".to_string(),
+        SampleRate::PerSecond(_) => format!(" at {target_rate}/thread"),
     };
 
-    if !duration.is_zero() {
+    if let Some(duration) = duration {
         write_status_line(format_args!(
             "{} Profiling for {}{} (Ctrl-C to stop early)...",
             symbols::BULLET.blue(),
@@ -184,17 +182,24 @@ pub(super) fn run_profiling_loop(
     };
     let collector_format = OutputFormat::primary(collector_formats);
     let start_time = Instant::now();
-    let start_timestamp_us = u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros(),
-    )
-    .unwrap_or(u64::MAX);
-    let sample_interval_us = MICROS_PER_SECOND
-        .checked_div(session.target_rate)
-        .unwrap_or(0);
-    let python_version = unwinder.python_version().into();
+    let epoch_duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| {
+            CliDiagnostic::error("Chronon could not determine the profile start timestamp.")
+                .cause(error.to_string())
+        })?;
+    let start_timestamp_us = u64::try_from(epoch_duration.as_micros()).map_err(|error| {
+        CliDiagnostic::error("The profile start timestamp exceeds the supported range.")
+            .cause(error.to_string())
+    })?;
+    let sample_interval_us = session
+        .target_rate
+        .per_second()
+        .and_then(|rate| std::num::NonZeroU64::new((MICROS_PER_SECOND / rate.get()).max(1)));
+    let python_version = unwinder.python_version().map_err(|error| {
+        CliDiagnostic::error("Chronon could not represent the target Python version.")
+            .cause(error.to_string())
+    })?;
     let opcode_format = collector_formats
         .iter()
         .copied()
@@ -203,7 +208,7 @@ pub(super) fn run_profiling_loop(
     let opcode_plan = collector_factory::plan_opcode_labels(
         opcode_format,
         python_version,
-        session.config.opts.capture.opcodes,
+        session.config.opts.capture.opcodes(),
     );
     if let Some(message) = opcode_plan.warning.as_deref() {
         warn_with(CliDiagnostic::warning(message));
@@ -230,19 +235,17 @@ pub(super) fn run_profiling_loop(
         };
         fatal_with(
             CliDiagnostic::error("Chronon couldn't create the requested output collector.")
-                .cause(err)
+                .cause(err.to_string())
                 .fix(fix),
         )
     });
 
     write_process_bundle_metadata_if_needed(session, &collector_output)?;
 
-    let end_duration = (!session.config.duration.is_zero()).then_some(session.config.duration);
-
     let timing = SampleTiming {
         start_time,
         start_timestamp_us,
-        end_duration,
+        end_duration: session.config.duration,
         sample_interval: calculate_sample_interval(session.target_rate),
     };
     let mut control_channel = session.config.control.as_ref().map(|spec| {
@@ -278,7 +281,7 @@ pub(super) fn run_profiling_loop(
                 live_snapshot_dir(bundle.bundle_dir()),
                 session.config.output.clone(),
                 session.config.primary_format(),
-                session.config.opts.capture.opcodes,
+                session.config.opts.capture.opcodes(),
                 merge_replay_options(session, bundle),
             )
         });
@@ -303,12 +306,7 @@ pub(super) fn run_profiling_loop(
             snapshot: snapshot_sink,
             child_control_dir: child_control_dir.as_deref(),
         },
-    )
-    .map_err(|err| {
-        CliDiagnostic::error("Profiling stopped before Chronon could finish cleanly.")
-            .cause(err)
-            .fix("Check the diagnostic above, then retry with a lower rate or a simpler output format if needed.")
-    })?;
+    )?;
     let sample_count = collector.sample_count();
     let elapsed_secs = start_time.elapsed().as_secs_f64();
     if let Some(tracker) = tracker {
@@ -336,7 +334,7 @@ pub(super) fn run_profiling_loop(
                 Ok(_) => ctl.respond_ok(ControlCommand::Stop, None),
                 Err(err) => {
                     let err_message = err.to_string();
-                    ctl.respond_err(ControlCommand::Stop, &err_message);
+                    ctl.respond_err(ControlCommand::Stop, &err_message)
                 }
             }
         }
@@ -491,8 +489,12 @@ fn finalize_merged_output(
             .cause(err.to_string())
             .fix("Check the bundle directory permissions and retry.")
     })?;
+    let merge_bundle = MergeBundle {
+        dir: bundle_dir.to_path_buf(),
+        manifest,
+    };
 
-    if manifest.processes.is_empty() {
+    if merge_bundle.manifest.processes.is_empty() {
         warn_with(
             CliDiagnostic::warning(
                 "Chronon kept the merge bundle, but no subprocess spools were found.",
@@ -503,13 +505,21 @@ fn finalize_merged_output(
         return Ok(());
     }
 
-    let has_replayable_samples =
-        manifest_has_replayable_samples(bundle_dir, &manifest).map_err(|err| {
-            CliDiagnostic::error("Chronon couldn't inspect the merged replay bundle contents.")
-                .cause(err.to_string())
-                .fix("Check that the bundle files are readable and retry.")
-        })?;
-    if !has_replayable_samples {
+    if !run_merge_from_bundle(
+        &merge_bundle,
+        session.config.primary_format(),
+        &session.config.output,
+        session.config.opts.capture.opcodes(),
+        &MergeReplayOptions {
+            downsample_stride: bundle.merge_root_downsample(),
+            collector: collector_factory::ReplayOptions {
+                filter_python_runtime: false,
+                gecko_skip_idle: session.config.opts.gecko_skip_idle,
+                full_filenames: session.config.opts.full_filenames,
+                hide_importlib: session.config.opts.capture.hide_importlib(),
+            },
+        },
+    ) {
         warn_with(
             CliDiagnostic::warning(
                 "Chronon kept the merge bundle, but every subprocess spool was empty.",
@@ -517,26 +527,10 @@ fn finalize_merged_output(
             .detail(format!("Bundle: {}", bundle_dir.display()))
             .fix("No merged profile was written because the profiling run collected zero samples. Re-run the workload or reduce the profiling load."),
         );
-        return Ok(());
     }
-
-    write_status_line(format_args!(
-        "{} Merging subprocess spools from {}...",
-        symbols::BULLET.blue(),
-        bundle_dir.display().to_string().cyan().bold()
-    ));
-
-    run_merge_from_bundle_dir(
-        bundle_dir,
-        session.config.primary_format(),
-        &session.config.output,
-        session.config.opts.capture.opcodes,
-        &merge_replay_options(session, bundle),
-    );
 
     // The final merge uses top-level spools, not the live generation cache.
     let _ = std::fs::remove_dir_all(live_snapshot_dir(bundle_dir));
-
     Ok(())
 }
 
@@ -547,9 +541,12 @@ fn merge_replay_options(
 ) -> MergeReplayOptions {
     MergeReplayOptions {
         downsample_stride: bundle.merge_root_downsample(),
-        gecko_skip_idle: session.config.opts.gecko_skip_idle,
-        full_filenames: session.config.opts.full_filenames,
-        hide_importlib: session.config.opts.capture.hide_importlib,
+        collector: collector_factory::ReplayOptions {
+            filter_python_runtime: false,
+            gecko_skip_idle: session.config.opts.gecko_skip_idle,
+            full_filenames: session.config.opts.full_filenames,
+            hide_importlib: session.config.opts.capture.hide_importlib(),
+        },
     }
 }
 
@@ -582,8 +579,10 @@ fn print_stats(
             print_sampling_stats_summary(&summary);
 
             if let Ok(stats) = unwinder.get_stats() {
-                print_unwinder_stats_summary(unwinder);
-                print_failed_sample_stats(stats, sample_count);
+                let unwinder_summary = UnwinderStatsSummary::new(unwinder, stats);
+                print_unwinder_stats_summary(&unwinder_summary);
+                let failed_summary = FailedSampleSummary::new(stats, sample_count);
+                print_failed_sample_stats(&failed_summary);
             }
         }
         StatsFormat::Json => {
@@ -592,8 +591,10 @@ fn print_stats(
             });
 
             if let Ok(stats) = unwinder.get_stats() {
-                value["unwinder_stats_summary"] = unwinder_stats_summary_json(unwinder, stats);
-                value["failed_sample_stats"] = failed_sample_stats_json(stats, sample_count);
+                let unwinder_summary = UnwinderStatsSummary::new(unwinder, stats);
+                value["unwinder_stats_summary"] = unwinder_stats_summary_json(&unwinder_summary);
+                let failed_summary = FailedSampleSummary::new(stats, sample_count);
+                value["failed_sample_stats"] = failed_sample_stats_json(&failed_summary);
             }
 
             // Stats go to stderr like the text path; stdout is reserved for the

@@ -89,62 +89,6 @@ fn push_expanded_symbolized_frames(
     }
 }
 
-/// Manual unwind loop (not `iter_frames`) so callers can register framehop
-/// modules between frames for lazy metadata loading.
-macro_rules! do_unwind_with_reader_raw {
-    ($self:expr, $pc:expr, $regs:expr, $read_fn:expr, $inject_modules:expr, $is_python_runtime:expr) => {{
-        let mut frames = Vec::with_capacity($self.config.max_frames.min(128));
-        let mut regs = $regs;
-        let mut frame_addr = FrameAddress::InstructionPointer($pc);
-        let mut stop_reason = NativeUnwindStopReason::Complete;
-        let mut frame_count = 0u64;
-
-        loop {
-            if frames.len() >= $self.config.max_frames {
-                stop_reason = NativeUnwindStopReason::MaxFrames;
-                break;
-            }
-
-            let addr = frame_addr.address_for_lookup();
-            if let Some((path, modules)) = ($inject_modules)(addr) {
-                $self.add_framehop_modules_for_path(path, modules);
-            }
-            let is_python_runtime = $is_python_runtime(addr);
-            frames.push(NativeFrame {
-                pc: addr,
-                sp: 0,
-                symbol: None,
-                is_python_runtime,
-            });
-            frame_count += 1;
-
-            let shard = framehop_cache_shard(addr);
-            match $self
-                .unwinder
-                .unwind_frame(frame_addr, &mut regs, &mut $self.caches[shard], $read_fn)
-            {
-                Ok(Some(return_address)) => match FrameAddress::from_return_address(return_address)
-                {
-                    Some(next) => frame_addr = next,
-                    None => {
-                        stop_reason =
-                            NativeUnwindStopReason::FramehopError(framehop::Error::ReturnAddressIsNull);
-                        break;
-                    }
-                },
-                Ok(None) => break,
-                Err(e) => {
-                    tracing::debug!(name: "Framehop unwind error", "framehop error after {} frames: {:?}", frames.len(), e);
-                    stop_reason = NativeUnwindStopReason::FramehopError(e);
-                    break;
-                }
-            }
-        }
-
-        $self.stats.record_frames(frame_count);
-        NativeStack::with_stop_reason(frames, stop_reason)
-    }};
-}
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use std::sync::OnceLock;
 
@@ -161,6 +105,7 @@ use framehop::aarch64::{CacheAarch64, PtrAuthMask, UnwinderAarch64};
 type FramehopUnwinder = UnwinderAarch64<FramehopSectionData>;
 #[cfg(target_arch = "aarch64")]
 type FramehopCache = CacheAarch64;
+type FramehopUnwindRegs = <FramehopUnwinder as Unwinder>::UnwindRegs;
 
 /// Core native unwinder that operates on captured state and pluggable module metadata.
 pub struct NativeUnwinderCore {
@@ -181,21 +126,20 @@ pub struct NativeUnwinderCore {
 }
 
 impl NativeUnwinderCore {
-    fn make_symbolizer(pid: i32, include_inlines: bool) -> SymbolizerWrapper {
-        let mut sym = SymbolizerWrapper::new(pid as u32);
+    fn try_make_symbolizer(pid: i32, include_inlines: bool) -> crate::Result<SymbolizerWrapper> {
+        let mut sym = SymbolizerWrapper::new(pid as u32)?;
         sym.set_include_inlines(include_inlines);
-        sym
+        Ok(sym)
     }
 
-    #[must_use]
-    pub fn new(pid: i32, config: NativeConfig) -> Self {
+    pub fn new(pid: i32, config: NativeConfig) -> crate::Result<Self> {
         let symbolizer = if config.symbolize {
-            Some(Self::make_symbolizer(pid, config.inline_frames))
+            Some(Self::try_make_symbolizer(pid, config.inline_frames)?)
         } else {
             None
         };
 
-        Self {
+        Ok(Self {
             pid,
             symbolizer,
             unwinder: FramehopUnwinder::new(),
@@ -205,7 +149,7 @@ impl NativeUnwinderCore {
             tracked_modules: Vec::new(),
             addr_buf: Vec::new(),
             symbols_buf: Vec::new(),
-        }
+        })
     }
 
     #[must_use]
@@ -228,12 +172,13 @@ impl NativeUnwinderCore {
         self.pid
     }
 
-    pub fn set_config(&mut self, config: NativeConfig) {
+    pub fn set_config(&mut self, config: NativeConfig) -> crate::Result<()> {
         if config.symbolize {
             match self.symbolizer.as_mut() {
                 Some(symbolizer) => symbolizer.set_include_inlines(config.inline_frames),
                 None => {
-                    self.symbolizer = Some(Self::make_symbolizer(self.pid, config.inline_frames));
+                    self.symbolizer =
+                        Some(Self::try_make_symbolizer(self.pid, config.inline_frames)?);
                 }
             }
         } else {
@@ -241,6 +186,7 @@ impl NativeUnwinderCore {
         }
 
         self.config = config;
+        Ok(())
     }
 
     pub fn set_symbol_modules(&mut self, sym_modules: Vec<SymModule>) {
@@ -252,6 +198,13 @@ impl NativeUnwinderCore {
     pub fn update_symbol_modules_for_path(&mut self, path: &Path, sym_modules: Box<[SymModule]>) {
         if let Some(ref mut sym) = self.symbolizer {
             sym.update_modules_for_path(path, sym_modules);
+        }
+    }
+
+    /// Discard all cached symbolization state for the supplied module paths.
+    pub fn invalidate_symbol_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
+        if let Some(ref mut sym) = self.symbolizer {
+            sym.invalidate_paths(paths);
         }
     }
 
@@ -331,7 +284,7 @@ impl NativeUnwinderCore {
         &mut self,
         captured: &mut LiveNativeCapture<State>,
         is_python_runtime: F,
-    ) -> std::result::Result<NativeStack, String>
+    ) -> crate::Result<NativeStack>
     where
         F: FnMut(u64) -> bool,
     {
@@ -343,14 +296,14 @@ impl NativeUnwinderCore {
         captured: &mut LiveNativeCapture<State>,
         mut inject_modules: M,
         mut is_python_runtime: F,
-    ) -> std::result::Result<NativeStack, String>
+    ) -> crate::Result<NativeStack>
     where
         M: FnMut(u64) -> Option<InjectedModules>,
         F: FnMut(u64) -> bool,
     {
         let captured = captured.captured_mut();
         let (pc, regs) = Self::convert_regs(&captured.regs)?;
-        let mut read_fn = captured.stack.as_read_fn();
+        let mut read_fn = captured.stack.as_detailed_read_fn();
         Ok(self.unwind_with_reader_raw_lazy(
             pc,
             regs,
@@ -360,14 +313,14 @@ impl NativeUnwinderCore {
         ))
     }
 
-    pub fn unwind_with_memory_reader<R, F>(
+    pub fn unwind_with_memory_reader<R, E, F>(
         &mut self,
         regs: &CapturedRegs,
         read_fn: &mut R,
         is_python_runtime: F,
-    ) -> std::result::Result<NativeStack, String>
+    ) -> crate::Result<NativeStack>
     where
-        R: FnMut(u64) -> std::result::Result<u64, ()>,
+        R: FnMut(u64) -> std::result::Result<u64, E>,
         F: FnMut(u64) -> bool,
     {
         let raw_stack =
@@ -375,15 +328,15 @@ impl NativeUnwinderCore {
         Ok(self.symbolize_stack(raw_stack))
     }
 
-    pub fn unwind_with_memory_reader_raw_lazy<R, M, F>(
+    pub fn unwind_with_memory_reader_raw_lazy<R, E, M, F>(
         &mut self,
         regs: &CapturedRegs,
         read_fn: &mut R,
         mut inject_modules: M,
         mut is_python_runtime: F,
-    ) -> std::result::Result<NativeStack, String>
+    ) -> crate::Result<NativeStack>
     where
-        R: FnMut(u64) -> std::result::Result<u64, ()>,
+        R: FnMut(u64) -> std::result::Result<u64, E>,
         M: FnMut(u64) -> Option<InjectedModules>,
         F: FnMut(u64) -> bool,
     {
@@ -397,38 +350,74 @@ impl NativeUnwinderCore {
         ))
     }
 
-    #[cfg(target_arch = "x86_64")]
-    fn unwind_with_reader_raw_lazy<R, M, F>(
+    /// Manual unwind loop (not `iter_frames`) so callers can register framehop
+    /// modules between frames for lazy metadata loading.
+    fn unwind_with_reader_raw_lazy<R, E, M, F>(
         &mut self,
         pc: u64,
-        regs: framehop::x86_64::UnwindRegsX86_64,
+        mut regs: FramehopUnwindRegs,
         read_fn: &mut R,
         inject_modules: &mut M,
         is_python_runtime: &mut F,
     ) -> NativeStack
     where
-        R: FnMut(u64) -> std::result::Result<u64, ()>,
+        R: FnMut(u64) -> std::result::Result<u64, E>,
         M: FnMut(u64) -> Option<InjectedModules>,
         F: FnMut(u64) -> bool,
     {
-        do_unwind_with_reader_raw!(self, pc, regs, read_fn, inject_modules, is_python_runtime)
-    }
+        let max_frames = self.config.max_frames.get();
+        let mut frames = Vec::with_capacity(max_frames.min(128));
+        let mut frame_addr = FrameAddress::InstructionPointer(pc);
+        let mut stop_reason = NativeUnwindStopReason::Complete;
+        let mut frame_count = 0u64;
 
-    #[cfg(target_arch = "aarch64")]
-    fn unwind_with_reader_raw_lazy<R, M, F>(
-        &mut self,
-        pc: u64,
-        regs: framehop::aarch64::UnwindRegsAarch64,
-        read_fn: &mut R,
-        inject_modules: &mut M,
-        is_python_runtime: &mut F,
-    ) -> NativeStack
-    where
-        R: FnMut(u64) -> std::result::Result<u64, ()>,
-        M: FnMut(u64) -> Option<InjectedModules>,
-        F: FnMut(u64) -> bool,
-    {
-        do_unwind_with_reader_raw!(self, pc, regs, read_fn, inject_modules, is_python_runtime)
+        loop {
+            if frames.len() >= max_frames {
+                stop_reason = NativeUnwindStopReason::MaxFrames;
+                break;
+            }
+
+            let addr = frame_addr.address_for_lookup();
+            if let Some((path, modules)) = inject_modules(addr) {
+                self.add_framehop_modules_for_path(path, modules);
+            }
+            frames.push(NativeFrame {
+                pc: addr,
+                sp: 0,
+                symbol: None,
+                is_python_runtime: is_python_runtime(addr),
+            });
+            frame_count += 1;
+
+            let shard = framehop_cache_shard(addr);
+            let mut read_stack = |address| read_fn(address).map_err(|_| ());
+            match self.unwinder.unwind_frame(
+                frame_addr,
+                &mut regs,
+                &mut self.caches[shard],
+                &mut read_stack,
+            ) {
+                Ok(Some(return_address)) => match FrameAddress::from_return_address(return_address)
+                {
+                    Some(next) => frame_addr = next,
+                    None => {
+                        stop_reason = NativeUnwindStopReason::FramehopError(
+                            framehop::Error::ReturnAddressIsNull,
+                        );
+                        break;
+                    }
+                },
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::debug!(name: "Framehop unwind error", "framehop error after {} frames: {:?}", frames.len(), error);
+                    stop_reason = NativeUnwindStopReason::FramehopError(error);
+                    break;
+                }
+            }
+        }
+
+        self.stats.record_frames(frame_count);
+        NativeStack::with_stop_reason(frames, stop_reason)
     }
 
     /// Symbolize an already-unwound native stack.
@@ -440,24 +429,21 @@ impl NativeUnwinderCore {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn convert_regs(
-        regs: &CapturedRegs,
-    ) -> std::result::Result<(u64, framehop::x86_64::UnwindRegsX86_64), String> {
+    fn convert_regs(regs: &CapturedRegs) -> crate::Result<(u64, FramehopUnwindRegs)> {
         match regs {
             CapturedRegs::X86_64(r) => {
                 let unwind_regs = framehop::x86_64::UnwindRegsX86_64::new(r.rip, r.rsp, r.rbp);
                 Ok((r.rip, unwind_regs))
             }
-            CapturedRegs::Aarch64(_) => {
-                Err("Cannot use aarch64 registers on x86_64 platform".to_string())
-            }
+            CapturedRegs::Aarch64(_) => Err(crate::Error::RegisterArchitectureMismatch {
+                expected: "x86_64",
+                actual: "aarch64",
+            }),
         }
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn convert_regs(
-        regs: &CapturedRegs,
-    ) -> std::result::Result<(u64, framehop::aarch64::UnwindRegsAarch64), String> {
+    fn convert_regs(regs: &CapturedRegs) -> crate::Result<(u64, FramehopUnwindRegs)> {
         match regs {
             CapturedRegs::Aarch64(r) => {
                 let mask = ptr_auth_mask();
@@ -466,9 +452,10 @@ impl NativeUnwinderCore {
                 );
                 Ok((mask.strip_ptr_auth(r.pc), unwind_regs))
             }
-            CapturedRegs::X86_64(_) => {
-                Err("Cannot use x86_64 registers on aarch64 platform".to_string())
-            }
+            CapturedRegs::X86_64(_) => Err(crate::Error::RegisterArchitectureMismatch {
+                expected: "aarch64",
+                actual: "x86_64",
+            }),
         }
     }
 

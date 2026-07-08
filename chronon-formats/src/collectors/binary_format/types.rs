@@ -3,11 +3,62 @@
 //! These types represent the in-memory representation of profile data.
 //! Both Python and native frames are stored uniformly as `ProfileFrame`.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use bitflags::bitflags;
+use chronon_unwind::python::stack::ThreadStatus as UnwindThreadStatus;
+use chronon_unwind::types::SYNTHETIC_FILENAME;
+use chronon_unwind::NativeThreadId;
 
 use super::encoding::DecodedSample;
+use super::error::{Error, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct ProfileProcessId(NonZeroU32);
+
+impl ProfileProcessId {
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0.get()
+    }
+
+    #[must_use]
+    pub const fn as_i32(self) -> i32 {
+        self.0.get() as i32
+    }
+
+    pub(crate) fn from_wire(value: u32) -> Result<Self> {
+        if value > i32::MAX as u32 {
+            return Err(Error::InvalidProcessId {
+                value: value.into(),
+            });
+        }
+        NonZeroU32::new(value)
+            .map(Self)
+            .ok_or(Error::InvalidProcessId { value: 0 })
+    }
+}
+
+impl TryFrom<i32> for ProfileProcessId {
+    type Error = Error;
+
+    fn try_from(value: i32) -> Result<Self> {
+        let wire = u32::try_from(value).map_err(|_| Error::InvalidProcessId {
+            value: value.into(),
+        })?;
+        Self::from_wire(wire)
+    }
+}
+
+impl TryFrom<u32> for ProfileProcessId {
+    type Error = Error;
+
+    fn try_from(value: u32) -> Result<Self> {
+        Self::from_wire(value)
+    }
+}
 
 /// Stack encoding types for delta compression.
 #[repr(u8)]
@@ -50,19 +101,21 @@ bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct StatusFlags: u8 {
         /// Thread holds the GIL (Global Interpreter Lock).
-        const HAS_GIL = 0x01;
+        const HAS_GIL = UnwindThreadStatus::HAS_GIL.bits() as u8;
         /// Thread is actively running on a CPU core.
-        const ON_CPU = 0x02;
+        const ON_CPU = UnwindThreadStatus::ON_CPU.bits() as u8;
         /// Thread state could not be determined.
-        const UNKNOWN = 0x04;
+        const UNKNOWN = UnwindThreadStatus::UNKNOWN.bits() as u8;
         /// Thread is waiting to acquire the GIL.
-        const GIL_REQUESTED = 0x08;
+        const GIL_REQUESTED = UnwindThreadStatus::GIL_REQUESTED.bits() as u8;
         /// Thread has a pending exception.
-        const HAS_EXCEPTION = 0x10;
+        const HAS_EXCEPTION = UnwindThreadStatus::HAS_EXCEPTION.bits() as u8;
         /// Interpreter is in garbage collection.
-        const IN_GC = 0x20;
+        const IN_GC = UnwindThreadStatus::IN_GC.bits() as u8;
     }
 }
+
+const _: () = assert!(UnwindThreadStatus::all().bits() == StatusFlags::all().bits() as u32);
 
 impl Default for StatusFlags {
     fn default() -> Self {
@@ -71,15 +124,42 @@ impl Default for StatusFlags {
 }
 
 impl From<chronon_unwind::python::stack::ThreadStatus> for StatusFlags {
-    /// Convert `ThreadStatus` (u32) to `StatusFlags` (u8).
-    ///
-    /// The bit layouts are identical (`HAS_GIL=0x01`, `ON_CPU=0x02`, UNKNOWN=0x04,
-    /// `GIL_REQUESTED=0x08`, `HAS_EXCEPTION=0x10`, `IN_GC=0x20`), so truncation
-    /// preserves all flags.
     #[inline]
-    // Status flags use only low 6 bits; truncation from u32 to u8 is safe
     fn from(status: chronon_unwind::python::stack::ThreadStatus) -> Self {
         StatusFlags::from_bits_truncate(status.bits() as u8)
+    }
+}
+
+/// Aggregate counts for status flags across stored samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StatusCounts {
+    /// Number of samples recorded.
+    pub total_samples: u64,
+    /// Samples where the thread held the GIL.
+    pub gil_held: u64,
+    /// Samples where the thread was waiting for the GIL.
+    pub gil_requested: u64,
+    /// Samples where the thread was running on a CPU.
+    pub on_cpu: u64,
+    /// Samples where CPU state could not be determined.
+    pub cpu_unknown: u64,
+    /// Samples where the thread had an active exception.
+    pub has_exception: u64,
+    /// Samples captured while the interpreter was in garbage collection.
+    pub gc_samples: u64,
+}
+
+impl StatusCounts {
+    /// Add one sample's status flags to the aggregate.
+    #[inline]
+    pub fn record(&mut self, status: StatusFlags) {
+        self.total_samples += 1;
+        self.gil_held += u64::from(status.contains(StatusFlags::HAS_GIL));
+        self.gil_requested += u64::from(status.contains(StatusFlags::GIL_REQUESTED));
+        self.on_cpu += u64::from(status.contains(StatusFlags::ON_CPU));
+        self.cpu_unknown += u64::from(status.contains(StatusFlags::UNKNOWN));
+        self.has_exception += u64::from(status.contains(StatusFlags::HAS_EXCEPTION));
+        self.gc_samples += u64::from(status.contains(StatusFlags::IN_GC));
     }
 }
 
@@ -164,6 +244,47 @@ pub struct ProfileFrame {
     pub position: ProfileFramePosition,
 }
 
+/// A frame index resolved against a [`ProfileReader`](super::reader::ProfileReader).
+///
+/// String fields borrow the reader's string table, so resolving frames does not
+/// allocate. Missing optional positions are represented as `None` instead of
+/// the on-disk negative sentinel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResolvedFrame<'a> {
+    /// Whether the frame is Python or native.
+    pub kind: FrameKind,
+    /// Source file or native module path.
+    pub file_name: &'a str,
+    /// Python or native function name.
+    pub func_name: &'a str,
+    /// Source line, or a non-positive value when unavailable.
+    pub line: i32,
+    /// End source line, when available.
+    pub end_line: Option<i32>,
+    /// Start source column, when available.
+    pub column: Option<i32>,
+    /// End source column, when available.
+    pub end_column: Option<i32>,
+    /// Python bytecode opcode, when captured.
+    pub opcode: Option<u8>,
+}
+
+impl ResolvedFrame<'_> {
+    /// Return whether this is a native frame.
+    #[inline]
+    #[must_use]
+    pub fn is_native(&self) -> bool {
+        self.kind == FrameKind::Native
+    }
+
+    /// Return whether this is a synthetic Python frame.
+    #[inline]
+    #[must_use]
+    pub fn is_synthetic(&self) -> bool {
+        self.kind == FrameKind::Python && self.file_name == SYNTHETIC_FILENAME
+    }
+}
+
 impl ProfileFrame {
     /// Create a new profile frame.
     #[inline]
@@ -242,15 +363,13 @@ impl ProfileFrame {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileSample {
     /// Thread identifier (native thread ID).
-    pub thread_id: u64,
-    /// OS process ID (as u32) for subprocess merging. Zero for single-process
-    /// profiles.
-    pub process_id: u32,
+    pub thread_id: NativeThreadId,
+    pub process_id: ProfileProcessId,
     /// Timestamp in microseconds (absolute, not delta).
     pub timestamp_us: u64,
     /// Thread status flags.
     pub status: StatusFlags,
-    /// Frame indices (innermost first, i.e., leaf function at index 0).
+    /// Frame indices in innermost-first order.
     pub frames: Arc<[u32]>,
 }
 
@@ -263,14 +382,14 @@ pub struct ProfileSample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SampleRef<'a> {
     /// Thread identifier.
-    pub thread_id: u64,
+    pub thread_id: NativeThreadId,
     /// Process identity (OS process ID as u32).
-    pub process_id: u32,
+    pub process_id: ProfileProcessId,
     /// Timestamp in microseconds (absolute).
     pub timestamp_us: u64,
     /// Thread status flags.
     pub status: StatusFlags,
-    /// Frame indices (innermost first), borrowed from decoder state.
+    /// Frame indices in innermost-first order, borrowed from decoder state.
     pub frames: &'a [u32],
 }
 
@@ -278,10 +397,10 @@ pub struct SampleRef<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RepeatRunRef<'a> {
     /// Thread identifier.
-    pub thread_id: u64,
+    pub thread_id: NativeThreadId,
     /// Process identity (OS process ID as u32).
-    pub process_id: u32,
-    /// Shared frame indices (innermost first), borrowed from decoder state.
+    pub process_id: ProfileProcessId,
+    /// Shared frame indices in innermost-first order, borrowed from decoder state.
     pub frames: &'a [u32],
     /// Logical samples contained in this chunk of the REPEAT run.
     pub entries: &'a [DecodedSample],
@@ -333,5 +452,27 @@ mod tests {
     fn test_stack_encoding_invalid() {
         assert!(StackEncoding::from_byte(0x04).is_none());
         assert!(StackEncoding::from_byte(0xFF).is_none());
+    }
+
+    #[test]
+    fn status_counts_record_each_flag() {
+        let mut counts = StatusCounts::default();
+        counts.record(
+            StatusFlags::HAS_GIL
+                | StatusFlags::GIL_REQUESTED
+                | StatusFlags::ON_CPU
+                | StatusFlags::UNKNOWN
+                | StatusFlags::HAS_EXCEPTION
+                | StatusFlags::IN_GC,
+        );
+        counts.record(StatusFlags::empty());
+
+        assert_eq!(counts.total_samples, 2);
+        assert_eq!(counts.gil_held, 1);
+        assert_eq!(counts.gil_requested, 1);
+        assert_eq!(counts.on_cpu, 1);
+        assert_eq!(counts.cpu_unknown, 1);
+        assert_eq!(counts.has_exception, 1);
+        assert_eq!(counts.gc_samples, 1);
     }
 }

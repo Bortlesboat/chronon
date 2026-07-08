@@ -3,70 +3,112 @@
 //! Errors support context chaining to provide full diagnostic information
 //! when operations fail.
 
+use super::NativeThreadId;
 use std::error::Error as StdError;
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 use tracing_error::SpanTrace;
 
-/// Concrete reasons why native/Python stack merge alignment failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MergeAlignmentCause {
-    TooManyPythonFrames {
-        python_groups: usize,
-        eval_frames: usize,
-    },
-    TooFewPythonFrames {
-        python_groups: usize,
-        eval_frames: usize,
-    },
-    NativeStackTruncation,
-    NativeFramehopDidNotAdvance,
-    NativeFramehopReturnAddressNull,
-    NativeFramehopMovedBackwards,
-    NativeFramehopIntegerOverflow,
-    NativeStackPreparationFailed,
+pub enum BinaryFormat {
+    ElfCore,
+    Elf,
+    MachO,
+    MachOSlice,
+    FatMachO,
 }
 
-impl fmt::Display for MergeAlignmentCause {
+impl fmt::Display for BinaryFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooManyPythonFrames {
-                python_groups,
-                eval_frames,
-            } => write!(
-                f,
-                "Too many Python frame groups ({python_groups}) for eval frames ({eval_frames})"
-            ),
-            Self::TooFewPythonFrames {
-                python_groups,
-                eval_frames,
-            } => write!(
-                f,
-                "Too few Python frame groups ({python_groups}) for eval frames ({eval_frames})"
-            ),
-            Self::NativeStackTruncation => {
-                f.write_str("native stack truncation prevented merge alignment")
-            }
-            Self::NativeFramehopDidNotAdvance => {
-                f.write_str("native framehop did not advance during merge alignment")
-            }
-            Self::NativeFramehopReturnAddressNull => f.write_str(
-                "native framehop stopped on a null return address during merge alignment",
-            ),
-            Self::NativeFramehopMovedBackwards => {
-                f.write_str("native framehop moved backwards during merge alignment")
-            }
-            Self::NativeFramehopIntegerOverflow => {
-                f.write_str("native framehop overflowed while preparing merge alignment")
-            }
-            Self::NativeStackPreparationFailed => {
-                f.write_str("native stack preparation failed before merge alignment")
-            }
+            Self::ElfCore => f.write_str("ELF core"),
+            Self::Elf => f.write_str("ELF"),
+            Self::MachO => f.write_str("Mach-O"),
+            Self::MachOSlice => f.write_str("Mach-O slice"),
+            Self::FatMachO => f.write_str("fat Mach-O"),
         }
     }
 }
 
-impl StdError for MergeAlignmentCause {}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteObjectKind {
+    Unicode,
+    Bytes,
+    Long,
+}
+
+impl fmt::Display for RemoteObjectKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unicode => f.write_str("PyUnicode"),
+            Self::Bytes => f.write_str("PyBytes"),
+            Self::Long => f.write_str("PyLong"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PyLongOverflowCause {
+    #[error("shift overflow at digit {digit}")]
+    ShiftAmount { digit: usize },
+    #[error("digit shift overflow at digit {digit}")]
+    DigitShift { digit: usize },
+    #[error("accumulator overflow at digit {digit}")]
+    Accumulation { digit: usize },
+    #[error("exceeds i64 range")]
+    SignedRange,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RemoteObjectErrorCause {
+    #[error("negative length {length}")]
+    NegativeLength { length: isize },
+    #[error(
+        "unsupported {free_threaded_prefix}unicode kind {kind}",
+        free_threaded_prefix = if *.free_threaded { "free-threaded " } else { "" }
+    )]
+    UnsupportedUnicodeKind { kind: u8, free_threaded: bool },
+    #[error("null unicode data pointer")]
+    NullUnicodeData,
+    #[error("byte length overflow ({length} x {width})")]
+    ByteLengthOverflow { length: usize, width: usize },
+    #[error("invalid digit count {digits} (maximum {max})")]
+    InvalidLongDigitCount { digits: isize, max: usize },
+    #[error("magnitude with {digits} digits does not fit in i64: {cause}")]
+    LongMagnitudeOverflow {
+        digits: usize,
+        #[source]
+        cause: PyLongOverflowCause,
+    },
+}
+
+/// Concrete reasons why native/Python stack merge alignment failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MergeAlignmentCause {
+    #[error("Too many Python frame groups ({python_groups}) for eval frames ({eval_frames})")]
+    TooManyPythonFrames {
+        python_groups: usize,
+        eval_frames: usize,
+    },
+    #[error("Too few Python frame groups ({python_groups}) for eval frames ({eval_frames})")]
+    TooFewPythonFrames {
+        python_groups: usize,
+        eval_frames: usize,
+    },
+    #[error("native stack truncation prevented merge alignment")]
+    NativeStackTruncation,
+    #[error("native framehop did not advance during merge alignment")]
+    NativeFramehopDidNotAdvance,
+    #[error("native framehop stopped on a null return address during merge alignment")]
+    NativeFramehopReturnAddressNull,
+    #[error("native framehop moved backwards during merge alignment")]
+    NativeFramehopMovedBackwards,
+    #[error("native framehop overflowed while preparing merge alignment")]
+    NativeFramehopIntegerOverflow,
+    #[error("native stack preparation failed before merge alignment")]
+    NativeStackPreparationFailed,
+}
 
 /// Main error type for chronon operations.
 ///
@@ -86,14 +128,133 @@ pub enum Error {
     /// Permission denied (corresponds to `PyExc_PermissionError`)
     PermissionDenied(String),
 
-    /// OS-level error (corresponds to `PyExc_OSError`)
-    OsError(String),
+    BinaryParse {
+        format: BinaryFormat,
+        path: Option<PathBuf>,
+        source: goblin::error::Error,
+    },
 
-    /// Runtime error (corresponds to `PyExc_RuntimeError`)
-    RuntimeError(String),
+    CoreNoteParse {
+        source: goblin::error::Error,
+    },
+
+    CoreThreadStateParse {
+        source: scroll::Error,
+    },
+
+    CoreDataParse {
+        context: String,
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    #[cfg(target_os = "linux")]
+    ProcMapsParse {
+        source: crate::proc_maps::ProcMapsParseError,
+    },
+
+    IntegerOverflow(&'static str),
+
+    CoreLibraryHasNoLoadSegments {
+        path: PathBuf,
+    },
+
+    CoreLibraryExtentOverflow {
+        path: PathBuf,
+    },
+
+    InvalidDebugOffsetsCookie,
+
+    RuntimeSearchUnsupported,
+
+    CoreFileWriteUnsupported,
+
+    ElfCacheEntryMissing {
+        path: PathBuf,
+    },
+
+    ProcessMemoryFileUnavailable,
+
+    ProcessWatcherInvalidEvents {
+        descriptor: i32,
+        events: i16,
+    },
+
+    ChildProcessBufferOverflow {
+        count: i32,
+    },
+
+    CallbackAborted,
+
+    ThreadGuardConsumed,
+
+    StaleThreadStopToken {
+        tid: u64,
+    },
+
+    NativeCaptureDisabled,
+
+    NativeUnwinderUnavailable,
+
+    StatisticsCollectionDisabled,
+
+    CoreFileRequired,
+
+    CoreFileHasNoThreadStates,
+
+    AttachedProcessTaskPortUnavailable {
+        pid: i32,
+    },
+
+    MainThreadSelectionUnsupported {
+        version: String,
+    },
+
+    BlockingThreadNotStopped {
+        tstate: usize,
+    },
+
+    InvalidNativeThreadId {
+        tid: i128,
+    },
+
+    InvalidPythonThreadId {
+        tid: isize,
+    },
+
+    InvalidCoreThreadId {
+        tid: i32,
+    },
+
+    NativeUnwind {
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    InvalidPythonStructure {
+        structure: &'static str,
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    OperationTimedOut {
+        operation: &'static str,
+        target: String,
+    },
+
+    NativeOperationFailed {
+        operation: &'static str,
+        target: Option<u64>,
+        code: i32,
+    },
+
+    InvalidRemoteObject {
+        object: RemoteObjectKind,
+        address: usize,
+        cause: RemoteObjectErrorCause,
+    },
 
     /// Native/Python stack merge alignment failed during sampling.
-    NativePythonMergeAlignmentFailed { source: MergeAlignmentCause },
+    NativePythonMergeAlignmentFailed {
+        source: MergeAlignmentCause,
+    },
 
     /// Invalid data read from remote process
     InvalidData(String),
@@ -101,8 +262,30 @@ pub enum Error {
     /// Target process is not a Python process (or unsupported Python version)
     NotPython(String),
 
+    /// Target is CPython, but its debug-offset wire layout is unsupported.
+    UnsupportedPythonVersion {
+        major: u32,
+        minor: u32,
+    },
+
+    PythonVersionComponentOutOfRange {
+        component: &'static str,
+        value: u32,
+    },
+
+    ProcessIdOutOfRange {
+        pid: u32,
+    },
+
     /// Process not found (corresponds to `PyExc_ProcessLookupError`)
-    ProcessNotFound(String),
+    ProcessNotFound {
+        pid: i32,
+    },
+
+    /// Native thread no longer exists.
+    ThreadNotFound {
+        tid: NativeThreadId,
+    },
 
     /// IO error
     Io(io::Error),
@@ -147,14 +330,122 @@ impl fmt::Display for Error {
         // Write this error's message
         match self {
             Error::PermissionDenied(msg) => write!(f, "Permission denied: {msg}")?,
-            Error::OsError(msg) => write!(f, "OS error: {msg}")?,
-            Error::RuntimeError(msg) => write!(f, "Runtime error: {msg}")?,
+            Error::BinaryParse { format, path, .. } => {
+                write!(f, "failed to parse {format}")?;
+                if let Some(path) = path {
+                    write!(f, " file '{}'", path.display())?;
+                }
+            }
+            Error::CoreNoteParse { .. } => f.write_str("failed to parse ELF core note")?,
+            Error::CoreThreadStateParse { .. } => {
+                f.write_str("failed to parse NT_PRSTATUS thread state")?
+            }
+            Error::CoreDataParse { context, .. } => {
+                write!(f, "failed to parse core-file {context}")?
+            }
+            #[cfg(target_os = "linux")]
+            Error::ProcMapsParse { .. } => f.write_str("failed to parse process mappings")?,
+            Error::IntegerOverflow(context) => write!(f, "integer overflow in {context}")?,
+            Error::CoreLibraryHasNoLoadSegments { path } => {
+                write!(f, "ELF library '{}' has no PT_LOAD segments", path.display())?
+            }
+            Error::CoreLibraryExtentOverflow { path } => {
+                write!(f, "ELF library extent overflow for '{}'", path.display())?
+            }
+            Error::InvalidDebugOffsetsCookie => {
+                f.write_str("invalid CPython debug offsets cookie")?
+            }
+            Error::RuntimeSearchUnsupported => {
+                f.write_str("Python runtime search is unsupported on this platform")?
+            }
+            Error::CoreFileWriteUnsupported => f.write_str("cannot write to a core file")?,
+            Error::ElfCacheEntryMissing { path } => {
+                write!(f, "ELF cache entry is missing for {}", path.display())?
+            }
+            Error::ProcessMemoryFileUnavailable => {
+                f.write_str("process memory file is unavailable after initialization")?
+            }
+            Error::ProcessWatcherInvalidEvents { descriptor, events } => write!(
+                f,
+                "process watcher descriptor {descriptor} returned invalid events {events:#x}"
+            )?,
+            Error::ChildProcessBufferOverflow { count } => {
+                write!(f, "child process buffer size overflow for count {count}")?
+            }
+            Error::CallbackAborted => f.write_str("callback requested early termination")?,
+            Error::ThreadGuardConsumed => {
+                f.write_str("stopped thread guard has already been consumed")?
+            }
+            Error::StaleThreadStopToken { tid } => {
+                write!(f, "stop token for thread {tid} is stale")?
+            }
+            Error::NativeCaptureDisabled => f.write_str("native capture is disabled")?,
+            Error::NativeUnwinderUnavailable => f.write_str("native unwinder is unavailable")?,
+            Error::StatisticsCollectionDisabled => {
+                f.write_str("statistics collection is disabled")?
+            }
+            Error::CoreFileRequired => f.write_str("operation requires a core file process")?,
+            Error::CoreFileHasNoThreadStates => {
+                f.write_str("core file contains no thread states")?
+            }
+            Error::AttachedProcessTaskPortUnavailable { pid } => {
+                write!(f, "attached process {pid} has no Mach task port")?
+            }
+            Error::MainThreadSelectionUnsupported { version } => {
+                write!(f, "main-thread selection is unsupported for Python {version}")?
+            }
+            Error::BlockingThreadNotStopped { tstate } => {
+                write!(f, "thread state 0x{tstate:x} is not stopped for blocking capture")?
+            }
+            Error::InvalidNativeThreadId { tid } => {
+                write!(f, "native thread id {tid} is invalid on this platform")?
+            }
+            Error::InvalidPythonThreadId { tid } => {
+                write!(f, "Python thread id {tid} is invalid")?
+            }
+            Error::InvalidCoreThreadId { tid } => {
+                write!(f, "core-file thread id {tid} is invalid")?
+            }
+            Error::NativeUnwind { .. } => f.write_str("native unwind failed")?,
+            Error::InvalidPythonStructure { structure, .. } => {
+                write!(f, "invalid Python {structure}")?
+            }
+            Error::OperationTimedOut { operation, target } => {
+                write!(f, "{operation} timed out for {target}")?
+            }
+            Error::NativeOperationFailed {
+                operation,
+                target,
+                code,
+            } => {
+                write!(f, "native operation {operation} failed")?;
+                if let Some(target) = target {
+                    write!(f, " for target {target}")?;
+                }
+                write!(f, " with status {code}")?;
+            }
+            Error::InvalidRemoteObject {
+                object,
+                address,
+                ..
+            } => write!(f, "invalid {object} object at 0x{address:x}")?,
             Error::NativePythonMergeAlignmentFailed { .. } => {
                 write!(f, "Native/Python stack merge alignment failed")?
             }
             Error::InvalidData(msg) => write!(f, "Invalid data: {msg}")?,
             Error::NotPython(msg) => write!(f, "Not a Python process: {msg}")?,
-            Error::ProcessNotFound(msg) => write!(f, "Process not found: {msg}")?,
+            Error::UnsupportedPythonVersion { major, minor } => write!(
+                f,
+                "Unsupported CPython {major}.{minor} debug-offset layout"
+            )?,
+            Error::PythonVersionComponentOutOfRange { component, value } => {
+                write!(f, "Python {component} version {value} exceeds the supported range")?
+            }
+            Error::ProcessIdOutOfRange { pid } => {
+                write!(f, "process ID {pid} exceeds the platform range")?
+            }
+            Error::ProcessNotFound { pid } => write!(f, "process {pid} not found")?,
+            Error::ThreadNotFound { tid } => write!(f, "thread {tid} not found")?,
             Error::Io(err) => write!(f, "IO error: {err}")?,
             Error::MemoryRead { address, size, .. } => write!(
                 f,
@@ -186,10 +477,6 @@ impl fmt::Display for Error {
             }
         }
 
-        if let Some(source) = self.source() {
-            write!(f, "\n  caused by: {source}")?;
-        }
-
         Ok(())
     }
 }
@@ -199,7 +486,16 @@ impl StdError for Error {
         match self {
             Error::MemoryRead { source, .. } | Error::MemoryWrite { source, .. } => Some(source),
             Error::Io(err) => Some(err),
+            Error::BinaryParse { source, .. } | Error::CoreNoteParse { source } => Some(source),
+            Error::CoreThreadStateParse { source } => Some(source),
+            Error::CoreDataParse { source, .. } => Some(source.as_ref()),
+            #[cfg(target_os = "linux")]
+            Error::ProcMapsParse { source } => Some(source),
             Error::NativePythonMergeAlignmentFailed { source } => Some(source),
+            Error::NativeUnwind { source } | Error::InvalidPythonStructure { source, .. } => {
+                Some(source.as_ref())
+            }
+            Error::InvalidRemoteObject { cause, .. } => Some(cause),
             Error::WithContext { source, .. } => Some(source.as_ref()),
             _ => None,
         }
@@ -339,7 +635,13 @@ impl Error {
     #[must_use]
     pub fn is_process_gone(&self) -> bool {
         self.find_in_chain(
-            |e| e.has_os_error(libc::ESRCH) || matches!(e, Error::ProcessNotFound(_)),
+            |e| {
+                e.has_os_error(libc::ESRCH)
+                    || matches!(
+                        e,
+                        Error::ProcessNotFound { .. } | Error::ThreadNotFound { .. }
+                    )
+            },
             |io| io.raw_os_error() == Some(libc::ESRCH),
         )
     }
@@ -399,6 +701,17 @@ impl Error {
     pub fn is_not_python(&self) -> bool {
         self.find_in_chain(|e| matches!(e, Error::NotPython(_)), |_| false)
     }
+
+    #[must_use]
+    pub fn unsupported_python_version(&self) -> Option<(u32, u32)> {
+        self.find_value_in_chain(
+            |e| match e {
+                Error::UnsupportedPythonVersion { major, minor } => Some((*major, *minor)),
+                _ => None,
+            },
+            |_| None,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -411,8 +724,26 @@ mod tests {
         assert!(err.to_string().contains("Permission denied"));
         assert!(err.to_string().contains("access denied"));
 
-        let err = Error::ProcessNotFound("pid 12345".to_string());
-        assert!(err.to_string().contains("Process not found"));
+        let err = Error::ProcessNotFound { pid: 12345 };
+        assert_eq!(err.to_string(), "process 12345 not found");
+    }
+
+    #[test]
+    fn invalid_remote_object_preserves_typed_cause() {
+        let err = Error::InvalidRemoteObject {
+            object: RemoteObjectKind::Long,
+            address: 0x1234,
+            cause: RemoteObjectErrorCause::LongMagnitudeOverflow {
+                digits: 3,
+                cause: PyLongOverflowCause::SignedRange,
+            },
+        };
+
+        assert_eq!(
+            err.source().map(ToString::to_string),
+            Some("magnitude with 3 digits does not fit in i64: exceeds i64 range".to_string())
+        );
+        assert!(err.to_string().contains("invalid PyLong object at 0x1234"));
     }
 
     #[test]
@@ -427,17 +758,14 @@ mod tests {
         let with_ctx2 = with_ctx1.with_context("failed to process frame");
 
         let display = with_ctx2.to_string();
-        // Should show full chain
         assert!(display.contains("failed to process frame"));
-        assert!(display.contains("caused by: failed to read frame data"));
-        assert!(display.contains("caused by: failed to read 8 bytes at address 0x1234"));
-        assert!(display.contains("caused by:")); // Should have io::Error at the end
+        assert!(!display.contains("caused by:"));
     }
 
     #[test]
     fn test_error_context_trait() {
         fn inner() -> Result<()> {
-            Err(Error::RuntimeError("inner error".to_string()))
+            Err(Error::InvalidData("inner error".to_string()))
         }
 
         fn middle() -> Result<()> {
@@ -449,18 +777,29 @@ mod tests {
         }
 
         let err = outer().unwrap_err();
-        let display = err.to_string();
-        assert!(display.contains("failed in outer at step 42"));
-        assert!(display.contains("failed in middle"));
-        assert!(display.contains("inner error"));
+        let mut messages = Vec::new();
+        let mut current: Option<&dyn StdError> = Some(&err);
+        while let Some(error) = current {
+            messages.push(error.to_string());
+            current = error.source();
+        }
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("failed in outer at step 42")));
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("failed in middle")));
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("inner error")));
     }
 
     #[test]
     fn test_is_process_gone() {
-        let err = Error::ProcessNotFound("gone".to_string());
+        let err = Error::ProcessNotFound { pid: 12345 };
         assert!(err.is_process_gone());
 
-        let err = Error::RuntimeError("other error".to_string());
+        let err = Error::InvalidData("other error".to_string());
         assert!(!err.is_process_gone());
 
         // Test with ESRCH error
@@ -489,7 +828,7 @@ mod tests {
         let err = Error::PermissionDenied("no access".to_string());
         assert!(err.is_permission_denied());
 
-        let err = Error::RuntimeError("other error".to_string());
+        let err = Error::InvalidData("other error".to_string());
         assert!(!err.is_permission_denied());
 
         // Test with EPERM error
@@ -523,7 +862,7 @@ mod tests {
 
     #[test]
     fn test_os_error_code() {
-        let err = Error::RuntimeError("no os error".to_string());
+        let err = Error::InvalidData("no os error".to_string());
         assert!(err.os_error_code().is_none());
 
         let esrch_err = io::Error::from_raw_os_error(libc::ESRCH);
@@ -562,7 +901,7 @@ mod tests {
             .with_context("while merging native and Python frames");
         assert!(wrapped.is_native_python_merge_alignment_failed());
 
-        let other = Error::RuntimeError("other".to_string());
+        let other = Error::InvalidData("other".to_string());
         assert!(!other.is_native_python_merge_alignment_failed());
     }
 
@@ -597,15 +936,32 @@ mod tests {
             .with_context("failed to parse frame at 0x456")
             .with_context("failed to unwind thread 12345");
 
-        let display = chain.to_string();
+        let mut messages = Vec::new();
+        let mut current: Option<&dyn StdError> = Some(&chain);
+        while let Some(error) = current {
+            messages.push(error.to_string());
+            current = error.source();
+        }
 
         // Verify the chain is complete
-        assert!(display.contains("failed to unwind thread 12345"));
-        assert!(display.contains("failed to parse frame at 0x456"));
-        assert!(display.contains("failed to parse code object"));
-        assert!(display.contains("failed to read string data at 0x123"));
-        assert!(display.contains("failed to read 256 bytes at address 0xdeadbeef"));
-        assert!(display.contains("Permission denied") || display.contains("os error"));
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("failed to unwind thread 12345")));
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("failed to parse frame at 0x456")));
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("failed to parse code object")));
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("failed to read string data at 0x123")));
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("failed to read 256 bytes at address 0xdeadbeef")));
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("Permission denied") || message.contains("os error")));
 
         // Verify inspection methods traverse the chain
         assert!(chain.is_permission_denied());

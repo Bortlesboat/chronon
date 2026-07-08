@@ -353,7 +353,7 @@ fn collect_frame_data_by_func(thread: &chronon::ThreadInfo) -> LocalFrameDataByF
     let mut out = HashMap::new();
     let mut locals_iter = thread.python_frame_locals.as_ref().map(|v| v.iter());
 
-    for frame in thread.stack.frames() {
+    for frame in thread.stack.iter_all() {
         let Some(py) = frame.as_python() else {
             continue;
         };
@@ -417,7 +417,9 @@ fn collect_frame_data_from_core(
         let mut unwinder =
             chronon::RemoteUnwinder::from_core_file(core_path, chronon::LibDiscoveryMethod::Auto)
                 .expect("Failed to create core unwinder");
-        unwinder.apply_config(config);
+        if unwinder.apply_config(config).is_err() {
+            continue;
+        }
         let Ok(mut unwinder) = unwinder.init(chronon::ThreadSelection::AllThreads) else {
             std::thread::sleep(RETRY_DELAY);
             continue;

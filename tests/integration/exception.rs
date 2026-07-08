@@ -5,7 +5,7 @@ use super::support::*;
 #[test]
 fn test_thread_status_exception_mode_filtering() {
     if !supports_exception_detection() {
-        eprintln!("Skipping test_thread_status_exception_mode_filtering: requires Python 3.15+ for exception detection");
+        eprintln!("Skipping test_thread_status_exception_mode_filtering: requires Python 3.15 for exception detection");
         return;
     }
 

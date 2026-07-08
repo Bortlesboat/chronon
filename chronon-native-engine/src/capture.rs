@@ -1,8 +1,9 @@
 //! Thread capture adapters for native unwinding.
 
-use chronon_process::capture::{CapturedState, StackAccess, ThreadCapture};
+use chronon_process::capture::{CapturedState, CapturedThreadIdentity, StackAccess, ThreadCapture};
 use chronon_process::{CapturedRegs, NativeThreadId};
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 
 /// Marker type for native captures created while the target thread is stopped.
 pub enum CapturedWhileStopped {}
@@ -27,13 +28,15 @@ impl LiveNativeCapture<CapturedWhileStopped> {
     pub fn capture<T: ThreadCapture + ?Sized>(
         capture: &T,
         stopped: chronon_suspend::ThreadStopped,
-    ) -> Option<Self> {
-        let tid = NativeThreadId::new(stopped.tid() as u64);
+    ) -> chronon_process::Result<Self> {
+        let tid = stopped.tid();
         let captured = capture.capture_inner(tid)?;
-        if captured.tid as u64 != tid.as_u64() {
-            return None;
+        if captured.thread_identity != CapturedThreadIdentity::Native(tid) {
+            return Err(chronon_process::Error::StaleThreadStopToken {
+                tid: stopped.tid().into(),
+            });
         }
-        Some(Self::from_stopped(captured, stopped))
+        Ok(Self::from_stopped(captured, stopped))
     }
 
     /// Capture a stopped thread using an explicit native thread id.
@@ -46,14 +49,14 @@ impl LiveNativeCapture<CapturedWhileStopped> {
         capture: &T,
         native_tid: NativeThreadId,
         stopped: chronon_suspend::ThreadStopped,
-    ) -> Option<Self> {
+    ) -> chronon_process::Result<Self> {
         let captured = capture.capture_inner(native_tid)?;
-        // captured.tid is i32 (from thread_act as i32); compare as u32
-        // to avoid sign-extension when the port value has bit 31 set.
-        if captured.tid as u32 != stopped.tid() {
-            return None;
+        if captured.thread_identity != CapturedThreadIdentity::MachPort(stopped.tid()) {
+            return Err(chronon_process::Error::StaleThreadStopToken {
+                tid: stopped.tid().into(),
+            });
         }
-        Some(Self::from_stopped(captured, stopped))
+        Ok(Self::from_stopped(captured, stopped))
     }
 
     /// Wrap captured state taken while the target thread is stopped.
@@ -75,9 +78,11 @@ impl LiveNativeCapture<CapturedWhileStopped> {
     pub fn after_resume(
         self,
         resume: chronon_suspend::ThreadResumed,
-    ) -> std::result::Result<LiveNativeCapture<ReadyToUnwind>, &'static str> {
+    ) -> chronon_process::Result<LiveNativeCapture<ReadyToUnwind>> {
         if resume.tid() != self.stop_token_tid || resume.generation() != self.stop_generation {
-            return Err("resume token does not match stopped native capture");
+            return Err(chronon_process::Error::StaleThreadStopToken {
+                tid: resume.tid().into(),
+            });
         }
 
         Ok(LiveNativeCapture {
@@ -116,8 +121,8 @@ pub(crate) struct CapturedThreadState {
     pub stack_len: usize,
     /// Stack pointer value at capture time (base address for `stack_data`)
     pub stack_base: u64,
-    /// Thread ID that was captured
-    pub tid: i32,
+    /// Identity of the thread that was captured.
+    pub thread_identity: CapturedThreadIdentity,
 }
 
 #[cfg(test)]
@@ -140,7 +145,10 @@ pub use linux_live::LinuxLiveCapture;
 
 #[cfg(target_os = "linux")]
 mod linux_live {
-    use super::{CapturedState, CapturedThreadState, NativeThreadId, StackAccess, ThreadCapture};
+    use super::{
+        CapturedState, CapturedThreadState, NativeThreadId, NonZeroUsize, StackAccess,
+        ThreadCapture,
+    };
     use chronon_process::CapturedRegs;
     use nix::sys::ptrace;
     use nix::unistd::Pid;
@@ -154,25 +162,16 @@ mod linux_live {
     }
 
     impl LinuxLiveCapture {
-        /// Create capture for the given process.
         #[must_use]
-        pub fn new(_pid: i32, stack_size: usize) -> Self {
+        pub fn new(_pid: i32, stack_size: NonZeroUsize) -> Self {
             Self {
-                stack_size: if stack_size == 0 {
-                    chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE
-                } else {
-                    stack_size
-                },
+                stack_size: stack_size.get(),
                 stack_buffer: RefCell::new(Vec::new()),
             }
         }
 
-        pub fn set_stack_size(&mut self, stack_size: usize) {
-            self.stack_size = if stack_size == 0 {
-                chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE
-            } else {
-                stack_size
-            };
+        pub fn set_stack_size(&mut self, stack_size: NonZeroUsize) {
+            self.stack_size = stack_size.get();
             let cached = self.stack_buffer.get_mut();
             if cached.capacity() > self.stack_size {
                 *cached = Vec::new();
@@ -188,24 +187,40 @@ mod linux_live {
             buffer
         }
 
-        fn capture_stopped_thread(&self, tid: i32) -> Option<CapturedThreadState> {
-            let nix_tid = Pid::from_raw(tid);
+        fn capture_stopped_thread(
+            &self,
+            tid: NativeThreadId,
+        ) -> chronon_process::Result<CapturedThreadState> {
+            let raw_tid = i32::try_from(tid.as_u64()).map_err(|_| {
+                chronon_process::Error::InvalidNativeThreadId {
+                    tid: i128::from(tid.as_u64()),
+                }
+            })?;
+            let nix_tid = Pid::from_raw(raw_tid);
             let regs = ptrace::getregs(nix_tid)
-                .ok()
-                .map(|r| CapturedRegs::from_ptrace_regs(&r))?;
+                .map(|r| CapturedRegs::from_ptrace_regs(&r))
+                .map_err(|error| chronon_process::Error::NativeOperationFailed {
+                    operation: "read thread registers",
+                    target: Some(tid.as_u64()),
+                    code: error as i32,
+                })?;
             let sp = regs.sp();
-            let (stack_data, stack_len) = self.read_stack_memory(tid, sp)?;
+            let (stack_data, stack_len) = self.read_stack_memory(nix_tid, sp)?;
 
-            Some(CapturedThreadState {
+            Ok(CapturedThreadState {
                 regs,
                 stack_data,
                 stack_len,
                 stack_base: sp,
-                tid,
+                thread_identity: tid.into(),
             })
         }
 
-        fn read_stack_memory(&self, tid: i32, sp: u64) -> Option<(Vec<u8>, usize)> {
+        fn read_stack_memory(
+            &self,
+            tid: Pid,
+            sp: u64,
+        ) -> chronon_process::Result<(Vec<u8>, usize)> {
             let mut buffer = self.take_stack_buffer();
             let mut local_iov = [IoSliceMut::new(&mut buffer)];
             let remote_iov = [nix::sys::uio::RemoteIoVec {
@@ -213,26 +228,30 @@ mod linux_live {
                 len: self.stack_size,
             }];
 
-            let nix_pid = Pid::from_raw(tid);
-            match nix::sys::uio::process_vm_readv(nix_pid, &mut local_iov, &remote_iov) {
+            match nix::sys::uio::process_vm_readv(tid, &mut local_iov, &remote_iov) {
                 Ok(bytes_read) if bytes_read > 0 => {
                     let valid_len = bytes_read.min(buffer.len());
-                    Some((buffer, valid_len))
+                    Ok((buffer, valid_len))
                 }
                 Err(_) => self.read_stack_memory_fallback(tid, sp, buffer),
-                _ => None,
+                _ => Err(chronon_process::Error::memory_read(
+                    sp as usize,
+                    self.stack_size,
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("no stack bytes were read for thread {tid}"),
+                    ),
+                )),
             }
         }
 
         fn read_stack_memory_fallback(
             &self,
-            tid: i32,
+            tid: Pid,
             sp: u64,
             mut buffer: Vec<u8>,
-        ) -> Option<(Vec<u8>, usize)> {
+        ) -> chronon_process::Result<(Vec<u8>, usize)> {
             let page_size = 4096usize;
-            let nix_pid = Pid::from_raw(tid);
-
             let mut valid_len = 0usize;
             while valid_len < self.stack_size {
                 let chunk_size = std::cmp::min(page_size, self.stack_size - valid_len);
@@ -244,7 +263,7 @@ mod linux_live {
                     len: chunk_size,
                 }];
 
-                match nix::sys::uio::process_vm_readv(nix_pid, &mut local_iov, &remote_iov) {
+                match nix::sys::uio::process_vm_readv(tid, &mut local_iov, &remote_iov) {
                     Ok(bytes_read) if bytes_read > 0 => {
                         valid_len += bytes_read.min(chunk_size);
                     }
@@ -252,18 +271,27 @@ mod linux_live {
                 }
             }
 
-            (valid_len > 0).then_some((buffer, valid_len))
+            if valid_len > 0 {
+                Ok((buffer, valid_len))
+            } else {
+                Err(chronon_process::Error::memory_read(
+                    sp as usize,
+                    self.stack_size,
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("no stack bytes were read for thread {tid}"),
+                    ),
+                ))
+            }
         }
     }
 
     impl ThreadCapture for LinuxLiveCapture {
-        fn capture_inner(&self, tid: NativeThreadId) -> Option<CapturedState> {
-            let tid_i32 = tid.as_u64() as i32;
+        fn capture_inner(&self, tid: NativeThreadId) -> chronon_process::Result<CapturedState> {
+            let captured = self.capture_stopped_thread(tid)?;
 
-            let captured = self.capture_stopped_thread(tid_i32)?;
-
-            Some(CapturedState {
-                tid: captured.tid,
+            Ok(CapturedState {
+                thread_identity: captured.thread_identity,
                 regs: captured.regs,
                 stack: StackAccess::BoundedBuffer {
                     data: captured.stack_data,
@@ -283,6 +311,20 @@ mod linux_live {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn stack_size_is_explicit() {
+            let mut capture = LinuxLiveCapture::new(0, NonZeroUsize::MIN);
+            assert_eq!(capture.stack_size, 1);
+
+            capture.set_stack_size(NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN));
+            assert_eq!(capture.stack_size, 4096);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -290,7 +332,7 @@ pub use macos_live::MacOSLiveCapture;
 
 #[cfg(target_os = "macos")]
 mod macos_live {
-    use super::{CapturedState, NativeThreadId, StackAccess, ThreadCapture};
+    use super::{CapturedState, NativeThreadId, NonZeroUsize, StackAccess, ThreadCapture};
     use crate::macos::{mach::find_thread_act, ForeignMemory, MachCapture};
     use mach2::port::mach_port_t;
     use std::collections::HashMap;
@@ -299,25 +341,19 @@ mod macos_live {
     /// Live macOS process capture via Mach thread state APIs.
     pub struct MacOSLiveCapture {
         mach_capture: MachCapture,
-        foreign_memory_by_tid: Mutex<HashMap<u64, Arc<Mutex<ForeignMemory>>>>,
+        foreign_memory_by_tid: Mutex<HashMap<NativeThreadId, Arc<Mutex<ForeignMemory>>>>,
     }
 
     impl MacOSLiveCapture {
-        /// Create capture for the given Mach task.
         #[must_use]
-        pub fn new(task: mach_port_t, stack_size: usize) -> Self {
-            let stack_size = if stack_size == 0 {
-                chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE
-            } else {
-                stack_size
-            };
+        pub fn new(task: mach_port_t, stack_size: NonZeroUsize) -> Self {
             Self {
-                mach_capture: MachCapture::new(task).with_stack_size(stack_size),
+                mach_capture: MachCapture::new(task, stack_size),
                 foreign_memory_by_tid: Mutex::new(HashMap::new()),
             }
         }
 
-        pub fn set_stack_size(&mut self, stack_size: usize) {
+        pub fn set_stack_size(&mut self, stack_size: NonZeroUsize) {
             self.mach_capture.set_stack_size(stack_size);
         }
 
@@ -327,7 +363,7 @@ mod macos_live {
             self.mach_capture.task()
         }
 
-        fn foreign_memory_for_tid(&self, tid: u64) -> Option<Arc<Mutex<ForeignMemory>>> {
+        fn foreign_memory_for_tid(&self, tid: NativeThreadId) -> Option<Arc<Mutex<ForeignMemory>>> {
             let mut cache = self.foreign_memory_by_tid.lock().ok()?;
             Some(
                 cache
@@ -339,20 +375,39 @@ mod macos_live {
     }
 
     impl ThreadCapture for MacOSLiveCapture {
-        fn capture_inner(&self, tid: NativeThreadId) -> Option<CapturedState> {
-            let threads = self.mach_capture.get_thread_list().ok()?;
-            let thread_act = find_thread_act(&threads, tid.as_u64())?;
+        fn capture_inner(&self, tid: NativeThreadId) -> chronon_process::Result<CapturedState> {
+            let threads = self.mach_capture.get_thread_list().map_err(|source| {
+                chronon_process::Error::NativeUnwind {
+                    source: Box::new(source),
+                }
+            })?;
+            let thread_act = find_thread_act(&threads, tid)
+                .ok_or(chronon_process::Error::ThreadNotFound { tid })?;
 
-            let foreign_memory = self.foreign_memory_for_tid(tid.as_u64())?;
+            let foreign_memory = self.foreign_memory_for_tid(tid).ok_or(
+                chronon_process::Error::NativeOperationFailed {
+                    operation: "lock foreign memory cache",
+                    target: Some(tid.into()),
+                    code: libc::EOWNERDEAD,
+                },
+            )?;
             let captured = {
-                let mut memory = foreign_memory.lock().ok()?;
+                let mut memory = foreign_memory.lock().map_err(|_| {
+                    chronon_process::Error::NativeOperationFailed {
+                        operation: "lock foreign memory",
+                        target: Some(tid.into()),
+                        code: libc::EOWNERDEAD,
+                    }
+                })?;
                 self.mach_capture
                     .capture_stopped_thread_with_memory(thread_act, &mut memory)
-                    .ok()?
+                    .map_err(|source| chronon_process::Error::NativeUnwind {
+                        source: Box::new(source),
+                    })?
             };
 
-            Some(CapturedState {
-                tid: captured.tid,
+            Ok(CapturedState {
+                thread_identity: captured.thread_identity,
                 regs: captured.regs,
                 stack: StackAccess::BufferedReader {
                     data: captured.stack_data,
@@ -366,7 +421,10 @@ mod macos_live {
                             // Reads outside the buffered prefix fall back to live task memory.
                             // On resumed threads this can observe racing stack updates, which
                             // is acceptable for the current macOS design.
-                            let mut memory = foreign_memory.lock().ok()?;
+                            let mut memory = match foreign_memory.lock() {
+                                Ok(memory) => memory,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
                             memory.read_u64_at_address(addr).ok()
                         }
                     }),
@@ -404,14 +462,14 @@ mod core_file {
     }
 
     impl<P: ProcessMemory + Clone + Send + 'static> ThreadCapture for CoreFileCapture<P> {
-        fn capture_inner(&self, tid: NativeThreadId) -> Option<CapturedState> {
+        fn capture_inner(&self, tid: NativeThreadId) -> chronon_process::Result<CapturedState> {
             let ts = self
                 .thread_states
                 .iter()
-                .find(|s| s.tid as u64 == tid.as_u64())?;
+                .find(|s| s.tid == tid)
+                .ok_or(chronon_process::Error::ThreadNotFound { tid })?;
 
             let regs = ts.regs;
-            let tid_val = ts.tid;
             let handle = self.handle.clone();
 
             let reader = Box::new(move |addr: u64| -> Option<u64> {
@@ -423,18 +481,15 @@ mod core_file {
                     .ok()
             });
 
-            Some(CapturedState {
-                tid: tid_val,
+            Ok(CapturedState {
+                thread_identity: tid.into(),
                 regs,
                 stack: StackAccess::Reader(reader),
             })
         }
 
         fn thread_ids(&self) -> Vec<NativeThreadId> {
-            self.thread_states
-                .iter()
-                .map(|state| NativeThreadId::new(state.tid as u64))
-                .collect()
+            self.thread_states.iter().map(|state| state.tid).collect()
         }
     }
 }
@@ -443,6 +498,13 @@ mod core_file {
 mod tests {
     use super::*;
     use chronon_process::Aarch64Regs;
+
+    fn native_tid(raw: u64) -> NativeThreadId {
+        let Ok(tid) = NativeThreadId::try_from(raw) else {
+            panic!("test native thread id must be nonzero");
+        };
+        tid
+    }
 
     #[test]
     fn test_stack_access_buffer() {
@@ -483,7 +545,7 @@ mod tests {
             ],
             stack_len: 16,
             stack_base: 0x1000,
-            tid: 42,
+            thread_identity: CapturedThreadIdentity::Native(native_tid(42)),
         };
 
         assert_eq!(

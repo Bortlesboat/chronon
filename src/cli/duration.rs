@@ -8,6 +8,18 @@
 
 use std::time::Duration;
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum DurationParseError {
+    #[error("invalid duration: '{input}'")]
+    Invalid { input: String },
+    #[error("duration too large: '{input}'")]
+    TooLarge { input: String },
+    #[error("duration '{input}' is below 1ns precision")]
+    BelowNanosecond { input: String },
+    #[error("duration must be greater than zero")]
+    Zero,
+}
+
 /// Unit applied to a bare numeric value with no suffix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DurationUnit {
@@ -28,7 +40,10 @@ const NANOS_PER_HOUR: u64 = 60 * NANOS_PER_MINUTE;
 /// Returns a human-readable message if the input is empty, has an unknown
 /// suffix, isn't a plain decimal, overflows a `Duration`, or is positive but
 /// rounds to less than 1ns.
-pub(crate) fn parse_duration(input: &str, default_unit: DurationUnit) -> Result<Duration, String> {
+pub(crate) fn parse_duration(
+    input: &str,
+    default_unit: DurationUnit,
+) -> Result<Duration, DurationParseError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(invalid(input));
@@ -49,23 +64,28 @@ pub(crate) fn parse_duration(input: &str, default_unit: DurationUnit) -> Result<
     ];
     let (num_part, nanos_per) = split_suffix(trimmed, SUFFIXES).unwrap_or((trimmed, default_nanos));
 
-    let value = parse_plain_decimal(num_part).ok_or_else(|| invalid(input))?;
-    let nanos = value * (nanos_per as f64);
-    if nanos > u64::MAX as f64 {
-        return Err(format!("Duration too large: '{input}'"));
-    }
+    let nanos = parse_scaled_decimal(num_part, nanos_per).map_err(|error| match error {
+        ScaledDecimalError::Invalid => invalid(input),
+        ScaledDecimalError::Overflow => DurationParseError::TooLarge {
+            input: input.to_string(),
+        },
+    })?;
     // A positive value that truncates to zero would otherwise be silently
     // accepted as `Duration::ZERO` — which means "unlimited" for `--duration`
     // and trips the `parse_positive_millis_default` minimum check with a
     // misleading message. Surface it as a precision error instead.
-    if value > 0.0 && nanos < 1.0 {
-        return Err(format!("Duration '{input}' is below 1ns precision"));
+    if num_part.bytes().any(|digit| matches!(digit, b'1'..=b'9')) && nanos == 0 {
+        return Err(DurationParseError::BelowNanosecond {
+            input: input.to_string(),
+        });
     }
-    Ok(Duration::from_nanos(nanos as u64))
+    Ok(Duration::from_nanos(nanos))
 }
 
-fn invalid(input: &str) -> String {
-    format!("Invalid duration: '{input}'")
+fn invalid(input: &str) -> DurationParseError {
+    DurationParseError::Invalid {
+        input: input.to_string(),
+    }
 }
 
 /// Strip a case-insensitive suffix from `input` against a precedence-ordered
@@ -82,23 +102,46 @@ pub(crate) fn split_suffix<'a, V: Copy>(
     })
 }
 
-/// Parse a plain decimal (digits with at most one `.`) as `f64`.
-///
-/// Rejects empty strings, multiple decimal points, and anything else
-/// `f64::from_str` would normally accept (`inf`, `nan`, `1e3`, hex floats).
-pub(crate) fn parse_plain_decimal(num_part: &str) -> Option<f64> {
-    let mut dots = 0u32;
-    for b in num_part.bytes() {
-        match b {
-            b'0'..=b'9' => {}
-            b'.' => dots += 1,
-            _ => return None,
-        }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScaledDecimalError {
+    Invalid,
+    Overflow,
+}
+
+pub(crate) fn parse_scaled_decimal(num_part: &str, scale: u64) -> Result<u64, ScaledDecimalError> {
+    let mut parts = num_part.split('.');
+    let whole = parts.next().ok_or(ScaledDecimalError::Invalid)?;
+    let fraction = parts.next();
+    if parts.next().is_some()
+        || (whole.is_empty() && fraction.is_none_or(str::is_empty))
+        || !whole.bytes().all(|digit| digit.is_ascii_digit())
+        || fraction.is_some_and(|digits| !digits.bytes().all(|digit| digit.is_ascii_digit()))
+    {
+        return Err(ScaledDecimalError::Invalid);
     }
-    if num_part.is_empty() || dots > 1 {
-        return None;
-    }
-    num_part.parse().ok()
+
+    let whole = whole.bytes().try_fold(0u64, |value, digit| {
+        value
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(u64::from(digit - b'0')))
+            .ok_or(ScaledDecimalError::Overflow)
+    })?;
+    let whole_scaled = whole
+        .checked_mul(scale)
+        .ok_or(ScaledDecimalError::Overflow)?;
+
+    let fractional_scaled = fraction
+        .unwrap_or_default()
+        .bytes()
+        .rev()
+        .fold(0u128, |carry, digit| {
+            (u128::from(digit - b'0') * u128::from(scale) + carry) / 10
+        });
+    let fractional_scaled =
+        u64::try_from(fractional_scaled).map_err(|_| ScaledDecimalError::Overflow)?;
+    whole_scaled
+        .checked_add(fractional_scaled)
+        .ok_or(ScaledDecimalError::Overflow)
 }
 
 /// Format a `Duration` for round-trip parsing by a child `chronon` process.
@@ -110,20 +153,20 @@ pub(crate) fn format_for_round_trip(duration: Duration) -> String {
 }
 
 /// Bare numbers count as seconds.
-pub(crate) fn parse_seconds_default(s: &str) -> Result<Duration, String> {
+pub(crate) fn parse_seconds_default(s: &str) -> Result<Duration, DurationParseError> {
     parse_duration(s, DurationUnit::Seconds)
 }
 
 /// Bare numbers count as milliseconds.
-pub(crate) fn parse_millis_default(s: &str) -> Result<Duration, String> {
+pub(crate) fn parse_millis_default(s: &str) -> Result<Duration, DurationParseError> {
     parse_duration(s, DurationUnit::Millis)
 }
 
 /// Bare numbers count as milliseconds; zero is rejected.
-pub(crate) fn parse_positive_millis_default(s: &str) -> Result<Duration, String> {
+pub(crate) fn parse_positive_millis_default(s: &str) -> Result<Duration, DurationParseError> {
     let parsed = parse_millis_default(s)?;
     if parsed.is_zero() {
-        return Err("duration must be greater than zero".to_string());
+        return Err(DurationParseError::Zero);
     }
     Ok(parsed)
 }
@@ -201,12 +244,17 @@ mod tests {
     #[test]
     fn rejects_overflow() {
         assert!(parse_seconds_default("99999999999999h").is_err());
+        assert_eq!(
+            parse_seconds_default("18446744073709551615ns"),
+            Ok(Duration::from_nanos(u64::MAX))
+        );
+        assert!(parse_seconds_default("18446744073709551616ns").is_err());
     }
 
     #[test]
     fn positive_variant_rejects_zero_with_explicit_message() {
         let err = parse_positive_millis_default("0").unwrap_err();
-        assert_eq!(err, "duration must be greater than zero");
+        assert_eq!(err, DurationParseError::Zero);
         assert!(parse_positive_millis_default("0ms").is_err());
         assert!(parse_positive_millis_default("0.0s").is_err());
     }

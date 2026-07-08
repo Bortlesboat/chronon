@@ -22,19 +22,25 @@ mod session;
 mod spawn;
 mod startup;
 
-pub(crate) use config::parse_rate_arg;
+pub(crate) use config::{parse_rate_arg, SampleRate};
 pub use config::{BundleConfig, RunConfig, RunOptions};
 
 const MAX_PYROSCOPE_RATE_HZ: u64 = 1_000_000;
 
+pub(crate) enum RunTarget {
+    Attach(i32),
+    Spawn(Vec<String>),
+    Missing,
+    Conflicting,
+}
+
 /// Entry point for the `run` subcommand.
 ///
 /// Validates options, installs a Ctrl-C handler, and dispatches to either
-/// [`attach::run_attach`] (when `--pid` is given) or [`spawn::run_spawn`]
-/// (when a command is given). Returns the spawned child's exit code when
+/// [`attach::run_attach`] or [`spawn::run_spawn`]. Returns the spawned child's exit code when
 /// available; falls back to [`ExitCode::SUCCESS`] for attach mode and for
 /// spawned children that Chronon had to force-kill.
-pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode {
+pub fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
     init_ui_verbosity(if config.quiet {
         UiVerbosity::Quiet
     } else {
@@ -43,6 +49,12 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
 
     if let Some(diagnostic) = output_formats_diagnostic(&config.formats) {
         fatal_with(diagnostic);
+    }
+    if let Err(error) = config.validate_format_options() {
+        fatal_with(
+            CliDiagnostic::error(error.to_string())
+                .fix("Remove the option or select the output format it configures."),
+        );
     }
 
     if config
@@ -85,7 +97,7 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
     }
 
     if config.has_format(OutputFormat::Gecko)
-        && !matches!(config.opts.capture.mode, ProfileMode::Wall)
+        && !matches!(config.opts.capture.mode(), ProfileMode::Wall)
     {
         fatal_with(
             CliDiagnostic::error(
@@ -112,20 +124,22 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
 
     config::warn_high_overhead_config(config.rate, &config.opts);
 
-    if pid.is_none() && command.is_empty() {
-        fatal_with(
-            CliDiagnostic::error("`chronon run` needs exactly one target to profile.")
-                .detail("You did not provide `--pid <PID>` or a command after `--`.")
-                .fix("Pass `--pid <PID>` to attach to a running process, or `chronon run -- <command>` to launch one."),
-        );
-    }
-
-    if pid.is_some() && !command.is_empty() {
-        fatal_with(
-            CliDiagnostic::error("`chronon run` cannot take both `--pid` and a command.")
-                .detail("Attach mode and spawn mode are mutually exclusive.")
-                .fix("Choose one target style: either `--pid <PID>` or a command after `--`."),
-        );
+    match target {
+        RunTarget::Missing => {
+            fatal_with(
+                CliDiagnostic::error("`chronon run` needs exactly one target to profile.")
+                    .detail("You did not provide `--pid <PID>` or a command after `--`.")
+                    .fix("Pass `--pid <PID>` to attach to a running process, or `chronon run -- <command>` to launch one."),
+            );
+        }
+        RunTarget::Conflicting => {
+            fatal_with(
+                CliDiagnostic::error("`chronon run` cannot take both `--pid` and a command.")
+                    .detail("Attach mode and spawn mode are mutually exclusive.")
+                    .fix("Choose one target style: either `--pid <PID>` or a command after `--`."),
+            );
+        }
+        RunTarget::Attach(_) | RunTarget::Spawn(_) => {}
     }
 
     if config.has_format(OutputFormat::Pyroscope) {
@@ -154,12 +168,13 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
         );
     }
 
-    match pid {
-        Some(target_pid) => {
-            attach::run_attach(target_pid, config.rate, running, config);
+    match target {
+        RunTarget::Attach(pid) => {
+            attach::run_attach(*pid, config.rate, running, config);
             ExitCode::SUCCESS
         }
-        None => spawn::run_spawn(command, config.rate, running, config),
+        RunTarget::Spawn(command) => spawn::run_spawn(command, config.rate, running, config),
+        RunTarget::Missing | RunTarget::Conflicting => ExitCode::FAILURE,
     }
 }
 
@@ -191,8 +206,12 @@ fn output_formats_diagnostic(formats: &[OutputFormat]) -> Option<CliDiagnostic> 
     None
 }
 
-fn pyroscope_rate_diagnostic(pyroscope_enabled: bool, rate: u64) -> Option<CliDiagnostic> {
-    if !pyroscope_enabled || (1..=MAX_PYROSCOPE_RATE_HZ).contains(&rate) {
+fn pyroscope_rate_diagnostic(pyroscope_enabled: bool, rate: SampleRate) -> Option<CliDiagnostic> {
+    let representable = matches!(
+        rate,
+        SampleRate::PerSecond(value) if value.get() <= MAX_PYROSCOPE_RATE_HZ
+    );
+    if !pyroscope_enabled || representable {
         return None;
     }
     Some(
@@ -238,10 +257,18 @@ mod tests {
 
     #[test]
     fn rejects_unrepresentable_pyroscope_rates() {
-        assert!(pyroscope_rate_diagnostic(true, 0).is_some());
-        assert!(pyroscope_rate_diagnostic(true, 1_000_001).is_some());
-        assert!(pyroscope_rate_diagnostic(true, 1_000_000).is_none());
-        assert!(pyroscope_rate_diagnostic(false, 0).is_none());
+        assert!(pyroscope_rate_diagnostic(true, SampleRate::Unlimited).is_some());
+        assert!(pyroscope_rate_diagnostic(
+            true,
+            SampleRate::PerSecond(std::num::NonZeroU64::new(1_000_001).unwrap())
+        )
+        .is_some());
+        assert!(pyroscope_rate_diagnostic(
+            true,
+            SampleRate::PerSecond(std::num::NonZeroU64::new(1_000_000).unwrap())
+        )
+        .is_none());
+        assert!(pyroscope_rate_diagnostic(false, SampleRate::Unlimited).is_none());
     }
 
     #[test]

@@ -2,22 +2,22 @@
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use super::{FrameData, CATEGORY_NATIVE, CATEGORY_PYTHON, RESOURCE_TYPE_LIBRARY};
+use super::{Category, FrameIdx, FuncIdx, ResourceIdx, StackIdx, StringIdx, RESOURCE_TYPE_LIBRARY};
 
-pub struct GeckoFrameArgs {
-    pub name_idx: u32,
-    pub file_idx: u32,
-    pub resource_name_idx: u32,
-    pub line: Option<i32>,
-    pub column: Option<i32>,
-    pub func_line: Option<i32>,
-    pub func_column: Option<i32>,
-    pub address: i32,
-    pub is_python: bool,
+pub(super) struct GeckoFrameArgs {
+    pub(super) name_idx: StringIdx,
+    pub(super) file_idx: StringIdx,
+    pub(super) resource_name_idx: StringIdx,
+    pub(super) line: Option<i32>,
+    pub(super) column: Option<i32>,
+    pub(super) func_line: Option<i32>,
+    pub(super) func_column: Option<i32>,
+    pub(super) address: Option<u64>,
+    pub(super) is_python: bool,
 }
 
 #[derive(Clone)]
-pub enum MarkerData {
+pub(super) enum MarkerData {
     StateTransition {
         marker_type: &'static str,
         duration: f64,
@@ -26,209 +26,214 @@ pub enum MarkerData {
     },
 }
 
-pub struct ThreadData {
-    pub name: String,
-    pub pid: i32,
-    pub tid: u64,
-    pub is_main: bool,
-    pub sample_len: usize,
+macro_rules! soa_table {
+    (
+        $visibility:vis struct $table:ident {
+            row: $row:ident,
+            capacity: $capacity:expr,
+            push($index:ident) -> $return_type:ty = $return_value:expr;
+            $first_column:ident => $first_field:ident: $first_type:ty
+            $(, $column:ident => $field:ident: $type:ty)* $(,)?
+        }
+    ) => {
+        $visibility struct $table {
+            $first_column: Vec<$first_type>,
+            $($column: Vec<$type>,)*
+        }
 
-    pub stack_frames: Vec<u32>,
-    pub stack_prefixes: Vec<Option<u32>>,
-    pub stack_categories: Vec<u32>,
+        struct $row {
+            $first_field: $first_type,
+            $($field: $type,)*
+        }
 
-    pub frame_funcs: Vec<u32>,
-    pub frame_addresses: Vec<i32>,
-    pub frame_lines: Vec<Option<i32>>,
-    pub frame_columns: Vec<Option<i32>>,
-    pub frame_categories: Vec<u32>,
+        impl $table {
+            fn new() -> Self {
+                Self {
+                    $first_column: Vec::with_capacity($capacity),
+                    $($column: Vec::with_capacity($capacity),)*
+                }
+            }
 
-    pub func_names: Vec<u32>,
-    pub func_is_js: Vec<bool>,
-    pub func_resources: Vec<Option<u32>>,
-    pub func_filenames: Vec<Option<u32>>,
-    pub func_line_numbers: Vec<Option<i32>>,
-    pub func_column_numbers: Vec<Option<i32>>,
+            fn push(&mut self, row: $row) -> std::io::Result<$return_type> {
+                let $index = self.len();
+                let $row {
+                    $first_field,
+                    $($field,)*
+                } = row;
+                self.$first_column.push($first_field);
+                $(self.$column.push($field);)*
 
-    pub resource_names: Vec<u32>,
-    pub resource_types: Vec<u32>,
+                $(debug_assert_eq!(self.$first_column.len(), self.$column.len());)*
+                $return_value
+            }
 
-    pub marker_names: Vec<u32>,
-    pub marker_start_times: Vec<f64>,
-    pub marker_end_times: Vec<f64>,
-    pub marker_phases: Vec<u32>,
-    pub marker_categories: Vec<u32>,
-    pub marker_data: Vec<MarkerData>,
+            pub(super) fn len(&self) -> usize {
+                self.$first_column.len()
+            }
 
-    stack_cache: FxHashMap<u128, u32>,
-    frame_cache: FxHashMap<u128, u32>,
-    func_cache: FxHashMap<u64, u32>,
-    resource_cache: FxHashMap<u32, u32>,
-    stack_lookup_cache: FxHashMap<u64, Vec<StackLookupEntry>>,
-    last_stack_idx: Option<u32>,
-    last_stack_hash: u64,
-    last_frame_data: Vec<FrameData>,
-    last_stack_match: Option<(u64, usize)>,
+            pub(super) fn $first_column(&self) -> &[$first_type] {
+                &self.$first_column
+            }
+
+            $(
+                pub(super) fn $column(&self) -> &[$type] {
+                    &self.$column
+                }
+            )*
+        }
+    };
 }
 
-struct StackLookupEntry {
-    frame_data: Vec<FrameData>,
-    stack_idx: Option<u32>,
+soa_table! {
+    pub(super) struct StackTable {
+        row: StackRow,
+        capacity: 256,
+        push(index) -> StackIdx = StackIdx::from_len(index);
+        frames => frame: FrameIdx,
+        prefixes => prefix: Option<StackIdx>,
+        categories => category: Category,
+    }
+}
+
+soa_table! {
+    pub(super) struct FrameTable {
+        row: FrameRow,
+        capacity: 128,
+        push(index) -> FrameIdx = FrameIdx::from_len(index);
+        funcs => func: FuncIdx,
+        addresses => address: Option<u64>,
+        lines => line: Option<i32>,
+        columns => column: Option<i32>,
+        categories => category: Category,
+    }
+}
+
+soa_table! {
+    pub(super) struct FuncTable {
+        row: FuncRow,
+        capacity: 64,
+        push(index) -> FuncIdx = FuncIdx::from_len(index);
+        names => name: StringIdx,
+        is_js => is_js: bool,
+        resources => resource: Option<ResourceIdx>,
+        filenames => filename: Option<StringIdx>,
+        line_numbers => line_number: Option<i32>,
+        column_numbers => column_number: Option<i32>,
+    }
+}
+
+soa_table! {
+    pub(super) struct ResourceTable {
+        row: ResourceRow,
+        capacity: 32,
+        push(index) -> ResourceIdx = ResourceIdx::from_len(index);
+        names => name: StringIdx,
+        types => resource_type: u32,
+    }
+}
+
+soa_table! {
+    pub(super) struct MarkerTable {
+        row: MarkerRow,
+        capacity: 64,
+        push(_index) -> () = Ok(());
+        names => name: StringIdx,
+        start_times => start_time: f64,
+        end_times => end_time: f64,
+        phases => phase: u32,
+        categories => category: Category,
+        data => data: MarkerData,
+    }
+}
+
+pub(super) struct ThreadData {
+    pub(super) name: String,
+    pub(super) pid: i32,
+    pub(super) tid: u64,
+    pub(super) is_main: bool,
+    pub(super) sample_len: usize,
+
+    pub(super) stack_table: StackTable,
+    pub(super) frame_table: FrameTable,
+    pub(super) func_table: FuncTable,
+    pub(super) resource_table: ResourceTable,
+    pub(super) marker_table: MarkerTable,
+
+    stack_cache: FxHashMap<(FrameIdx, Option<StackIdx>), StackIdx>,
+    frame_cache: FxHashMap<FrameKey, FrameIdx>,
+    func_cache: FxHashMap<FuncKey, FuncIdx>,
+    resource_cache: FxHashMap<StringIdx, ResourceIdx>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FuncKey {
+    name: StringIdx,
+    file: StringIdx,
+    resource: StringIdx,
+    is_python: bool,
+    line: Option<i32>,
+    column: Option<i32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FrameKey {
+    func: FuncIdx,
+    address: Option<u64>,
+    line: Option<i32>,
+    column: Option<i32>,
+    category: Category,
 }
 
 impl ThreadData {
     #[must_use]
-    pub fn new(pid: i32, tid: u64, is_main: bool) -> Self {
+    pub(super) fn new(pid: i32, tid: u64, is_main: bool) -> Self {
         Self {
             name: format!("Thread-{tid}"),
             pid,
             tid,
             is_main,
             sample_len: 0,
-            stack_frames: Vec::with_capacity(256),
-            stack_prefixes: Vec::with_capacity(256),
-            stack_categories: Vec::with_capacity(256),
-            frame_funcs: Vec::with_capacity(128),
-            frame_addresses: Vec::with_capacity(128),
-            frame_lines: Vec::with_capacity(128),
-            frame_columns: Vec::with_capacity(128),
-            frame_categories: Vec::with_capacity(128),
-            func_names: Vec::with_capacity(64),
-            func_is_js: Vec::with_capacity(64),
-            func_resources: Vec::with_capacity(64),
-            func_filenames: Vec::with_capacity(64),
-            func_line_numbers: Vec::with_capacity(64),
-            func_column_numbers: Vec::with_capacity(64),
-            resource_names: Vec::with_capacity(32),
-            resource_types: Vec::with_capacity(32),
-            marker_names: Vec::with_capacity(64),
-            marker_start_times: Vec::with_capacity(64),
-            marker_end_times: Vec::with_capacity(64),
-            marker_phases: Vec::with_capacity(64),
-            marker_categories: Vec::with_capacity(64),
-            marker_data: Vec::with_capacity(64),
+            stack_table: StackTable::new(),
+            frame_table: FrameTable::new(),
+            func_table: FuncTable::new(),
+            resource_table: ResourceTable::new(),
+            marker_table: MarkerTable::new(),
             stack_cache: FxHashMap::with_capacity_and_hasher(256, FxBuildHasher),
             frame_cache: FxHashMap::with_capacity_and_hasher(128, FxBuildHasher),
             func_cache: FxHashMap::with_capacity_and_hasher(64, FxBuildHasher),
             resource_cache: FxHashMap::with_capacity_and_hasher(32, FxBuildHasher),
-            stack_lookup_cache: FxHashMap::with_capacity_and_hasher(256, FxBuildHasher),
-            last_stack_idx: None,
-            last_stack_hash: 0,
-            last_frame_data: Vec::with_capacity(32),
-            last_stack_match: None,
         }
     }
 
-    #[inline]
-    fn encode_func_key(name_idx: u32, file_idx: u32) -> u64 {
-        (u64::from(name_idx) << 32) | u64::from(file_idx)
-    }
-
-    #[inline]
-    fn encode_option_u32(value: Option<u32>) -> u64 {
-        value.map_or(0, |v| u64::from(v) + 1)
-    }
-
-    #[inline]
-    fn encode_option_i32(value: Option<i32>) -> u64 {
-        value.map_or(0, |v| (u64::from(v as u32) << 1) | 1)
-    }
-
-    #[inline]
-    fn encode_stack_key(frame_idx: u32, prefix: Option<u32>) -> u128 {
-        u128::from(frame_idx) | (u128::from(Self::encode_option_u32(prefix)) << 32)
-    }
-
-    #[inline]
-    fn encode_frame_key(func_idx: u32, line: Option<i32>, column: Option<i32>) -> u128 {
-        u128::from(func_idx)
-            | (u128::from(Self::encode_option_i32(line)) << 32)
-            | (u128::from(Self::encode_option_i32(column)) << 65)
-    }
-
-    #[inline]
-    pub(super) fn cached_stack_idx(
+    pub(super) fn add_marker(
         &mut self,
-        frame_data: &[FrameData],
-        stack_hash: u64,
-    ) -> Option<Option<u32>> {
-        if self.last_stack_hash == stack_hash && self.last_frame_data == frame_data {
-            return Some(self.last_stack_idx);
-        }
-
-        if let Some((last_hash, last_slot)) = self.last_stack_match {
-            if last_hash == stack_hash {
-                let last_match = self
-                    .stack_lookup_cache
-                    .get(&stack_hash)
-                    .and_then(|entries| entries.get(last_slot))
-                    .filter(|entry| entry.frame_data == frame_data)
-                    .map(|entry| entry.stack_idx);
-                if last_match.is_some() {
-                    return last_match;
-                }
-            }
-        }
-
-        let matched = self
-            .stack_lookup_cache
-            .get(&stack_hash)
-            .and_then(|entries| {
-                entries
-                    .iter()
-                    .enumerate()
-                    .find(|(_, entry)| entry.frame_data == frame_data)
-                    .map(|(slot, entry)| (slot, entry.stack_idx))
-            });
-
-        if let Some((slot, stack_idx)) = matched {
-            self.last_stack_match = Some((stack_hash, slot));
-            Some(stack_idx)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    pub(super) fn cache_stack_idx(
-        &mut self,
-        frame_data: &[FrameData],
-        stack_hash: u64,
-        stack_idx: Option<u32>,
-    ) {
-        let entries = self
-            .stack_lookup_cache
-            .entry(stack_hash)
-            .or_insert_with(|| Vec::with_capacity(1));
-        let slot = entries.len();
-        entries.push(StackLookupEntry {
-            frame_data: frame_data.to_vec(),
-            stack_idx,
-        });
-        self.last_stack_hash = stack_hash;
-        self.last_stack_idx = stack_idx;
-        self.last_frame_data.clear();
-        self.last_frame_data.extend_from_slice(frame_data);
-        self.last_stack_match = Some((stack_hash, slot));
-    }
-
-    pub fn add_marker(
-        &mut self,
-        name_idx: u32,
+        name_idx: StringIdx,
         start: f64,
         end: f64,
-        category: u32,
+        category: Category,
         data: MarkerData,
-    ) {
-        self.marker_names.push(name_idx);
-        self.marker_start_times.push(start);
-        self.marker_end_times.push(end);
-        self.marker_phases.push(1);
-        self.marker_categories.push(category);
-        self.marker_data.push(data);
+    ) -> std::io::Result<()> {
+        if !start.is_finite() || !end.is_finite() || end < start {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid Gecko marker range {start}..{end}"),
+            ));
+        }
+        self.marker_table.push(MarkerRow {
+            name: name_idx,
+            start_time: start,
+            end_time: end,
+            phase: 1,
+            category,
+            data,
+        })
     }
 
-    pub fn add_frame(&mut self, args: GeckoFrameArgs, prefix: Option<u32>) -> u32 {
+    pub(super) fn intern_stack_frame(
+        &mut self,
+        args: GeckoFrameArgs,
+        prefix: Option<StackIdx>,
+    ) -> std::io::Result<StackIdx> {
         let GeckoFrameArgs {
             name_idx,
             file_idx,
@@ -241,111 +246,78 @@ impl ThreadData {
             is_python,
         } = args;
         let category = if is_python {
-            CATEGORY_PYTHON
+            Category::Python
         } else {
-            CATEGORY_NATIVE
+            Category::Native
         };
 
-        let func_key = Self::encode_func_key(name_idx, file_idx);
+        let func_key = FuncKey {
+            name: name_idx,
+            file: file_idx,
+            resource: resource_name_idx,
+            is_python,
+            line: func_line,
+            column: func_column,
+        };
         let func_idx = if let Some(&idx) = self.func_cache.get(&func_key) {
             idx
         } else {
-            // Array index won't exceed u32::MAX
-            let idx = self.func_names.len() as u32;
-            self.func_names.push(name_idx);
-            self.func_is_js.push(is_python);
-            self.func_filenames.push(Some(file_idx));
-            self.func_line_numbers.push(func_line);
-            self.func_column_numbers.push(func_column);
-
             let resource_idx = if let Some(&res_idx) = self.resource_cache.get(&resource_name_idx) {
                 res_idx
             } else {
-                // Array index won't exceed u32::MAX
-                let res_idx = self.resource_names.len() as u32;
-                self.resource_names.push(resource_name_idx);
-                self.resource_types.push(RESOURCE_TYPE_LIBRARY);
+                let res_idx = self.resource_table.push(ResourceRow {
+                    name: resource_name_idx,
+                    resource_type: RESOURCE_TYPE_LIBRARY,
+                })?;
                 self.resource_cache.insert(resource_name_idx, res_idx);
                 res_idx
             };
-            self.func_resources.push(Some(resource_idx));
+
+            let idx = self.func_table.push(FuncRow {
+                name: name_idx,
+                is_js: is_python,
+                resource: Some(resource_idx),
+                filename: Some(file_idx),
+                line_number: func_line,
+                column_number: func_column,
+            })?;
 
             self.func_cache.insert(func_key, idx);
             idx
         };
 
-        let frame_key = Self::encode_frame_key(func_idx, line, column);
+        let frame_key = FrameKey {
+            func: func_idx,
+            address,
+            line,
+            column,
+            category,
+        };
         let frame_idx = if let Some(&idx) = self.frame_cache.get(&frame_key) {
             idx
         } else {
-            // Array index won't exceed u32::MAX
-            let idx = self.frame_funcs.len() as u32;
-            self.frame_funcs.push(func_idx);
-            self.frame_addresses.push(address);
-            self.frame_lines.push(line);
-            self.frame_columns.push(column);
-            self.frame_categories.push(category);
+            let idx = self.frame_table.push(FrameRow {
+                func: func_idx,
+                address,
+                line,
+                column,
+                category,
+            })?;
             self.frame_cache.insert(frame_key, idx);
             idx
         };
 
-        let stack_key = Self::encode_stack_key(frame_idx, prefix);
+        let stack_key = (frame_idx, prefix);
         if let Some(&idx) = self.stack_cache.get(&stack_key) {
-            idx
+            Ok(idx)
         } else {
-            // Array index won't exceed u32::MAX
-            let idx = self.stack_frames.len() as u32;
-            self.stack_frames.push(frame_idx);
-            self.stack_prefixes.push(prefix);
-            self.stack_categories.push(category);
+            let idx = self.stack_table.push(StackRow {
+                frame: frame_idx,
+                prefix,
+                category,
+            })?;
             self.stack_cache.insert(stack_key, idx);
-            idx
+            Ok(idx)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stack_cache_requires_exact_match() {
-        let mut thread = ThreadData::new(1, 7, false);
-        let frame_data = [
-            FrameData::Python {
-                name_idx: 1,
-                file_idx: 2,
-                lineno: 10,
-                column: 0,
-            },
-            FrameData::Native {
-                name_idx: 3,
-                file_idx: 4,
-                resource_idx: 0,
-                line: Some(20),
-                column: None,
-                function_start_line: None,
-                function_start_column: None,
-                address: 0,
-            },
-        ];
-
-        assert_eq!(thread.cached_stack_idx(&frame_data, 123), None);
-
-        thread.cache_stack_idx(&frame_data, 123, Some(9));
-
-        assert_eq!(thread.cached_stack_idx(&frame_data, 123), Some(Some(9)));
-        assert_eq!(thread.cached_stack_idx(&frame_data, 124), None);
-
-        let changed = [FrameData::Python {
-            name_idx: 1,
-            file_idx: 2,
-            lineno: 11,
-            column: 0,
-        }];
-        thread.cache_stack_idx(&changed, 123, Some(11));
-
-        assert_eq!(thread.cached_stack_idx(&frame_data, 123), Some(Some(9)));
-        assert_eq!(thread.cached_stack_idx(&changed, 123), Some(Some(11)));
     }
 }

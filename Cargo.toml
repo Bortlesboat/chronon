@@ -35,7 +35,6 @@ bench = false
 [[bin]]
 name = "chronon"
 path = "src/main.rs"
-required-features = ["pyroscope"]
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false }
@@ -44,7 +43,7 @@ chronon-process = { path = "chronon-process" }
 chronon-python-engine = { path = "chronon-python-engine" }
 chronon-suspend = { path = "chronon-suspend" }
 chronon-unwind = { path = "chronon-unwind" }
-chronon-formats = { path = "chronon-formats" }
+chronon-formats = { path = "chronon-formats", features = ["pyroscope"] }
 
 # Core dependencies
 libc = "0.2"
@@ -63,9 +62,6 @@ syslog = "7"
 serde_json = "1.0"
 thiserror.workspace = true
 
-# Binary format compression
-zstd = { version = "0.13", optional = true }
-
 # Union rustls-tls-native-roots into wholesym's reqwest features so
 # debuginfod HTTPS uses the system certificate store in /etc/ssl/certs.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
@@ -73,16 +69,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
 core-foundation = "0.10"
-
-[features]
-default = ["native", "compression", "debuginfod", "pyroscope"]
-# Native stack unwinding support (Linux and macOS)
-native = ["chronon-unwind/native"]
-# Binary format compression support (zstd)
-compression = ["zstd"]
-# Debuginfod support for fetching debug symbols (Linux only)
-debuginfod = ["chronon-unwind/debuginfod"]
-pyroscope = ["chronon-formats/pyroscope"]
 
 [dev-dependencies]
 divan = "0.1"

@@ -8,15 +8,13 @@ use std::rc::Rc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use chronon_unwind::native::NativeFrame;
 use chronon_unwind::python::stack::ThreadStatus;
-use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
+use chronon_unwind::types::{FrameList, FrameRef};
 
-use super::utils::{
-    intern_frame, process_thread_key, remove_file_quiet, unknown_pc_name, write_escaped_json,
-    FrameKeyRef, FrameKeyTable, StringHashCache,
-};
-use super::{Collector, OpcodeLabels, DEFAULT_SAMPLE_INTERVAL_US};
+use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
+use super::utils::{remove_file_quiet, write_escaped_json, ThreadKey};
+use super::FrameFilters;
+use super::{Collector, OpcodeLabels};
 
 const OUTPUT_BUF_CAPACITY: usize = 256 * 1024;
 const THREAD_IDS_SCRATCH_CAPACITY: usize = 64;
@@ -28,26 +26,12 @@ enum FrameKind {
     State,
 }
 
-struct FrameMeta {
-    name: Rc<str>,
-    file: Option<Rc<str>>,
-    module: Option<Rc<str>>,
-    file_basename_start: u16,
-    module_basename_start: u16,
-    line: Option<i32>,
-    col: Option<i32>,
-    offset: Option<u64>,
-    kind: FrameKind,
-}
+type FrameMeta = FrameMetadata<FrameKind>;
 
 struct FrameInterner {
-    cache: FrameKeyTable,
-    string_hashes: StringHashCache,
-    frames: Vec<FrameMeta>,
+    table: FrameInternTable<FrameKind>,
     has_gil_frame_idx: Option<u32>,
     waiting_gil_frame_idx: Option<u32>,
-    filter_python_runtime: bool,
-    hide_importlib: bool,
     /// Reused scratch storage for each incoming sample's canonicalized stack.
     sample_buf: Vec<u32>,
 }
@@ -55,93 +39,32 @@ struct FrameInterner {
 impl FrameInterner {
     fn new() -> Self {
         Self {
-            cache: FrameKeyTable::new(),
-            string_hashes: StringHashCache::default(),
-            frames: Vec::with_capacity(256),
+            // Chrometrace deliberately keeps synthetic filenames and emits
+            // full Python paths regardless of its native full-path setting.
+            table: FrameInternTable::new(
+                FrameKind::Python,
+                FrameKind::Native,
+                PythonFramePolicy {
+                    drop_synthetic_file: false,
+                    full_path: true,
+                },
+            ),
             has_gil_frame_idx: None,
             waiting_gil_frame_idx: None,
-            filter_python_runtime: false,
-            hide_importlib: false,
             sample_buf: Vec::with_capacity(64),
         }
     }
 
-    #[inline]
-    fn get_or_create_python_frame(&mut self, frame: &FrameInfo) -> u32 {
-        let frames = &mut self.frames;
-        intern_frame(
-            &mut self.cache,
-            &mut self.string_hashes,
-            &FrameKeyRef::from_python(frame),
-            || {
-                let idx = u32::try_from(frames.len()).expect("frame interner overflow");
-                frames.push(FrameMeta {
-                    name: frame.func_name.clone(),
-                    file: Some(frame.file_name.clone()),
-                    module: None,
-                    // Python frames in chrometrace emit the full file path regardless
-                    // of --full-filenames; offset 0 makes the writer's slice a no-op.
-                    file_basename_start: 0,
-                    module_basename_start: 0,
-                    line: Some(frame.location.lineno),
-                    col: (frame.location.column >= 0).then_some(frame.location.column),
-                    offset: None,
-                    kind: FrameKind::Python,
-                });
-                idx
-            },
-        )
+    fn frames(&self) -> &[FrameMeta] {
+        self.table.frames()
     }
 
-    #[inline]
-    fn get_or_create_native_frame(&mut self, frame: &NativeFrame) -> u32 {
-        let frames = &mut self.frames;
-        let key = FrameKeyRef::from_native_frame(frame);
-        intern_frame(&mut self.cache, &mut self.string_hashes, &key, || {
-            let idx = u32::try_from(frames.len()).expect("frame interner overflow");
-            let meta = match frame.symbol.as_ref() {
-                Some(sym) => {
-                    let module = sym.module.clone();
-                    let (file, file_basename_start) = match sym.file.as_ref() {
-                        Some(file) => (Some(file.clone()), sym.file_basename_start),
-                        None => (Some(Rc::clone(&module)), sym.module_basename_start),
-                    };
-                    FrameMeta {
-                        name: sym.name.clone(),
-                        file,
-                        module: Some(module),
-                        file_basename_start,
-                        module_basename_start: sym.module_basename_start,
-                        line: sym.line.map(|line| line as i32),
-                        col: sym.column.map(|col| col as i32),
-                        offset: Some(sym.offset),
-                        kind: FrameKind::Native,
-                    }
-                }
-                None => FrameMeta {
-                    name: Rc::from(unknown_pc_name(frame.pc)),
-                    file: None,
-                    module: None,
-                    file_basename_start: 0,
-                    module_basename_start: 0,
-                    line: None,
-                    col: None,
-                    offset: None,
-                    kind: FrameKind::Native,
-                },
-            };
-            frames.push(meta);
-            idx
-        })
-    }
-
-    fn get_or_create_gil_state_frame(&mut self, has_gil: bool) -> u32 {
+    fn get_or_create_gil_state_frame(&mut self, has_gil: bool) -> io::Result<u32> {
         if has_gil {
             if let Some(idx) = self.has_gil_frame_idx {
-                return idx;
+                return Ok(idx);
             }
-            let idx = u32::try_from(self.frames.len()).expect("frame interner overflow");
-            self.frames.push(FrameMeta {
+            let idx = self.table.push_uncached(FrameMeta {
                 name: Rc::from("<HAS GIL>"),
                 file: None,
                 module: None,
@@ -151,15 +74,14 @@ impl FrameInterner {
                 col: None,
                 offset: None,
                 kind: FrameKind::State,
-            });
+            })?;
             self.has_gil_frame_idx = Some(idx);
-            idx
+            Ok(idx)
         } else {
             if let Some(idx) = self.waiting_gil_frame_idx {
-                return idx;
+                return Ok(idx);
             }
-            let idx = u32::try_from(self.frames.len()).expect("frame interner overflow");
-            self.frames.push(FrameMeta {
+            let idx = self.table.push_uncached(FrameMeta {
                 name: Rc::from("<WAITING FOR GIL>"),
                 file: None,
                 module: None,
@@ -169,9 +91,9 @@ impl FrameInterner {
                 col: None,
                 offset: None,
                 kind: FrameKind::State,
-            });
+            })?;
             self.waiting_gil_frame_idx = Some(idx);
-            idx
+            Ok(idx)
         }
     }
 
@@ -179,32 +101,27 @@ impl FrameInterner {
         &mut self,
         frames: impl Iterator<Item = FrameRef<'a>>,
         status: ThreadStatus,
-    ) {
+        filters: FrameFilters,
+    ) -> io::Result<()> {
         self.sample_buf.clear();
 
-        let filters = super::stacks::FrameFilters {
-            python_runtime: self.filter_python_runtime,
-            importlib: self.hide_importlib,
-        };
         for frame_ref in frames {
             if filters.skip_frame(&frame_ref) {
                 continue;
             }
-            let idx = match frame_ref {
-                FrameRef::Python(pf) => self.get_or_create_python_frame(pf),
-                FrameRef::Native(nf) => self.get_or_create_native_frame(nf),
-            };
+            let idx = self.table.intern_ref(frame_ref)?;
             self.sample_buf.push(idx);
         }
 
         // Skip the GIL-state push when nothing survived filtering — the
         // caller closes any open stack and advances the timestamp instead.
         if self.sample_buf.is_empty() {
-            return;
+            return Ok(());
         }
         let gil_state_idx =
-            self.get_or_create_gil_state_frame(status.contains(ThreadStatus::HAS_GIL));
+            self.get_or_create_gil_state_frame(status.contains(ThreadStatus::HAS_GIL))?;
         self.sample_buf.push(gil_state_idx);
+        Ok(())
     }
 }
 
@@ -342,7 +259,7 @@ impl TraceWriter {
             let display = if self.full_filenames {
                 file.as_ref()
             } else {
-                &file[frame.file_basename_start as usize..]
+                &file[frame.file_basename_start..]
             };
             write!(self.writer, r#""file":""#)?;
             write_escaped_json(&mut self.writer, display)?;
@@ -373,7 +290,7 @@ impl TraceWriter {
             let display = if self.full_filenames {
                 module.as_ref()
             } else {
-                &module[frame.module_basename_start as usize..]
+                &module[frame.module_basename_start..]
             };
             write!(self.writer, r#""module":""#)?;
             write_escaped_json(&mut self.writer, display)?;
@@ -472,9 +389,10 @@ pub struct ChrometraceCollector {
 
     interner: FrameInterner,
     trace: TraceWriter,
-    threads: FxHashMap<u128, ThreadState>,
-    thread_ids_scratch: Vec<u128>,
-    opcode_labels: Option<OpcodeLabels>,
+    threads: FxHashMap<ThreadKey, ThreadState>,
+    thread_ids_scratch: Vec<ThreadKey>,
+    filters: FrameFilters,
+    opcode_labels: Option<Box<OpcodeLabels>>,
     process_names: FxHashMap<i32, String>,
 }
 
@@ -486,7 +404,7 @@ impl ChrometraceCollector {
     pub fn new(
         output: impl Into<PathBuf>,
         _start_timestamp_us: u64,
-        sample_interval_us: u64,
+        sample_interval_us: super::SampleInterval,
     ) -> io::Result<Self> {
         let output_path = output.into();
         let file = File::create(&output_path)?;
@@ -498,41 +416,19 @@ impl ChrometraceCollector {
 
         Ok(Self {
             output_path,
-            sample_interval_us: if sample_interval_us == 0 {
-                DEFAULT_SAMPLE_INTERVAL_US
-            } else {
-                sample_interval_us
-            },
+            sample_interval_us: super::effective_sample_interval_us(sample_interval_us),
             sample_count: 0,
             interner: FrameInterner::new(),
             trace,
             threads: FxHashMap::default(),
             thread_ids_scratch: Vec::with_capacity(THREAD_IDS_SCRATCH_CAPACITY),
+            filters: FrameFilters::default(),
             opcode_labels: None,
             process_names: FxHashMap::default(),
         })
     }
 
-    /// Set whether to filter Python runtime native frames.
-    #[must_use]
-    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
-        self.interner.filter_python_runtime = filter;
-        self
-    }
-
-    /// Drop importlib bootstrap frames from collected stacks.
-    #[must_use]
-    pub fn with_hide_importlib(mut self, hide: bool) -> Self {
-        self.interner.hide_importlib = hide;
-        self
-    }
-
-    /// Enable opcode frame expansion.
-    #[must_use]
-    pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
-        self.opcode_labels = Some(labels);
-        self
-    }
+    super::frame_filter_builders!(opcodes);
 
     /// Show full file paths instead of basenames.
     #[must_use]
@@ -550,16 +446,18 @@ impl ChrometraceCollector {
     }
 
     /// Write closing E events for all open stacks, then `]}`.
-    fn write_closing_events(&mut self, writer: &mut impl Write) -> io::Result<()> {
-        self.collect_sorted_thread_ids();
-        for &thread_key in &self.thread_ids_scratch {
-            let state = &self.threads[&thread_key];
+    fn write_closing_events(
+        threads: &FxHashMap<ThreadKey, ThreadState>,
+        thread_ids: &[ThreadKey],
+        sample_interval_us: u64,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        for &thread_key in thread_ids {
+            let state = &threads[&thread_key];
             if state.current_stack.is_empty() {
                 continue;
             }
-            let end_ts = state
-                .last_sample_ts_us
-                .saturating_add(self.sample_interval_us);
+            let end_ts = state.last_sample_ts_us.saturating_add(sample_interval_us);
             for _ in (0..state.current_stack.len()).rev() {
                 writer.write_all(b",")?;
                 write!(
@@ -591,15 +489,19 @@ impl Collector for ChrometraceCollector {
             self.interner.process_frames(
                 labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
                 status,
-            );
+                self.filters,
+            )?;
         } else {
-            self.interner
-                .process_frames(frame_list.iter_all_flamegraph_order(), status);
+            self.interner.process_frames(
+                frame_list.iter_all_flamegraph_order(),
+                status,
+                self.filters,
+            )?;
         }
 
         // Create the thread record even when the sample is fully filtered so
         // the thread stays visible in Perfetto's swimlane.
-        let thread_key = process_thread_key(process_id, thread_id);
+        let thread_key = ThreadKey::new(process_id, thread_id);
         let state = match self.threads.entry(thread_key) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -615,7 +517,7 @@ impl Collector for ChrometraceCollector {
         if self.interner.sample_buf.is_empty() {
             if !state.current_stack.is_empty() {
                 self.trace.write_stack_transition(
-                    &self.interner.frames,
+                    self.interner.frames(),
                     state,
                     timestamp_us,
                     &[],
@@ -636,7 +538,7 @@ impl Collector for ChrometraceCollector {
         }
 
         self.trace.write_stack_transition(
-            &self.interner.frames,
+            self.interner.frames(),
             state,
             timestamp_us,
             &self.interner.sample_buf,
@@ -658,7 +560,13 @@ impl Collector for ChrometraceCollector {
         std::fs::copy(&self.output_path, output)?;
 
         let mut file = std::fs::OpenOptions::new().append(true).open(output)?;
-        self.write_closing_events(&mut file)?;
+        self.collect_sorted_thread_ids();
+        Self::write_closing_events(
+            &self.threads,
+            &self.thread_ids_scratch,
+            self.sample_interval_us,
+            &mut file,
+        )?;
         file.flush()
     }
 
@@ -669,24 +577,12 @@ impl Collector for ChrometraceCollector {
         }
 
         self.collect_sorted_thread_ids();
-
-        // Close all open B events with matching E events so Perfetto
-        // doesn't show broken unclosed spans.
-        for &thread_key in &self.thread_ids_scratch {
-            let state = &self.threads[&thread_key];
-            if state.current_stack.is_empty() {
-                continue;
-            }
-            let end_ts = state
-                .last_sample_ts_us
-                .saturating_add(self.sample_interval_us);
-            for _ in (0..state.current_stack.len()).rev() {
-                self.trace
-                    .write_frame_end(state.process_id, state.thread_id, end_ts)?;
-            }
-        }
-
-        self.trace.writer.write_all(b"]}")?;
+        Self::write_closing_events(
+            &self.threads,
+            &self.thread_ids_scratch,
+            self.sample_interval_us,
+            &mut self.trace.writer,
+        )?;
         self.trace.writer.flush()?;
 
         Ok(())
@@ -697,7 +593,7 @@ impl Collector for ChrometraceCollector {
     }
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
-        self.opcode_labels = opcode_labels;
+        self.opcode_labels = opcode_labels.map(Box::new);
     }
 
     fn sample_count(&self) -> u64 {

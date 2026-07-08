@@ -13,6 +13,7 @@ categories = ["development-tools::profiling"]
 workspace = true
 
 [dependencies]
+thiserror.workspace = true
 # Required workspace crates
 chronon-native-engine = { path = "../chronon-native-engine" }
 chronon-process = { path = "../chronon-process" }
@@ -30,8 +31,3 @@ memchr = "2.7"
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
 core-foundation = "0.10"
-
-[features]
-default = ["native"]
-native = []
-debuginfod = ["chronon-native-engine/debuginfod"]

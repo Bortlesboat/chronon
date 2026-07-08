@@ -24,7 +24,10 @@ pub fn check_kern_return(kr: i32, msg: &str) -> Result<()> {
     if kr == KERN_SUCCESS {
         Ok(())
     } else {
-        Err(Error::RuntimeError(format!("{msg}: kern_return {kr}")))
+        Err(Error::MachKernel {
+            operation: msg.to_string(),
+            code: kr,
+        })
     }
 }
 

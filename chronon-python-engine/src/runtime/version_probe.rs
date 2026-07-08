@@ -19,7 +19,7 @@ use goblin::elf::Elf;
 use object::{Object, ObjectSection, SectionKind};
 
 #[cfg(target_os = "linux")]
-use super::search::parse_proc_maps;
+use chronon_process::proc_maps::proc_maps_entries;
 
 const MAX_VERSION_SCAN_BYTES_PER_REGION: usize = 1024 * 1024;
 #[cfg(not(target_os = "linux"))]
@@ -97,7 +97,7 @@ pub fn detect_python_version_from_executable(executable: &str) -> Option<Detecte
     if !is_python_executable_name(basename) {
         return None;
     }
-    let resolved = resolve_executable_for_probe(executable)?;
+    let resolved = chronon_process::startup::resolve_executable(executable)?;
     let resolved = resolved.to_string_lossy();
     detect_python_version_from_binary(resolved.as_ref())
 }
@@ -105,16 +105,16 @@ pub fn detect_python_version_from_executable(executable: &str) -> Option<Detecte
 #[cfg(target_os = "linux")]
 fn detect_live_python_version_linux(pid: i32) -> Option<DetectedPythonVersion> {
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
-    let entries = parse_proc_maps(&maps);
-
     // Collect unique python module binary paths, libpython first.
     let mut seen = std::collections::HashSet::new();
     let mut python_binaries: Vec<String> = Vec::new();
-    for entry in &entries {
-        if entry.path.starts_with('[') || entry.path.ends_with(']') {
+    for entry in proc_maps_entries(&maps).ok()? {
+        if entry.is_special() {
             continue;
         }
-        let path = normalize_deleted_path_for_probe(&entry.path);
+        let Some(path) = entry.path().and_then(std::path::Path::to_str) else {
+            continue;
+        };
         if !path_is_python_module(path) {
             continue;
         }
@@ -187,7 +187,7 @@ fn version_regex() -> &'static Regex {
         Regex::new(
             r"((?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2}))(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+)?(?: (?:experimental )?free-threading build)? (\(.{1,64}\))",
         )
-        .expect("python version regex should compile")
+        .expect("valid Python version regex")
     })
 }
 
@@ -201,7 +201,7 @@ fn rodata_version_regex() -> &'static Regex {
         Regex::new(
             r"(?:^|\x00)(?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2})(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+)?\x00",
         )
-        .expect("rodata version regex should compile")
+        .expect("valid null-terminated Python version regex")
     })
 }
 
@@ -235,18 +235,6 @@ fn module_basename(path: &str) -> &str {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(path)
-}
-
-fn resolve_executable_for_probe(executable: &str) -> Option<std::path::PathBuf> {
-    let path = Path::new(executable);
-    if path.components().count() > 1 {
-        return path.is_file().then(|| path.to_path_buf());
-    }
-
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(executable))
-        .find(|candidate| candidate.is_file())
 }
 
 fn path_is_python_module(path: &str) -> bool {

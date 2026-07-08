@@ -17,10 +17,12 @@ use crate::offsets::{
     BytesObjectOffsets, CodeObjectOffsets, GCOffsets, InterpreterFrameOffsets, PyDebugOffsets,
     ThreadStateOffsets, PY_TAG_BITS,
 };
-use crate::types::address::{CodeObjectAddr, FrameAddr, InterpreterStateAddr, ThreadStateAddr};
-use chronon_process::ProcessMemory;
-use chronon_process::RemoteAddress;
-use chronon_process::{Error, ErrorContext, Result};
+use crate::types::address::{
+    CodeObjectAddr, FrameAddr, InterpreterStateAddr, PythonThreadId, ThreadStateAddr,
+};
+use chronon_process::{
+    Error, ErrorContext, NativeThreadId, ProcessMemory, RemoteAddress, Result, StructOffset,
+};
 
 /// Macro to implement the common `read()` pattern for remote objects.
 ///
@@ -116,7 +118,11 @@ macro_rules! impl_remote_read {
                 debug_offsets: &PyDebugOffsets,
             ) -> Result<Self> {
                 // CPython struct size fits in usize on 64-bit platforms
-                let read_size = (debug_offsets.$offsets_field.size as usize).min($size_const);
+                let read_size = debug_offsets
+                    .$offsets_field
+                    .size
+                    .as_usize()
+                    .min($size_const);
                 let mut buffer = [0u8; $size_const];
                 handle
                     .read(address, &mut buffer[..read_size])
@@ -261,7 +267,7 @@ mod cpython_frame_prefixes {
         }
     }
 
-    // CPython 3.14 through current 3.16 use _PyStackRef value slots plus an
+    // CPython 3.14 and 3.15 use _PyStackRef value slots plus an
     // explicit stackpointer. GIL and free-threaded builds differ in the scalar
     // tail after stackpointer, so keep separate structs and validate the
     // exported offsets against the exact build shape.
@@ -330,7 +336,7 @@ impl FrameNamespaceLayout {
         match debug_offsets.minor_version() {
             12 => Some(Self::py312()),
             13 => Some(Self::py313()),
-            14..=16 => Some(if debug_offsets.free_threaded != 0 {
+            14..=15 => Some(if debug_offsets.free_threaded != 0 {
                 Self::py314_free_threaded()
             } else {
                 Self::py314_gil()
@@ -356,21 +362,18 @@ impl FrameNamespaceLayout {
     }
 
     fn matches_debug_offsets(self, offsets: InterpreterFrameOffsets) -> bool {
-        offsets.size as usize == self.size
-            && offsets.executable as usize == self.executable
-            && offsets.previous as usize == self.previous
-            && offsets.instr_ptr as usize == self.instr_ptr
-            && offsets.localsplus as usize == self.localsplus
-            && offsets.owner as usize == self.owner
+        offsets.size.as_usize() == self.size
+            && offsets.executable.as_usize() == self.executable
+            && offsets.previous.as_usize() == self.previous
+            && offsets.instr_ptr.as_usize() == self.instr_ptr
+            && offsets.localsplus.as_usize() == self.localsplus
+            && offsets.owner.as_usize() == self.owner
             && Self::optional_offset_matches(offsets.stackpointer, self.stackpointer)
             && Self::optional_offset_matches(offsets.tlbc_index, self.tlbc_index)
     }
 
-    fn optional_offset_matches(actual: u64, expected: Option<usize>) -> bool {
-        match expected {
-            Some(expected) => actual as usize == expected,
-            None => actual == 0,
-        }
+    fn optional_offset_matches(actual: Option<StructOffset>, expected: Option<usize>) -> bool {
+        actual.map(StructOffset::as_usize) == expected
     }
 }
 
@@ -389,12 +392,11 @@ pub(crate) struct LocalsMapping {
 /// offset (field absent from the debug-offset table) or an out-of-bounds field
 /// as a null pointer.
 #[inline]
-#[must_use]
-fn read_optional_member_ptr(buffer: &[u8], offset: usize) -> RemoteAddress {
+fn read_optional_member_ptr(buffer: &[u8], offset: usize) -> Result<RemoteAddress> {
     if offset == 0 || !member_fits_in_buffer(offset, std::mem::size_of::<usize>(), buffer.len()) {
-        return RemoteAddress::NULL;
+        return Ok(RemoteAddress::NULL);
     }
-    RemoteAddress::new(get_member_usize(buffer, offset))
+    Ok(RemoteAddress::new(get_member_usize(buffer, offset)?))
 }
 
 #[inline]
@@ -433,38 +435,34 @@ impl RemoteInterpreterFrame {
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn previous(&self) -> FrameAddr {
-        FrameAddr::new(get_member_usize(
+    pub fn previous(&self) -> Result<FrameAddr> {
+        Ok(FrameAddr::new(get_member_usize(
             &self.buffer,
-            self.offsets.previous as usize,
-        ))
+            self.offsets.previous.as_usize(),
+        )?))
     }
 
     /// Python stores tag bits in the lower 2 bits of the executable pointer.
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn executable(&self) -> CodeObjectAddr {
-        let raw = get_member_usize(&self.buffer, self.offsets.executable as usize);
-        CodeObjectAddr::new(raw).clear_low_bits(PY_TAG_BITS)
+    pub fn executable(&self) -> Result<CodeObjectAddr> {
+        let raw = get_member_usize(&self.buffer, self.offsets.executable.as_usize())?;
+        Ok(CodeObjectAddr::new(raw).clear_low_bits(PY_TAG_BITS))
     }
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn instr_ptr(&self) -> RemoteAddress {
-        RemoteAddress::new(get_member_usize(
+    pub fn instr_ptr(&self) -> Result<RemoteAddress> {
+        Ok(RemoteAddress::new(get_member_usize(
             &self.buffer,
-            self.offsets.instr_ptr as usize,
-        ))
+            self.offsets.instr_ptr.as_usize(),
+        )?))
     }
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn owner(&self) -> u8 {
-        get_member_i8(&self.buffer, self.offsets.owner as usize) as u8
+    pub fn owner(&self) -> Result<u8> {
+        Ok(get_member_i8(&self.buffer, self.offsets.owner.as_usize())? as u8)
     }
 
     /// Read `localsplus[0]` (the first local slot) directly from the cached buffer.
@@ -473,27 +471,34 @@ impl RemoteInterpreterFrame {
     /// fall outside `SIZEOF_INTERP_FRAME`. Tag bits are stripped so the result
     /// is a clean object pointer (free-threaded `_PyStackRef` compatible).
     #[inline]
-    #[must_use]
-    pub fn localsplus0(&self) -> RemoteAddress {
-        read_optional_member_ptr(&self.buffer, self.offsets.localsplus as usize)
-            .clear_low_bits(PY_TAG_BITS)
+    pub fn localsplus0(&self) -> Result<RemoteAddress> {
+        Ok(
+            read_optional_member_ptr(&self.buffer, self.offsets.localsplus.as_usize())?
+                .clear_low_bits(PY_TAG_BITS),
+        )
     }
 
     /// Resolve the locals mapping a fast-local-less frame falls back to.
     ///
     /// Returns `None` when the frame exposes no usable locals mapping: either
     /// the namespace prefix could not be validated or `f_locals` is null.
-    #[must_use]
-    pub(crate) fn locals_mapping(&self, debug_offsets: &PyDebugOffsets) -> Option<LocalsMapping> {
-        let namespace = self.namespace_offsets(debug_offsets)?;
-        let f_locals_addr = self.namespace_pointer(namespace.f_locals)?;
+    pub(crate) fn locals_mapping(
+        &self,
+        debug_offsets: &PyDebugOffsets,
+    ) -> Result<Option<LocalsMapping>> {
+        let Some(namespace) = self.namespace_offsets(debug_offsets) else {
+            return Ok(None);
+        };
+        let Some(f_locals_addr) = self.namespace_pointer(namespace.f_locals)? else {
+            return Ok(None);
+        };
         if f_locals_addr.is_null() {
-            return None;
+            return Ok(None);
         }
-        Some(LocalsMapping {
+        Ok(Some(LocalsMapping {
             addr: f_locals_addr,
-            is_globals: self.namespace_pointer(namespace.f_globals) == Some(f_locals_addr),
-        })
+            is_globals: self.namespace_pointer(namespace.f_globals)? == Some(f_locals_addr),
+        }))
     }
 
     /// Return version-specific namespace field offsets.
@@ -523,36 +528,35 @@ impl RemoteInterpreterFrame {
     }
 
     #[inline]
-    #[must_use]
-    fn namespace_pointer(&self, offset: usize) -> Option<RemoteAddress> {
+    fn namespace_pointer(&self, offset: usize) -> Result<Option<RemoteAddress>> {
         let ptr_size = std::mem::size_of::<usize>();
         if !member_fits_in_buffer(offset, ptr_size, self.buffer.len()) {
-            return None;
+            return Ok(None);
         }
 
-        Some(RemoteAddress::new(get_member_usize(&self.buffer, offset)))
-    }
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub fn stackpointer(&self) -> RemoteAddress {
-        RemoteAddress::new(get_member_usize(
+        Ok(Some(RemoteAddress::new(get_member_usize(
             &self.buffer,
-            self.offsets.stackpointer as usize,
-        ))
+            offset,
+        )?)))
+    }
+
+    /// Return the stack pointer, or NULL when its offset is unavailable.
+    #[inline]
+    pub fn stackpointer(&self) -> Result<RemoteAddress> {
+        self.offsets
+            .stackpointer
+            .map_or(Ok(RemoteAddress::NULL), |offset| {
+                get_member_usize(&self.buffer, offset.as_usize()).map(RemoteAddress::new)
+            })
     }
 
     /// Only valid for free-threaded (GIL-disabled) Python builds.
     /// Returns 0 for non-free-threaded builds or if `tlbc_index` offset is not set.
-    // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn tlbc_index(&self) -> i32 {
-        if self.offsets.tlbc_index != 0 {
-            get_member_i32(&self.buffer, self.offsets.tlbc_index as usize)
-        } else {
-            0
-        }
+    pub fn tlbc_index(&self) -> Result<i32> {
+        self.offsets.tlbc_index.map_or(Ok(0), |offset| {
+            get_member_i32(&self.buffer, offset.as_usize())
+        })
     }
 
     #[inline]
@@ -566,7 +570,7 @@ impl RemoteInterpreterFrame {
 pub struct RemoteThreadState {
     buffer: [u8; SIZEOF_THREAD_STATE],
     offsets: ThreadStateOffsets,
-    err_stackitem_exc_value_offset: u64,
+    exc_state_exc_value_offset: Option<StructOffset>,
 }
 
 /// Cached description of the `PyThreadState` bytes Chronon needs to read.
@@ -578,12 +582,15 @@ pub struct RemoteThreadState {
 pub struct RemoteThreadStateReadSpec {
     read_len: usize,
     offsets: ThreadStateOffsets,
-    err_stackitem_exc_value_offset: u64,
+    exc_state_exc_value_offset: Option<StructOffset>,
 }
 
-fn required_thread_state_bytes(debug_offsets: &PyDebugOffsets) -> usize {
+fn required_thread_state_bytes(
+    debug_offsets: &PyDebugOffsets,
+    exc_state_exc_value_offset: Option<StructOffset>,
+) -> Result<usize> {
     let offsets = debug_offsets.thread_state;
-    let mut read_size = RemoteStructReadSize::new(offsets.size, SIZEOF_THREAD_STATE);
+    let mut read_size = RemoteStructReadSize::new(Some(offsets.size), SIZEOF_THREAD_STATE);
 
     read_size
         .include::<isize>(offsets.native_thread_id)
@@ -591,25 +598,21 @@ fn required_thread_state_bytes(debug_offsets: &PyDebugOffsets) -> usize {
         .include::<usize>(offsets.interp)
         .include::<usize>(offsets.current_frame)
         .include::<usize>(offsets.next)
-        .include_optional::<usize>(offsets.base_frame)
-        .include_optional::<usize>(offsets.last_profiled_frame)
-        .include_optional::<i32>(offsets.holds_gil)
-        .include_optional::<i32>(offsets.gil_requested)
-        .include_optional::<usize>(offsets.gc_frame)
-        .include_optional::<usize>(offsets.current_exception)
-        .include_optional::<u32>(offsets.status);
-
-    if offsets.exc_state != 0 {
-        read_size.include::<usize>(offsets.exc_state + debug_offsets.err_stackitem.exc_value);
-    }
+        .include_optional_offset::<usize>(offsets.base_frame)
+        .include_optional_offset::<usize>(offsets.last_profiled_frame)
+        .include_optional_offset::<i32>(offsets.holds_gil)
+        .include_optional_offset::<i32>(offsets.gil_requested)
+        .include_optional_offset::<usize>(offsets.gc_frame)
+        .include_optional_offset::<usize>(offsets.current_exception)
+        .include_optional_offset::<u32>(offsets.status)
+        .include_optional_offset::<usize>(exc_state_exc_value_offset);
 
     read_size.finish()
 }
 
 impl RemoteThreadState {
     #[inline]
-    #[must_use]
-    pub fn read_spec(debug_offsets: &PyDebugOffsets) -> RemoteThreadStateReadSpec {
+    pub fn read_spec(debug_offsets: &PyDebugOffsets) -> Result<RemoteThreadStateReadSpec> {
         RemoteThreadStateReadSpec::new(debug_offsets)
     }
 
@@ -623,19 +626,30 @@ impl RemoteThreadState {
         address: ThreadStateAddr,
         debug_offsets: &PyDebugOffsets,
     ) -> Result<Self> {
-        Self::read_spec(debug_offsets).read(handle, address)
+        Self::read_spec(debug_offsets)?.read(handle, address)
     }
 }
 
 impl RemoteThreadStateReadSpec {
     #[inline]
-    #[must_use]
-    pub fn new(debug_offsets: &PyDebugOffsets) -> Self {
-        Self {
-            read_len: required_thread_state_bytes(debug_offsets),
+    pub fn new(debug_offsets: &PyDebugOffsets) -> Result<Self> {
+        let exc_state_exc_value_offset = debug_offsets
+            .thread_state
+            .exc_state
+            .zip(debug_offsets.err_stackitem)
+            .map(|(exc_state, err_stackitem)| {
+                exc_state
+                    .as_usize()
+                    .checked_add(err_stackitem.exc_value.as_usize())
+                    .map(StructOffset::new)
+                    .ok_or(Error::IntegerOverflow("exception state value offset"))
+            })
+            .transpose()?;
+        Ok(Self {
+            read_len: required_thread_state_bytes(debug_offsets, exc_state_exc_value_offset)?,
             offsets: debug_offsets.thread_state,
-            err_stackitem_exc_value_offset: debug_offsets.err_stackitem.exc_value,
-        }
+            exc_state_exc_value_offset,
+        })
     }
 
     #[inline]
@@ -650,7 +664,7 @@ impl RemoteThreadStateReadSpec {
         RemoteThreadState {
             buffer,
             offsets: self.offsets,
-            err_stackitem_exc_value_offset: self.err_stackitem_exc_value_offset,
+            exc_state_exc_value_offset: self.exc_state_exc_value_offset,
         }
     }
 
@@ -675,139 +689,153 @@ impl RemoteThreadStateReadSpec {
 }
 
 impl RemoteThreadState {
-    // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn native_thread_id(&self) -> isize {
-        get_member_isize(&self.buffer, self.offsets.native_thread_id as usize)
-    }
-
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub fn thread_id(&self) -> isize {
-        get_member_isize(&self.buffer, self.offsets.thread_id as usize)
-    }
-
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub fn interp(&self) -> InterpreterStateAddr {
-        InterpreterStateAddr::new(get_member_usize(&self.buffer, self.offsets.interp as usize))
-    }
-
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub fn current_frame(&self) -> FrameAddr {
-        FrameAddr::new(get_member_usize(
-            &self.buffer,
-            self.offsets.current_frame as usize,
-        ))
-    }
-
-    /// Get the base frame address (3.15+ only).
-    ///
-    /// Returns NULL for Python < 3.15 where `base_frame` doesn't exist.
-    /// This allows callers to skip `base_frame` validation on older versions.
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub fn base_frame(&self) -> FrameAddr {
-        // base_frame is only available in Python 3.15+
-        // When offset is 0, the field doesn't exist - return NULL to skip validation
-        if self.offsets.base_frame == 0 {
-            return FrameAddr::NULL;
-        }
-        FrameAddr::new(get_member_usize(
-            &self.buffer,
-            self.offsets.base_frame as usize,
-        ))
-    }
-
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub fn last_profiled_frame(&self) -> FrameAddr {
-        FrameAddr::new(get_member_usize(
-            &self.buffer,
-            self.offsets.last_profiled_frame as usize,
-        ))
-    }
-
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub fn next(&self) -> ThreadStateAddr {
-        ThreadStateAddr::new(get_member_usize(&self.buffer, self.offsets.next as usize))
-    }
-
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub fn holds_gil(&self) -> bool {
-        get_member_i32(&self.buffer, self.offsets.holds_gil as usize) != 0
-    }
-
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub fn gil_requested(&self) -> bool {
-        if self.offsets.gil_requested != 0 {
-            get_member_i32(&self.buffer, self.offsets.gil_requested as usize) != 0
+    pub fn native_thread_id(&self) -> Result<Option<NativeThreadId>> {
+        let id = get_member_isize(&self.buffer, self.offsets.native_thread_id.as_usize())?;
+        if id > 0 {
+            let id =
+                u64::try_from(id).map_err(|_| Error::InvalidNativeThreadId { tid: id as i128 })?;
+            Ok(Some(NativeThreadId::try_from(id)?))
         } else {
-            false
+            Ok(None)
         }
+    }
+
+    #[inline]
+    pub fn thread_id(&self) -> Result<PythonThreadId> {
+        let id = get_member_isize(&self.buffer, self.offsets.thread_id.as_usize())?;
+        let id = u64::try_from(id).map_err(|_| Error::InvalidPythonThreadId { tid: id })?;
+        Ok(PythonThreadId::new(id))
+    }
+
+    // CPython offset values fit in usize on 64-bit platforms
+    #[inline]
+    pub fn interp(&self) -> Result<InterpreterStateAddr> {
+        Ok(InterpreterStateAddr::new(get_member_usize(
+            &self.buffer,
+            self.offsets.interp.as_usize(),
+        )?))
+    }
+
+    // CPython offset values fit in usize on 64-bit platforms
+    #[inline]
+    pub fn current_frame(&self) -> Result<FrameAddr> {
+        Ok(FrameAddr::new(get_member_usize(
+            &self.buffer,
+            self.offsets.current_frame.as_usize(),
+        )?))
+    }
+
+    /// Get the base frame address when the runtime exports its offset.
+    ///
+    /// Returns NULL when `base_frame` is absent from the wire layout, allowing
+    /// callers to skip base-frame validation for those runtimes.
+    #[inline]
+    pub fn base_frame(&self) -> Result<FrameAddr> {
+        self.offsets
+            .base_frame
+            .map_or(Ok(FrameAddr::NULL), |offset| {
+                get_member_usize(&self.buffer, offset.as_usize()).map(FrameAddr::new)
+            })
+    }
+
+    /// Get the frame-cache marker when the runtime exports its offset.
+    #[inline]
+    pub fn last_profiled_frame(&self) -> Result<FrameAddr> {
+        self.offsets
+            .last_profiled_frame
+            .map_or(Ok(FrameAddr::NULL), |offset| {
+                get_member_usize(&self.buffer, offset.as_usize()).map(FrameAddr::new)
+            })
+    }
+
+    // CPython offset values fit in usize on 64-bit platforms
+    #[inline]
+    pub fn next(&self) -> Result<ThreadStateAddr> {
+        Ok(ThreadStateAddr::new(get_member_usize(
+            &self.buffer,
+            self.offsets.next.as_usize(),
+        )?))
+    }
+
+    /// Return whether the thread holds the GIL when the runtime exports that field.
+    #[inline]
+    pub fn holds_gil(&self) -> Result<Option<bool>> {
+        self.offsets
+            .holds_gil
+            .map(|offset| get_member_i32(&self.buffer, offset.as_usize()).map(|value| value != 0))
+            .transpose()
+    }
+
+    /// Return whether the thread requested the GIL, or false when unavailable.
+    #[inline]
+    pub fn gil_requested(&self) -> Result<bool> {
+        self.offsets.gil_requested.map_or(Ok(false), |offset| {
+            get_member_i32(&self.buffer, offset.as_usize()).map(|value| value != 0)
+        })
     }
 
     /// Get the GC frame address from thread state (3.12 fork only).
     ///
     /// Returns NULL when the offset doesn't exist (upstream Python versions
     /// store gc_frame in `_gc_runtime_state` per-interpreter instead).
-    // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn gc_frame(&self) -> FrameAddr {
-        if self.offsets.gc_frame == 0 {
-            return FrameAddr::NULL;
-        }
-        FrameAddr::new(get_member_usize(
-            &self.buffer,
-            self.offsets.gc_frame as usize,
-        ))
+    pub fn gc_frame(&self) -> Result<FrameAddr> {
+        self.offsets.gc_frame.map_or(Ok(FrameAddr::NULL), |offset| {
+            get_member_usize(&self.buffer, offset.as_usize()).map(FrameAddr::new)
+        })
     }
 
-    // CPython offset values fit in usize on 64-bit platforms
+    /// Get the active exception pointer when its offset is available.
     #[inline]
-    #[must_use]
-    pub fn current_exception(&self) -> RemoteAddress {
-        RemoteAddress::new(get_member_usize(
-            &self.buffer,
-            self.offsets.current_exception as usize,
-        ))
+    pub fn current_exception(&self) -> Result<RemoteAddress> {
+        self.offsets
+            .current_exception
+            .map_or(Ok(RemoteAddress::NULL), |offset| {
+                get_member_usize(&self.buffer, offset.as_usize()).map(RemoteAddress::new)
+            })
     }
 
-    // CPython offset values fit in usize on 64-bit platforms
+    /// Get `exc_state.exc_value` when both component offsets are available.
     #[inline]
-    #[must_use]
-    pub fn exc_state_exc_value(&self) -> RemoteAddress {
-        let offset = self.offsets.exc_state as usize + self.err_stackitem_exc_value_offset as usize;
-        RemoteAddress::new(get_member_usize(&self.buffer, offset))
+    pub fn exc_state_exc_value(&self) -> Result<RemoteAddress> {
+        self.exc_state_exc_value_offset
+            .map_or(Ok(RemoteAddress::NULL), |offset| {
+                get_member_usize(&self.buffer, offset.as_usize()).map(RemoteAddress::new)
+            })
     }
 
     /// Check if thread is "active" (for free-threaded builds).
     /// This replaces `holds_gil()` for free-threaded builds where status is a bitfield.
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn status_active(&self) -> bool {
-        if self.offsets.status != 0 {
-            let status = get_member_u32(&self.buffer, self.offsets.status as usize);
-            // Active bit is at position 4 in ThreadState.status bitfield
-            (status >> 4) & 1 != 0
-        } else {
-            false
-        }
+    pub fn status_active(&self) -> Result<bool> {
+        self.offsets.status.map_or(Ok(false), |offset| {
+            get_member_u32(&self.buffer, offset.as_usize()).map(|status| (status >> 4) & 1 != 0)
+        })
+    }
+
+    /// Clear this thread's frame-cache marker when the runtime exports it.
+    ///
+    /// # Errors
+    /// Returns an error when the marker cannot be written to remote memory.
+    pub fn clear_last_profiled_frame<P: ProcessMemory>(
+        &self,
+        handle: &P,
+        address: ThreadStateAddr,
+    ) -> Result<()> {
+        let Some(offset) = self.offsets.last_profiled_frame else {
+            return Ok(());
+        };
+        let marker_address = crate::types::checked_remote_offset(address.as_remote(), offset)?;
+        handle
+            .write_memory(marker_address, &0_usize.to_ne_bytes())
+            .with_context(|| {
+                format!(
+                    "failed to clear last-profiled frame at thread state 0x{:x}",
+                    address.as_usize()
+                )
+            })
     }
 
     #[inline]
@@ -828,17 +856,33 @@ impl_remote_read!(RemoteGcRuntimeState, SIZEOF_GC_RUNTIME_STATE, gc, "GC state",
 impl RemoteGcRuntimeState {
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn collecting(&self) -> i32 {
-        get_member_i32(&self.buffer, self.offsets.collecting as usize)
+    pub fn collecting(&self) -> Result<i32> {
+        get_member_i32(&self.buffer, self.offsets.collecting.as_usize())
     }
 
-    // CPython offset values fit in usize on 64-bit platforms
+    /// Get the active garbage-collection frame when its offset is available.
     #[inline]
-    #[must_use]
-    pub fn frame(&self) -> RemoteAddress {
-        RemoteAddress::new(get_member_usize(&self.buffer, self.offsets.frame as usize))
+    pub fn frame(&self) -> Result<RemoteAddress> {
+        self.offsets
+            .frame
+            .map(|offset| get_member_usize(&self.buffer, offset.as_usize()).map(RemoteAddress::new))
+            .transpose()
+            .map(|address| address.unwrap_or(RemoteAddress::NULL))
     }
+}
+
+/// Failure while reading a thread-local bytecode array from `PyCodeObject`.
+#[derive(Debug, thiserror::Error)]
+pub enum TlbcArrayError {
+    /// The runtime does not expose `co_tlbc`, or its array pointer is NULL.
+    #[error("TLBC array is unavailable")]
+    Unavailable,
+    /// The remote array length is non-positive, excessive, or overflows locally.
+    #[error("invalid TLBC array size")]
+    InvalidSize,
+    /// A remote memory read failed.
+    #[error("failed to read TLBC array")]
+    Read(#[source] Error),
 }
 
 /// Typed wrapper for reading `PyCodeObject` from remote memory.
@@ -872,84 +916,120 @@ impl RemoteCodeObject {
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn qualname(&self) -> RemoteAddress {
-        RemoteAddress::new(get_member_usize(
+    pub fn qualname(&self) -> Result<RemoteAddress> {
+        Ok(RemoteAddress::new(get_member_usize(
             &self.buffer,
-            self.offsets.qualname as usize,
-        ))
+            self.offsets.qualname.as_usize(),
+        )?))
     }
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn filename(&self) -> RemoteAddress {
-        RemoteAddress::new(get_member_usize(
+    pub fn filename(&self) -> Result<RemoteAddress> {
+        Ok(RemoteAddress::new(get_member_usize(
             &self.buffer,
-            self.offsets.filename as usize,
-        ))
+            self.offsets.filename.as_usize(),
+        )?))
     }
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn linetable(&self) -> RemoteAddress {
-        RemoteAddress::new(get_member_usize(
+    pub fn linetable(&self) -> Result<RemoteAddress> {
+        Ok(RemoteAddress::new(get_member_usize(
             &self.buffer,
-            self.offsets.linetable as usize,
-        ))
+            self.offsets.linetable.as_usize(),
+        )?))
     }
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn firstlineno(&self) -> i32 {
-        get_member_i32(&self.buffer, self.offsets.firstlineno as usize)
+    pub fn firstlineno(&self) -> Result<i32> {
+        get_member_i32(&self.buffer, self.offsets.firstlineno.as_usize())
     }
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn argcount(&self) -> i32 {
-        get_member_i32(&self.buffer, self.offsets.argcount as usize)
+    pub fn argcount(&self) -> Result<i32> {
+        get_member_i32(&self.buffer, self.offsets.argcount.as_usize())
     }
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn localsplusnames(&self) -> RemoteAddress {
+    pub fn localsplusnames(&self) -> Result<RemoteAddress> {
         self.optional_pointer_field(self.offsets.localsplusnames)
     }
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn localspluskinds(&self) -> RemoteAddress {
+    pub fn localspluskinds(&self) -> Result<RemoteAddress> {
         self.optional_pointer_field(self.offsets.localspluskinds)
     }
 
     #[inline]
-    fn optional_pointer_field(&self, offset: u64) -> RemoteAddress {
-        read_optional_member_ptr(&self.buffer, offset as usize)
+    fn optional_pointer_field(&self, offset: StructOffset) -> Result<RemoteAddress> {
+        read_optional_member_ptr(&self.buffer, offset.as_usize())
     }
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn addr_code_adaptive(&self) -> RemoteAddress {
-        self.address.as_remote() + self.offsets.co_code_adaptive as usize
+    pub fn addr_code_adaptive(&self) -> Result<RemoteAddress> {
+        self.address
+            .as_remote()
+            .checked_offset(self.offsets.co_code_adaptive)
+            .ok_or_else(|| Error::InvalidData("code adaptive address overflow".to_string()))
     }
 
-    /// Only valid for free-threaded (GIL-disabled) Python builds.
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    #[must_use]
-    pub fn addr_co_tlbc(&self) -> RemoteAddress {
-        if self.offsets.co_tlbc != 0 {
-            self.address.as_remote() + self.offsets.co_tlbc as usize
-        } else {
-            RemoteAddress::NULL
+    /// Read the runtime-owned array of thread-local bytecode pointers.
+    ///
+    /// # Errors
+    /// Returns an error when `co_tlbc` is unavailable, its length is invalid,
+    /// or the remote array cannot be read.
+    pub fn read_tlbc_array<P: ProcessMemory>(
+        &self,
+        handle: &P,
+        max_entries: usize,
+    ) -> std::result::Result<Vec<RemoteAddress>, TlbcArrayError> {
+        let field_address = match self.offsets.co_tlbc {
+            Some(offset) => crate::types::checked_remote_offset(self.address.as_remote(), offset)
+                .map_err(TlbcArrayError::Read)?,
+            None => RemoteAddress::NULL,
+        };
+        if field_address.is_null() {
+            return Err(TlbcArrayError::Unavailable);
         }
+        let array_address = handle
+            .read_ptr(field_address)
+            .map_err(TlbcArrayError::Read)?;
+        if array_address.is_null() {
+            return Err(TlbcArrayError::Unavailable);
+        }
+
+        let size = handle
+            .read_isize(array_address)
+            .map_err(TlbcArrayError::Read)?;
+        if size <= 0 || size as usize > max_entries {
+            return Err(TlbcArrayError::InvalidSize);
+        }
+        let entries = size as usize;
+        let ptr_size = std::mem::size_of::<usize>();
+        let bytes = entries
+            .checked_mul(ptr_size)
+            .ok_or(TlbcArrayError::InvalidSize)?;
+        let entries_address =
+            crate::types::checked_remote_add(array_address, std::mem::size_of::<isize>())
+                .map_err(TlbcArrayError::Read)?;
+        let data = handle
+            .read_memory(entries_address, bytes)
+            .map_err(TlbcArrayError::Read)?;
+
+        Ok(data
+            .chunks_exact(ptr_size)
+            .map(|entry| {
+                let mut bytes = [0; std::mem::size_of::<usize>()];
+                bytes.copy_from_slice(entry);
+                RemoteAddress::new(usize::from_ne_bytes(bytes))
+            })
+            .collect())
     }
 
     #[inline]
@@ -975,16 +1055,15 @@ impl_remote_read!(
 impl RemoteBytesObject {
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
-    #[must_use]
-    pub fn ob_size(&self) -> isize {
-        get_member_isize(&self.buffer, self.offsets.ob_size as usize)
+    pub fn ob_size(&self) -> Result<isize> {
+        get_member_isize(&self.buffer, self.offsets.ob_size.as_usize())
     }
 
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
     #[must_use]
     pub const fn ob_sval_offset(&self) -> usize {
-        self.offsets.ob_sval as usize
+        self.offsets.ob_sval.as_usize()
     }
 }
 
@@ -1001,24 +1080,24 @@ mod tests {
         free_threaded: bool,
         interpreter_frame: InterpreterFrameOffsets,
     ) -> PyDebugOffsets {
-        PyDebugOffsets {
-            version: version(3, minor),
-            free_threaded: if free_threaded { 1 } else { 0 },
-            interpreter_frame,
-            ..PyDebugOffsets::default()
-        }
+        let mut offsets = crate::offsets::test_offsets();
+        offsets.version = version(3, minor);
+        offsets.free_threaded = if free_threaded { 1 } else { 0 };
+        offsets.interpreter_frame = interpreter_frame;
+        offsets
     }
 
     fn offsets_from_layout(layout: FrameNamespaceLayout) -> InterpreterFrameOffsets {
         InterpreterFrameOffsets {
-            size: layout.size as u64,
-            previous: layout.previous as u64,
-            executable: layout.executable as u64,
-            instr_ptr: layout.instr_ptr as u64,
-            localsplus: layout.localsplus as u64,
-            owner: layout.owner as u64,
-            stackpointer: layout.stackpointer.unwrap_or(0) as u64,
-            tlbc_index: layout.tlbc_index.unwrap_or(0) as u64,
+            size: crate::offsets::RemoteStructSize::from_wire(layout.size as u64)
+                .expect("nonzero interpreter-frame test size"),
+            previous: StructOffset::new(layout.previous),
+            executable: StructOffset::new(layout.executable),
+            instr_ptr: StructOffset::new(layout.instr_ptr),
+            localsplus: StructOffset::new(layout.localsplus),
+            owner: StructOffset::new(layout.owner),
+            stackpointer: layout.stackpointer.map(StructOffset::new),
+            tlbc_index: layout.tlbc_index.map(StructOffset::new),
         }
     }
 
@@ -1055,11 +1134,21 @@ mod tests {
     }
 
     #[test]
-    fn frame_namespace_layout_handles_315_and_316_prefixes() {
+    fn frame_namespace_layout_handles_315_prefixes() {
         assert_namespace_layout(15, false, FrameNamespaceLayout::py314_gil());
         assert_namespace_layout(15, true, FrameNamespaceLayout::py314_free_threaded());
-        assert_namespace_layout(16, false, FrameNamespaceLayout::py314_gil());
-        assert_namespace_layout(16, true, FrameNamespaceLayout::py314_free_threaded());
+    }
+
+    #[test]
+    fn frame_namespace_layout_rejects_316() {
+        let debug_offsets = debug_offsets_for_frame(
+            16,
+            false,
+            offsets_from_layout(FrameNamespaceLayout::py314_gil()),
+        );
+        let frame = RemoteInterpreterFrame::from_buffer([0; SIZEOF_INTERP_FRAME], &debug_offsets);
+
+        assert!(frame.namespace_offsets(&debug_offsets).is_none());
     }
 
     #[test]
@@ -1080,14 +1169,15 @@ mod tests {
             13,
             false,
             InterpreterFrameOffsets {
-                size: 72,
-                previous: 0,
-                executable: 8,
-                instr_ptr: 16,
-                localsplus: 48,
-                owner: 46,
-                stackpointer: 40,
-                tlbc_index: 0,
+                size: crate::offsets::RemoteStructSize::from_wire(72)
+                    .expect("nonzero interpreter-frame test size"),
+                previous: StructOffset::ZERO,
+                executable: StructOffset::new(8),
+                instr_ptr: StructOffset::new(16),
+                localsplus: StructOffset::new(48),
+                owner: StructOffset::new(46),
+                stackpointer: Some(StructOffset::new(40)),
+                tlbc_index: None,
             },
         );
         let frame = RemoteInterpreterFrame::from_buffer([0; SIZEOF_INTERP_FRAME], &debug_offsets);
@@ -1096,31 +1186,79 @@ mod tests {
     }
 
     #[test]
-    fn thread_state_read_size_includes_high_optional_fields() {
-        let mut debug_offsets = PyDebugOffsets::default();
-        debug_offsets.thread_state.size = SIZEOF_THREAD_STATE as u64;
-        debug_offsets.thread_state.last_profiled_frame = 128;
-        debug_offsets.thread_state.gc_frame = 256;
-        debug_offsets.thread_state.current_exception = 384;
-        debug_offsets.thread_state.status = 512;
-        debug_offsets.thread_state.exc_state = 700;
-        debug_offsets.err_stackitem.exc_value = 24;
+    fn thread_state_read_size_includes_high_optional_fields() -> Result<()> {
+        let mut debug_offsets = crate::offsets::test_offsets();
+        debug_offsets.thread_state.size =
+            crate::offsets::RemoteStructSize::from_wire(SIZEOF_THREAD_STATE as u64)
+                .expect("nonzero thread-state test size");
+        debug_offsets.thread_state.last_profiled_frame = Some(StructOffset::new(128));
+        debug_offsets.thread_state.gc_frame = Some(StructOffset::new(256));
+        debug_offsets.thread_state.current_exception = Some(StructOffset::new(384));
+        debug_offsets.thread_state.status = Some(StructOffset::new(512));
+        debug_offsets.thread_state.exc_state = Some(StructOffset::new(700));
+        debug_offsets.err_stackitem = Some(crate::offsets::ErrStackItemOffsets {
+            exc_value: StructOffset::new(24),
+        });
 
         assert_eq!(
-            RemoteThreadState::read_spec(&debug_offsets).byte_len(),
+            RemoteThreadState::read_spec(&debug_offsets)?.byte_len(),
             700 + 24 + std::mem::size_of::<usize>()
         );
+        Ok(())
     }
 
     #[test]
-    fn thread_state_read_size_clamps_to_local_buffer_size() {
-        let mut debug_offsets = PyDebugOffsets::default();
-        debug_offsets.thread_state.size = (SIZEOF_THREAD_STATE * 2) as u64;
-        debug_offsets.thread_state.last_profiled_frame = SIZEOF_THREAD_STATE as u64 + 128;
+    fn thread_state_read_size_rejects_fields_outside_local_buffer() {
+        let mut debug_offsets = crate::offsets::test_offsets();
+        debug_offsets.thread_state.size =
+            crate::offsets::RemoteStructSize::from_wire((SIZEOF_THREAD_STATE * 2) as u64)
+                .expect("nonzero oversized thread-state test size");
+        debug_offsets.thread_state.last_profiled_frame =
+            Some(StructOffset::new(SIZEOF_THREAD_STATE + 128));
 
-        assert_eq!(
-            RemoteThreadState::read_spec(&debug_offsets).byte_len(),
-            SIZEOF_THREAD_STATE
-        );
+        assert!(RemoteThreadState::read_spec(&debug_offsets).is_err());
+    }
+
+    #[test]
+    fn absent_thread_offsets_do_not_read_the_first_field() -> Result<()> {
+        let mut debug_offsets = crate::offsets::test_offsets();
+        debug_offsets.thread_state.size =
+            crate::offsets::RemoteStructSize::from_wire(SIZEOF_THREAD_STATE as u64)
+                .expect("nonzero thread-state test size");
+        debug_offsets.thread_state.holds_gil = None;
+        debug_offsets.thread_state.current_exception = None;
+        debug_offsets.thread_state.exc_state = None;
+        debug_offsets.err_stackitem = None;
+        let mut buffer = [0; SIZEOF_THREAD_STATE];
+        buffer[..std::mem::size_of::<usize>()].copy_from_slice(&usize::MAX.to_ne_bytes());
+        let state = RemoteThreadState::read_spec(&debug_offsets)?.parse_array(buffer);
+
+        assert_eq!(state.holds_gil()?, None);
+        assert_eq!(state.current_exception()?, RemoteAddress::NULL);
+        assert_eq!(state.exc_state_exc_value()?, RemoteAddress::NULL);
+        Ok(())
+    }
+
+    #[test]
+    fn thread_identifiers_keep_python_and_native_domains_distinct() -> Result<()> {
+        let mut debug_offsets = crate::offsets::test_offsets();
+        debug_offsets.thread_state.size =
+            crate::offsets::RemoteStructSize::from_wire(SIZEOF_THREAD_STATE as u64)
+                .expect("nonzero thread-state test size");
+        debug_offsets.thread_state.native_thread_id = StructOffset::new(8);
+        debug_offsets.thread_state.thread_id = StructOffset::new(16);
+        let mut buffer = [0; SIZEOF_THREAD_STATE];
+        buffer[8..16].copy_from_slice(&42isize.to_ne_bytes());
+        buffer[16..24].copy_from_slice(&99usize.to_ne_bytes());
+        let state = RemoteThreadState::read_spec(&debug_offsets)?.parse_array(buffer);
+
+        let native_thread_id = NativeThreadId::try_from(42)?;
+        assert_eq!(state.native_thread_id()?, Some(native_thread_id));
+        assert_eq!(state.thread_id()?, PythonThreadId::new(99));
+
+        buffer[8..16].copy_from_slice(&(-1isize).to_ne_bytes());
+        let state = RemoteThreadState::read_spec(&debug_offsets)?.parse_array(buffer);
+        assert_eq!(state.native_thread_id()?, None);
+        Ok(())
     }
 }

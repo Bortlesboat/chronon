@@ -3,16 +3,16 @@
 use crate::output::write_flamegraph_svg;
 use chronon_unwind::types::FrameList;
 
-use super::stacks::{FrameFilters, PointerHashedCounts};
-use super::{Collector, OpcodeLabels};
+use super::stacks::{FrameFilters, StackCounts};
+use super::{Collector, OpcodeLabels, ReplaySampleInfo};
 
 /// Flamegraph collector - aggregates identical stacks and writes SVG output.
 pub struct FlamegraphCollector {
-    stack_counts: PointerHashedCounts,
+    stack_counts: StackCounts,
     sample_count: u64,
     pid: i32,
     filters: FrameFilters,
-    opcode_labels: Option<OpcodeLabels>,
+    opcode_labels: Option<Box<OpcodeLabels>>,
 }
 
 impl FlamegraphCollector {
@@ -20,7 +20,7 @@ impl FlamegraphCollector {
     #[must_use]
     pub fn new(pid: i32) -> Self {
         Self {
-            stack_counts: PointerHashedCounts::new(),
+            stack_counts: StackCounts::new(),
             sample_count: 0,
             pid,
             filters: FrameFilters::default(),
@@ -28,26 +28,7 @@ impl FlamegraphCollector {
         }
     }
 
-    /// Set whether to filter Python runtime frames.
-    #[must_use]
-    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
-        self.filters.python_runtime = filter;
-        self
-    }
-
-    /// Drop importlib bootstrap frames from collected stacks.
-    #[must_use]
-    pub fn with_hide_importlib(mut self, hide: bool) -> Self {
-        self.filters.importlib = hide;
-        self
-    }
-
-    /// Enable opcode frame expansion.
-    #[must_use]
-    pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
-        self.opcode_labels = Some(labels);
-        self
-    }
+    super::frame_filter_builders!(opcodes);
 
     /// Show full file paths instead of basenames.
     #[must_use]
@@ -69,7 +50,7 @@ impl Collector for FlamegraphCollector {
         if self.stack_counts.record_frame_list(
             frame_list,
             self.filters,
-            self.opcode_labels.as_ref(),
+            self.opcode_labels.as_deref(),
         ) {
             self.sample_count += 1;
         }
@@ -89,7 +70,24 @@ impl Collector for FlamegraphCollector {
     }
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
-        self.opcode_labels = opcode_labels;
+        self.opcode_labels = opcode_labels.map(Box::new);
+    }
+
+    fn replay_collect_prepared(
+        &mut self,
+        _process_id: i32,
+        _thread_id: u64,
+        frame_list: &FrameList,
+        samples: &[ReplaySampleInfo],
+    ) -> std::io::Result<()> {
+        let count = samples.len() as u64;
+        self.sample_count += self.stack_counts.record_frame_list_count(
+            frame_list,
+            self.filters,
+            self.opcode_labels.as_deref(),
+            count,
+        );
+        Ok(())
     }
 
     fn sample_count(&self) -> u64 {

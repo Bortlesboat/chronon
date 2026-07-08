@@ -23,7 +23,9 @@ use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
 use object::macho::{LC_SEGMENT_64, MH_MAGIC_64};
 use object::{CompressionFormat, FileKind, Object, ObjectSection};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::ops::Range;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -250,9 +252,6 @@ pub struct DyldModuleManager {
     /// `dyld_all_image_infos` address (cached)
     all_image_info_addr: Option<u64>,
 
-    /// Cached `notification` address from `dyld_all_image_infos`
-    notification_addr: Option<u64>,
-
     /// Last observed `infoArrayChangeTimestamp` for change detection
     last_change_timestamp: u64,
 }
@@ -268,7 +267,6 @@ impl DyldModuleManager {
             generation: 0,
             macho_cache: HashMap::new(),
             all_image_info_addr: None,
-            notification_addr: None,
             last_change_timestamp: 0,
         }
     }
@@ -277,9 +275,10 @@ impl DyldModuleManager {
         if refresh_cached || self.all_image_info_addr.is_none() {
             self.all_image_info_addr = Some(self.get_all_image_info_addr()?);
         }
-        Ok(self
-            .all_image_info_addr
-            .expect("dyld info address should be initialized"))
+        self.all_image_info_addr.ok_or_else(|| Error::ModuleState {
+            operation: "dyld discovery",
+            detail: "image info address was not initialized".to_string(),
+        })
     }
 
     /// Read `dyld_all_image_infos`, re-querying `TASK_DYLD_INFO` while startup
@@ -311,25 +310,28 @@ impl DyldModuleManager {
     /// have been loaded or unloaded.
     ///
     /// Returns `true` if a refresh is needed (libraries may have changed).
-    /// Returns `false` if no change detected.
+    /// Returns `false` if no change is detected or the dyld snapshot is
+    /// temporarily unreadable. Transient read failures are retried later.
+    ///
     pub fn check_for_changes(&mut self) -> bool {
         let infos = match self.read_current_image_infos() {
             Ok((_, infos)) => infos,
-            Err(_) => return false,
+            Err(error) => {
+                tracing::trace!(
+                    target: "chronon::native::modules",
+                    %error,
+                    "dyld image state unreadable; skipping module refresh"
+                );
+                return false;
+            }
         };
 
         if self.has_pending_timestamp_change(&infos) {
             return true;
-        } else {
-            // Fallback for older dyld: check if image count changed
-            // This is less reliable but better than nothing
-            let current_count = infos.info_array_count as usize;
-            if current_count != self.modules.len() {
-                return true;
-            }
         }
 
-        false
+        let current_count = infos.info_array_count as usize;
+        current_count != self.modules.len()
     }
 
     /// Get the current generation (incremented on each refresh).
@@ -342,41 +344,6 @@ impl DyldModuleManager {
     #[must_use]
     pub fn task(&self) -> mach_port_t {
         self.task
-    }
-
-    /// Get the `notification` address from `dyld_all_image_infos`.
-    ///
-    /// This is the address of the function that dyld calls whenever libraries
-    /// are loaded or unloaded. Returns `None` if the address hasn't been read yet
-    /// or if it's null.
-    pub fn notification_address(&mut self) -> Option<u64> {
-        if let Some(addr) = self.notification_addr {
-            return if addr != 0 { Some(addr) } else { None };
-        }
-
-        // Need to read it from dyld_all_image_infos
-        let info_addr = match self.all_image_info_addr {
-            Some(addr) => addr,
-            None => match self.get_all_image_info_addr() {
-                Ok(addr) => {
-                    self.all_image_info_addr = Some(addr);
-                    addr
-                }
-                Err(_) => return None,
-            },
-        };
-
-        match self.read_all_image_infos(info_addr) {
-            Ok(infos) => {
-                self.notification_addr = Some(infos.notification);
-                if infos.notification != 0 {
-                    Some(infos.notification)
-                } else {
-                    None
-                }
-            }
-            Err(_) => None,
-        }
     }
 
     /// Refresh modules from dyld.
@@ -453,7 +420,7 @@ impl DyldModuleManager {
         let count = infos.info_array_count as usize;
         let total_size = count
             .checked_mul(std::mem::size_of::<DyldImageInfo>())
-            .ok_or_else(|| Error::RuntimeError("dyld image info array overflowed".to_string()))?;
+            .ok_or(Error::IntegerOverflow("dyld image info array size"))?;
         let image_info_data =
             VmSubData::map_from_task(self.task, infos.info_array, total_size as u64)?;
 
@@ -477,7 +444,7 @@ impl DyldModuleManager {
 
             // For image 0 (main executable), use proc_pidpath as fallback
             let path_buf = match path_result {
-                Ok(path) => Some(PathBuf::from(path)),
+                Ok(path) => Some(path),
                 Err(e) => {
                     if i == 0 {
                         // Main executable - use proc_pidpath fallback
@@ -486,7 +453,7 @@ impl DyldModuleManager {
                             "dyld image 0: path read failed ({}), using proc_pidpath fallback",
                             e
                         );
-                        chronon_process::process::macos::executable_path(self.pid)
+                        chronon_process::process::macos::executable_path(self.pid)?
                     } else {
                         tracing::trace!(
                             name: "Mach-O text segment",
@@ -516,7 +483,11 @@ impl DyldModuleManager {
                 modules.push(ModuleInfo {
                     name,
                     path: path_buf,
-                    avma_range: image_info.load_address..(image_info.load_address + 0x1000),
+                    avma_range: checked_svma_range(
+                        image_info.load_address,
+                        0x1000,
+                        "dyld image placeholder range",
+                    )?,
                     base_avma: image_info.load_address,
                     is_python,
                     section_info: None,
@@ -528,11 +499,14 @@ impl DyldModuleManager {
     }
 
     /// Read a null-terminated string from the target process.
-    fn read_string(&self, addr: u64) -> Result<String> {
+    fn read_string(&self, addr: u64) -> Result<PathBuf> {
         if addr == 0 {
-            return Err(Error::RuntimeError("Null string pointer".to_string()));
+            return Err(Error::ModuleState {
+                operation: "remote path read",
+                detail: "null string pointer".to_string(),
+            });
         }
-        read_remote_utf8_string::<REMOTE_PATH_BUFFER_LEN>(self.task, addr)
+        read_remote_path::<REMOTE_PATH_BUFFER_LEN>(self.task, addr)
     }
 
     /// Load Mach-O sections needed for unwinding from the live process image.
@@ -627,27 +601,24 @@ impl ModuleSource for DyldModuleManager {
 pub fn load_macho_sections_from_path(path: &Path) -> Result<MachoSectionInfo> {
     let mmap = map_file_readonly(path)?;
     let data = match FileKind::parse(mmap.as_ref()) {
-        Ok(FileKind::MachOFat32 | FileKind::MachOFat64) => native_macho_slice(mmap.as_ref())
-            .ok_or_else(|| {
-                Error::RuntimeError(format!(
-                    "No matching architecture found in fat binary {}",
-                    path.display()
-                ))
+        Ok(FileKind::MachOFat32 | FileKind::MachOFat64) => native_macho_slice(mmap.as_ref())?
+            .ok_or_else(|| Error::MachOArchitectureUnavailable {
+                path: path.to_path_buf(),
             })?,
         Ok(_) => mmap.as_ref(),
-        Err(e) => {
-            return Err(Error::RuntimeError(format!(
-                "Failed to parse Mach-O {}: {}",
-                path.display(),
-                e
-            )));
+        Err(source) => {
+            return Err(Error::MachOParse {
+                path: path.to_path_buf(),
+                source: Box::new(source),
+            });
         }
     };
-    let macho = MachO::parse(data, 0).map_err(|e| {
-        Error::RuntimeError(format!("Failed to parse Mach-O {}: {}", path.display(), e))
+    let macho = MachO::parse(data, 0).map_err(|source| Error::MachOParse {
+        path: path.to_path_buf(),
+        source: Box::new(source),
     })?;
-    let mut info = extract_macho_sections_from_slice(&macho, data);
-    load_debug_frame_if_needed(&mut info, || Ok(load_debug_frame_from_slice(data)))?;
+    let mut info = extract_macho_sections_from_slice(&macho, data)?;
+    load_debug_frame_if_needed(&mut info, || load_debug_frame_from_slice(data))?;
     Ok(info)
 }
 
@@ -656,7 +627,7 @@ fn read_remote_pod<T: Pod>(task: mach_port_t, addr: u64) -> Result<T> {
     Ok(bytemuck::pod_read_unaligned(data.as_ref()))
 }
 
-fn read_remote_utf8_string<const N: usize>(task: mach_port_t, addr: u64) -> Result<String> {
+fn read_remote_path<const N: usize>(task: mach_port_t, addr: u64) -> Result<PathBuf> {
     let buffer = VmSubData::map_from_task(task, addr, N as u64)?;
     let readable = buffer.as_ref();
     let len = readable
@@ -664,16 +635,14 @@ fn read_remote_utf8_string<const N: usize>(task: mach_port_t, addr: u64) -> Resu
         .position(|&b| b == 0)
         .unwrap_or(readable.len());
 
-    std::str::from_utf8(&readable[..len])
-        .map(str::to_owned)
-        .map_err(|e| Error::RuntimeError(format!("Invalid UTF-8 in path: {e}")))
+    Ok(PathBuf::from(OsString::from_vec(readable[..len].to_vec())))
 }
 
-fn read_pod_from_bytes<T: Pod>(bytes: &[u8], what: &str) -> Result<T> {
+fn read_pod_from_bytes<T: Pod>(bytes: &[u8], structure: &'static str) -> Result<T> {
     let size = std::mem::size_of::<T>();
     let bytes = bytes
         .get(..size)
-        .ok_or_else(|| Error::RuntimeError(what.to_string()))?;
+        .ok_or(Error::MachOTruncated { structure })?;
     Ok(bytemuck::pod_read_unaligned(bytes))
 }
 
@@ -696,23 +665,24 @@ fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result
     )?;
     let magic = u32::from_le(header.magic);
     if magic != MH_MAGIC_64 {
-        return Err(Error::RuntimeError(format!(
-            "Remote image at 0x{base_avma:x} does not start with MH_MAGIC_64"
-        )));
+        return Err(Error::MachOMagic {
+            address: base_avma,
+            magic,
+        });
     }
     let header_size = std::mem::size_of::<RemoteMachHeader64>();
     let command_count = u32::from_le(header.ncmds) as usize;
     let sizeofcmds = u32::from_le(header.sizeofcmds) as usize;
     let total_header_size = header_size
         .checked_add(sizeofcmds)
-        .ok_or_else(|| Error::RuntimeError("Remote Mach-O load commands overflowed".to_string()))?;
+        .ok_or(Error::IntegerOverflow("remote Mach-O load command size"))?;
     let header_and_command_data =
         VmSubData::map_from_task(task, base_avma, total_header_size as u64)?;
     let load_commands = header_and_command_data
         .as_ref()
         .get(header_size..total_header_size)
-        .ok_or_else(|| {
-            Error::RuntimeError("Remote Mach-O load commands were truncated".to_string())
+        .ok_or(Error::MachOTruncated {
+            structure: "load command table",
         })?;
 
     let mut info = MachoSectionInfo::default();
@@ -721,23 +691,21 @@ fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result
 
     for _ in 0..command_count {
         let command = read_pod_from_bytes::<RemoteLoadCommand>(
-            load_commands.get(offset..).ok_or_else(|| {
-                Error::RuntimeError("Failed to parse Mach-O load command header".to_string())
+            load_commands.get(offset..).ok_or(Error::MachOTruncated {
+                structure: "load command header",
             })?,
-            "Failed to parse Mach-O load command header",
+            "load command header",
         )?;
         let cmdsize = u32::from_le(command.cmdsize) as usize;
         if cmdsize < std::mem::size_of::<RemoteLoadCommand>() {
-            return Err(Error::RuntimeError(
-                "Invalid Mach-O load command size".to_string(),
-            ));
+            return Err(Error::MachOLoadCommandSize { size: cmdsize });
         }
-        let command_end = offset.checked_add(cmdsize).ok_or_else(|| {
-            Error::RuntimeError("Remote Mach-O load command overflowed".to_string())
-        })?;
+        let command_end = offset
+            .checked_add(cmdsize)
+            .ok_or_else(|| Error::IntegerOverflow("remote Mach-O load command offset"))?;
         let command_data = load_commands
             .get(offset..command_end)
-            .ok_or_else(|| Error::RuntimeError("Invalid Mach-O load command size".to_string()))?;
+            .ok_or(Error::MachOLoadCommandSize { size: cmdsize })?;
         offset = command_end;
 
         if u32::from_le(command.cmd) != LC_SEGMENT_64 {
@@ -754,19 +722,23 @@ fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result
 
         info.base_svma = u64::from_le(segment.vmaddr);
         text_segment_size = u64::from_le(segment.vmsize);
-        info.text_segment_svma = Some(info.base_svma..(info.base_svma + text_segment_size));
+        info.text_segment_svma = Some(checked_svma_range(
+            info.base_svma,
+            text_segment_size,
+            "remote Mach-O text segment range",
+        )?);
 
         let section_count = u32::from_le(segment.nsects) as usize;
         let sections_size = section_count
             .checked_mul(std::mem::size_of::<RemoteSection64>())
-            .ok_or_else(|| Error::RuntimeError("Mach-O section table overflowed".to_string()))?;
+            .ok_or(Error::IntegerOverflow("Mach-O section table size"))?;
         let sections_offset = std::mem::size_of::<RemoteSegmentCommand64>();
         let sections_end = sections_offset
             .checked_add(sections_size)
-            .ok_or_else(|| Error::RuntimeError("Mach-O section table overflowed".to_string()))?;
+            .ok_or(Error::IntegerOverflow("Mach-O section table end"))?;
         let sections = command_data
             .get(sections_offset..sections_end)
-            .ok_or_else(|| Error::RuntimeError("Invalid Mach-O section table size".to_string()))?;
+            .ok_or(Error::MachOSectionTableSize)?;
 
         for chunk in sections.chunks_exact(std::mem::size_of::<RemoteSection64>()) {
             let section = bytemuck::pod_read_unaligned::<RemoteSection64>(chunk);
@@ -776,26 +748,39 @@ fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result
 
             match section_name {
                 b"__text" => {
-                    info.text_svma = Some(svma..(svma + size));
+                    info.text_svma = Some(checked_svma_range(
+                        svma,
+                        size,
+                        "remote Mach-O text section range",
+                    )?);
                 }
                 b"__stubs" => {
-                    info.stubs_svma = Some(svma..(svma + size));
+                    info.stubs_svma = Some(checked_svma_range(
+                        svma,
+                        size,
+                        "remote Mach-O stubs section range",
+                    )?);
                 }
                 b"__stub_helper" => {
-                    info.stub_helper_svma = Some(svma..(svma + size));
+                    info.stub_helper_svma = Some(checked_svma_range(
+                        svma,
+                        size,
+                        "remote Mach-O stub helper section range",
+                    )?);
                 }
                 b"__got" => {
-                    info.got_svma = Some(svma..(svma + size));
+                    info.got_svma = Some(checked_svma_range(
+                        svma,
+                        size,
+                        "remote Mach-O GOT section range",
+                    )?);
                 }
                 b"__unwind_info" | b"__eh_frame" | b"__eh_frame_hdr" if size > 0 => {
                     let avma = svma
                         .checked_sub(info.base_svma)
                         .and_then(|section_offset| base_avma.checked_add(section_offset))
-                        .ok_or_else(|| {
-                            Error::RuntimeError(format!(
-                                "Invalid section mapping for {}",
-                                String::from_utf8_lossy(section_name)
-                            ))
+                        .ok_or_else(|| Error::MachOSectionMapping {
+                            name: String::from_utf8_lossy(section_name).into_owned(),
                         })?;
                     let section_data =
                         SectionBytes::Remapped(VmSubData::map_from_task(task, avma, size)?);
@@ -809,7 +794,11 @@ fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result
                             info.eh_frame = Some(section_data);
                         }
                         b"__eh_frame_hdr" => {
-                            info.eh_frame_hdr_svma = Some(svma..(svma + size));
+                            info.eh_frame_hdr_svma = Some(checked_svma_range(
+                                svma,
+                                size,
+                                "remote Mach-O eh_frame_hdr range",
+                            )?);
                             info.eh_frame_hdr = Some(section_data);
                         }
                         _ => {}
@@ -835,7 +824,7 @@ fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result
 ///
 /// Returns `Some(data)` unchanged for thin binaries and `None` when no
 /// matching architecture is found in a universal binary.
-pub fn native_macho_slice(data: &[u8]) -> Option<&[u8]> {
+pub fn native_macho_slice(data: &[u8]) -> Result<Option<&[u8]>> {
     use object::macho;
     use object::read::macho::FatArch;
 
@@ -844,33 +833,55 @@ pub fn native_macho_slice(data: &[u8]) -> Option<&[u8]> {
     #[cfg(target_arch = "x86_64")]
     const TARGET_CPU: u32 = macho::CPU_TYPE_X86_64;
 
-    fn find_arch<'d, A: FatArch>(arches: &[A], data: &'d [u8], target: u32) -> Option<&'d [u8]> {
+    fn find_arch<'d, A: FatArch>(
+        arches: &[A],
+        data: &'d [u8],
+        target: u32,
+    ) -> Result<Option<&'d [u8]>> {
         for arch in arches {
             if arch.cputype() == target {
-                return arch.data(data).ok();
+                return arch
+                    .data(data)
+                    .map(Some)
+                    .map_err(|source| Error::MachODataError {
+                        operation: "read architecture slice from",
+                        source: Box::new(source),
+                    });
             }
         }
-        None
+        Ok(None)
     }
 
-    match FileKind::parse(data).ok()? {
+    match FileKind::parse(data).map_err(|source| Error::MachODataError {
+        operation: "identify",
+        source: Box::new(source),
+    })? {
         FileKind::MachOFat32 => {
             use object::read::macho::MachOFatFile32;
-            let fat = MachOFatFile32::parse(data).ok()?;
+            let fat = MachOFatFile32::parse(data).map_err(|source| Error::MachODataError {
+                operation: "parse fat 32-bit",
+                source: Box::new(source),
+            })?;
             find_arch(fat.arches(), data, TARGET_CPU)
         }
         FileKind::MachOFat64 => {
             use object::read::macho::MachOFatFile64;
-            let fat = MachOFatFile64::parse(data).ok()?;
+            let fat = MachOFatFile64::parse(data).map_err(|source| Error::MachODataError {
+                operation: "parse fat 64-bit",
+                source: Box::new(source),
+            })?;
             find_arch(fat.arches(), data, TARGET_CPU)
         }
-        _ => Some(data),
+        _ => Ok(Some(data)),
     }
 }
 
 fn load_debug_frame_from_path(path: &Path) -> Result<Option<SectionBytes>> {
     let mmap = map_file_readonly(path)?;
-    Ok(native_macho_slice(mmap.as_ref()).and_then(load_debug_frame_from_slice))
+    match native_macho_slice(mmap.as_ref())? {
+        Some(data) => load_debug_frame_from_slice(data),
+        None => Ok(None),
+    }
 }
 
 fn load_debug_frame_if_needed(
@@ -883,107 +894,172 @@ fn load_debug_frame_if_needed(
     Ok(())
 }
 
-fn load_debug_frame_from_slice(data: &[u8]) -> Option<SectionBytes> {
-    let obj = object::File::parse(data).ok()?;
+fn load_debug_frame_from_slice(data: &[u8]) -> Result<Option<SectionBytes>> {
+    let obj = object::File::parse(data).map_err(|source| Error::MachODataError {
+        operation: "parse debug object from",
+        source: Box::new(source),
+    })?;
     let debug_frame_section = obj
         .section_by_name("__debug_frame")
-        .or_else(|| obj.section_by_name(".debug_frame"))?;
-    let compressed_range = debug_frame_section.compressed_file_range().ok()?;
+        .or_else(|| obj.section_by_name(".debug_frame"));
+    let Some(debug_frame_section) = debug_frame_section else {
+        return Ok(None);
+    };
+    let compressed_range = debug_frame_section
+        .compressed_file_range()
+        .map_err(|source| Error::MachODataError {
+            operation: "read debug frame range from",
+            source: Box::new(source),
+        })?;
 
     match compressed_range.format {
         CompressionFormat::None => {
-            let start = compressed_range.offset as usize;
-            let size = compressed_range.uncompressed_size as usize;
-            let end = start.checked_add(size)?;
-            Some(SectionBytes::Owned(Arc::from(data.get(start..end)?)))
+            let range = checked_file_range(
+                compressed_range.offset,
+                compressed_range.uncompressed_size,
+                data.len(),
+                "Mach-O debug frame range",
+            )?;
+            Ok(Some(SectionBytes::Owned(Arc::from(&data[range]))))
         }
         CompressionFormat::Zlib => {
-            let start = compressed_range.offset as usize;
-            let size = compressed_range.compressed_size as usize;
-            let end = start.checked_add(size)?;
-            let compressed = data.get(start..end)?;
-            let mut decompressed = Vec::with_capacity(compressed_range.uncompressed_size as usize);
+            let range = checked_file_range(
+                compressed_range.offset,
+                compressed_range.compressed_size,
+                data.len(),
+                "Mach-O compressed debug frame range",
+            )?;
+            let compressed = &data[range];
+            let decompressed_size = usize::try_from(compressed_range.uncompressed_size)
+                .map_err(|_| Error::IntegerOverflow("Mach-O debug frame size"))?;
+            let mut decompressed = Vec::with_capacity(decompressed_size);
             let mut decompress = Decompress::new(true);
             decompress
                 .decompress_vec(compressed, &mut decompressed, FlushDecompress::Finish)
-                .ok()?;
-            Some(SectionBytes::Owned(Arc::from(decompressed)))
+                .map_err(|source| Error::MachODataError {
+                    operation: "decompress debug frame from",
+                    source: Box::new(source),
+                })?;
+            Ok(Some(SectionBytes::Owned(Arc::from(decompressed))))
         }
-        CompressionFormat::Unknown => None,
-        _ => None,
+        CompressionFormat::Unknown => Ok(None),
+        _ => Ok(None),
     }
 }
 
 /// Extract sections from a parsed Mach-O using a byte slice.
 /// This is used for both regular binaries and fat binary slices.
 // 64-bit platform: Mach-O u64 offsets/sizes fit in usize
-fn extract_macho_sections_from_slice(macho: &MachO, data: &[u8]) -> MachoSectionInfo {
+fn checked_svma_range(start: u64, size: u64, context: &'static str) -> Result<Range<u64>> {
+    let end = start
+        .checked_add(size)
+        .ok_or(Error::IntegerOverflow(context))?;
+    Ok(start..end)
+}
+
+fn checked_file_range(
+    offset: u64,
+    size: u64,
+    data_len: usize,
+    context: &'static str,
+) -> Result<Range<usize>> {
+    let start = usize::try_from(offset).map_err(|_| Error::IntegerOverflow(context))?;
+    let len = usize::try_from(size).map_err(|_| Error::IntegerOverflow(context))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(Error::IntegerOverflow(context))?;
+    if end > data_len {
+        return Err(Error::MachORangeOutOfBounds {
+            context,
+            start,
+            end,
+            file_size: data_len,
+        });
+    }
+    Ok(start..end)
+}
+
+fn extract_macho_sections_from_slice(macho: &MachO, data: &[u8]) -> Result<MachoSectionInfo> {
     let mut info = MachoSectionInfo::default();
 
     // Find __TEXT segment for base SVMA
     for seg in &macho.segments {
-        let name = seg.name().unwrap_or("");
+        let name = seg.name().map_err(|source| Error::MachODataSource {
+            context: "segment name",
+            source,
+        })?;
         if name == "__TEXT" {
             info.base_svma = seg.vmaddr;
-            info.text_segment_svma = Some(seg.vmaddr..(seg.vmaddr + seg.vmsize));
+            info.text_segment_svma = Some(checked_svma_range(
+                seg.vmaddr,
+                seg.vmsize,
+                "Mach-O text segment range",
+            )?);
 
-            // Read TEXT segment data for instruction analysis
-            let fileoff = seg.fileoff as usize;
-            let filesize = seg.filesize as usize;
-            if fileoff + filesize <= data.len() {
-                info.text_segment = Some(SectionBytes::Owned(Arc::from(
-                    &data[fileoff..fileoff + filesize],
-                )));
-            }
+            let file_range = checked_file_range(
+                seg.fileoff,
+                seg.filesize,
+                data.len(),
+                "Mach-O text segment file range",
+            )?;
+            info.text_segment = Some(SectionBytes::Owned(Arc::from(&data[file_range])));
         }
     }
 
     for seg in &macho.segments {
-        for (section, _) in seg.sections().unwrap_or_default() {
-            let sectname = section.name().unwrap_or("");
+        let sections = seg.sections().map_err(|source| Error::MachODataSource {
+            context: "section table",
+            source,
+        })?;
+        for (section, _) in sections {
+            let sectname = section.name().map_err(|source| Error::MachODataSource {
+                context: "section name",
+                source,
+            })?;
             let addr = section.addr;
             let size = section.size;
-            let offset = section.offset as usize;
-
-            let section_data = if offset + size as usize <= data.len() {
-                Some(SectionBytes::Owned(Arc::from(
-                    &data[offset..offset + size as usize],
-                )))
-            } else {
-                None
+            let svma_range = checked_svma_range(addr, size, "Mach-O section address range")?;
+            let section_data = || -> Result<SectionBytes> {
+                let file_range = checked_file_range(
+                    u64::from(section.offset),
+                    size,
+                    data.len(),
+                    "Mach-O section file range",
+                )?;
+                Ok(SectionBytes::Owned(Arc::from(&data[file_range])))
             };
 
             match sectname {
                 "__text" => {
-                    info.text_svma = Some(addr..(addr + size));
+                    info.text_svma = Some(svma_range);
                 }
                 "__stubs" => {
-                    info.stubs_svma = Some(addr..(addr + size));
+                    info.stubs_svma = Some(svma_range);
                 }
                 "__stub_helper" => {
-                    info.stub_helper_svma = Some(addr..(addr + size));
+                    info.stub_helper_svma = Some(svma_range);
                 }
                 "__got" => {
-                    info.got_svma = Some(addr..(addr + size));
+                    info.got_svma = Some(svma_range);
                 }
                 "__unwind_info" => {
                     info.unwind_info_svma = Some(addr);
-                    info.unwind_info = section_data;
+                    info.unwind_info = Some(section_data()?);
                 }
                 "__eh_frame" => {
                     info.eh_frame_svma = Some(addr);
-                    info.eh_frame = section_data;
+                    info.eh_frame = Some(section_data()?);
                 }
                 "__eh_frame_hdr" => {
-                    info.eh_frame_hdr_svma = Some(addr..(addr + size));
-                    info.eh_frame_hdr = section_data;
+                    info.eh_frame_hdr_svma = Some(svma_range);
+                    info.eh_frame_hdr = Some(section_data()?);
                 }
                 _ => {}
             }
         }
     }
 
-    info
+    Ok(info)
 }
 
 /// Convert a `ModuleInfo` to a framehop Module.
@@ -998,9 +1074,9 @@ pub fn module_to_framehop(module: &ModuleInfo) -> Option<framehop::Module<Frameh
         stub_helper_svma: section_info.stub_helper_svma.clone(),
         got_svma: section_info.got_svma.clone(),
         unwind_info: section_info.unwind_info.clone(),
-        eh_frame_svma: section_info.eh_frame_svma.map(|a| {
+        eh_frame_svma: section_info.eh_frame_svma.and_then(|a| {
             let size = section_info.eh_frame.as_ref().map_or(1, |d| d.len() as u64);
-            a..(a + size)
+            a.checked_add(size).map(|end| a..end)
         }),
         eh_frame: section_info.eh_frame.clone(),
         eh_frame_hdr_svma: section_info.eh_frame_hdr_svma.clone(),
@@ -1054,12 +1130,9 @@ mod tests {
         // Test getting our own executable path
         // process::id() returns u32 but Unix PIDs are i32; safe for valid PIDs
         let pid = std::process::id() as i32;
-        let path = chronon_process::process::macos::executable_path(pid);
-
-        // Should succeed for our own process
-        assert!(path.is_some(), "Should get executable path for self");
-
-        let path = path.unwrap();
+        let Ok(Some(path)) = chronon_process::process::macos::executable_path(pid) else {
+            panic!("should get executable path for self");
+        };
         assert!(path.exists(), "Executable path should exist");
     }
 
@@ -1067,7 +1140,7 @@ mod tests {
     fn test_get_executable_path_invalid_pid() {
         // Test with invalid PID
         let path = chronon_process::process::macos::executable_path(-1);
-        assert!(path.is_none(), "Invalid PID should return None");
+        assert!(matches!(path, Ok(None)), "invalid PID should return None");
     }
 
     #[test]

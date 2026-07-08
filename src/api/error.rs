@@ -1,30 +1,39 @@
 //! Error types for the public sampling API.
 
-use std::fmt;
-
 /// Errors that can occur during sampling.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The requested sampler configuration is invalid.
+    #[error("invalid sampler configuration: {0}")]
+    InvalidConfiguration(&'static str),
     /// Failed to attach to the process.
-    Attach(String),
+    #[error("failed to attach to target process: {source}")]
+    Attach { source: chronon_unwind::Error },
     /// Target process is not a Python process.
+    #[error("{}", crate::error_messages::not_python_message())]
     NotPython,
     /// Sampling failed.
+    #[error("failed to collect sample: {source}")]
     Sample {
-        message: String,
+        source: chronon_unwind::Error,
         kind: Option<SampleFailureKind>,
     },
     /// Permission denied (with details about what failed).
-    PermissionDenied(String),
+    #[error("permission denied: {source}")]
+    PermissionDenied { source: chronon_unwind::Error },
     /// Internal error (wraps the detailed error).
+    #[error(transparent)]
     Internal(chronon_unwind::Error),
+    /// Binary profile writing failed.
+    #[error("failed to write profile: {0}")]
+    Profile(#[source] chronon_formats::collectors::binary_format::Error),
 }
 
 impl Error {
     /// Check if this error indicates a permission problem.
     #[must_use]
     pub fn is_permission_denied(&self) -> bool {
-        matches!(self, Error::PermissionDenied(_))
+        matches!(self, Error::PermissionDenied { .. })
     }
 
     /// Return the structured sample failure kind, if this was a sample error.
@@ -53,58 +62,31 @@ pub enum SampleFailureKind {
     NativePythonMergeAlignment,
 }
 
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Internal(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Attach(msg) => write!(f, "failed to attach to target process: {msg}"),
-            Error::NotPython => f.write_str(crate::error_messages::not_python_message()),
-            Error::Sample { message, .. } => write!(f, "failed to collect sample: {message}"),
-            Error::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
-            Error::Internal(e) => write!(f, "{e}"),
-        }
-    }
-}
-
 impl From<chronon_unwind::Error> for Error {
     fn from(e: chronon_unwind::Error) -> Self {
         if e.is_not_python() {
             return Error::NotPython;
         }
         if e.is_permission_denied() {
-            return Error::PermissionDenied(e.to_string());
+            return Error::PermissionDenied { source: e };
         }
         Error::Internal(e)
     }
 }
 
-/// Map a low-level unwind error to an API error, routing permission-denied
-/// errors to their dedicated variant and everything else to `fallback`.
-#[inline]
-fn map_unwind_error(err: chronon_unwind::Error, fallback: fn(String) -> Error) -> Error {
-    if err.is_permission_denied() {
-        return Error::PermissionDenied(err.to_string());
-    }
-    fallback(err.to_string())
-}
-
 #[inline]
 pub(super) fn map_attach_error(err: chronon_unwind::Error) -> Error {
-    map_unwind_error(err, Error::Attach)
+    if err.is_permission_denied() {
+        Error::PermissionDenied { source: err }
+    } else {
+        Error::Attach { source: err }
+    }
 }
 
 #[inline]
 pub(super) fn map_sample_error(err: chronon_unwind::Error) -> Error {
     if err.is_permission_denied() {
-        return Error::PermissionDenied(err.to_string());
+        return Error::PermissionDenied { source: err };
     }
 
     let kind = if err.is_native_python_merge_alignment_failed() {
@@ -113,10 +95,7 @@ pub(super) fn map_sample_error(err: chronon_unwind::Error) -> Error {
         None
     };
 
-    Error::Sample {
-        message: err.to_string(),
-        kind,
-    }
+    Error::Sample { source: err, kind }
 }
 
 /// Result type for sampling operations.

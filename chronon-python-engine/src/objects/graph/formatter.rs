@@ -1,4 +1,4 @@
-use super::model::{NodeId, PlannedGraph, PlannedNode};
+use super::model::{NodeId, PlannedEdge, PlannedGraph, PlannedNode};
 use super::traits::GraphAdapter;
 use crate::preview::{Edge as PreviewEdge, Omitted, Preview, ScalarPreview, Sentinel};
 use crate::NodeKind;
@@ -100,18 +100,18 @@ impl PreviewBuilder {
         depth: usize,
     ) -> PreviewEdge {
         let child_depth = depth + 1;
-        if let Some(label) = &edge.label {
-            return PreviewEdge::Attr {
-                label: label.clone(),
-                value: self.build_node(ctx, edge.first, child_depth),
-            };
-        }
-        match edge.second {
-            Some(second) => PreviewEdge::KeyValue {
-                key: self.build_node(ctx, edge.first, child_depth),
-                value: self.build_node(ctx, second, child_depth),
+        match edge {
+            PlannedEdge::Value(value) => {
+                PreviewEdge::Value(self.build_node(ctx, *value, child_depth))
+            }
+            PlannedEdge::KeyValue { key, value } => PreviewEdge::KeyValue {
+                key: self.build_node(ctx, *key, child_depth),
+                value: self.build_node(ctx, *value, child_depth),
             },
-            None => PreviewEdge::Value(self.build_node(ctx, edge.first, child_depth)),
+            PlannedEdge::Attribute { label, value } => PreviewEdge::Attr {
+                label: label.clone(),
+                value: self.build_node(ctx, *value, child_depth),
+            },
         }
     }
 }
@@ -207,7 +207,7 @@ mod tests {
     ) -> (NodeId, PlannedNode) {
         let edges = child_ids
             .iter()
-            .map(|&c| PlannedEdge::new(None, NodeId(c), None))
+            .map(|&c| PlannedEdge::Value(NodeId(c)))
             .collect();
         (
             NodeId(id),

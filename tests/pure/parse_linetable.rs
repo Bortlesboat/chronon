@@ -933,8 +933,6 @@ mod parse_linetable_tests {
     }
 }
 
-mod fixtures;
-
 #[cfg(test)]
 mod real_data_tests {
     use super::*;

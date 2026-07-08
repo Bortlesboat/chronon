@@ -7,7 +7,8 @@ import threading
 import time
 from typing import Any, Callable, TypeAlias, cast
 
-from ._native import profile_process, read_profile
+from . import profile_self
+from ._native import read_profile
 from .types import SamplingMode
 from .visualization import render_heatmap_html
 
@@ -67,14 +68,13 @@ if HAS_IPYTHON:
     class ProfileMagic(_MagicsBase):
         """IPython magic for profiling cell code with chronon."""
 
-        _DEFAULT_DURATION_SECS = 24.0 * 60.0 * 60.0
         _MIN_DURATION_SECS = 0.1
         _EXEC_START_DELAY_SECS = 0.01
 
-        def _profile_duration_secs(self, args: Any) -> float:
+        def _profile_duration_secs(self, args: Any) -> float | None:
             duration = args.duration
             if duration is None:
-                duration = self._DEFAULT_DURATION_SECS
+                return None
             return max(duration, self._MIN_DURATION_SECS)
 
         def _sampling_mode(self, mode: str) -> SamplingMode:
@@ -99,12 +99,11 @@ if HAS_IPYTHON:
             ) as profile_file:
                 return profile_file.name
 
-        def _start_profile_job(self, args: Any, profile_path: str) -> Any:
-            return profile_process(
-                pid=os.getpid(),
-                output_path=profile_path,
+        def _profile_context(self, args: Any, profile_path: str) -> Any:
+            return profile_self(
+                output=profile_path,
                 duration_secs=self._profile_duration_secs(args),
-                sample_interval_us=args.interval,
+                interval_us=args.interval,
                 mode=self._sampling_mode(args.mode),
                 opcodes=args.opcodes,
             )
@@ -122,13 +121,6 @@ if HAS_IPYTHON:
                 return
             shutil.copy(profile_path, output)
             print(f"Profile saved to {output}")
-
-        def _finish_profile_job(self, job: Any, args: Any) -> Any:
-            # Stop sampling as soon as the cell completes; `duration` remains
-            # a hard upper bound for long-running cells.
-            if not job.done:
-                job.cancel()
-            return job.wait(timeout=self._profile_duration_secs(args) + 5)
 
         def _render_profile(self, cell: str, code_path: str, profile_path: str) -> None:
             profile = read_profile(profile_path)
@@ -149,15 +141,6 @@ if HAS_IPYTHON:
             except OSError as exc:
                 print(f"Chronon collected samples but failed to render profile: {exc}")
                 print(f"Raw profile kept at: {output or profile_path}")
-
-        def _stop_job(self, job: Any | None) -> None:
-            if job is None or job.done:
-                return
-            try:
-                job.cancel()
-                job.wait(timeout=2.0)
-            except Exception:
-                pass
 
         def _safe_unlink(self, path: str) -> None:
             try:
@@ -211,12 +194,12 @@ if HAS_IPYTHON:
             code_path = self._create_temp_source(cell)
             profile_path = self._create_temp_profile()
 
-            job = None
             try:
-                job = self._start_profile_job(args, profile_path)
-                self._execute_cell(cell, code_path)
+                profile_context = self._profile_context(args, profile_path)
+                with profile_context:
+                    self._execute_cell(cell, code_path)
 
-                result = self._finish_profile_job(job, args)
+                result = profile_context.result
                 if result.sample_count <= 0 or not os.path.exists(profile_path):
                     print(
                         "No samples collected (workload may have finished too quickly)"
@@ -227,7 +210,6 @@ if HAS_IPYTHON:
                 self._render_profile_safe(cell, code_path, profile_path, args.output)
 
             finally:
-                self._stop_job(job)
                 self._safe_unlink(code_path)
                 if not args.output:
                     self._safe_unlink(profile_path)

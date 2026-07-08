@@ -40,7 +40,7 @@ sock.sendall(b"ready:main\n"); t.join()
         find_thread_with_frame(&trace, |f| f == "foo").expect("Worker thread not found");
     let funcnames: Vec<String> = found_thread
         .stack
-        .frames()
+        .iter_all()
         .map(|f| f.func_name().to_string())
         .collect();
     assert!(
@@ -128,7 +128,9 @@ main_work()
         },
         ..Default::default()
     };
-    unwinder.apply_config(active_config);
+    if let Err(error) = unwinder.apply_config(active_config) {
+        panic!("failed to apply active-thread config: {error}");
+    }
     let mut unwinder = unwinder
         .init(chronon::ThreadSelection::OnlyActive)
         .expect("Failed to initialize unwinder");
@@ -150,7 +152,7 @@ main_work()
                     for (j, thread) in interp.threads.iter().enumerate() {
                         let funcs: Vec<String> = thread
                             .stack
-                            .frames()
+                            .iter_all()
                             .map(|f| f.func_name().to_string())
                             .collect();
                         let _ = write!(last_trace_debug, " [interp {i} thread {j}: {funcs:?}]");
@@ -161,7 +163,7 @@ main_work()
             if total_threads == 1 {
                 found_only_one = true;
                 let thread = &trace[0].threads[0];
-                let has_main_work = thread.stack.frames().any(|f| f.is_func("main_work"));
+                let has_main_work = thread.stack.iter_all().any(|f| f.is_func("main_work"));
                 if has_main_work {
                     break;
                 }

@@ -2,9 +2,8 @@
 fail-fast = false
 
 # Test binaries that spawn chronon, ptrace-attach to Python, or otherwise race
-# scheduler timing get bounded retries. Pure-functional binaries (collector_*,
-# binary_format, parse_linetable, tlbc_index, workspace lib tests) are not
-# matched and fail fast on the first run.
+# scheduler timing get bounded retries. The pure harness and workspace lib tests
+# are not matched and fail fast on the first run.
 [[profile.default.overrides]]
 filter = """
     binary(test_cli)

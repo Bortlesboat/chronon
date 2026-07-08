@@ -72,12 +72,12 @@ level1()
     assert_eq!(frames1.len(), frames2.len(), "Frame count should match");
     assert_eq!(frames2.len(), frames3.len(), "Frame count should match");
     assert_eq!(
-        frames1[0].func_name(),
+        frames1[0].func_name.as_ref(),
         "level3",
         "Current frame should be 'level3'"
     );
-    assert_eq!(frames1[0].func_name(), frames2[0].func_name());
-    assert_eq!(frames2[0].func_name(), frames3[0].func_name());
+    assert_eq!(frames1[0].func_name, frames2[0].func_name);
+    assert_eq!(frames2[0].func_name, frames3[0].func_name);
     let iter = frames1[1..]
         .iter()
         .zip(&frames2[1..])
@@ -85,9 +85,9 @@ level1()
         .enumerate();
     for (idx, ((f1, f2), f3)) in iter {
         let i = idx + 1;
-        let pf1 = f1.as_python().unwrap();
-        let pf2 = f2.as_python().unwrap();
-        let pf3 = f3.as_python().unwrap();
+        let pf1 = f1;
+        let pf2 = f2;
+        let pf3 = f3;
         assert!(
             Rc::ptr_eq(&pf1.func_name, &pf2.func_name),
             "Frame {}: samples 1-2 must have same func_name Rc (cache miss). {} vs {}",
@@ -178,10 +178,10 @@ outer()
             frame.is_func("inner"),
             "Frame {} should be 'inner', got '{}'",
             i,
-            frame.func_name()
+            frame.func_name
         );
     }
-    let line_numbers: Vec<_> = inner_frames.iter().map(|f| f.line_or_zero()).collect();
+    let line_numbers: Vec<_> = inner_frames.iter().map(|f| f.location.lineno).collect();
     for (i, &line) in line_numbers.iter().enumerate() {
         assert!(line > 0, "Line {i} should be > 0, got {line}");
     }
@@ -257,11 +257,11 @@ outer()
     let frames_shallow = frames_shallow.expect("frames_shallow");
     let funcs_deep: Vec<_> = frames_deep
         .iter()
-        .map(chronon::StackFrame::func_name)
+        .map(|frame| frame.func_name.as_ref())
         .collect();
     let funcs_shallow: Vec<_> = frames_shallow
         .iter()
-        .map(chronon::StackFrame::func_name)
+        .map(|frame| frame.func_name.as_ref())
         .collect();
     assert_has_funcs!(funcs_deep, "inner", "outer");
     assert_no_funcs!(funcs_shallow, "inner");
@@ -341,11 +341,11 @@ top()
     let frames_after = frames_after.expect("frames_after");
     let funcs_before: Vec<_> = frames_before
         .iter()
-        .map(chronon::StackFrame::func_name)
+        .map(|frame| frame.func_name.as_ref())
         .collect();
     let funcs_after: Vec<_> = frames_after
         .iter()
-        .map(chronon::StackFrame::func_name)
+        .map(|frame| frame.func_name.as_ref())
         .collect();
     assert_has_funcs!(funcs_before, "middle", "top");
     assert_no_funcs!(funcs_before, "deeper");
@@ -430,11 +430,11 @@ func_a()
     let frames_d = frames_d.expect("frames_d");
     let funcs_c: Vec<_> = frames_c
         .iter()
-        .map(chronon::StackFrame::func_name)
+        .map(|frame| frame.func_name.as_ref())
         .collect();
     let funcs_d: Vec<_> = frames_d
         .iter()
-        .map(chronon::StackFrame::func_name)
+        .map(|frame| frame.func_name.as_ref())
         .collect();
     assert_has_funcs!(funcs_c, "func_a", "func_b", "func_c");
     assert_no_funcs!(funcs_c, "func_d");
@@ -511,14 +511,13 @@ recurse(5)
         "Frame list lengths should match"
     );
     assert_eq!(
-        frames1[0].func_name(),
-        frames2[0].func_name(),
+        frames1[0].func_name, frames2[0].func_name,
         "Current frame func_name should match"
     );
     for (idx, (f1, f2)) in frames1[1..].iter().zip(&frames2[1..]).enumerate() {
         let i = idx + 1;
-        let pf1 = f1.as_python().unwrap();
-        let pf2 = f2.as_python().unwrap();
+        let pf1 = f1;
+        let pf2 = f2;
         assert!(
             Rc::ptr_eq(&pf1.func_name, &pf2.func_name),
             "Frame {i}: recursive frames must have same func_name Rc (cache miss)"
@@ -620,11 +619,11 @@ recurse(50)
     );
     let funcs_cached: Vec<_> = frames_cached
         .iter()
-        .map(chronon::StackFrame::func_name)
+        .map(|frame| frame.func_name.as_ref())
         .collect();
     let funcs_no_cache: Vec<_> = frames_no_cache
         .iter()
-        .map(chronon::StackFrame::func_name)
+        .map(|frame| frame.func_name.as_ref())
         .collect();
     assert_eq!(
         funcs_cached, funcs_no_cache,
@@ -1001,7 +1000,10 @@ phase_two_root()
     )
     .expect("phase2 sample missing");
 
-    let funcs_phase2: Vec<_> = phase2.iter().map(chronon::StackFrame::func_name).collect();
+    let funcs_phase2: Vec<_> = phase2
+        .iter()
+        .map(|frame| frame.func_name.as_ref())
+        .collect();
 
     assert_no_funcs!(
         funcs_phase2,
@@ -1090,13 +1092,13 @@ shallow_call()
 
     let dup = phase2
         .windows(2)
-        .find(|w| w[0].func_name() == w[1].func_name() && w[0].line() == w[1].line());
+        .find(|w| w[0].func_name == w[1].func_name && w[0].location.lineno == w[1].location.lineno);
     assert!(
         dup.is_none(),
         "adjacent duplicate frame in phase2 sample. Stack: {:?}",
         phase2
             .iter()
-            .map(|f| format!("{}@{}:{:?}", f.func_name(), f.file_name(), f.line()))
+            .map(|f| format!("{}@{}:{}", f.func_name, f.file_name, f.location.lineno))
             .collect::<Vec<_>>(),
     );
 }

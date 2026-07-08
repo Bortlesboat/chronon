@@ -90,7 +90,7 @@ code begins:
 
 | Argument | Short | Default | Description |
 |----------|-------|---------|-------------|
-| `--duration` | `-d` | until cell finishes | Maximum profiling duration in seconds. If omitted, profiling runs until the cell completes (capped at 24 hours as a safety limit). |
+| `--duration` | `-d` | until cell finishes | Maximum profiling duration in seconds. If omitted, profiling runs until the cell completes. |
 | `--interval` | `-i` | `100` | Sample interval in microseconds. Lower values give finer resolution but higher overhead. |
 | `--mode` | `-m` | `wall` | Sampling mode: `wall`, `cpu`, `gil`, or `exception`. |
 | `--opcodes` | | off | Insert synthetic per-frame opcode markers into the profile for instruction-level analysis. |
@@ -258,11 +258,13 @@ print(f"CPU: {on_cpu / total * 100:.0f}%")
 print(f"GIL: {gil_held / total * 100:.0f}%")
 
 line_times = Counter()
+interval_us = profile.sample_interval_us
+assert interval_us is not None
 for sample in profile:
     if len(sample) == 0:
         continue
     leaf = sample[0]
-    line_times[(leaf.file, leaf.line)] += profile.sample_interval_us
+    line_times[(leaf.file, leaf.line)] += interval_us
 
 for (file, line), time_us in line_times.most_common(5):
     print(f"  {file}:{line}: {time_us / 1000:.1f}ms self")

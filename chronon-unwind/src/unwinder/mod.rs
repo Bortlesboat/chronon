@@ -6,8 +6,8 @@ mod process_impl;
 mod remote;
 
 pub use config::{
-    DebugConfig, NativeUnwindConfig, PhaseTimingStats, ProfilingConfig, PythonUnwindConfig,
-    UnwinderConfig, UnwinderStats,
+    DebugConfig, NativeStackSize, NativeStackSizeError, NativeUnwindConfig, PhaseTimingStats,
+    ProfilingConfig, PythonUnwindConfig, UnwinderConfig, UnwinderStats, MAX_NATIVE_STACK_SIZE,
 };
 pub use remote::{
     ControllerState, Initialized, NativeCaptureConfigExt, NativeDisabled, NativeEnabled,
@@ -45,7 +45,7 @@ impl ThreadCapture for NoNativeCapture {
     fn capture_inner(
         &self,
         _tid: chronon_process::NativeThreadId,
-    ) -> Option<chronon_process::capture::CapturedState> {
-        None
+    ) -> chronon_process::Result<chronon_process::capture::CapturedState> {
+        Err(chronon_process::Error::NativeCaptureDisabled)
     }
 }

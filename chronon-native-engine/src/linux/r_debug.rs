@@ -1,14 +1,22 @@
 //! `r_debug` structure reading from live processes.
 //!
 //! Finds the `r_debug` rendezvous structure via:
-//! 1. Find main executable base address from /proc/[pid]/maps
+//! 1. Find main executable base address from `/proc/<pid>/maps`
 //! 2. Parse its ELF headers to find `PT_DYNAMIC` segment
 //! 3. Scan dynamic section for `DT_DEBUG` entry
 //! 4. Read `r_debug` at that address
 //!
 //! This module is only available on Linux.
 
+use chronon_process::proc_maps::proc_maps_entries;
 use chronon_process::{Error, ProcessMemory, RemoteAddress, Result};
+use goblin::container::Ctx;
+use goblin::elf::dynamic::{Dyn, DT_DEBUG, DT_NULL};
+use goblin::elf::header::ET_DYN;
+use goblin::elf::program_header::{ProgramHeader, PT_DYNAMIC};
+use goblin::elf::Elf;
+use rustc_hash::FxHashSet;
+use scroll::Pread;
 
 /// Linker state from `r_debug.r_state`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +35,6 @@ impl From<i32> for LinkerState {
         match value {
             1 => LinkerState::Add,
             2 => LinkerState::Delete,
-            // Unknown state treated as consistent (safe to read link_map)
             _ => LinkerState::Consistent,
         }
     }
@@ -38,7 +45,7 @@ impl From<i32> for LinkerState {
 /// Source: glibc elf/link.h
 #[cfg(target_pointer_width = "64")]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RDebug {
     pub r_version: i32, // Version number for this protocol (should be > 0)
     _pad: i32,          // Padding for 64-bit alignment
@@ -51,7 +58,7 @@ pub struct RDebug {
 
 #[cfg(target_pointer_width = "32")]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RDebug {
     pub r_version: i32, // Version number for this protocol (should be > 0)
     pub r_map: u32,     // Head of the chain of loaded objects (struct link_map *)
@@ -64,7 +71,7 @@ pub struct RDebug {
 /// Source: glibc elf/link.h
 #[cfg(target_pointer_width = "64")]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LinkMap {
     pub l_addr: u64, // Difference between address in ELF file and addresses in memory
     pub l_name: u64, // Absolute file name object was found in (char *)
@@ -75,7 +82,7 @@ pub struct LinkMap {
 
 #[cfg(target_pointer_width = "32")]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LinkMap {
     pub l_addr: u32, // Difference between address in ELF file and addresses in memory
     pub l_name: u32, // Absolute file name object was found in (char *)
@@ -84,15 +91,18 @@ pub struct LinkMap {
     pub l_prev: u32, // Chain of loaded objects (struct link_map *)
 }
 
-// ELF constants we need
-const PT_DYNAMIC: u32 = 2;
-const DT_NULL: i64 = 0;
-const DT_DEBUG: i64 = 21;
+fn invalid_elf(error: goblin::error::Error) -> Error {
+    Error::BinaryParse {
+        format: chronon_process::BinaryFormat::Elf,
+        path: None,
+        source: error,
+    }
+}
 
 /// Reader for `r_debug` from a live process.
 ///
 /// This reader finds the `r_debug` structure by:
-/// 1. Reading /proc/[pid]/maps to find the main executable base
+/// 1. Reading `/proc/<pid>/maps` to find the main executable base
 /// 2. Reading the ELF header and program headers from process memory
 /// 3. Finding the `PT_DYNAMIC` segment
 /// 4. Scanning the dynamic section for `DT_DEBUG`
@@ -113,21 +123,38 @@ impl<P: ProcessMemory> RDebugReader<P> {
         Ok(RemoteAddress::new(addr))
     }
 
+    fn add_address(base: u64, offset: u64) -> Result<u64> {
+        base.checked_add(offset).ok_or_else(|| {
+            Error::InvalidData(format!(
+                "Remote address overflow: 0x{base:x} + 0x{offset:x}"
+            ))
+        })
+    }
+
+    fn read_struct<T: bytemuck::Pod>(&self, addr: u64) -> Result<T> {
+        self.process.read_value(Self::remote_address(addr)?)
+    }
+
+    fn read_link_map(&self, addr: u64) -> Result<LinkMap> {
+        self.read_struct(addr)
+    }
+
     /// Create a new reader, finding `r_debug` via `DT_DEBUG`.
     ///
-    /// Returns None if `r_debug` is not available (e.g., static binary).
-    pub fn new(pid: i32, process: P) -> Option<Self> {
+    /// # Errors
+    /// Returns an error when the linker rendezvous cannot be located or read.
+    pub fn new(pid: i32, process: P) -> Result<Self> {
         let mut reader = Self {
             pid,
             process,
             rendezvous_addr: 0,
         };
 
-        if reader.find_rendezvous().is_ok() && reader.rendezvous_addr != 0 {
-            Some(reader)
-        } else {
-            None
+        reader.find_rendezvous()?;
+        if reader.rendezvous_addr == 0 {
+            return Err(Error::InvalidData("r_debug address is null".to_string()));
         }
+        Ok(reader)
     }
 
     /// Get the `r_brk` callback address from the linker rendezvous structure.
@@ -176,17 +203,13 @@ impl<P: ProcessMemory> RDebugReader<P> {
 
     /// Check if the linker is in a consistent state (safe to enumerate libraries).
     ///
-    /// Returns `true` if the linker state is `RT_CONSISTENT`, meaning it's safe
-    /// to walk the `link_map` chain. Returns `false` if a `dlopen`/`dlclose` is
-    /// in progress, or if reading the state fails.
-    #[must_use]
-    pub fn is_consistent(&self) -> bool {
+    /// Returns whether the linker state is `RT_CONSISTENT`.
+    ///
+    /// # Errors
+    /// Returns an error when the linker state cannot be read.
+    pub fn is_consistent(&self) -> Result<bool> {
         self.linker_state()
-            .map(|s| s == LinkerState::Consistent)
-            // Default to inconsistent when unreadable: prevents the module
-            // manager from repeatedly reporting phantom changes due to stale
-            // link-map pointers.
-            .unwrap_or(false)
+            .map(|state| state == LinkerState::Consistent)
     }
 
     /// Read the full `r_debug` structure.
@@ -198,12 +221,7 @@ impl<P: ProcessMemory> RDebugReader<P> {
             return Err(Error::InvalidData("r_debug address not found".to_string()));
         }
 
-        let mut buf = [0u8; std::mem::size_of::<RDebug>()];
-        let addr = Self::remote_address(self.rendezvous_addr)?;
-        self.process.read(addr, &mut buf)?;
-        // SAFETY: buf is exactly size_of::<RDebug>() bytes, fully initialized by read().
-        // read_unaligned handles any alignment requirements. RDebug is a repr(C) POD type.
-        Ok(unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<RDebug>()) })
+        self.read_struct(self.rendezvous_addr)
     }
 
     /// Get the rendezvous address (for debugging).
@@ -213,9 +231,7 @@ impl<P: ProcessMemory> RDebugReader<P> {
 
     /// Read the `l_next` pointer from a `link_map` entry at `addr`.
     pub fn read_link_map_next(&self, addr: u64) -> Result<u64> {
-        let mut buf = [0u8; std::mem::size_of::<LinkMap>()];
-        self.process.read(Self::remote_address(addr)?, &mut buf)?;
-        let link_map: LinkMap = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<LinkMap>()) };
+        let link_map = self.read_link_map(addr)?;
         #[cfg(target_pointer_width = "64")]
         {
             Ok(link_map.l_next)
@@ -229,12 +245,7 @@ impl<P: ProcessMemory> RDebugReader<P> {
     /// Walk the `link_map` chain and return the address of the tail entry
     /// (the one whose `l_next` is NULL).
     pub fn link_map_tail(&self) -> Result<u64> {
-        let r_debug = self.read_r_debug()?;
-
-        #[cfg(target_pointer_width = "64")]
-        let r_map = r_debug.r_map;
-        #[cfg(target_pointer_width = "32")]
-        let r_map = r_debug.r_map as u64;
+        let r_map = self.link_map_head()?;
 
         if r_map == 0 {
             return Err(Error::InvalidData("r_map is NULL".to_string()));
@@ -242,8 +253,12 @@ impl<P: ProcessMemory> RDebugReader<P> {
 
         let mut current = r_map;
         let max_entries = 1000;
+        let mut visited = FxHashSet::default();
 
         for _ in 0..max_entries {
+            if !visited.insert(current) {
+                return Err(Error::InvalidData("link_map cycle detected".into()));
+            }
             let next = self.read_link_map_next(current)?;
             if next == 0 {
                 return Ok(current);
@@ -251,7 +266,6 @@ impl<P: ProcessMemory> RDebugReader<P> {
             current = next;
         }
 
-        // Safety limit hit, return last seen
         Ok(current)
     }
 
@@ -262,12 +276,7 @@ impl<P: ProcessMemory> RDebugReader<P> {
     /// # Errors
     /// Returns an error if reading the `r_debug` or `link_map` structures fails.
     pub fn enumerate_libraries(&self) -> Result<Vec<(u64, String)>> {
-        let r_debug = self.read_r_debug()?;
-
-        #[cfg(target_pointer_width = "64")]
-        let r_map = r_debug.r_map;
-        #[cfg(target_pointer_width = "32")]
-        let r_map = r_debug.r_map as u64;
+        let r_map = self.link_map_head()?;
 
         if r_map == 0 {
             return Ok(Vec::new());
@@ -276,20 +285,17 @@ impl<P: ProcessMemory> RDebugReader<P> {
         let mut libraries = Vec::new();
         let mut current = r_map;
         let max_entries = 1000; // Safety limit
+        let mut visited = FxHashSet::default();
 
         for _ in 0..max_entries {
             if current == 0 {
-                break;
+                return Ok(libraries);
+            }
+            if !visited.insert(current) {
+                return Err(Error::InvalidData("link_map cycle detected".into()));
             }
 
-            // Read link_map structure
-            let mut buf = [0u8; std::mem::size_of::<LinkMap>()];
-            let link_addr = Self::remote_address(current)?;
-            self.process.read(link_addr, &mut buf)?;
-            // SAFETY: buf is exactly size_of::<LinkMap>() bytes, fully initialized by read().
-            // read_unaligned handles any alignment requirements. LinkMap is a repr(C) POD type.
-            let link_map: LinkMap =
-                unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<LinkMap>()) };
+            let link_map = self.read_link_map(current)?;
 
             #[cfg(target_pointer_width = "64")]
             let (l_addr, l_name, l_next) = (link_map.l_addr, link_map.l_name, link_map.l_next);
@@ -301,7 +307,7 @@ impl<P: ProcessMemory> RDebugReader<P> {
             );
 
             let path = if l_name != 0 {
-                self.read_c_string(l_name).unwrap_or_default()
+                self.read_c_string(l_name)?
             } else {
                 String::new()
             };
@@ -325,8 +331,10 @@ impl<P: ProcessMemory> RDebugReader<P> {
             }
 
             let mut byte = [0u8; 1];
-            self.process
-                .read(Self::remote_address(addr + offset)?, &mut byte)?;
+            self.process.read(
+                Self::remote_address(Self::add_address(addr, offset)?)?,
+                &mut byte,
+            )?;
 
             if byte[0] == 0 {
                 break;
@@ -353,32 +361,35 @@ impl<P: ProcessMemory> RDebugReader<P> {
         self.process
             .read(Self::remote_address(main_base)?, &mut ehdr_buf)?;
 
-        // Validate ELF magic
-        if &ehdr_buf[0..4] != b"\x7FELF" {
-            return Err(Error::InvalidData("Not a valid ELF file".to_string()));
+        let header = Elf::parse_header(&ehdr_buf).map_err(invalid_elf)?;
+        let ctx = Ctx::new(
+            header.container().map_err(invalid_elf)?,
+            header.endianness().map_err(invalid_elf)?,
+        );
+        #[cfg(target_pointer_width = "64")]
+        if !ctx.is_big() {
+            return Err(Error::InvalidData(
+                "Cannot read a 32-bit linker rendezvous from a 64-bit build".to_string(),
+            ));
+        }
+        #[cfg(target_pointer_width = "32")]
+        if ctx.is_big() {
+            return Err(Error::InvalidData(
+                "Cannot read a 64-bit linker rendezvous from a 32-bit build".to_string(),
+            ));
         }
 
-        // Get e_type, e_phoff, e_phentsize, e_phnum from header
-        // e_type at offset 16 (u16): ET_EXEC=2, ET_DYN=3
-        let e_type = u16::from_le_bytes(ehdr_buf[16..18].try_into().unwrap());
-        let is_pie = e_type == 3; // ET_DYN
-
-        // For ELF64: e_phoff at offset 32 (u64), e_phentsize at 54 (u16), e_phnum at 56 (u16)
-        #[cfg(target_pointer_width = "64")]
-        let (e_phoff, e_phentsize, e_phnum) = {
-            let e_phoff = u64::from_le_bytes(ehdr_buf[32..40].try_into().unwrap());
-            let e_phentsize = u16::from_le_bytes(ehdr_buf[54..56].try_into().unwrap());
-            let e_phnum = u16::from_le_bytes(ehdr_buf[56..58].try_into().unwrap());
-            (e_phoff, e_phentsize as usize, e_phnum as usize)
-        };
-
-        #[cfg(target_pointer_width = "32")]
-        let (e_phoff, e_phentsize, e_phnum) = {
-            let e_phoff = u32::from_le_bytes(ehdr_buf[28..32].try_into().unwrap()) as u64;
-            let e_phentsize = u16::from_le_bytes(ehdr_buf[42..44].try_into().unwrap());
-            let e_phnum = u16::from_le_bytes(ehdr_buf[44..46].try_into().unwrap());
-            (e_phoff, e_phentsize as usize, e_phnum as usize)
-        };
+        let e_type = header.e_type;
+        let is_pie = e_type == ET_DYN;
+        let e_phoff = header.e_phoff;
+        let e_phentsize = usize::from(header.e_phentsize);
+        let e_phnum = usize::from(header.e_phnum);
+        let phdr_size = ProgramHeader::size(ctx);
+        if e_phentsize < phdr_size {
+            return Err(Error::InvalidData(format!(
+                "ELF program header size {e_phentsize} is smaller than expected {phdr_size}"
+            )));
+        }
 
         tracing::debug!(
             target: "chronon::unwinder::native",
@@ -389,34 +400,30 @@ impl<P: ProcessMemory> RDebugReader<P> {
 
         // Step 3: Find PT_DYNAMIC segment
         let mut dynamic_addr: Option<u64> = None;
+        let mut phdr_buf = [0u8; goblin::elf64::program_header::SIZEOF_PHDR];
+        let entry_size = u64::try_from(e_phentsize)
+            .map_err(|_| Error::InvalidData("Program header size overflow".into()))?;
 
         for i in 0..e_phnum {
-            let phdr_addr = main_base + e_phoff + (i * e_phentsize) as u64;
-            let mut phdr_buf = [0u8; 56]; // ELF64 Phdr is 56 bytes
+            let index = u64::try_from(i)
+                .map_err(|_| Error::InvalidData("Program header index overflow".into()))?;
+            let entry_offset = index
+                .checked_mul(entry_size)
+                .ok_or_else(|| Error::InvalidData("Program header offset overflow".into()))?;
+            let phdr_addr =
+                Self::add_address(Self::add_address(main_base, e_phoff)?, entry_offset)?;
             self.process
-                .read(Self::remote_address(phdr_addr)?, &mut phdr_buf)?;
+                .read(Self::remote_address(phdr_addr)?, &mut phdr_buf[..phdr_size])?;
+            let phdr: ProgramHeader = phdr_buf[..phdr_size]
+                .pread_with(0, ctx)
+                .map_err(invalid_elf)?;
 
-            // p_type is at offset 0 (u32)
-            let p_type = u32::from_le_bytes(phdr_buf[0..4].try_into().unwrap());
-
-            if p_type == PT_DYNAMIC {
-                // p_vaddr is at offset 16 for ELF64, offset 8 for ELF32
-                #[cfg(target_pointer_width = "64")]
-                {
-                    let p_vaddr = u64::from_le_bytes(phdr_buf[16..24].try_into().unwrap());
-                    // For ET_EXEC, p_vaddr is already the absolute address
-                    // For ET_DYN (PIE), p_vaddr is relative to load base
-                    dynamic_addr = Some(if is_pie { main_base + p_vaddr } else { p_vaddr });
-                }
-                #[cfg(target_pointer_width = "32")]
-                {
-                    let p_vaddr = u32::from_le_bytes(phdr_buf[8..12].try_into().unwrap());
-                    dynamic_addr = Some(if is_pie {
-                        main_base + p_vaddr as u64
-                    } else {
-                        p_vaddr as u64
-                    });
-                }
+            if phdr.p_type == PT_DYNAMIC {
+                dynamic_addr = Some(if is_pie {
+                    Self::add_address(main_base, phdr.p_vaddr)?
+                } else {
+                    phdr.p_vaddr
+                });
                 break;
             }
         }
@@ -431,7 +438,7 @@ impl<P: ProcessMemory> RDebugReader<P> {
         );
 
         // Step 4: Scan dynamic section for DT_DEBUG
-        self.rendezvous_addr = self.find_dt_debug(dynamic_addr)?;
+        self.rendezvous_addr = self.find_dt_debug(dynamic_addr, ctx)?;
         tracing::debug!(
             target: "chronon::unwinder::native",
             "Found r_debug at 0x{:x}",
@@ -448,53 +455,30 @@ impl<P: ProcessMemory> RDebugReader<P> {
 
         let exe_path = format!("/proc/{}/exe", self.pid);
         let exe_target = std::fs::read_link(&exe_path)
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
+            .map_err(Error::Io)?
+            .to_string_lossy()
+            .into_owned();
+        let mappings =
+            proc_maps_entries(&maps_content).map_err(|source| Error::ProcMapsParse { source })?;
 
-        // Find the first mapping of the main executable
-        for line in maps_content.lines() {
-            // Parse: address perms offset dev inode pathname
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 6 {
-                continue;
-            }
-
-            let pathname = parts[5];
-
-            if !exe_target.is_empty() && pathname == exe_target {
-                if let Some(dash_pos) = parts[0].find('-') {
-                    if let Ok(addr) = u64::from_str_radix(&parts[0][..dash_pos], 16) {
-                        // Make sure it's a readable mapping (should be the first one)
-                        if parts[1].starts_with('r') {
-                            return Ok(addr);
-                        }
-                    }
-                }
+        if !exe_target.is_empty() {
+            if let Some(mapping) = mappings.iter().find(|mapping| {
+                mapping.permissions.is_readable()
+                    && mapping
+                        .path()
+                        .is_some_and(|path| path == std::path::Path::new(&exe_target))
+            }) {
+                return Ok(mapping.address_range.start as u64);
             }
         }
 
-        // Fallback: try to find the first readable executable file that's not a .so
-        for line in maps_content.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 6 {
-                continue;
-            }
-
-            let perms = parts[1];
-            let pathname = parts[5];
-
-            // Skip anonymous mappings and shared libraries
-            if pathname.starts_with('[') || pathname.contains(".so") {
-                continue;
-            }
-
-            if perms.starts_with('r') && pathname.starts_with('/') {
-                if let Some(dash_pos) = parts[0].find('-') {
-                    if let Ok(addr) = u64::from_str_radix(&parts[0][..dash_pos], 16) {
-                        return Ok(addr);
-                    }
-                }
-            }
+        if let Some(mapping) = mappings.iter().find(|mapping| {
+            mapping.permissions.is_readable()
+                && mapping.path().is_some_and(|path| {
+                    path.is_absolute() && !path.to_string_lossy().contains(".so")
+                })
+        }) {
+            return Ok(mapping.address_range.start as u64);
         }
 
         Err(Error::InvalidData(
@@ -503,40 +487,30 @@ impl<P: ProcessMemory> RDebugReader<P> {
     }
 
     /// Find `DT_DEBUG` in the dynamic section.
-    fn find_dt_debug(&self, dynamic_addr: u64) -> Result<u64> {
+    fn find_dt_debug(&self, dynamic_addr: u64, ctx: Ctx) -> Result<u64> {
         const MAX_DYNAMIC_ENTRIES: usize = 4096;
-
-        #[cfg(target_pointer_width = "64")]
-        const DYN_SIZE: usize = 16; // Elf64_Dyn: d_tag (i64) + d_val (u64)
-        #[cfg(target_pointer_width = "32")]
-        const DYN_SIZE: usize = 8; // Elf32_Dyn: d_tag (i32) + d_val (u32)
+        let dyn_size = Dyn::size(ctx.container);
+        let mut buf = [0u8; goblin::elf64::dynamic::SIZEOF_DYN];
+        let entry_size = u64::try_from(dyn_size)
+            .map_err(|_| Error::InvalidData("Dynamic entry size overflow".into()))?;
 
         for i in 0..MAX_DYNAMIC_ENTRIES {
-            let entry_addr = dynamic_addr + (i * DYN_SIZE) as u64;
-            let mut buf = [0u8; DYN_SIZE];
+            let index = u64::try_from(i)
+                .map_err(|_| Error::InvalidData("Dynamic entry index overflow".into()))?;
+            let offset = index
+                .checked_mul(entry_size)
+                .ok_or_else(|| Error::InvalidData("Dynamic entry offset overflow".into()))?;
+            let entry_addr = Self::add_address(dynamic_addr, offset)?;
             self.process
-                .read(Self::remote_address(entry_addr)?, &mut buf)?;
+                .read(Self::remote_address(entry_addr)?, &mut buf[..dyn_size])?;
+            let entry: Dyn = buf[..dyn_size].pread_with(0, ctx).map_err(invalid_elf)?;
 
-            #[cfg(target_pointer_width = "64")]
-            let (d_tag, d_val) = {
-                let d_tag = i64::from_le_bytes(buf[0..8].try_into().unwrap());
-                let d_val = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-                (d_tag, d_val)
-            };
-
-            #[cfg(target_pointer_width = "32")]
-            let (d_tag, d_val) = {
-                let d_tag = i32::from_le_bytes(buf[0..4].try_into().unwrap()) as i64;
-                let d_val = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as u64;
-                (d_tag, d_val)
-            };
-
-            if d_tag == DT_NULL {
+            if entry.d_tag == DT_NULL {
                 break;
             }
 
-            if d_tag == DT_DEBUG {
-                return Ok(d_val);
+            if entry.d_tag == DT_DEBUG {
+                return Ok(entry.d_val);
             }
         }
 
@@ -549,13 +523,14 @@ impl<P: ProcessMemory> RDebugReader<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chronon_process::MockProcess;
 
     #[test]
     fn test_linker_state_from_i32() {
         assert_eq!(LinkerState::from(0), LinkerState::Consistent);
         assert_eq!(LinkerState::from(1), LinkerState::Add);
         assert_eq!(LinkerState::from(2), LinkerState::Delete);
-        assert_eq!(LinkerState::from(99), LinkerState::Consistent); // Unknown
+        assert_eq!(LinkerState::from(99), LinkerState::Consistent);
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -572,5 +547,46 @@ mod tests {
         let size = std::mem::size_of::<LinkMap>();
         // link_map: 5 * u64 = 40 bytes
         assert_eq!(size, 40);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn library_name_read_failure_is_reported() {
+        let process = MockProcess::new(42);
+        process.set_value(
+            0x1000,
+            RDebug {
+                r_version: 1,
+                _pad: 0,
+                r_map: 0x2000,
+                r_brk: 0,
+                r_state: 0,
+                _pad2: 0,
+                r_ldbase: 0,
+            },
+        );
+        process.set_value(
+            0x2000,
+            LinkMap {
+                l_addr: 0x3000,
+                l_name: 0x4000,
+                l_ld: 0,
+                l_next: 0,
+                l_prev: 0,
+            },
+        );
+        let reader = RDebugReader {
+            pid: 42,
+            process,
+            rendezvous_addr: 0x1000,
+        };
+
+        assert!(matches!(
+            reader.enumerate_libraries(),
+            Err(Error::MemoryRead {
+                address: 0x4000,
+                ..
+            })
+        ));
     }
 }

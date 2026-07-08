@@ -12,18 +12,22 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use lru::LruCache;
 
-use crate::{LinuxProcess, NativeThreadId, ProcessImageIdentity, ProcessMemory, RemoteAddress};
+use crate::{
+    ErrorContext, LinuxProcess, NativeThreadId, ProcessImageIdentity, ProcessMemory, RemoteAddress,
+};
 
-use super::{CpuState, ProcessExitState};
+use super::{CpuState, ProcessExitState, ProcessLiveness};
 
 // Cap on open `/proc/<pid>/task/<tid>/stat` file handles per sampling thread.
 // Eviction drops the `File`, closing its fd, which keeps chronon under the
 // per-process FD limit when the target churns through many short-lived threads.
-const THREAD_STAT_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(128).unwrap();
+const THREAD_STAT_CACHE_CAPACITY: usize = 128;
 
 thread_local! {
     static THREAD_STAT_FILES: RefCell<LruCache<(i32, u64), File>> =
-        RefCell::new(LruCache::new(THREAD_STAT_CACHE_CAPACITY));
+        RefCell::new(LruCache::new(
+            NonZeroUsize::new(THREAD_STAT_CACHE_CAPACITY).unwrap_or(NonZeroUsize::MIN)
+        ));
 }
 
 pub(super) struct ProcessExitWatcher {
@@ -33,7 +37,7 @@ pub(super) struct ProcessExitWatcher {
 impl ProcessExitWatcher {
     pub(super) fn try_new(pid: i32) -> crate::Result<Self> {
         if pid <= 0 {
-            return Err(crate::Error::ProcessNotFound(format!("pid {pid}")));
+            return Err(crate::Error::ProcessNotFound { pid });
         }
 
         // SAFETY: pidfd_open is a raw Linux syscall taking an integer pid and flags.
@@ -41,11 +45,11 @@ impl ProcessExitWatcher {
         if raw_fd < 0 {
             let err = std::io::Error::last_os_error();
             return match err.raw_os_error() {
-                Some(libc::ESRCH) => Err(crate::Error::ProcessNotFound(format!("pid {pid}"))),
+                Some(libc::ESRCH) => Err(crate::Error::ProcessNotFound { pid }),
                 Some(libc::EPERM) => Err(crate::Error::PermissionDenied(format!("pid {pid}"))),
-                _ => Err(crate::Error::OsError(format!(
-                    "pidfd_open(pid={pid}) failed: {err}"
-                ))),
+                _ => {
+                    Err(crate::Error::Io(err).with_context(format!("pidfd_open(pid={pid}) failed")))
+                }
             };
         }
 
@@ -69,10 +73,8 @@ impl ProcessExitWatcher {
             if err.raw_os_error() == Some(libc::EINTR) {
                 return Ok(ProcessExitState::RunningOrUnknown);
             }
-            return Err(crate::Error::OsError(format!(
-                "poll(pidfd={}) failed: {err}",
-                self.pidfd.as_raw_fd()
-            )));
+            return Err(crate::Error::Io(err)
+                .with_context(format!("poll(pidfd={}) failed", self.pidfd.as_raw_fd())));
         }
 
         Self::interpret_revents(self.pidfd.as_raw_fd(), rc, fds.revents)
@@ -89,9 +91,10 @@ impl ProcessExitWatcher {
         }
 
         if rc > 0 && (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-            return Err(crate::Error::OsError(format!(
-                "poll(pidfd={pidfd}) returned error revents: {revents:#x}"
-            )));
+            return Err(crate::Error::ProcessWatcherInvalidEvents {
+                descriptor: pidfd,
+                events: revents,
+            });
         }
 
         Ok(ProcessExitState::RunningOrUnknown)
@@ -105,17 +108,23 @@ impl ProcessExitWatcher {
 /// `proc_pid_task(5)` and `proc_pid_stat(5)`:
 /// https://man7.org/linux/man-pages/man5/proc_pid_task.5.html
 /// https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html
-pub(super) fn process_exists(pid: i32) -> bool {
+pub(super) fn process_liveness(pid: i32) -> crate::Result<ProcessLiveness> {
     let mut tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
-        Err(err) => return !matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+            return Ok(ProcessLiveness::Gone);
+        }
+        Err(error) => {
+            return Err(crate::Error::from(error))
+                .context(format!("failed to inspect tasks for pid {pid}"));
+        }
     };
 
     let mut saw_leader = false;
     for entry in &mut tasks {
-        let Ok(entry) = entry else {
-            continue;
-        };
+        let entry = entry
+            .map_err(crate::Error::from)
+            .context(format!("failed to inspect a task for pid {pid}"))?;
         let file_name = entry.file_name();
         let Some(file_name) = file_name.to_str() else {
             continue;
@@ -124,28 +133,42 @@ pub(super) fn process_exists(pid: i32) -> bool {
             continue;
         };
         if tid != pid {
-            return true;
+            return Ok(ProcessLiveness::Alive);
         }
         saw_leader = true;
     }
 
     if !saw_leader {
-        return false;
+        return Ok(ProcessLiveness::Gone);
     }
 
     let stat = match std::fs::read(format!("/proc/{pid}/task/{pid}/stat")) {
         Ok(stat) => stat,
-        Err(err) => return !matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+            return Ok(ProcessLiveness::Gone);
+        }
+        Err(error) => {
+            return Err(crate::Error::from(error))
+                .context(format!("failed to inspect state for pid {pid}"));
+        }
     };
 
     let Some(close_paren) = stat.iter().rposition(|&byte| byte == b')') else {
-        return true;
+        return Err(crate::Error::InvalidData(format!(
+            "invalid /proc/{pid}/task/{pid}/stat contents"
+        )));
     };
     let Some(&state) = stat.get(close_paren + 2) else {
-        return true;
+        return Err(crate::Error::InvalidData(format!(
+            "missing state in /proc/{pid}/task/{pid}/stat"
+        )));
     };
 
-    !matches!(state, b'Z' | b'X' | b'x')
+    Ok(if matches!(state, b'Z' | b'X' | b'x') {
+        ProcessLiveness::Gone
+    } else {
+        ProcessLiveness::Alive
+    })
 }
 
 /// Build a [`ProcessImageIdentity`] by reading `/proc/<pid>/exe` and
@@ -158,18 +181,25 @@ pub(super) fn process_exists(pid: i32) -> bool {
 /// https://man7.org/linux/man-pages/man5/proc_pid_auxv.5.html
 /// https://man7.org/linux/man-pages/man3/getauxval.3.html
 /// https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html
-pub(super) fn process_image_identity(pid: i32) -> Option<ProcessImageIdentity> {
-    let mut executable_path = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .ok()?
-        .to_string_lossy()
-        .into_owned();
+pub(super) fn process_image_identity(pid: i32) -> crate::Result<Option<ProcessImageIdentity>> {
+    let executable = match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(executable) => executable,
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(crate::Error::from(error))
+                .context(format!("failed to read executable for pid {pid}"));
+        }
+    };
+    let mut executable_path = executable.to_string_lossy().into_owned();
     // `readlink` on `/proc/<pid>/exe` appends " (deleted)" when the on-disk
     // binary was unlinked; that should not look like an exec transition.
     if let Some(stripped) = executable_path.strip_suffix(" (deleted)") {
         executable_path = stripped.to_owned();
     }
     let marker = process_image_marker(pid, &executable_path);
-    Some(ProcessImageIdentity::new(executable_path, marker))
+    Ok(Some(ProcessImageIdentity::new(executable_path, marker)))
 }
 
 /// Read the scheduler state of a single thread from `/proc/<pid>/task/<tid>/stat`.
@@ -255,27 +285,12 @@ fn current_process_executable_base(pid: i32, executable_path: &str) -> Option<u6
 }
 
 fn parse_executable_base_from_maps_line(line: &str, executable_path: &str) -> Option<u64> {
-    let mut fields = line.split_whitespace();
-    let range = fields.next()?;
-    let perms = fields.next()?;
-    let _offset = fields.next()?;
-    let _dev = fields.next()?;
-    let _inode = fields.next()?;
-    // The path is everything after the inode field. We collect and rejoin
-    // remaining tokens to handle paths with spaces (rare but possible in
-    // enterprise environments) and the kernel's " (deleted)" suffix for
-    // unlinked binaries.
-    let remaining: Vec<&str> = fields.collect();
-    if remaining.is_empty() {
+    let entry = crate::proc_maps::parse_proc_maps_line(line).ok()?;
+    if !entry.permissions.is_executable() || entry.path()? != std::path::Path::new(executable_path)
+    {
         return None;
     }
-    let path = remaining.join(" ");
-    let normalized_path = path.strip_suffix(" (deleted)").unwrap_or(&path);
-    if !perms.contains('x') || normalized_path != executable_path {
-        return None;
-    }
-    let (start, _) = range.split_once('-')?;
-    u64::from_str_radix(start, 16).ok()
+    Some(entry.address_range.start as u64)
 }
 
 fn current_process_auxv_entry(pid: i32, target_type: u64) -> Option<u64> {
@@ -293,14 +308,6 @@ fn current_process_auxv_word_size(pid: i32) -> Option<usize> {
     elf_class_word_size(&ident)
 }
 
-fn parse_native_auxv_word(bytes: &[u8]) -> Option<u64> {
-    match bytes.len() {
-        4 => Some(u32::from_ne_bytes(bytes.try_into().ok()?) as u64),
-        8 => Some(u64::from_ne_bytes(bytes.try_into().ok()?)),
-        _ => None,
-    }
-}
-
 fn elf_class_word_size(ident: &[u8]) -> Option<usize> {
     if ident.len() < 5 || &ident[..4] != b"\x7fELF" {
         return None;
@@ -314,20 +321,8 @@ fn elf_class_word_size(ident: &[u8]) -> Option<usize> {
 }
 
 fn find_auxv_entry(auxv: &[u8], word_size: usize, target_type: u64) -> Option<u64> {
-    let entry_size = word_size.checked_mul(2)?;
-
-    for entry in auxv.chunks_exact(entry_size) {
-        let (a_type_bytes, a_val_bytes) = entry.split_at(word_size);
-        let a_type = parse_native_auxv_word(a_type_bytes)?;
-        let a_val = parse_native_auxv_word(a_val_bytes)?;
-        if a_type == libc::AT_NULL {
-            break;
-        }
-        if a_type == target_type {
-            return Some(a_val);
-        }
-    }
-    None
+    crate::auxv::AuxvEntries::new(auxv, word_size)?
+        .find_map(|(entry_type, value)| (entry_type == target_type).then_some(value))
 }
 
 #[cfg(test)]
@@ -410,11 +405,13 @@ mod tests {
             result.is_err(),
             "poll on invalidated pidfd should return Err"
         );
-        let err_msg = format!("{}", result.unwrap_err());
-        assert!(
-            err_msg.contains("error revents"),
-            "error should mention revents, got: {err_msg}"
-        );
+        assert!(matches!(
+            result,
+            Err(crate::Error::ProcessWatcherInvalidEvents {
+                descriptor: 99,
+                events: libc::POLLNVAL
+            })
+        ));
 
         let result = ProcessExitWatcher::interpret_revents(99, 1, libc::POLLERR);
         assert!(result.is_err(), "POLLERR revents should return Err");

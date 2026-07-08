@@ -95,15 +95,15 @@ pub fn temp_output_path() -> (NamedTempFile, String) {
     (temp_file, path)
 }
 
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
-use chronon::{HybridFrame, NativeFrame, NativeSymbol, SourceLocation};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use chronon::{HybridFrame, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation};
 
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn make_hybrid_python_frame(func: &str, file: &str, lineno: i32) -> HybridFrame {
     HybridFrame::Python(make_frame(func, file, lineno))
 }
 
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn make_hybrid_native_frame_with_symbol(
     name: &str,
     module: &str,
@@ -113,19 +113,19 @@ pub fn make_hybrid_native_frame_with_symbol(
     make_hybrid_native_frame_with_symbol_flags(name, module, line, pc, false)
 }
 
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn make_hybrid_native_frame_with_symbol_flags(
     name: &str,
     module: &str,
     line: Option<u32>,
     pc: u64,
-    should_ignore: bool,
+    is_python_runtime: bool,
 ) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc,
         sp: 0,
         symbol: Some(
-            NativeSymbol::new(
+            NativeSymbol::with_flags(
                 name,
                 SourceLocation {
                     line,
@@ -133,8 +133,10 @@ pub fn make_hybrid_native_frame_with_symbol_flags(
                 },
                 module,
                 0,
-                false,
-                should_ignore,
+                NativeSymbolFlags {
+                    is_python_runtime,
+                    ..Default::default()
+                },
             )
             .into(),
         ),
@@ -142,7 +144,7 @@ pub fn make_hybrid_native_frame_with_symbol_flags(
     })
 }
 
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct NativeFrameDetails<'a> {
     pub name: &'a str,
     pub module: &'a str,
@@ -155,13 +157,13 @@ pub struct NativeFrameDetails<'a> {
     pub pc: u64,
 }
 
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn make_hybrid_native_frame_with_details(details: NativeFrameDetails<'_>) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc: details.pc,
         sp: 0,
         symbol: Some(
-            NativeSymbol::new(
+            NativeSymbol::with_flags(
                 details.name,
                 SourceLocation {
                     file: details.file.map(Rc::from),
@@ -172,8 +174,7 @@ pub fn make_hybrid_native_frame_with_details(details: NativeFrameDetails<'_>) ->
                 },
                 details.module,
                 details.offset,
-                false,
-                false,
+                NativeSymbolFlags::default(),
             )
             .into(),
         ),
@@ -181,7 +182,7 @@ pub fn make_hybrid_native_frame_with_details(details: NativeFrameDetails<'_>) ->
     })
 }
 
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn make_hybrid_native_frame_no_symbol(pc: u64) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc,
@@ -219,5 +220,5 @@ pub fn collect_n_samples<C: Collector>(
     frame_list: &FrameList,
     status: ThreadStatus,
 ) {
-    collect_n_samples_with_pid(collector, n, 0, thread_id, frame_list, status);
+    collect_n_samples_with_pid(collector, n, 1, thread_id, frame_list, status);
 }

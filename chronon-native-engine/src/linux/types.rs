@@ -5,7 +5,7 @@ use memmap2::Mmap;
 use std::fmt;
 use std::ops::Deref;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use chronon_process::elf::LoadSegment;
@@ -111,6 +111,14 @@ pub struct ModuleInfo {
     pub section_info: Option<Arc<ElfSectionInfo>>,
 }
 
+pub(crate) struct ModuleMetadataMut<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) avma_range: &'a Range<u64>,
+    pub(crate) file_off_start: u64,
+    pub(crate) image_base: &'a mut Option<ModuleImageBase>,
+    pub(crate) section_info: &'a mut Option<Arc<ElfSectionInfo>>,
+}
+
 impl ModuleInfoRecord for ModuleInfo {
     fn avma_range(&self) -> &Range<u64> {
         &self.avma_range
@@ -122,6 +130,16 @@ impl ModuleInfoRecord for ModuleInfo {
 }
 
 impl ModuleInfo {
+    pub(crate) fn metadata_mut(&mut self) -> ModuleMetadataMut<'_> {
+        ModuleMetadataMut {
+            path: &self.path,
+            avma_range: &self.avma_range,
+            file_off_start: self.file_off_start,
+            image_base: &mut self.image_base,
+            section_info: &mut self.section_info,
+        }
+    }
+
     #[must_use]
     pub fn mapping_span(&self) -> u64 {
         self.avma_range.end.saturating_sub(self.avma_range.start)

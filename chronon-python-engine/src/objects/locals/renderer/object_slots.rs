@@ -6,7 +6,7 @@ use super::{
     },
 };
 use crate::buffer::{get_member_i32, get_member_isize, get_member_usize};
-use crate::objects::graph::ChildCursor;
+use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::{
     member_def_is_absolute_object_slot, member_def_layout, member_descriptor_layout,
 };
@@ -23,7 +23,6 @@ use std::ops::ControlFlow;
 // RenderPolicy instead.
 const MAX_ATTR_NAME_CHARS: usize = 128;
 const MAX_CLASS_DICT_SCAN: usize = 512;
-const PTR_BYTES: usize = std::mem::size_of::<usize>();
 
 #[derive(Debug, Clone)]
 pub(super) struct SlotAttr {
@@ -170,23 +169,26 @@ fn read_slot_attr_from_descriptor<P: ProcessMemory>(
 
     let descr_layout = member_descriptor_layout(offsets);
     let descr = handle.read_memory(descr_addr, descr_layout.size)?;
-    let member_addr = RemoteAddress::new(get_member_usize(&descr, descr_layout.d_member));
+    let member_addr = RemoteAddress::new(get_member_usize(&descr, descr_layout.d_member)?);
     if member_addr.is_null() {
         return Ok(None);
     }
 
     let member_layout = member_def_layout();
     let member = handle.read_memory(member_addr, member_layout.size)?;
-    let member_type = get_member_i32(&member, member_layout.typ);
-    let member_flags = get_member_i32(&member, member_layout.flags);
-    let member_offset = get_member_isize(&member, member_layout.offset);
+    let member_type = get_member_i32(&member, member_layout.typ)?;
+    let member_flags = get_member_i32(&member, member_layout.flags)?;
+    let member_offset = get_member_isize(&member, member_layout.offset)?;
 
     if !member_def_is_absolute_object_slot(member_type, member_flags, member_offset) {
         return Ok(None);
     }
 
-    let value_addr = handle.read_ptr(obj_addr + member_offset as usize)?;
-    if value_addr.is_null() || !value_addr.is_aligned(PTR_BYTES) {
+    let value_addr = handle.read_ptr(crate::types::checked_remote_add(
+        obj_addr,
+        member_offset.unsigned_abs(),
+    )?)?;
+    if value_addr.is_null() || !value_addr.is_aligned_for::<usize>() {
         return Ok(None);
     }
 
@@ -244,13 +246,17 @@ fn scan_slot_descriptors<P: ProcessMemory>(
             let Some(item) = cursor.next(handle)? else {
                 break;
             };
-            let Some(descr_addr) = item.second else {
+            let CursorItem::KeyValue {
+                key: name_addr,
+                value: descr_addr,
+            } = item
+            else {
                 continue;
             };
             if !is_data_descriptor(handle, offsets, descr_addr, &mut descriptor_cache)? {
                 continue;
             }
-            let Ok(name) = read_py_str_raw(handle, offsets, item.first, bounds.name_chars) else {
+            let Ok(name) = read_py_str_raw(handle, offsets, name_addr, bounds.name_chars) else {
                 continue;
             };
             if name_filter.is_some_and(|targets| !targets.contains(&name.as_str())) {

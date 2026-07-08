@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use chronon_formats::collectors::binary_format::StatusFlags;
 
-use crate::{ProfilingMode, ThreadSelection};
+use crate::ProfilingMode;
 
 /// Which threads to sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,14 +38,13 @@ impl From<SamplingMode> for ProfilingMode {
     }
 }
 
-impl SamplingMode {
-    #[inline]
-    pub(super) fn thread_selection(self) -> ThreadSelection {
-        match self {
-            SamplingMode::GilOnly => ThreadSelection::OnlyActive,
-            SamplingMode::All | SamplingMode::CpuOnly | SamplingMode::Exception => {
-                ThreadSelection::AllThreads
-            }
+impl From<ProfilingMode> for SamplingMode {
+    fn from(mode: ProfilingMode) -> Self {
+        match mode {
+            ProfilingMode::Cpu => Self::CpuOnly,
+            ProfilingMode::Gil => Self::GilOnly,
+            ProfilingMode::Exception => Self::Exception,
+            ProfilingMode::Wall | ProfilingMode::All => Self::All,
         }
     }
 }
@@ -57,17 +56,24 @@ pub struct ThreadStatus(u8);
 
 impl ThreadStatus {
     /// Thread holds the GIL.
-    pub const HAS_GIL: u8 = 0x01;
+    pub const HAS_GIL: u8 = StatusFlags::HAS_GIL.bits();
     /// Thread is currently executing on a CPU.
-    pub const ON_CPU: u8 = 0x02;
+    pub const ON_CPU: u8 = StatusFlags::ON_CPU.bits();
     /// Thread state could not be determined.
-    pub const UNKNOWN: u8 = 0x04;
+    pub const UNKNOWN: u8 = StatusFlags::UNKNOWN.bits();
     /// Thread is waiting to acquire the GIL.
-    pub const GIL_REQUESTED: u8 = 0x08;
+    pub const GIL_REQUESTED: u8 = StatusFlags::GIL_REQUESTED.bits();
     /// Thread has an active exception.
-    pub const HAS_EXCEPTION: u8 = 0x10;
+    pub const HAS_EXCEPTION: u8 = StatusFlags::HAS_EXCEPTION.bits();
     /// Interpreter is in garbage collection.
-    pub const IN_GC: u8 = 0x20;
+    pub const IN_GC: u8 = StatusFlags::IN_GC.bits();
+
+    const ALL_BITS: u8 = Self::HAS_GIL
+        | Self::ON_CPU
+        | Self::UNKNOWN
+        | Self::GIL_REQUESTED
+        | Self::HAS_EXCEPTION
+        | Self::IN_GC;
 
     /// Create from raw flags.
     #[inline]
@@ -125,6 +131,8 @@ impl ThreadStatus {
         self.0
     }
 }
+
+const _: () = assert!(ThreadStatus::ALL_BITS == StatusFlags::all().bits());
 
 impl From<crate::python::stack::threads::ThreadStatus> for ThreadStatus {
     #[inline]

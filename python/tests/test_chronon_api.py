@@ -1,8 +1,12 @@
 """Tests for the chronon profiler extension."""
 
+import ast
+import importlib.util
 import os
 import sys
+from importlib import import_module, reload
 from importlib.metadata import version as pkg_version
+from pathlib import Path
 
 import pytest
 
@@ -54,10 +58,53 @@ class TestImports:
 
     def test_public_types_namespace(self) -> None:
         """Test that public types live under chronon.types."""
+        assert import_module("chronon.types") is chronon.types
+        assert sys.modules["chronon.types"] is chronon.types
+        assert importlib.util.find_spec("chronon.types") is not None
+        assert reload(chronon.types) is chronon.types
+        assert chronon.types.__name__ == "chronon.types"
         assert chronon.types.Profiler is Profiler
         assert chronon.types.SamplingMode is SamplingMode
         assert chronon.types.Profiler.__module__ == "chronon.types"
         assert chronon.types.Profile.__module__ == "chronon.types"
+
+        namespace: dict[str, object] = {
+            "__package__": "sentinel.package",
+            "__doc__": "sentinel doc",
+        }
+        exec("from chronon.types import *", namespace)
+        assert namespace["__package__"] == "sentinel.package"
+        assert namespace["__doc__"] == "sentinel doc"
+
+    def test_runtime_types_match_stub_classes(self) -> None:
+        """Keep the native runtime namespace and type stub in sync."""
+        stub = ast.parse(
+            (Path(__file__).parents[1] / "chronon" / "types.pyi").read_text()
+        )
+        stub_names = {
+            node.name
+            for node in stub.body
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+        }
+        stub_names.update(
+            target.id
+            for node in stub.body
+            if isinstance(node, ast.Assign)
+            for target in node.targets
+            if isinstance(target, ast.Name) and not target.id.startswith("_")
+        )
+        stub_names.update(
+            node.target.id
+            for node in stub.body
+            if isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and not node.target.id.startswith("_")
+        )
+        runtime_names = {
+            name for name in vars(chronon.types) if not name.startswith("_")
+        }
+
+        assert runtime_names == stub_names
 
 
 class TestSamplingMode:

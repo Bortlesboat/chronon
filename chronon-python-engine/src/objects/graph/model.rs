@@ -65,27 +65,32 @@ pub struct NodeSummary {
     pub is_expandable: bool,
 }
 
-/// A single edge in the planned graph — either a one-child edge (list/tuple/set
-/// element), a two-child edge (dict key-value pair), or a labeled one-child
-/// edge (object attribute).
+/// An object-graph edge before or after remote addresses are resolved to node ids.
 #[derive(Debug, Clone)]
-pub struct PlannedEdge {
-    pub label: Option<Bounded<String>>,
-    pub first: NodeId,
-    pub second: Option<NodeId>,
+pub enum GraphEdge<T> {
+    Value(T),
+    KeyValue { key: T, value: T },
+    Attribute { label: Bounded<String>, value: T },
 }
 
-impl PlannedEdge {
+impl<T> GraphEdge<T> {
     #[must_use]
-    pub fn new(label: Option<Bounded<String>>, first: NodeId, second: Option<NodeId>) -> Self {
-        debug_assert!(label.is_none() || second.is_none());
-        Self {
-            label,
-            first,
-            second,
-        }
+    pub fn single(value: T) -> Self {
+        Self::Value(value)
+    }
+
+    #[must_use]
+    pub fn pair(key: T, value: T) -> Self {
+        Self::KeyValue { key, value }
+    }
+
+    #[must_use]
+    pub fn labeled(label: Bounded<String>, value: T) -> Self {
+        Self::Attribute { label, value }
     }
 }
+
+pub type PlannedEdge = GraphEdge<NodeId>;
 
 /// A node in the planned graph with its pre-computed edges and truncation state.
 #[derive(Debug, Clone)]

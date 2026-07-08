@@ -19,7 +19,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 const DUNDER_MARKER: &str = "__";
-const PTR_BYTES: usize = std::mem::size_of::<usize>();
 const DICT_VALUES_U8_FIELD_WIDTH: usize = std::mem::size_of::<u8>();
 // CPython 3.13 moved split instance values out of the managed-dict slot and
 // introduced `Py_TPFLAGS_INLINE_VALUES` / `_PyObject_InlineValues()`.
@@ -272,13 +271,17 @@ impl<P: ProcessMemory> ChildCursor<P> for ObjectAttrCursor {
                 self.dict = None;
                 break;
             };
-            let Some(value_addr) = item.second else {
+            let CursorItem::KeyValue {
+                key: name_addr,
+                value: value_addr,
+            } = item
+            else {
                 continue;
             };
             if !self.take_attr_scan_budget() {
                 return Ok(None);
             }
-            let Ok(name) = read_py_str_raw(handle, &self.offsets, item.first, self.name_chars)
+            let Ok(name) = read_py_str_raw(handle, &self.offsets, name_addr, self.name_chars)
             else {
                 self.incomplete = true;
                 continue;
@@ -372,7 +375,9 @@ fn locate_attribute_source<P: ProcessMemory>(
     // Chronon currently renders here; skip the legacy variable-size form rather
     // than guessing the tail size from partially validated remote type data.
     if type_info.dictoffset > 0 {
-        let dict_addr = handle.read_ptr(obj_addr + type_info.dictoffset as usize)?;
+        let dict_slot =
+            crate::types::checked_remote_add(obj_addr, type_info.dictoffset.unsigned_abs())?;
+        let dict_addr = handle.read_ptr(dict_slot)?;
         if !dict_addr.is_null() {
             return Ok(Some(AttributeSource::Dict(dict_addr)));
         }
@@ -394,7 +399,8 @@ fn read_managed_dict_slot<P: ProcessMemory>(
     if obj_addr.as_usize() < offset {
         return Ok(ManagedDictSlot::Empty);
     }
-    let slot_addr = handle.read_ptr(obj_addr - offset)?;
+    let slot_address = crate::types::checked_remote_sub(obj_addr, offset)?;
+    let slot_addr = handle.read_ptr(slot_address)?;
     if slot_addr.is_null() {
         return Ok(ManagedDictSlot::Empty);
     }
@@ -406,11 +412,11 @@ fn read_managed_dict_slot<P: ProcessMemory>(
         && slot_addr.as_usize() & PY_DICT_OR_VALUES_VALUES_TAG != 0
     {
         return Ok(ManagedDictSlot::SplitValues(
-            slot_addr + PY_DICT_OR_VALUES_VALUES_TAG,
+            crate::types::checked_remote_add(slot_addr, PY_DICT_OR_VALUES_VALUES_TAG)?,
         ));
     }
 
-    if !slot_addr.is_aligned(PTR_BYTES) {
+    if !slot_addr.is_aligned_for::<usize>() {
         return Ok(ManagedDictSlot::Empty);
     }
     Ok(ManagedDictSlot::Dict(slot_addr))
@@ -440,10 +446,8 @@ fn split_attribute_source_from_values<P: ProcessMemory>(
     if type_info.flags & PY_TPFLAGS_HEAPTYPE == 0 {
         return Ok(None);
     }
-    let Some(offset) = heap_type_cached_keys_offset(offsets) else {
-        return Ok(None);
-    };
-    let keys_addr = handle.read_ptr(type_info.addr + offset)?;
+    let offset = heap_type_cached_keys_offset(offsets);
+    let keys_addr = handle.read_ptr(crate::types::checked_remote_add(type_info.addr, offset)?)?;
     Ok((!keys_addr.is_null()).then_some(AttributeSource::Split {
         keys_addr,
         values_addr,
@@ -459,7 +463,10 @@ fn inline_values_valid<P: ProcessMemory>(
         return Ok(false);
     };
     let buf = handle.read_memory(values_addr, valid_offset + DICT_VALUES_U8_FIELD_WIDTH)?;
-    Ok(buf.get(valid_offset).copied().unwrap_or(0) != 0)
+    let valid = buf.get(valid_offset).copied().ok_or_else(|| {
+        chronon_process::Error::InvalidData("dict values validity byte is missing".to_string())
+    })?;
+    Ok(valid != 0)
 }
 
 fn read_split_values_used_hint<P: ProcessMemory>(
@@ -472,7 +479,12 @@ fn read_split_values_used_hint<P: ProcessMemory>(
         return read_dict_keys_nentries_hint(handle, offsets, keys_addr);
     };
     let buf = handle.read_memory(values_addr, size_offset + DICT_VALUES_U8_FIELD_WIDTH)?;
-    Ok(buf.get(size_offset).copied().unwrap_or(0) as usize)
+    buf.get(size_offset)
+        .copied()
+        .map(usize::from)
+        .ok_or_else(|| {
+            chronon_process::Error::InvalidData("dict values size byte is missing".to_string())
+        })
 }
 
 pub(super) fn is_dunder_name(name: &str) -> bool {
@@ -487,7 +499,7 @@ mod tests {
 
     fn test_cursor(render_mode: LocalRenderMode, max_visible_attrs: usize) -> ObjectAttrCursor {
         ObjectAttrCursor {
-            offsets: PyDebugOffsets::default(),
+            offsets: crate::offsets::test_offsets(),
             dict: None,
             slots: Vec::new(),
             slot_idx: 0,
@@ -518,7 +530,8 @@ mod tests {
 
     fn emitted_label(item: AttrItem) -> Option<String> {
         match item {
-            AttrItem::Emit(item) => item.label.map(|l| l.value),
+            AttrItem::Emit(CursorItem::Attribute { label, .. }) => Some(label.value),
+            AttrItem::Emit(_) => None,
             AttrItem::Skip | AttrItem::Stop => None,
         }
     }

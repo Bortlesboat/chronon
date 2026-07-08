@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+use nix::unistd::Pid;
+
 /// Maximum number of child profilers to track simultaneously.
 pub const MAX_CHILD_PROFILERS: usize = 100;
 
@@ -12,28 +14,35 @@ pub const MAX_CHILD_PROFILERS: usize = 100;
 /// `CONFIG_PROC_CHILDREN`). Falls back to scanning `/proc` for entries whose
 /// ppid (field 4 of `/proc/{child}/stat`) matches `pid`.
 #[cfg(target_os = "linux")]
-pub fn discover_children(pid: i32) -> Vec<i32> {
+pub fn discover_children(pid: Pid) -> crate::Result<Vec<Pid>> {
+    let pid = pid.as_raw();
     let task_dir = proc_pid_path(pid).join("task");
-    let Ok(entries) = std::fs::read_dir(task_dir) else {
-        return Vec::new();
-    };
+    let entries = std::fs::read_dir(task_dir)?;
 
-    if let Some(children) = discover_children_via_proc_children(entries) {
-        return children;
+    if let Some(children) = discover_children_via_proc_children(entries)? {
+        return Ok(children.into_iter().map(Pid::from_raw).collect());
     }
 
     // No CONFIG_PROC_CHILDREN? Fine. We'll do it the hard way (and complain silently).
-    discover_children_via_stat(pid)
+    Ok(discover_children_via_stat(pid)?
+        .into_iter()
+        .map(Pid::from_raw)
+        .collect())
 }
 
 #[cfg(target_os = "linux")]
-fn discover_children_via_proc_children(entries: std::fs::ReadDir) -> Option<Vec<i32>> {
+fn discover_children_via_proc_children(
+    entries: std::fs::ReadDir,
+) -> crate::Result<Option<Vec<i32>>> {
     let mut any_children_file_read = false;
     let mut children = Vec::new();
 
-    for entry in entries.flatten() {
-        let Ok(content) = std::fs::read_to_string(entry.path().join("children")) else {
-            continue;
+    for entry in entries {
+        let entry = entry?;
+        let content = match std::fs::read_to_string(entry.path().join("children")) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
         };
         any_children_file_read = true;
         for token in content.split_whitespace() {
@@ -47,17 +56,15 @@ fn discover_children_via_proc_children(entries: std::fs::ReadDir) -> Option<Vec<
     children.sort_unstable();
     children.dedup();
 
-    any_children_file_read.then_some(children)
+    Ok(any_children_file_read.then_some(children))
 }
 
 /// Scan `/proc` to find processes whose parent PID (field 4 in
 /// `/proc/{child}/stat`) equals `pid`.
 #[cfg(target_os = "linux")]
-fn discover_children_via_stat(pid: i32) -> Vec<i32> {
+fn discover_children_via_stat(pid: i32) -> crate::Result<Vec<i32>> {
     let mut children = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return children;
-    };
+    let entries = std::fs::read_dir("/proc")?;
 
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -74,7 +81,7 @@ fn discover_children_via_stat(pid: i32) -> Vec<i32> {
         }
     }
 
-    children
+    Ok(children)
 }
 
 #[cfg(target_os = "linux")]
@@ -101,8 +108,11 @@ fn pid_exists(pid: i32) -> bool {
 
 /// Discover direct child PIDs of the given process.
 #[cfg(target_os = "macos")]
-pub fn discover_children(pid: i32) -> Vec<i32> {
-    list_child_pids(pid)
+pub fn discover_children(pid: Pid) -> crate::Result<Vec<Pid>> {
+    Ok(list_child_pids(pid.as_raw())?
+        .into_iter()
+        .map(Pid::from_raw)
+        .collect())
 }
 
 /// Discover all transitive descendants of `root` (BFS through the process tree).
@@ -111,14 +121,22 @@ pub fn discover_children(pid: i32) -> Vec<i32> {
 /// `/proc/*/stat` walk rather than calling [`discover_children`] per node
 /// (which would silently re-walk `/proc` per descendant).
 #[cfg(target_os = "linux")]
-pub fn discover_all_descendants(root: i32) -> Vec<i32> {
-    descendants_via_proc_children(root).unwrap_or_else(|| descendants_via_stat(root))
+pub fn discover_all_descendants(root: Pid) -> crate::Result<Vec<Pid>> {
+    let root = root.as_raw();
+    let descendants = match descendants_via_proc_children(root)? {
+        Some(descendants) => descendants,
+        None => descendants_via_stat(root)?,
+    };
+    Ok(descendants.into_iter().map(Pid::from_raw).collect())
 }
 
 #[cfg(target_os = "linux")]
-fn descendants_via_proc_children(root: i32) -> Option<Vec<i32>> {
+fn descendants_via_proc_children(root: i32) -> crate::Result<Option<Vec<i32>>> {
     let mut visited: std::collections::HashSet<i32> = std::collections::HashSet::from([root]);
-    let mut stack = read_children_fast(root)?;
+    let entries = std::fs::read_dir(proc_pid_path(root).join("task"))?;
+    let Some(mut stack) = discover_children_via_proc_children(entries)? else {
+        return Ok(None);
+    };
     let mut out = Vec::new();
     while let Some(pid) = stack.pop() {
         if !visited.insert(pid) {
@@ -127,24 +145,28 @@ fn descendants_via_proc_children(root: i32) -> Option<Vec<i32>> {
         out.push(pid);
         // Once the fast path worked for root it works kernel-wide; per-pid
         // failures here are races (pid exited), silently skipped.
-        stack.extend(read_children_fast(pid).unwrap_or_default());
+        if let Some(children) = read_children_fast(pid)? {
+            stack.extend(children);
+        }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 #[cfg(target_os = "linux")]
-fn read_children_fast(pid: i32) -> Option<Vec<i32>> {
-    let entries = std::fs::read_dir(proc_pid_path(pid).join("task")).ok()?;
+fn read_children_fast(pid: i32) -> crate::Result<Option<Vec<i32>>> {
+    let entries = match std::fs::read_dir(proc_pid_path(pid).join("task")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     discover_children_via_proc_children(entries)
 }
 
 #[cfg(target_os = "linux")]
-fn descendants_via_stat(root: i32) -> Vec<i32> {
+fn descendants_via_stat(root: i32) -> crate::Result<Vec<i32>> {
     let mut children_of: std::collections::HashMap<i32, Vec<i32>> =
         std::collections::HashMap::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
+    let entries = std::fs::read_dir("/proc")?;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(pid) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else {
@@ -168,28 +190,28 @@ fn descendants_via_stat(root: i32) -> Vec<i32> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Discover all transitive descendants of `root` (BFS through the process tree).
 #[cfg(target_os = "macos")]
-pub fn discover_all_descendants(root: i32) -> Vec<i32> {
+pub fn discover_all_descendants(root: Pid) -> crate::Result<Vec<Pid>> {
     let mut out = Vec::new();
-    let mut stack = vec![root];
+    let mut stack = vec![root.as_raw()];
     let mut visited = std::collections::HashSet::new();
     while let Some(pid) = stack.pop() {
-        for child in discover_children(pid) {
+        for child in list_child_pids(pid)? {
             if visited.insert(child) {
                 out.push(child);
                 stack.push(child);
             }
         }
     }
-    out
+    Ok(out.into_iter().map(Pid::from_raw).collect())
 }
 
 #[cfg(target_os = "macos")]
-fn list_child_pids(ppid: i32) -> Vec<i32> {
+fn list_child_pids(ppid: i32) -> crate::Result<Vec<i32>> {
     extern "C" {
         fn proc_listchildpids(
             ppid: libc::c_int,
@@ -198,9 +220,16 @@ fn list_child_pids(ppid: i32) -> Vec<i32> {
         ) -> libc::c_int;
     }
 
+    if !pid_exists(ppid) {
+        return Err(crate::Error::ProcessNotFound { pid: ppid });
+    }
+
     let count = unsafe { proc_listchildpids(ppid, std::ptr::null_mut(), 0) };
-    if count <= 0 {
-        return Vec::new();
+    if count < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if count == 0 {
+        return Ok(Vec::new());
     }
 
     // Nobody at Apple knows whether this returns bytes or entries. The
@@ -209,23 +238,33 @@ fn list_child_pids(ppid: i32) -> Vec<i32> {
     let raw_count = count as usize;
     let bytes_per_pid = std::mem::size_of::<libc::c_int>();
     let mut buffer = vec![0i32; raw_count.max(1)];
-    let buf_size = buffer.len() * bytes_per_pid;
-    let n = unsafe { proc_listchildpids(ppid, buffer.as_mut_ptr(), buf_size as libc::c_int) };
+    let buf_size = buffer
+        .len()
+        .checked_mul(bytes_per_pid)
+        .and_then(|size| libc::c_int::try_from(size).ok())
+        .ok_or(crate::Error::ChildProcessBufferOverflow { count })?;
+    let n = unsafe { proc_listchildpids(ppid, buffer.as_mut_ptr(), buf_size) };
 
-    if n <= 0 {
-        return Vec::new();
+    if n < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if n == 0 {
+        return Ok(Vec::new());
     }
 
     buffer.truncate(buffer.len().min(n as usize));
     buffer.retain(|pid| *pid > 0);
     buffer.sort_unstable();
     buffer.dedup();
-    buffer
+    Ok(buffer)
 }
 
 #[cfg(target_os = "macos")]
 #[inline]
 fn pid_exists(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
     let rc = unsafe { libc::kill(pid, 0) };
     if rc == 0 {
         return true;
@@ -237,7 +276,7 @@ fn pid_exists(pid: i32) -> bool {
 
 /// Generate an output path for a subprocess by inserting the PID before the
 /// first extension (e.g. `"profile.svg"` + 1234 → `"profile.1234.svg"`).
-pub fn subprocess_output_path(base_output: &str, pid: i32) -> String {
+pub fn subprocess_output_path(base_output: &str, pid: Pid) -> String {
     let path = Path::new(base_output);
     let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
         return format!("{base_output}.{pid}");
@@ -262,18 +301,24 @@ pub fn subprocess_output_path(base_output: &str, pid: i32) -> String {
 /// Seen PIDs use `Vec` (linear scan): bounded by [`MAX_CHILD_PROFILERS`]
 /// (100), where hashing overhead exceeds the scan cost.
 pub struct ChildProcessMonitor {
-    root_pid: i32,
-    seen_pids: Vec<i32>,
+    root_pid: Pid,
+    seen_pids: Vec<Pid>,
     poll_interval: Duration,
 }
 
 impl ChildProcessMonitor {
-    pub fn new(root_pid: i32, poll_interval: Duration) -> Self {
-        Self {
+    pub fn new(root_pid: Pid, poll_interval: Duration) -> std::io::Result<Self> {
+        if poll_interval.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "poll interval must be greater than zero",
+            ));
+        }
+        Ok(Self {
             root_pid,
             seen_pids: Vec::new(),
             poll_interval,
-        }
+        })
     }
 
     #[inline]
@@ -282,7 +327,7 @@ impl ChildProcessMonitor {
     }
 
     #[inline]
-    pub fn seen_pids(&self) -> &[i32] {
+    pub fn seen_pids(&self) -> &[Pid] {
         &self.seen_pids
     }
 
@@ -297,18 +342,18 @@ impl ChildProcessMonitor {
     }
 
     fn prune_seen_pids(&mut self) {
-        self.seen_pids.retain(|pid| pid_exists(*pid));
+        self.seen_pids.retain(|pid| pid_exists(pid.as_raw()));
     }
 
     /// Returns only *newly discovered* PIDs since the last call.
-    pub fn poll(&mut self) -> Vec<i32> {
+    pub fn poll(&mut self) -> crate::Result<Vec<Pid>> {
         self.prune_seen_pids();
         if self.at_capacity() {
             // Party's full. No more guests.
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
-        let children = discover_children(self.root_pid);
+        let children = discover_children(self.root_pid)?;
         let mut new_pids = Vec::new();
 
         for pid in children {
@@ -323,7 +368,7 @@ impl ChildProcessMonitor {
             }
         }
 
-        new_pids
+        Ok(new_pids)
     }
 }
 
@@ -349,56 +394,65 @@ mod tests {
 
         // WHEN/THEN
         for (input, pid, expected) in cases {
-            assert_eq!(subprocess_output_path(input, pid), expected);
+            assert_eq!(subprocess_output_path(input, Pid::from_raw(pid)), expected);
         }
     }
 
     #[test]
-    fn monitor_poll_returns_empty_for_nonexistent_pid() {
+    fn monitor_poll_reports_nonexistent_pid() -> crate::Result<()> {
         // GIVEN
-        let mut monitor = ChildProcessMonitor::new(999_999_999, Duration::from_millis(100));
+        let mut monitor =
+            ChildProcessMonitor::new(Pid::from_raw(999_999_999), Duration::from_millis(100))?;
 
         // WHEN
-        assert!(monitor.poll().is_empty());
+        assert!(monitor.poll().is_err());
 
         // THEN
         assert_eq!(monitor.seen_count(), 0);
+        Ok(())
     }
 
     #[test]
-    fn monitor_poll_stops_when_at_capacity() {
+    fn monitor_poll_stops_when_at_capacity() -> crate::Result<()> {
         // GIVEN
-        let mut monitor = ChildProcessMonitor::new(999_999_999, Duration::from_millis(100));
-        let self_pid = std::process::id() as i32;
+        let mut monitor =
+            ChildProcessMonitor::new(Pid::from_raw(999_999_999), Duration::from_millis(100))?;
+        let self_pid = Pid::from_raw(std::process::id() as i32);
         for _ in 0..MAX_CHILD_PROFILERS {
             monitor.seen_pids.push(self_pid);
         }
 
         // WHEN/THEN
         assert!(monitor.at_capacity());
-        assert!(monitor.poll().is_empty());
+        assert!(monitor.poll()?.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn monitor_poll_deduplicates_across_calls() {
+    fn monitor_poll_deduplicates_across_calls() -> crate::Result<()> {
         // GIVEN
-        let mut monitor =
-            ChildProcessMonitor::new(std::process::id() as i32, Duration::from_millis(100));
+        let mut monitor = ChildProcessMonitor::new(
+            Pid::from_raw(std::process::id() as i32),
+            Duration::from_millis(100),
+        )?;
+
+        assert!(ChildProcessMonitor::new(Pid::from_raw(1), Duration::ZERO).is_err());
 
         // WHEN
-        let first = monitor.poll();
+        let first = monitor.poll()?;
         let count_after_first = monitor.seen_count();
-        let second = monitor.poll();
+        let second = monitor.poll()?;
 
         // THEN
         for pid in &second {
             assert!(!first.contains(pid), "PID {pid} reported twice");
         }
         assert!(monitor.seen_count() >= count_after_first);
+        Ok(())
     }
 
     #[test]
-    fn discover_children_returns_empty_for_nonexistent_pid() {
-        assert!(discover_children(999_999_999).is_empty());
+    fn discover_children_reports_nonexistent_pid() {
+        assert!(discover_children(Pid::from_raw(999_999_999)).is_err());
     }
 }

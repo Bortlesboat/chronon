@@ -48,6 +48,37 @@ fn classify_pid_access(pid: i32) -> PidAccess {
         return PidAccess::NotFound;
     }
 
+    // Darwin can leave an unreaped child visible to `kill(pid, 0)` while
+    // `proc_pidinfo` already reports ESRCH. Prefer the process-information
+    // result so a failed `task_for_pid` is classified at its source instead
+    // of surfacing a spurious permission error for a stale child snapshot.
+    // SAFETY: `proc_bsdinfo` is plain C data, all-zero is a valid initial byte
+    // pattern, and `proc_pidinfo` writes at most `info_size` bytes to `info`.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let info_size = std::mem::size_of::<libc::proc_bsdinfo>();
+    let result = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::from_mut(&mut info).cast::<libc::c_void>(),
+            info_size as i32,
+        )
+    };
+    if result as usize == info_size {
+        return if info.pbi_status == libc::SZOMB {
+            PidAccess::NotFound
+        } else {
+            PidAccess::Exists
+        };
+    }
+    if result <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return PidAccess::NotFound;
+    }
+
+    // Permission and unexpected libproc failures do not prove absence. Fall
+    // back to a signal-free existence probe so restricted live targets retain
+    // the correct PermissionDenied diagnostic.
     // SAFETY: `kill(pid, 0)` probes process existence/permission and does not
     // actually send a signal.
     let rc = unsafe { libc::kill(pid, 0) };
@@ -61,6 +92,12 @@ fn classify_pid_access(pid: i32) -> PidAccess {
         Some(libc::EPERM) => PidAccess::Exists,
         _ => PidAccess::Exists,
     }
+}
+
+/// Return whether a process currently exists and has not become a zombie.
+#[must_use]
+pub(crate) fn process_is_alive(pid: i32) -> bool {
+    classify_pid_access(pid) == PidAccess::Exists
 }
 
 /// Call `proc_pidpath` into `buf`, returning the number of bytes written
@@ -97,34 +134,28 @@ fn mach_vm_error(operation: &str, kr: i32) -> std::io::Error {
     )
 }
 
-/// Check whether a process is still alive.
-///
-/// Uses `proc_pidpath` rather than `kill(pid, 0)` because the latter returns
-/// success for zombie processes (children that exited but haven't been reaped),
-/// which would cause callers like the profiling loop to spin indefinitely on a
-/// dead process.
-///
-/// Unlike [`executable_path`], this avoids allocating a `PathBuf` — it only
-/// checks whether `proc_pidpath` succeeds, making it suitable for hot loops.
-#[must_use]
-pub fn process_exists(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    raw_proc_pidpath(pid, &mut buf) > 0
-}
-
 /// Resolve the executable path for a process ID via `proc_pidpath`.
-#[must_use]
-pub fn executable_path(pid: i32) -> Option<PathBuf> {
+pub fn executable_path(pid: i32) -> Result<Option<PathBuf>> {
+    if pid <= 0 {
+        return Ok(None);
+    }
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     if raw_proc_pidpath(pid, &mut buf) <= 0 {
-        return None;
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(None)
+        } else {
+            Err(Error::Io(error)
+                .with_context(format!("failed to read executable path for pid {pid}")))
+        };
     }
 
-    let cstr = CStr::from_bytes_until_nul(&buf).ok()?;
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(cstr.to_bytes())))
+    let cstr = CStr::from_bytes_until_nul(&buf).map_err(|error| {
+        Error::InvalidData(format!("invalid executable path for pid {pid}: {error}"))
+    })?;
+    Ok(Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+        cstr.to_bytes(),
+    ))))
 }
 
 fn procargs_argv_start(bytes: &[u8]) -> Option<(usize, usize)> {
@@ -271,14 +302,14 @@ impl OwnedMachPort {
 /// - [`Error::PermissionDenied`] if the process exists but `task_for_pid` fails
 pub fn get_task_for_pid(pid: i32) -> Result<OwnedMachPort> {
     if classify_pid_access(pid) == PidAccess::NotFound {
-        return Err(Error::ProcessNotFound(format!("pid {pid}")));
+        return Err(Error::ProcessNotFound { pid });
     }
 
     let mut task: task_t = MACH_PORT_NULL;
     let result = unsafe { task_for_pid(mach_task_self(), pid as c_int, &raw mut task) };
     if result != KERN_SUCCESS || task == MACH_PORT_NULL {
         return Err(match classify_pid_access(pid) {
-            PidAccess::NotFound => Error::ProcessNotFound(format!("pid {pid}")),
+            PidAccess::NotFound => Error::ProcessNotFound { pid },
             PidAccess::Exists => Error::PermissionDenied(format!("pid {pid}")),
         });
     }
@@ -503,8 +534,8 @@ impl ProcessMemory for MacOSProcess {
         self.write_direct(addr.as_usize(), data)
     }
 
-    fn pid(&self) -> i32 {
-        self.pid
+    fn pid(&self) -> nix::unistd::Pid {
+        nix::unistd::Pid::from_raw(self.pid)
     }
 
     fn task(&self) -> mach2::mach_types::task_t {
@@ -541,10 +572,54 @@ mod tests {
         // Test with clearly invalid PID
         let result = MacOSProcess::new(-1);
         assert!(
-            matches!(result, Err(Error::ProcessNotFound(_))),
+            matches!(result, Err(Error::ProcessNotFound { .. })),
             "invalid pid should map to ProcessNotFound, got: {:?}",
             result
         );
+    }
+
+    #[test]
+    fn test_task_port_for_unreaped_child_reports_process_not_found() {
+        let executable = std::env::current_exe().expect("current test executable");
+        let mut child = std::process::Command::new(executable)
+            .arg("--help")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn short-lived test child");
+        let pid = child.id() as i32;
+
+        // Observe the child's exit without reaping it. Darwin reports this
+        // state as ESRCH through libproc even though kill(pid, 0) still says
+        // that the PID exists.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let wait_result = loop {
+            // SAFETY: `info` is a valid writable siginfo_t, `pid` names our
+            // child, and WNOWAIT deliberately leaves the exit status pending.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &raw mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break result;
+            }
+        };
+        let task_result = (wait_result == 0).then(|| get_task_for_pid(pid));
+        let reap_result = child.wait();
+
+        assert_eq!(wait_result, 0, "waitid(WNOWAIT) failed");
+        assert!(reap_result.is_ok(), "failed to reap test child");
+        match task_result.expect("task result after successful waitid") {
+            Err(Error::ProcessNotFound { pid: error_pid }) => assert_eq!(error_pid, pid),
+            Err(error) => panic!("unreaped child should be gone, got {error:?}"),
+            Ok(_) => panic!("unreaped child unexpectedly yielded a task port"),
+        }
     }
 
     #[test]

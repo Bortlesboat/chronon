@@ -14,6 +14,7 @@ use colored::Colorize;
 use chronon_formats::collectors::Collector;
 
 use crate::cli::commands::replay::{try_merge_bundle_dir, MergeReplayOptions};
+use crate::cli::duration::NANOS_PER_SECOND;
 use crate::cli::output::{
     internal_subprocess_profiler_active, mark_progress_line_active, progress_ui_enabled,
     snapshot_write_error_diagnostic, symbols, warn_with, write_status_line, CliDiagnostic,
@@ -264,7 +265,7 @@ fn handle_control_command(
     child_control_dir: Option<&std::path::Path>,
     collection_enabled: &mut bool,
     snapshot_seq: &mut u32,
-) -> bool {
+) -> std::io::Result<bool> {
     match cmd {
         ControlCommand::Snapshot => {
             if !collector.supports_snapshot() {
@@ -279,11 +280,18 @@ fn handle_control_command(
                     cmd,
                     "local snapshots are unavailable for Pyroscope streaming",
                 );
-                return false;
+                return Ok(false);
             }
             match snapshot {
                 SnapshotSink::Direct { output_base } => {
-                    *snapshot_seq += 1;
+                    let Some(next_snapshot_seq) = snapshot_seq.checked_add(1) else {
+                        warn_with(CliDiagnostic::warning(
+                            "Chronon exhausted the live snapshot sequence.",
+                        ));
+                        ctl.respond_err(cmd, "snapshot sequence exhausted");
+                        return Ok(false);
+                    };
+                    *snapshot_seq = next_snapshot_seq;
                     let snap_path = control::snapshot_filename(output_base, *snapshot_seq);
                     write_status_line(format_args!(
                         "{} Snapshot #{} → {}",
@@ -324,7 +332,7 @@ fn handle_control_command(
                     );
                 }
             }
-            false
+            Ok(false)
         }
         ControlCommand::Enable => {
             if !*collection_enabled {
@@ -335,7 +343,7 @@ fn handle_control_command(
                 ));
             }
             ctl.respond_ok(cmd, None);
-            false
+            Ok(false)
         }
         ControlCommand::Disable => {
             if *collection_enabled {
@@ -346,7 +354,7 @@ fn handle_control_command(
                 ));
             }
             ctl.respond_ok(cmd, None);
-            false
+            Ok(false)
         }
         ControlCommand::Stop => {
             tracing::debug!(target: "chronon::control", "sample_loop exit: stop via control channel");
@@ -354,7 +362,7 @@ fn handle_control_command(
                 "{} Stopped via control channel",
                 symbols::BULLET.cyan()
             ));
-            true
+            Ok(true)
         }
     }
 }
@@ -553,17 +561,15 @@ fn collect_sample_iteration(
 ) -> (Result<(), chronon_process::Error>, u32) {
     let process_id = unwinder.pid();
     let mut thread_count: u32 = 0;
-    let result = unwinder.for_each_thread_stack(|thread_id, frame_list, status| {
+    let result = unwinder.for_each_thread_sample(|sample| {
         thread_count += 1;
-        if !frame_list.is_empty() {
-            collector.collect(
-                process_id,
-                thread_id,
-                current_timestamp_us,
-                frame_list,
-                status,
-            )?;
-        }
+        collector.collect(
+            process_id,
+            sample.thread_id.as_u64(),
+            current_timestamp_us,
+            sample.frames,
+            sample.status,
+        )?;
         Ok(())
     });
 
@@ -587,9 +593,8 @@ fn advance_sample_deadline(deadline: Instant, now: Instant, interval: Duration) 
     // Use O(1) arithmetic instead of a loop to avoid stalling the sampling
     // thread when the interval is very small and the overshoot is large
     // (e.g. 1 MHz rate with a 100ms scheduling delay = 100k iterations).
-    // Stay in u64 to avoid u128 software division on the hot path.
-    let elapsed_nanos = now.saturating_duration_since(deadline).as_nanos() as u64;
-    let interval_nanos = interval.as_nanos() as u64;
+    let elapsed_nanos = now.saturating_duration_since(deadline).as_nanos();
+    let interval_nanos = interval.as_nanos();
     let skip_count = elapsed_nanos / interval_nanos;
     let Some(skip_nanos) = skip_count
         .checked_add(1)
@@ -597,7 +602,16 @@ fn advance_sample_deadline(deadline: Instant, now: Instant, interval: Duration) 
     else {
         return now;
     };
-    match deadline.checked_add(Duration::from_nanos(skip_nanos)) {
+    let seconds = skip_nanos / u128::from(NANOS_PER_SECOND);
+    let nanos = skip_nanos % u128::from(NANOS_PER_SECOND);
+    let Some(skipped) = u64::try_from(seconds)
+        .ok()
+        .zip(u32::try_from(nanos).ok())
+        .map(|(seconds, nanos)| Duration::new(seconds, nanos))
+    else {
+        return now;
+    };
+    match deadline.checked_add(skipped) {
         Some(next) => next,
         None => now,
     }
@@ -614,7 +628,7 @@ pub(super) fn sample_loop(
     unwinder: &mut InitializedAnyUnwinder,
     collector: &mut dyn Collector,
     mut ctx: SampleLoopContext<'_>,
-) -> Result<SampleLoopResult, String> {
+) -> Result<SampleLoopResult, CliDiagnostic> {
     let mut error_count: u64 = 0;
     let mut total_attempts: u64 = 0;
     let mut successful_attempts: u64 = 0;
@@ -656,7 +670,12 @@ pub(super) fn sample_loop(
         }
 
         if let Some(ref mut ctl) = ctx.control {
-            if let Some(cmd) = ctl.try_recv() {
+            let command = ctl.try_recv().map_err(|error| {
+                CliDiagnostic::error("Chronon lost the profiling control channel.")
+                    .cause(error.to_string())
+                    .fix("Check the control-channel endpoint and reconnect before retrying.")
+            })?;
+            if let Some(cmd) = command {
                 if handle_control_command(
                     ctl,
                     cmd,
@@ -665,7 +684,14 @@ pub(super) fn sample_loop(
                     ctx.child_control_dir,
                     &mut collection_enabled,
                     &mut snapshot_seq,
-                ) {
+                )
+                .map_err(|error| {
+                    CliDiagnostic::error(
+                        "Chronon couldn't respond on the profiling control channel.",
+                    )
+                    .cause(error.to_string())
+                    .fix("Check the control-channel client and endpoint, then retry.")
+                })? {
                     stop_via_control = true;
                     break;
                 }
@@ -710,8 +736,16 @@ pub(super) fn sample_loop(
         }
 
         let elapsed_us =
-            u64::try_from(ctx.timing.start_time.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let current_timestamp_us = ctx.timing.start_timestamp_us.saturating_add(elapsed_us);
+            u64::try_from(ctx.timing.start_time.elapsed().as_micros()).map_err(|_| {
+                CliDiagnostic::error("The profiling elapsed time exceeded the supported range.")
+            })?;
+        let current_timestamp_us = ctx
+            .timing
+            .start_timestamp_us
+            .checked_add(elapsed_us)
+            .ok_or_else(|| {
+                CliDiagnostic::error("The profiling timestamp exceeded the supported range.")
+            })?;
 
         let work_start = Instant::now();
         let (result, thread_count) =

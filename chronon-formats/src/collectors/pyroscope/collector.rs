@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::FrameList;
 
-use crate::collectors::utils::process_thread_key;
+use crate::collectors::utils::ThreadKey;
 use crate::collectors::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo};
 
 use super::config::PyroscopeConfig;
@@ -34,7 +34,7 @@ pub struct PyroscopeCollector {
     max_seen: Micros,
     flushed_through: Micros,
     bridge_gaps: bool,
-    thread_last_timestamp: FxHashMap<u128, Micros>,
+    thread_last_timestamp: FxHashMap<ThreadKey, Micros>,
     sample_interval: Micros,
     upload_interval: Micros,
     sample_count: u64,
@@ -124,7 +124,7 @@ impl PyroscopeCollector {
         if self.flushed_through != Micros::ZERO && timestamp <= self.flushed_through {
             return;
         }
-        let thread_key = process_thread_key(process_id, thread_id);
+        let thread_key = ThreadKey::new(process_id, thread_id);
         let prev = match self.thread_last_timestamp.entry(thread_key) {
             Entry::Occupied(mut entry) => {
                 let prev = *entry.get();
@@ -421,18 +421,18 @@ mod tests {
 
         assert!(!collector
             .thread_last_timestamp
-            .contains_key(&process_thread_key(1, 1)));
+            .contains_key(&ThreadKey::new(1, 1)));
         assert!(collector
             .thread_last_timestamp
-            .contains_key(&process_thread_key(1, 2)));
+            .contains_key(&ThreadKey::new(1, 2)));
 
         collector.record_interned_stack(1, 3, Micros(10_000), &stack);
         collector.record_interned_stack(1, 2, Micros(450_000), &stack);
         assert!(!collector
             .thread_last_timestamp
-            .contains_key(&process_thread_key(1, 3)));
+            .contains_key(&ThreadKey::new(1, 3)));
         assert_eq!(
-            collector.thread_last_timestamp[&process_thread_key(1, 2)],
+            collector.thread_last_timestamp[&ThreadKey::new(1, 2)],
             Micros(500_000)
         );
     }

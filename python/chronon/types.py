@@ -1,11 +1,9 @@
 """Chronon public type namespace."""
 
-from __future__ import annotations
+from importlib import import_module as _import_module
+from typing import Any as _Any
 
-from importlib import import_module
-from typing import Any
-
-_native: Any = import_module("chronon._native")
+_native: _Any = _import_module("chronon._native")
 _types = _native.types
 
 SamplingMode = _types.SamplingMode
@@ -28,9 +26,6 @@ LineOpcodeStat = _types.LineOpcodeStat
 RuntimeStats = _types.RuntimeStats
 HeatmapData = _types.HeatmapData
 
-StreamFrameSnapshot = FrameSnapshot
-StreamThreadSnapshot = ThreadSnapshot
-
 __all__ = [
     "Profiler",
     "SamplingMode",
@@ -39,8 +34,6 @@ __all__ = [
     "ProfileRunResult",
     "ProcessRecordStream",
     "SampleRecord",
-    "StreamFrameSnapshot",
-    "StreamThreadSnapshot",
     "Profile",
     "HeatmapData",
     "RuntimeStats",

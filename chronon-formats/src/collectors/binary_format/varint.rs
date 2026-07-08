@@ -153,7 +153,11 @@ pub fn decode_u64(cursor: &mut ReadCursor) -> Result<u64> {
         let byte = cursor.data[cursor.pos];
         cursor.pos += 1;
 
-        result |= u64::from(byte & 0x7F) << shift;
+        let payload = u64::from(byte & 0x7F);
+        if shift == 63 && payload > 1 {
+            return Err(Error::InvalidVarint);
+        }
+        result |= payload << shift;
 
         if (byte & 0x80) == 0 {
             return Ok(result);
@@ -321,6 +325,15 @@ mod tests {
         let data = [0x80];
         let mut cursor = ReadCursor::new(&data);
         assert!(decode_u64(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn test_decode_rejects_tenth_byte_overflow() {
+        let mut encoded = [0x80; 10];
+        encoded[9] = 0x02;
+        let mut cursor = ReadCursor::new(&encoded);
+
+        assert!(matches!(decode_u64(&mut cursor), Err(Error::InvalidVarint)));
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //!   `CHRONON_BENCH_PYTHON=/path/to/python3.15` cargo bench
 //!
 //! The `CHRONON_BENCH_PYTHON` environment variable is required and must point
-//! to a Python 3.15+ interpreter with remote debugging support.
+//! to a Python 3.15 interpreter with remote debugging support.
 
 use chronon::{
     HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder, NativeUnwindConfig,
@@ -164,11 +164,11 @@ impl PythonFixture {
     fn create_unwinder_with_retry(
         pid: i32,
         config: FixtureConfig,
-    ) -> Result<InitializedPythonUnwinder, String> {
+    ) -> chronon::Result<InitializedPythonUnwinder> {
         let mut delay = Duration::from_millis(50);
-        let max_attempts = 10;
+        let mut remaining_attempts = 10;
 
-        for attempt in 0..max_attempts {
+        loop {
             match PythonUnwinder::new(pid) {
                 Ok(mut unwinder) => {
                     if config.blocking {
@@ -178,26 +178,21 @@ impl PythonFixture {
                                 ..Default::default()
                             },
                             ..Default::default()
-                        });
+                        })?;
                     }
                     unwinder.enable_frame_cache();
-                    return unwinder
-                        .init(chronon::ThreadSelection::AllThreads)
-                        .map_err(|e| format!("Failed to init unwinder: {e}"));
+                    return unwinder.init(chronon::ThreadSelection::AllThreads);
                 }
-                Err(e) => {
-                    if attempt == max_attempts - 1 {
-                        return Err(format!(
-                            "Failed to create PythonUnwinder after {max_attempts} attempts: {e}"
-                        ));
+                Err(error) => {
+                    remaining_attempts -= 1;
+                    if remaining_attempts == 0 {
+                        return Err(error);
                     }
                     std::thread::sleep(delay);
                     delay *= 2; // Exponential backoff
                 }
             }
         }
-
-        Err("Unexpected: retry loop completed without result".to_string())
     }
 
     /// Get a mutable reference to the unwinder for benchmarking
@@ -282,11 +277,11 @@ impl HybridFixture {
     fn create_unwinder_with_retry(
         pid: i32,
         symbolize: bool,
-    ) -> Result<InitializedHybridUnwinder, String> {
+    ) -> chronon::Result<InitializedHybridUnwinder> {
         let mut delay = Duration::from_millis(50);
-        let max_attempts = 10;
+        let mut remaining_attempts = 10;
 
-        for attempt in 0..max_attempts {
+        loop {
             let config = UnwinderConfig {
                 native: NativeUnwindConfig {
                     enabled: true,
@@ -297,23 +292,18 @@ impl HybridFixture {
             };
             match HybridUnwinder::attach_with_config(pid, config) {
                 Ok(unwinder) => {
-                    return unwinder
-                        .init(chronon::ThreadSelection::AllThreads)
-                        .map_err(|e| format!("Failed to init unwinder: {e}"));
+                    return unwinder.init(chronon::ThreadSelection::AllThreads);
                 }
-                Err(e) => {
-                    if attempt == max_attempts - 1 {
-                        return Err(format!(
-                            "Failed to create HybridUnwinder after {max_attempts} attempts: {e}"
-                        ));
+                Err(error) => {
+                    remaining_attempts -= 1;
+                    if remaining_attempts == 0 {
+                        return Err(error);
                     }
                     std::thread::sleep(delay);
                     delay *= 2; // Exponential backoff
                 }
             }
         }
-
-        Err("Unexpected: retry loop completed without result".to_string())
     }
 
     /// Get a mutable reference to the unwinder for benchmarking
@@ -415,28 +405,6 @@ fn many_threads(bencher: Bencher) {
     let mut fixture = PythonFixture::spawn(SCRIPT_MANY_THREADS);
 
     // Warmup
-    for _ in 0..50 {
-        let _ = fixture.unwinder().get_stack_trace();
-    }
-
-    bencher
-        .counter(divan::counter::ItemsCount::new(1u32))
-        .bench_local(|| black_box(fixture.unwinder().get_stack_trace()));
-}
-
-/// Benchmark: Basic workload without frame caching
-/// Note: Frame caching is now enabled during fixture creation, so this
-/// benchmark effectively tests with caching enabled.
-#[divan::bench(
-    sample_count = 500,
-    sample_size = 10,
-    min_time = 2,
-    skip_ext_time = true
-)]
-fn basic_no_cache(bencher: Bencher) {
-    let mut fixture = PythonFixture::spawn(SCRIPT_BASIC);
-
-    // Warmup (even without cache, warms up other code paths)
     for _ in 0..50 {
         let _ = fixture.unwinder().get_stack_trace();
     }
@@ -725,7 +693,7 @@ fn main() {
         eprintln!("\x1b[1;31mError: CHRONON_BENCH_PYTHON environment variable not set\x1b[0m");
         eprintln!();
         eprintln!(
-            "These benchmarks require a Python 3.15+ interpreter with remote debugging support."
+            "These benchmarks require a Python 3.15 interpreter with remote debugging support."
         );
         eprintln!();
         eprintln!("\x1b[1mUsage:\x1b[0m");

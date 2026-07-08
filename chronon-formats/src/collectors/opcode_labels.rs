@@ -25,8 +25,7 @@ const SYNTHETIC_LOCATION: LocationInfo = LocationInfo {
 ///
 /// Each slot holds a synthetic [`FrameInfo`] whose `func_name` is
 /// `opcode:<NAME>` (resolved) or `opcode:<N>` (numeric fallback).
-/// Templates share `Rc<str>` pointers so repeated stacks produce identical
-/// pointer hashes in [`super::stacks::PointerHashedCounts`].
+/// Templates share `Rc<str>` pointers across samples.
 #[derive(Clone)]
 pub struct OpcodeLabels {
     templates: [FrameInfo; 256],
@@ -139,7 +138,7 @@ where
 mod tests {
     use super::*;
     use chronon_unwind::native::{
-        HybridFrame, HybridStack, NativeFrame, NativeSymbol, SourceLocation,
+        HybridFrame, HybridStack, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation,
     };
     use chronon_unwind::types::FrameList;
 
@@ -171,13 +170,12 @@ mod tests {
             pc: 0x1234,
             sp: 0,
             symbol: Some(
-                NativeSymbol::new(
+                NativeSymbol::with_flags(
                     name,
                     SourceLocation::default(),
                     "libexample.so",
                     0,
-                    false,
-                    false,
+                    NativeSymbolFlags::default(),
                 )
                 .into(),
             ),

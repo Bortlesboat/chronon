@@ -5,27 +5,62 @@ mod strings;
 mod thread;
 mod write;
 
-use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
+macro_rules! index_type {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+            pub(super) struct $name(u32);
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
+            impl $name {
+                fn from_len(len: usize) -> io::Result<Self> {
+                    u32::try_from(len)
+                        .map(Self)
+                        .map_err(|_| io::Error::other("Gecko table index exceeds u32::MAX"))
+                }
+            }
+
+            impl From<$name> for u32 {
+                fn from(value: $name) -> Self {
+                    value.0
+                }
+            }
+
+            impl From<$name> for u64 {
+                fn from(value: $name) -> Self {
+                    u64::from(value.0)
+                }
+            }
+
+            impl std::fmt::Display for $name {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    self.0.fmt(f)
+                }
+            }
+        )+
+    };
+}
+
+index_type!(StringIdx, FuncIdx, FrameIdx, StackIdx, ResourceIdx);
+
+use rustc_hash::FxHashMap;
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 
 use chronon_unwind::native::NativeFrame;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
+use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
 use super::utils::{
-    process_thread_key, read_and_validate_magic, read_i32, read_u64, read_u64_opt,
-    remove_file_quiet, sidecar_path, stream_file, thread_id_from_key, unknown_pc_name,
-    write_escaped_json, FNV_OFFSET_BASIS, FNV_PRIME,
+    read_i32, read_u64, read_u64_opt, remove_file_quiet, sidecar_path, stream_file,
+    unknown_pc_name, write_atomic, write_escaped_json, ThreadKey,
 };
-use super::{Collector, OpcodeLabels, ReplaySampleInfo};
+use super::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo};
 
-pub use state::{PendingMarker, StateTracker};
-pub use strings::StringTable;
-pub use thread::{MarkerData, ThreadData};
+use state::{PendingMarker as InternalPendingMarker, ThreadState, FINAL_MARKER_NAMES};
+use strings::StringTable as InternalStringTable;
+use thread::{MarkerData as InternalMarkerData, ThreadData as InternalThreadData};
 use write::{
     write_display_array, write_null_array, write_option_display_array, write_repeated_u32,
 };
@@ -33,164 +68,166 @@ use write::{
 const GECKO_FORMAT_VERSION: u32 = 32;
 const GECKO_PREPROCESSED_VERSION: u32 = 57;
 const GECKO_THREAD_SPOOL_MAGIC: &[u8] = b"CHGTSPL2";
-const SPOOL_BUF_CAPACITY: usize = 256 * 1024;
 
 /// A single sample record, used both as in-flight pending state and as
 /// deserialized spool data.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct SampleRecord {
     delta_us: u64,
-    stack_idx: Option<u32>,
+    stack_idx: Option<StackIdx>,
     weight: u64,
+    can_merge: bool,
 }
 
-/// Frame slice paired with its precomputed stack hash.
-///
-/// The hash is derived from the frame contents, so the two values are always
-/// produced and consumed together — bundling them keeps callers from passing
-/// a mismatched pair.
-struct StackData<'a> {
-    frames: &'a [FrameData],
-    hash: u64,
+impl SpoolRecord for SampleRecord {
+    const MAGIC: &'static [u8] = GECKO_THREAD_SPOOL_MAGIC;
+    const INVALID_MAGIC: &'static str = "invalid gecko thread spool header";
+
+    fn write_to<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        let stack = match self.stack_idx {
+            Some(stack_idx) => i32::try_from(u32::from(stack_idx)).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "stack index exceeds i32::MAX")
+            })?,
+            None => -1,
+        };
+        writer.write_all(&self.delta_us.to_le_bytes())?;
+        writer.write_all(&stack.to_le_bytes())?;
+        writer.write_all(&self.weight.to_le_bytes())
+    }
+
+    fn read_from<R: Read>(reader: &mut R, record: &mut Self) -> io::Result<bool> {
+        let Some(delta_us) = read_u64_opt(reader, "truncated gecko thread spool record (u64)")?
+        else {
+            return Ok(false);
+        };
+        record.delta_us = delta_us;
+        record.stack_idx = match read_i32(reader)? {
+            -1 => None,
+            value if value >= 0 => Some(StackIdx(u32::try_from(value).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "Gecko stack index exceeds u32")
+            })?)),
+            value => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Gecko stack index sentinel {value}"),
+                ));
+            }
+        };
+        record.weight = read_u64(reader)?;
+        record.can_merge = false;
+        Ok(true)
+    }
 }
 
-struct ThreadSampleSpool {
-    path: PathBuf,
-    writer: BufWriter<File>,
+struct GeckoThread {
+    data: InternalThreadData,
+    spool: Option<ThreadSpool<SampleRecord>>,
+    state: ThreadState,
     last_timestamp_us: Option<u64>,
-    pending_sample: Option<SampleRecord>,
-    pending_can_merge: bool,
     has_non_default_weight: bool,
 }
 
-impl ThreadSampleSpool {
-    fn create(spool_dir: &Path, tid: u128) -> io::Result<Self> {
-        let path = spool_dir.join(format!("{tid}.samples"));
-        let file = File::create(&path)?;
-        let mut writer = BufWriter::with_capacity(SPOOL_BUF_CAPACITY, file);
-        writer.write_all(GECKO_THREAD_SPOOL_MAGIC)?;
-        Ok(Self {
-            path,
-            writer,
+impl GeckoThread {
+    fn new(pid: i32, tid: u64, is_main: bool) -> Self {
+        Self {
+            data: InternalThreadData::new(pid, tid, is_main),
+            spool: None,
+            state: ThreadState::default(),
             last_timestamp_us: None,
-            pending_sample: None,
-            pending_can_merge: false,
             has_non_default_weight: false,
-        })
+        }
     }
 
     fn push_sample(
         &mut self,
+        spool_dir: &SpoolDir,
+        thread_key: ThreadKey,
         timestamp_us: u64,
-        stack_idx: Option<u32>,
+        stack_idx: Option<StackIdx>,
         can_merge: bool,
     ) -> io::Result<bool> {
+        if self.spool.is_none() {
+            self.spool = Some(spool_dir.create_spool(format!("{thread_key}.samples"))?);
+        }
         let delta_us = self
             .last_timestamp_us
             .map_or(timestamp_us, |prev| timestamp_us.saturating_sub(prev));
         self.last_timestamp_us = Some(timestamp_us);
 
-        if let Some(pending) = self.pending_sample.as_mut() {
-            if can_merge && self.pending_can_merge && pending.stack_idx == stack_idx {
+        let spool = self
+            .spool
+            .as_mut()
+            .ok_or_else(|| io::Error::other("thread spool was not initialized"))?;
+        if spool.coalesce_pending_with(|pending| {
+            if can_merge && pending.can_merge && pending.stack_idx == stack_idx {
                 pending.delta_us = pending.delta_us.saturating_add(delta_us);
                 pending.weight = pending.weight.saturating_add(1);
-                self.has_non_default_weight = true;
-                return Ok(false);
+                true
+            } else {
+                false
             }
-            self.flush_pending()?;
+        })? {
+            self.has_non_default_weight = true;
+            return Ok(false);
         }
 
-        self.pending_sample = Some(SampleRecord {
+        spool.replace_pending_with(|| SampleRecord {
             delta_us,
             stack_idx,
             weight: 1,
-        });
-        self.pending_can_merge = can_merge;
+            can_merge,
+        })?;
         Ok(true)
     }
-
-    fn flush_pending(&mut self) -> io::Result<()> {
-        if let Some(pending) = self.pending_sample.take() {
-            write_spool_record(
-                &mut self.writer,
-                pending.delta_us,
-                pending.stack_idx,
-                pending.weight,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn flush_writer(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
 }
 
-#[inline]
-fn write_spool_record(
-    writer: &mut impl Write,
-    delta_us: u64,
-    stack_idx: Option<u32>,
-    weight: u64,
-) -> io::Result<()> {
-    let stack = match stack_idx {
-        Some(v) => i32::try_from(v).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "stack index exceeds i32::MAX")
-        })?,
-        None => -1,
-    };
-    writer.write_all(&delta_us.to_le_bytes())?;
-    writer.write_all(&stack.to_le_bytes())?;
-    writer.write_all(&weight.to_le_bytes())
-}
-
-const CATEGORY_PYTHON: u32 = 1;
-const CATEGORY_NATIVE: u32 = 2;
-const CATEGORY_GC: u32 = 3;
-const CATEGORY_GIL: u32 = 4;
-const CATEGORY_CPU: u32 = 5;
-const CATEGORY_CODE_TYPE: u32 = 6;
-const CATEGORY_EXCEPTION: u32 = 8;
 const DEFAULT_SUBCATEGORY: u32 = 0;
 const RESOURCE_TYPE_LIBRARY: u32 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct PythonFrameCacheKey {
-    func_ptr: *const u8,
-    file_ptr: *const u8,
-    lineno: i32,
-    column: i32,
+macro_rules! gecko_categories {
+    ($($variant:ident = $index:literal => ($name:literal, $color:literal)),+ $(,)?) => {
+        /// Category discriminants are indices into the serialized Gecko category list.
+        #[repr(u32)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub(crate) enum Category {
+            $($variant = $index),+
+        }
+
+        impl Category {
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name),+
+                }
+            }
+
+            const fn color(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $color),+
+                }
+            }
+        }
+    };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct PythonSymbolCacheKey {
-    func_ptr: *const u8,
-    file_ptr: *const u8,
+gecko_categories! {
+    Other = 0 => ("Other", "grey"),
+    Python = 1 => ("Python", "yellow"),
+    Native = 2 => ("Native", "blue"),
+    Gc = 3 => ("GC", "orange"),
+    Gil = 4 => ("GIL", "green"),
+    Cpu = 5 => ("CPU", "purple"),
+    CodeType = 6 => ("Code Type", "red"),
+    Opcodes = 7 => ("Opcodes", "magenta"),
+    Exception = 8 => ("Exception", "lightblue"),
 }
 
-#[derive(Clone, Copy)]
-struct CachedPythonSymbolValue {
-    name_idx: u32,
-    file_idx: u32,
+impl std::fmt::Display for Category {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", *self as u32)
+    }
 }
-
-struct CachedPythonSymbolData {
-    _func_name: Rc<str>,
-    _file_name: Rc<str>,
-    value: CachedPythonSymbolValue,
-}
-
-const CATEGORIES: &[(&str, &str)] = &[
-    ("Other", "grey"),
-    ("Python", "yellow"),
-    ("Native", "blue"),
-    ("GC", "orange"),
-    ("GIL", "green"),
-    ("CPU", "purple"),
-    ("Code Type", "red"),
-    ("Opcodes", "magenta"),
-    ("Exception", "lightblue"),
-];
 
 fn platform_info() -> (&'static str, &'static str) {
     #[cfg(target_arch = "x86_64")]
@@ -212,10 +249,13 @@ fn platform_info() -> (&'static str, &'static str) {
 
 fn write_categories(writer: &mut impl Write) -> std::io::Result<()> {
     write!(writer, r#""categories":["#)?;
-    for (i, (name, color)) in CATEGORIES.iter().enumerate() {
+    for (i, category) in Category::ALL.iter().copied().enumerate() {
+        debug_assert_eq!(i, category as usize);
         if i > 0 {
             write!(writer, ",")?;
         }
+        let name = category.name();
+        let color = category.color();
         write!(
             writer,
             r#"{{"name":"{name}","color":"{color}","subcategories":["Other"]}}"#
@@ -238,22 +278,16 @@ pub struct GeckoOptions {
 /// in memory.
 pub struct GeckoCollector {
     output_path: PathBuf,
-    spool_dir: PathBuf,
-    thread_spools: FxHashMap<u128, ThreadSampleSpool>,
 
-    strings: StringTable,
+    strings: InternalStringTable,
 
-    threads: FxHashMap<u128, ThreadData>,
+    threads: FxHashMap<ThreadKey, GeckoThread>,
+    spool_dir: SpoolDir,
     process_names: FxHashMap<i32, String>,
     /// Maps process_id -> thread_key of the main thread for that process.
-    main_thread_keys: FxHashMap<i32, u128>,
-    state_tracker: StateTracker,
+    main_thread_keys: FxHashMap<i32, ThreadKey>,
     frame_data_buf: Vec<FrameData>,
-    marker_buf: Vec<PendingMarker>,
-    python_symbol_cache: FxHashMap<PythonSymbolCacheKey, CachedPythonSymbolData>,
-    python_frame_cache: FxHashMap<PythonFrameCacheKey, FrameData>,
-    last_python_symbol: Option<(PythonSymbolCacheKey, CachedPythonSymbolValue)>,
-    last_python_frame: Option<(PythonFrameCacheKey, FrameData)>,
+    marker_buf: Vec<InternalPendingMarker>,
 
     start_timestamp_us: u64,
     start_time_ms: f64,
@@ -265,8 +299,7 @@ pub struct GeckoCollector {
     last_seen_time_ms: f64,
     sample_count: u64,
     options: GeckoOptions,
-    filter_python_runtime: bool,
-    hide_importlib: bool,
+    filters: FrameFilters,
     opcode_labels: Option<Box<OpcodeLabels>>,
 }
 
@@ -274,7 +307,7 @@ impl GeckoCollector {
     pub fn new(
         output: impl Into<PathBuf>,
         start_timestamp_us: u64,
-        sample_interval_us: u64,
+        sample_interval_us: super::SampleInterval,
     ) -> io::Result<Self> {
         Self::with_options(
             output,
@@ -289,180 +322,97 @@ impl GeckoCollector {
     pub fn with_options(
         output: impl Into<PathBuf>,
         start_timestamp_us: u64,
-        sample_interval_us: u64,
+        sample_interval_us: super::SampleInterval,
         options: GeckoOptions,
     ) -> io::Result<Self> {
         let output_path = output.into();
-        let spool_dir = sidecar_path(&output_path, "spool.d");
-        let _ = std::fs::remove_dir_all(&spool_dir);
-        std::fs::create_dir_all(&spool_dir)?;
+        let spool_dir = SpoolDir::create(&output_path)?;
 
         Ok(Self {
             output_path,
             spool_dir,
-            thread_spools: FxHashMap::default(),
-            strings: StringTable::new(),
+            strings: InternalStringTable::new(),
             threads: FxHashMap::default(),
             process_names: FxHashMap::default(),
             main_thread_keys: FxHashMap::default(),
-            state_tracker: StateTracker::default(),
             frame_data_buf: Vec::with_capacity(32),
             marker_buf: Vec::with_capacity(8),
-            python_symbol_cache: FxHashMap::with_capacity_and_hasher(256, FxBuildHasher),
-            python_frame_cache: FxHashMap::with_capacity_and_hasher(256, FxBuildHasher),
-            last_python_symbol: None,
-            last_python_frame: None,
             start_timestamp_us,
             // Microsecond timestamps converted to millisecond f64 for Gecko format
             start_time_ms: start_timestamp_us as f64 / 1000.0,
-            sample_interval_ms: sample_interval_us as f64 / 1000.0,
+            sample_interval_ms: super::effective_sample_interval_us(sample_interval_us) as f64
+                / 1000.0,
             last_sample_time_ms: 0.0,
             last_seen_time_ms: 0.0,
             sample_count: 0,
             options,
-            filter_python_runtime: false,
-            hide_importlib: false,
+            filters: FrameFilters::default(),
             opcode_labels: None,
         })
     }
 
-    fn get_or_create_thread_spool(
-        &mut self,
-        process_id: i32,
-        tid: u64,
-    ) -> io::Result<&mut ThreadSampleSpool> {
-        let key = process_thread_key(process_id, tid);
-        match self.thread_spools.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                Ok(entry.insert(ThreadSampleSpool::create(&self.spool_dir, key)?))
-            }
-        }
-    }
-
-    fn record_thread_sample(
-        &mut self,
-        process_id: i32,
-        tid: u64,
-        timestamp_us: u64,
-        stack_idx: Option<u32>,
-        status: ThreadStatus,
-    ) -> io::Result<bool> {
-        let spool = self.get_or_create_thread_spool(process_id, tid)?;
-        spool.push_sample(
-            timestamp_us,
-            stack_idx,
-            Self::should_coalesce_idle_sample(status),
-        )
-    }
-
     fn flush_thread_spools(&mut self) -> io::Result<()> {
-        for spool in self.thread_spools.values_mut() {
-            spool.flush_pending()?;
-            spool.flush_writer()?;
+        for thread in self.threads.values_mut() {
+            if let Some(spool) = thread.spool.as_mut() {
+                spool.flush()?;
+            }
         }
         Ok(())
     }
 
-    fn cleanup_spool(&mut self) {
-        self.thread_spools.clear();
-        let _ = std::fs::remove_dir_all(&self.spool_dir);
-    }
+    super::frame_filter_builders!(opcodes);
 
-    fn for_each_thread_spool_record(
-        spool: Option<&ThreadSampleSpool>,
-        mut f: impl FnMut(SampleRecord) -> io::Result<()>,
-    ) -> io::Result<usize> {
-        let Some(spool) = spool else {
-            return Ok(0);
-        };
-
-        let file = File::open(&spool.path)?;
-        let mut reader = BufReader::with_capacity(SPOOL_BUF_CAPACITY, file);
-
-        read_and_validate_magic(
-            &mut reader,
-            GECKO_THREAD_SPOOL_MAGIC,
-            "invalid gecko thread spool header",
-        )?;
-
-        let mut count = 0usize;
-        while let Some(delta_us) =
-            read_u64_opt(&mut reader, "truncated gecko thread spool record (u64)")?
-        {
-            let raw_stack = read_i32(&mut reader)?;
-            let weight = read_u64(&mut reader)?;
-            let stack_idx = u32::try_from(raw_stack).ok();
-            f(SampleRecord {
-                delta_us,
-                stack_idx,
-                weight,
-            })?;
-            count += 1;
-        }
-
-        if let Some(pending) = spool.pending_sample {
-            f(pending)?;
-            count += 1;
-        }
-
-        Ok(count)
-    }
-
-    /// Set whether to filter Python runtime frames.
-    #[must_use]
-    pub fn with_filter_python_runtime(mut self, filter: bool) -> Self {
-        self.filter_python_runtime = filter;
-        self
-    }
-
-    /// Drop importlib bootstrap frames from collected stacks.
-    #[must_use]
-    pub fn with_hide_importlib(mut self, hide: bool) -> Self {
-        self.hide_importlib = hide;
-        self
-    }
-
-    /// Enable opcode frame expansion.
-    #[must_use]
-    pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
-        self.opcode_labels = Some(Box::new(labels));
-        self
-    }
-
-    fn track_thread_status(
+    fn observe_thread_status(
         &mut self,
         process_id: i32,
         tid: u64,
         status: ThreadStatus,
         current_time: f64,
-    ) {
+    ) -> io::Result<()> {
         self.last_seen_time_ms = self.last_seen_time_ms.max(current_time);
-        let thread_key = process_thread_key(process_id, tid);
-        let mut markers = std::mem::take(&mut self.marker_buf);
-        self.state_tracker
-            .process(thread_key, status, current_time, &mut markers);
-        for m in markers.drain(..) {
-            self.apply_pending_marker(m);
+        let thread_key = ThreadKey::new(process_id, tid);
+        let is_main = self.resolve_main_thread(process_id, tid, thread_key);
+        let thread = self
+            .threads
+            .entry(thread_key)
+            .or_insert_with(|| GeckoThread::new(process_id, tid, is_main));
+        if is_main {
+            thread.data.is_main = true;
         }
+
+        let mut markers = std::mem::take(&mut self.marker_buf);
+        thread.state.process(status, current_time, &mut markers);
+        Self::append_pending_markers(
+            &mut self.strings,
+            thread_key,
+            &mut thread.data,
+            &mut markers,
+        )?;
         self.marker_buf = markers;
+        Ok(())
     }
 
-    fn apply_pending_marker(&mut self, m: state::PendingMarker) {
-        let name_idx = self.strings.intern_str(m.name);
-        if let Some(thread) = self.threads.get_mut(&m.thread_key) {
+    fn append_pending_markers(
+        strings: &mut InternalStringTable,
+        thread_key: ThreadKey,
+        thread: &mut InternalThreadData,
+        markers: &mut Vec<InternalPendingMarker>,
+    ) -> io::Result<()> {
+        for marker in markers.drain(..) {
+            let name_idx = strings.intern_str(marker.name)?;
             thread.add_marker(
                 name_idx,
-                m.start,
-                m.end,
-                m.category,
-                MarkerData::StateTransition {
-                    marker_type: m.marker_type,
-                    duration: m.end - m.start,
-                    tid: thread_id_from_key(m.thread_key),
+                marker.start,
+                marker.end,
+                marker.category,
+                InternalMarkerData::StateTransition {
+                    marker_type: marker.marker_type,
+                    duration: marker.end - marker.start,
+                    tid: thread_key.tid(),
                 },
-            );
+            )?;
         }
+        Ok(())
     }
 
     fn process_and_add_sample<'a>(
@@ -474,46 +424,24 @@ impl GeckoCollector {
         frames: impl Iterator<Item = FrameRef<'a>>,
         status: ThreadStatus,
     ) -> io::Result<()> {
-        // Create the thread entry before track_thread_status so its markers
-        // (and finalize_markers' end-of-run markers) have somewhere to attach
-        // even when every sample on this thread is filtered out.
-        self.ensure_thread_entry(process_id, tid);
-        self.track_thread_status(process_id, tid, status, time_ms);
+        self.observe_thread_status(process_id, tid, status, time_ms)?;
 
         if self.should_skip_sample(status) {
             return Ok(());
         }
 
         let mut frame_data = std::mem::take(&mut self.frame_data_buf);
-        let stack_hash = self.collect_frame_data_into(frames, &mut frame_data);
+        self.collect_frame_data_into(frames, &mut frame_data)?;
         let result = self.add_sample_with_stack_data(
             process_id,
             tid,
             timestamp_us,
             time_ms,
-            StackData {
-                frames: &frame_data,
-                hash: stack_hash,
-            },
+            &frame_data,
             status,
         );
         self.frame_data_buf = frame_data;
         result
-    }
-
-    /// Insert the per-thread record if missing. Markers and Profiler swimlane
-    /// visibility both require an entry, so we create it before any filter
-    /// can decide to drop the sample.
-    fn ensure_thread_entry(&mut self, process_id: i32, tid: u64) {
-        let thread_key = process_thread_key(process_id, tid);
-        let is_main = self.resolve_main_thread(process_id, tid, thread_key);
-        let thread = self
-            .threads
-            .entry(thread_key)
-            .or_insert_with(|| ThreadData::new(process_id, tid, is_main));
-        if is_main {
-            thread.is_main = true;
-        }
     }
 
     fn add_sample_with_stack_data(
@@ -522,28 +450,31 @@ impl GeckoCollector {
         tid: u64,
         timestamp_us: u64,
         time_ms: f64,
-        stack: StackData<'_>,
+        frame_data: &[FrameData],
         status: ThreadStatus,
     ) -> io::Result<()> {
         // Drop fully-filtered samples here: skipping last_sample_time_ms
         // along with sample_count keeps `interval = last/count` aligned, and
         // the thread entry is already in place so markers still attach.
-        if stack.frames.is_empty() {
+        if frame_data.is_empty() {
             return Ok(());
         }
 
-        let thread_key = process_thread_key(process_id, tid);
+        let thread_key = ThreadKey::new(process_id, tid);
         let thread = self
             .threads
             .get_mut(&thread_key)
-            .expect("thread entry created by ensure_thread_entry");
-        let stack_idx = Self::build_stack_idx(thread, stack.frames, stack.hash);
-
-        let created_sample =
-            self.record_thread_sample(process_id, tid, timestamp_us, stack_idx, status)?;
+            .ok_or_else(|| io::Error::other("thread state was not initialized"))?;
+        let stack_idx = Self::build_stack_idx(&mut thread.data, frame_data)?;
+        let created_sample = thread.push_sample(
+            &self.spool_dir,
+            thread_key,
+            timestamp_us,
+            stack_idx,
+            Self::should_coalesce_idle_sample(status),
+        )?;
         if created_sample {
-            // ensure_thread_entry guarantees the entry exists.
-            self.threads.get_mut(&thread_key).unwrap().sample_len += 1;
+            thread.data.sample_len += 1;
         }
 
         // Advance the meta clock in lockstep with sample_count so dropped
@@ -559,14 +490,11 @@ impl GeckoCollector {
         tid: u64,
         timestamp_us: u64,
         status: ThreadStatus,
-    ) -> bool {
+    ) -> io::Result<bool> {
         let elapsed_us = timestamp_us.saturating_sub(self.start_timestamp_us);
         let time_ms = elapsed_us as f64 / 1000.0;
-        // Pre-create the thread entry so markers from track_thread_status
-        // attach even when every surviving sample comes from a later batch.
-        self.ensure_thread_entry(process_id, tid);
-        self.track_thread_status(process_id, tid, status, time_ms);
-        !self.should_skip_sample(status)
+        self.observe_thread_status(process_id, tid, status, time_ms)?;
+        Ok(!self.should_skip_sample(status))
     }
 
     fn replay_collect_prepared_samples(
@@ -582,14 +510,14 @@ impl GeckoCollector {
 
         let mut frame_data = std::mem::take(&mut self.frame_data_buf);
         let labels = self.opcode_labels.take();
-        let stack_hash = if let Some(ref labels) = labels {
+        if let Some(ref labels) = labels {
             self.collect_frame_data_into(
                 labels.expand_stack(frame_list.iter_all()),
                 &mut frame_data,
             )
         } else {
             self.collect_frame_data_into(frame_list.iter_all(), &mut frame_data)
-        };
+        }?;
         self.opcode_labels = labels;
 
         let result = samples.iter().try_for_each(|sample| {
@@ -600,10 +528,7 @@ impl GeckoCollector {
                 tid,
                 elapsed_us,
                 time_ms,
-                StackData {
-                    frames: &frame_data,
-                    hash: stack_hash,
-                },
+                &frame_data,
                 sample.status,
             )
         });
@@ -639,7 +564,7 @@ impl GeckoCollector {
     ///   for this process in O(1).
     /// - Otherwise, the first thread seen for a process is tentatively
     ///   marked as main (recorded in `main_thread_keys`).
-    fn resolve_main_thread(&mut self, process_id: i32, tid: u64, thread_key: u128) -> bool {
+    fn resolve_main_thread(&mut self, process_id: i32, tid: u64, thread_key: ThreadKey) -> bool {
         let is_linux_main_thread = tid == u64::from(process_id as u32);
 
         if is_linux_main_thread {
@@ -648,7 +573,7 @@ impl GeckoCollector {
             if let Some(old_key) = self.main_thread_keys.insert(process_id, thread_key) {
                 if old_key != thread_key {
                     if let Some(old_thread) = self.threads.get_mut(&old_key) {
-                        old_thread.is_main = false;
+                        old_thread.data.is_main = false;
                     }
                 }
             }
@@ -668,15 +593,10 @@ impl GeckoCollector {
     }
 
     fn build_stack_idx(
-        thread: &mut ThreadData,
+        thread: &mut InternalThreadData,
         frame_data: &[FrameData],
-        stack_hash: u64,
-    ) -> Option<u32> {
-        if let Some(stack_idx) = thread.cached_stack_idx(frame_data, stack_hash) {
-            return stack_idx;
-        }
-
-        let mut prefix: Option<u32> = None;
+    ) -> io::Result<Option<StackIdx>> {
+        let mut prefix: Option<StackIdx> = None;
         for fd in frame_data.iter().rev() {
             prefix = Some(match fd {
                 FrameData::Python {
@@ -686,7 +606,7 @@ impl GeckoCollector {
                     column,
                 } => {
                     let col = (*column >= 0).then_some(*column);
-                    thread.add_frame(
+                    thread.intern_stack_frame(
                         thread::GeckoFrameArgs {
                             name_idx: *name_idx,
                             file_idx: *file_idx,
@@ -695,26 +615,26 @@ impl GeckoCollector {
                             column: col,
                             func_line: Some(*lineno),
                             func_column: None,
-                            address: -1,
+                            address: None,
                             is_python: true,
                         },
                         prefix,
-                    )
+                    )?
                 }
                 FrameData::Native {
                     name_idx,
                     file_idx,
-                    resource_idx,
+                    resource_name_idx,
                     line,
                     column,
                     function_start_line,
                     function_start_column,
                     address,
-                } => thread.add_frame(
+                } => thread.intern_stack_frame(
                     thread::GeckoFrameArgs {
                         name_idx: *name_idx,
                         file_idx: *file_idx,
-                        resource_name_idx: *resource_idx,
+                        resource_name_idx: *resource_name_idx,
                         line: *line,
                         column: *column,
                         func_line: *function_start_line,
@@ -723,204 +643,92 @@ impl GeckoCollector {
                         is_python: false,
                     },
                     prefix,
-                ),
+                )?,
             });
         }
-        // Most samples reuse a small set of full stacks, so memoize the
-        // completed stack index and skip rebuilding the chain on later hits.
-        thread.cache_stack_idx(frame_data, stack_hash, prefix);
-        prefix
+        Ok(prefix)
     }
 
     fn collect_frame_data_into<'a>(
         &mut self,
         frames: impl Iterator<Item = FrameRef<'a>>,
         out: &mut Vec<FrameData>,
-    ) -> u64 {
+    ) -> io::Result<()> {
         out.clear();
         let (lower_bound, _) = frames.size_hint();
         out.reserve(lower_bound);
-        let mut stack_hash = FNV_OFFSET_BASIS;
 
-        let filters = crate::collectors::FrameFilters {
-            python_runtime: self.filter_python_runtime,
-            importlib: self.hide_importlib,
-        };
         for frame_ref in frames {
-            if filters.skip_frame(&frame_ref) {
+            if self.filters.skip_frame(&frame_ref) {
                 continue;
             }
             let frame_data = match frame_ref {
                 FrameRef::Python(pf) => self.python_frame_data(pf),
                 FrameRef::Native(nf) => self.native_frame_data(nf),
-            };
-            Self::update_stack_hash(&mut stack_hash, frame_data);
+            }?;
             out.push(frame_data);
         }
-        stack_hash
+        Ok(())
     }
 
-    #[inline]
-    fn update_stack_hash(hash: &mut u64, frame_data: FrameData) {
-        match frame_data {
-            FrameData::Python {
-                name_idx,
-                file_idx,
-                lineno,
-                column,
-            } => {
-                Self::hash_u64(hash, 0);
-                Self::hash_u64(hash, u64::from(name_idx));
-                Self::hash_u64(hash, u64::from(file_idx));
-                Self::hash_i32(hash, lineno);
-                Self::hash_i32(hash, column);
-            }
-            FrameData::Native {
-                name_idx,
-                file_idx,
-                line,
-                ..
-            } => {
-                Self::hash_u64(hash, 1);
-                Self::hash_u64(hash, u64::from(name_idx));
-                Self::hash_u64(hash, u64::from(file_idx));
-                Self::hash_optional_i32(hash, line);
-            }
-        }
-    }
-
-    #[inline]
-    fn hash_optional_i32(hash: &mut u64, value: Option<i32>) {
-        match value {
-            Some(v) => {
-                Self::hash_u64(hash, 1);
-                Self::hash_i32(hash, v);
-            }
-            None => Self::hash_u64(hash, 2),
-        }
-    }
-
-    #[inline]
-    fn hash_i32(hash: &mut u64, value: i32) {
-        Self::hash_u64(hash, u64::from(value as u32));
-    }
-
-    #[inline]
-    fn hash_u64(hash: &mut u64, value: u64) {
-        *hash ^= value;
-        *hash = hash.wrapping_mul(FNV_PRIME);
-    }
-
-    fn python_frame_data(&mut self, frame: &FrameInfo) -> FrameData {
-        let key = PythonFrameCacheKey {
-            func_ptr: Rc::as_ptr(&frame.func_name).cast::<u8>(),
-            file_ptr: Rc::as_ptr(&frame.file_name).cast::<u8>(),
-            lineno: frame.location.lineno,
-            column: frame.location.column,
-        };
-        if let Some((last_key, last_frame)) = self.last_python_frame {
-            if last_key == key {
-                return last_frame;
-            }
-        }
-        if let Some(cached) = self.python_frame_cache.get(&key) {
-            self.last_python_frame = Some((key, *cached));
-            return *cached;
-        }
-
-        let symbol_key = PythonSymbolCacheKey {
-            func_ptr: key.func_ptr,
-            file_ptr: key.file_ptr,
-        };
-        let cached_symbol = if self
-            .last_python_symbol
-            .is_some_and(|(k, _)| k == symbol_key)
-        {
-            self.last_python_symbol.unwrap().1
-        } else if let Some(cached) = self.python_symbol_cache.get(&symbol_key) {
-            self.last_python_symbol = Some((symbol_key, cached.value));
-            cached.value
-        } else {
-            self.intern_python_symbol(frame, symbol_key)
-        };
-
-        let frame_data = FrameData::Python {
-            name_idx: cached_symbol.name_idx,
-            file_idx: cached_symbol.file_idx,
-            lineno: frame.location.lineno,
-            column: frame.location.column,
-        };
-        self.python_frame_cache.insert(key, frame_data);
-        self.last_python_frame = Some((key, frame_data));
-        frame_data
-    }
-
-    fn intern_python_symbol(
-        &mut self,
-        frame: &FrameInfo,
-        symbol_key: PythonSymbolCacheKey,
-    ) -> CachedPythonSymbolValue {
-        let name_idx = self.strings.intern(&frame.func_name);
+    fn python_frame_data(&mut self, frame: &FrameInfo) -> io::Result<FrameData> {
+        let name_idx = self.strings.intern(&frame.func_name)?;
         let file_idx = if self.options.full_filenames || frame.basename_start == 0 {
-            self.strings.intern(&frame.file_name)
+            self.strings.intern(&frame.file_name)?
         } else {
-            self.strings.intern_str(frame.basename())
+            self.strings.intern_str(frame.basename())?
         };
-
-        let value = CachedPythonSymbolValue { name_idx, file_idx };
-        self.python_symbol_cache.insert(
-            symbol_key,
-            CachedPythonSymbolData {
-                _func_name: frame.func_name.clone(),
-                _file_name: frame.file_name.clone(),
-                value,
-            },
-        );
-        self.last_python_symbol = Some((symbol_key, value));
-        value
+        Ok(FrameData::Python {
+            name_idx,
+            file_idx,
+            lineno: frame.location.lineno,
+            column: frame.location.column,
+        })
     }
 
-    fn native_frame_data(&mut self, frame: &NativeFrame) -> FrameData {
+    fn native_frame_data(&mut self, frame: &NativeFrame) -> io::Result<FrameData> {
         let (
             name_idx,
             file_idx,
-            resource_idx,
+            resource_name_idx,
             line,
             column,
             function_start_line,
             function_start_column,
             address,
         ) = if let Some(ref sym) = frame.symbol {
-            let name_idx = self.strings.intern_str(&sym.name);
-            let (resource_idx, file_idx) = if self.options.full_filenames {
-                let resource_idx = self.strings.intern_str(&sym.module);
+            let name_idx = self.strings.intern(&sym.name)?;
+            let (resource_name_idx, file_idx) = if self.options.full_filenames {
+                let resource_name_idx = self.strings.intern(&sym.module)?;
                 let file_idx = if let Some(ref file) = sym.file {
-                    self.strings.intern_str(file)
+                    self.strings.intern(file)?
                 } else {
-                    resource_idx
+                    resource_name_idx
                 };
-                (resource_idx, file_idx)
+                (resource_name_idx, file_idx)
             } else {
-                let module_basename = &sym.module[sym.module_basename_start as usize..];
-                let resource_idx = self.strings.intern_str(module_basename);
+                let module_basename = &sym.module[sym.module_basename_start..];
+                let resource_name_idx = self.strings.intern_str(module_basename)?;
                 let file_idx = if let Some(ref file) = sym.file {
-                    self.strings
-                        .intern_str(&file[sym.file_basename_start as usize..])
+                    self.strings.intern_str(&file[sym.file_basename_start..])?
                 } else {
-                    resource_idx
+                    resource_name_idx
                 };
-                (resource_idx, file_idx)
+                (resource_name_idx, file_idx)
             };
-            // Native line numbers (u32 from DWARF/MachO) won't exceed i32::MAX
-            let line = sym.line.map(|l| l as i32);
-            let column = sym.column.map(|c| c as i32);
-            let function_start_line = sym.function_start_line.map(|l| l as i32);
-            let function_start_column = sym.function_start_column.map(|c| c as i32);
-            let address = i32::try_from(sym.offset).unwrap_or(-1);
+            let line = sym.line.and_then(|line| i32::try_from(line).ok());
+            let column = sym.column.and_then(|column| i32::try_from(column).ok());
+            let function_start_line = sym
+                .function_start_line
+                .and_then(|line| i32::try_from(line).ok());
+            let function_start_column = sym
+                .function_start_column
+                .and_then(|column| i32::try_from(column).ok());
+            let address = Some(sym.offset);
             (
                 name_idx,
                 file_idx,
-                resource_idx,
+                resource_name_idx,
                 line,
                 column,
                 function_start_line,
@@ -929,28 +737,65 @@ impl GeckoCollector {
             )
         } else {
             let name = unknown_pc_name(frame.pc);
-            let name_idx = self.strings.intern_str(&name);
-            let file_idx = self.strings.intern_str("<unknown>");
-            (name_idx, file_idx, file_idx, None, None, None, None, -1)
+            let name_idx = self.strings.intern_str(&name)?;
+            let file_idx = self.strings.intern_str("<unknown>")?;
+            (name_idx, file_idx, file_idx, None, None, None, None, None)
         };
 
-        FrameData::Native {
+        Ok(FrameData::Native {
             name_idx,
             file_idx,
-            resource_idx,
+            resource_name_idx,
             line,
             column,
             function_start_line,
             function_start_column,
             address,
-        }
+        })
     }
 
-    fn finalize_markers(&mut self) {
-        let pending = self.state_tracker.finalize(self.last_seen_time_ms);
-        for m in pending {
-            self.apply_pending_marker(m);
+    fn finalize_markers(&mut self) -> io::Result<()> {
+        let mut thread_keys: Vec<_> = self.threads.keys().copied().collect();
+        thread_keys.sort_unstable();
+        let mut markers = std::mem::take(&mut self.marker_buf);
+        let mut finalized = Vec::with_capacity(thread_keys.len());
+
+        let mut present = [false; FINAL_MARKER_NAMES.len()];
+        for thread_key in &thread_keys {
+            let Some(thread) = self.threads.get(thread_key) else {
+                continue;
+            };
+            thread.state.finalize(self.last_seen_time_ms, &mut markers);
+            for marker in &markers {
+                let marker_index = FINAL_MARKER_NAMES
+                    .iter()
+                    .position(|name| *name == marker.name);
+                debug_assert!(marker_index.is_some());
+                if let Some(marker_index) = marker_index {
+                    present[marker_index] = true;
+                }
+            }
+            finalized.push((*thread_key, std::mem::take(&mut markers)));
         }
+        for (name, present) in FINAL_MARKER_NAMES.into_iter().zip(present) {
+            if present {
+                self.strings.intern_str(name)?;
+            }
+        }
+
+        for (thread_key, mut markers) in finalized {
+            let Some(thread) = self.threads.get_mut(&thread_key) else {
+                continue;
+            };
+            Self::append_pending_markers(
+                &mut self.strings,
+                thread_key,
+                &mut thread.data,
+                &mut markers,
+            )?;
+        }
+        self.marker_buf = markers;
+        Ok(())
     }
 
     fn write_json(&self, writer: &mut impl Write) -> std::io::Result<()> {
@@ -1018,7 +863,9 @@ impl GeckoCollector {
     fn write_threads(&self, writer: &mut impl Write) -> std::io::Result<()> {
         write!(writer, r#""threads":["#)?;
         let mut threads: Vec<_> = self.threads.values().collect();
-        threads.sort_unstable_by_key(|thread| (thread.pid, !thread.is_main, thread.tid));
+        threads.sort_unstable_by_key(|thread| {
+            (thread.data.pid, !thread.data.is_main, thread.data.tid)
+        });
 
         let mut first_thread = true;
         for thread in threads {
@@ -1028,9 +875,9 @@ impl GeckoCollector {
             first_thread = false;
             self.write_thread(
                 writer,
-                thread,
-                self.thread_spools
-                    .get(&process_thread_key(thread.pid, thread.tid)),
+                &thread.data,
+                thread.spool.as_ref(),
+                thread.has_non_default_weight,
             )?;
         }
         write!(writer, r"],")?;
@@ -1064,8 +911,9 @@ impl GeckoCollector {
     fn write_thread(
         &self,
         writer: &mut impl Write,
-        thread: &ThreadData,
-        spool: Option<&ThreadSampleSpool>,
+        thread: &InternalThreadData,
+        spool: Option<&ThreadSpool<SampleRecord>>,
+        has_non_default_weight: bool,
     ) -> std::io::Result<()> {
         let process_name = self
             .process_names
@@ -1091,7 +939,7 @@ impl GeckoCollector {
         Self::write_process_display_name(writer, process_name, thread.pid)?;
         write!(writer, r#"","#)?;
 
-        Self::write_samples_table(writer, thread.sample_len, spool)?;
+        Self::write_samples_table(writer, thread.sample_len, spool, has_non_default_weight)?;
         Self::write_stack_table(writer, thread)?;
         Self::write_frame_table(writer, thread)?;
         Self::write_func_table(writer, thread)?;
@@ -1110,58 +958,62 @@ impl GeckoCollector {
     fn write_samples_table(
         writer: &mut impl Write,
         sample_len: usize,
-        spool: Option<&ThreadSampleSpool>,
+        spool: Option<&ThreadSpool<SampleRecord>>,
+        has_non_default_weight: bool,
     ) -> std::io::Result<()> {
         write!(writer, r#""samples":{{"stack":["#)?;
         let mut first_stack = true;
-        let delta_sidecar = spool.map(|spool| sidecar_path(&spool.path, "time_deltas.json"));
+        let delta_sidecar = spool.map(|spool| sidecar_path(spool.path(), "time_deltas.json"));
         let weight_sidecar = spool
-            .filter(|spool| spool.has_non_default_weight)
-            .map(|spool| sidecar_path(&spool.path, "weights.json"));
+            .filter(|_| has_non_default_weight)
+            .map(|spool| sidecar_path(spool.path(), "weights.json"));
         let mut delta_writer = match delta_sidecar.as_ref() {
             Some(path) => Some(BufWriter::with_capacity(
-                SPOOL_BUF_CAPACITY,
+                IO_BUF_CAPACITY,
                 File::create(path)?,
             )),
             None => None,
         };
         let mut weight_writer = match weight_sidecar.as_ref() {
             Some(path) => Some(BufWriter::with_capacity(
-                SPOOL_BUF_CAPACITY,
+                IO_BUF_CAPACITY,
                 File::create(path)?,
             )),
             None => None,
         };
         let mut first_delta = true;
         let mut first_weight = true;
-        let actual_len = Self::for_each_thread_spool_record(spool, |record| {
-            if !first_stack {
-                write!(writer, ",")?;
-            }
-            first_stack = false;
-            match record.stack_idx {
-                Some(v) => write!(writer, "{v}")?,
-                None => writer.write_all(b"null")?,
-            }
-
-            if let Some(delta_writer) = delta_writer.as_mut() {
-                if !first_delta {
-                    write!(delta_writer, ",")?;
+        let actual_len = match spool {
+            Some(spool) => spool.for_each_record(|record| {
+                if !first_stack {
+                    write!(writer, ",")?;
                 }
-                first_delta = false;
-                Self::write_millis_from_us(delta_writer, record.delta_us)?;
-            }
-
-            if let Some(weight_writer) = weight_writer.as_mut() {
-                if !first_weight {
-                    write!(weight_writer, ",")?;
+                first_stack = false;
+                match record.stack_idx {
+                    Some(v) => write!(writer, "{v}")?,
+                    None => writer.write_all(b"null")?,
                 }
-                first_weight = false;
-                write!(weight_writer, "{}", record.weight)?;
-            }
 
-            Ok(())
-        })?;
+                if let Some(delta_writer) = delta_writer.as_mut() {
+                    if !first_delta {
+                        write!(delta_writer, ",")?;
+                    }
+                    first_delta = false;
+                    Self::write_millis_from_us(delta_writer, record.delta_us)?;
+                }
+
+                if let Some(weight_writer) = weight_writer.as_mut() {
+                    if !first_weight {
+                        write!(weight_writer, ",")?;
+                    }
+                    first_weight = false;
+                    write!(weight_writer, "{}", record.weight)?;
+                }
+
+                Ok(())
+            })?,
+            None => 0,
+        };
 
         if let Some(delta_writer) = delta_writer.as_mut() {
             delta_writer.flush()?;
@@ -1211,31 +1063,39 @@ impl GeckoCollector {
         }
     }
 
-    fn write_stack_table(writer: &mut impl Write, thread: &ThreadData) -> std::io::Result<()> {
+    fn write_stack_table(
+        writer: &mut impl Write,
+        thread: &InternalThreadData,
+    ) -> std::io::Result<()> {
+        let table = &thread.stack_table;
         write!(writer, r#""stackTable":{{"frame":["#)?;
-        write_display_array(writer, &thread.stack_frames)?;
+        write_display_array(writer, table.frames())?;
         write!(writer, r#"],"category":["#)?;
-        write_display_array(writer, &thread.stack_categories)?;
+        write_display_array(writer, table.categories())?;
         write!(writer, r#"],"subcategory":["#)?;
-        write_repeated_u32(writer, DEFAULT_SUBCATEGORY, thread.stack_frames.len())?;
+        write_repeated_u32(writer, DEFAULT_SUBCATEGORY, table.len())?;
         write!(writer, r#"],"prefix":["#)?;
-        write_option_display_array(writer, &thread.stack_prefixes)?;
-        write!(writer, r#"],"length":{}}},"#, thread.stack_frames.len())?;
+        write_option_display_array(writer, table.prefixes())?;
+        write!(writer, r#"],"length":{}}},"#, table.len())?;
         Ok(())
     }
 
-    fn write_frame_table(writer: &mut impl Write, thread: &ThreadData) -> std::io::Result<()> {
-        let frame_count = thread.frame_funcs.len();
+    fn write_frame_table(
+        writer: &mut impl Write,
+        thread: &InternalThreadData,
+    ) -> std::io::Result<()> {
+        let table = &thread.frame_table;
+        let frame_count = table.len();
         write!(writer, r#""frameTable":{{"address":["#)?;
-        write_display_array(writer, &thread.frame_addresses)?;
+        write_option_display_array(writer, table.addresses())?;
         write!(writer, r#"],"inlineDepth":["#)?;
         write_repeated_u32(writer, 0, frame_count)?;
         write!(writer, r#"],"category":["#)?;
-        write_display_array(writer, &thread.frame_categories)?;
+        write_display_array(writer, table.categories())?;
         write!(writer, r#"],"subcategory":["#)?;
         write_repeated_u32(writer, DEFAULT_SUBCATEGORY, frame_count)?;
         write!(writer, r#"],"func":["#)?;
-        write_display_array(writer, &thread.frame_funcs)?;
+        write_display_array(writer, table.funcs())?;
         write!(writer, r#"],"nativeSymbol":["#)?;
         write_null_array(writer, frame_count)?;
         write!(writer, r#"],"innerWindowID":["#)?;
@@ -1243,74 +1103,89 @@ impl GeckoCollector {
         write!(writer, r#"],"implementation":["#)?;
         write_null_array(writer, frame_count)?;
         write!(writer, r#"],"line":["#)?;
-        write_option_display_array(writer, &thread.frame_lines)?;
+        write_option_display_array(writer, table.lines())?;
         write!(writer, r#"],"column":["#)?;
-        write_option_display_array(writer, &thread.frame_columns)?;
+        write_option_display_array(writer, table.columns())?;
         write!(writer, r#"],"optimizations":["#)?;
         write_null_array(writer, frame_count)?;
         write!(writer, r#"],"length":{frame_count}}},"#)?;
         Ok(())
     }
 
-    fn write_func_table(writer: &mut impl Write, thread: &ThreadData) -> std::io::Result<()> {
-        let func_count = thread.func_names.len();
+    fn write_func_table(
+        writer: &mut impl Write,
+        thread: &InternalThreadData,
+    ) -> std::io::Result<()> {
+        let table = &thread.func_table;
+        let func_count = table.len();
         write!(writer, r#""funcTable":{{"name":["#)?;
-        write_display_array(writer, &thread.func_names)?;
+        write_display_array(writer, table.names())?;
         write!(writer, r#"],"isJS":["#)?;
-        write_display_array(writer, &thread.func_is_js)?;
+        write_display_array(writer, table.is_js())?;
         write!(writer, r#"],"relevantForJS":["#)?;
-        write_display_array(writer, &thread.func_is_js)?;
+        write_display_array(writer, table.is_js())?;
         write!(writer, r#"],"resource":["#)?;
-        write_option_display_array(writer, &thread.func_resources)?;
+        write_option_display_array(writer, table.resources())?;
         write!(writer, r#"],"fileName":["#)?;
-        write_option_display_array(writer, &thread.func_filenames)?;
+        write_option_display_array(writer, table.filenames())?;
         write!(writer, r#"],"lineNumber":["#)?;
-        write_option_display_array(writer, &thread.func_line_numbers)?;
+        write_option_display_array(writer, table.line_numbers())?;
         write!(writer, r#"],"columnNumber":["#)?;
-        write_option_display_array(writer, &thread.func_column_numbers)?;
+        write_option_display_array(writer, table.column_numbers())?;
         write!(writer, r#"],"length":{func_count}}},"#)?;
         Ok(())
     }
 
-    fn write_resource_table(writer: &mut impl Write, thread: &ThreadData) -> std::io::Result<()> {
-        let resource_count = thread.resource_names.len();
+    fn write_resource_table(
+        writer: &mut impl Write,
+        thread: &InternalThreadData,
+    ) -> std::io::Result<()> {
+        let table = &thread.resource_table;
+        let resource_count = table.len();
         write!(writer, r#""resourceTable":{{"lib":["#)?;
         write_null_array(writer, resource_count)?;
         write!(writer, r#"],"name":["#)?;
-        write_display_array(writer, &thread.resource_names)?;
+        write_display_array(writer, table.names())?;
         write!(writer, r#"],"host":["#)?;
         write_null_array(writer, resource_count)?;
         write!(writer, r#"],"type":["#)?;
-        write_display_array(writer, &thread.resource_types)?;
+        write_display_array(writer, table.types())?;
         write!(writer, r#"],"length":{resource_count}}},"#)?;
         Ok(())
     }
 
-    fn write_markers_table(writer: &mut impl Write, thread: &ThreadData) -> std::io::Result<()> {
+    fn write_markers_table(
+        writer: &mut impl Write,
+        thread: &InternalThreadData,
+    ) -> std::io::Result<()> {
+        let table = &thread.marker_table;
         write!(writer, r#""markers":{{"name":["#)?;
-        write_display_array(writer, &thread.marker_names)?;
+        write_display_array(writer, table.names())?;
         write!(writer, r#"],"startTime":["#)?;
-        write_display_array(writer, &thread.marker_start_times)?;
+        write_display_array(writer, table.start_times())?;
         write!(writer, r#"],"endTime":["#)?;
-        write_display_array(writer, &thread.marker_end_times)?;
+        write_display_array(writer, table.end_times())?;
         write!(writer, r#"],"phase":["#)?;
-        write_display_array(writer, &thread.marker_phases)?;
+        write_display_array(writer, table.phases())?;
         write!(writer, r#"],"category":["#)?;
-        write_display_array(writer, &thread.marker_categories)?;
+        write_display_array(writer, table.categories())?;
         write!(writer, r#"],"data":["#)?;
-        for (i, data) in thread.marker_data.iter().enumerate() {
+        for (i, data) in table.data().iter().enumerate() {
             if i > 0 {
                 write!(writer, ",")?;
             }
             Self::write_marker_data(writer, data)?;
         }
-        write!(writer, r#"],"length":{}}}}}"#, thread.marker_names.len())?;
+        write!(writer, r#"],"length":{}}}}}"#, table.len())?;
         Ok(())
     }
 
-    fn write_marker_data(writer: &mut impl Write, data: &MarkerData) -> std::io::Result<()> {
+    fn write_marker_data(
+        writer: &mut impl Write,
+        data: &InternalMarkerData,
+    ) -> std::io::Result<()> {
         match data {
-            MarkerData::StateTransition {
+            InternalMarkerData::StateTransition {
                 marker_type,
                 duration,
                 tid,
@@ -1334,23 +1209,23 @@ impl GeckoCollector {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FrameData {
     Python {
-        name_idx: u32,
-        file_idx: u32,
+        name_idx: StringIdx,
+        file_idx: StringIdx,
         lineno: i32,
         column: i32,
     },
     Native {
-        name_idx: u32,
-        file_idx: u32,
-        resource_idx: u32,
+        name_idx: StringIdx,
+        file_idx: StringIdx,
+        resource_name_idx: StringIdx,
         line: Option<i32>,
         column: Option<i32>,
         function_start_line: Option<i32>,
         function_start_column: Option<i32>,
-        address: i32,
+        address: Option<u64>,
     },
 }
 
@@ -1397,48 +1272,29 @@ impl Collector for GeckoCollector {
 
         self.flush_thread_spools()?;
 
-        let snap_path = PathBuf::from(output);
-        let tmp_path = sidecar_path(&snap_path, "snap.tmp");
-        remove_file_quiet(&tmp_path);
-
-        let file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::with_capacity(SPOOL_BUF_CAPACITY, file);
-        self.write_json(&mut writer)?;
-        writer.flush()?;
-        drop(writer);
-
-        std::fs::rename(&tmp_path, &snap_path)?;
-        Ok(())
+        write_atomic(Path::new(output), "snap.tmp", IO_BUF_CAPACITY, |writer| {
+            self.write_json(writer)
+        })
     }
 
     fn finish(self: Box<Self>, _output: &str) -> std::io::Result<()> {
         let mut this = *self;
         if this.threads.is_empty() {
             remove_file_quiet(&this.output_path);
-            this.cleanup_spool();
             return Ok(());
         }
 
-        this.finalize_markers();
+        this.finalize_markers()?;
         this.flush_thread_spools()?;
 
         if this.sample_count == 0 {
             remove_file_quiet(&this.output_path);
-            this.cleanup_spool();
             return Ok(());
         }
 
-        let final_path = sidecar_path(&this.output_path, "final.tmp");
-        remove_file_quiet(&final_path);
-
-        let file = File::create(&final_path)?;
-        let mut writer = BufWriter::with_capacity(SPOOL_BUF_CAPACITY, file);
-        this.write_json(&mut writer)?;
-        writer.flush()?;
-        drop(writer);
-
-        std::fs::rename(&final_path, &this.output_path)?;
-        this.cleanup_spool();
+        write_atomic(&this.output_path, "final.tmp", IO_BUF_CAPACITY, |writer| {
+            this.write_json(writer)
+        })?;
 
         Ok(())
     }
@@ -1458,7 +1314,7 @@ impl Collector for GeckoCollector {
         timestamp_us: u64,
         status: ThreadStatus,
     ) -> io::Result<bool> {
-        Ok(self.replay_prepare_sample_status(process_id, thread_id, timestamp_us, status))
+        self.replay_prepare_sample_status(process_id, thread_id, timestamp_us, status)
     }
 
     fn replay_collect_prepared(
@@ -1473,5 +1329,126 @@ impl Collector for GeckoCollector {
 
     fn sample_count(&self) -> u64 {
         self.sample_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thread::GeckoFrameArgs;
+    use super::*;
+
+    #[test]
+    fn table_writers_preserve_serialized_schema() {
+        let mut thread = InternalThreadData::new(1, 7, false);
+        let frame_args = || GeckoFrameArgs {
+            name_idx: StringIdx(1),
+            file_idx: StringIdx(2),
+            resource_name_idx: StringIdx(3),
+            line: Some(10),
+            column: None,
+            func_line: Some(4),
+            func_column: Some(5),
+            address: Some(99),
+            is_python: true,
+        };
+
+        assert_eq!(
+            thread.intern_stack_frame(frame_args(), None).unwrap(),
+            StackIdx(0)
+        );
+        assert_eq!(
+            thread.intern_stack_frame(frame_args(), None).unwrap(),
+            StackIdx(0)
+        );
+        thread
+            .add_marker(
+                StringIdx(4),
+                1.5,
+                2.5,
+                Category::Gil,
+                InternalMarkerData::StateTransition {
+                    marker_type: "GIL",
+                    duration: 1.25,
+                    tid: 7,
+                },
+            )
+            .unwrap();
+
+        let mut output = Vec::new();
+        GeckoCollector::write_stack_table(&mut output, &thread).unwrap();
+        GeckoCollector::write_frame_table(&mut output, &thread).unwrap();
+        GeckoCollector::write_func_table(&mut output, &thread).unwrap();
+        GeckoCollector::write_resource_table(&mut output, &thread).unwrap();
+        GeckoCollector::write_markers_table(&mut output, &thread).unwrap();
+
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            concat!(
+                r#""stackTable":{"frame":[0],"category":[1],"subcategory":[0],"prefix":[null],"length":1},"#,
+                r#""frameTable":{"address":[99],"inlineDepth":[0],"category":[1],"subcategory":[0],"func":[0],"nativeSymbol":[null],"innerWindowID":[null],"implementation":[null],"line":[10],"column":[null],"optimizations":[null],"length":1},"#,
+                r#""funcTable":{"name":[1],"isJS":[true],"relevantForJS":[true],"resource":[0],"fileName":[2],"lineNumber":[4],"columnNumber":[5],"length":1},"#,
+                r#""resourceTable":{"lib":[null],"name":[3],"host":[null],"type":[1],"length":1},"#,
+                r#""markers":{"name":[4],"startTime":[1.5],"endTime":[2.5],"phase":[1],"category":[4],"data":[{"type":"GIL","duration":1.25,"tid":7}],"length":1}}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn finalized_markers_preserve_canonical_string_and_thread_order() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let output = std::env::temp_dir().join(format!(
+            "chronon-gecko-marker-order-{}-{unique}.json",
+            std::process::id()
+        ));
+        let mut collector =
+            GeckoCollector::new(&output, 0, std::num::NonZeroU64::new(1_000)).unwrap();
+
+        collector
+            .observe_thread_status(1, 7, ThreadStatus::HAS_EXCEPTION, 1.0)
+            .unwrap();
+        collector
+            .observe_thread_status(2, 7, ThreadStatus::IN_GC, 1.0)
+            .unwrap();
+        collector.last_seen_time_ms = 2.0;
+        collector.finalize_markers().unwrap();
+
+        let strings: Vec<_> = collector
+            .strings
+            .strings
+            .iter()
+            .map(|string| string.as_ref())
+            .collect();
+        assert_eq!(
+            strings,
+            [
+                "(root)",
+                "No GIL",
+                "Off CPU",
+                "GC Collecting",
+                "Has Exception",
+                "No Exception",
+            ]
+        );
+
+        let marker_names = |thread_key| {
+            collector.threads[&thread_key]
+                .data
+                .marker_table
+                .names()
+                .iter()
+                .map(|name| collector.strings.strings[u32::from(*name) as usize].as_ref())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            marker_names(ThreadKey::new(1, 7)),
+            ["No GIL", "Off CPU", "Has Exception"]
+        );
+        assert_eq!(
+            marker_names(ThreadKey::new(2, 7)),
+            ["No GIL", "Off CPU", "GC Collecting", "No Exception"]
+        );
     }
 }

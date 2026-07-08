@@ -2,8 +2,6 @@
 
 use colored::{Color, Colorize};
 
-use chronon::stats::ErrorStatsFormatter;
-
 use super::output::{write_status, write_status_line};
 use super::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 
@@ -308,8 +306,8 @@ fn print_section_header(title: &str, color: Color) {
     statusln!("{}", separator.color(color).bold());
 }
 
-fn print_stat(label: &str, value: &str, color: Color) {
-    statusln!("  {} {}", label.cyan(), value.color(color));
+fn print_stat(label: &str, value: impl std::fmt::Display, color: Color) {
+    statusln!("  {} {}", label.cyan(), value.to_string().color(color));
 }
 
 fn percentage_bar_color(pct: f64) -> Color {
@@ -406,26 +404,26 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     statusln!("\n{}", "Basic Statistics:".cyan().bold());
     print_stat(
         "Wall time:",
-        &format!("{:.3} seconds", stats.wall_time_secs),
+        format!("{:.3} seconds", stats.wall_time_secs),
         Color::Yellow,
     );
     print_stat(
         "Total attempts:",
-        &format!("{}", stats.counts.total_attempts),
+        format!("{}", stats.counts.total_attempts),
         Color::Magenta,
     );
     print_stat(
         stats.success_label(),
-        &format!("{}", stats.counts.successful_count),
+        format!("{}", stats.counts.successful_count),
         Color::Green,
     );
     print_stat(
         stats.failure_label(),
-        &format!("{}", stats.counts.failed_count),
+        format!("{}", stats.counts.failed_count),
         Color::Red,
     );
     if let Some((label, value)) = stats.extra_basic_stat() {
-        print_stat(label, &format!("{value}"), Color::Magenta);
+        print_stat(label, value, Color::Magenta);
     }
 
     let success_rate = stats.success_rate();
@@ -453,39 +451,39 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     statusln!("\n{}", "Performance Metrics:".cyan().bold());
     print_stat(
         "Average call time:",
-        &format!("{average_call_time_us:.2} \u{b5}s"),
+        format!("{average_call_time_us:.2} \u{b5}s"),
         Color::Yellow,
     );
     print_stat(
         "Work rate:",
-        &format!("{work_rate_hz:.1} calls/sec"),
+        format!("{work_rate_hz:.1} calls/sec"),
         Color::Magenta,
     );
     print_stat(
         sample_rate_label,
-        &format!("{sample_rate_hz:.1} {sample_rate_unit}"),
+        format!("{sample_rate_hz:.1} {sample_rate_unit}"),
         Color::Magenta,
     );
     print_stat(
         "Total work time:",
-        &format!("{:.3} seconds", stats.total_work_time_secs),
+        format!("{:.3} seconds", stats.total_work_time_secs),
         Color::Yellow,
     );
     print_stat(
         "Work efficiency:",
-        &format!("{work_efficiency:.1}%"),
+        format!("{work_efficiency:.1}%"),
         efficiency_color,
     );
 
     if stats.impact.show {
         print_stat(
             "Target stopped % of runtime:",
-            &format!("{:.1}%", stats.target_stopped_pct()),
+            format!("{:.1}%", stats.target_stopped_pct()),
             Color::Yellow,
         );
         print_stat(
             "Estimated stop-induced slowdown:",
-            &stats.estimated_slowdown_display(),
+            stats.estimated_slowdown_display(),
             Color::Yellow,
         );
 
@@ -510,333 +508,440 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     }
 }
 
-pub(crate) fn unwinder_stats_summary_json(
-    unwinder: &InitializedAnyUnwinder,
-    stats: &chronon::UnwinderStats,
-) -> serde_json::Value {
+#[derive(Clone, Copy)]
+enum UnwinderStatValue {
+    Count(u64),
+    Ratio(f64),
+}
+
+impl UnwinderStatValue {
+    fn json(self) -> serde_json::Value {
+        match self {
+            Self::Count(value) => json!(value),
+            Self::Ratio(value) => json!(value),
+        }
+    }
+
+    fn display(self) -> String {
+        match self {
+            Self::Count(value) => value.to_string(),
+            Self::Ratio(value) => format!("{:.1}%", value * 100.0),
+        }
+    }
+}
+
+struct UnwinderStatRow {
+    key: &'static str,
+    label: &'static str,
+    value: UnwinderStatValue,
+    color: Color,
+}
+
+impl UnwinderStatRow {
+    fn count(key: &'static str, label: &'static str, value: u64, color: Color) -> Self {
+        Self {
+            key,
+            label,
+            value: UnwinderStatValue::Count(value),
+            color,
+        }
+    }
+
+    fn ratio(key: &'static str, label: &'static str, value: f64, color: Color) -> Self {
+        Self {
+            key,
+            label,
+            value: UnwinderStatValue::Ratio(value),
+            color,
+        }
+    }
+}
+
+macro_rules! stat_rows {
+    ($($kind:ident($key:literal, $label:literal, $value:expr, $color:ident)),* $(,)?) => {
+        vec![$(
+            UnwinderStatRow::$kind($key, $label, $value, Color::$color)
+        ),*]
+    };
+}
+
+struct UnwinderStatSection {
+    key: &'static str,
+    title: &'static str,
+    rows: Vec<UnwinderStatRow>,
+}
+
+pub(crate) struct UnwinderStatsSummary {
+    total_samples: u64,
+    memory_reads: u64,
+    memory_bytes_read: u64,
+    frame_cache: Option<UnwinderStatSection>,
+    sections: Vec<UnwinderStatSection>,
+}
+
+impl UnwinderStatsSummary {
+    pub(crate) fn new(unwinder: &InitializedAnyUnwinder, stats: &chronon::UnwinderStats) -> Self {
+        let frame_cache = unwinder.frame_cache().map(|cache| {
+            let stats = cache.stats();
+            let attempts = stats.hits + stats.partial_hits + stats.misses;
+            UnwinderStatSection {
+                key: "frame_cache",
+                title: "Frame Cache:",
+                rows: stat_rows![
+                    count("hits", "Cache hits:", stats.hits, Green),
+                    count("partial_hits", "Partial hits:", stats.partial_hits, Yellow),
+                    count("misses", "Cache misses:", stats.misses, Red),
+                    ratio(
+                        "hit_rate",
+                        "Hit rate:",
+                        fraction(stats.hits, attempts),
+                        Green
+                    ),
+                    count(
+                        "frames_from_cache",
+                        "Frames served from cache:",
+                        stats.frames_from_cache,
+                        Magenta
+                    ),
+                    count(
+                        "stale_invalidations",
+                        "Stale invalidations:",
+                        stats.stale_invalidations,
+                        Yellow
+                    ),
+                ],
+            }
+        });
+
+        let mut sections = Vec::with_capacity(3);
+        if let Some(cache) = unwinder.code_object_cache_stats() {
+            sections.push(UnwinderStatSection {
+                key: "code_object_cache",
+                title: "Code Object Cache:",
+                rows: stat_rows![
+                    count("hits", "Cache hits:", cache.hits, Green),
+                    count("misses", "Cache misses:", cache.misses, Red),
+                    ratio(
+                        "hit_rate",
+                        "Hit rate:",
+                        fraction(cache.hits, cache.hits + cache.misses),
+                        Green
+                    ),
+                    count(
+                        "invalidations",
+                        "Invalidations:",
+                        cache.invalidations,
+                        Yellow
+                    ),
+                ],
+            });
+        }
+        if let Some(cache) = unwinder.tlbc_cache_stats() {
+            sections.push(UnwinderStatSection {
+                key: "tlbc_cache",
+                title: "TLBC Cache (free-threaded):",
+                rows: stat_rows![
+                    count("hits", "Cache hits:", cache.hits, Green),
+                    count("misses", "Cache misses:", cache.misses, Red),
+                    ratio(
+                        "hit_rate",
+                        "Hit rate:",
+                        fraction(cache.hits, cache.hits + cache.misses),
+                        Green
+                    ),
+                    count(
+                        "invalidations",
+                        "Invalidations:",
+                        cache.invalidations,
+                        Yellow
+                    ),
+                    count(
+                        "stale_removals",
+                        "Stale removals:",
+                        cache.stale_removals,
+                        Yellow
+                    ),
+                    count(
+                        "lookup_failures",
+                        "Lookup failures:",
+                        stats.tlbc_lookup_failures,
+                        Red
+                    ),
+                ],
+            });
+        }
+        if let Some(native) = unwinder.native_unwinder_stats() {
+            sections.push(UnwinderStatSection {
+                key: "native_unwinding",
+                title: "Native Unwinding:",
+                rows: stat_rows![
+                    count(
+                        "samples_captured",
+                        "Samples captured:",
+                        native.samples_captured(),
+                        Magenta
+                    ),
+                    count(
+                        "frames_unwound",
+                        "Frames unwound:",
+                        native.frames_unwound(),
+                        Green
+                    ),
+                    count(
+                        "symbols_resolved",
+                        "Symbols resolved:",
+                        native.symbols_resolved(),
+                        Green
+                    ),
+                    count(
+                        "symbol_failures",
+                        "Symbol failures:",
+                        native.symbol_failures(),
+                        Red
+                    ),
+                    ratio(
+                        "symbol_success_rate",
+                        "Symbol success rate:",
+                        native.symbol_success_rate(),
+                        Green
+                    ),
+                    count(
+                        "module_refreshes",
+                        "Module refreshes:",
+                        native.module_refreshes(),
+                        Yellow
+                    ),
+                ],
+            });
+        }
+
+        Self {
+            total_samples: stats.total_samples,
+            memory_reads: stats.memory_reads,
+            memory_bytes_read: stats.memory_bytes_read,
+            frame_cache,
+            sections,
+        }
+    }
+
+    fn all_sections(&self) -> impl Iterator<Item = &UnwinderStatSection> {
+        self.frame_cache.iter().chain(&self.sections)
+    }
+}
+
+pub(crate) fn unwinder_stats_summary_json(summary: &UnwinderStatsSummary) -> serde_json::Value {
     let mut value = json!({
-        "total_samples": stats.total_samples,
-        "memory_reads": stats.memory_reads,
-        "memory_bytes_read": stats.memory_bytes_read,
+        "total_samples": summary.total_samples,
+        "memory_reads": summary.memory_reads,
+        "memory_bytes_read": summary.memory_bytes_read,
     });
-
-    if let Some(frame_cache) = unwinder.frame_cache() {
-        let fc_stats = frame_cache.stats();
-        value["frame_cache"] = json!({
-            "hits": fc_stats.hits,
-            "partial_hits": fc_stats.partial_hits,
-            "misses": fc_stats.misses,
-            "frames_from_cache": fc_stats.frames_from_cache,
-            "stale_invalidations": fc_stats.stale_invalidations,
-        });
-    }
-
-    if let Some(co_stats) = unwinder.code_object_cache_stats() {
-        value["code_object_cache"] = json!({
-            "hits": co_stats.hits,
-            "misses": co_stats.misses,
-            "invalidations": co_stats.invalidations,
-        });
-    }
-
-    if let Some(tlbc_stats) = unwinder.tlbc_cache_stats() {
-        value["tlbc_cache"] = json!({
-            "hits": tlbc_stats.hits,
-            "misses": tlbc_stats.misses,
-            "invalidations": tlbc_stats.invalidations,
-            "stale_removals": tlbc_stats.stale_removals,
-            "lookup_failures": stats.tlbc_lookup_failures,
-        });
-    }
-
-    if let Some(native) = unwinder.native_unwinder_stats() {
-        value["native_unwinding"] = json!({
-            "samples_captured": native.samples_captured(),
-            "frames_unwound": native.frames_unwound(),
-            "symbols_resolved": native.symbols_resolved(),
-            "symbol_failures": native.symbol_failures(),
-            "symbol_success_rate": native.symbol_success_rate(),
-            "module_refreshes": native.module_refreshes(),
-        });
+    for section in summary.all_sections() {
+        let mut rows = serde_json::Map::with_capacity(section.rows.len());
+        for row in &section.rows {
+            if row.key != "hit_rate" {
+                rows.insert(row.key.to_string(), row.value.json());
+            }
+        }
+        value[section.key] = serde_json::Value::Object(rows);
     }
     value
 }
 
-pub(crate) fn print_unwinder_stats_summary(unwinder: &InitializedAnyUnwinder) {
-    let Ok(stats) = unwinder.get_stats() else {
-        return;
-    };
-
+pub(crate) fn print_unwinder_stats_summary(summary: &UnwinderStatsSummary) {
     print_section_header("Unwinder Statistics", Color::Cyan);
 
     statusln!("\n{}", "Frame Cache:".bold());
-    print_stat(
-        "Total samples:",
-        &format!("{}", stats.total_samples),
-        Color::Magenta,
-    );
-
-    if let Some(frame_cache) = unwinder.frame_cache() {
-        let fc_stats = frame_cache.stats();
-        let total_cache_attempts = fc_stats.hits + fc_stats.partial_hits + fc_stats.misses;
-
-        print_stat("Cache hits:", &format!("{}", fc_stats.hits), Color::Green);
-        print_stat(
-            "Partial hits:",
-            &format!("{}", fc_stats.partial_hits),
-            Color::Yellow,
-        );
-        print_stat("Cache misses:", &format!("{}", fc_stats.misses), Color::Red);
-        print_stat(
-            "Hit rate:",
-            &format!("{:.1}%", percent(fc_stats.hits, total_cache_attempts)),
-            Color::Green,
-        );
-        print_stat(
-            "Frames served from cache:",
-            &format!("{}", fc_stats.frames_from_cache),
-            Color::Magenta,
-        );
-        print_stat(
-            "Stale invalidations:",
-            &format!("{}", fc_stats.stale_invalidations),
-            Color::Yellow,
-        );
+    print_stat("Total samples:", summary.total_samples, Color::Magenta);
+    if let Some(section) = summary.frame_cache.as_ref() {
+        print_unwinder_stat_rows(section);
     } else {
         statusln!("  {} disabled", "Cache:".cyan());
     }
 
-    if let Some(co_stats) = unwinder.code_object_cache_stats() {
-        let attempts = co_stats.hits + co_stats.misses;
-        statusln!("\n{}", "Code Object Cache:".bold());
-        print_stat("Cache hits:", &format!("{}", co_stats.hits), Color::Green);
-        print_stat("Cache misses:", &format!("{}", co_stats.misses), Color::Red);
-        print_stat(
-            "Hit rate:",
-            &format!("{:.1}%", percent(co_stats.hits, attempts)),
-            Color::Green,
-        );
-        print_stat(
-            "Invalidations:",
-            &format!("{}", co_stats.invalidations),
-            Color::Yellow,
-        );
-    }
-
-    if let Some(tlbc_stats) = unwinder.tlbc_cache_stats() {
-        let attempts = tlbc_stats.hits + tlbc_stats.misses;
-        statusln!("\n{}", "TLBC Cache (free-threaded):".bold());
-        print_stat("Cache hits:", &format!("{}", tlbc_stats.hits), Color::Green);
-        print_stat(
-            "Cache misses:",
-            &format!("{}", tlbc_stats.misses),
-            Color::Red,
-        );
-        print_stat(
-            "Hit rate:",
-            &format!("{:.1}%", percent(tlbc_stats.hits, attempts)),
-            Color::Green,
-        );
-        print_stat(
-            "Invalidations:",
-            &format!("{}", tlbc_stats.invalidations),
-            Color::Yellow,
-        );
-        print_stat(
-            "Stale removals:",
-            &format!("{}", tlbc_stats.stale_removals),
-            Color::Yellow,
-        );
-        print_stat(
-            "Lookup failures:",
-            &format!("{}", stats.tlbc_lookup_failures),
-            Color::Red,
-        );
-    }
-
-    if let Some(native) = unwinder.native_unwinder_stats() {
-        statusln!("\n{}", "Native Unwinding:".bold());
-        print_stat(
-            "Samples captured:",
-            &format!("{}", native.samples_captured()),
-            Color::Magenta,
-        );
-        print_stat(
-            "Frames unwound:",
-            &format!("{}", native.frames_unwound()),
-            Color::Green,
-        );
-        print_stat(
-            "Symbols resolved:",
-            &format!("{}", native.symbols_resolved()),
-            Color::Green,
-        );
-        print_stat(
-            "Symbol failures:",
-            &format!("{}", native.symbol_failures()),
-            Color::Red,
-        );
-        print_stat(
-            "Symbol success rate:",
-            &format!("{:.1}%", native.symbol_success_rate() * 100.0),
-            Color::Green,
-        );
-        print_stat(
-            "Module refreshes:",
-            &format!("{}", native.module_refreshes()),
-            Color::Yellow,
-        );
+    for section in &summary.sections {
+        statusln!("\n{}", section.title.bold());
+        print_unwinder_stat_rows(section);
     }
 
     statusln!("\n{}", "Memory:".bold());
-    let bytes_mb = stats.memory_bytes_read as f64 / (1024.0 * 1024.0);
+    let bytes_mb = summary.memory_bytes_read as f64 / (1024.0 * 1024.0);
     statusln!(
         "  {} {} ({})",
         "Read operations:".cyan(),
-        format!("{}", stats.memory_reads).magenta(),
+        summary.memory_reads.to_string().magenta(),
         format!("{bytes_mb:.1} MB").yellow()
     );
 }
 
-/// Percentage of `hits` out of `total`, returning 0.0 when `total` is zero.
-fn percent(hits: u64, total: u64) -> f64 {
+fn print_unwinder_stat_rows(section: &UnwinderStatSection) {
+    for row in &section.rows {
+        print_stat(row.label, row.value.display(), row.color);
+    }
+}
+
+fn fraction(part: u64, total: u64) -> f64 {
     if total > 0 {
-        (hits as f64 / total as f64) * 100.0
+        part as f64 / total as f64
     } else {
         0.0
     }
 }
 
-pub(crate) fn failed_sample_stats_json(
-    stats: &chronon::UnwinderStats,
+/// Percentage of `hits` out of `total`, returning 0.0 when `total` is zero.
+fn percent(hits: u64, total: u64) -> f64 {
+    fraction(hits, total) * 100.0
+}
+
+struct FailedSampleEntry {
+    kind: chronon::SampleErrorKind,
+    count: u64,
+}
+
+pub(crate) struct FailedSampleSummary {
     sample_count: u64,
-) -> serde_json::Value {
-    let total_errors = stats.error_stats.total();
-    let errors: Vec<_> = stats
-        .error_stats
-        .iter_nonzero()
-        .map(|(kind, count)| {
+    successful: u64,
+    total_errors: u64,
+    errors: Vec<FailedSampleEntry>,
+}
+
+impl FailedSampleSummary {
+    pub(crate) fn new(stats: &chronon::UnwinderStats, sample_count: u64) -> Self {
+        // Error entries are recorded per thread, so the denominator must use
+        // the per-thread sample count rather than per-iteration total_samples.
+        let total_errors = stats.error_stats.total();
+        Self {
+            sample_count,
+            successful: sample_count.saturating_sub(total_errors),
+            total_errors,
+            errors: stats
+                .error_stats
+                .iter_nonzero()
+                .map(|(kind, count)| FailedSampleEntry { kind, count })
+                .collect(),
+        }
+    }
+}
+
+pub(crate) fn failed_sample_stats_json(summary: &FailedSampleSummary) -> serde_json::Value {
+    let errors: Vec<_> = summary
+        .errors
+        .iter()
+        .map(|entry| {
             json!({
-                "kind": kind.description(),
-                "category": kind.category(),
-                "count": count,
+                "kind": entry.kind.description(),
+                "category": entry.kind.category(),
+                "count": entry.count,
             })
         })
         .collect();
 
     json!({
         "overview": {
-            "total_samples": sample_count,
-            "successful_samples": sample_count.saturating_sub(total_errors),
-            "total_errors": total_errors,
+            "total_samples": summary.sample_count,
+            "successful_samples": summary.successful,
+            "total_errors": summary.total_errors,
         },
         "errors": errors,
     })
 }
 
-pub(crate) fn print_failed_sample_stats(stats: &chronon::UnwinderStats, sample_count: u64) {
+pub(crate) fn print_failed_sample_stats(summary: &FailedSampleSummary) {
     print_section_header("Failed Sample Statistics", Color::Cyan);
 
-    // Use sample_count (per-thread) as the denominator, not stats.total_samples
-    // (per-iteration). The error_stats entries are recorded per-thread, so the
-    // denominator must also be per-thread for consistent percentages.
-    let successful = sample_count.saturating_sub(stats.error_stats.total());
-    let formatter = ErrorStatsFormatter::new(&stats.error_stats, sample_count, successful);
-    let mut output = String::new();
-    if formatter.write_to(&mut output).is_ok() {
-        for line in output.lines() {
-            print_stats_line(line);
-        }
-    }
-}
-
-fn print_stats_line(line: &str) {
-    let line = line
-        .replace("Failed:", "Failed samples:")
-        .replace("No sample errors", "No failed samples");
-    if line.starts_with("Overview:") || (line.ends_with(':') && !line.contains('\u{25cf}')) {
-        statusln!("{}", line.bold());
-    } else if line.contains('\u{25cf}') {
-        print_error_entry(&line);
-    } else if line.contains("Total samples:")
-        || line.contains("Successful:")
-        || line.contains("Failed samples:")
-    {
-        print_overview_line(&line);
-    } else if line.contains("No failed samples") {
-        statusln!("  {}", line.trim().green());
-    } else {
-        statusln!("{line}");
-    }
-}
-
-fn print_overview_line(line: &str) {
-    if let Some((label, rest)) = line.split_once(':') {
-        let label = label.trim();
-        let value = rest.trim();
-
-        let color = if label.contains("Failed") {
-            if value.starts_with('0') {
-                Color::Green
-            } else {
-                Color::Yellow
-            }
-        } else if label.contains("Successful") {
+    statusln!("\n{}", "Overview:".bold());
+    print_stat(
+        "Total samples:",
+        format_count(summary.sample_count),
+        Color::Magenta,
+    );
+    print_stat(
+        "Successful:",
+        format!(
+            "{} ({:.2}%)",
+            format_count(summary.successful),
+            percent(summary.successful, summary.sample_count)
+        ),
+        Color::Green,
+    );
+    print_stat(
+        "Sample errors:",
+        format!(
+            "{} ({:.2}%)",
+            format_count(summary.total_errors),
+            percent(summary.total_errors, summary.sample_count)
+        ),
+        if summary.total_errors == 0 {
             Color::Green
         } else {
-            Color::Magenta
-        };
+            Color::Yellow
+        },
+    );
 
-        statusln!("  {} {}", format!("{label}:").cyan(), value.color(color));
-    } else {
-        statusln!("{line}");
+    if summary.total_errors == 0 {
+        statusln!("\n  {}", "No failed samples recorded".green());
+        return;
     }
-}
 
-fn parse_percentage_color(text: &str) -> Color {
-    let Some(pct_start) = text.find('(') else {
-        return Color::Yellow;
-    };
-    let Some(pct_end) = text.find('%') else {
-        return Color::Yellow;
-    };
-    text[pct_start + 1..pct_end]
-        .trim()
-        .parse::<f64>()
-        .map(percentage_bar_color)
-        .unwrap_or(Color::Yellow)
-}
+    let description_width = summary
+        .errors
+        .iter()
+        .map(|entry| entry.kind.description().len() + 1)
+        .max()
+        .unwrap_or(24)
+        .max(24);
+    let mut current_category = "";
 
-fn print_error_entry(line: &str) {
-    if let Some(bullet_pos) = line.find('\u{25cf}') {
-        let after_bullet = &line[bullet_pos + '\u{25cf}'.len_utf8()..];
-        let pct_color = parse_percentage_color(after_bullet);
+    for entry in &summary.errors {
+        if entry.kind.category() != current_category {
+            current_category = entry.kind.category();
+            statusln!("\n{}", format!("{current_category}:").bold());
+        }
 
-        let bar_start = after_bullet
-            .find(['\u{2588}', '\u{2591}'])
-            .unwrap_or(after_bullet.len());
-        let (text_part, bar_part) = after_bullet.split_at(bar_start);
+        let error_percentage = percent(entry.count, summary.total_errors);
+        let sample_percentage = percent(entry.count, summary.sample_count);
+        let text = format!(
+            "{:<description_width$} {:>8} ({:>5.1}% of errors, {:>5.2}% of samples)  ",
+            format!("{}:", entry.kind.description()),
+            format_count(entry.count),
+            error_percentage,
+            sample_percentage,
+        );
+        statusprint!("  {} {}", "\u{25cf}".cyan(), text.cyan());
 
-        statusprint!("  {} {}", "\u{25cf}".cyan(), text_part.trim().cyan());
-
-        for c in bar_part.chars() {
-            if c == '\u{2588}' {
-                statusprint!("{}", format!("{c}").color(pct_color));
+        for character in percentage_bar(error_percentage).chars() {
+            if character == '\u{2588}' {
+                statusprint!(
+                    "{}",
+                    character
+                        .to_string()
+                        .color(percentage_bar_color(error_percentage))
+                );
             } else {
-                statusprint!("{}", format!("{c}").bright_black());
+                statusprint!("{}", character.to_string().bright_black());
             }
         }
         statusln!();
-    } else {
-        statusln!("{line}");
     }
+}
+
+fn format_count(count: u64) -> String {
+    let digits = count.to_string();
+    let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, character) in digits.chars().rev().enumerate() {
+        if index > 0 && index % 3 == 0 {
+            formatted.push(',');
+        }
+        formatted.push(character);
+    }
+    formatted.chars().rev().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        failed_sample_stats_json, percentage_bar, sampling_stats_summary_json, ImpactMetrics,
-        PhaseTimingSummary, SamplingCounts, SamplingStatsSummary, BREAKDOWN_BAR_WIDTH,
+        failed_sample_stats_json, format_count, percentage_bar, sampling_stats_summary_json,
+        FailedSampleSummary, ImpactMetrics, PhaseTimingSummary, SamplingCounts,
+        SamplingStatsSummary, BREAKDOWN_BAR_WIDTH,
     };
     use chronon::{SampleErrorKind, UnwinderStats};
 
@@ -883,7 +988,8 @@ mod tests {
                 .record(SampleErrorKind::StackChunkReadFailure);
         }
 
-        let value = failed_sample_stats_json(&stats, 1000);
+        let summary = FailedSampleSummary::new(&stats, 1000);
+        let value = failed_sample_stats_json(&summary);
 
         assert_eq!(value["overview"]["total_samples"], 1000);
         assert_eq!(value["overview"]["total_errors"], 100);
@@ -909,6 +1015,34 @@ mod tests {
         assert_eq!(value["basic_statistics"]["wall_time"], 4.0);
         assert_eq!(value["performance_metrics"]["success_rate"], 80.0);
         assert!(value["performance_metrics"]["average_call_time_us"].is_number());
+    }
+
+    #[test]
+    fn unwinder_summary_json_preserves_cache_schema() {
+        let summary = super::UnwinderStatsSummary {
+            total_samples: 10,
+            memory_reads: 20,
+            memory_bytes_read: 30,
+            frame_cache: Some(super::UnwinderStatSection {
+                key: "frame_cache",
+                title: "Frame Cache:",
+                rows: vec![
+                    super::UnwinderStatRow::count("hits", "Cache hits:", 8, colored::Color::Green),
+                    super::UnwinderStatRow::ratio(
+                        "hit_rate",
+                        "Hit rate:",
+                        0.8,
+                        colored::Color::Green,
+                    ),
+                ],
+            }),
+            sections: Vec::new(),
+        };
+
+        let value = super::unwinder_stats_summary_json(&summary);
+
+        assert_eq!(value["frame_cache"]["hits"], 8);
+        assert!(value["frame_cache"].get("hit_rate").is_none());
     }
 
     #[test]
@@ -1055,6 +1189,14 @@ mod tests {
             bar_50.chars().filter(|c| *c == '\u{2588}').count(),
             BREAKDOWN_BAR_WIDTH / 2
         );
+    }
+
+    #[test]
+    fn counts_use_thousands_separators() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_000), "1,000");
+        assert_eq!(format_count(12_345_678), "12,345,678");
     }
 
     #[test]

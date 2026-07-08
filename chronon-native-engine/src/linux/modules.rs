@@ -5,9 +5,12 @@
 
 use super::types::{ElfSectionInfo, ModuleInfo};
 use crate::error::Result;
-use crate::module_traits::find_module_by_address_sorted;
+use crate::module_traits::SortedModules;
 use crate::FramehopSectionData;
 use crate::{is_python_module, path_to_name, ModuleImageBase, ModuleSource};
+#[cfg(test)]
+use chronon_process::proc_maps::parse_proc_maps_line;
+use chronon_process::proc_maps::{proc_maps_entries, ProcMapEntry};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,8 +29,7 @@ const FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP: usize = 8;
 /// monitors the tail of the `link_map` chain for new library loads.
 pub struct ModuleManager {
     pid: i32,
-    /// Sorted by `avma_range.start`, non-overlapping; see `module_for_address`.
-    modules: Box<[ModuleInfo]>,
+    modules: SortedModules<ModuleInfo>,
     generation: u64,
     elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
     framehop_attempted_paths: HashSet<PathBuf>,
@@ -61,11 +63,9 @@ impl EnsureUnwindModulesResult {
 
 /// Minimal reader interface for Linux linker map polling.
 pub trait LinkMapReader {
-    fn is_consistent(&self) -> bool;
-    /// Read `l_next` from the `link_map` entry at `addr`. Returns the `l_next` pointer.
-    fn read_link_map_next(&self, addr: u64) -> Option<u64>;
-    /// Walk the chain and return the address of the tail entry (`l_next == NULL`).
-    fn link_map_tail(&self) -> Option<u64>;
+    fn is_consistent(&self) -> Result<bool>;
+    fn read_link_map_next(&self, addr: u64) -> Result<u64>;
+    fn link_map_tail(&self) -> Result<u64>;
 }
 
 impl ModuleManager {
@@ -74,7 +74,7 @@ impl ModuleManager {
     pub fn new(pid: i32) -> Self {
         Self {
             pid,
-            modules: Box::default(),
+            modules: SortedModules::default(),
             generation: 0,
             elf_cache: HashMap::default(),
             framehop_attempted_paths: HashSet::default(),
@@ -87,12 +87,10 @@ impl ModuleManager {
 
     /// Create a module manager with pre-populated modules (for testing).
     #[cfg(test)]
-    #[must_use]
-    pub fn with_modules(mut modules: Vec<ModuleInfo>) -> Self {
-        crate::module_traits::sort_modules_by_avma_start(&mut modules);
-        Self {
+    pub fn with_modules(modules: Vec<ModuleInfo>) -> Result<Self> {
+        Ok(Self {
             pid: -1,
-            modules: modules.into_boxed_slice(),
+            modules: SortedModules::new(modules)?,
             generation: 1,
             elf_cache: HashMap::default(),
             framehop_attempted_paths: HashSet::default(),
@@ -100,7 +98,7 @@ impl ModuleManager {
             framehop_attempted_range_len: 0,
             last_link_map_tail: 0,
             refresh_pending: false,
-        }
+        })
     }
 
     /// Check if libraries may have changed by checking the tail of the `link_map` chain.
@@ -110,15 +108,26 @@ impl ModuleManager {
     /// `l_next` non-NULL. This is a single read to detect changes.
     ///
     /// Returns `true` if a refresh is needed (libraries may have changed).
-    /// Returns `false` if no change detected or if the linker is in an inconsistent
-    /// state (dlopen/dlclose in progress).
+    /// Returns `false` if no change is detected or the linker state cannot be
+    /// read consistently. Transient read failures are retried on later polls.
     pub fn check_for_changes<R: LinkMapReader>(&mut self, r_debug_reader: Option<&R>) -> bool {
         let Some(reader) = r_debug_reader else {
             return false;
         };
 
         // Don't refresh if linker is in the middle of loading/unloading
-        if !reader.is_consistent() {
+        let consistent = match reader.is_consistent() {
+            Ok(consistent) => consistent,
+            Err(error) => {
+                tracing::trace!(
+                    target: "chronon::native::modules",
+                    %error,
+                    "linker state unreadable; skipping module refresh"
+                );
+                return false;
+            }
+        };
+        if !consistent {
             tracing::trace!(
                 target: "chronon::native::modules",
                 "linker state inconsistent or unreadable; skipping module refresh"
@@ -131,32 +140,25 @@ impl ModuleManager {
         }
 
         if self.last_link_map_tail == 0 {
-            // First time: find the tail
-            if let Some(tail) = reader.link_map_tail() {
+            if let Ok(tail) = reader.link_map_tail() {
                 self.last_link_map_tail = tail;
             }
             return false;
         }
 
-        // Check if the old tail's l_next is no longer NULL.
-        // If the old tail can no longer be read, try to re-anchor using a
-        // fresh walk from the head. If the whole chain is unreadable, reset
-        // the baseline but force one refresh so the unwinder drops any stale
-        // /proc/<pid>/maps snapshot immediately. Detected changes stay pending
-        // until `update_link_map_tail()` runs after a successful refresh.
         match reader.read_link_map_next(self.last_link_map_tail) {
-            Some(0) => false,
-            Some(_) => {
+            Ok(0) => false,
+            Ok(_) => {
                 self.refresh_pending = true;
                 true
             }
-            None => match reader.link_map_tail() {
-                Some(new_tail) if new_tail != self.last_link_map_tail => {
+            Err(_) => match reader.link_map_tail() {
+                Ok(new_tail) if new_tail != self.last_link_map_tail => {
                     self.refresh_pending = true;
                     true
                 }
-                Some(_) => false,
-                None => {
+                Ok(_) => false,
+                Err(_) => {
                     self.last_link_map_tail = 0;
                     self.refresh_pending = true;
                     true
@@ -169,15 +171,24 @@ impl ModuleManager {
     ///
     /// Call this after `refresh()` to update the change detection baseline.
     pub fn update_link_map_tail<R: LinkMapReader>(&mut self, r_debug_reader: Option<&R>) {
-        self.refresh_pending = false;
-        if let Some(reader) = r_debug_reader {
-            if let Some(tail) = reader.link_map_tail() {
-                self.last_link_map_tail = tail;
-            } else {
+        match r_debug_reader {
+            Some(reader) => match reader.link_map_tail() {
+                Ok(tail) => {
+                    self.last_link_map_tail = tail;
+                    self.refresh_pending = false;
+                }
+                Err(error) => {
+                    tracing::trace!(
+                        target: "chronon::native::modules",
+                        %error,
+                        "link-map tail unreadable after refresh; keeping refresh pending"
+                    );
+                }
+            },
+            None => {
                 self.last_link_map_tail = 0;
+                self.refresh_pending = false;
             }
-        } else {
-            self.last_link_map_tail = 0;
         }
     }
 
@@ -191,18 +202,20 @@ impl ModuleManager {
     /// were added, removed, or relayouted; empty if nothing changed.
     ///
     /// # Errors
-    /// Returns an error if reading `/proc/<pid>/maps` fails.
+    /// Returns an error if reading `/proc/<pid>/maps` fails or its module
+    /// address ranges are invalid or overlap.
     pub fn refresh(&mut self) -> Result<HashSet<PathBuf>> {
         let maps_path = format!("/proc/{}/maps", self.pid);
         let content = std::fs::read_to_string(&maps_path)?;
 
-        let mut new_modules = Self::parse_maps(&content);
+        let mut new_modules = Self::parse_maps(&content)?;
         let stale_paths = Self::compute_stale_paths(&self.modules, &new_modules);
 
         if !stale_paths.is_empty() {
-            self.retain_elf_cache_for_modules(&new_modules);
             self.apply_cached_section_info(&mut new_modules);
-            self.modules = new_modules.into_boxed_slice();
+            let new_modules = SortedModules::new(new_modules)?;
+            self.retain_elf_cache_for_modules(&new_modules);
+            self.modules = new_modules;
             self.generation += 1;
             self.framehop_attempted_paths
                 .retain(|path| !stale_paths.contains(path));
@@ -236,60 +249,40 @@ impl ModuleManager {
     /// Each mapping line becomes a separate `ModuleInfo` entry. We don't merge
     /// mappings because non-contiguous mappings (common with PIE executables)
     /// would create incorrect address ranges that overlap with other libraries.
-    fn parse_maps(content: &str) -> Vec<ModuleInfo> {
-        let mut modules: Vec<ModuleInfo> =
-            content.lines().filter_map(Self::parse_maps_line).collect();
-        crate::module_traits::sort_modules_by_avma_start(&mut modules);
-        modules
+    fn parse_maps(content: &str) -> Result<Vec<ModuleInfo>> {
+        Ok(proc_maps_entries(content)
+            .map_err(|source| crate::Error::ProcMapsParse { source })?
+            .into_iter()
+            .filter_map(Self::module_from_map)
+            .collect())
     }
 
     /// Parse a single line from /proc/[pid]/maps.
+    #[cfg(test)]
     fn parse_maps_line(line: &str) -> Option<ModuleInfo> {
-        // Format: address perms offset dev inode pathname
-        // Example: 7f1234560000-7f1234570000 r-xp 00001000 08:01 12345 /lib/x86_64-linux-gnu/libc.so.6
+        Self::module_from_map(parse_proc_maps_line(line).ok()?)
+    }
 
-        let mut parts = line.split_whitespace();
-        let addr_range = parts.next()?;
-        let perms = parts.next()?;
-        let offset = parts.next()?;
-        let _dev = parts.next()?;
-        let _inode = parts.next()?;
-        // Path may contain spaces and a trailing " (deleted)" marker that the
-        // kernel appends when the backing file has been unlinked. Rejoin the
-        // remaining tokens and strip the marker.
-        let path = parts.next().map_or_else(String::new, |first| {
-            let mut path = first.to_string();
-            for part in parts {
-                path.push(' ');
-                path.push_str(part);
-            }
-            path
-        });
-        let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
-
-        if path.is_empty() || path.starts_with('[') {
+    fn module_from_map(entry: ProcMapEntry) -> Option<ModuleInfo> {
+        if entry.is_special() {
             return None;
         }
-        if !perms.contains('x') && !perms.contains('r') {
+        if !entry.permissions.is_executable() && !entry.permissions.is_readable() {
             return None;
         }
-
-        let (start_s, end_s) = addr_range.split_once('-')?;
-        let start = u64::from_str_radix(start_s, 16).ok()?;
-        let end = u64::from_str_radix(end_s, 16).ok()?;
-        let file_offset = u64::from_str_radix(offset, 16).ok()?;
-
-        let path_buf = PathBuf::from(path);
-        let name = path_to_name(&path_buf);
+        let is_executable = entry.permissions.is_executable();
+        let avma_range = entry.address_range.start as u64..entry.address_range.end as u64;
+        let file_off_start = entry.file_offset;
+        let path = entry.into_path()?;
+        let name = path_to_name(&path);
         let is_python = is_python_module(&name);
-        let is_executable = perms.contains('x');
 
         Some(ModuleInfo {
             name,
-            path: path_buf,
-            avma_range: start..end,
+            path,
+            avma_range,
             image_base: None,
-            file_off_start: file_offset,
+            file_off_start,
             is_python,
             is_executable,
             section_info: None,
@@ -301,9 +294,11 @@ impl ModuleManager {
     /// Each mapping keeps its own `avma_range`, but the resolved image base is
     /// shared across mappings of the same object when correlation succeeds.
     fn compute_mapping_bases(&mut self) {
-        for module in self.modules.iter_mut() {
-            if let Some(info) = module.section_info.as_ref() {
-                module.image_base = resolve_module_image_base(module, info);
+        for metadata in self.modules.iter_metadata_mut() {
+            if let Some(info) = metadata.section_info.as_ref() {
+                let image_base =
+                    resolve_module_image_base(metadata.file_off_start, metadata.avma_range, info);
+                *metadata.image_base = image_base;
             }
         }
     }
@@ -360,7 +355,11 @@ impl ModuleManager {
     fn apply_cached_section_info(&self, modules: &mut [ModuleInfo]) {
         for module in modules {
             if let Some(section_info) = self.elf_cache.get(module.path.as_path()) {
-                module.image_base = resolve_module_image_base(module, section_info);
+                module.image_base = resolve_module_image_base(
+                    module.file_off_start,
+                    &module.avma_range,
+                    section_info,
+                );
                 module.section_info = Some(Arc::clone(section_info));
             }
         }
@@ -375,7 +374,9 @@ impl ModuleManager {
             let Ok(info) = self.load_elf_sections(&path) else {
                 continue;
             };
-            self.modules[idx].section_info = Some(info);
+            if let Some(metadata) = self.modules.metadata_at_mut(idx) {
+                *metadata.section_info = Some(info);
+            }
         }
 
         self.compute_mapping_bases();
@@ -388,8 +389,8 @@ impl ModuleManager {
         section_info: &Arc<ElfSectionInfo>,
     ) -> bool {
         self.modules
-            .iter_mut()
-            .filter(|m| m.path == path)
+            .iter_metadata_mut()
+            .filter(|metadata| metadata.path == path)
             .fold(false, |changed, module| {
                 let same_arc = module
                     .section_info
@@ -400,19 +401,23 @@ impl ModuleManager {
                 }
                 let added = module.section_info.is_none();
                 if added {
-                    module.section_info = Some(Arc::clone(section_info));
+                    *module.section_info = Some(Arc::clone(section_info));
                 }
-                let image_base = resolve_module_image_base(module, section_info);
-                let rebased = module.image_base != image_base;
+                let image_base = resolve_module_image_base(
+                    module.file_off_start,
+                    module.avma_range,
+                    section_info,
+                );
+                let rebased = *module.image_base != image_base;
                 if rebased {
-                    module.image_base = image_base;
+                    *module.image_base = image_base;
                 }
                 changed || added || rebased
             })
     }
 
     fn module_for_address(&self, addr: u64) -> Option<&ModuleInfo> {
-        find_module_by_address_sorted(&self.modules, addr)
+        self.modules.find(addr)
     }
 
     fn has_attempted_framehop_for_address(&self, addr: u64) -> bool {
@@ -535,14 +540,15 @@ impl ModuleManager {
 }
 
 fn resolve_module_image_base(
-    module: &ModuleInfo,
+    file_off_start: u64,
+    avma_range: &std::ops::Range<u64>,
     section_info: &ElfSectionInfo,
 ) -> Option<ModuleImageBase> {
     super::elf_loader::ElfImageLayout::new(section_info)
         .resolve_mapping(
-            module.file_off_start,
-            module.avma_range.start,
-            module.mapping_span(),
+            file_off_start,
+            avma_range.start,
+            avma_range.end.saturating_sub(avma_range.start),
         )
         .map(|resolved| resolved.image_base)
 }
@@ -755,7 +761,7 @@ mod tests {
             },
         ];
 
-        let mut mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules).unwrap();
         let fh_modules = mgr.build_framehop_modules();
 
         assert_eq!(
@@ -813,7 +819,7 @@ mod tests {
             },
         ];
 
-        let mut mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules).unwrap();
         let fh_modules = mgr.build_framehop_modules();
 
         assert_eq!(
@@ -873,7 +879,7 @@ mod tests {
             },
         ];
 
-        let mut mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules).unwrap();
         let fh_modules = mgr.build_framehop_modules();
 
         assert_eq!(fh_modules.len(), 0, "No section_info anywhere = no modules");
@@ -894,7 +900,7 @@ mod tests {
             section_info: None,
         }];
 
-        let mut mgr = ModuleManager::with_modules(Vec::new());
+        let mut mgr = ModuleManager::with_modules(Vec::new()).unwrap();
         mgr.elf_cache.insert(kept.clone(), fake_exec_section_info());
         mgr.elf_cache
             .insert(removed.clone(), fake_exec_section_info());
@@ -935,7 +941,7 @@ mod tests {
             },
         ];
 
-        let mut mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules).unwrap();
         mgr.elf_cache
             .insert(matching.clone(), fake_exec_section_info());
         mgr.elf_cache
@@ -983,7 +989,7 @@ mod tests {
             },
         ];
 
-        let mut mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules).unwrap();
         mgr.elf_cache.insert(path, fake_exec_section_info());
 
         let result = mgr.ensure_unwind_modules_for_address(0x2800);
@@ -1017,7 +1023,7 @@ mod tests {
                 section_info: None,
             },
         ];
-        let mgr = ModuleManager::with_modules(modules);
+        let mgr = ModuleManager::with_modules(modules).unwrap();
 
         assert_eq!(
             mgr.find_module(0x1800).map(|module| module.name.as_str()),
@@ -1078,7 +1084,7 @@ mod tests {
             },
         ];
 
-        let mut mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules).unwrap();
         let fh_modules = mgr.build_framehop_modules();
 
         assert_eq!(fh_modules.len(), 4);
@@ -1115,7 +1121,7 @@ mod tests {
             section_info: Some(fake_underflow_section_info()),
         }];
 
-        let mut mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules).unwrap();
         let fh_modules = mgr.build_framehop_modules();
 
         assert!(fh_modules.is_empty());
@@ -1134,7 +1140,7 @@ mod tests {
             section_info: Some(fake_hard_case_section_info()),
         }];
 
-        let mut mgr = ModuleManager::with_modules(modules);
+        let mut mgr = ModuleManager::with_modules(modules).unwrap();
         let fh_modules = mgr.build_framehop_modules();
 
         assert_eq!(fh_modules.len(), 1);
@@ -1149,25 +1155,60 @@ mod tests {
     }
 
     impl LinkMapReader for MockLinkMapReader {
-        fn is_consistent(&self) -> bool {
-            self.consistent
+        fn is_consistent(&self) -> Result<bool> {
+            Ok(self.consistent)
         }
 
-        fn read_link_map_next(&self, _addr: u64) -> Option<u64> {
+        fn read_link_map_next(&self, _addr: u64) -> Result<u64> {
             if self.next_read_succeeds {
-                self.next_for_tail
+                self.next_for_tail.ok_or_else(|| crate::Error::ModuleState {
+                    operation: "read link-map next",
+                    detail: "missing mock value".to_string(),
+                })
             } else {
-                None
+                Err(crate::Error::ModuleState {
+                    operation: "read link-map next",
+                    detail: "injected read failure".to_string(),
+                })
             }
         }
 
-        fn link_map_tail(&self) -> Option<u64> {
-            self.tail
+        fn link_map_tail(&self) -> Result<u64> {
+            self.tail.ok_or_else(|| crate::Error::ModuleState {
+                operation: "walk link map",
+                detail: "injected read failure".to_string(),
+            })
+        }
+    }
+
+    struct UnreadableConsistencyReader;
+
+    impl LinkMapReader for UnreadableConsistencyReader {
+        fn is_consistent(&self) -> Result<bool> {
+            Err(crate::Error::ModuleState {
+                operation: "read linker state",
+                detail: "injected read failure".to_string(),
+            })
+        }
+
+        fn read_link_map_next(&self, _addr: u64) -> Result<u64> {
+            unreachable!()
+        }
+
+        fn link_map_tail(&self) -> Result<u64> {
+            unreachable!()
         }
     }
 
     #[test]
-    fn test_check_for_changes_reanchors_when_old_tail_unreadable() {
+    fn test_check_for_changes_ignores_transient_consistency_read_error() {
+        let mut mgr = ModuleManager::new(123);
+
+        assert!(!mgr.check_for_changes(Some(&UnreadableConsistencyReader)));
+    }
+
+    #[test]
+    fn test_check_for_changes_reanchors_after_old_tail_read_error() {
         let mut mgr = ModuleManager::new(123);
 
         // First call seeds the initial tail baseline.
@@ -1179,8 +1220,6 @@ mod tests {
         };
         assert!(!mgr.check_for_changes(Some(&seed_reader)));
 
-        // If the old tail can no longer be read (e.g. unloaded/unmapped),
-        // we must force refresh to avoid getting stuck on stale baseline.
         let unreadable_tail_reader = MockLinkMapReader {
             consistent: true,
             tail: Some(0x2000),
@@ -1188,9 +1227,9 @@ mod tests {
             next_read_succeeds: false,
         };
         assert!(mgr.check_for_changes(Some(&unreadable_tail_reader)));
+
         mgr.update_link_map_tail(Some(&unreadable_tail_reader));
 
-        // Once re-anchored, the same tail should stop reporting changes.
         let stabilized_reader = MockLinkMapReader {
             consistent: true,
             tail: Some(0x2000),
@@ -1201,7 +1240,7 @@ mod tests {
     }
 
     #[test]
-    fn test_check_for_changes_ignores_unreadable_tail_when_chain_unchanged() {
+    fn test_check_for_changes_ignores_transient_old_tail_read_error() {
         let mut mgr = ModuleManager::new(123);
         let seed_reader = MockLinkMapReader {
             consistent: true,
@@ -1221,7 +1260,7 @@ mod tests {
     }
 
     #[test]
-    fn test_check_for_changes_forces_refresh_when_chain_fully_unreadable() {
+    fn test_check_for_changes_retries_refresh_for_fully_unreadable_chain() {
         let mut mgr = ModuleManager::new(123);
         let seed_reader = MockLinkMapReader {
             consistent: true,
@@ -1238,16 +1277,17 @@ mod tests {
             next_read_succeeds: false,
         };
         assert!(mgr.check_for_changes(Some(&unreadable_chain_reader)));
+
         mgr.update_link_map_tail(Some(&unreadable_chain_reader));
 
-        // After the forced refresh resets the baseline, the next readable pass
-        // should only re-seed the tail and not claim another module change.
         let reseed_reader = MockLinkMapReader {
             consistent: true,
             tail: Some(0x2000),
             next_for_tail: Some(0),
             next_read_succeeds: true,
         };
+        assert!(mgr.check_for_changes(Some(&reseed_reader)));
+        mgr.update_link_map_tail(Some(&reseed_reader));
         assert!(!mgr.check_for_changes(Some(&reseed_reader)));
     }
 
@@ -1290,8 +1330,14 @@ mod tests {
         };
         assert!(mgr.check_for_changes(Some(&append_reader)));
 
-        // If refresh fails, the next poll must keep reporting the pending
-        // change until the caller successfully updates the baseline.
+        let unreadable_tail_reader = MockLinkMapReader {
+            consistent: true,
+            tail: None,
+            next_for_tail: Some(0),
+            next_read_succeeds: true,
+        };
+        mgr.update_link_map_tail(Some(&unreadable_tail_reader));
+
         let stabilized_reader = MockLinkMapReader {
             consistent: true,
             tail: Some(0x3000),

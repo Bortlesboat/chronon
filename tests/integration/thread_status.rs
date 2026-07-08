@@ -224,7 +224,7 @@ fn test_thread_status_all_mode() {
 fn test_thread_status_exception() {
     if !supports_exception_detection() {
         eprintln!(
-            "Skipping test_thread_status_exception: requires Python 3.15+ for exception detection"
+            "Skipping test_thread_status_exception: requires Python 3.15 for exception detection"
         );
         return;
     }

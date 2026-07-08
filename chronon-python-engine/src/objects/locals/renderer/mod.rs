@@ -14,8 +14,8 @@ mod tuple;
 mod type_object;
 
 use crate::objects::graph::{
-    ChildCursor, GraphAdapter, GraphPlanner, NodeId, NodeKind, NodeSummary, PreviewBuilder,
-    TraversalQuota, TraversalQuotaState,
+    ChildCursor, CursorItem, GraphAdapter, GraphPlanner, NodeId, NodeKind, NodeSummary,
+    PreviewBuilder, TraversalQuota, TraversalQuotaState,
 };
 use crate::objects::reading::{
     read_py_bytes_preview, read_py_long, read_py_str_preview, read_py_str_raw,
@@ -34,6 +34,11 @@ use list::{read_list_len, ListCursor};
 use set::{read_set_used_hint, SetCursor};
 use tuple::{read_tuple_len, TupleCursor};
 use type_object::{read_object_type_addr, read_type_name, TypeInfo};
+
+fn nonnegative_size(value: isize, field: &'static str) -> chronon_process::Result<usize> {
+    usize::try_from(value)
+        .map_err(|_| chronon_process::Error::InvalidData(format!("negative {field}")))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalBinding {
@@ -337,11 +342,15 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
             omitted = cursor.is_incomplete();
             break;
         };
-        let Some(value_addr) = entry.second else {
+        let CursorItem::KeyValue {
+            key: name_addr,
+            value: value_addr,
+        } = entry
+        else {
             continue;
         };
 
-        let Ok(name) = read_py_str_raw(handle, offsets, entry.first, policy.max_name_chars) else {
+        let Ok(name) = read_py_str_raw(handle, offsets, name_addr, policy.max_name_chars) else {
             continue;
         };
         if !policy.show_dunders() && object::is_dunder_name(&name) {
@@ -634,7 +643,7 @@ fn classify_type<P: ProcessMemory>(
     // - LONG_SUBCLASS needs name to distinguish bool from int
     // - float, NoneType, set, frozenset have no subclass flag
     // - Generic/unknown types need the name for display
-    let name = read_type_name(handle, offsets, type_ptr, max_type_name).unwrap_or_default();
+    let name = read_type_name(handle, offsets, type_ptr, max_type_name)?;
 
     if subclass_bits == PY_TPFLAGS_LONG_SUBCLASS {
         let kind = if name == "bool" {

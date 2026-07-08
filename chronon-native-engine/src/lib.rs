@@ -16,6 +16,7 @@
 //! use chronon_native_engine::{
 //!     LinuxLiveCapture, LiveNativeCapture, NativeConfig, NativeUnwinderCore,
 //! };
+//! use std::num::NonZeroUsize;
 //!
 //! let pid = 12345;
 //!
@@ -30,23 +31,23 @@
 //! // LinuxLiveCapture reads registers via ptrace(GETREGS) and copies
 //! // 32 KiB of stack via process_vm_readv.  Wrap the result in a
 //! // LiveNativeCapture to track the stopped/resumed state.
-//! let capture = LinuxLiveCapture::new(pid, 32 * 1024);
-//! let captured = LiveNativeCapture::capture(&capture, stop_token)
-//!     .expect("capture failed -- is the thread stopped?");
+//! let capture = LinuxLiveCapture::new(
+//!     pid,
+//!     NonZeroUsize::new(32 * 1024).unwrap_or(NonZeroUsize::MIN),
+//! );
+//! let captured = LiveNativeCapture::capture(&capture, stop_token)?;
 //!
 //! // Step 3 — resume the thread.
 //! // The ThreadResumed token proves the thread is running again,
 //! // which is required before unwinding the captured stack.
 //! let resumed = ctl.continue_thread(stop_token, None)?;
-//! let mut ready = captured
-//!     .after_resume(resumed)
-//!     .expect("resume token must match stopped capture");
+//! let mut ready = captured.after_resume(resumed)?;
 //!
 //! // Step 4 — unwind.
 //! // The is_python_runtime callback marks CPython eval-loop frames so
 //! // chronon-unwind can splice in Python frames later.  Pass |_| false
 //! // if you don't care about Python.
-//! let mut unwinder = NativeUnwinderCore::new(pid, NativeConfig::default());
+//! let mut unwinder = NativeUnwinderCore::new(pid, NativeConfig::default())?;
 //! let raw = unwinder.unwind_live_raw(&mut ready, |_pc| false)?;
 //! let native_stack = unwinder.symbolize_stack(raw);
 //!
@@ -73,17 +74,19 @@
 //!
 //! # Configuring the unwinder
 //!
-//! [`NativeConfig`] controls stack capture size, symbolization, inline frame
-//! expansion, and the maximum frame depth.
+//! [`NativeConfig`] controls symbolization, inline frame expansion, and the
+//! maximum frame depth.
 //!
 //! ```rust,ignore
 //! use chronon_native_engine::NativeConfig;
+//! use std::num::NonZeroUsize;
 //!
-//! let cfg = NativeConfig::new()
-//!     .with_stack_size(64 * 1024)   // capture more stack (default 32 KiB)
-//!     .with_symbolize(true)         // resolve addresses to function names
-//!     .with_inline_frames(true)     // expand inlined call sites
-//!     .with_max_frames(512);        // limit frame depth
+//! let cfg = NativeConfig {
+//!     symbolize: true,
+//!     inline_frames: true,
+//!     max_frames: NonZeroUsize::new(512)?,
+//!     ..NativeConfig::default()
+//! };
 //! ```
 //!
 //! # Unwind methods
@@ -137,7 +140,8 @@ pub use module_traits::{ModuleInfoRecord, ModuleSource};
 pub use symbols::{SymModule, SymbolizerWrapper, SymbolsRc};
 pub use types::{
     basename_start, NativeConfig, NativeFrame, NativeFramehopErrorKind, NativeStack, NativeSymbol,
-    NativeSymbolRef, NativeUnwindStopReason, NativeUnwinderStats, SourceLocation,
+    NativeSymbolFlags, NativeSymbolRef, NativeUnwindStopReason, NativeUnwinderStats,
+    SourceLocation,
 };
 pub use unwinder_core::NativeUnwinderCore;
 pub use utils::{is_python_module, path_to_name};

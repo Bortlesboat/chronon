@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Profile a target script and print a summary report."""
+
 import subprocess
 import sys
 import time
@@ -25,9 +26,12 @@ job.cancel()
 result = job.wait(timeout=10.0)
 # 2. Load and summarize
 profile = chronon.read_profile("profile.bin")
+interval_us = profile.sample_interval_us
+if interval_us is None:
+    raise ValueError("profile has no sample interval")
 print(
     f"Profile: {profile.sample_count} samples, "
-    f"interval={profile.sample_interval_us}us, "
+    f"interval={interval_us}us, "
     f"file={result.output_path}"
 )
 
@@ -49,7 +53,7 @@ for sample in profile:
         continue
     leaf = sample[0]
     if "api_target.py" in leaf.file:
-        line_times[leaf.line] += profile.sample_interval_us
+        line_times[leaf.line] += interval_us
 
 print("\nTop self-time lines:")
 for line, time_us in line_times.most_common(5):

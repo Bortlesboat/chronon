@@ -2,12 +2,11 @@
 
 use chronon::python::stack::ThreadStatus;
 use chronon::types::{FrameInfo, FrameList};
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon::HybridStack;
 use chronon_formats::collectors::{Collector, FlamegraphCollector};
 
-mod collector_common;
-use collector_common::*;
+use crate::collector_common::*;
 mod flamegraph_collector {
     use super::*;
 
@@ -306,7 +305,7 @@ mod flamegraph_collector {
         assert!(content.contains("[Idle]"), "Should contain synthetic frame");
     }
 
-    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod hybrid_tests {
         use super::*;
 

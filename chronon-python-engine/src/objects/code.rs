@@ -12,6 +12,7 @@ use crate::types::frame::LocationInfo;
 const VARINT_DATA_BITS: u32 = 6;
 const VARINT_DATA_MASK: u32 = 0x3F;
 const VARINT_CONTINUATION_BIT: u32 = 0x40;
+const VARINT_RESERVED_BIT: u32 = 0x80;
 const VARINT_MAX_SHIFT: u32 = 30;
 
 const ENTRY_CODE_SHIFT: u8 = 3;
@@ -28,24 +29,58 @@ const SHORT_FORM_SPAN_MASK: u8 = 0x0F;
 /// Encoding format: Each byte stores 6 bits of data (bits 0-5), bit 6 is continuation
 /// flag (1 = more bytes follow, 0 = last byte), bit 7 is reserved.
 /// Example: value 200 (0b11001000) encodes as [0x48, 0x03] = [0b01001000, 0b00000011]
-fn scan_varint(ptr: &mut &[u8]) -> u32 {
+enum VarintScan {
+    Complete(u32),
+    Truncated(u32),
+    Invalid,
+}
+
+fn scan_varint_inner(ptr: &mut &[u8]) -> VarintScan {
     if ptr.is_empty() {
-        return 0;
+        return VarintScan::Truncated(0);
     }
     let mut read = u32::from(ptr[0]);
     *ptr = &ptr[1..];
+    if read & VARINT_RESERVED_BIT != 0 {
+        return VarintScan::Invalid;
+    }
     let mut val = read & VARINT_DATA_MASK;
     let mut shift = 0u32;
     while (read & VARINT_CONTINUATION_BIT) != 0 {
-        if ptr.is_empty() || shift >= VARINT_MAX_SHIFT {
-            break; // Prevent shift overflow
+        if ptr.is_empty() {
+            return VarintScan::Truncated(val);
+        }
+        if shift >= VARINT_MAX_SHIFT {
+            return VarintScan::Invalid;
         }
         read = u32::from(ptr[0]);
         *ptr = &ptr[1..];
+        if read & VARINT_RESERVED_BIT != 0 {
+            return VarintScan::Invalid;
+        }
         shift += VARINT_DATA_BITS;
-        val |= (read & VARINT_DATA_MASK) << shift;
+        let data = read & VARINT_DATA_MASK;
+        if data > (u32::MAX >> shift) {
+            return VarintScan::Invalid;
+        }
+        val |= data << shift;
     }
-    val
+    VarintScan::Complete(val)
+}
+
+#[cfg(test)]
+fn scan_varint(ptr: &mut &[u8]) -> Option<u32> {
+    match scan_varint_inner(ptr) {
+        VarintScan::Complete(value) => Some(value),
+        VarintScan::Truncated(_) | VarintScan::Invalid => None,
+    }
+}
+
+fn scan_linetable_varint(ptr: &mut &[u8]) -> Option<u32> {
+    match scan_varint_inner(ptr) {
+        VarintScan::Complete(value) | VarintScan::Truncated(value) => Some(value),
+        VarintScan::Invalid => None,
+    }
 }
 
 /// Scan a signed variable-length integer from the line table.
@@ -53,13 +88,23 @@ fn scan_varint(ptr: &mut &[u8]) -> u32 {
 /// Uses zigzag encoding to map signed integers to unsigned for efficient encoding.
 /// Encoding: 0→0, -1→1, 1→2, -2→3, 2→4, etc. (LSB=sign, remaining bits=magnitude)
 /// This avoids wasting bits on the sign for small negative numbers.
-fn scan_signed_varint(ptr: &mut &[u8]) -> i32 {
-    let uval = scan_varint(ptr);
+#[cfg(test)]
+fn scan_signed_varint(ptr: &mut &[u8]) -> Option<i32> {
+    let uval = scan_varint(ptr)?;
+    decode_signed_varint(uval)
+}
+
+fn scan_linetable_signed_varint(ptr: &mut &[u8]) -> Option<i32> {
+    let uval = scan_linetable_varint(ptr)?;
+    decode_signed_varint(uval)
+}
+
+fn decode_signed_varint(uval: u32) -> Option<i32> {
     // Zigzag-decoded values fit in i32 by design of the encoding
     if (uval & 1) != 0 {
-        -((uval >> 1) as i32) // Odd values are negative
+        i32::try_from(uval >> 1).ok()?.checked_neg()
     } else {
-        (uval >> 1) as i32 // Even values are positive
+        i32::try_from(uval >> 1).ok()
     }
 }
 
@@ -112,22 +157,43 @@ pub fn parse_linetable(
                 info.end_column = -1;
             }
             PY_CODE_LOCATION_INFO_LONG => {
-                let Some(cl) = computed_line.checked_add(scan_signed_varint(&mut ptr)) else {
+                let Some(delta) = scan_linetable_signed_varint(&mut ptr) else {
+                    return false;
+                };
+                let Some(cl) = computed_line.checked_add(delta) else {
                     return false;
                 };
                 computed_line = cl;
                 info.lineno = computed_line;
                 {
-                    let Some(el) = computed_line.checked_add(scan_varint(&mut ptr) as i32) else {
+                    let Some(end_delta) =
+                        scan_linetable_varint(&mut ptr).and_then(|value| i32::try_from(value).ok())
+                    else {
+                        return false;
+                    };
+                    let Some(el) = computed_line.checked_add(end_delta) else {
                         return false;
                     };
                     info.end_lineno = el;
-                    info.column = (scan_varint(&mut ptr) as i32).saturating_sub(1);
-                    info.end_column = (scan_varint(&mut ptr) as i32).saturating_sub(1);
+                    let Some(column) =
+                        scan_linetable_varint(&mut ptr).and_then(|value| i32::try_from(value).ok())
+                    else {
+                        return false;
+                    };
+                    let Some(end_column) =
+                        scan_linetable_varint(&mut ptr).and_then(|value| i32::try_from(value).ok())
+                    else {
+                        return false;
+                    };
+                    info.column = column.saturating_sub(1);
+                    info.end_column = end_column.saturating_sub(1);
                 }
             }
             PY_CODE_LOCATION_INFO_NO_COLUMNS => {
-                let Some(cl) = computed_line.checked_add(scan_signed_varint(&mut ptr)) else {
+                let Some(delta) = scan_linetable_signed_varint(&mut ptr) else {
+                    return false;
+                };
+                let Some(cl) = computed_line.checked_add(delta) else {
                     return false;
                 };
                 computed_line = cl;
@@ -209,20 +275,20 @@ mod tests {
         let mut ptr: &[u8] = &[0x00];
 
         // WHEN / THEN
-        assert_eq!(scan_varint(&mut ptr), 0);
+        assert_eq!(scan_varint(&mut ptr), Some(0));
         assert!(ptr.is_empty());
 
         // GIVEN
         let mut ptr: &[u8] = &[0x01];
 
         // WHEN / THEN
-        assert_eq!(scan_varint(&mut ptr), 1);
+        assert_eq!(scan_varint(&mut ptr), Some(1));
 
         // GIVEN
         let mut ptr: &[u8] = &[0x3F]; // 63 = 0b111111
 
         // WHEN / THEN
-        assert_eq!(scan_varint(&mut ptr), 63);
+        assert_eq!(scan_varint(&mut ptr), Some(63));
     }
 
     #[test]
@@ -235,7 +301,7 @@ mod tests {
         let mut ptr: &[u8] = &[0x40, 0x01];
 
         // WHEN / THEN
-        assert_eq!(scan_varint(&mut ptr), 64);
+        assert_eq!(scan_varint(&mut ptr), Some(64));
         assert!(ptr.is_empty());
 
         // GIVEN
@@ -246,7 +312,7 @@ mod tests {
         let mut ptr: &[u8] = &[0x48, 0x03];
 
         // WHEN / THEN
-        assert_eq!(scan_varint(&mut ptr), 200);
+        assert_eq!(scan_varint(&mut ptr), Some(200));
     }
 
     #[test]
@@ -258,7 +324,7 @@ mod tests {
         let mut ptr: &[u8] = &[0x40, 0x40, 0x01];
 
         // WHEN / THEN
-        assert_eq!(scan_varint(&mut ptr), 4096);
+        assert_eq!(scan_varint(&mut ptr), Some(4096));
     }
 
     #[test]
@@ -267,7 +333,7 @@ mod tests {
         let mut ptr: &[u8] = &[];
 
         // WHEN / THEN
-        assert_eq!(scan_varint(&mut ptr), 0);
+        assert_eq!(scan_varint(&mut ptr), None);
     }
 
     #[test]
@@ -277,7 +343,7 @@ mod tests {
         let mut ptr: &[u8] = &[0x40];
 
         // WHEN / THEN
-        assert_eq!(scan_varint(&mut ptr), 0); // Returns partial value
+        assert_eq!(scan_varint(&mut ptr), None);
     }
 
     #[test]
@@ -287,7 +353,7 @@ mod tests {
         let mut ptr: &[u8] = &[0x05, 0xFF];
 
         // WHEN / THEN
-        assert_eq!(scan_varint(&mut ptr), 5);
+        assert_eq!(scan_varint(&mut ptr), Some(5));
         assert_eq!(ptr.len(), 1);
         assert_eq!(ptr[0], 0xFF);
     }
@@ -299,7 +365,7 @@ mod tests {
         let mut ptr: &[u8] = &[0x00];
 
         // WHEN / THEN
-        assert_eq!(scan_signed_varint(&mut ptr), 0);
+        assert_eq!(scan_signed_varint(&mut ptr), Some(0));
     }
 
     #[test]
@@ -310,21 +376,21 @@ mod tests {
         let mut ptr: &[u8] = &[0x02];
 
         // WHEN / THEN
-        assert_eq!(scan_signed_varint(&mut ptr), 1);
+        assert_eq!(scan_signed_varint(&mut ptr), Some(1));
 
         // GIVEN
         // 2 encodes as 4 -> 0x04
         let mut ptr: &[u8] = &[0x04];
 
         // WHEN / THEN
-        assert_eq!(scan_signed_varint(&mut ptr), 2);
+        assert_eq!(scan_signed_varint(&mut ptr), Some(2));
 
         // GIVEN
         // 31 encodes as 62 -> 0x3E
         let mut ptr: &[u8] = &[0x3E];
 
         // WHEN / THEN
-        assert_eq!(scan_signed_varint(&mut ptr), 31);
+        assert_eq!(scan_signed_varint(&mut ptr), Some(31));
     }
 
     #[test]
@@ -339,28 +405,28 @@ mod tests {
         let mut ptr: &[u8] = &[0x01];
 
         // WHEN / THEN
-        assert_eq!(scan_signed_varint(&mut ptr), 0);
+        assert_eq!(scan_signed_varint(&mut ptr), Some(0));
 
         // GIVEN
         // 0x03 (uval=3): -(3 >> 1) = -1
         let mut ptr: &[u8] = &[0x03];
 
         // WHEN / THEN
-        assert_eq!(scan_signed_varint(&mut ptr), -1);
+        assert_eq!(scan_signed_varint(&mut ptr), Some(-1));
 
         // GIVEN
         // 0x05 (uval=5): -(5 >> 1) = -2
         let mut ptr: &[u8] = &[0x05];
 
         // WHEN / THEN
-        assert_eq!(scan_signed_varint(&mut ptr), -2);
+        assert_eq!(scan_signed_varint(&mut ptr), Some(-2));
 
         // GIVEN
         // 0x3F (uval=63): -(63 >> 1) = -31
         let mut ptr: &[u8] = &[0x3F];
 
         // WHEN / THEN
-        assert_eq!(scan_signed_varint(&mut ptr), -31);
+        assert_eq!(scan_signed_varint(&mut ptr), Some(-31));
     }
 
     #[test]
@@ -371,7 +437,7 @@ mod tests {
         let mut ptr: &[u8] = &[0x48, 0x03];
 
         // WHEN / THEN
-        assert_eq!(scan_signed_varint(&mut ptr), 100);
+        assert_eq!(scan_signed_varint(&mut ptr), Some(100));
 
         // GIVEN
         // For odd values: -(uval >> 1)
@@ -380,7 +446,7 @@ mod tests {
         let mut ptr: &[u8] = &[0x47, 0x03];
 
         // WHEN / THEN
-        assert_eq!(scan_signed_varint(&mut ptr), -99);
+        assert_eq!(scan_signed_varint(&mut ptr), Some(-99));
     }
 
     #[test]

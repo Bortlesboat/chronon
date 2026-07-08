@@ -23,7 +23,7 @@ impl SourceProvider {
             self.cache.insert(file_path.to_string(), lines);
         }
 
-        self.cache.get(file_path).map(std::vec::Vec::as_slice)
+        self.cache.get(file_path).map(Vec::as_slice)
     }
 
     pub fn get_highlighted_context(
@@ -144,5 +144,27 @@ fn highlight_source_line(line: &str, column: i32, end_column: i32) -> String {
 impl Default for SourceProvider {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::SourceProvider;
+
+    #[test]
+    fn missing_source_files_are_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.py");
+        let path = path.to_str().unwrap();
+        let mut provider = SourceProvider::new();
+
+        assert!(provider.get_lines(path).is_none());
+        fs::write(path, "print('created later')\n").unwrap();
+        assert_eq!(
+            provider.get_lines(path).unwrap(),
+            ["print('created later')"]
+        );
     }
 }

@@ -17,12 +17,17 @@ libc = "0.2"
 nix = { version = "0.29", features = ["process", "fs", "mman", "uio", "event"] }
 memmap2 = "0.9"
 goblin = "0.9"
+scroll = "0.12"
 bytemuck = { version = "1.14", features = ["derive"] }
 tracing = "0.1"
 tracing-error = "0.2"
 memchr = "2.7"
 lru = "0.12"
 smallvec = { version = "1.13", features = ["const_generics"] }
+thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
+
+[dev-dependencies]
+tempfile = "3.10"

@@ -1,23 +1,17 @@
 //! Unified unwinder abstraction for CLI commands.
 
-use chronon::python::stack::ThreadStatus;
-#[cfg(feature = "native")]
 use chronon::ProfilingMode;
-#[cfg(target_os = "linux")]
-use chronon::{
-    CoreFileUnwinder, HybridCoreFileUnwinder, InitializedCoreFileUnwinder,
-    InitializedHybridCoreFileUnwinder,
-};
 use chronon::{
     FrameCache, HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder,
-    InterpreterResult, PythonUnwinder, Result, ThreadSelection, UnwinderConfig, UnwinderStats,
+    InterpreterResult, PythonUnwinder, Result, ThreadSample, ThreadSelection, UnwinderConfig,
+    UnwinderStats,
 };
+use chronon_process::ThreadCapture;
+use chronon_unwind::unwinder::{Initialized, NativeState, RemoteUnwinder, Uninitialized};
+use chronon_unwind::Process;
 
-use chronon::types::FrameList;
-
-#[cfg(all(feature = "native", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use super::native_unwinder::CoreNativeOnlyUnwinder;
-#[cfg(feature = "native")]
 use super::native_unwinder::NativeOnlyUnwinder;
 
 /// Trait for uninitialized unwinders that can be initialized.
@@ -35,14 +29,14 @@ pub trait UninitUnwinder: Sized {
 /// Trait for initialized unwinders that can perform stack trace collection.
 pub trait InitUnwinder {
     fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>>;
-    fn for_each_thread_stack<F>(&mut self, callback: F) -> Result<()>
+    fn for_each_thread_sample<F>(&mut self, callback: F) -> Result<()>
     where
-        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>;
+        F: FnMut(ThreadSample<'_>) -> Result<()>;
     fn frame_cache(&self) -> Option<&FrameCache>;
     fn get_stats(&self) -> Result<&UnwinderStats>;
     /// Sample-error counters, always available (independent of `collect_stats`).
     fn error_stats(&self) -> &chronon::SampleErrorStats;
-    fn python_version(&self) -> (u8, u8, u8);
+    fn python_version(&self) -> Result<super::PythonVersion>;
     fn supports_exception_detection(&self) -> bool;
     /// Get the target process ID.
     fn pid(&self) -> i32;
@@ -50,41 +44,30 @@ pub trait InitUnwinder {
 
 /// Uninitialized unwinder enum - can be Python-only, Live (with native), or native-only.
 pub enum AnyUnwinder {
-    Python(PythonUnwinder),
-    Hybrid(HybridUnwinder),
-    #[cfg(feature = "native")]
-    NativeOnly(NativeOnlyUnwinder),
+    Python(Box<PythonUnwinder>),
+    Hybrid(Box<HybridUnwinder>),
+    NativeOnly(Box<NativeOnlyUnwinder>),
 }
 
 /// Initialized unwinder enum - result of calling `init()` on `AnyUnwinder`.
 pub enum InitializedAnyUnwinder {
-    Python(InitializedPythonUnwinder),
-    Hybrid(InitializedHybridUnwinder),
-    #[cfg(feature = "native")]
-    NativeOnly(NativeOnlyUnwinder),
+    Python(Box<InitializedPythonUnwinder>),
+    Hybrid(Box<InitializedHybridUnwinder>),
+    NativeOnly(Box<NativeOnlyUnwinder>),
 }
 
 impl InitializedAnyUnwinder {
     #[must_use]
     pub(crate) fn allows_exec_transitions(&self) -> bool {
-        #[cfg(feature = "native")]
-        {
-            matches!(self, InitializedAnyUnwinder::NativeOnly(_))
-        }
-
-        #[cfg(not(feature = "native"))]
-        {
-            false
-        }
+        matches!(self, InitializedAnyUnwinder::NativeOnly(_))
     }
 
     pub(crate) fn detach_and_take_root_process_exit(
         &mut self,
-    ) -> Option<chronon_suspend::ProcessExit> {
+    ) -> Result<Option<chronon_suspend::ProcessExit>> {
         match self {
             InitializedAnyUnwinder::Python(u) => u.detach_and_take_root_process_exit(),
             InitializedAnyUnwinder::Hybrid(u) => u.detach_and_take_root_process_exit(),
-            #[cfg(feature = "native")]
             InitializedAnyUnwinder::NativeOnly(u) => u.detach_and_take_root_process_exit(),
         }
     }
@@ -94,7 +77,6 @@ impl InitializedAnyUnwinder {
         match self {
             InitializedAnyUnwinder::Python(u) => Some(u.code_object_cache().stats()),
             InitializedAnyUnwinder::Hybrid(u) => Some(u.code_object_cache().stats()),
-            #[cfg(feature = "native")]
             InitializedAnyUnwinder::NativeOnly(_) => None,
         }
     }
@@ -104,7 +86,6 @@ impl InitializedAnyUnwinder {
         match self {
             InitializedAnyUnwinder::Python(u) => u.tlbc_cache().map(|c| c.stats()),
             InitializedAnyUnwinder::Hybrid(u) => u.tlbc_cache().map(|c| c.stats()),
-            #[cfg(feature = "native")]
             InitializedAnyUnwinder::NativeOnly(_) => None,
         }
     }
@@ -116,7 +97,6 @@ impl InitializedAnyUnwinder {
             InitializedAnyUnwinder::Hybrid(u) => {
                 u.native_unwinder_opt().map(chronon::NativeUnwinder::stats)
             }
-            #[cfg(feature = "native")]
             InitializedAnyUnwinder::NativeOnly(u) => Some(u.native_unwinder_stats()),
         }
     }
@@ -124,14 +104,14 @@ impl InitializedAnyUnwinder {
 
 impl AnyUnwinder {
     pub fn create(pid: i32, config: UnwinderConfig) -> Result<Self> {
-        if config.native_enabled() {
-            Ok(AnyUnwinder::Hybrid(HybridUnwinder::attach_with_config(
-                pid, config,
-            )?))
+        if config.native.enabled {
+            Ok(AnyUnwinder::Hybrid(Box::new(
+                HybridUnwinder::attach_with_config(pid, config)?,
+            )))
         } else {
-            Ok(AnyUnwinder::Python(PythonUnwinder::with_config(
+            Ok(AnyUnwinder::Python(Box::new(PythonUnwinder::with_config(
                 pid, config,
-            )?))
+            )?)))
         }
     }
 
@@ -139,19 +119,18 @@ impl AnyUnwinder {
     ///
     /// # Errors
     /// Returns an error if attaching or creating the native unwinder fails.
-    #[cfg(feature = "native")]
     pub fn create_native_only(
         pid: i32,
         mode: ProfilingMode,
         native_config: chronon::NativeUnwindConfig,
         collect_stats: bool,
     ) -> Result<Self> {
-        Ok(AnyUnwinder::NativeOnly(NativeOnlyUnwinder::new(
+        Ok(AnyUnwinder::NativeOnly(Box::new(NativeOnlyUnwinder::new(
             pid,
             mode,
             native_config,
             collect_stats,
-        )?))
+        )?)))
     }
 }
 
@@ -160,9 +139,12 @@ impl UninitUnwinder for AnyUnwinder {
 
     fn init(self, selection: ThreadSelection) -> Result<Self::Initialized> {
         match self {
-            AnyUnwinder::Python(u) => Ok(InitializedAnyUnwinder::Python(u.init(selection)?)),
-            AnyUnwinder::Hybrid(u) => Ok(InitializedAnyUnwinder::Hybrid(u.init(selection)?)),
-            #[cfg(feature = "native")]
+            AnyUnwinder::Python(u) => {
+                Ok(InitializedAnyUnwinder::Python(Box::new(u.init(selection)?)))
+            }
+            AnyUnwinder::Hybrid(u) => {
+                Ok(InitializedAnyUnwinder::Hybrid(Box::new(u.init(selection)?)))
+            }
             AnyUnwinder::NativeOnly(mut u) => {
                 u.init()?;
                 Ok(InitializedAnyUnwinder::NativeOnly(u))
@@ -176,20 +158,18 @@ impl InitUnwinder for InitializedAnyUnwinder {
         match self {
             InitializedAnyUnwinder::Python(u) => u.get_stack_trace(),
             InitializedAnyUnwinder::Hybrid(u) => u.get_stack_trace(),
-            #[cfg(feature = "native")]
-            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::get_stack_trace(u),
+            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::get_stack_trace(u.as_mut()),
         }
     }
 
-    fn for_each_thread_stack<F>(&mut self, callback: F) -> Result<()>
+    fn for_each_thread_sample<F>(&mut self, callback: F) -> Result<()>
     where
-        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
+        F: FnMut(ThreadSample<'_>) -> Result<()>,
     {
         match self {
-            InitializedAnyUnwinder::Python(u) => u.for_each_thread_stack(callback),
-            InitializedAnyUnwinder::Hybrid(u) => u.for_each_thread_stack(callback),
-            #[cfg(feature = "native")]
-            InitializedAnyUnwinder::NativeOnly(u) => u.for_each_thread_stack(callback),
+            InitializedAnyUnwinder::Python(u) => u.for_each_thread_sample(callback),
+            InitializedAnyUnwinder::Hybrid(u) => u.for_each_thread_sample(callback),
+            InitializedAnyUnwinder::NativeOnly(u) => u.for_each_thread_sample(callback),
         }
     }
 
@@ -197,7 +177,6 @@ impl InitUnwinder for InitializedAnyUnwinder {
         match self {
             InitializedAnyUnwinder::Python(u) => u.frame_cache(),
             InitializedAnyUnwinder::Hybrid(u) => u.frame_cache(),
-            #[cfg(feature = "native")]
             InitializedAnyUnwinder::NativeOnly(u) => u.frame_cache(),
         }
     }
@@ -206,7 +185,6 @@ impl InitUnwinder for InitializedAnyUnwinder {
         match self {
             InitializedAnyUnwinder::Python(u) => u.get_stats(),
             InitializedAnyUnwinder::Hybrid(u) => u.get_stats(),
-            #[cfg(feature = "native")]
             InitializedAnyUnwinder::NativeOnly(u) => u.get_stats(),
         }
     }
@@ -215,17 +193,15 @@ impl InitUnwinder for InitializedAnyUnwinder {
         match self {
             InitializedAnyUnwinder::Python(u) => u.error_stats(),
             InitializedAnyUnwinder::Hybrid(u) => u.error_stats(),
-            #[cfg(feature = "native")]
-            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::error_stats(u),
+            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::error_stats(u.as_ref()),
         }
     }
 
-    fn python_version(&self) -> (u8, u8, u8) {
+    fn python_version(&self) -> Result<super::PythonVersion> {
         match self {
-            InitializedAnyUnwinder::Python(u) => u.python_version(),
-            InitializedAnyUnwinder::Hybrid(u) => u.python_version(),
-            #[cfg(feature = "native")]
-            InitializedAnyUnwinder::NativeOnly(u) => u.python_version(),
+            InitializedAnyUnwinder::Python(u) => InitUnwinder::python_version(u.as_ref()),
+            InitializedAnyUnwinder::Hybrid(u) => InitUnwinder::python_version(u.as_ref()),
+            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::python_version(u.as_ref()),
         }
     }
 
@@ -233,7 +209,6 @@ impl InitUnwinder for InitializedAnyUnwinder {
         match self {
             InitializedAnyUnwinder::Python(u) => u.debug_offsets().supports_exception_detection(),
             InitializedAnyUnwinder::Hybrid(u) => u.debug_offsets().supports_exception_detection(),
-            #[cfg(feature = "native")]
             InitializedAnyUnwinder::NativeOnly(_) => false,
         }
     }
@@ -242,87 +217,47 @@ impl InitUnwinder for InitializedAnyUnwinder {
         match self {
             InitializedAnyUnwinder::Python(u) => u.pid(),
             InitializedAnyUnwinder::Hybrid(u) => u.pid(),
-            #[cfg(feature = "native")]
-            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::pid(u),
+            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::pid(u.as_ref()),
         }
     }
 }
 
-// Implementations for the concrete initialized types
-
-impl InitUnwinder for InitializedPythonUnwinder {
-    fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
-        InitializedPythonUnwinder::get_stack_trace(self)
-    }
-
-    fn for_each_thread_stack<F>(&mut self, callback: F) -> Result<()>
-    where
-        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
-    {
-        InitializedPythonUnwinder::for_each_thread_stack(self, callback)
-    }
-
-    fn frame_cache(&self) -> Option<&FrameCache> {
-        InitializedPythonUnwinder::frame_cache(self)
-    }
-
-    fn get_stats(&self) -> Result<&UnwinderStats> {
-        InitializedPythonUnwinder::get_stats(self)
-    }
-
-    fn error_stats(&self) -> &chronon::SampleErrorStats {
-        InitializedPythonUnwinder::error_stats(self)
-    }
-
-    fn python_version(&self) -> (u8, u8, u8) {
-        InitializedPythonUnwinder::python_version(self)
-    }
-
-    fn supports_exception_detection(&self) -> bool {
-        self.debug_offsets().supports_exception_detection()
-    }
-
-    fn pid(&self) -> i32 {
-        self.pid()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl UninitUnwinder for CoreFileUnwinder {
-    type Initialized = InitializedCoreFileUnwinder;
+impl<C: ThreadCapture, N: NativeState> UninitUnwinder
+    for RemoteUnwinder<Process, C, Uninitialized, N>
+{
+    type Initialized = RemoteUnwinder<Process, C, Initialized, N>;
 
     fn init(self, selection: ThreadSelection) -> Result<Self::Initialized> {
-        CoreFileUnwinder::init(self, selection)
+        RemoteUnwinder::init(self, selection)
     }
 }
 
-#[cfg(target_os = "linux")]
-impl InitUnwinder for InitializedCoreFileUnwinder {
+impl<C: ThreadCapture, N: NativeState> InitUnwinder for RemoteUnwinder<Process, C, Initialized, N> {
     fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
-        InitializedCoreFileUnwinder::get_stack_trace(self)
+        RemoteUnwinder::get_stack_trace(self)
     }
 
-    fn for_each_thread_stack<F>(&mut self, callback: F) -> Result<()>
+    fn for_each_thread_sample<F>(&mut self, callback: F) -> Result<()>
     where
-        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
+        F: FnMut(ThreadSample<'_>) -> Result<()>,
     {
-        InitializedCoreFileUnwinder::for_each_thread_stack(self, callback)
+        RemoteUnwinder::for_each_thread_sample(self, callback)
     }
 
     fn frame_cache(&self) -> Option<&FrameCache> {
-        InitializedCoreFileUnwinder::frame_cache(self)
+        RemoteUnwinder::frame_cache(self)
     }
 
     fn get_stats(&self) -> Result<&UnwinderStats> {
-        InitializedCoreFileUnwinder::get_stats(self)
+        RemoteUnwinder::get_stats(self)
     }
 
     fn error_stats(&self) -> &chronon::SampleErrorStats {
-        InitializedCoreFileUnwinder::error_stats(self)
+        RemoteUnwinder::error_stats(self)
     }
 
-    fn python_version(&self) -> (u8, u8, u8) {
-        InitializedCoreFileUnwinder::python_version(self)
+    fn python_version(&self) -> Result<super::PythonVersion> {
+        super::PythonVersion::try_from(RemoteUnwinder::python_version(self))
     }
 
     fn supports_exception_detection(&self) -> bool {
@@ -330,131 +265,65 @@ impl InitUnwinder for InitializedCoreFileUnwinder {
     }
 
     fn pid(&self) -> i32 {
-        // Core files don't have a live PID
-        0
+        RemoteUnwinder::pid(self)
     }
 }
+
+macro_rules! impl_native_only_init_unwinder {
+    ($unwinder:ty, $pid:expr) => {
+        impl InitUnwinder for $unwinder {
+            fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
+                Ok(Vec::new())
+            }
+
+            fn for_each_thread_sample<F>(&mut self, mut callback: F) -> Result<()>
+            where
+                F: FnMut(ThreadSample<'_>) -> Result<()>,
+            {
+                self.sample_all_threads(|thread_id, frames, status| {
+                    callback(ThreadSample {
+                        interpreter_id: None,
+                        thread_id,
+                        status,
+                        frames,
+                        incomplete_reason: None,
+                    })
+                })
+            }
+
+            fn frame_cache(&self) -> Option<&FrameCache> {
+                None
+            }
+
+            fn get_stats(&self) -> Result<&UnwinderStats> {
+                <$unwinder>::get_stats(self)
+            }
+
+            fn error_stats(&self) -> &chronon::SampleErrorStats {
+                &self.stats.error_stats
+            }
+
+            fn python_version(&self) -> Result<super::PythonVersion> {
+                Ok(super::PythonVersion::default())
+            }
+
+            fn supports_exception_detection(&self) -> bool {
+                false
+            }
+
+            fn pid(&self) -> i32 {
+                ($pid)(self)
+            }
+        }
+    };
+}
+
+impl_native_only_init_unwinder!(NativeOnlyUnwinder, |unwinder: &NativeOnlyUnwinder| {
+    unwinder.pid
+});
 
 #[cfg(target_os = "linux")]
-impl UninitUnwinder for HybridCoreFileUnwinder {
-    type Initialized = InitializedHybridCoreFileUnwinder;
-
-    fn init(self, selection: ThreadSelection) -> Result<Self::Initialized> {
-        HybridCoreFileUnwinder::init(self, selection)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl InitUnwinder for InitializedHybridCoreFileUnwinder {
-    fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
-        InitializedHybridCoreFileUnwinder::get_stack_trace(self)
-    }
-
-    fn for_each_thread_stack<F>(&mut self, callback: F) -> Result<()>
-    where
-        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
-    {
-        InitializedHybridCoreFileUnwinder::for_each_thread_stack(self, callback)
-    }
-
-    fn frame_cache(&self) -> Option<&FrameCache> {
-        InitializedHybridCoreFileUnwinder::frame_cache(self)
-    }
-
-    fn get_stats(&self) -> Result<&UnwinderStats> {
-        InitializedHybridCoreFileUnwinder::get_stats(self)
-    }
-
-    fn error_stats(&self) -> &chronon::SampleErrorStats {
-        InitializedHybridCoreFileUnwinder::error_stats(self)
-    }
-
-    fn python_version(&self) -> (u8, u8, u8) {
-        InitializedHybridCoreFileUnwinder::python_version(self)
-    }
-
-    fn supports_exception_detection(&self) -> bool {
-        self.debug_offsets().supports_exception_detection()
-    }
-
-    fn pid(&self) -> i32 {
-        // Core files don't have a live PID
-        0
-    }
-}
-
-#[cfg(feature = "native")]
-impl InitUnwinder for NativeOnlyUnwinder {
-    fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
-        Ok(Vec::new())
-    }
-
-    fn for_each_thread_stack<F>(&mut self, callback: F) -> Result<()>
-    where
-        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
-    {
-        self.sample_all_threads(callback)
-    }
-
-    fn frame_cache(&self) -> Option<&FrameCache> {
-        None
-    }
-
-    fn get_stats(&self) -> Result<&UnwinderStats> {
-        NativeOnlyUnwinder::get_stats(self)
-    }
-
-    fn error_stats(&self) -> &chronon::SampleErrorStats {
-        &self.stats.error_stats
-    }
-
-    fn python_version(&self) -> (u8, u8, u8) {
-        (0, 0, 0)
-    }
-
-    fn supports_exception_detection(&self) -> bool {
-        false
-    }
-
-    fn pid(&self) -> i32 {
-        self.pid
-    }
-}
-
-#[cfg(all(feature = "native", target_os = "linux"))]
-impl InitUnwinder for CoreNativeOnlyUnwinder {
-    fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
-        Ok(Vec::new())
-    }
-
-    fn for_each_thread_stack<F>(&mut self, callback: F) -> Result<()>
-    where
-        F: FnMut(u64, &FrameList, ThreadStatus) -> Result<()>,
-    {
-        self.sample_all_threads(callback)
-    }
-
-    fn frame_cache(&self) -> Option<&FrameCache> {
-        None
-    }
-
-    fn get_stats(&self) -> Result<&UnwinderStats> {
-        CoreNativeOnlyUnwinder::get_stats(self)
-    }
-
-    fn error_stats(&self) -> &chronon::SampleErrorStats {
-        &self.stats.error_stats
-    }
-
-    fn python_version(&self) -> (u8, u8, u8) {
-        (0, 0, 0)
-    }
-
-    fn supports_exception_detection(&self) -> bool {
-        false
-    }
-
-    fn pid(&self) -> i32 {
-        0
-    }
-}
+impl_native_only_init_unwinder!(
+    CoreNativeOnlyUnwinder,
+    |_unwinder: &CoreNativeOnlyUnwinder| 0
+);

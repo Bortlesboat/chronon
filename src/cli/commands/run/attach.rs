@@ -8,15 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, process};
 
-#[cfg(feature = "native")]
 use chronon::ThreadSelection;
 use chronon_process::startup::ExecutableKind;
-use chronon_process::state::process_exists;
+use chronon_process::state::{process_liveness, ProcessLiveness};
+use chronon_process::Pid;
 use colored::Colorize;
 
-#[cfg(not(feature = "native"))]
-use crate::cli::output::native_feature_required_diagnostic;
-#[cfg(feature = "native")]
 use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::write_status_line;
 use crate::cli::output::{
@@ -24,14 +21,12 @@ use crate::cli::output::{
     internal_subprocess_profiler_active, symbols, target_pid_diagnostic, write_ui_line,
     UiEventKind,
 };
-#[cfg(feature = "native")]
 use crate::cli::unwinder::AnyUnwinder;
 use crate::cli::unwinder::{InitializedAnyUnwinder, UninitUnwinder};
 use crate::subprocess_tracker::{
     log_subprocess_warning, subprocess_mode_tag, SUBPROCESS_EXIT_ATTACH_FAILED,
     SUBPROCESS_EXIT_TARGET_GONE,
 };
-#[cfg(feature = "native")]
 use chronon::ProfilingMode;
 
 use super::config::ensure_native_only_mode_valid;
@@ -46,7 +41,7 @@ use super::RunConfig;
 #[cfg(target_os = "linux")]
 fn prevent_parent_stderr_deadlock(pid: i32, config: &RunConfig) {
     if nix::unistd::getppid().as_raw() != pid
-        || !(config.opts.capture.blocking || config.opts.capture.native_enabled())
+        || !(config.opts.capture.blocking() || config.opts.capture.native_enabled())
     {
         return;
     }
@@ -68,13 +63,9 @@ fn replace_with_nonblocking_pipe(fd: std::os::fd::RawFd) -> nix::Result<bool> {
         return Ok(true);
     }
 
-    // dup/dup2 alone would still share the same open file description, and
-    // therefore the same status flags, with the parent. Reopening the pipe via
-    // procfs creates a distinct open file description for Chronon.
-    let access_mode = flags & OFlag::O_ACCMODE;
     let private_fd = open(
         format!("/proc/self/fd/{fd}").as_str(),
-        access_mode | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        (flags & OFlag::O_ACCMODE) | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
         Mode::empty(),
     )?;
     let replaced = dup2(private_fd, fd);
@@ -123,13 +114,17 @@ fn short_subprocess_startup_reason(
             SUBPROCESS_EXIT_ATTACH_FAILED,
             format!("attach failed: startup timed out after {startup_timeout:?}"),
         ),
-        startup::StartupError::Operation { step, detail } => (
+        startup::StartupError::Operation { step, source } => (
             SUBPROCESS_EXIT_ATTACH_FAILED,
-            format!("attach failed: {step} failed: {detail}"),
+            format!("attach failed: {step} failed: {source}"),
         ),
-        startup::StartupError::Message(message) => (
+        startup::StartupError::Invariant { detail } => (
             SUBPROCESS_EXIT_ATTACH_FAILED,
-            format!("attach failed: {message}"),
+            format!("attach failed: invalid startup state: {detail}"),
+        ),
+        startup::StartupError::ChildStatus { source } => (
+            SUBPROCESS_EXIT_ATTACH_FAILED,
+            format!("attach failed while checking child status: {source}"),
         ),
         startup::StartupError::Direct { summary, .. } => {
             if let Some(version) = extract_cpython_version(summary) {
@@ -156,6 +151,18 @@ fn short_subprocess_startup_reason(
         startup::StartupError::Cleanup { startup, .. } => {
             short_subprocess_startup_reason(startup, startup_timeout)
         }
+        startup::StartupError::Trace(error) => (
+            SUBPROCESS_EXIT_ATTACH_FAILED,
+            format!("attach failed: {error}"),
+        ),
+        startup::StartupError::ChildDiscovery { source, .. } => (
+            SUBPROCESS_EXIT_ATTACH_FAILED,
+            format!("attach failed: process tree discovery failed: {source}"),
+        ),
+        startup::StartupError::Classification { source, .. } => (
+            SUBPROCESS_EXIT_ATTACH_FAILED,
+            format!("attach failed: executable classification failed: {source}"),
+        ),
     }
 }
 
@@ -198,19 +205,22 @@ fn write_internal_subprocess_attached(pid: i32, capture: crate::cli::CaptureOpti
     );
 }
 
-#[cfg(feature = "native")]
 fn internal_native_only_capture() -> crate::cli::CaptureOptions {
-    crate::cli::CaptureOptions {
-        native_only: true,
-        ..crate::cli::CaptureOptions::default()
-    }
+    let mut capture = crate::cli::CaptureOptions::default();
+    capture.enable_native_only();
+    capture
 }
 
 /// Attach to a running process and profile it.
 ///
 /// Probes the target until it becomes ready for the requested profiling mode,
 /// then runs the profiling session until interrupted or the duration elapses.
-pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
+pub(super) fn run_attach(
+    pid: i32,
+    target_rate: super::SampleRate,
+    running: Arc<AtomicBool>,
+    config: &RunConfig,
+) {
     #[cfg(target_os = "linux")]
     prevent_parent_stderr_deadlock(pid, config);
 
@@ -221,35 +231,33 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
     let unwinder_config = config.opts.capture.to_unwinder_config(mode);
     let internal_subprocess = internal_subprocess_profiler_active();
 
-    if internal_subprocess && !process_exists(pid) {
-        exit_internal_subprocess(
-            pid,
-            config.opts.capture,
-            SUBPROCESS_EXIT_TARGET_GONE,
-            "exited before Chronon could attach",
-        );
+    if internal_subprocess {
+        match process_liveness(Pid::from_raw(pid)) {
+            Ok(ProcessLiveness::Gone) => exit_internal_subprocess(
+                pid,
+                config.opts.capture,
+                SUBPROCESS_EXIT_TARGET_GONE,
+                "exited before Chronon could attach",
+            ),
+            Ok(ProcessLiveness::Alive) => {}
+            Err(_) => ensure_process_exists(pid),
+        }
     }
     ensure_process_exists(pid);
 
-    if config.opts.capture.native_only {
+    if config.opts.capture.native_only() {
         ensure_native_only_mode_valid(&config.opts);
 
-        #[cfg(feature = "native")]
-        {
-            let mut unwinder = attach_native_unwinder(
-                pid,
-                mode,
-                unwinder_config.native,
-                unwinder_config.collect_stats(),
-                "native-only mode",
-                "Successfully attached (native-only mode)!",
-            );
+        let mut unwinder = attach_native_unwinder(
+            pid,
+            mode,
+            unwinder_config.native,
+            unwinder_config.debug.collect_stats,
+            "native-only mode",
+            "Successfully attached (native-only mode)!",
+        );
 
-            return run_attached_session(pid, target_rate, running, config, &mut unwinder);
-        }
-
-        #[cfg(not(feature = "native"))]
-        fatal_with(native_feature_required_diagnostic());
+        return run_attached_session(pid, target_rate, running, config, &mut unwinder);
     }
 
     if !internal_subprocess {
@@ -310,7 +318,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
         }
     };
 
-    if let Err(err) = ensure_exception_detection_supported(&config.opts.capture.mode, &unwinder) {
+    if let Err(err) = ensure_exception_detection_supported(&config.opts.capture.mode(), &unwinder) {
         if internal_subprocess {
             exit_internal_subprocess(
                 pid,
@@ -337,7 +345,7 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
 
 fn run_attached_session(
     pid: i32,
-    target_rate: u64,
+    target_rate: super::SampleRate,
     running: Arc<AtomicBool>,
     config: &RunConfig,
     unwinder: &mut InitializedAnyUnwinder,
@@ -349,7 +357,6 @@ fn run_attached_session(
     }
 }
 
-#[cfg(feature = "native")]
 fn attach_native_unwinder(
     pid: i32,
     mode: ProfilingMode,

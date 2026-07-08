@@ -6,6 +6,78 @@
 //! Version-specific layouts are handled by separate submodules, with all
 //! versions being converted to the canonical format for uniform handling.
 
+trait FromWireField {
+    fn from_wire(value: u64) -> Option<Self>
+    where
+        Self: Sized;
+}
+
+impl FromWireField for RemoteStructSize {
+    fn from_wire(value: u64) -> Option<Self> {
+        Self::from_wire(value)
+    }
+}
+
+impl FromWireField for chronon_process::StructOffset {
+    fn from_wire(value: u64) -> Option<Self> {
+        Self::try_new(value)
+    }
+}
+
+impl FromWireField for Option<chronon_process::StructOffset> {
+    fn from_wire(value: u64) -> Option<Self> {
+        if value == 0 {
+            Some(None)
+        } else {
+            chronon_process::StructOffset::try_new(value).map(Some)
+        }
+    }
+}
+
+macro_rules! wire_offset_group {
+    (
+        $(#[$meta:meta])*
+        $visibility:vis struct $name:ident { $($field:ident),* $(,)? }
+    ) => {
+        $(#[$meta])*
+        #[repr(C)]
+        #[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+        $visibility struct $name {
+            $(pub $field: u64,)*
+        }
+    };
+}
+
+macro_rules! wire_offsets {
+    (
+        $(#[$meta:meta])*
+        $visibility:vis struct $wire:ident -> $canonical:ident {
+            present { $($present:ident),* $(,)? }
+            $(ignored { $($ignored:ident),* $(,)? })?
+            missing { $($missing:ident),* $(,)? }
+        }
+    ) => {
+        $(#[$meta])*
+        #[repr(C)]
+        #[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+        $visibility struct $wire {
+            $(pub $present: u64,)*
+            $($(pub $ignored: u64,)*)?
+        }
+
+        impl TryFrom<$wire> for $canonical {
+            type Error = ();
+
+            fn try_from(src: $wire) -> Result<Self, Self::Error> {
+                Ok(Self {
+                    $($present: $crate::offsets::FromWireField::from_wire(src.$present).ok_or(())?,)*
+                    $($missing: None,)*
+                })
+            }
+        }
+    };
+}
+
 mod canonical;
 mod common;
 pub mod v312;
@@ -92,7 +164,7 @@ pub fn parse_debug_offsets(data: &[u8]) -> Option<PyDebugOffsets> {
     match minor {
         13 => v313::parse(data),
         14 => v314::parse(data),
-        15 | 16 => v315::parse(data),
+        15 => v315::parse(data),
         _ => None,
     }
 }
@@ -114,9 +186,42 @@ pub fn debug_offsets_size_for_version(major: u32, minor: u32) -> Option<usize> {
         12 => std::mem::size_of::<v312::PyDebugOffsets312>(),
         13 => std::mem::size_of::<v313::PyDebugOffsets313>(),
         14 => std::mem::size_of::<v314::PyDebugOffsets314>(),
-        15 | 16 => std::mem::size_of::<v315::PyDebugOffsets315>(),
+        15 => std::mem::size_of::<v315::PyDebugOffsets315>(),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+fn test_wire_offsets() -> v315::PyDebugOffsets315 {
+    let mut wire = v315::PyDebugOffsets315 {
+        cookie: *PY_DEBUG_COOKIE,
+        version: (3 << 24) | (15 << 16) | 0xF0,
+        ..Default::default()
+    };
+    wire.runtime_state.size = 1;
+    wire.interpreter_state.size = 1;
+    wire.thread_state.size = 1;
+    wire.interpreter_frame.size = 1;
+    wire.code_object.size = 1;
+    wire.pyobject.size = 1;
+    wire.type_object.size = 1;
+    wire.heap_type_object.size = 1;
+    wire.tuple_object.size = 1;
+    wire.list_object.size = 1;
+    wire.set_object.size = 1;
+    wire.dict_object.size = 1;
+    wire.float_object.size = 1;
+    wire.long_object.size = 1;
+    wire.bytes_object.size = 1;
+    wire.unicode_object.size = 1;
+    wire.gc.size = 1;
+    wire.gen_object.size = 1;
+    wire
+}
+
+#[cfg(test)]
+pub(crate) fn test_offsets() -> PyDebugOffsets {
+    v315::convert_to_canonical(&test_wire_offsets()).expect("valid test debug offsets")
 }
 
 /// Validates that all debug offset sizes fit within our fixed buffer sizes.
@@ -134,42 +239,60 @@ pub fn validate_buffer_sizes(offsets: &PyDebugOffsets) -> Result<(), BufferSizeE
         SIZEOF_UNICODE_OBJ,
     };
 
-    let checks: &[(&str, u64, usize)] = &[
+    let checks = [
         (
             "thread_state",
-            offsets.thread_state.size,
+            Some(offsets.thread_state.size),
             SIZEOF_THREAD_STATE,
         ),
         (
             "interpreter_frame",
-            offsets.interpreter_frame.size,
+            Some(offsets.interpreter_frame.size),
             SIZEOF_INTERP_FRAME,
         ),
-        ("code_object", offsets.code_object.size, SIZEOF_CODE_OBJ),
+        (
+            "code_object",
+            Some(offsets.code_object.size),
+            SIZEOF_CODE_OBJ,
+        ),
         (
             "unicode_object",
-            offsets.unicode_object.size,
+            Some(offsets.unicode_object.size),
             SIZEOF_UNICODE_OBJ,
         ),
-        ("bytes_object", offsets.bytes_object.size, SIZEOF_BYTES_OBJ),
-        ("long_object", offsets.long_object.size, SIZEOF_LONG_OBJ),
-        ("gc_state", offsets.gc.size, SIZEOF_GC_RUNTIME_STATE),
-        ("gen_object", offsets.gen_object.size, SIZEOF_GEN_OBJ),
-        ("type_object", offsets.type_object.size, SIZEOF_TYPE_OBJ),
+        (
+            "bytes_object",
+            Some(offsets.bytes_object.size),
+            SIZEOF_BYTES_OBJ,
+        ),
+        (
+            "long_object",
+            Some(offsets.long_object.size),
+            SIZEOF_LONG_OBJ,
+        ),
+        ("gc_state", Some(offsets.gc.size), SIZEOF_GC_RUNTIME_STATE),
+        (
+            "gen_object",
+            offsets.gen_object.map(|offsets| offsets.size),
+            SIZEOF_GEN_OBJ,
+        ),
+        (
+            "type_object",
+            Some(offsets.type_object.size),
+            SIZEOF_TYPE_OBJ,
+        ),
     ];
 
     for (name, actual, buffer) in checks {
-        // CPython struct sizes fit in usize on 64-bit platforms
-        let actual = *actual as usize;
-        // Skip validation if size is 0 (field not available in this Python version)
-        if actual == 0 {
+        let Some(actual) = actual else {
             continue;
-        }
-        if actual > *buffer {
+        };
+        let actual = actual.as_usize();
+        if actual > buffer {
             return Err(BufferSizeError {
-                object_name: (*name).to_string(),
+                object_name: name.to_string(),
                 actual_size: actual,
-                buffer_size: *buffer,
+                buffer_size: buffer,
             });
         }
     }
@@ -193,22 +316,26 @@ pub enum CookieVariant {
 }
 
 /// Why [`probe_debug_offsets`] could not produce a debug-offset table.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DebugOffsetsError {
     /// No valid `xdebugpy` cookie at either layout: not a runtime candidate.
+    #[error("no valid CPython debug-offset cookie found")]
     NoCookie,
 
     /// Cookie present, but this CPython version's layout is unsupported. Lets a
     /// caller report a precise "found Python, unsupported layout".
+    #[error("unsupported CPython {major}.{minor} debug-offset layout")]
     UnsupportedVersion { major: u32, minor: u32 },
 
     /// Cookie present and version supported, but the table bytes didn't parse
     /// (torn/corrupt image).
+    #[error("unparseable CPython {major}.{minor} debug-offset table")]
     Unparseable { major: u32, minor: u32 },
 
     /// A memory read failed (permission, evicted/torn mapping). Carries the
     /// underlying error and its `.with_context` cause chain.
-    Read(chronon_process::Error),
+    #[error("failed to read CPython debug offsets")]
+    Read(#[source] chronon_process::Error),
 }
 
 /// Read and parse the CPython debug-offset table at a candidate `_PyRuntime`
@@ -255,7 +382,13 @@ pub fn probe_debug_offsets<P: chronon_process::ProcessMemory>(
 
     // Patched 3.12 fork: cookie + debug-offset table live at
     // `PY312_DEBUG_OFFSETS_OFFSET` into `_PyRuntime`.
-    let adjusted_address = runtime_start_address + PY312_DEBUG_OFFSETS_OFFSET;
+    let adjusted_address = runtime_start_address
+        .checked_add(PY312_DEBUG_OFFSETS_OFFSET)
+        .ok_or_else(|| {
+            DebugOffsetsError::Read(chronon_process::Error::InvalidData(
+                "patched debug-offset address overflow".to_string(),
+            ))
+        })?;
     let data = process
         .read_memory(
             adjusted_address,
@@ -273,51 +406,80 @@ pub fn probe_debug_offsets<P: chronon_process::ProcessMemory>(
 }
 
 /// Error returned when a Python object size exceeds our buffer size.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "Python {object_name} size ({actual_size} bytes) exceeds buffer size ({buffer_size} bytes)"
+)]
 pub struct BufferSizeError {
     pub object_name: String,
     pub actual_size: usize,
     pub buffer_size: usize,
 }
 
-impl std::fmt::Display for BufferSizeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Python {} size ({} bytes) exceeds buffer size ({} bytes). \
-             Update SIZEOF_{} in src/constants.rs",
-            self.object_name,
-            self.actual_size,
-            self.buffer_size,
-            self.object_name.to_uppercase()
-        )
-    }
-}
-
-impl std::error::Error for BufferSizeError {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn size(value: usize) -> RemoteStructSize {
+        RemoteStructSize::try_new(value).expect("nonzero test size")
+    }
+
+    fn wire_offsets_313() -> v313::PyDebugOffsets313 {
+        let mut wire = v313::PyDebugOffsets313::default();
+        wire.runtime_state.size = 1;
+        wire.interpreter_state.size = 1;
+        wire.thread_state.size = 1;
+        wire.interpreter_frame.size = 1;
+        wire.code_object.size = 1;
+        wire.pyobject.size = 1;
+        wire.type_object.size = 1;
+        wire.tuple_object.size = 1;
+        wire.list_object.size = 1;
+        wire.dict_object.size = 1;
+        wire.float_object.size = 1;
+        wire.long_object.size = 1;
+        wire.bytes_object.size = 1;
+        wire.unicode_object.size = 1;
+        wire.gc.size = 1;
+        wire
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wire_offsets_312() -> v312::PyDebugOffsets312 {
+        let mut wire = v312::PyDebugOffsets312::default();
+        wire.runtime_state.size = 1;
+        wire.interpreter_state.size = 1;
+        wire.thread_state.size = 1;
+        wire.interpreter_frame.size = 1;
+        wire.code_object.size = 1;
+        wire.pyobject.size = 1;
+        wire.type_object.size = 1;
+        wire.tuple_object.size = 1;
+        wire.list_object.size = 1;
+        wire.dict_object.size = 1;
+        wire.float_object.size = 1;
+        wire.long_object.size = 1;
+        wire.bytes_object.size = 1;
+        wire.unicode_object.size = 1;
+        wire.gc.size = 1;
+        wire.gen_object.size = 1;
+        wire
+    }
+
     /// Create a test `PyDebugOffsets` with configurable sizes.
     fn make_test_offsets() -> PyDebugOffsets {
-        let mut offsets = PyDebugOffsets {
-            cookie: *PY_DEBUG_COOKIE,
-            version: (3 << 24) | (15 << 16) | 0xF0, // 3.15.0 final
-            ..PyDebugOffsets::default()
-        };
+        let mut offsets = test_offsets();
 
         // Set sizes that are well within our buffer limits
-        offsets.thread_state.size = 256;
-        offsets.interpreter_frame.size = 64;
-        offsets.code_object.size = 200;
-        offsets.unicode_object.size = 56;
-        offsets.bytes_object.size = 48;
-        offsets.long_object.size = 32;
-        offsets.gc.size = 128;
-        offsets.gen_object.size = 128;
-        offsets.type_object.size = 256;
+        offsets.thread_state.size = size(256);
+        offsets.interpreter_frame.size = size(64);
+        offsets.code_object.size = size(200);
+        offsets.unicode_object.size = size(56);
+        offsets.bytes_object.size = size(48);
+        offsets.long_object.size = size(32);
+        offsets.gc.size = size(128);
+        offsets.gen_object.as_mut().expect("test gen offsets").size = size(128);
+        offsets.type_object.size = size(256);
 
         offsets
     }
@@ -331,7 +493,7 @@ mod tests {
     #[test]
     fn test_validate_buffer_sizes_fails_for_oversized_thread_state() {
         let mut offsets = make_test_offsets();
-        offsets.thread_state.size = 2048; // Exceeds SIZEOF_THREAD_STATE (1024)
+        offsets.thread_state.size = size(2048);
 
         let result = validate_buffer_sizes(&offsets);
         assert!(result.is_err());
@@ -340,13 +502,13 @@ mod tests {
         assert_eq!(err.object_name, "thread_state");
         assert_eq!(err.actual_size, 2048);
         assert!(err.to_string().contains("thread_state"));
-        assert!(err.to_string().contains("SIZEOF_THREAD_STATE"));
+        assert!(err.to_string().contains("1024 bytes"));
     }
 
     #[test]
     fn test_validate_buffer_sizes_fails_for_oversized_code_object() {
         let mut offsets = make_test_offsets();
-        offsets.code_object.size = 512; // Exceeds SIZEOF_CODE_OBJ (256)
+        offsets.code_object.size = size(512);
 
         let result = validate_buffer_sizes(&offsets);
         assert!(result.is_err());
@@ -356,21 +518,13 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_buffer_sizes_skips_zero_sizes() {
-        let mut offsets = make_test_offsets();
-        // Set all sizes to 0 (simulating fields not available)
-        offsets.thread_state.size = 0;
-        offsets.interpreter_frame.size = 0;
-        offsets.code_object.size = 0;
-        offsets.unicode_object.size = 0;
-        offsets.bytes_object.size = 0;
-        offsets.long_object.size = 0;
-        offsets.gc.size = 0;
-        offsets.gen_object.size = 0;
-        offsets.type_object.size = 0;
-
-        // Should pass because 0 sizes are skipped
-        assert!(validate_buffer_sizes(&offsets).is_ok());
+    fn canonical_conversion_rejects_zero_required_size() {
+        let wire = v315::PyDebugOffsets315 {
+            cookie: *PY_DEBUG_COOKIE,
+            version: (3 << 24) | (15 << 16) | 0xF0,
+            ..Default::default()
+        };
+        assert!(v315::convert_to_canonical(&wire).is_none());
     }
 
     #[test]
@@ -379,9 +533,9 @@ mod tests {
 
         let mut offsets = make_test_offsets();
         // Set sizes exactly at buffer limits - should pass
-        offsets.thread_state.size = SIZEOF_THREAD_STATE as u64;
-        offsets.interpreter_frame.size = SIZEOF_INTERP_FRAME as u64;
-        offsets.code_object.size = SIZEOF_CODE_OBJ as u64;
+        offsets.thread_state.size = size(SIZEOF_THREAD_STATE);
+        offsets.interpreter_frame.size = size(SIZEOF_INTERP_FRAME);
+        offsets.code_object.size = size(SIZEOF_CODE_OBJ);
 
         assert!(validate_buffer_sizes(&offsets).is_ok());
     }
@@ -398,7 +552,6 @@ mod tests {
         assert!(msg.contains("test_object"));
         assert!(msg.contains("100 bytes"));
         assert!(msg.contains("50 bytes"));
-        assert!(msg.contains("SIZEOF_TEST_OBJECT"));
     }
 
     #[test]
@@ -407,12 +560,65 @@ mod tests {
             debug_offsets_size_for_version(3, 15).unwrap(),
             std::mem::size_of::<v315::PyDebugOffsets315>()
         );
-        assert_eq!(
-            debug_offsets_size_for_version(3, 16).unwrap(),
-            std::mem::size_of::<v315::PyDebugOffsets315>()
-        );
+        assert_eq!(debug_offsets_size_for_version(3, 16), None);
         assert_eq!(debug_offsets_size_for_version(3, 17), None);
         assert_eq!(debug_offsets_size_for_version(4, 15), None);
+    }
+
+    #[test]
+    fn canonical_offsets_normalize_wire_zero_sentinels() {
+        assert_eq!(std::mem::size_of::<v313::PyDebugOffsets313>(), 584);
+        assert_eq!(std::mem::size_of::<v314::PyDebugOffsets314>(), 760);
+
+        let mut raw313 = wire_offsets_313();
+        raw313.interpreter_state.threads_head = 0x100;
+        let offsets313 = v313::convert_to_canonical(&raw313).expect("valid 3.13 offsets");
+        assert_eq!(
+            offsets313.interpreter_state.threads_main,
+            Some(chronon_process::StructOffset::new(0x108))
+        );
+        assert!(offsets313.thread_state.base_frame.is_none());
+        assert!(offsets313.interpreter_frame.stackpointer.is_none());
+        assert!(offsets313.code_object.co_tlbc.is_none());
+        assert!(offsets313.gc.frame.is_none());
+        assert!(offsets313.err_stackitem.is_none());
+        assert!(offsets313.set_object.is_none());
+
+        let mut raw315 = test_wire_offsets();
+        let offsets315 = v315::convert_to_canonical(&raw315).expect("valid 3.15 offsets");
+        assert!(offsets315
+            .interpreter_state
+            .gil_runtime_state_enabled
+            .is_none());
+        assert!(offsets315.thread_state.base_frame.is_none());
+        assert!(offsets315.interpreter_frame.stackpointer.is_none());
+        assert!(offsets315.interpreter_frame.tlbc_index.is_none());
+        assert!(offsets315.code_object.co_tlbc.is_none());
+        assert!(offsets315.type_object.tp_basicsize.is_none());
+        assert!(offsets315.err_stackitem.is_some());
+        assert!(offsets315.set_object.is_some());
+
+        raw315.thread_state.base_frame = 8;
+        raw315.interpreter_frame.stackpointer = 16;
+        raw315.interpreter_frame.tlbc_index = 24;
+        raw315.code_object.co_tlbc = 32;
+        let offsets315 = v315::convert_to_canonical(&raw315).expect("valid 3.15 offsets");
+        assert_eq!(
+            offsets315.thread_state.base_frame,
+            Some(chronon_process::StructOffset::new(8))
+        );
+        assert_eq!(
+            offsets315.interpreter_frame.stackpointer,
+            Some(chronon_process::StructOffset::new(16))
+        );
+        assert_eq!(
+            offsets315.interpreter_frame.tlbc_index,
+            Some(chronon_process::StructOffset::new(24))
+        );
+        assert_eq!(
+            offsets315.code_object.co_tlbc,
+            Some(chronon_process::StructOffset::new(32))
+        );
     }
 
     #[test]
@@ -424,6 +630,16 @@ mod tests {
         };
 
         assert!(parse_debug_offsets(bytemuck::bytes_of(&raw)).is_none());
+    }
+
+    #[test]
+    fn parse_debug_offsets_rejects_python_316() {
+        let header = PyDebugOffsetsHeader {
+            cookie: *PY_DEBUG_COOKIE,
+            version: (3 << 24) | (16 << 16),
+        };
+
+        assert!(parse_debug_offsets(bytemuck::bytes_of(&header)).is_none());
     }
 
     #[test]
@@ -446,11 +662,8 @@ mod tests {
         const UNICODE_COMPACT_SIZE_SENTINEL: u64 = 0x3160_0005;
         const GC_SIZE_SENTINEL: u64 = 0x3160_0006;
 
-        let mut raw = v315::PyDebugOffsets315 {
-            cookie: *PY_DEBUG_COOKIE,
-            version: (3 << 24) | (15 << 16) | 0xB1,
-            ..v315::PyDebugOffsets315::default()
-        };
+        let mut raw = test_wire_offsets();
+        raw.version = (3 << 24) | (15 << 16) | 0xB1;
 
         raw.type_object.tp_basicsize = TYPE_BASICSIZE_SENTINEL;
         raw.type_object.tp_dictoffset = TYPE_DICTOFFSET_SENTINEL;
@@ -463,19 +676,53 @@ mod tests {
 
         assert_eq!(
             parsed.type_object.tp_basicsize,
-            raw.type_object.tp_basicsize
+            chronon_process::StructOffset::try_new(raw.type_object.tp_basicsize)
         );
         assert_eq!(
             parsed.type_object.tp_dictoffset,
-            raw.type_object.tp_dictoffset
+            chronon_process::StructOffset::try_new(raw.type_object.tp_dictoffset)
         );
         assert_eq!(
-            parsed.heap_type_object.ht_cached_keys,
-            raw.heap_type_object.ht_cached_keys
+            parsed
+                .heap_type_object
+                .map(|offsets| offsets.ht_cached_keys),
+            chronon_process::StructOffset::try_new(raw.heap_type_object.ht_cached_keys)
         );
-        assert_eq!(parsed.tuple_object.size, raw.tuple_object.size);
-        assert_eq!(parsed.gc.size, raw.gc.size);
-        assert_ne!(parsed.gc.size, raw.unicode_object.compactunicodeobject_size);
+        assert_eq!(
+            parsed.tuple_object.size.as_usize(),
+            raw.tuple_object.size as usize
+        );
+        assert_eq!(parsed.gc.size.as_usize(), raw.gc.size as usize);
+        assert_ne!(
+            parsed.gc.size.as_usize(),
+            raw.unicode_object.compactunicodeobject_size as usize
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn patched_312_tail_exports_code_object_generation() {
+        assert_eq!(std::mem::size_of::<v312::PyDebugOffsets312>(), 768);
+
+        let mut raw = wire_offsets_312();
+        raw.cookie[..PY_DEBUG_COOKIE.len()].copy_from_slice(PY_DEBUG_COOKIE);
+        raw.version = py_version_hex(3, 12);
+        raw.extra.code_object_generation = 0x140;
+
+        let parsed = v312::convert_to_canonical(&raw).expect("valid patched 3.12 offsets");
+        assert_eq!(
+            parsed.interpreter_state.code_object_generation,
+            Some(chronon_process::StructOffset::new(0x140))
+        );
+
+        let mock = chronon_process::MockProcess::new(1);
+        let interpreter = crate::InterpreterStateAddr::new(0x1_000);
+        mock.set_value(interpreter.as_usize() + 0x140, 73_u64);
+        assert_eq!(
+            v312::read_code_object_generation(&mock, interpreter, &parsed)
+                .expect("read extended generation"),
+            73
+        );
     }
 
     /// Pack a `PY_VERSION_HEX` with just major/minor (bits 24..32 / 16..24).
@@ -493,9 +740,7 @@ mod tests {
         interpreters_head_off: u64,
         head_value: usize,
     ) {
-        use bytemuck::Zeroable;
-
-        let mut offsets = v313::PyDebugOffsets313::zeroed();
+        let mut offsets = wire_offsets_313();
         offsets.cookie = *PY_DEBUG_COOKIE;
         offsets.version = py_version_hex(3, 13);
         offsets.runtime_state.interpreters_head = interpreters_head_off;
@@ -514,15 +759,13 @@ mod tests {
         interpreters_head_off: u64,
         head_value: usize,
     ) {
-        use bytemuck::Zeroable;
-
         // Real patched-3.12 processes map `_PyRuntime` from offset 0 (the
         // `PyRuntimePrefix312`), just without the cookie there — so the standard
         // probe reads it, finds no cookie, and falls through to the 3.12 table.
         let prefix = vec![0u8; PY312_DEBUG_OFFSETS_OFFSET];
         mock.set_memory(base, &prefix);
 
-        let mut offsets = v312::PyDebugOffsets312::zeroed();
+        let mut offsets = wire_offsets_312();
         offsets.cookie[..PY_DEBUG_COOKIE.len()].copy_from_slice(PY_DEBUG_COOKIE);
         offsets.version = py_version_hex(3, 12);
         offsets.runtime_state.interpreters_head = interpreters_head_off;
@@ -543,9 +786,12 @@ mod tests {
         use chronon_process::{ProcessMemory, RemoteAddress};
         let addr = RemoteAddress::new(base);
         let (offsets, _) = probe_debug_offsets(mock, addr).expect("offsets should parse");
-        mock.read_ptr(addr + offsets.runtime_state.interpreters_head as usize)
-            .expect("interpreters_head read should succeed")
-            .as_usize() as u64
+        mock.read_ptr(
+            addr.checked_add(offsets.runtime_state.interpreters_head.as_usize())
+                .expect("interpreter head address remains valid"),
+        )
+        .expect("interpreters_head read should succeed")
+        .as_usize() as u64
     }
 
     #[test]
@@ -596,10 +842,10 @@ mod tests {
                 ))
             }
             fn write(&self, _: RemoteAddress, _: &[u8]) -> Result<()> {
-                unreachable!("probe_debug_offsets does not write")
+                Err(Error::InvalidData("unexpected write during probe".into()))
             }
-            fn pid(&self) -> i32 {
-                1
+            fn pid(&self) -> chronon_process::Pid {
+                chronon_process::Pid::from_raw(1)
             }
         }
 

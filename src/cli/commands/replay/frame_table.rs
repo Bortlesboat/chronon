@@ -10,78 +10,68 @@
 
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 
-use chronon_formats::collectors::binary_format::{FrameKind, ProfileReader};
+use chronon_formats::collectors::binary_format::{Error, FrameKind, ProfileReader};
 use chronon_unwind::types::{FrameInfo, LocationInfo};
 
 use super::types::{FrameTable, ReplayFrame, ReplayNativeFrame};
 
-pub(super) fn build_frame_table(reader: &ProfileReader) -> FrameTable {
-    let mut strings = FxHashMap::default();
+pub(super) fn build_frame_table(reader: &ProfileReader) -> Result<FrameTable, Error> {
+    let mut strings = FxHashSet::default();
     build_frame_table_with_interner(reader, &mut strings)
 }
 
 pub(super) fn build_frame_table_with_interner(
     reader: &ProfileReader,
-    interner: &mut FxHashMap<String, Rc<str>>,
-) -> FrameTable {
-    let stats = reader.stats();
-
-    let strings: Vec<Rc<str>> = (0..stats.string_count)
-        .map(|i| intern_shared_string(interner, reader.get_string(i).unwrap_or("<?>")))
+    interner: &mut FxHashSet<Rc<str>>,
+) -> Result<FrameTable, Error> {
+    let shared_strings: Vec<_> = reader
+        .strings()
+        .iter()
+        .map(|value| intern_shared_string(interner, value))
         .collect();
-
-    let unknown = intern_shared_string(interner, "<?>");
-
+    let stats = reader.stats();
     (0..stats.frame_count)
         .map(|i| {
-            let frame = reader
-                .get_frame(i)
-                .expect("frame index within stats.frame_count");
-            let file_name = strings
-                .get(frame.file_name_idx as usize)
-                .cloned()
-                .unwrap_or_else(|| unknown.clone());
-            let func_name = strings
-                .get(frame.func_name_idx as usize)
-                .cloned()
-                .unwrap_or_else(|| unknown.clone());
-            let basename_start = file_name
-                .rfind('/')
-                .map_or(0, |i| u16::try_from(i + 1).unwrap_or(0));
-            match frame.kind {
+            let stored = reader.get_frame(i).ok_or(Error::InvalidFrameIndex {
+                index: i,
+                count: stats.frame_count,
+            })?;
+            let frame = reader.resolve_frame(stored)?;
+            let file_name = shared_strings[stored.file_name_idx as usize].clone();
+            let func_name = shared_strings[stored.func_name_idx as usize].clone();
+            let basename_start = chronon_process::basename_start(&file_name);
+            Ok(match frame.kind {
                 FrameKind::Python => ReplayFrame::Python(FrameInfo {
                     file_name,
                     location: LocationInfo {
-                        lineno: frame.position.lineno,
-                        end_lineno: frame.position.end_lineno,
-                        column: frame.position.column,
-                        end_column: frame.position.end_column,
+                        lineno: frame.line,
+                        end_lineno: frame.end_line.unwrap_or(-1),
+                        column: frame.column.unwrap_or(-1),
+                        end_column: frame.end_column.unwrap_or(-1),
                     },
                     func_name,
-                    opcode: frame.position.opcode,
+                    opcode: frame.opcode,
                     is_entry: false,
                     basename_start,
                 }),
                 FrameKind::Native => ReplayFrame::Native(ReplayNativeFrame {
                     func_name,
                     file_or_module: file_name,
-                    line: u32::try_from(frame.position.lineno).ok(),
-                    column: u32::try_from(frame.position.column).ok(),
+                    line: u32::try_from(frame.line).ok(),
+                    column: frame.column.and_then(|column| u32::try_from(column).ok()),
                 }),
-            }
+            })
         })
         .collect()
 }
 
-fn intern_shared_string(interner: &mut FxHashMap<String, Rc<str>>, value: &str) -> Rc<str> {
-    // Avoid allocating a key String on the hit path; the second lookup on miss
-    // is the price for keeping hits zero-alloc without `raw_entry`.
+fn intern_shared_string(interner: &mut FxHashSet<Rc<str>>, value: &str) -> Rc<str> {
     if let Some(existing) = interner.get(value) {
         return existing.clone();
     }
     let shared: Rc<str> = Rc::from(value);
-    interner.insert(value.to_owned(), shared.clone());
+    interner.insert(shared.clone());
     shared
 }
