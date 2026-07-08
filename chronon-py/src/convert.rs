@@ -31,7 +31,7 @@ impl StreamInterners {
     }
 }
 
-#[pyclass(module = "chronon.types", frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// A frame from a live in-memory sample.
 pub struct FrameSnapshot {
@@ -70,7 +70,7 @@ impl FrameSnapshot {
     }
 }
 
-#[pyclass(module = "chronon.types", frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// A thread snapshot returned by live sampling.
 pub struct ThreadSnapshot {

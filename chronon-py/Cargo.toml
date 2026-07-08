@@ -18,6 +18,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 thiserror.workspace = true
-pyo3 = "0.27"
+pyo3 = "0.29"
 chronon = { path = ".." }
 chronon-formats = { path = "../chronon-formats" }

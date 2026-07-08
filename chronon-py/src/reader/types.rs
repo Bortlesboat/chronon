@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-#[pyclass(module = "chronon.types", frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone)]
 /// A single frame from a stored sample.
 pub struct Frame {
@@ -121,7 +121,7 @@ impl Frame {
     }
 }
 
-#[pyclass(module = "chronon.types", frozen, eq)]
+#[pyclass(module = "chronon.types", frozen, eq, from_py_object)]
 #[derive(Clone)]
 /// A single stored thread sample from a binary profile.
 pub struct Sample {
@@ -194,7 +194,7 @@ impl_thread_flag_getters!(Sample, sample.status;
     }
 );
 
-#[pyclass(module = "chronon.types")]
+#[pyclass(module = "chronon.types", from_py_object)]
 #[derive(Clone)]
 /// Iterator over the frames in a stored sample.
 pub struct FrameIter {
@@ -228,7 +228,7 @@ impl FrameIter {
     }
 }
 
-#[pyclass(module = "chronon.types", frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// Collapsed stack plus aggregated sample count.
 pub struct CollapsedStack {
@@ -238,7 +238,7 @@ pub struct CollapsedStack {
     pub count: u64,
 }
 
-#[pyclass(module = "chronon.types", frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// Column-range sample counts for one opcode occurrence.
 pub struct OpcodePosition {
@@ -250,7 +250,7 @@ pub struct OpcodePosition {
     pub count: u64,
 }
 
-#[pyclass(module = "chronon.types", frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// Aggregated opcode counts for a single source line.
 pub struct LineOpcodeStat {
@@ -264,7 +264,7 @@ pub struct LineOpcodeStat {
     pub positions: Vec<OpcodePosition>,
 }
 
-#[pyclass(module = "chronon.types", frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 /// Counts of runtime state flags across the selected samples.
 pub struct RuntimeStats {
@@ -347,7 +347,7 @@ impl RuntimeStats {
     }
 }
 
-#[pyclass(module = "chronon.types", frozen, eq)]
+#[pyclass(module = "chronon.types", frozen, eq, from_py_object)]
 #[derive(Clone, PartialEq, Eq)]
 /// Heatmap-ready aggregates for a source file.
 pub struct HeatmapData {

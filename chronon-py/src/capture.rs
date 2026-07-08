@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 /// Sampling mode enumeration.
-#[pyclass(module = "chronon.types", eq, eq_int)]
+#[pyclass(module = "chronon.types", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamplingMode {
     /// Sample all threads (wall-clock profiling).

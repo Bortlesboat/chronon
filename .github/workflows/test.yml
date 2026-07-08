@@ -461,7 +461,7 @@ jobs:
       - name: Run coverage tests
         run: |
           set -euo pipefail
-          for py in /usr/bin/python3.13 /usr/bin/python3.14 /usr/bin/python3.14t /usr/bin/python3.15; do
+          for py in /usr/bin/python3.13 /usr/bin/python3.14 /usr/bin/python3.14t /usr/bin/python3.15 /usr/bin/python3.15t; do
             if [ -x "$py" ]; then
               echo "Running tests with $py"
               "$py" --version

@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-#[pyclass(module = "chronon.types", eq, eq_int)]
+#[pyclass(module = "chronon.types", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobState {
     Pending = 0,
@@ -29,7 +29,7 @@ impl JobState {
     }
 }
 
-#[pyclass(module = "chronon.types", frozen, eq)]
+#[pyclass(module = "chronon.types", frozen, eq, from_py_object)]
 #[derive(Clone, PartialEq)]
 /// Result metadata for a completed background profiling job.
 pub struct ProfileRunResult {

@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 
 const STREAM_CHANNEL_CAPACITY: usize = 128;
 
-#[pyclass(module = "chronon.types", frozen, eq, hash)]
+#[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// One streamed sample containing per-thread snapshots.
 pub struct SampleRecord {
