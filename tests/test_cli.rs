@@ -2294,6 +2294,19 @@ mod run_spawn_process {
             .unwrap_or_else(|e| panic!("Failed to write {}: {e}", path.display()));
     }
 
+    #[cfg(unix)]
+    fn write_executable_script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        write_script(path, body);
+        let mut permissions = std::fs::metadata(path)
+            .unwrap_or_else(|e| panic!("Failed to stat {}: {e}", path.display()))
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions)
+            .unwrap_or_else(|e| panic!("Failed to chmod {}: {e}", path.display()));
+    }
+
     fn escape_single_quoted_literal(value: &str) -> String {
         value.replace('\\', "\\\\").replace('\'', "\\'")
     }
@@ -2620,6 +2633,29 @@ mod run_spawn_process {
             &[&python, script_path.to_str().unwrap()],
             "Python script did not connect",
             "Python script did not send ready",
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_spawn_executable_python_script_with_options(extra_args: &[&str], context: &str) {
+        let python = common::python_path();
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let script_path = temp_dir.path().join("test_script.py");
+        let script = format!(
+            "#!{python}\n{}",
+            socket_ready_profiled_sleep_script(port, 30)
+        );
+        write_executable_script(&script_path, &script);
+
+        run_spawn_test(
+            extra_args,
+            context,
+            &temp_dir,
+            &listener,
+            &[script_path.to_str().unwrap()],
+            "Executable Python script did not connect",
+            "Executable Python script did not send ready",
         );
     }
 
@@ -3202,6 +3238,24 @@ profiled_sleep()
         assert_profile_elapsed(&output, elapsed, "Spawn Python script");
         assert_svg_output(&output_path);
         assert_svg_has_python_frames(&output_path);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_run_spawn_executable_python_script() {
+        assert_spawn_executable_python_script_with_options(
+            &[],
+            "Spawn directly executable Python script",
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_run_spawn_executable_python_script_with_poll_startup() {
+        assert_spawn_executable_python_script_with_options(
+            &["--startup-method", "poll"],
+            "Spawn directly executable Python script with polling startup",
+        );
     }
 
     #[test]

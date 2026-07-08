@@ -37,10 +37,7 @@ struct SpawnRequest {
 }
 
 impl SpawnRequest {
-    fn new(
-        command: &[String],
-        config: &RunConfig,
-    ) -> Result<Self, chronon_process::startup::ExecutableClassificationError> {
+    fn new(command: &[String], config: &RunConfig) -> Self {
         debug_assert!(
             !command.is_empty(),
             "SpawnRequest requires at least one command element"
@@ -52,17 +49,20 @@ impl SpawnRequest {
             ExecutableKind::Unknown
         } else {
             match resolve_executable(&executable) {
-                Some(path) => classify_executable_path(&path)?,
+                // Static executable classification is only a startup hint.
+                // Scripts and console entry points are valid OS executables,
+                // even though they are not ELF or Mach-O files themselves.
+                Some(path) => classify_executable_path(&path).unwrap_or(ExecutableKind::Unknown),
                 None => ExecutableKind::Unknown,
             }
         };
 
-        Ok(Self {
+        Self {
             executable,
             args,
             launch_kind,
             startup,
-        })
+        }
     }
 
     fn display_cmd(&self) -> String {
@@ -108,14 +108,7 @@ pub(super) fn run_spawn(
 ) -> ExitCode {
     ensure_native_only_mode_valid(&config.opts);
 
-    let request = match SpawnRequest::new(command, config) {
-        Ok(request) => request,
-        Err(error) => fatal_with(
-            CliDiagnostic::error("Chronon couldn't inspect the target executable.")
-                .cause(error.to_string())
-                .fix("Check that the executable is readable and is a valid native binary."),
-        ),
-    };
+    let request = SpawnRequest::new(command, config);
     let mut target = match bootstrap_spawn_target(&request, target_rate, config) {
         Ok(target) => target,
         Err(failure) => return exit_code_from_bootstrap_failure(failure),
