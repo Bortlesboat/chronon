@@ -427,9 +427,6 @@ jobs:
     runs-on: ubuntu-24.04
     name: Coverage
     needs: [compile, doc]
-    continue-on-error: true
-    env:
-      PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
     container:
       image: localhost:5000/chronon-ci-github:latest
       options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
