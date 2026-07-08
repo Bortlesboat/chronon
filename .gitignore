@@ -32,16 +32,11 @@ build/
 .venv/
 venv/
 
-# Generated native extension and stubs
-python/tachyon/_native*.so
-python/tachyon/_native.pyi
-
 # Jupyter
 .ipynb_checkpoints/
 *.ipynb
 
 # Profiling artifacts
-*.tachyon
 perf.data
 perf.data.old
 perf_user.data
@@ -61,11 +56,7 @@ uv.lock
 .playwright-mcp/
 
 # Development artifacts
-*.svg
-repro*.sh
-modules.txt
-lol.py
-test_dlopen.py
+/*.svg
 
 # Docs
 /site/
