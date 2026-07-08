@@ -24,7 +24,7 @@ In practice, neither can sustain high sample rates with native unwinding enabled
 Neither can analyze core dumps.
 
 **Tachyon** is the new stdlib sampling profiler shipping with CPython 3.15 (`profiling.sampling`).
-It is also external and out-of-process, reads memory via `process_vm_readv` using `_Py_DebugOffsets`, and can attach by PID. Zero install required on any Python 3.15+ system.
+It is also external and out-of-process, reads memory via `process_vm_readv` using `_Py_DebugOffsets`, and can attach by PID. Zero install required on any Python 3.15 system.
 Tachyon supports multiple profiling modes (wall, CPU, GIL, exception) and validates stacks through the entry frame for reliability.
 Tachyon is fast, nearly as fast as Chronon for Python-only sampling.
 However, it has no native C/Rust frame unwinding and does not support core dump analysis.

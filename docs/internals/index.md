@@ -3,7 +3,7 @@
 Chronon is a **sampling profiler** for Python. It reads the internal data
 structures of a running CPython process from the outside, without injecting
 code, without importing modules, and without requiring the target to
-cooperate. It supports CPython 3.12 through 3.15+ on Linux and macOS
+cooperate. It supports CPython 3.12 through 3.15 on Linux and macOS
 (x86-64 and AArch64).
 
 If you are looking for command usage, start with the
@@ -56,7 +56,7 @@ field it needs inside CPython's internal structures:
 
 The struct starts with a magic cookie for validation and a version number.
 Chronon reads the version first, then dispatches to the correct parser
-for that CPython version (3.12, 3.13, 3.14, and 3.15+ each have different
+for that CPython version (3.12, 3.13, 3.14, and 3.15 each have different
 layouts).
 
 ### Locating the interpreter
@@ -204,7 +204,7 @@ The profiling mode controls **which threads** appear in each sample:
 | **CPU** | Only threads currently on a CPU core | CPU-bound profiling |
 | **GIL** | Only the GIL-holding thread | GIL contention analysis |
 | **All** | All threads with full status flags | When you need GIL/CPU/GC metadata per thread |
-| **Exception** | Only threads with a live exception | Exception-heavy code (Python 3.15+) |
+| **Exception** | Only threads with a live exception | Exception-heavy code (Python 3.15) |
 
 In Wall mode, every thread is sampled regardless of what it's doing. In
 CPU mode, threads that are sleeping or waiting for I/O are skipped. In GIL

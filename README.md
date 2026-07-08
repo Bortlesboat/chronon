@@ -12,7 +12,7 @@ Chronon is a sampling profiler written in Rust that profiles running processes f
 
 Chronon provides zero-instrumentation profiling that lets you attach to any running Python process without modifying it. Generate interactive SVG flamegraphs showing where your application spends time, with the option to capture hybrid stack traces that include both Python and native (C/C++/Rust) frames in unified traces.
 
-The profiler supports multiple profiling modes to match your investigation needs: wall-clock, CPU-only, GIL-only, active thread sampling, or exception-only mode (Python 3.15+). Beyond live profiling, Chronon can analyze core dumps for post-mortem debugging of crashed processes. The tool works across Python 3.12, 3.13, 3.14, and 3.15+, including free-threaded builds. Multiple output formats are supported: interactive SVG flamegraphs, Firefox Profiler JSON, Speedscope JSON, Chrome Trace Event JSON for Perfetto, collapsed-stack text for the FlameGraph toolchain, and a compact binary format for post-processing.
+The profiler supports multiple profiling modes to match your investigation needs: wall-clock, CPU-only, GIL-only, active thread sampling, or exception-only mode (Python 3.15). Beyond live profiling, Chronon can analyze core dumps for post-mortem debugging of crashed processes. The tool works across Python 3.12, 3.13, 3.14, and 3.15, including free-threaded builds. Multiple output formats are supported: interactive SVG flamegraphs, Firefox Profiler JSON, Speedscope JSON, Chrome Trace Event JSON for Perfetto, collapsed-stack text for the FlameGraph toolchain, and a compact binary format for post-processing.
 
 ## Installation
 
@@ -87,7 +87,7 @@ Chronon supports different sampling strategies depending on what you're investig
 | `cpu` | Sample only threads on CPU | CPU-bound workloads |
 | `gil` | Sample only the GIL-holding thread | Understanding GIL contention |
 | `all` | Full thread state tracking | Comprehensive analysis |
-| `exception` | Sample only threads with active exceptions | Exception debugging (Python 3.15+) |
+| `exception` | Sample only threads with active exceptions | Exception debugging (Python 3.15) |
 
 ```bash
 chronon run --pid <PID> --mode cpu --duration 60
@@ -289,9 +289,9 @@ Options:
 | 3.12 | Yes | — |
 | 3.13 | Yes | Yes |
 | 3.14 | Yes | Yes |
-| 3.15+ | Yes | Yes |
+| 3.15 | Yes | Yes |
 
-Python 3.15 introduced a canonical debug offsets format. Future Python versions (3.16+) that maintain this format are automatically supported without code changes.
+Chronon parses each supported Python debug-offset layout explicitly. Newer versions are rejected until their layout has been validated and added.
 
 ## Requirements
 

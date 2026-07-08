@@ -6,7 +6,7 @@ directly from process memory, without injecting code, installing agents, or
 restarting anything. Because observation happens externally, the profiled
 application runs at full speed and is unaware it is being watched.
 
-Chronon is written in Rust and supports CPython 3.12 through 3.15+ on Linux
+Chronon is written in Rust and supports CPython 3.12 through 3.15 on Linux
 and macOS, including free-threaded builds.
 
 

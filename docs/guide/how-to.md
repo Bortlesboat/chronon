@@ -162,7 +162,7 @@ Under the default capture, the bootstrap frames are already gone, so
 
 ## How to find exception-handling hotspots
 
-_(This mode requires **Python 3.15+** in order to read the per-thread exception state.)_
+_(This mode requires **Python 3.15** in order to read the per-thread exception state.)_
 
 You suspect that exception handling is costing more than it should.
 Perhaps your code uses exceptions for control flow (like `StopIteration`

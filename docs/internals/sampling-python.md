@@ -81,7 +81,7 @@ skip threads that don't match the current profiling mode.
 Chronon annotates each thread with a set of status flags:
 
 - **`HAS_GIL`**: the thread holds the Global Interpreter Lock. On Python
-  3.15+ this is a field directly in the thread state. On 3.13/3.14,
+  3.15 this is a field directly in the thread state. On 3.13/3.14,
   Chronon reads the `gil_holder_tstate` pointer from the interpreter
   state and compares it against each thread's address. On free-threaded
   builds (no GIL), this flag is never set; instead Chronon reads the
@@ -113,7 +113,7 @@ Chronon annotates each thread with a set of status flags:
   The second is `exc_state.exc_value`, which holds the exception being
   handled inside an `except` block. If either pointer is non-NULL, the
   flag is set. Not all CPython versions expose both fields through the
-  debug offsets: Python 3.15+ provides both, while earlier versions may
+  debug offsets: Python 3.15 provides both, while earlier versions may
   only provide `exc_state`. Chronon checks what the debug offsets
   support and reads whichever fields are available.
 - **`GIL_REQUESTED`**: the thread is waiting to acquire the GIL.

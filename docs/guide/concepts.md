@@ -150,7 +150,7 @@ displays state transitions as timeline markers.
 ### Exception mode
 
 Exception mode (`--mode exception`) records samples only when a thread has
-an active exception. This mode requires **Python 3.15+**.
+an active exception. This mode requires **Python 3.15**.
 
 Samples are recorded when an exception is being propagated up the call
 stack (after `raise` but before being caught), or when code is executing
@@ -404,7 +404,7 @@ symbol discovery, see [Internals: Core Dumps](../internals/core-dumps.md).
 | 3.12           | Yes      | N/A           |
 | 3.13           | Yes      | Yes           |
 | 3.14           | Yes      | Yes           |
-| 3.15+          | Yes      | Yes           |
+| 3.15          | Yes      | Yes           |
 
 Chronon relies on the `_Py_DebugOffsets` structure introduced in Python 3.12.
 Earlier Python versions are not supported.
