@@ -309,6 +309,7 @@ dependencies = [
  "serde_json",
  "syslog",
  "tempfile",
+ "thiserror",
  "tracing",
  "tracing-error",
  "tracing-subscriber",
@@ -1617,6 +1618,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

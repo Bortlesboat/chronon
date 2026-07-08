@@ -11,6 +11,9 @@ members = [
 ]
 resolver = "2"
 
+[workspace.dependencies]
+thiserror = "2"
+
 [package]
 name = "chronon"
 version = "0.8.0"
@@ -45,7 +48,7 @@ chronon-formats = { path = "chronon-formats" }
 
 # Core dependencies
 libc = "0.2"
-nix = { version = "0.29", features = ["process", "fs", "signal"] }
+nix = { version = "0.29", features = ["process", "fs", "signal", "socket"] }
 # NOTE: release_max_level_debug compiles debug!() into release builds. Avoid adding debug!() on hot paths.
 tracing = { version = "0.1", features = ["release_max_level_debug"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -58,6 +61,7 @@ rustc-hash = "2.1"
 miette = { version = "7", default-features = false, features = ["fancy-no-backtrace"] }
 syslog = "7"
 serde_json = "1.0"
+thiserror.workspace = true
 
 # Binary format compression
 zstd = { version = "0.13", optional = true }
