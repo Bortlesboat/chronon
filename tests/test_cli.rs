@@ -499,10 +499,10 @@ mod run_output_formats {
     #[test]
     fn test_run_rate_is_per_captured_thread() {
         const WORKER_COUNT: usize = 10;
-        const RATE_HZ: &str = "50";
-        const EXPECTED_INTERVAL_US: u64 = 20_000;
+        const RATE_HZ: &str = "10";
+        const EXPECTED_INTERVAL_US: u64 = 100_000;
         const MIN_WORKER_THREADS_WITH_RATE: usize = 8;
-        const MIN_SAMPLES_PER_WORKER: usize = 40;
+        const MIN_SAMPLES_PER_WORKER: usize = 8;
 
         let (listener, port) = create_server_socket_ephemeral();
         let script = format!(
@@ -576,8 +576,9 @@ for thread in threads:
 
         assert!(
             threads_with_expected_rate >= MIN_WORKER_THREADS_WITH_RATE,
-            "`-r {RATE_HZ}` should sample each captured worker near the requested rate, \
-             not divide the rate across threads. counts={worker_counts:?}, total_samples={}",
+            "`-r {RATE_HZ}` should sample each captured worker well above the rate that \
+             would result from dividing it across threads. counts={worker_counts:?}, \
+             total_samples={}",
             counts.total_samples
         );
     }

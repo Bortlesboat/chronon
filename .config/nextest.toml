@@ -15,5 +15,12 @@ filter = """
 """
 retries = { count = 3, backoff = "exponential", delay = "1s", jitter = true }
 
+# This timing-sensitive test spawns ten Python worker threads. Letting it
+# compete with the default num-cpus worth of test processes can starve the
+# sampler enough to make a correct per-thread rate look artificially low.
+[[profile.default.overrides]]
+filter = "test(test_run_rate_is_per_captured_thread)"
+threads-required = "num-test-threads"
+
 [profile.default.junit]
 path = "junit.xml"
