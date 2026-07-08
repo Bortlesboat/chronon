@@ -2136,6 +2136,43 @@ mod run_spawn_process {
     }
 
     impl SpawnedChronon {
+        fn wait_for_path_or_panic(
+            mut self,
+            path: &std::path::Path,
+            timeout: std::time::Duration,
+            context: &str,
+        ) -> Self {
+            let start = std::time::Instant::now();
+            while !path.exists() {
+                if self
+                    .child
+                    .as_mut()
+                    .expect("child already consumed")
+                    .try_wait()
+                    .expect("Failed to poll chronon")
+                    .is_some()
+                {
+                    let output = self
+                        .wait_with_output()
+                        .expect("Failed to collect chronon output");
+                    panic!(
+                        "{context}: chronon exited before creating {} with status {}\nstdout:\n{}\nstderr:\n{}",
+                        path.display(),
+                        output.status,
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr),
+                    );
+                }
+                assert!(
+                    start.elapsed() < timeout,
+                    "{context}: timed out waiting for path {}",
+                    path.display()
+                );
+                std::thread::sleep(CONTROL_POLL_INTERVAL);
+            }
+            self
+        }
+
         fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
             let mut child = self.child.take().expect("child already consumed");
             let pid = child.id();
@@ -2439,7 +2476,8 @@ mod run_spawn_process {
         output_path: &std::path::Path,
         context: &str,
     ) {
-        common::wait_for_path(control_path, NATIVE_CONTROL_WAIT_TIMEOUT, context);
+        let child =
+            child.wait_for_path_or_panic(control_path, NATIVE_CONTROL_WAIT_TIMEOUT, context);
 
         let mut stream =
             std::os::unix::net::UnixStream::connect(control_path).expect("connect control");
@@ -2672,7 +2710,7 @@ mod run_spawn_process {
         );
     }
 
-    fn assert_spawn_forking_native_wrapper(context: &str) {
+    fn assert_spawn_forking_native_wrapper_with_options(extra_args: &[&str], context: &str) {
         let python = common::python_path();
         let (listener, port) = create_server_socket_ephemeral();
         let (wrapper_path, temp_dir) = build_forking_wrapper(1);
@@ -2681,7 +2719,7 @@ mod run_spawn_process {
             .expect("Failed to write wrapped Python script");
 
         run_spawn_test(
-            &[],
+            extra_args,
             context,
             &temp_dir,
             &listener,
@@ -2692,6 +2730,69 @@ mod run_spawn_process {
             ],
             "Forked wrapper Python process did not connect",
             "Forked wrapper Python process did not send ready",
+        );
+    }
+
+    fn assert_spawn_wrapper_ignores_short_lived_child_churn(extra_args: &[&str], context: &str) {
+        let python = common::python_path();
+        let (listener, port) = create_server_socket_ephemeral();
+        let (wrapper_path, wrapper_dir) = build_native_program(
+            "churning_wrapper.c",
+            r#"#include <sys/wait.h>
+#include <unistd.h>
+
+static int spawn_child(const char *program, char *const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        execv(program, argv);
+        _exit(127);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 4) return 2;
+
+    char *python_args[] = {argv[1], argv[2], 0};
+    if (spawn_child(argv[1], python_args) != 0) return 3;
+
+    int failed = 0;
+    for (int i = 0; i < 8; i++) {
+        char *churn_args[] = {argv[3], 0};
+        if (spawn_child(argv[3], churn_args) != 0) {
+            failed = 1;
+            break;
+        }
+    }
+
+    int status = 0;
+    while (wait(&status) > 0) {
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) failed = 1;
+    }
+    return failed;
+}
+"#,
+        );
+        let (churn_path, _churn_dir) =
+            build_native_program("short_lived.c", "int main(void) { return 0; }\n");
+        let temp_dir = wrapper_dir;
+        let script_path = temp_dir.path().join("test_script.py");
+        write_script(&script_path, &socket_ready_profiled_sleep_script(port, 30));
+
+        run_spawn_test(
+            extra_args,
+            context,
+            &temp_dir,
+            &listener,
+            &[
+                wrapper_path.to_str().unwrap(),
+                &python,
+                script_path.to_str().unwrap(),
+                churn_path.to_str().unwrap(),
+            ],
+            "Python child of churning wrapper did not connect",
+            "Python child of churning wrapper did not send ready",
         );
     }
 
@@ -3152,7 +3253,68 @@ profiled_sleep()
 
     #[test]
     fn test_run_spawn_follows_forked_python_native_wrapper() {
-        assert_spawn_forking_native_wrapper("Spawn Python through forking native wrapper");
+        assert_spawn_forking_native_wrapper_with_options(
+            &[],
+            "Spawn Python through forking native wrapper",
+        );
+    }
+
+    #[test]
+    fn test_run_spawn_follows_forked_python_native_wrapper_with_poll_startup() {
+        assert_spawn_forking_native_wrapper_with_options(
+            &["--startup-method", "poll", "--startup-timeout", "10s"],
+            "Spawn Python through forking native wrapper with polling startup",
+        );
+    }
+
+    #[test]
+    fn test_run_spawn_wrapper_ignores_short_lived_child_churn_with_poll_startup() {
+        assert_spawn_wrapper_ignores_short_lived_child_churn(
+            &["--startup-method", "poll"],
+            "Spawn Python through polling wrapper with short-lived child churn",
+        );
+    }
+
+    #[test]
+    fn test_run_spawn_wrapper_ignores_short_lived_child_churn_with_traced_startup() {
+        assert_spawn_wrapper_ignores_short_lived_child_churn(
+            &[],
+            "Spawn Python through traced wrapper with short-lived child churn",
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_run_spawn_follows_forked_python_native_wrapper_with_trace_blocking_native() {
+        assert_spawn_forking_native_wrapper_with_options(
+            &[
+                "-f",
+                "binary",
+                "--blocking",
+                "--native",
+                "--startup-timeout",
+                "10s",
+            ],
+            "Spawn Python through forking native wrapper with traced startup, blocking, and native frames",
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_run_spawn_follows_forked_python_native_wrapper_with_poll_blocking_native() {
+        assert_spawn_forking_native_wrapper_with_options(
+            &[
+                "-f",
+                "binary",
+                "--blocking",
+                "--native",
+                "--startup-method",
+                "poll",
+                "--startup-timeout",
+                "10s",
+            ],
+            "Spawn Python through forking native wrapper with polling, blocking, and native frames",
+        );
     }
 
     #[test]

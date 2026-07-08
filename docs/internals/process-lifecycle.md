@@ -162,7 +162,7 @@ and kqueue for later exec detection.
 The startup sequence mirrors Linux step for step. The child calls
 `ptrace(PT_TRACE_ME)` (the macOS spelling of `PTRACE_TRACEME`) before
 exec; the parent waits for the initial stop with
-`waitpid(WNOHANG | WUNTRACED)`, the same 2-second budget as Linux.
+`waitpid(WNOHANG | WUNTRACED)`, the same two-second minimum as Linux.
 Where the platforms diverge is what happens once the child is stopped.
 Instead of setting a ptrace option, the parent creates a kqueue file
 descriptor and registers an `EVFILT_PROC` event with `NOTE_EXEC`. The
@@ -203,16 +203,19 @@ process via `chronon --pid`, the target has already completed its
 startup and there are no exec transitions to observe. That path skips
 directly to [Finding PyRuntime](#finding-pyruntime).
 
-Within the `chronon run` path, traced startup is enabled unless
-`--native-only` is set. Native-only profiling never attempts to find
-`_PyRuntime`, so it has no reason to observe exec transitions: it
-simply waits 50 ms for the child to finish its initial exec chain,
-then creates a native-only unwinder.
+Within the `chronon run` path, traced startup is enabled by default.
+`--startup-method poll` selects untraced readiness polling instead.
+`--native-only` bypasses both startup-probing methods: native-only
+profiling never attempts to find `_PyRuntime`, so it gives the spawned
+process 50 ms to start, then creates a native-only unwinder for its
+current image.
 
 | Invocation | Traced startup | Python probing | Fallback |
 |-----------|---------------|---------------|----------|
 | `chronon run <cmd>` | Yes | Yes | Error if not Python |
 | `chronon run --native <cmd>` | Yes | Yes | Native-only on timeout |
+| `chronon run --startup-method poll <cmd>` | No | Yes | Error if not Python |
+| `chronon run --native --startup-method poll <cmd>` | No | Yes | Native-only on timeout |
 | `chronon run --native-only <cmd>` | No | No | N/A (native-only from the start) |
 
 ---
@@ -223,13 +226,13 @@ Exec notifications tell the profiler when the child's address space
 changes, but not whether the child is *Python*. That question is
 answered by the **startup probe loop**, a platform-independent state
 machine that sits on top of the event sources and drives Python
-detection. The platform backends (Linux ptrace, macOS kqueue) handle
-the mechanics of observing process events and resuming stopped
-children; the probe loop interprets those events, paces retries,
-enforces deadlines, and decides when to give up.
+detection. The event sources (Linux ptrace, macOS kqueue, or untraced
+polling) handle the mechanics of observing process events and releasing
+any initial startup stop; the probe loop interprets those events, paces
+retries, enforces deadlines, and decides when to give up.
 
-After the platform backend completes its setup (ptrace attach, exec
-tracing enabled), the probe loop takes over. It resumes the child and
+After the event source completes its setup, the probe loop takes over.
+It releases the initial startup stop (a no-op for untraced polling) and
 enters a tight poll cycle:
 
 1. **Try to attach to Python.** The loop attempts to locate `_PyRuntime`

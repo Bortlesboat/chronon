@@ -388,7 +388,12 @@ pub(super) fn format_rate(rate: u64) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{high_overhead_warning, parse_rate_arg, RunOptions, SampleRateParseError};
+    use clap::Parser;
+
+    use super::{
+        high_overhead_warning, parse_rate_arg, RunOptions, SampleRateParseError, SpawnStartup,
+    };
+    use crate::cli::{Cli, Commands};
 
     fn parsed_hz(value: &str) -> Option<u64> {
         parse_rate_arg(value)
@@ -399,6 +404,43 @@ mod tests {
 
     fn run_options() -> RunOptions {
         RunOptions::default()
+    }
+
+    fn resolved_spawn_startup(run_args: &[&str]) -> SpawnStartup {
+        let argv = std::iter::once("chronon")
+            .chain(std::iter::once("run"))
+            .chain(run_args.iter().copied())
+            .chain(["--", "python"]);
+        let cli = Cli::try_parse_from(argv).expect("run arguments should parse");
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        SpawnStartup::from_config(&args.resolve().config)
+    }
+
+    #[test]
+    fn spawn_startup_resolution_honors_method_and_native_only_precedence() {
+        assert_eq!(resolved_spawn_startup(&[]), SpawnStartup::TraceExec);
+        assert_eq!(
+            resolved_spawn_startup(&["--native"]),
+            SpawnStartup::TraceExec
+        );
+        assert_eq!(
+            resolved_spawn_startup(&["--startup-method", "poll"]),
+            SpawnStartup::Poll
+        );
+        assert_eq!(
+            resolved_spawn_startup(&["--native", "--startup-method", "poll"]),
+            SpawnStartup::Poll
+        );
+        assert_eq!(
+            resolved_spawn_startup(&["--native-only"]),
+            SpawnStartup::Direct
+        );
+        assert_eq!(
+            resolved_spawn_startup(&["--native-only", "--startup-method", "poll"]),
+            SpawnStartup::Direct
+        );
     }
 
     #[test]

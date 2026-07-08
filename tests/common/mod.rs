@@ -78,6 +78,7 @@ pub fn read_line_with_timeout<R: std::io::BufRead>(
     }
 }
 
+#[allow(dead_code)]
 pub fn wait_for_path(path: &std::path::Path, timeout: Duration, context: &str) {
     let start = std::time::Instant::now();
     while !path.exists() {

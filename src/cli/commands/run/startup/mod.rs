@@ -111,7 +111,7 @@ fn upgrade_err_with_recorded_exit(
 /// Run untraced startup probing: poll for Python readiness without ptrace,
 /// relying only on `try_wait` for liveness.
 ///
-/// Used when traced startup is disabled (e.g. `--native` on non-Python binaries).
+/// Used when `--startup-method poll` explicitly selects readiness polling.
 ///
 /// # Errors
 ///
