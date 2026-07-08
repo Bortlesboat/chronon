@@ -130,6 +130,7 @@ nav:
     - Modules and Symbols: internals/modules-and-symbols.md
     - Hybrid Merging: internals/hybrid-merging.md
     - Local Variable Inspection: internals/locals.md
+    - Locals Renderer Design Note: locals-renderer-design-note.md
     - Profiling Fast: internals/profiling-fast.md
     - Binary Profile Format: internals/binary-format.md
     - Core Dump Analysis: internals/core-dumps.md
