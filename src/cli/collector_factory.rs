@@ -269,7 +269,9 @@ pub fn build_run_collector(
             io::ErrorKind::InvalidInput,
             "at least one output format is required",
         )),
-        1 => Ok(collectors.pop().expect("collector length checked")),
+        1 => collectors.pop().ok_or_else(|| {
+            io::Error::other("collector list became empty after its length was checked")
+        }),
         _ => Ok(Box::new(MultiplexCollector::new(collectors))),
     }
 }

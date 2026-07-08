@@ -57,6 +57,7 @@ impl PyroscopeBasicAuth {
 
 #[derive(Clone)]
 pub struct PyroscopeBearerToken {
+    token: String,
     authorization: HeaderValue,
 }
 
@@ -68,15 +69,14 @@ impl PyroscopeBearerToken {
         }
         let authorization = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|err| format!("invalid Pyroscope bearer token: {err}"))?;
-        Ok(Self { authorization })
+        Ok(Self {
+            token: token.to_string(),
+            authorization,
+        })
     }
 
     pub fn expose(&self) -> &str {
-        self.authorization
-            .to_str()
-            .expect("bearer tokens are created from visible strings")
-            .strip_prefix("Bearer ")
-            .expect("bearer authorization uses the Bearer scheme")
+        &self.token
     }
 
     pub(super) fn authorization(&self) -> HeaderValue {
@@ -94,6 +94,7 @@ pub enum PyroscopeAuth {
 pub struct PyroscopeHeader {
     name: HeaderName,
     value: HeaderValue,
+    visible_value: String,
 }
 
 impl PyroscopeHeader {
@@ -101,9 +102,14 @@ impl PyroscopeHeader {
         let raw_name = name.as_ref();
         let name = HeaderName::from_bytes(raw_name.as_bytes())
             .map_err(|err| format!("invalid Pyroscope header name `{raw_name}`: {err}"))?;
-        let value = HeaderValue::from_str(value.as_ref())
+        let visible_value = value.as_ref().to_string();
+        let value = HeaderValue::from_str(&visible_value)
             .map_err(|err| format!("invalid Pyroscope header value for `{name}`: {err}"))?;
-        Ok(Self { name, value })
+        Ok(Self {
+            name,
+            value,
+            visible_value,
+        })
     }
 
     pub fn name(&self) -> &str {
@@ -111,9 +117,7 @@ impl PyroscopeHeader {
     }
 
     pub fn value(&self) -> &str {
-        self.value
-            .to_str()
-            .expect("Pyroscope headers are created from visible strings")
+        &self.visible_value
     }
 }
 

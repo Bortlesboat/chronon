@@ -197,7 +197,9 @@ impl PyroscopeCollector {
             .first_key_value()
             .is_some_and(|(start, _)| start.saturating_add(self.upload_interval) <= cutoff)
         {
-            let (_, window) = self.windows.pop_first().unwrap();
+            let Some((_, window)) = self.windows.pop_first() else {
+                break;
+            };
             self.emit_window(window);
             flushed = true;
         }

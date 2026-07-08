@@ -185,11 +185,21 @@ pub fn populate_initial_state_data<
         false,
     )?
     .read(&unwinder.core.handle, interpreter_state)?;
-    let tstate = state
-        .main_thread
-        .ok_or_else(|| Error::MainThreadSelectionUnsupported {
-            version: unwinder.core.debug_offsets.version_string(),
-        })?;
+    let tstate = match state.main_thread {
+        Some(tstate) => tstate,
+        None if unwinder.core.debug_offsets.minor_version() == 12 => find_python_312_main_thread(
+            &unwinder.core.handle,
+            runtime_start_address,
+            interpreter_state,
+            state.threads_head,
+            &unwinder.core.debug_offsets,
+        )?,
+        None => {
+            return Err(Error::MainThreadSelectionUnsupported {
+                version: unwinder.core.debug_offsets.version_string(),
+            });
+        }
+    };
 
     debug_log!(
         "Thread main offset",
@@ -209,6 +219,46 @@ pub fn populate_initial_state_data<
     );
 
     Ok((interpreter_state, tstate))
+}
+
+/// Python 3.12 exposes the main Python thread identifier on `_PyRuntime`
+/// rather than a direct `PyThreadState` pointer on the interpreter. Resolve
+/// that identifier through the interpreter's bounded thread-state list.
+fn find_python_312_main_thread<P: ProcessMemory>(
+    process: &P,
+    runtime_address: RemoteAddress,
+    interpreter_address: InterpreterStateAddr,
+    threads_head: ThreadStateAddr,
+    offsets: &chronon_python_engine::offsets::PyDebugOffsets,
+) -> Result<ThreadStateAddr> {
+    let main_thread_offset = std::mem::offset_of!(
+        chronon_python_engine::offsets::v312::PyRuntimePrefix312,
+        main_thread
+    );
+    let main_thread_address = runtime_address
+        .checked_add(main_thread_offset)
+        .ok_or(Error::IntegerOverflow("Python 3.12 main-thread address"))?;
+    let main_thread_id = process
+        .read_value::<u64>(main_thread_address)
+        .with_context(|| "failed to read Python 3.12 main-thread identifier")?;
+
+    let mut walk = chronon_python_engine::ThreadStateWalk::default();
+    let mut next = threads_head;
+    while let Some(thread_address) = walk
+        .visit(next)
+        .map_err(|error| Error::InvalidData(format!("corrupted CPython thread list: {error}")))?
+    {
+        let thread = RemoteThreadState::read(process, thread_address, offsets)?;
+        next = thread.next()?;
+        if thread.interp()? == interpreter_address && thread.thread_id()?.as_u64() == main_thread_id
+        {
+            return Ok(thread_address);
+        }
+    }
+
+    Err(Error::InvalidData(format!(
+        "Python 3.12 main thread {main_thread_id} was not present in the interpreter thread list"
+    )))
 }
 
 #[cfg(target_os = "linux")]

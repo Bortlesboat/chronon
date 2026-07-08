@@ -443,17 +443,20 @@ fn append_pyroscope_run_flags(opts: &PyroscopeOptions, cmd: &mut Command) {
     if opts.headers.is_empty() {
         cmd.env_remove(PYROSCOPE_HEADERS_ENV);
     } else {
-        cmd.env(
-            PYROSCOPE_HEADERS_ENV,
-            serde_json::to_string(
-                &opts
-                    .headers
-                    .iter()
-                    .map(|header| (header.name(), header.value()))
-                    .collect::<Vec<_>>(),
-            )
-            .expect("Pyroscope headers contain only strings"),
-        );
+        let headers = opts
+            .headers
+            .iter()
+            .map(|header| (header.name(), header.value()))
+            .collect::<Vec<_>>();
+        match serde_json::to_string(&headers) {
+            Ok(headers) => {
+                cmd.env(PYROSCOPE_HEADERS_ENV, headers);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not serialize Pyroscope headers for subprocess");
+                cmd.env_remove(PYROSCOPE_HEADERS_ENV);
+            }
+        }
     }
     cmd.arg("--pyroscope-upload-interval")
         .arg(crate::cli::duration::format_for_round_trip(

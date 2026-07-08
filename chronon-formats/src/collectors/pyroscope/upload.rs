@@ -67,7 +67,7 @@ impl UploadQueue {
     }
 
     pub(super) fn enqueue(&self, snapshot: WindowSnapshot) {
-        let mut state = self.state.lock().expect("queue mutex poisoned");
+        let mut state = recover_poison(self.state.lock());
         if state.drain_deadline.is_some() || state.aborted {
             return;
         }
@@ -82,7 +82,7 @@ impl UploadQueue {
     }
 
     pub(super) fn pop(&self) -> Option<WindowSnapshot> {
-        let mut state = self.state.lock().expect("queue mutex poisoned");
+        let mut state = recover_poison(self.state.lock());
         loop {
             if state.aborted {
                 return None;
@@ -98,36 +98,32 @@ impl UploadQueue {
                 return Some(snapshot);
             }
             let Some(deadline) = state.drain_deadline else {
-                state = self.ready.wait(state).expect("queue mutex poisoned");
+                state = recover_poison(self.ready.wait(state));
                 continue;
             };
             if state.items.is_empty() {
                 return None;
             }
             let timeout = deadline.saturating_duration_since(Instant::now());
-            state = self
-                .ready
-                .wait_timeout(state, timeout)
-                .expect("queue mutex poisoned")
-                .0;
+            state = recover_poison(self.ready.wait_timeout(state, timeout)).0;
         }
     }
 
     pub(super) fn close(&self, timeout: Duration) {
-        let mut state = self.state.lock().expect("queue mutex poisoned");
+        let mut state = recover_poison(self.state.lock());
         state.drain_deadline = Some(Instant::now() + timeout);
         self.ready.notify_all();
     }
 
     pub(super) fn abort(&self) {
-        let mut state = self.state.lock().expect("queue mutex poisoned");
+        let mut state = recover_poison(self.state.lock());
         state.aborted = true;
         discard_pending(&mut state);
         self.ready.notify_all();
     }
 
     fn request_timeout(&self, configured: Duration) -> Result<Duration, String> {
-        let state = self.state.lock().expect("queue mutex poisoned");
+        let state = recover_poison(self.state.lock());
         if state.aborted {
             return Err("Pyroscope upload aborted during shutdown".to_string());
         }
@@ -143,7 +139,7 @@ impl UploadQueue {
 
     fn wait_retry(&self, duration: Duration) -> bool {
         let retry_at = Instant::now() + duration;
-        let mut state = self.state.lock().expect("queue mutex poisoned");
+        let mut state = recover_poison(self.state.lock());
         loop {
             if state.aborted {
                 return false;
@@ -158,27 +154,34 @@ impl UploadQueue {
             let wait_until = state
                 .drain_deadline
                 .map_or(retry_at, |deadline| deadline.min(retry_at));
-            state = self
-                .ready
-                .wait_timeout(state, wait_until.saturating_duration_since(now))
-                .expect("queue mutex poisoned")
-                .0;
+            state = recover_poison(
+                self.ready
+                    .wait_timeout(state, wait_until.saturating_duration_since(now)),
+            )
+            .0;
         }
     }
 
     fn dropped(&self) -> (u64, u64) {
-        let state = self.state.lock().expect("queue mutex poisoned");
+        let state = recover_poison(self.state.lock());
         (state.dropped_windows, state.dropped_samples)
     }
 
     #[cfg(test)]
     pub(super) fn queued_weight(&self) -> super::units::Nanos {
-        let state = self.state.lock().expect("queue mutex poisoned");
+        let state = recover_poison(self.state.lock());
         state
             .items
             .iter()
             .flat_map(|snapshot| snapshot.stacks.values().copied())
             .sum()
+    }
+}
+
+fn recover_poison<T>(result: std::sync::LockResult<T>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
@@ -329,7 +332,7 @@ fn upload_snapshot(
             return Err("Pyroscope final upload deadline expired during retry".to_string());
         }
     }
-    unreachable!("the inclusive retry loop always runs its final attempt")
+    Err("Pyroscope upload exhausted retries without a terminal result".to_string())
 }
 
 fn encode_push_body(
