@@ -272,7 +272,6 @@ pub(super) fn run_attach(
     let startup_context = startup::StartupProbeContext::new(
         &executable,
         ExecutableKind::Unknown,
-        false,
         &config.opts,
         unwinder_config,
         config.startup_timeout,

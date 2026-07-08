@@ -28,11 +28,10 @@ pub(super) enum StartupEvent {
 /// Platform-specific event polling + resume.
 pub(super) trait StartupEventSource {
     fn pid_raw(&self) -> i32;
-    /// Poll for next event (non-blocking or short timeout). Must resume the
-    /// process after handling the event (forwarding signals as needed).
+    /// Poll for the next event without blocking for the full startup timeout.
     fn poll_event(&mut self) -> StartupResult<StartupEvent>;
-    /// Resume the stopped child process.
-    fn resume(&self) -> StartupResult<()>;
+    /// Release the source's initial startup stop.
+    fn release_initial_stop(&mut self) -> StartupResult<()>;
 }
 
 pub(super) struct UntracedStartupAdapter<'a> {
@@ -55,7 +54,7 @@ impl StartupEventSource for UntracedStartupAdapter<'_> {
         }
     }
 
-    fn resume(&self) -> StartupResult<()> {
+    fn release_initial_stop(&mut self) -> StartupResult<()> {
         Ok(())
     }
 }
@@ -82,7 +81,7 @@ impl StartupEventSource for AttachedPidStartupAdapter {
         }
     }
 
-    fn resume(&self) -> StartupResult<()> {
+    fn release_initial_stop(&mut self) -> StartupResult<()> {
         Ok(())
     }
 }
@@ -106,7 +105,9 @@ impl StartupEventSource for TracedStartupAdapter {
         }
     }
 
-    fn resume(&self) -> StartupResult<()> {
-        self.session.resume().map_err(map_spawn_trace_error)
+    fn release_initial_stop(&mut self) -> StartupResult<()> {
+        self.session
+            .release_initial_stop()
+            .map_err(map_spawn_trace_error)
     }
 }

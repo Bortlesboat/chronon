@@ -2672,7 +2672,7 @@ mod run_spawn_process {
         );
     }
 
-    fn assert_spawn_forking_shell_wrapper(context: &str) {
+    fn assert_spawn_forking_native_wrapper(context: &str) {
         let python = common::python_path();
         let (listener, port) = create_server_socket_ephemeral();
         let (wrapper_path, temp_dir) = build_forking_wrapper(1);
@@ -2695,14 +2695,14 @@ mod run_spawn_process {
         );
     }
 
-    struct MultiForkingShellWrapper {
+    struct MultiForkingNativeWrapper {
         // Held to keep the scripts on disk for the duration of the test.
         _temp_dir: TempDir,
         output_path: PathBuf,
         command: Vec<String>,
     }
 
-    impl MultiForkingShellWrapper {
+    impl MultiForkingNativeWrapper {
         fn output_path_string(&self) -> String {
             self.output_path.to_string_lossy().into_owned()
         }
@@ -2712,7 +2712,7 @@ mod run_spawn_process {
         }
     }
 
-    fn multi_forking_shell_wrapper(_context: &str) -> Option<MultiForkingShellWrapper> {
+    fn multi_forking_native_wrapper(_context: &str) -> Option<MultiForkingNativeWrapper> {
         let python = common::python_path();
         let (wrapper_path, temp_dir) = build_forking_wrapper(3);
         let output_path = temp_dir.path().join("profile.svg");
@@ -2731,7 +2731,7 @@ profiled_sleep()
         )
         .expect("Failed to write child script");
 
-        Some(MultiForkingShellWrapper {
+        Some(MultiForkingNativeWrapper {
             command: vec![
                 wrapper_path.to_string_lossy().into_owned(),
                 python,
@@ -2742,8 +2742,8 @@ profiled_sleep()
         })
     }
 
-    fn assert_multi_forking_shell_wrapper_always_errors(context: &str) {
-        let Some(fixture) = multi_forking_shell_wrapper(context) else {
+    fn assert_multi_forking_native_wrapper_always_errors(context: &str) {
+        let Some(fixture) = multi_forking_native_wrapper(context) else {
             return;
         };
 
@@ -3151,14 +3151,14 @@ profiled_sleep()
     }
 
     #[test]
-    fn test_run_spawn_follows_forked_python_shell_wrapper() {
-        assert_spawn_forking_shell_wrapper("Spawn Python through non-exec shell wrapper");
+    fn test_run_spawn_follows_forked_python_native_wrapper() {
+        assert_spawn_forking_native_wrapper("Spawn Python through forking native wrapper");
     }
 
     #[test]
-    fn test_run_rejects_multi_forking_shell_wrapper() {
-        assert_multi_forking_shell_wrapper_always_errors(
-            "Reject ambiguous multi-fork shell wrapper",
+    fn test_run_rejects_multi_forking_native_wrapper() {
+        assert_multi_forking_native_wrapper_always_errors(
+            "Reject ambiguous multi-fork native wrapper",
         );
     }
 

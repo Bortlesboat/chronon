@@ -121,7 +121,7 @@ impl BundleConfig {
 /// spawn-startup behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SpawnStartup {
-    /// Wait via ptrace through exec, then attach a Python-aware unwinder.
+    /// Observe exec transitions, then attach a Python-aware unwinder.
     TraceExec,
     /// Wait via polling for Python readiness, then attach a Python-aware unwinder.
     Poll,

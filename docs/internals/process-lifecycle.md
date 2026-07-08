@@ -155,9 +155,9 @@ guaranteeing cleanup even if startup probing fails or panics.
 macOS faces the same problem as Linux but cannot solve it the same way.
 macOS ptrace has no equivalent of `PTRACE_O_TRACEEXEC`. The kernel does
 expose process events through a separate facility, **kqueue** with
-`EVFILT_PROC`, but kqueue cannot stop or resume a process. So the
-macOS implementation uses both: ptrace for the stop/resume lifecycle,
-kqueue for exec detection.
+`EVFILT_PROC`, but kqueue cannot provide a race-free initial handshake.
+The macOS implementation therefore uses ptrace only for that handshake
+and kqueue for later exec detection.
 
 The startup sequence mirrors Linux step for step. The child calls
 `ptrace(PT_TRACE_ME)` (the macOS spelling of `PTRACE_TRACEME`) before
@@ -165,27 +165,33 @@ exec; the parent waits for the initial stop with
 `waitpid(WNOHANG | WUNTRACED)`, the same 2-second budget as Linux.
 Where the platforms diverge is what happens once the child is stopped.
 Instead of setting a ptrace option, the parent creates a kqueue file
-descriptor and registers an `EVFILT_PROC` event with
-`NOTE_EXEC | NOTE_EXIT` flags. The `EV_CLEAR` flag ensures events are
-automatically cleared after retrieval, preventing duplicate
-notifications. If kqueue registration fails, the parent detaches and
-returns an error: without exec monitoring, the profiler would have no
-way to tell whether a long-running child has silently re-exec'd into a
-completely different binary.
+descriptor and registers an `EVFILT_PROC` event with `NOTE_EXEC`. The
+`EV_CLEAR` flag ensures events are automatically cleared after retrieval,
+preventing duplicate notifications. Registration happens while the child
+is still stopped, so there is no window in which the root process can exec
+without a watcher.
 
-The event loop performs two checks per iteration. A zero-timeout
-`kevent` call asks whether any `NOTE_EXEC` events have arrived; a
-non-blocking `waitpid` checks for stops, exits, and signals. Stopped
-children are resumed with `ptrace(PT_CONTINUE)`, forwarding any signal
-other than `SIGTRAP`. The loop reports `Exec` if kqueue saw a
-`NOTE_EXEC`, `ProcessGone` if `waitpid` reported death, and `Idle`
+The parent then calls `ptrace(PT_DETACH)` immediately. This resumes the
+root process and clears its tracing state before the new image executes any
+user code. That ordering is important on Darwin: keeping `PT_TRACE_ME`
+active while a native wrapper runs can make its forked descendants inherit
+tracing state and stop even though Chronon owns no trace session for their
+PIDs. Detaching at the handshake preserves root exec observation without
+trapping wrapper children.
+
+After detaching, the event loop performs two checks per iteration. A
+zero-timeout `kevent` call asks whether the root PID produced a `NOTE_EXEC`
+event, and a non-blocking `waitpid` checks whether that child exited. Forked
+Python children run normally and are found by the same direct-child polling
+used by the platform-independent startup probe. The loop reports `Exec` if
+kqueue saw an exec, `ProcessGone` if `waitpid` reported death, and `Idle`
 otherwise.
 
-Detach uses `ptrace(PT_DETACH)` without a signal argument (macOS
-`PT_DETACH` does not accept one the way Linux does). The same
-defensive pattern applies as on Linux: if the initial detach fails, the
-parent sends `SIGSTOP` to force a stop, waits for it, and retries.
-`ESRCH` and `ECHILD` errors are treated as benign.
+If kqueue registration or the initial detach fails, startup fails and the
+normal child-cleanup path runs. `PT_DETACH` uses no signal argument on macOS.
+The defensive cleanup helper can force a stop and retry a failed detach;
+`ESRCH` and `ECHILD` are treated as benign because they mean the target is
+already gone.
 
 ---
 

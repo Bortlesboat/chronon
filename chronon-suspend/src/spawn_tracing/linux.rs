@@ -120,7 +120,7 @@ impl SpawnTraceSessionImpl {
                 // re-stop loops: forwarding these would immediately re-stop the
                 // tracee, causing a busy loop until the probe deadline expires.
                 // The target receives these signals normally after ptrace
-                // detachment. See macos.rs for the matching macOS behavior.
+                // detachment.
                 let forward = match signal {
                     Signal::SIGSTOP | Signal::SIGTSTP | Signal::SIGTRAP => None,
                     other => Some(other),
@@ -160,7 +160,7 @@ impl SpawnTraceSessionImpl {
     /// # Errors
     ///
     /// Returns an error if the ptrace continue call fails.
-    pub(super) fn resume(&self) -> Result<()> {
+    pub(super) fn release_initial_stop(&mut self) -> Result<()> {
         continue_traced(self.pid)
     }
 }

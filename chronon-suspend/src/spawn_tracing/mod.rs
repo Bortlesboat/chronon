@@ -273,13 +273,16 @@ impl SpawnTraceSession {
         self.inner.poll_event()
     }
 
-    /// Resume the stopped child so it continues executing.
+    /// Release the initial startup stop so the child continues executing.
+    ///
+    /// Linux continues the ptrace session. macOS detaches after registering
+    /// its kqueue watcher so forked descendants cannot inherit ptrace state.
     ///
     /// # Errors
     ///
-    /// Returns an error if the ptrace continue call fails.
-    pub fn resume(&self) -> Result<()> {
-        self.inner.resume()
+    /// Returns an error if the platform resume or detach operation fails.
+    pub fn release_initial_stop(&mut self) -> Result<()> {
+        self.inner.release_initial_stop()
     }
 
     /// Detach and return any terminal wait status consumed during cleanup.
@@ -293,4 +296,100 @@ impl SpawnTraceSession {
 /// startup events.
 pub fn prepare_command_for_traced_startup(command: &mut Command) {
     platform::prepare_command_for_traced_startup(command);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn trace_config() -> SpawnTraceConfig {
+        SpawnTraceConfig {
+            initial_attach_timeout: Duration::from_secs(2),
+            detach_stop_timeout: Duration::from_millis(250),
+        }
+    }
+
+    struct ChildGuard(std::process::Child);
+
+    impl ChildGuard {
+        fn pid(&self) -> i32 {
+            self.0.id() as i32
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn observes_root_exec_after_initial_trace_release() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exec /bin/sleep 5"]);
+        prepare_command_for_traced_startup(&mut command);
+        let child = ChildGuard(command.spawn().expect("spawn traced exec chain"));
+        let mut session = SpawnTraceSession::attach_traceme_child(child.pid(), trace_config())
+            .expect("attach traced exec chain");
+        session
+            .release_initial_stop()
+            .expect("release initial trace stop");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_exec = false;
+        while Instant::now() < deadline {
+            match session.poll_event().expect("poll traced exec chain") {
+                SpawnTraceEvent::Exec => {
+                    saw_exec = true;
+                    break;
+                }
+                SpawnTraceEvent::ProcessGone(_) => break,
+                SpawnTraceEvent::Idle => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+
+        session
+            .detach_and_take_exit()
+            .expect("detach traced exec chain");
+        assert!(saw_exec, "root exec was not reported after startup release");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_releases_trace_before_wrapper_forks() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "/bin/sleep 0.05 & wait"]);
+        prepare_command_for_traced_startup(&mut command);
+        let child = ChildGuard(command.spawn().expect("spawn traced forking wrapper"));
+        let mut session = SpawnTraceSession::attach_traceme_child(child.pid(), trace_config())
+            .expect("attach traced forking wrapper");
+        session
+            .release_initial_stop()
+            .expect("release initial trace stop");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut wrapper_exited = false;
+        while Instant::now() < deadline {
+            match session.poll_event().expect("poll forking wrapper") {
+                SpawnTraceEvent::ProcessGone(_) => {
+                    wrapper_exited = true;
+                    break;
+                }
+                SpawnTraceEvent::Exec | SpawnTraceEvent::Idle => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+
+        session
+            .detach_and_take_exit()
+            .expect("release forking wrapper session");
+        assert!(
+            wrapper_exited,
+            "wrapper waited forever because its child inherited tracing state"
+        );
+    }
 }

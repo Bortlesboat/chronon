@@ -257,9 +257,9 @@ fn run_startup_loop_core(
     tracing::trace!(
         target: "chronon::startup::probe",
         pid,
-        "resuming tracee for startup probing"
+        "releasing initial startup stop"
     );
-    source.resume()?;
+    source.release_initial_stop()?;
 
     while !deadlines.is_expired() {
         attempts += 1;
@@ -335,7 +335,6 @@ pub(super) fn probe_startup(
         pid,
         executable = context.executable,
         launch_kind = ?context.launch_kind,
-        direct_binary_launch = context.direct_binary_launch,
         mode = context.opts.capture.mode().name(),
         startup_timeout = ?context.startup_timeout(),
         retry_interval = ?STARTUP_PROBE_RETRY_INTERVAL,
@@ -634,7 +633,7 @@ mod tests {
             Ok(StartupEvent::Idle)
         }
 
-        fn resume(&self) -> StartupResult<()> {
+        fn release_initial_stop(&mut self) -> StartupResult<()> {
             Ok(())
         }
     }
@@ -693,7 +692,6 @@ mod tests {
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
             ExecutableKind::Unknown,
-            false,
             &opts,
             chronon::UnwinderConfig::default(),
             Duration::from_millis(500),
@@ -710,7 +708,6 @@ mod tests {
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
             ExecutableKind::Unknown,
-            false,
             &opts,
             chronon::UnwinderConfig::default(),
             Duration::from_secs(5),
@@ -726,7 +723,6 @@ mod tests {
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
             ExecutableKind::Unknown,
-            false,
             &opts,
             chronon::UnwinderConfig::default(),
             Duration::from_millis(120),
@@ -754,7 +750,6 @@ mod tests {
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
             ExecutableKind::NativeBinary,
-            false,
             &opts,
             chronon::UnwinderConfig::default(),
             Duration::from_millis(500),
@@ -784,7 +779,6 @@ mod tests {
         let context = StartupProbeContext::new(
             "/usr/bin/python3",
             ExecutableKind::PythonBinary,
-            true,
             opts,
             chronon::UnwinderConfig::default(),
             Duration::from_millis(500),
@@ -943,27 +937,27 @@ mod tests {
         assert_eq!(result.unwrap(), StartupLoopOutcome::TimedOut);
     }
 
-    /// Event source that returns an error from resume().
-    struct FailingResumeSource;
+    /// Event source that cannot release its initial stop.
+    struct FailingInitialReleaseSource;
 
-    impl StartupEventSource for FailingResumeSource {
+    impl StartupEventSource for FailingInitialReleaseSource {
         fn pid_raw(&self) -> i32 {
             42
         }
         fn poll_event(&mut self) -> StartupResult<StartupEvent> {
             Ok(StartupEvent::Idle)
         }
-        fn resume(&self) -> StartupResult<()> {
+        fn release_initial_stop(&mut self) -> StartupResult<()> {
             Err(StartupError::operation(
-                "ptrace continue",
+                "release initial startup stop",
                 std::io::Error::from_raw_os_error(libc::ESRCH),
             ))
         }
     }
 
     #[test]
-    fn resume_failure_propagates_error() {
-        let mut source = FailingResumeSource;
+    fn initial_stop_release_failure_propagates_error() {
+        let mut source = FailingInitialReleaseSource;
         let deadlines = StartupProbeDeadline::new(Duration::from_millis(500));
 
         let result = run_startup_loop_core(
@@ -976,7 +970,7 @@ mod tests {
         assert_eq!(
             result.unwrap_err(),
             StartupError::operation(
-                "ptrace continue",
+                "release initial startup stop",
                 std::io::Error::from_raw_os_error(libc::ESRCH),
             )
         );

@@ -33,7 +33,6 @@ struct SpawnRequest {
     executable: String,
     args: Vec<String>,
     launch_kind: ExecutableKind,
-    direct_binary_launch: bool,
     startup: SpawnStartup,
 }
 
@@ -48,7 +47,6 @@ impl SpawnRequest {
         );
         let executable = command[0].clone();
         let args = command[1..].to_vec();
-        let direct_binary_launch = args.is_empty();
         let startup = SpawnStartup::from_config(config);
         let launch_kind = if matches!(startup, SpawnStartup::Direct) {
             ExecutableKind::Unknown
@@ -63,7 +61,6 @@ impl SpawnRequest {
             executable,
             args,
             launch_kind,
-            direct_binary_launch,
             startup,
         })
     }
@@ -178,7 +175,6 @@ fn bootstrap_spawn_target(
         args = ?request.args,
         target_rate = %target_rate,
         launch_kind = ?request.launch_kind,
-        direct_binary_launch = request.direct_binary_launch,
         native = config.opts.capture.native(),
         native_only = config.opts.capture.native_only(),
         mode = config.opts.capture.mode().name(),
@@ -197,8 +193,10 @@ fn bootstrap_spawn_target(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
+    let use_traced_startup = matches!(request.startup, SpawnStartup::TraceExec);
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if matches!(request.startup, SpawnStartup::TraceExec) {
+    if use_traced_startup {
         chronon_suspend::spawn_tracing::prepare_command_for_traced_startup(&mut cmd);
     }
 
@@ -278,13 +276,12 @@ fn bootstrap_spawn_target(
         let startup_context = startup::StartupProbeContext::new(
             &request.executable,
             request.launch_kind,
-            request.direct_binary_launch,
             &config.opts,
             unwinder_config,
             config.startup_timeout,
             forked_child_policy,
         );
-        let startup_result = if matches!(request.startup, SpawnStartup::TraceExec) {
+        let startup_result = if use_traced_startup {
             tracing::debug!(
                 target: "chronon::startup::spawn",
                 pid,

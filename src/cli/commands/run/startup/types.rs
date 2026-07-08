@@ -96,7 +96,6 @@ impl ForkedChildPolicy {
 pub(crate) struct StartupProbeContext<'a> {
     pub(super) executable: &'a str,
     pub(super) launch_kind: ExecutableKind,
-    pub(super) direct_binary_launch: bool,
     pub(super) opts: &'a RunOptions,
     unwinder_config: UnwinderConfig,
     startup_timeout: Duration,
@@ -108,7 +107,6 @@ impl<'a> StartupProbeContext<'a> {
     pub(crate) fn new(
         executable: &'a str,
         launch_kind: ExecutableKind,
-        direct_binary_launch: bool,
         opts: &'a RunOptions,
         unwinder_config: UnwinderConfig,
         startup_timeout: Duration,
@@ -117,7 +115,6 @@ impl<'a> StartupProbeContext<'a> {
         Self {
             executable,
             launch_kind,
-            direct_binary_launch,
             opts,
             unwinder_config,
             startup_timeout,
@@ -147,28 +144,8 @@ impl<'a> StartupProbeContext<'a> {
     }
 
     fn effective_executable_kind(self, pid: i32) -> StartupResult<ExecutableKind> {
-        let kind = classify_process_executable(pid)
-            .map_err(|source| StartupError::Classification { pid, source })?;
-        Ok(match kind {
-            ExecutableKind::Unknown if self.direct_binary_launch => self.launch_kind,
-            kind => kind,
-        })
-    }
-
-    pub(super) fn recover_initial_attach_timeout(
-        self,
-        pid: i32,
-    ) -> Option<StartupResult<AnyUnwinder>> {
-        if !self.direct_binary_launch {
-            return None;
-        }
-        let executable_kind = match classify_process_executable(pid) {
-            Err(source) => return Some(Err(StartupError::Classification { pid, source })),
-            Ok(ExecutableKind::Unknown) => self.launch_kind,
-            Ok(kind) => kind,
-        };
-        matches!(executable_kind, ExecutableKind::NativeBinary)
-            .then(|| self.fallback_with_kind(pid, executable_kind, None))
+        classify_process_executable(pid)
+            .map_err(|source| StartupError::Classification { pid, source })
     }
 
     /// Return an error explaining why the target cannot be profiled with the

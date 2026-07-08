@@ -55,7 +55,6 @@ pub(super) fn run_spawn_startup(
         pid,
         executable = context.executable,
         launch_kind = ?context.launch_kind,
-        direct_binary_launch = context.direct_binary_launch,
         mode = context.opts.capture.mode().name(),
         native = context.opts.capture.native(),
         native_only = context.opts.capture.native_only(),
@@ -64,27 +63,7 @@ pub(super) fn run_spawn_startup(
     let (session, deadlines) =
         match attach_traced_startup(pid, context, SpawnTraceSession::attach_traceme_child) {
             Ok(parts) => parts,
-            Err(err) => {
-                if matches!(
-                    err,
-                    StartupError::TimedOut {
-                        wait: chronon_suspend::spawn_tracing::SpawnTraceWait::InitialTraceStop
-                    }
-                ) {
-                    if let Some(recovered) = context.recover_initial_attach_timeout(pid) {
-                        return match recovered {
-                            Ok(unwinder) => Ok(StartupTarget::new(pid, unwinder)),
-                            Err(recovered_err) => cleanup_failed_spawn_startup_child(
-                                child,
-                                pid,
-                                recovered_err,
-                                context,
-                            ),
-                        };
-                    }
-                }
-                return cleanup_failed_spawn_startup_child(child, pid, err, context);
-            }
+            Err(err) => return cleanup_failed_spawn_startup_child(child, pid, err, context),
         };
     // Detach before the profiling loop tries to seize the same process.
     let mut adapter = TracedStartupAdapter { session };
