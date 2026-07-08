@@ -261,13 +261,10 @@ value appears as `0x48434154` instead of `0x54414348`, and the reader
 uses this to detect cross-endian files and automatically byte-swap all
 multi-byte integer fields during parsing.
 
-The **format version** is currently 3. Version 2 added the opcode field
-to the frame table; version 3 added the per-frame `kind` byte (Python vs
-native) and the `process_id` field on every sample record so subprocess
-captures can be merged into a single file. Version 2 files are still
-readable: the reader assumes `FrameKind::Python` when the `kind` byte is
-absent, which is correct because version 2 predates native frame
-serialization.
+The **format version** is currently 3. Each frame carries a `kind` byte
+(Python vs native) and every sample record carries a `process_id` field so
+subprocess captures can be merged into a single file. The reader accepts
+only the current version.
 
 The **Python version** field records the major, minor, and micro version
 of the Python interpreter that was profiled (e.g., `[3, 13, 1, 0]` for
