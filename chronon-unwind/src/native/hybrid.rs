@@ -8,7 +8,8 @@
 //!
 //! Recognized Python eval frame patterns:
 //! - Traditional: `_PyEval_EvalFrameDefault`, `PyEval_EvalFrameDefault`, `PyEval_EvalFrameEx`
-//! - Python 3.14+: `_TAIL_CALL_*.llvm.*` (tail call interpreter)
+//! - Python 3.14+: `_TAIL_CALL_*` (tail-call interpreter, with or without an
+//!   LLVM suffix)
 
 use crate::native::{NativeFrame, NativeStack};
 use crate::types::FrameInfo;
@@ -420,8 +421,7 @@ mod tests {
         if EVAL_FRAME_SYMBOLS.iter().any(|sym| func_name.contains(sym)) {
             return true;
         }
-        (func_name.starts_with("_TAIL_CALL_") || func_name.starts_with("TAIL_CALL_"))
-            && func_name.contains(".llvm.")
+        func_name.starts_with("_TAIL_CALL_") || func_name.starts_with("TAIL_CALL_")
     }
 
     fn make_python_frame(name: &str, file: &str, line: i32) -> FrameInfo {
@@ -491,9 +491,9 @@ mod tests {
         assert!(is_eval_frame("_TAIL_CALL_BINARY_OP.llvm.9876543210"));
         assert!(is_eval_frame("TAIL_CALL_CALL.llvm.9000656869750701268"));
 
-        // _TAIL_CALL_ pattern should NOT match without .llvm.
-        assert!(!is_eval_frame("_TAIL_CALL_SOMETHING"));
-        assert!(!is_eval_frame("TAIL_CALL_CALL"));
+        // Python 3.15 emits the tail-call opcode symbols without an LLVM suffix.
+        assert!(is_eval_frame("_TAIL_CALL_RESUME"));
+        assert!(is_eval_frame("TAIL_CALL_CALL"));
         // Regular function that happens to have .llvm. but not _TAIL_CALL_ prefix
         assert!(!is_eval_frame("some_function.llvm.123"));
     }

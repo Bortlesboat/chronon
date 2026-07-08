@@ -191,18 +191,27 @@ fn is_eval_frame(func_name: &str) -> bool {
     if EVAL_FRAME_SYMBOLS.iter().any(|sym| func_name.contains(sym)) {
         return true;
     }
-    (func_name.starts_with("_TAIL_CALL_") || func_name.starts_with("TAIL_CALL_"))
-        && func_name.contains(".llvm.")
+    // CPython 3.14's tail-call interpreter symbols commonly carry an LLVM
+    // suffix (for example `_TAIL_CALL_RESUME.llvm.123`).  CPython 3.15 also
+    // emits the same opcode handlers without that suffix.  Both forms are eval
+    // frames: a tail-call handler occupies the native slot corresponding to a
+    // Python frame group.
+    func_name.starts_with("_TAIL_CALL_") || func_name.starts_with("TAIL_CALL_")
 }
 
 /// Check if a module path is the Python runtime itself (the `python` binary or
 /// `libpythonX.Y.so`), as opposed to extension modules and third-party libs.
 #[inline]
 fn is_python_runtime_module(module_path: impl AsRef<Path>) -> bool {
+    let module_path = module_path.as_ref();
+    #[cfg(target_os = "macos")]
+    if chronon_process::startup::macos::is_python_runtime_path(module_path) {
+        return true;
+    }
+
     module_path
-        .as_ref()
         .file_name()
-        .unwrap_or_else(|| module_path.as_ref().as_os_str())
+        .unwrap_or(module_path.as_os_str())
         .to_str()
         .is_some_and(chronon_process::startup::is_python_module)
 }
@@ -733,7 +742,7 @@ fn build_native_symbol(
     offset: u64,
     is_python_runtime: bool,
 ) -> NativeSymbol {
-    let is_eval_frame = is_eval_frame(&name);
+    let is_eval_frame = is_python_runtime && is_eval_frame(&name);
     NativeSymbol::with_flags(
         name,
         source,
@@ -1742,8 +1751,31 @@ mod tests {
     fn test_is_eval_frame_tail_call_variants() {
         assert!(is_eval_frame("_TAIL_CALL_BINARY_OP.llvm.1234567890"));
         assert!(is_eval_frame("TAIL_CALL_CALL.llvm.9000656869750701268"));
-        assert!(!is_eval_frame("TAIL_CALL_CALL"));
+        assert!(is_eval_frame("_TAIL_CALL_RESUME"));
+        assert!(is_eval_frame("TAIL_CALL_CALL"));
         assert!(!is_eval_frame("some_function.llvm.123"));
+    }
+
+    #[test]
+    fn eval_frame_flag_is_limited_to_python_runtime_modules() {
+        let module: Rc<str> = "example.so".into();
+        let python_symbol = build_native_symbol(
+            "_TAIL_CALL_RESUME".to_owned(),
+            SourceLocation::default(),
+            &module,
+            0,
+            true,
+        );
+        let unrelated_symbol = build_native_symbol(
+            "_TAIL_CALL_RESUME".to_owned(),
+            SourceLocation::default(),
+            &module,
+            0,
+            false,
+        );
+
+        assert!(python_symbol.is_eval_frame);
+        assert!(!unrelated_symbol.is_eval_frame);
     }
 
     #[cfg(target_os = "linux")]
@@ -2156,6 +2188,20 @@ mod tests {
         assert!(is_python_runtime_module("python3"));
         assert!(is_python_runtime_module("python3.15"));
         assert!(is_python_runtime_module("python"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_python_runtime_frameworks() {
+        assert!(is_python_runtime_module(
+            "/Library/Frameworks/Python.framework/Versions/3.15/Python"
+        ));
+        assert!(is_python_runtime_module(
+            "/Library/Frameworks/PythonT.framework/Versions/3.15/PythonT"
+        ));
+        assert!(!is_python_runtime_module(
+            "/Library/Frameworks/Other.framework/Versions/1/Other"
+        ));
     }
 
     #[test]

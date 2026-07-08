@@ -117,19 +117,34 @@ fn macho_depends_on_python_runtime(macho: &goblin::mach::MachO) -> bool {
     macho.libs.iter().any(|lib| is_python_runtime_image(lib))
 }
 
-fn is_python_runtime_image(image: &str) -> bool {
-    let path = Path::new(image);
+/// Return whether a mapped image path is the CPython runtime itself.
+///
+/// Free-threaded python.org builds use `PythonT.framework/PythonT`, while
+/// regular framework builds use `Python.framework/Python`.
+#[must_use]
+pub fn is_python_runtime_path(path: &Path) -> bool {
     let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    lib_name_matches_libpython(filename)
-        || (filename == "Python"
-            && path.ancestors().any(|ancestor| {
-                ancestor
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name == "Python.framework")
-            }))
+    if lib_name_matches_libpython(filename) {
+        return true;
+    }
+
+    let framework = match filename {
+        "Python" => "Python.framework",
+        "PythonT" => "PythonT.framework",
+        _ => return false,
+    };
+    path.ancestors().any(|ancestor| {
+        ancestor
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == framework)
+    })
+}
+
+fn is_python_runtime_image(image: &str) -> bool {
+    is_python_runtime_path(Path::new(image))
 }
 
 #[cfg(test)]
@@ -157,6 +172,9 @@ mod tests {
         ));
         assert!(is_python_runtime_image(
             "@rpath/Python.framework/Versions/3.13/Python"
+        ));
+        assert!(is_python_runtime_image(
+            "/Library/Frameworks/PythonT.framework/Versions/3.15/PythonT"
         ));
         assert!(is_python_runtime_image("libpython3.14.dylib"));
         assert!(!is_python_runtime_image(
