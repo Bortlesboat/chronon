@@ -244,10 +244,7 @@ impl ProcessController {
         for thread_port in current_threads {
             if !self.threads.contains_key(&thread_port) {
                 debug!(target: "chronon::mach::thread", thread_port, "new thread discovered");
-                self.record_event(
-                    Some(thread_port),
-                    EventKind::ThreadCreated { parent_tid: None },
-                );
+                self.record_event(Some(thread_port), EventKind::ThreadCreated);
                 self.threads.insert(
                     thread_port,
                     ThreadInfo {

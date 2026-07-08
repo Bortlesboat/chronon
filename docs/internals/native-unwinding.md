@@ -286,8 +286,6 @@ interactive debuggers:
 When native profiling starts, Chronon calls `ptrace(PTRACE_SEIZE)` on each
 thread in the target process. This establishes a tracing relationship
 without stopping the thread; the target keeps running normally.
-Importantly, Chronon passes the `PTRACE_O_TRACECLONE` option, which tells
-the kernel to automatically trace any new threads the target creates.
 
 !!! info "Why seize instead of attach?"
     The older `PTRACE_ATTACH` sends a `SIGSTOP` to the target, which is
@@ -321,9 +319,12 @@ or lost.
     operating system put it in.
 
 **Thread discovery.** Chronon discovers initial threads by listing
-`/proc/<pid>/task/`. After that, new threads are detected automatically via
-`PTRACE_EVENT_CLONE` events, no polling needed. This is a significant
-advantage over having to rescan `/proc` on every sample.
+`/proc/<pid>/task/`, seizing the leader before enumerating the remaining tasks.
+Chronon rescans the same scoped directory at most once every 10 ms during normal
+sampling and explicitly seizes new TIDs. `refresh_threads()` forces a scan when
+immediate discovery is needed.
+Detach disables discovery before releasing any tracees and leaves it disabled.
+Each scan observes the threads present at that instant.
 
 **Thread state tracking.** Each traced thread is in one of these states:
 
@@ -345,13 +346,8 @@ This requires root or an appropriate debugger entitlement (for example,
 `com.apple.security.cs.debugger`).
 
 **2. Enumerate threads.** `task_threads(task_port)` returns an array of
-Mach thread ports, one per thread in the task. Unlike Linux's
-`PTRACE_O_TRACECLONE`, there is no event-driven notification when the
-target creates a new thread. Chronon must call `task_threads()` again on
-subsequent samples to discover newly created threads. This polling approach
-is slightly less efficient than Linux's automatic tracking, but in practice
-the overhead is negligible because thread creation is infrequent compared
-to the sampling rate.
+Mach thread ports, one per thread in the task. Chronon calls it again on
+subsequent samples to discover newly created threads.
 
 **3. Stop and resume.** `thread_suspend(thread_port)` stops a single
 thread; `thread_resume(thread_port)` lets it continue. Each thread
@@ -719,7 +715,7 @@ flowchart TD
 | Register reading | `PTRACE_GETREGS` | `thread_get_state()` |
 | Stack memory reading | `process_vm_readv(2)` | `mach_vm_read_overwrite()` |
 | Initial thread discovery | `/proc/<pid>/task/` directory | `task_threads()` |
-| New thread detection | Automatic (`PTRACE_EVENT_CLONE`) | Polling `task_threads()` |
+| New thread detection | Bounded `/proc/<pid>/task/` polling | Polling `task_threads()` |
 | Library change detection | `r_debug` / `link_map` chain | `dyld_all_image_infos` timestamp polling |
 | Symbol resolution | wholesym (+ local `.build-id` + debuginfod) | wholesym (Mach-O) |
 | Thread suspension model | Per-thread `PTRACE_INTERRUPT` | Per-thread `thread_suspend()` |

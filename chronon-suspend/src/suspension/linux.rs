@@ -1,19 +1,10 @@
 //! Process controller with seize-once pattern for efficient ptrace control.
 //!
 //! `ProcessController` seizes threads once at startup and uses
-//! `PTRACE_INTERRUPT` for subsequent stops, eliminating the repeated
-//! seize/detach overhead of the per-sample approach.
+//! `PTRACE_INTERRUPT` for subsequent stops.
 //!
-//! Initial threads are discovered by reading `/proc/PID/task` at startup.
-//! Subsequent thread creation is detected via `PTRACE_O_TRACECLONE` events:
-//! when a traced thread calls `clone()`, the kernel reports a
-//! `PTRACE_EVENT_CLONE` and stops the parent. Call `drain_events()` before
-//! sampling to process these events, resume both parent and child, and update
-//! the internal thread map.
-//!
-//! `PTRACE_O_TRACEEXIT` is also enabled so exit-in-progress threads surface a
-//! `PTRACE_EVENT_EXIT` before dying. The wait paths below must resume that
-//! event and then wait for the terminal exit status.
+//! Threads are discovered structurally from `/proc/PID/task`. New threads are
+//! explicitly seized at a bounded cadence while sampling.
 //!
 //! Group-stops (from SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) require `PTRACE_LISTEN`
 //! instead of `PTRACE_CONT` for seized threads. We detect them via `getsiginfo`
@@ -35,12 +26,6 @@ use super::{
     ThreadResumed, ThreadStopped,
 };
 
-/// `PTRACE_EVENT_CLONE` (value 3) - thread creation via clone.
-const PTRACE_EVENT_CLONE: i32 = libc::PTRACE_EVENT_CLONE;
-
-/// `PTRACE_EVENT_EXIT` (value 6) - tracee is about to exit.
-const PTRACE_EVENT_EXIT: i32 = libc::PTRACE_EVENT_EXIT;
-
 /// `PTRACE_EVENT_STOP` (value 128) - not exposed in libc.
 const PTRACE_EVENT_STOP: i32 = 128;
 
@@ -59,16 +44,10 @@ const PTRACE_LISTEN: libc::c_uint = 0x4208;
 /// rather than issuing a second interrupt.
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Upper bound for waiting an auto-traced clone child initial stop.
-const CLONE_CHILD_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
+const THREAD_DISCOVERY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Upper bound for waiting a running thread to stop before detach.
 const DETACH_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
-
-/// Poll interval for reaping a thread after `PTRACE_EVENT_EXIT`.
-/// Kept short (1ms) because the terminal exit status typically arrives almost
-/// immediately after resuming from the exit-stop.
-const EXIT_REAP_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Poll interval for reaping a whole process via `reap_process`.
 /// Longer than the per-thread interval since this runs on a teardown path
@@ -97,10 +76,6 @@ fn detach_timeout_for_thread_count(thread_count: usize) -> Duration {
         .checked_mul(thread_count.max(1))
         .unwrap_or(DETACH_TOTAL_TIMEOUT_CAP)
         .min(DETACH_TOTAL_TIMEOUT_CAP)
-}
-
-fn detach_deadline(started_at: Instant, max_tracked_threads: usize) -> Instant {
-    started_at + detach_timeout_for_thread_count(max_tracked_threads)
 }
 
 fn map_proc_task_read_error(pid: i32, path: &str, err: std::io::Error) -> Error {
@@ -147,61 +122,6 @@ fn waitpid_tid_only(tid: Pid, flags: Option<WaitPidFlag>) -> nix::Result<WaitSta
     waitpid(tid, flags)
 }
 
-/// Wait for a traced thread to report a stop status, bounded by timeout.
-///
-/// This is used during detach to avoid indefinite hangs if a thread does not
-/// promptly transition into a ptrace-stop after `PTRACE_INTERRUPT`.
-fn waitpid_tid_stop_with_timeout(tid: Pid, timeout: Duration) -> nix::Result<Option<WaitStatus>> {
-    let deadline = Instant::now() + timeout;
-    let mut idle_iterations = 0u32;
-    loop {
-        match waitpid_tid_only(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
-            Ok(WaitStatus::StillAlive) => {
-                if Instant::now() >= deadline {
-                    return Ok(None);
-                }
-                if idle_iterations < DETACH_YIELD_BEFORE_SLEEP {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                idle_iterations += 1;
-            }
-            Ok(status) => return Ok(Some(status)),
-            Err(nix::errno::Errno::EINTR) => {}
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-enum ReapWaitResult {
-    #[default]
-    NotReaped,
-    Reaped(Option<(i32, ProcessExit)>),
-}
-
-impl ReapWaitResult {
-    const fn reaped_without_status() -> Self {
-        Self::Reaped(None)
-    }
-
-    const fn reaped_with(tid: i32, exit: ProcessExit) -> Self {
-        Self::Reaped(Some((tid, exit)))
-    }
-
-    const fn is_reaped(self) -> bool {
-        matches!(self, Self::Reaped(_))
-    }
-
-    const fn process_exit(self) -> Option<(i32, ProcessExit)> {
-        match self {
-            Self::Reaped(exit) => exit,
-            Self::NotReaped => None,
-        }
-    }
-}
-
 /// Check if signal is a group-stop (requires `PTRACE_LISTEN` to resume).
 fn is_group_stop(tid: i32, sig: Signal) -> bool {
     let is_stopping_signal = matches!(
@@ -217,88 +137,13 @@ fn is_group_stop(tid: i32, sig: Signal) -> bool {
     )
 }
 
-fn resume_after_exit_event(pid: Pid, context: &str) -> nix::Result<()> {
-    match ptrace::cont(pid, None) {
-        Ok(()) | Err(nix::errno::Errno::ESRCH) | Err(nix::errno::Errno::ECHILD) => Ok(()),
-        Err(err) => {
-            debug!(
-                target: "chronon::ptrace::exit",
-                tid = pid.as_raw(),
-                error = %err,
-                "{context}"
-            );
-            Err(err)
-        }
-    }
-}
-
-/// Resume from `PTRACE_EVENT_EXIT` and wait for the terminal exit status.
-fn handle_exit_and_reap(pid: Pid, timeout: Duration, context: &str) -> ReapWaitResult {
-    if resume_after_exit_event(pid, context).is_err() {
-        return ReapWaitResult::default();
-    }
-    reap_waitpid_loop(pid, timeout, EXIT_REAP_POLL_INTERVAL)
-}
-
-/// Shared poll loop for reaping a ptraced thread/process.
-///
-/// Handles `PTRACE_EVENT_EXIT` transparently, sleeping `poll_interval` between
-/// non-blocking `waitpid` probes. Reports the terminal status when one is observed.
-fn reap_waitpid_loop(pid: Pid, timeout: Duration, poll_interval: Duration) -> ReapWaitResult {
-    let deadline = Instant::now() + timeout;
-
-    loop {
-        match waitpid_tid_only(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
-            Ok(WaitStatus::PtraceEvent(_, _, event)) if event == PTRACE_EVENT_EXIT => {
-                if resume_after_exit_event(pid, "failed to resume exiting tracee").is_err() {
-                    return ReapWaitResult::default();
-                }
-            }
-            Err(nix::errno::Errno::ECHILD) => return ReapWaitResult::reaped_without_status(),
-            Ok(WaitStatus::StillAlive) => {
-                if Instant::now() >= deadline {
-                    debug!(
-                        target: "chronon::ptrace::reap",
-                        tid = pid.as_raw(),
-                        "timed out reaping tracee"
-                    );
-                    return ReapWaitResult::default();
-                }
-                std::thread::sleep(poll_interval);
-            }
-            Err(nix::errno::Errno::EINTR) => {}
-            Ok(status) => {
-                if let Some((tid, exit)) = ProcessExit::from_wait_status_with_pid(status) {
-                    return ReapWaitResult::reaped_with(tid, exit);
-                }
-                debug!(
-                    target: "chronon::ptrace::reap",
-                    tid = pid.as_raw(),
-                    ?status,
-                    "unexpected wait status while reaping tracee"
-                );
-                return ReapWaitResult::default();
-            }
-            Err(err) => {
-                debug!(
-                    target: "chronon::ptrace::reap",
-                    tid = pid.as_raw(),
-                    error = %err,
-                    "waitpid failed while reaping tracee"
-                );
-                return ReapWaitResult::default();
-            }
-        }
-    }
-}
-
 /// Per-thread ptrace state.
 ///
 /// ```text
 /// Running --(PTRACE_INTERRUPT)--> PendingStop
 /// PendingStop --(waitpid stop)--> Stopped
 /// Stopped --(continue_thread)--> Running
-/// Running/PendingStop --(exit event)--> [removed from map]
+/// Running/PendingStop/Stopped --(terminal wait)--> [removed from map]
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThreadState {
@@ -307,18 +152,10 @@ enum ThreadState {
     Stopped { reason: StopReason, generation: u64 },
 }
 
-enum DrainAction {
-    Done(DrainSummary),
-    Retry,
-    Failed(Error),
-}
-
 enum WaitStatusOutcome {
     Transitioned(ThreadStopped),
-    Resumed,
     Reaped(i32),
     Retry,
-    Gone,
     InvalidThreadId(Error),
 }
 
@@ -329,53 +166,21 @@ enum DetachOutcome {
     InvalidThreadId(Error),
 }
 
-#[derive(Debug)]
-enum ThreadLiveness {
-    Alive,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeizeOutcome {
+    Seized,
     Gone,
-    Unknown(std::io::Error),
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct DrainSummary {
-    new_threads: usize,
-    detached_threads: usize,
-    reaped_threads: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadScan {
+    Initial,
+    Refresh,
 }
 
-impl DrainSummary {
-    const fn with_new_threads(new_threads: usize) -> Self {
-        Self {
-            new_threads,
-            detached_threads: 0,
-            reaped_threads: 0,
-        }
-    }
-
-    const fn detached() -> Self {
-        Self {
-            new_threads: 0,
-            detached_threads: 1,
-            reaped_threads: 0,
-        }
-    }
-
-    const fn reaped() -> Self {
-        Self {
-            new_threads: 0,
-            detached_threads: 0,
-            reaped_threads: 1,
-        }
-    }
-
-    fn record_in(self, report: &mut DetachReport) {
-        report.detached_threads += self.detached_threads;
-        report.reaped_threads += self.reaped_threads;
-    }
-
-    const fn made_progress(self) -> bool {
-        self.detached_threads > 0 || self.reaped_threads > 0
-    }
+enum ResumeAfterEsrch {
+    Resumed,
+    Gone,
 }
 
 /// Result of one iteration of the detach convergence loop.
@@ -384,7 +189,6 @@ struct DetachIterationResult {
     made_progress: bool,
     detached_count: usize,
     reaped_count: usize,
-    drain_summary: DrainSummary,
 }
 
 /// Backoff strategy for idle iterations in detach convergence loops.
@@ -405,8 +209,8 @@ fn detach_idle_backoff(idle_iterations: &mut u32, made_progress: bool) {
 pub struct ProcessController {
     pid: i32,
     threads: BTreeMap<i32, ThreadState>,
+    next_thread_discovery: Option<Instant>,
     event_queue: Option<EventQueue>,
-    detach_in_progress: bool,
     detach_timed_out: bool,
     root_process_exit: Option<ProcessExit>,
     #[cfg(test)]
@@ -424,8 +228,8 @@ impl ProcessController {
         Self {
             pid,
             threads: BTreeMap::new(),
+            next_thread_discovery: None,
             event_queue: None,
-            detach_in_progress: false,
             detach_timed_out: false,
             root_process_exit: None,
             #[cfg(test)]
@@ -484,14 +288,6 @@ impl ProcessController {
         waitpid_tid_only(Pid::from_raw(tid), flags)
     }
 
-    fn thread_liveness(&self, tid: i32) -> ThreadLiveness {
-        match std::fs::metadata(format!("/proc/{}/task/{tid}", self.pid)) {
-            Ok(_) => ThreadLiveness::Alive,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ThreadLiveness::Gone,
-            Err(error) => ThreadLiveness::Unknown(error),
-        }
-    }
-
     #[cfg(test)]
     fn set_pending_stop_delay_for_test(&mut self, tid: i32, delay: Duration) {
         self.test_stop_delay.insert(tid, Instant::now() + delay);
@@ -546,10 +342,16 @@ impl ProcessController {
                         Ok(next_generation)
                     }
                     Err(nix::errno::Errno::ESRCH) => {
-                        self.threads.remove(&tid);
-                        Err(Error::ThreadNotFound {
-                            tid: NativeThreadId::try_from(tid)?,
-                        })
+                        self.drain_one_thread(tid)?;
+                        if !self.threads.contains_key(&tid) {
+                            return Err(Error::ThreadNotFound {
+                                tid: NativeThreadId::try_from(tid)?,
+                            });
+                        }
+                        Err(ptrace_error(
+                            format!("interrupt thread {tid}: thread is not in a ptrace-stop"),
+                            nix::errno::Errno::ESRCH,
+                        ))
                     }
                     Err(error) => Err(ptrace_error(format!("interrupt thread {tid}"), error)),
                 }
@@ -562,11 +364,12 @@ impl ProcessController {
         }
     }
 
-    fn cleanup_threads_after_process_exit(&mut self) {
+    fn drain_threads_after_process_exit(&mut self) {
         let tids: Vec<i32> = self.threads.keys().copied().collect();
         for tid in tids {
-            self.reap_detach_race(tid);
-            self.threads.remove(&tid);
+            if let Err(error) = self.drain_one_thread(tid) {
+                debug!(target: "chronon::ptrace::drain", tid, %error, "failed to drain exited thread");
+            }
         }
     }
 
@@ -606,28 +409,14 @@ impl ProcessController {
             .collect()
     }
 
-    fn discover_threads_from_proc(&self) -> Result<Vec<i32>> {
-        let path = format!("/proc/{}/task", self.pid);
-        let entries =
-            std::fs::read_dir(&path).map_err(|e| map_proc_task_read_error(self.pid, &path, e))?;
-
-        Ok(entries
-            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-            .collect())
-    }
     pub fn seize_all_threads(&mut self) -> Result<()> {
-        let tids = self.discover_threads_from_proc()?;
-        debug!(
-            target: "chronon::ptrace::attach",
-            pid = self.pid,
-            thread_count = tids.len(),
-            "discovered threads for ptrace attach"
-        );
-        for tid in tids {
-            if !self.threads.contains_key(&tid) {
-                self.seize_one_thread(tid)?;
-            }
+        if self.threads.is_empty()
+            && self.seize_one_thread(self.pid, EventKind::ThreadSeized)? == SeizeOutcome::Gone
+        {
+            return Err(Error::ProcessNotFound { pid: self.pid });
         }
+        self.seize_untracked_threads(ThreadScan::Initial)?;
+        self.next_thread_discovery = Some(Instant::now() + THREAD_DISCOVERY_INTERVAL);
         debug!(
             target: "chronon::ptrace::attach",
             pid = self.pid,
@@ -636,33 +425,35 @@ impl ProcessController {
         );
         Ok(())
     }
+
     pub fn refresh_threads(&mut self) -> Result<PollResult> {
-        self.drain_events()
+        self.drain_events_internal()?;
+        self.discover_new_threads()
     }
 
-    fn seize_one_thread(&mut self, tid: i32) -> Result<()> {
+    fn seize_one_thread(&mut self, tid: i32, event: EventKind) -> Result<SeizeOutcome> {
+        let task_path = format!("/proc/{}/task/{tid}", self.pid);
+        match std::fs::metadata(&task_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SeizeOutcome::Gone);
+            }
+            Err(error) => {
+                return Err(map_proc_task_read_error(self.pid, &task_path, error));
+            }
+        }
+
         let nix_tid = Pid::from_raw(tid);
 
-        // Enable clone and exit ptrace events for the whole traced thread group.
-        match ptrace::seize(
-            nix_tid,
-            ptrace::Options::PTRACE_O_TRACECLONE | ptrace::Options::PTRACE_O_TRACEEXIT,
-        ) {
+        match ptrace::seize(nix_tid, ptrace::Options::empty()) {
             Ok(()) => {
                 debug!(target: "chronon::ptrace::thread", tid, "seize successful");
             }
             Err(nix::errno::Errno::ESRCH) => {
                 debug!(target: "chronon::ptrace::thread", tid, "thread exited before seize, skipping");
-                return Ok(());
+                return Ok(SeizeOutcome::Gone);
             }
             Err(nix::errno::Errno::EPERM) => {
-                if self.threads.contains_key(&tid) {
-                    // Thread was auto-traced via PTRACE_O_TRACECLONE and is
-                    // already in our map — this is the expected case.
-                    debug!(target: "chronon::ptrace::thread", tid, "already traced via TRACECLONE, skipping seize");
-                    return Ok(());
-                }
-                // Not in our thread map — real permission error.
                 let is_self = self.pid == chronon_process::process_id_from_u32(std::process::id())?;
                 if is_self {
                     return Err(Error::PermissionDenied(format!(
@@ -689,34 +480,69 @@ impl ProcessController {
         }
         self.threads
             .insert(tid, ThreadState::Running { generation: 0 });
-        self.record_event(Some(tid), EventKind::ThreadSeized)?;
+        self.record_event(Some(tid), event)?;
+        Ok(SeizeOutcome::Seized)
+    }
+
+    fn seize_untracked_threads(&mut self, scan: ThreadScan) -> Result<()> {
+        let path = format!("/proc/{}/task", self.pid);
+        let entries =
+            std::fs::read_dir(&path).map_err(|e| map_proc_task_read_error(self.pid, &path, e))?;
+        let event = match scan {
+            ThreadScan::Initial => EventKind::ThreadSeized,
+            ThreadScan::Refresh => EventKind::ThreadCreated,
+        };
+        for tid in entries.filter_map(|entry| {
+            entry
+                .ok()?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok())
+        }) {
+            if self.threads.contains_key(&tid) {
+                continue;
+            }
+            if let Err(error) = self.seize_one_thread(tid, event) {
+                if scan == ThreadScan::Initial {
+                    return Err(error);
+                }
+                debug!(target: "chronon::ptrace::attach", tid, %error, "failed to seize thread from task scan");
+            }
+        }
         Ok(())
     }
+
+    fn discover_new_threads(&mut self) -> Result<PollResult> {
+        if self.next_thread_discovery.is_none() {
+            return Ok(PollResult::default());
+        }
+
+        if self.root_process_exit.is_some() || self.threads.is_empty() {
+            self.next_thread_discovery = None;
+            return Ok(PollResult::default());
+        }
+        self.next_thread_discovery = Some(Instant::now() + THREAD_DISCOVERY_INTERVAL);
+
+        let previous_thread_count = self.threads.len();
+        self.seize_untracked_threads(ThreadScan::Refresh)?;
+        Ok(PollResult {
+            new_threads: self.threads.len() - previous_thread_count,
+        })
+    }
+
     pub fn stop_thread(&mut self, native_tid: NativeThreadId) -> Result<ThreadStopped> {
         let tid = i32::try_from(native_tid.as_u64()).map_err(|_| Error::InvalidNativeThreadId {
             tid: i128::from(native_tid.as_u64()),
         })?;
-        if let Some(ThreadState::Stopped { reason, generation }) = self.threads.get(&tid) {
-            trace!(target: "chronon::ptrace::thread", tid, ?reason, "thread already stopped");
-            return Ok(ThreadStopped::new(native_tid, *generation, *reason));
-        }
-
-        if !self.threads.contains_key(&tid) {
-            self.seize_one_thread(tid)?;
-            if !self.threads.contains_key(&tid) {
-                return Err(Error::ThreadNotFound {
-                    tid: NativeThreadId::try_from(tid)?,
-                });
-            }
-        }
-
         let generation = match self.threads.get(&tid).copied() {
+            Some(ThreadState::Stopped { reason, generation }) => {
+                trace!(target: "chronon::ptrace::thread", tid, ?reason, "thread already stopped");
+                return Ok(ThreadStopped::new(native_tid, generation, reason));
+            }
             Some(ThreadState::PendingStop { generation }) => generation,
             Some(ThreadState::Running { .. }) => self.request_stop_if_running(tid)?,
-            _ => {
-                return Err(Error::ThreadNotFound {
-                    tid: NativeThreadId::try_from(tid)?,
-                });
+            None => {
+                return Err(Error::ThreadNotFound { tid: native_tid });
             }
         };
 
@@ -755,8 +581,7 @@ impl ProcessController {
                     Ok(ThreadResumed::new(native_tid, generation))
                 }
                 Err(nix::errno::Errno::ESRCH) => {
-                    self.threads.remove(&tid);
-                    Ok(ThreadResumed::new(native_tid, generation))
+                    self.finish_resume_after_esrch(tid, native_tid, generation)
                 }
                 Err(error) => Err(ptrace_error(format!("listen on thread {tid}"), error)),
             };
@@ -794,151 +619,168 @@ impl ProcessController {
                 Ok(ThreadResumed::new(native_tid, generation))
             }
             Err(nix::errno::Errno::ESRCH) => {
-                self.threads.remove(&tid);
-                Ok(ThreadResumed::new(native_tid, generation))
+                self.finish_resume_after_esrch(tid, native_tid, generation)
             }
             Err(error) => Err(ptrace_error(format!("continue thread {tid}"), error)),
         }
     }
 
-    /// Drain pending ptrace events (clone, exit, signals).
+    /// Drain pending ptrace events and terminal wait statuses.
     ///
-    /// Uses non-blocking per-thread `waitpid` calls to discover new threads via
-    /// `PTRACE_EVENT_CLONE` and detect dead threads. Both parent and child are
-    /// resumed after a clone event so execution continues.
+    /// Uses non-blocking, exact-TID `waitpid` calls to preserve status ownership.
     /// # Errors
     ///
     /// Returns an error if the underlying `waitpid` call fails with an
     /// unrecoverable errno (anything other than `EINTR` or `ECHILD`).
-    fn drain_events_internal(&mut self) -> Result<DrainSummary> {
-        let mut summary = DrainSummary::default();
-
+    fn drain_events_internal(&mut self) -> Result<()> {
         // Poll each known thread individually to avoid stealing events from
         // other ProcessController instances sharing the same tracer process
         // (e.g. parallel tests). Using waitpid(-pgid) can consume ptrace stops
         // belonging to a different controller and resume threads it shouldn't.
         let tids: Vec<i32> = self.threads.keys().copied().collect();
         for tid in tids {
-            loop {
-                let status = match self
-                    .waitpid_observed_tid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))
-                {
-                    Ok(WaitStatus::StillAlive) => break,
-                    Err(nix::errno::Errno::ECHILD) => {
-                        self.threads.remove(&tid);
-                        summary.reaped_threads += 1;
-                        break;
-                    }
-                    Ok(s) => s,
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    Err(e) => {
-                        debug!(target: "chronon::ptrace::drain", tid, "waitpid error: {}", e);
-                        break;
-                    }
-                };
-
-                match self.dispatch_drain_status(tid, status) {
-                    DrainAction::Done(delta) => {
-                        summary.new_threads += delta.new_threads;
-                        summary.detached_threads += delta.detached_threads;
-                        summary.reaped_threads += delta.reaped_threads;
-                        break;
-                    }
-                    DrainAction::Retry => continue,
-                    DrainAction::Failed(error) => return Err(error),
-                }
-            }
+            self.drain_one_thread(tid)?;
         }
 
-        Ok(summary)
+        Ok(())
+    }
+
+    fn drain_one_thread(&mut self, tid: i32) -> Result<()> {
+        loop {
+            let status = match self
+                .waitpid_observed_tid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))
+            {
+                Ok(WaitStatus::StillAlive) => return Ok(()),
+                Err(nix::errno::Errno::ECHILD) => {
+                    self.threads.remove(&tid);
+                    return Ok(());
+                }
+                Ok(status) => status,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(error) => {
+                    return Err(ptrace_error(format!("wait for thread {tid}"), error));
+                }
+            };
+
+            return self.dispatch_drain_status(tid, status);
+        }
     }
 
     pub fn drain_events(&mut self) -> Result<PollResult> {
-        let summary = self.drain_events_internal()?;
-        Ok(PollResult {
-            new_threads: summary.new_threads,
-        })
+        self.drain_events_internal()?;
+        if self
+            .next_thread_discovery
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return match self.discover_new_threads() {
+                Ok(discovery) => Ok(discovery),
+                Err(error) => {
+                    debug!(
+                        target: "chronon::ptrace::discover",
+                        pid = self.pid,
+                        %error,
+                        "periodic thread discovery failed"
+                    );
+                    Ok(PollResult::default())
+                }
+            };
+        }
+        Ok(PollResult::default())
     }
 
-    fn dispatch_drain_status(&mut self, tid: i32, status: WaitStatus) -> DrainAction {
+    fn dispatch_drain_status(&mut self, tid: i32, status: WaitStatus) -> Result<()> {
         let pending_generation = self.pending_stop_generation(tid);
 
-        if let WaitStatus::PtraceEvent(pid, _, PTRACE_EVENT_CLONE) = status {
-            let action = self.handle_clone_in_drain(pid, pending_generation.is_some());
-            if let Some(generation) = pending_generation {
-                if let Err(error) =
-                    self.transition_to_stopped(tid, generation, StopReason::Interrupted)
-                {
-                    return DrainAction::Failed(error);
-                }
-            }
-            return action;
-        }
-
         match self.classify_wait_status(tid, status, pending_generation) {
-            WaitStatusOutcome::Transitioned(_) => DrainAction::Done(DrainSummary::default()),
-            WaitStatusOutcome::Resumed => DrainAction::Retry,
+            WaitStatusOutcome::Transitioned(_) => Ok(()),
             WaitStatusOutcome::Reaped(exited_tid) => {
                 trace!(target: "chronon::ptrace::drain", tid = exited_tid, ?status, "thread exited");
                 self.threads.remove(&exited_tid);
-                DrainAction::Done(DrainSummary::reaped())
+                Ok(())
             }
-            WaitStatusOutcome::Gone => {
-                // The thread is exiting and resume failed, so it will not
-                // produce another waitpid event before the detach deadline.
-                self.threads.remove(&tid);
-                DrainAction::Done(DrainSummary::reaped())
-            }
-            WaitStatusOutcome::InvalidThreadId(error) => DrainAction::Failed(error),
+            WaitStatusOutcome::InvalidThreadId(error) => Err(error),
             WaitStatusOutcome::Retry => match status {
                 WaitStatus::PtraceEvent(pid, sig, PTRACE_EVENT_STOP) => {
                     let reason = self.classify_ptrace_event_stop(tid, sig);
                     trace!(target: "chronon::ptrace::drain", tid, ?reason, "PTRACE_EVENT_STOP");
-                    let result = match reason {
-                        StopReason::GroupStop => ptrace_listen(pid),
-                        StopReason::Signal(signal) => ptrace::cont(pid, Some(signal)),
-                        _ => ptrace::cont(pid, None),
-                    };
-                    if let Err(e) = result {
-                        debug!(
-                            target: "chronon::ptrace::drain",
-                            tid,
-                            ?reason,
-                            "failed to resume after PTRACE_EVENT_STOP: {}",
-                            e
-                        );
-                    }
-                    DrainAction::Done(DrainSummary::default())
+                    self.resume_unsolicited_stop(tid, pid, reason)
                 }
 
                 WaitStatus::Stopped(pid, sig) => {
                     let reason = self.classify_stop(tid, sig);
-                    let result = match reason {
-                        StopReason::GroupStop => {
-                            trace!(target: "chronon::ptrace::drain", tid, ?sig, "group-stop, using PTRACE_LISTEN");
-                            ptrace_listen(pid)
-                        }
-                        StopReason::Signal(signal) => {
-                            trace!(target: "chronon::ptrace::drain", tid, ?sig, "signal-delivery stop, forwarding");
-                            ptrace::cont(pid, Some(signal))
-                        }
-                        StopReason::Interrupted | StopReason::Trap => ptrace::cont(pid, None),
-                    };
-                    if let Err(e) = result {
-                        debug!(target: "chronon::ptrace::drain", tid, ?sig, "failed to resume after Stopped: {}", e);
-                    }
-                    DrainAction::Done(DrainSummary::default())
+                    self.resume_unsolicited_stop(tid, pid, reason)
                 }
 
                 WaitStatus::PtraceEvent(pid, _, _) => {
-                    if let Err(e) = ptrace::cont(pid, None) {
-                        debug!(target: "chronon::ptrace::drain", "failed to resume after ptrace event: {}", e);
-                    }
-                    DrainAction::Done(DrainSummary::default())
+                    self.resume_unsolicited_stop(tid, pid, StopReason::Trap)
                 }
 
-                _ => DrainAction::Done(DrainSummary::default()),
+                _ => Ok(()),
             },
+        }
+    }
+
+    fn reconcile_resume_esrch(&mut self, tid: i32, generation: u64) -> Result<ResumeAfterEsrch> {
+        self.drain_one_thread(tid)?;
+        match self.threads.get(&tid) {
+            None => Ok(ResumeAfterEsrch::Gone),
+            Some(ThreadState::Running {
+                generation: current_generation,
+            }) if *current_generation == generation => Ok(ResumeAfterEsrch::Resumed),
+            Some(_) => Err(ptrace_error(
+                format!("resume thread {tid}"),
+                nix::errno::Errno::ESRCH,
+            )),
+        }
+    }
+
+    fn finish_resume_after_esrch(
+        &mut self,
+        tid: i32,
+        native_tid: NativeThreadId,
+        generation: u64,
+    ) -> Result<ThreadResumed> {
+        match self.reconcile_resume_esrch(tid, generation)? {
+            ResumeAfterEsrch::Resumed => Ok(ThreadResumed::new(native_tid, generation)),
+            ResumeAfterEsrch::Gone => Err(Error::ThreadNotFound { tid: native_tid }),
+        }
+    }
+
+    fn resume_unsolicited_stop(&mut self, tid: i32, pid: Pid, reason: StopReason) -> Result<()> {
+        let generation = match self.threads.get(&tid) {
+            Some(ThreadState::Running { generation })
+            | Some(ThreadState::PendingStop { generation })
+            | Some(ThreadState::Stopped { generation, .. }) => *generation,
+            None => return Ok(()),
+        };
+        let result = match reason {
+            StopReason::GroupStop => ptrace_listen(pid),
+            StopReason::Signal(signal) => ptrace::cont(pid, Some(signal)),
+            StopReason::Interrupted | StopReason::Trap => ptrace::cont(pid, None),
+        };
+        match result {
+            Ok(()) => {
+                self.threads
+                    .insert(tid, ThreadState::Running { generation });
+                Ok(())
+            }
+            Err(nix::errno::Errno::ESRCH) => {
+                self.threads
+                    .insert(tid, ThreadState::Stopped { reason, generation });
+                self.reconcile_resume_esrch(tid, generation).map(|_| ())
+            }
+            Err(nix::errno::Errno::ECHILD) => {
+                self.threads.remove(&tid);
+                Ok(())
+            }
+            Err(error) => {
+                self.threads
+                    .insert(tid, ThreadState::Stopped { reason, generation });
+                Err(ptrace_error(
+                    format!("resume thread {tid} after unsolicited stop"),
+                    error,
+                ))
+            }
         }
     }
 
@@ -949,21 +791,6 @@ impl ProcessController {
         pending_generation: Option<u64>,
     ) -> WaitStatusOutcome {
         match status {
-            WaitStatus::PtraceEvent(_, _, PTRACE_EVENT_CLONE) => WaitStatusOutcome::Retry,
-            WaitStatus::PtraceEvent(pid, _, PTRACE_EVENT_EXIT) => {
-                trace!(
-                    target: "chronon::ptrace::event",
-                    tid,
-                    "PTRACE_EVENT_EXIT, resuming to terminal exit"
-                );
-                if resume_after_exit_event(pid, "failed to resume tracee after PTRACE_EVENT_EXIT")
-                    .is_ok()
-                {
-                    WaitStatusOutcome::Resumed
-                } else {
-                    WaitStatusOutcome::Gone
-                }
-            }
             WaitStatus::PtraceEvent(_, sig, PTRACE_EVENT_STOP) => {
                 let Some(generation) = pending_generation else {
                     return WaitStatusOutcome::Retry;
@@ -1004,165 +831,6 @@ impl ProcessController {
         }
     }
 
-    fn track_clone_child(&mut self, tid: i32, parent_tid: i32, state: ThreadState) -> DrainAction {
-        let is_new = self.threads.insert(tid, state).is_none();
-        trace!(target: "chronon::ptrace::drain", tid, parent_tid, "tracking clone child");
-        if is_new {
-            if let Err(error) = self.record_event(
-                Some(tid),
-                EventKind::ThreadCreated {
-                    parent_tid: match NativeThreadId::try_from(parent_tid) {
-                        Ok(parent_tid) => Some(parent_tid),
-                        Err(error) => return DrainAction::Failed(error),
-                    },
-                },
-            ) {
-                return DrainAction::Failed(error);
-            }
-        }
-        DrainAction::Done(DrainSummary::with_new_threads(usize::from(is_new)))
-    }
-
-    fn detach_or_track_clone_child(
-        &mut self,
-        tid: i32,
-        parent_tid: i32,
-        fallback_state: ThreadState,
-    ) -> DrainAction {
-        match self.detach_single_thread(tid) {
-            DetachOutcome::Detached => DrainAction::Done(DrainSummary::detached()),
-            DetachOutcome::Reaped => DrainAction::Done(DrainSummary::reaped()),
-            DetachOutcome::Failed => self.track_clone_child(tid, parent_tid, fallback_state),
-            DetachOutcome::InvalidThreadId(error) => DrainAction::Failed(error),
-        }
-    }
-
-    fn handle_clone_in_drain(&mut self, pid: Pid, hold_parent: bool) -> DrainAction {
-        let parent_tid = pid.as_raw();
-        let detach_clone_child = self.detach_in_progress && hold_parent;
-        trace!(target: "chronon::ptrace::drain", parent_tid, "PTRACE_EVENT_CLONE");
-
-        let new_tid = match ptrace::getevent(pid)
-            .and_then(|t| i32::try_from(t).map_err(|_| nix::errno::Errno::ERANGE))
-        {
-            Ok(t) => t,
-            Err(e) => {
-                debug!(target: "chronon::ptrace::drain", parent_tid, "getevent failed: {}", e);
-                if hold_parent {
-                    return DrainAction::Done(DrainSummary::default());
-                }
-                if let Err(cont_err) = ptrace::cont(pid, None) {
-                    debug!(target: "chronon::ptrace::drain", parent_tid, "cont after getevent failure also failed: {}", cont_err);
-                }
-                return DrainAction::Retry;
-            }
-        };
-
-        if !hold_parent {
-            if let Err(e) = ptrace::cont(pid, None) {
-                debug!(target: "chronon::ptrace::drain", parent_tid, "failed to resume parent after clone: {}", e);
-            }
-        }
-
-        let new_nix_tid = Pid::from_raw(new_tid);
-        let action = match waitpid_tid_stop_with_timeout(new_nix_tid, CLONE_CHILD_WAIT_TIMEOUT) {
-            Ok(Some(WaitStatus::PtraceEvent(_, _, event))) if event == PTRACE_EVENT_EXIT => {
-                trace!(
-                    target: "chronon::ptrace::drain",
-                    new_tid,
-                    parent_tid,
-                    "clone child hit PTRACE_EVENT_EXIT before tracking"
-                );
-                let reap = handle_exit_and_reap(
-                    new_nix_tid,
-                    CLONE_CHILD_WAIT_TIMEOUT,
-                    "failed to resume exiting clone child in drain path",
-                );
-                if let Some((exited_tid, exit)) = reap.process_exit() {
-                    self.record_root_process_exit(exited_tid, exit);
-                }
-                if reap.is_reaped() {
-                    DrainAction::Done(DrainSummary::reaped())
-                } else if detach_clone_child {
-                    self.detach_or_track_clone_child(
-                        new_tid,
-                        parent_tid,
-                        ThreadState::PendingStop { generation: 0 },
-                    )
-                } else {
-                    DrainAction::Done(DrainSummary::default())
-                }
-            }
-            Ok(Some(status)) => {
-                if let Some((exited_tid, _)) = self.record_terminal_wait_status(status) {
-                    debug!(target: "chronon::ptrace::drain", new_tid = exited_tid, ?status, "child exited before we could resume");
-                    DrainAction::Done(DrainSummary::reaped())
-                } else {
-                    if detach_clone_child {
-                        self.detach_or_track_clone_child(
-                            new_tid,
-                            parent_tid,
-                            ThreadState::Stopped {
-                                reason: StopReason::Interrupted,
-                                generation: 0,
-                            },
-                        )
-                    } else {
-                        if let Err(e) = ptrace::cont(new_nix_tid, None) {
-                            debug!(target: "chronon::ptrace::drain", new_tid, "failed to resume clone child: {}", e);
-                        }
-                        self.track_clone_child(
-                            new_tid,
-                            parent_tid,
-                            ThreadState::Running { generation: 0 },
-                        )
-                    }
-                }
-            }
-            Ok(None) => {
-                debug!(
-                    target: "chronon::ptrace::drain",
-                    new_tid,
-                    "timed out waiting for clone child initial stop"
-                );
-                if detach_clone_child {
-                    self.detach_or_track_clone_child(
-                        new_tid,
-                        parent_tid,
-                        ThreadState::PendingStop { generation: 0 },
-                    )
-                } else {
-                    // Track as PendingStop so subsequent drain calls can
-                    // discover and resume the child once it reports its stop.
-                    self.track_clone_child(
-                        new_tid,
-                        parent_tid,
-                        ThreadState::PendingStop { generation: 0 },
-                    )
-                }
-            }
-            Err(e) => {
-                debug!(target: "chronon::ptrace::drain", new_tid, "waitpid for child failed: {}", e);
-                if detach_clone_child {
-                    self.detach_or_track_clone_child(
-                        new_tid,
-                        parent_tid,
-                        ThreadState::PendingStop { generation: 0 },
-                    )
-                } else {
-                    // Track as PendingStop so the child is not stranded.
-                    self.track_clone_child(
-                        new_tid,
-                        parent_tid,
-                        ThreadState::PendingStop { generation: 0 },
-                    )
-                }
-            }
-        };
-
-        action
-    }
-
     fn detach_outcome_from_result(&mut self, tid: i32, result: nix::Result<()>) -> DetachOutcome {
         match result {
             Ok(()) => {
@@ -1172,30 +840,21 @@ impl ProcessController {
                 }
                 DetachOutcome::Detached
             }
-            Err(nix::errno::Errno::ESRCH) | Err(nix::errno::Errno::ECHILD) => {
-                self.reap_detach_race(tid);
-                match self.thread_liveness(tid) {
-                    ThreadLiveness::Alive => {
-                        debug!(
-                            target: "chronon::ptrace::detach",
-                            tid,
-                            "detach reported ESRCH/ECHILD while thread still exists; keeping it tracked"
-                        );
-                        DetachOutcome::Failed
-                    }
-                    ThreadLiveness::Gone => {
-                        self.threads.remove(&tid);
-                        DetachOutcome::Reaped
-                    }
-                    ThreadLiveness::Unknown(error) => {
-                        debug!(
-                            target: "chronon::ptrace::detach",
-                            tid,
-                            %error,
-                            "failed to determine thread liveness after detach; keeping it tracked"
-                        );
-                        DetachOutcome::Failed
-                    }
+            Err(nix::errno::Errno::ECHILD) => {
+                self.threads.remove(&tid);
+                DetachOutcome::Reaped
+            }
+            Err(nix::errno::Errno::ESRCH) => {
+                if self.reap_detach_race(tid) {
+                    self.threads.remove(&tid);
+                    DetachOutcome::Reaped
+                } else {
+                    debug!(
+                        target: "chronon::ptrace::detach",
+                        tid,
+                        "detach reported ESRCH without a terminal wait status; keeping it tracked"
+                    );
+                    DetachOutcome::Failed
                 }
             }
             Err(e) => {
@@ -1215,22 +874,16 @@ impl ProcessController {
         self.detach_outcome_from_result(tid, ptrace::detach(nix_tid, None))
     }
 
-    /// One iteration of the detach convergence loop: drain events, then
-    /// attempt to stop Running threads, optionally wait for PendingStop
-    /// threads, and detach Stopped threads.
-    ///
-    /// When `pending_stop_deadline` is `Some`, PendingStop threads are waited
-    /// on with a per-thread timeout derived from the remaining budget.
-    /// When `None`, PendingStop threads are skipped (best-effort mode).
     fn detach_convergence_iteration(
         &mut self,
         pending_stop_deadline: Option<Instant>,
     ) -> Result<DetachIterationResult> {
         let before_drain = self.threads.len();
-        let drain_summary = self.drain_events_internal()?;
+        self.drain_events_internal()?;
+        let reaped_count = before_drain - self.threads.len();
         let mut result = DetachIterationResult {
-            made_progress: self.threads.len() != before_drain || drain_summary.made_progress(),
-            drain_summary,
+            made_progress: self.threads.len() != before_drain,
+            reaped_count,
             ..Default::default()
         };
 
@@ -1307,54 +960,40 @@ impl ProcessController {
     }
 
     pub fn detach_all(&mut self) -> Result<DetachReport> {
-        self.detach_in_progress = true;
-        let result = (|| {
-            let mut report = DetachReport::default();
+        self.next_thread_discovery = None;
+        self.detach_timed_out = false;
+        let mut report = DetachReport::default();
+        if self.threads.is_empty() {
+            return Ok(report);
+        }
+
+        let deadline = Instant::now() + detach_timeout_for_thread_count(self.threads.len());
+        let mut idle_iterations: u32 = 0;
+
+        loop {
+            let step = self.detach_convergence_iteration(Some(deadline))?;
+
+            report.detached_threads += step.detached_count;
+            report.reaped_threads += step.reaped_count;
+
             if self.threads.is_empty() {
                 return Ok(report);
             }
 
-            let detach_started_at = Instant::now();
-            let mut max_tracked_threads = self.threads.len();
-            let mut idle_iterations: u32 = 0;
-
-            loop {
-                if self.threads.is_empty() {
-                    return Ok(report);
-                }
-
-                let deadline = detach_deadline(detach_started_at, max_tracked_threads);
-                let step = self.detach_convergence_iteration(Some(deadline))?;
-
-                step.drain_summary.record_in(&mut report);
-                report.detached_threads += step.detached_count;
-                report.reaped_threads += step.reaped_count;
-                max_tracked_threads = max_tracked_threads.max(self.threads.len());
-
-                if self.threads.is_empty() {
-                    return Ok(report);
-                }
-
-                if Instant::now() >= detach_deadline(detach_started_at, max_tracked_threads) {
-                    self.detach_timed_out = true;
-                    return Err(Error::OperationTimedOut {
-                        operation: "detach threads",
-                        target: format!(
-                            "pid {} with {} thread(s) remaining",
-                            self.pid,
-                            self.threads.len()
-                        ),
-                    });
-                }
-
-                detach_idle_backoff(&mut idle_iterations, step.made_progress);
+            if Instant::now() >= deadline {
+                self.detach_timed_out = true;
+                return Err(Error::OperationTimedOut {
+                    operation: "detach threads",
+                    target: format!(
+                        "pid {} with {} thread(s) remaining",
+                        self.pid,
+                        self.threads.len()
+                    ),
+                });
             }
-        })();
-        self.detach_in_progress = false;
-        if result.is_ok() {
-            self.detach_timed_out = false;
+
+            detach_idle_backoff(&mut idle_iterations, step.made_progress);
         }
-        result
     }
 
     fn detach_all_best_effort(&mut self) {
@@ -1382,7 +1021,6 @@ impl ProcessController {
 
         let retry_deadline = Instant::now() + DETACH_FINAL_RETRY_TIMEOUT;
         let mut idle_iterations: u32 = 0;
-        self.detach_in_progress = true;
 
         while !self.threads.is_empty() {
             let step = match self.detach_convergence_iteration(None) {
@@ -1405,27 +1043,15 @@ impl ProcessController {
             detach_idle_backoff(&mut idle_iterations, step.made_progress);
         }
 
-        self.detach_in_progress = false;
         self.detach_timed_out = !self.threads.is_empty();
     }
 
-    fn reap_detach_race(&mut self, tid: i32) {
+    fn reap_detach_race(&mut self, tid: i32) -> bool {
         let nix_tid = Pid::from_raw(tid);
         match waitpid_tid_only(nix_tid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::PtraceEvent(_, _, event)) if event == PTRACE_EVENT_EXIT => {
-                let reap = handle_exit_and_reap(
-                    nix_tid,
-                    DETACH_WAIT_TIMEOUT,
-                    "failed to reap tracee after detach race",
-                );
-                if let Some((exited_tid, exit)) = reap.process_exit() {
-                    self.record_root_process_exit(exited_tid, exit);
-                }
-            }
-            Ok(status) => {
-                self.record_terminal_wait_status(status);
-            }
-            Err(_) => {}
+            Ok(status) => self.record_terminal_wait_status(status).is_some(),
+            Err(nix::errno::Errno::ECHILD) => true,
+            Err(_) => false,
         }
     }
 
@@ -1435,7 +1061,6 @@ impl ProcessController {
         generation: u64,
         timeout: Duration,
     ) -> Result<ThreadStopped> {
-        let target_pid = Pid::from_raw(target);
         let deadline = Instant::now() + timeout;
 
         loop {
@@ -1454,7 +1079,7 @@ impl ProcessController {
                                 tid = target,
                                 "target process exited while waiting for thread stop"
                             );
-                            self.cleanup_threads_after_process_exit();
+                            self.drain_threads_after_process_exit();
                             return Err(Error::ProcessNotFound { pid: self.pid });
                         }
                         self.threads
@@ -1483,25 +1108,13 @@ impl ProcessController {
                 }
             };
 
-            if matches!(status, WaitStatus::PtraceEvent(_, _, PTRACE_EVENT_CLONE)) {
-                trace!(target: "chronon::ptrace::thread", target, "PTRACE_EVENT_CLONE during stop");
-                self.handle_clone_in_drain(target_pid, true);
-                return self.transition_to_stopped(target, generation, StopReason::Interrupted);
-            }
-
             match self.classify_wait_status(target, status, Some(generation)) {
                 WaitStatusOutcome::Transitioned(stopped) => return Ok(stopped),
-                WaitStatusOutcome::Resumed | WaitStatusOutcome::Retry => continue,
+                WaitStatusOutcome::Retry => continue,
                 WaitStatusOutcome::Reaped(exited_tid) => {
                     self.threads.remove(&exited_tid);
                     return Err(Error::ThreadNotFound {
                         tid: NativeThreadId::try_from(exited_tid)?,
-                    });
-                }
-                WaitStatusOutcome::Gone => {
-                    self.threads.remove(&target);
-                    return Err(Error::ThreadNotFound {
-                        tid: NativeThreadId::try_from(target)?,
                     });
                 }
                 WaitStatusOutcome::InvalidThreadId(error) => return Err(error),
@@ -1551,13 +1164,21 @@ impl Drop for ProcessController {
     }
 }
 
-/// Reap a previously-ptraced process using `__WALL` to handle residual
-/// ptrace-exit zombies that plain `waitpid(pid, 0)` cannot see.
-///
+/// Reap a previously-ptraced process using an exact-TID `__WALL` wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReapProcessOutcome {
     Reaped,
     TimedOut,
+}
+
+fn detach_reaped_stop(pid: Pid, signal: Option<Signal>) -> Result<()> {
+    match ptrace::detach(pid, signal) {
+        Ok(()) | Err(nix::errno::Errno::ESRCH) | Err(nix::errno::Errno::ECHILD) => Ok(()),
+        Err(error) => Err(ptrace_error(
+            format!("detach stopped process {pid} while reaping"),
+            error,
+        )),
+    }
 }
 
 pub fn reap_process(pid: i32, timeout: Duration) -> Result<ReapProcessOutcome> {
@@ -1565,11 +1186,6 @@ pub fn reap_process(pid: i32, timeout: Duration) -> Result<ReapProcessOutcome> {
     let deadline = Instant::now() + timeout;
     loop {
         match waitpid_tid_only(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
-            Ok(WaitStatus::PtraceEvent(_, _, event)) if event == PTRACE_EVENT_EXIT => {
-                resume_after_exit_event(pid, "failed to resume exiting process").map_err(
-                    |error| ptrace_error(format!("continue exiting process {pid}"), error),
-                )?;
-            }
             Err(nix::errno::Errno::ECHILD) => return Ok(ReapProcessOutcome::Reaped),
             Ok(WaitStatus::StillAlive) if Instant::now() >= deadline => {
                 return Ok(ReapProcessOutcome::TimedOut);
@@ -1578,6 +1194,12 @@ pub fn reap_process(pid: i32, timeout: Duration) -> Result<ReapProcessOutcome> {
             Err(nix::errno::Errno::EINTR) => {}
             Ok(status) if ProcessExit::from_wait_status_with_pid(status).is_some() => {
                 return Ok(ReapProcessOutcome::Reaped);
+            }
+            Ok(WaitStatus::Stopped(_, signal)) => detach_reaped_stop(pid, Some(signal))?,
+            Ok(WaitStatus::PtraceEvent(_, signal, event)) => {
+                let signal =
+                    (event == PTRACE_EVENT_STOP && signal != Signal::SIGTRAP).then_some(signal);
+                detach_reaped_stop(pid, signal)?;
             }
             Ok(status) => {
                 return Err(Error::InvalidData(format!(
@@ -1996,10 +1618,7 @@ mod tests {
             1,
             "live threads must stay tracked after ambiguous detach failures"
         );
-        assert!(matches!(
-            controller.thread_liveness(pid),
-            ThreadLiveness::Alive
-        ));
+        assert!(std::fs::metadata(format!("/proc/{pid}/task/{pid}")).is_ok());
 
         controller
             .threads
@@ -2038,26 +1657,5 @@ mod tests {
             "threads removed during the initial drain should be counted"
         );
         assert_eq!(controller.thread_count(), 0);
-    }
-
-    #[test]
-    fn detach_timeout_budget_extends_for_late_tracked_threads() {
-        let single_thread_budget = detach_timeout_for_thread_count(1);
-        let clone_expanded_budget = detach_timeout_for_thread_count(2);
-
-        assert_eq!(single_thread_budget, DETACH_WAIT_TIMEOUT);
-        assert_eq!(
-            clone_expanded_budget,
-            DETACH_WAIT_TIMEOUT.checked_mul(2).unwrap(),
-            "late clone children should add a full per-thread detach budget"
-        );
-
-        let started_at = Instant::now();
-        let initial_deadline = detach_deadline(started_at, 1);
-        let extended_deadline = detach_deadline(started_at, 2);
-        assert!(
-            extended_deadline > initial_deadline,
-            "growing the tracked thread set should extend the detach deadline"
-        );
     }
 }

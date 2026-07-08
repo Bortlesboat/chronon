@@ -60,9 +60,9 @@
 //!
 //! # How do I handle new threads in a sampling loop?
 //!
-//! Threads can be created or destroyed between samples. Call
-//! `refresh_threads()` (or `drain_events()`, which does the same thing)
-//! at the top of each sampling iteration to discover new threads:
+//! Threads can be created or destroyed between samples. Call `drain_events()`
+//! at the top of each sampling iteration. Linux rate-limits task-directory
+//! scans; call `refresh_threads()` only when discovery must happen immediately:
 //!
 //! ```rust,ignore
 //! use chronon_suspend::ProcessController;
@@ -71,7 +71,7 @@
 //! ctl.seize_all_threads()?;
 //!
 //! loop {
-//!     let poll = ctl.refresh_threads()?;
+//!     let poll = ctl.drain_events()?;
 //!     if poll.new_threads > 0 {
 //!         println!("{} new threads since last sample", poll.new_threads);
 //!     }

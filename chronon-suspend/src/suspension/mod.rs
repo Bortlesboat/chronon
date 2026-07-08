@@ -189,7 +189,7 @@ pub enum ControllerLivenessHint {
 }
 
 /// Result of draining events from the process.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PollResult {
     /// Number of new threads discovered.
     pub new_threads: usize,
@@ -213,16 +213,14 @@ pub struct ControllerEvent {
     pub kind: EventKind,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     ThreadSeized,
     ThreadStopped {
         reason: StopReason,
     },
     ThreadResumed,
-    ThreadCreated {
-        parent_tid: Option<ThreadId>,
-    },
+    ThreadCreated,
     ThreadDetached,
 
     #[cfg(target_os = "linux")]
