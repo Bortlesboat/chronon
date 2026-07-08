@@ -237,8 +237,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install nextest
-        uses: taiki-e/install-action@nextest
+      - name: Verify pre-installed nextest
+        run: cargo nextest --version
 
       - name: Cache cargo registry
         uses: actions/cache@v5
