@@ -13,11 +13,13 @@ use colored::Colorize;
 
 use chronon_formats::collectors::Collector;
 
+use crate::cli::commands::replay::{try_merge_bundle_dir, MergeReplayOptions};
 use crate::cli::output::{
     internal_subprocess_profiler_active, mark_progress_line_active, progress_ui_enabled,
     snapshot_write_error_diagnostic, symbols, warn_with, write_status_line, CliDiagnostic,
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
+use crate::cli::OutputFormat;
 use crate::control::{self, ControlChannel, ControlCommand};
 
 use super::lifecycle::ProcessWatch;
@@ -59,8 +61,65 @@ pub(super) struct SampleLoopContext<'a> {
     pub(super) running: &'a AtomicBool,
     pub(super) show_stats: bool,
     pub(super) control: Option<&'a mut ControlChannel>,
-    pub(super) snapshot_output_base: Option<&'a str>,
+    pub(super) snapshot: SnapshotSink<'a>,
     pub(super) child_control_dir: Option<&'a std::path::Path>,
+}
+
+/// Where a `snapshot` control command writes its output.
+pub(super) enum SnapshotSink<'a> {
+    /// Non-merge run: sequenced snapshots in the collector's own output format.
+    Direct { output_base: &'a str },
+    /// Merge run: refresh this process's binary spool; the root merges the generation.
+    Merge {
+        spool: &'a std::path::Path,
+        root: Option<&'a MergeSnapshotter>,
+    },
+}
+
+/// Config needed by the merge root to assemble a live snapshot generation.
+pub(super) struct MergeSnapshotter {
+    snap_dir: std::path::PathBuf,
+    output: String,
+    format: OutputFormat,
+    opcodes: bool,
+    options: MergeReplayOptions,
+}
+
+impl MergeSnapshotter {
+    pub(super) fn new(
+        snap_dir: std::path::PathBuf,
+        output: String,
+        format: OutputFormat,
+        opcodes: bool,
+        options: MergeReplayOptions,
+    ) -> Self {
+        Self {
+            snap_dir,
+            output,
+            format,
+            opcodes,
+            options,
+        }
+    }
+
+    /// Drop stale spools before the current generation starts.
+    fn begin(&self) {
+        let _ = std::fs::remove_dir_all(&self.snap_dir);
+        let _ = std::fs::create_dir_all(&self.snap_dir);
+    }
+
+    /// Merge the current generation into a sequenced output file.
+    fn merge(&self, seq: u32) -> Result<String, CliDiagnostic> {
+        let output = control::snapshot_filename(&self.output, seq);
+        try_merge_bundle_dir(
+            &self.snap_dir,
+            self.format,
+            &output,
+            self.opcodes,
+            &self.options,
+        )?;
+        Ok(output)
+    }
 }
 
 /// Progress update interval - update every 100ms for smooth display
@@ -201,7 +260,7 @@ fn handle_control_command(
     ctl: &mut ControlChannel,
     cmd: ControlCommand,
     collector: &mut dyn Collector,
-    snapshot_output_base: Option<&str>,
+    snapshot: &SnapshotSink,
     child_control_dir: Option<&std::path::Path>,
     collection_enabled: &mut bool,
     snapshot_seq: &mut u32,
@@ -222,43 +281,48 @@ fn handle_control_command(
                 );
                 return false;
             }
-            let Some(output_base) = snapshot_output_base else {
-                warn_with(
-                    CliDiagnostic::warning(
-                        "Chronon can't create live snapshots during merged subprocess capture.",
-                    )
-                    .fix("Wait for the merged run to finish, or run without `--merge` if you need control-channel snapshots."),
-                );
-                ctl.respond_err(cmd, "snapshot unavailable during merged subprocess capture");
-                return false;
-            };
-            *snapshot_seq += 1;
-            let snap_path = control::snapshot_filename(output_base, *snapshot_seq);
-            write_status_line(format_args!(
-                "{} Snapshot #{} → {}",
-                symbols::BULLET.cyan(),
-                snapshot_seq,
-                snap_path
-            ));
-            if let Err(err) = collector.snapshot(&snap_path) {
-                warn_with(snapshot_write_error_diagnostic(&snap_path, &err));
-                *snapshot_seq -= 1;
-                ctl.respond_err(cmd, &err.to_string());
-            } else if !std::path::Path::new(&snap_path).exists() {
-                warn_with(
-                    CliDiagnostic::warning(
-                        "Chronon skipped the snapshot because no samples have been collected yet.",
-                    )
-                    .fix("Wait for the profiler to gather data, then request another snapshot."),
-                );
-                *snapshot_seq -= 1;
-                ctl.respond_err(cmd, "no samples collected yet");
-            } else {
-                let reply_path = std::fs::canonicalize(&snap_path)
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or(snap_path);
-                let detail = fan_out_snapshot(child_control_dir, reply_path);
-                ctl.respond_ok(cmd, Some(&detail));
+            match snapshot {
+                SnapshotSink::Direct { output_base } => {
+                    *snapshot_seq += 1;
+                    let snap_path = control::snapshot_filename(output_base, *snapshot_seq);
+                    write_status_line(format_args!(
+                        "{} Snapshot #{} → {}",
+                        symbols::BULLET.cyan(),
+                        snapshot_seq,
+                        snap_path
+                    ));
+                    if let Err(err) = collector.snapshot(&snap_path) {
+                        warn_with(snapshot_write_error_diagnostic(&snap_path, &err));
+                        *snapshot_seq -= 1;
+                        ctl.respond_err(cmd, &err.to_string());
+                    } else if !std::path::Path::new(&snap_path).exists() {
+                        warn_with(
+                            CliDiagnostic::warning(
+                                "Chronon skipped the snapshot because no samples have been collected yet.",
+                            )
+                            .fix("Wait for the profiler to gather data, then request another snapshot."),
+                        );
+                        *snapshot_seq -= 1;
+                        ctl.respond_err(cmd, "no samples collected yet");
+                    } else {
+                        let reply_path = std::fs::canonicalize(&snap_path)
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .unwrap_or(snap_path);
+                        let detail = fan_out_snapshot(child_control_dir, reply_path);
+                        ctl.respond_ok(cmd, Some(&detail));
+                    }
+                }
+                SnapshotSink::Merge { spool, root } => {
+                    snapshot_merge(
+                        ctl,
+                        cmd,
+                        collector,
+                        spool,
+                        *root,
+                        child_control_dir,
+                        snapshot_seq,
+                    );
+                }
             }
             false
         }
@@ -295,8 +359,84 @@ fn handle_control_command(
     }
 }
 
-/// Emit the broadcast-result status line, but only when at least one child was
-/// contacted (so a run with no subprocesses stays quiet).
+/// Refresh this process's live spool, fan out, then let the root merge.
+fn snapshot_merge(
+    ctl: &mut ControlChannel,
+    cmd: ControlCommand,
+    collector: &mut dyn Collector,
+    spool: &std::path::Path,
+    root: Option<&MergeSnapshotter>,
+    child_control_dir: Option<&std::path::Path>,
+    snapshot_seq: &mut u32,
+) {
+    // The root clears stale spools before any process writes this generation.
+    if let Some(snapshotter) = root {
+        snapshotter.begin();
+    }
+    if let Some(parent) = spool.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            ctl.respond_err(cmd, &err.to_string());
+            return;
+        }
+    }
+    if let Err(err) = write_spool_atomic(collector, spool) {
+        warn_with(snapshot_write_error_diagnostic(
+            &spool.to_string_lossy(),
+            &err,
+        ));
+        ctl.respond_err(cmd, &err.to_string());
+        return;
+    }
+
+    // Children refresh their own spools recursively.
+    let (acked, failed) = child_control_dir.map_or((0, 0), |dir| {
+        let bcast = control::broadcast_snapshot(dir);
+        report_broadcast_summary(&bcast);
+        (bcast.acked, bcast.failed)
+    });
+
+    let Some(snapshotter) = root else {
+        if failed > 0 {
+            ctl.respond_err(cmd, &format_incomplete_snapshot_message(failed));
+        } else {
+            ctl.respond_ok(cmd, Some(&spool.to_string_lossy()));
+        }
+        return;
+    };
+
+    *snapshot_seq += 1;
+    match snapshotter.merge(*snapshot_seq) {
+        Ok(merged) => {
+            write_status_line(format_args!(
+                "{} Merged snapshot #{} → {}",
+                symbols::BULLET.cyan(),
+                snapshot_seq,
+                merged
+            ));
+            let mut detail = merged;
+            if acked > 0 {
+                detail = format!("{detail} +{acked} subprocess");
+            }
+            if failed > 0 {
+                detail = format!("{detail} ({})", format_incomplete_snapshot_message(failed));
+            }
+            ctl.respond_ok(cmd, Some(&detail));
+        }
+        Err(diag) => {
+            *snapshot_seq -= 1;
+            // Keep the control-wire reply to one line.
+            let reply = diag.to_string();
+            warn_with(diag);
+            ctl.respond_err(cmd, &reply);
+        }
+    }
+}
+
+fn format_incomplete_snapshot_message(failed: usize) -> String {
+    format!("incomplete: {failed} subprocess(es) unreachable")
+}
+
+/// Emit broadcast status only when at least one child was contacted.
 fn report_broadcast_summary(bcast: &control::SnapshotBroadcast) {
     if bcast.acked == 0 && bcast.failed == 0 {
         return;
@@ -309,10 +449,20 @@ fn report_broadcast_summary(bcast: &control::SnapshotBroadcast) {
     ));
 }
 
-/// After the root snapshot lands, propagate `snapshot` to every subprocess
-/// profiler exposed under `child_control_dir` and fold the acknowledged count
-/// into the control-channel reply. Each child snapshots its own collector (and
-/// recursively its own subtree) before replying.
+/// Atomically replace a live spool so a merge never reads a partial file.
+fn write_spool_atomic(
+    collector: &mut dyn Collector,
+    spool: &std::path::Path,
+) -> std::io::Result<()> {
+    let tmp = spool.with_extension("part");
+    collector.snapshot(&tmp.to_string_lossy())?;
+    if tmp.exists() {
+        std::fs::rename(&tmp, spool)?;
+    }
+    Ok(())
+}
+
+/// Fan out `snapshot` to subprocesses and add acknowledged children to the reply.
 fn fan_out_snapshot(child_control_dir: Option<&std::path::Path>, reply_path: String) -> String {
     let Some(dir) = child_control_dir else {
         return reply_path;
@@ -511,7 +661,7 @@ pub(super) fn sample_loop(
                     ctl,
                     cmd,
                     collector,
-                    ctx.snapshot_output_base,
+                    &ctx.snapshot,
                     ctx.child_control_dir,
                     &mut collection_enabled,
                     &mut snapshot_seq,

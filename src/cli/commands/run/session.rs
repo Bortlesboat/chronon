@@ -17,9 +17,9 @@ use chronon_formats::collectors::Collector;
 use crate::cli::collector_factory;
 use crate::cli::commands::replay::{run_merge_from_bundle_dir, MergeReplayOptions};
 use crate::cli::merge_bundle::{
-    build_manifest_from_bundle, ensure_bundle_dir, manifest_has_replayable_samples,
-    reset_bundle_dir, spool_path_for_process, write_manifest, write_process_metadata,
-    ProcessMetadata,
+    build_manifest_from_bundle, ensure_bundle_dir, live_snapshot_dir,
+    manifest_has_replayable_samples, reset_bundle_dir, spool_path_for_process, write_manifest,
+    write_process_metadata, ProcessMetadata,
 };
 use crate::cli::output::{
     fatal_with, internal_subprocess_profiler_active, output_write_error_diagnostic,
@@ -37,7 +37,9 @@ use crate::control::{self, ControlCommand};
 
 use super::config::{calculate_sample_interval, format_rate};
 use super::lifecycle::{bundle_dir_create_error, start_subprocess_tracker};
-use super::sampling::{sample_loop, SampleLoopContext, SampleLoopResult, SampleTiming};
+use super::sampling::{
+    sample_loop, MergeSnapshotter, SampleLoopContext, SampleLoopResult, SampleTiming, SnapshotSink,
+};
 use super::{BundleConfig, RunConfig};
 
 /// Microseconds per second for interval calculations.
@@ -138,6 +140,9 @@ pub(super) fn run_profiling_session(
 }
 
 fn prepare_fresh_merge_bundle(bundle_dir: &std::path::Path) -> Result<(), CliDiagnostic> {
+    // reset_bundle_dir removes files only; stale live spools would enter the first merge.
+    let _ = std::fs::remove_dir_all(live_snapshot_dir(bundle_dir));
+
     reset_bundle_dir(bundle_dir).map_err(|err| {
         CliDiagnostic::error("Chronon couldn't prepare a fresh merged replay bundle directory.")
             .cause(err.to_string())
@@ -262,6 +267,31 @@ pub(super) fn run_profiling_loop(
     let child_control_dir = (session.config.control.is_some() && session.config.subprocesses)
         .then(crate::subprocess_tracker::child_control_dir);
 
+    // Keep these owners outside SampleLoopContext so the snapshot sink can borrow.
+    let bundle = session.config.bundle.as_ref();
+    let snap_spool = bundle
+        .map(|bundle| spool_path_for_process(&live_snapshot_dir(bundle.bundle_dir()), session.pid));
+    let merge_snapshotter = bundle
+        .filter(|bundle| bundle.is_merge_root())
+        .map(|bundle| {
+            MergeSnapshotter::new(
+                live_snapshot_dir(bundle.bundle_dir()),
+                session.config.output.clone(),
+                session.config.primary_format(),
+                session.config.opts.capture.opcodes,
+                merge_replay_options(session, bundle),
+            )
+        });
+    let snapshot_sink = match snap_spool.as_deref() {
+        Some(spool) => SnapshotSink::Merge {
+            spool,
+            root: merge_snapshotter.as_ref(),
+        },
+        None => SnapshotSink::Direct {
+            output_base: &collector_output,
+        },
+    };
+
     let result = sample_loop(
         unwinder,
         collector.as_mut(),
@@ -270,9 +300,7 @@ pub(super) fn run_profiling_loop(
             running: &session.running,
             show_stats: session.config.stats_format.is_some(),
             control: control_channel.as_mut(),
-            snapshot_output_base: merge_root_bundle_dir
-                .is_none()
-                .then_some(collector_output.as_str()),
+            snapshot: snapshot_sink,
             child_control_dir: child_control_dir.as_deref(),
         },
     )
@@ -503,15 +531,26 @@ fn finalize_merged_output(
         session.config.primary_format(),
         &session.config.output,
         session.config.opts.capture.opcodes,
-        &MergeReplayOptions {
-            downsample_stride: bundle.merge_root_downsample(),
-            gecko_skip_idle: session.config.opts.gecko_skip_idle,
-            full_filenames: session.config.opts.full_filenames,
-            hide_importlib: session.config.opts.capture.hide_importlib,
-        },
+        &merge_replay_options(session, bundle),
     );
 
+    // The final merge uses top-level spools, not the live generation cache.
+    let _ = std::fs::remove_dir_all(live_snapshot_dir(bundle_dir));
+
     Ok(())
+}
+
+/// Shared by live snapshots and final merge so replay options cannot drift.
+fn merge_replay_options(
+    session: &ProfilingSession<'_>,
+    bundle: &BundleConfig,
+) -> MergeReplayOptions {
+    MergeReplayOptions {
+        downsample_stride: bundle.merge_root_downsample(),
+        gecko_skip_idle: session.config.opts.gecko_skip_idle,
+        full_filenames: session.config.opts.full_filenames,
+        hide_importlib: session.config.opts.capture.hide_importlib,
+    }
 }
 
 /// Print benchmark-style sampling metrics, then unwinder and failed-sample statistics.

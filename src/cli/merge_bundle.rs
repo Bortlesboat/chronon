@@ -86,6 +86,18 @@ pub fn spool_path_for_process(bundle_dir: &Path, pid: i32) -> PathBuf {
     bundle_dir.join(format!("process.{pid}.bin"))
 }
 
+/// Scratch bundle for the current live snapshot generation.
+///
+/// The `.chronon.d` suffix preserves PID recovery from `process.<pid>.bin`
+/// names, while the final merge ignores this nested cache.
+pub const LIVE_SNAPSHOT_DIR_NAME: &str = "live-snapshot.chronon.d";
+
+/// Path to a bundle's live-snapshot scratch directory.
+#[must_use]
+pub fn live_snapshot_dir(bundle_dir: &Path) -> PathBuf {
+    bundle_dir.join(LIVE_SNAPSHOT_DIR_NAME)
+}
+
 #[must_use]
 pub fn process_metadata_path(spool_path: &Path) -> PathBuf {
     sidecar_path(spool_path, PROCESS_METADATA_SUFFIX)
