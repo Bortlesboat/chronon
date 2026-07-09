@@ -176,47 +176,78 @@ fn run_merged_sources(
     options: &MergeReplayOptions,
     label: &str,
 ) {
+    if !sources.is_empty() {
+        write_status_line(format_args!(
+            "\n{} Replaying {} input(s) -> {} ({})",
+            symbols::BULLET.blue(),
+            sources.len().to_string().yellow().bold(),
+            output.cyan().bold(),
+            format.label().bright_black()
+        ));
+        write_status_line(format_args!(
+            "  {} {}",
+            "Mode:".bright_black(),
+            label.cyan()
+        ));
+        for source in &sources {
+            write_status_line(format_args!(
+                "  {} {} ({} samples{})",
+                symbols::BULLET.magenta(),
+                source.path.display().to_string().yellow().bold(),
+                source.sample_count.to_string().cyan(),
+                source
+                    .process_name
+                    .as_deref()
+                    .map(|name| format!(", {}", name.bright_black()))
+                    .unwrap_or_default(),
+            ));
+        }
+    }
+
+    let collector = merge_replay_core(&mut sources, format, output, options)
+        .unwrap_or_else(|err| fatal_with(err));
+
+    finish_replay_output(collector, output, format);
+}
+
+/// Fallible bundle merge for live snapshots; errors are returned so sampling can continue.
+pub(crate) fn try_merge_bundle_dir(
+    dir: &Path,
+    format: OutputFormat,
+    output: &str,
+    opcodes: bool,
+    options: &MergeReplayOptions,
+) -> Result<(), CliDiagnostic> {
+    let input = dir.to_string_lossy().into_owned();
+    let mut sources = discover_merge_sources(&[input], format, opcodes)?;
+    let collector = merge_replay_core(&mut sources, format, output, options)?;
+    collector.finish(output).map_err(|err| {
+        CliDiagnostic::error("Chronon couldn't write the merged snapshot.")
+            .cause(err.to_string())
+            .fix("Check the output path and available disk space, then retry.")
+    })
+}
+
+/// Shared collector setup and spool replay for fatal CLI replay and live snapshots.
+fn merge_replay_core(
+    sources: &mut [MergeSource],
+    format: OutputFormat,
+    output: &str,
+    options: &MergeReplayOptions,
+) -> Result<Box<dyn Collector>, CliDiagnostic> {
     if sources.is_empty() {
-        fatal_with(
+        return Err(
             CliDiagnostic::error("Chronon couldn't find any replayable binary inputs to merge.")
                 .detail("`--merge` only operates on Chronon's own binary spools (`.bin` / `.chronon`); other profilers' outputs (gecko, speedscope, cpuprofile) cannot be merged.")
                 .fix("Pass one or more `.bin`/`.chronon` files, or a directory containing them. If you used a shell glob, double-check that it actually matched any files."),
         );
     }
-
-    let replay_summary = summarize_merged_sources(&sources).unwrap_or_else(|err| fatal_with(err));
-
-    write_status_line(format_args!(
-        "\n{} Replaying {} input(s) -> {} ({})",
-        symbols::BULLET.blue(),
-        sources.len().to_string().yellow().bold(),
-        output.cyan().bold(),
-        format.label().bright_black()
-    ));
-    write_status_line(format_args!(
-        "  {} {}",
-        "Mode:".bright_black(),
-        label.cyan()
-    ));
-    for source in &sources {
-        write_status_line(format_args!(
-            "  {} {} ({} samples{})",
-            symbols::BULLET.magenta(),
-            source.path.display().to_string().yellow().bold(),
-            source.sample_count.to_string().cyan(),
-            source
-                .process_name
-                .as_deref()
-                .map(|name| format!(", {}", name.bright_black()))
-                .unwrap_or_default(),
-        ));
-    }
-
-    let mut collector = match collector_factory::build_replay_collector_with_options(
+    let summary = summarize_merged_sources(sources)?;
+    let mut collector = collector_factory::build_replay_collector_with_options(
         format,
         output,
-        replay_summary.start_timestamp,
-        merged_replay_sample_interval(format, replay_summary.sample_interval, options),
+        summary.start_timestamp,
+        merged_replay_sample_interval(format, summary.sample_interval, options),
         sources
             .first()
             .and_then(|source| source.opcode_labels.clone()),
@@ -226,35 +257,27 @@ fn run_merged_sources(
             full_filenames: options.full_filenames,
             hide_importlib: options.hide_importlib,
         },
-    ) {
-        Ok(collector) => collector,
-        Err(err) => fatal_with(
-            CliDiagnostic::error("Chronon couldn't create the requested replay output collector.")
-                .cause(err)
-                .fix("Check the requested format and output path, then retry."),
-        ),
-    };
-
+    )
+    .map_err(|err| {
+        CliDiagnostic::error("Chronon couldn't create the requested replay output collector.")
+            .cause(err)
+            .fix("Check the requested format and output path, then retry.")
+    })?;
     replay_merged_sources(
-        &mut sources,
+        sources,
         collector.as_mut(),
         options,
-        replay_summary.total_samples,
+        summary.total_samples,
         matches!(format, OutputFormat::Gecko),
     )
-    .unwrap_or_else(
-        |err| {
-            fatal_with(
-                CliDiagnostic::error(
-                    "Chronon couldn't replay the merged profile into the requested output format.",
-                )
-                .cause(err)
-                .fix("The input profiles may be truncated, corrupted, or incompatible with the selected output format."),
-            )
-        },
-    );
-
-    finish_replay_output(collector, output, format);
+    .map_err(|err| {
+        CliDiagnostic::error(
+            "Chronon couldn't replay the merged profile into the requested output format.",
+        )
+        .cause(err)
+        .fix("The input profiles may be truncated, corrupted, or incompatible with the selected output format.")
+    })?;
+    Ok(collector)
 }
 
 pub(super) fn replay_merged_sources(
