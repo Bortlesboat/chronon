@@ -115,6 +115,27 @@ pub(super) fn start_subprocess_tracker(
         pyroscope.service_name =
             Some(crate::cli::collector_factory::pyroscope_fallback_service_name(pid));
     }
+
+    // Children bind their fan-out sockets, so create the directory before spawn.
+    let control_dir = config.control.as_ref().and_then(|_| {
+        let dir = subprocess_tracker::child_control_dir();
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => Some(dir),
+            Err(err) => {
+                warn_with(
+                    CliDiagnostic::warning(
+                        "Chronon could not create the subprocess control directory.",
+                    )
+                    .cause(err.to_string())
+                    .fix(
+                        "`snapshot` will capture only the root process; subprocesses are excluded.",
+                    ),
+                );
+                None
+            }
+        }
+    });
+
     let sub_config = subprocess_tracker::SubprocessConfig {
         output: config.output.clone(),
         formats: config.formats.clone(),
@@ -131,6 +152,7 @@ pub(super) fn start_subprocess_tracker(
             .bundle
             .as_ref()
             .map(|bundle| bundle.bundle_dir().to_path_buf()),
+        control_dir,
     };
 
     if !internal_subprocess_profiler_active() {

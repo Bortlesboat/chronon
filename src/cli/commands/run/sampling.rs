@@ -60,6 +60,7 @@ pub(super) struct SampleLoopContext<'a> {
     pub(super) show_stats: bool,
     pub(super) control: Option<&'a mut ControlChannel>,
     pub(super) snapshot_output_base: Option<&'a str>,
+    pub(super) child_control_dir: Option<&'a std::path::Path>,
 }
 
 /// Progress update interval - update every 100ms for smooth display
@@ -201,6 +202,7 @@ fn handle_control_command(
     cmd: ControlCommand,
     collector: &mut dyn Collector,
     snapshot_output_base: Option<&str>,
+    child_control_dir: Option<&std::path::Path>,
     collection_enabled: &mut bool,
     snapshot_seq: &mut u32,
 ) -> bool {
@@ -240,6 +242,7 @@ fn handle_control_command(
             ));
             if let Err(err) = collector.snapshot(&snap_path) {
                 warn_with(snapshot_write_error_diagnostic(&snap_path, &err));
+                *snapshot_seq -= 1;
                 ctl.respond_err(cmd, &err.to_string());
             } else if !std::path::Path::new(&snap_path).exists() {
                 warn_with(
@@ -254,7 +257,8 @@ fn handle_control_command(
                 let reply_path = std::fs::canonicalize(&snap_path)
                     .map(|path| path.to_string_lossy().into_owned())
                     .unwrap_or(snap_path);
-                ctl.respond_ok(cmd, Some(&reply_path));
+                let detail = fan_out_snapshot(child_control_dir, reply_path);
+                ctl.respond_ok(cmd, Some(&detail));
             }
             false
         }
@@ -288,6 +292,37 @@ fn handle_control_command(
             ));
             true
         }
+    }
+}
+
+/// Emit the broadcast-result status line, but only when at least one child was
+/// contacted (so a run with no subprocesses stays quiet).
+fn report_broadcast_summary(bcast: &control::SnapshotBroadcast) {
+    if bcast.acked == 0 && bcast.failed == 0 {
+        return;
+    }
+    write_status_line(format_args!(
+        "{} Subprocess snapshot: {} ok, {} unreachable",
+        symbols::BULLET.cyan(),
+        bcast.acked,
+        bcast.failed
+    ));
+}
+
+/// After the root snapshot lands, propagate `snapshot` to every subprocess
+/// profiler exposed under `child_control_dir` and fold the acknowledged count
+/// into the control-channel reply. Each child snapshots its own collector (and
+/// recursively its own subtree) before replying.
+fn fan_out_snapshot(child_control_dir: Option<&std::path::Path>, reply_path: String) -> String {
+    let Some(dir) = child_control_dir else {
+        return reply_path;
+    };
+    let bcast = control::broadcast_snapshot(dir);
+    report_broadcast_summary(&bcast);
+    if bcast.acked > 0 {
+        format!("{reply_path} +{} subprocess", bcast.acked)
+    } else {
+        reply_path
     }
 }
 
@@ -477,6 +512,7 @@ pub(super) fn sample_loop(
                     cmd,
                     collector,
                     ctx.snapshot_output_base,
+                    ctx.child_control_dir,
                     &mut collection_enabled,
                     &mut snapshot_seq,
                 ) {

@@ -175,6 +175,14 @@ pub struct SubprocessConfig {
     pub startup_timeout: Duration,
     /// Optional bundle directory for merged binary subprocess spools.
     pub bundle_dir: Option<std::path::PathBuf>,
+    /// Directory where children bind snapshot fan-out sockets.
+    pub control_dir: Option<std::path::PathBuf>,
+}
+
+/// Per-profiler child socket directory; nesting by parent PID avoids collisions.
+#[must_use]
+pub(crate) fn child_control_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("chronon-ctl-{}", std::process::id()))
 }
 
 #[must_use]
@@ -485,6 +493,12 @@ fn build_profiler_command(
     }
 
     child_capture.append_run_flags(&mut cmd);
+
+    if let Some(control_dir) = config.control_dir.as_ref() {
+        let socket = control_dir.join(format!("{child_pid}.sock"));
+        cmd.arg("--control")
+            .arg(format!("unix:{}", socket.display()));
+    }
 
     if config.binary_compression {
         cmd.arg("--binary-compression").arg("true");
@@ -834,6 +848,7 @@ mod tests {
             poll_interval: Duration::from_millis(100),
             startup_timeout: Duration::from_millis(500),
             bundle_dir: None,
+            control_dir: None,
         }
     }
 
@@ -994,6 +1009,30 @@ mod tests {
             build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile.4242.svg", &config);
 
         assert!(cmd.get_args().any(|arg| arg == "--quiet"));
+    }
+
+    #[test]
+    fn profiler_command_forwards_per_child_control_socket() {
+        let mut config = subprocess_config(OutputFormat::Flamegraph);
+        config.control_dir = Some("/tmp/chronon-ctl-99".into());
+
+        let cmd =
+            build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile.4242.svg", &config);
+        let args: Vec<_> = cmd.get_args().collect();
+
+        assert!(args
+            .windows(2)
+            .any(|arg| arg[0] == "--control" && arg[1] == "unix:/tmp/chronon-ctl-99/4242.sock"));
+    }
+
+    #[test]
+    fn profiler_command_omits_control_without_control_dir() {
+        let config = subprocess_config(OutputFormat::Flamegraph);
+
+        let cmd =
+            build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile.4242.svg", &config);
+
+        assert!(!cmd.get_args().any(|arg| arg == "--control"));
     }
 
     #[test]

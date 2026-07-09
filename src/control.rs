@@ -17,9 +17,10 @@
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 use nix::sys::stat::Mode;
 use nix::unistd::mkfifo;
@@ -416,6 +417,55 @@ fn open_fifo_nonblocking(path: &Path) -> Result<std::fs::File, String> {
 }
 
 pub use chronon_formats::output::snapshot_filename;
+
+/// Per-socket fan-out timeout; a child replies only after its subtree finishes.
+const BROADCAST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Outcome of broadcasting `snapshot` to a tree of subprocess control sockets.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SnapshotBroadcast {
+    /// Sockets that acknowledged with `ok`.
+    pub acked: usize,
+    /// Sockets that were unreachable or replied with `err`.
+    pub failed: usize,
+}
+
+/// Send `snapshot` to child control sockets, counting stale sockets as failures.
+///
+/// Requests run concurrently because each child may block on its own subtree.
+#[must_use]
+pub fn broadcast_snapshot(dir: &Path) -> SnapshotBroadcast {
+    let mut summary = SnapshotBroadcast::default();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return summary;
+    };
+    let pending: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("sock"))
+        .map(|path| std::thread::spawn(move || request_command(&path, ControlCommand::Snapshot)))
+        .collect();
+
+    for handle in pending {
+        match handle.join() {
+            Ok(Ok(reply)) if reply.starts_with("ok ") => summary.acked += 1,
+            _ => summary.failed += 1,
+        }
+    }
+    summary
+}
+
+/// Send one control command and return the one-line Unix reply.
+fn request_command(path: &Path, cmd: ControlCommand) -> io::Result<String> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(BROADCAST_TIMEOUT))?;
+    writeln!(stream, "{}", cmd.as_str())?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    Ok(line)
+}
 
 #[cfg(test)]
 mod tests {

@@ -124,6 +124,10 @@ pub(super) fn run_profiling_session(
 
     let result = run_profiling_loop(unwinder, session, tracker_handle.as_mut());
     drop(tracker_handle);
+    // Children remove their sockets; the parent owns the directory.
+    if session.config.control.is_some() && session.config.subprocesses {
+        let _ = std::fs::remove_dir_all(crate::subprocess_tracker::child_control_dir());
+    }
     result?;
 
     if let Some(bundle) = merge_root {
@@ -244,13 +248,19 @@ pub(super) fn run_profiling_loop(
                     .fix("Check the control-channel path/spec and make sure the directory exists."),
             )
         });
-        write_status_line(format_args!(
-            "{} Control channel listening on {}",
-            symbols::BULLET.cyan(),
-            channel.path().display()
-        ));
+        if !internal_subprocess_profiler_active() {
+            write_status_line(format_args!(
+                "{} Control channel listening on {}",
+                symbols::BULLET.cyan(),
+                channel.path().display()
+            ));
+        }
         channel
     });
+
+    // Each subprocess profiler exposes a socket here for snapshot fan-out.
+    let child_control_dir = (session.config.control.is_some() && session.config.subprocesses)
+        .then(crate::subprocess_tracker::child_control_dir);
 
     let result = sample_loop(
         unwinder,
@@ -263,6 +273,7 @@ pub(super) fn run_profiling_loop(
             snapshot_output_base: merge_root_bundle_dir
                 .is_none()
                 .then_some(collector_output.as_str()),
+            child_control_dir: child_control_dir.as_deref(),
         },
     )
     .map_err(|err| {
