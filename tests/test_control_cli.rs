@@ -374,3 +374,118 @@ fn test_control_snapshot_chrometrace() {
 fn test_control_snapshot_binary() {
     run_snapshot_test("binary", "profile.bin");
 }
+
+/// A control-channel `snapshot` under `--subprocesses --merge` must assemble a
+/// sequenced merged profile (via the live-snapshot directory) rather than the
+/// old rejection. Exercises snapshot_merge -> try_merge_bundle_dir end to end.
+#[test]
+fn test_control_snapshot_merge_speedscope() {
+    let (fixture, _stream) = setup_python_with_socket(30);
+    let temp = TempDir::new().expect("temp dir");
+    let output = temp.path().join("profile.speedscope.json");
+    let control = temp.path().join("chronon.sock");
+
+    let mut chronon = guard(
+        Command::new(chronon_binary_path())
+            .args([
+                "run",
+                "-p",
+                &fixture.pid().to_string(),
+                "-f",
+                "speedscope",
+                "-o",
+                output.to_str().expect("utf8 output path"),
+                "-d",
+                "30",
+                "--subprocesses",
+                "--merge",
+                "--control",
+                &format!("unix:{}", control.display()),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn chronon"),
+        |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        },
+    );
+
+    let mut stream = connect_unix_with_retry(&control, CONTROL_WAIT_TIMEOUT, "control path");
+    stream
+        .set_read_timeout(Some(CONTROL_POLL_INTERVAL))
+        .expect("set read timeout");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+
+    // Retry until the merge root has gathered samples to merge.
+    let mut snapshot_reply = String::new();
+    let snapshot_start = Instant::now();
+    loop {
+        stream.write_all(b"snapshot\n").expect("write snapshot");
+        stream.flush().expect("flush snapshot");
+
+        let remaining = CONTROL_WAIT_TIMEOUT.saturating_sub(snapshot_start.elapsed());
+        read_line_with_timeout(
+            &mut reader,
+            &mut snapshot_reply,
+            remaining,
+            "[merge] snapshot reply",
+        );
+
+        if snapshot_reply.starts_with("ok snapshot ") {
+            break;
+        }
+        assert!(
+            snapshot_reply.starts_with("err snapshot "),
+            "[merge] unexpected snapshot reply: {snapshot_reply:?}"
+        );
+        assert!(
+            snapshot_start.elapsed() < CONTROL_WAIT_TIMEOUT,
+            "[merge] timed out waiting for samples before snapshot"
+        );
+        std::thread::sleep(CONTROL_POLL_INTERVAL);
+    }
+
+    // Reply detail is "<merged path>[ +N subprocess][ (incomplete: ...)]"; the
+    // merged path is the first whitespace-delimited token.
+    let detail = snapshot_reply
+        .trim_end()
+        .strip_prefix("ok snapshot ")
+        .expect("snapshot prefix");
+    let merged_path = PathBuf::from(detail.split(' ').next().expect("merged path token"));
+    assert!(
+        merged_path.exists(),
+        "[merge] merged snapshot file missing: {}",
+        merged_path.display()
+    );
+    let filename = merged_path
+        .file_name()
+        .expect("merged filename")
+        .to_string_lossy();
+    assert!(
+        filename.contains(".001."),
+        "[merge] merged snapshot lacks sequence number: {filename}"
+    );
+    validate_format("speedscope", &merged_path);
+
+    stream.write_all(b"stop\n").expect("write stop");
+    stream.flush().expect("flush stop");
+    let mut stop_reply = String::new();
+    read_line_with_timeout(
+        &mut reader,
+        &mut stop_reply,
+        CONTROL_WAIT_TIMEOUT,
+        "[merge] stop reply",
+    );
+    assert_eq!(stop_reply, "ok stop\n");
+
+    let status = chronon
+        .wait_timeout(CONTROL_WAIT_TIMEOUT)
+        .expect("wait timeout check")
+        .expect("chronon did not exit after stop");
+    assert!(
+        status.success(),
+        "[merge] chronon failed with status {status}"
+    );
+}
