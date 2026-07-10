@@ -1072,9 +1072,7 @@ impl SymbolizerWrapper {
             let image_base_opt = module.image_base;
             let is_python_runtime = module.is_python_runtime;
             let Some(image_base) = image_base_opt else {
-                let symbols = empty_symbols_rc(&mut empty);
-                self.cache_insert(addr, &path, Rc::clone(&symbols));
-                results.push(symbols);
+                results.push(empty_symbols_rc(&mut empty));
                 continue;
             };
 
@@ -1734,6 +1732,29 @@ mod tests {
         assert_eq!(found, Some(debug_file.clone()));
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_missing_image_base_does_not_poison_symbol_cache() {
+        let path = PathBuf::from("/tmp/libpending.so");
+        let mut symbolizer = SymbolizerWrapper::new(0);
+        symbolizer.local_debug_dirs = Box::default();
+        symbolizer.set_modules(vec![SymModule {
+            path: path.clone(),
+            avma_range: 0x1000..0x2000,
+            image_base: None,
+            is_executable: true,
+            is_python_runtime: false,
+        }]);
+
+        let mut results = Vec::new();
+        symbolizer.symbolize_batch_into(&[0x1234], &mut results);
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_empty());
+        assert!(!symbolizer.cache.contains_key(&0x1234));
+        assert!(!symbolizer.cache_keys_by_path.contains_key(&path));
     }
 
     #[cfg(target_os = "linux")]

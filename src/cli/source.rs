@@ -19,11 +19,8 @@ impl SourceProvider {
 
     pub fn get_lines(&mut self, file_path: &str) -> Option<&[String]> {
         if !self.cache.contains_key(file_path) {
-            if let Some(lines) = Self::read_file(file_path) {
-                self.cache.insert(file_path.to_string(), lines);
-            } else {
-                return None;
-            }
+            let lines = Self::read_file(file_path)?;
+            self.cache.insert(file_path.to_string(), lines);
         }
 
         self.cache.get(file_path).map(std::vec::Vec::as_slice)

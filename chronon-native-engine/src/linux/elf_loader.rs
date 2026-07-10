@@ -77,18 +77,12 @@ impl<'a> ElfImageLayout<'a> {
         mapping_start_avma: u64,
         mapping_span: u64,
     ) -> Option<ResolvedElfMapping> {
-        let reference = self.reference_contribution(mapping_start_file_offset, mapping_span)?;
-        let image_base = resolve_image_base_from_reference(
-            self.base_svma(),
-            reference.file_range(),
+        self.resolve_mapping_impl(
             mapping_start_file_offset,
             mapping_start_avma,
-        );
-
-        Some(ResolvedElfMapping {
-            image_base,
-            is_executable: reference.is_executable(),
-        })
+            mapping_span,
+            None,
+        )
     }
 
     #[must_use]
@@ -133,6 +127,7 @@ impl<'a> ElfImageLayout<'a> {
         &self,
         mapping_start_file_offset: u64,
         mapping_span: u64,
+        page_size: Option<u64>,
     ) -> Option<ReferenceContribution<'a>> {
         let segment = match page_size {
             Some(page_size) => find_load_contribution_for_file_range_pagesz(
