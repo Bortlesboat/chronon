@@ -22,7 +22,7 @@ use goblin::elf64::dynamic::Dyn as ElfDyn;
 use libc::Elf32_Phdr;
 #[cfg(target_pointer_width = "64")]
 use libc::Elf64_Phdr;
-use libc::{AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, NT_AUXV};
+use libc::{AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, NT_AUXV};
 #[cfg(target_arch = "x86_64")]
 use libc::{RBP, RIP, RSP};
 use memmap2::Mmap;
@@ -38,11 +38,14 @@ use crate::types::registers::X86_64Regs;
 
 use super::ProcessMemory;
 
-/// `NT_FILE` header size: count (u64) + `page_size` (u64) = 16 bytes
+/// `NT_FILE` header size: count (u64) + file-offset unit (u64) = 16 bytes.
 const NT_FILE_HEADER_SIZE: usize = 16;
 
 /// `NT_FILE` entry size: start (u64) + end (u64) + `page_offset` (u64) = 24 bytes
 const NT_FILE_ENTRY_SIZE: usize = 24;
+
+const DEFAULT_CORE_PAGE_SIZE: u64 = 0x1000;
+const MAX_CORE_PAGE_SIZE: u64 = 0x10000;
 
 /// `elf_siginfo` - signal info embedded in prstatus
 #[repr(C)]
@@ -162,6 +165,8 @@ pub struct SharedLibrary {
     pub avma_end: u64,
     /// File offset corresponding to avma_start. 0 for rendezvous entries.
     pub file_off_start: u64,
+    /// Target memory page size for mapping correlation. 0 for rendezvous entries.
+    pub page_size: u64,
     /// True when this entry comes from the rendezvous (link_map) chain.
     /// Rendezvous entries use avma_start as a load bias and need base_addr
     /// style ELF lookups, while NT_FILE entries use direct file offsets.
@@ -517,6 +522,22 @@ impl CoreFileProcess {
     }
 
     fn parse_nt_file_content(&mut self, data: &[u8]) -> Result<()> {
+        let nt_file_offset_unit = nt_file_offset_unit(data)?;
+        let target_page_size = self.nt_file_mapping_page_size(nt_file_offset_unit);
+        self.shared_libs
+            .extend(Self::parse_shared_libraries_from_nt_file(
+                data,
+                nt_file_offset_unit,
+                target_page_size,
+            )?);
+        Ok(())
+    }
+
+    fn parse_shared_libraries_from_nt_file(
+        data: &[u8],
+        nt_file_offset_unit: u64,
+        target_page_size: u64,
+    ) -> Result<Vec<SharedLibrary>> {
         const MAX_NT_FILE_ENTRIES: usize = 65536;
 
         if data.len() < NT_FILE_HEADER_SIZE {
@@ -525,7 +546,6 @@ impl CoreFileProcess {
 
         // 64-bit only target: NT_FILE count fits in usize
         let count = u64::from_ne_bytes(data[0..8].try_into().unwrap()) as usize;
-        let page_size = u64::from_ne_bytes(data[8..16].try_into().unwrap());
 
         if count > MAX_NT_FILE_ENTRIES {
             return Err(Error::InvalidData(format!(
@@ -552,6 +572,7 @@ impl CoreFileProcess {
         // Each NT_FILE entry represents a single memory mapping with its own
         // file offset. Multiple mappings of the same file are kept separate
         // so that per-mapping bases can be computed correctly.
+        let mut shared_libs = Vec::with_capacity(count);
         let mut str_offset = entries_end;
 
         for (start, end, page_offset) in entries {
@@ -563,11 +584,21 @@ impl CoreFileProcess {
             let path_str = std::str::from_utf8(&data[str_offset..str_end]).unwrap_or("");
 
             if !path_str.is_empty() {
-                self.shared_libs.push(SharedLibrary {
+                let file_off_start =
+                    page_offset
+                        .checked_mul(nt_file_offset_unit)
+                        .ok_or_else(|| {
+                            Error::InvalidData(format!(
+                                "NT_FILE page offset 0x{page_offset:x} overflows file offset unit 0x{nt_file_offset_unit:x}"
+                            ))
+                        })?;
+
+                shared_libs.push(SharedLibrary {
                     path: PathBuf::from(path_str),
                     avma_start: start,
                     avma_end: end,
-                    file_off_start: page_offset * page_size,
+                    file_off_start,
+                    page_size: target_page_size,
                     is_rendezvous: false,
                 });
             }
@@ -578,7 +609,42 @@ impl CoreFileProcess {
             }
         }
 
-        Ok(())
+        Ok(shared_libs)
+    }
+
+    fn nt_file_mapping_page_size(&self, nt_file_offset_unit: u64) -> u64 {
+        nt_file_target_page_size(nt_file_offset_unit, self.find_auxv_entry(AT_PAGESZ))
+    }
+
+    fn find_auxv_entry(&self, target_type: u64) -> Option<u64> {
+        let desc_data = self.find_note_descriptor(NT_AUXV as u32)?;
+        Self::find_auxv_entry_in_descriptor(&desc_data, target_type)
+    }
+
+    fn find_auxv_entry_in_descriptor(desc_data: &[u8], target_type: u64) -> Option<u64> {
+        let mut found = None;
+        let mut auxv_offset = 0;
+        while auxv_offset + 16 <= desc_data.len() {
+            let a_type =
+                u64::from_ne_bytes(desc_data[auxv_offset..auxv_offset + 8].try_into().unwrap());
+            let a_val = u64::from_ne_bytes(
+                desc_data[auxv_offset + 8..auxv_offset + 16]
+                    .try_into()
+                    .unwrap(),
+            );
+
+            if a_type == AT_NULL {
+                break;
+            }
+
+            if a_type == target_type {
+                found = Some(a_val);
+            }
+
+            auxv_offset += 16;
+        }
+
+        found
     }
 
     fn find_phdr_info_from_auxv(&self) -> Result<ProgramHeaderInfo> {
@@ -586,36 +652,9 @@ impl CoreFileProcess {
             .find_note_descriptor(NT_AUXV as u32)
             .ok_or_else(|| Error::InvalidData("NT_AUXV note not found".into()))?;
 
-        let mut at_phdr: Option<u64> = None;
-        let mut at_phnum: Option<u64> = None;
-        let mut at_phent: Option<u64> = None;
-
-        let mut auxv_offset = 0;
-        while auxv_offset + 16 <= desc_data.len() {
-            let a_type = u64::from_ne_bytes(
-                desc_data[auxv_offset..auxv_offset + 8]
-                    .try_into()
-                    .unwrap_or([0; 8]),
-            );
-            let a_val = u64::from_ne_bytes(
-                desc_data[auxv_offset + 8..auxv_offset + 16]
-                    .try_into()
-                    .unwrap_or([0; 8]),
-            );
-
-            if a_type == AT_NULL {
-                break;
-            }
-
-            match a_type {
-                AT_PHDR => at_phdr = Some(a_val),
-                AT_PHNUM => at_phnum = Some(a_val),
-                AT_PHENT => at_phent = Some(a_val),
-                _ => {}
-            }
-
-            auxv_offset += 16;
-        }
+        let at_phdr = Self::find_auxv_entry_in_descriptor(&desc_data, AT_PHDR);
+        let at_phnum = Self::find_auxv_entry_in_descriptor(&desc_data, AT_PHNUM);
+        let at_phent = Self::find_auxv_entry_in_descriptor(&desc_data, AT_PHENT);
 
         match (at_phdr, at_phnum, at_phent) {
             (Some(phdr), Some(phnum), Some(phent)) => Ok(ProgramHeaderInfo { phdr, phnum, phent }),
@@ -699,6 +738,7 @@ impl CoreFileProcess {
                     avma_start: link_map.addr,
                     avma_end,
                     file_off_start: 0,
+                    page_size: 0,
                     is_rendezvous: true,
                 });
             }
@@ -1112,5 +1152,113 @@ impl ProcessMemory for CoreFileProcess {
 
     fn pid(&self) -> i32 {
         0 // Core files don't have a live PID
+    }
+}
+
+fn nt_file_target_page_size(nt_file_offset_unit: u64, auxv_page_size: Option<u64>) -> u64 {
+    auxv_page_size
+        .filter(|page_size| is_plausible_page_size(*page_size))
+        .or_else(|| is_plausible_page_size(nt_file_offset_unit).then_some(nt_file_offset_unit))
+        .unwrap_or(DEFAULT_CORE_PAGE_SIZE)
+}
+
+fn is_plausible_page_size(page_size: u64) -> bool {
+    (DEFAULT_CORE_PAGE_SIZE..=MAX_CORE_PAGE_SIZE).contains(&page_size)
+        && page_size.is_power_of_two()
+}
+
+fn nt_file_offset_unit(data: &[u8]) -> Result<u64> {
+    if data.len() < NT_FILE_HEADER_SIZE {
+        return Err(Error::InvalidData("NT_FILE too small".into()));
+    }
+
+    let unit = u64::from_ne_bytes(data[8..16].try_into().unwrap());
+    if unit == 0 {
+        return Err(Error::InvalidData(
+            "NT_FILE file offset unit is zero".into(),
+        ));
+    }
+    Ok(unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_u64(data: &mut Vec<u8>, value: u64) {
+        data.extend_from_slice(&value.to_ne_bytes());
+    }
+
+    fn single_nt_file_entry(offset_unit: u64, page_offset: u64, path: &str) -> Vec<u8> {
+        let mut data = Vec::new();
+        push_u64(&mut data, 1);
+        push_u64(&mut data, offset_unit);
+        push_u64(&mut data, 0x402000);
+        push_u64(&mut data, 0x409000);
+        push_u64(&mut data, page_offset);
+        data.extend_from_slice(path.as_bytes());
+        data.push(0);
+        data
+    }
+
+    #[test]
+    fn nt_file_page_size_prefers_auxv_when_offset_unit_is_one() {
+        assert_eq!(nt_file_target_page_size(1, Some(0x1000)), 0x1000);
+    }
+
+    #[test]
+    fn nt_file_page_size_preserves_large_target_pages_from_auxv() {
+        assert_eq!(nt_file_target_page_size(1, Some(0x10000)), 0x10000);
+    }
+
+    #[test]
+    fn nt_file_page_size_uses_offset_unit_when_auxv_is_missing() {
+        assert_eq!(nt_file_target_page_size(0x1000, None), 0x1000);
+    }
+
+    #[test]
+    fn nt_file_page_size_falls_back_for_non_page_units() {
+        assert_eq!(nt_file_target_page_size(1, None), DEFAULT_CORE_PAGE_SIZE);
+        assert_eq!(nt_file_target_page_size(1, Some(1)), DEFAULT_CORE_PAGE_SIZE);
+        assert_eq!(
+            nt_file_target_page_size(0x200, None),
+            DEFAULT_CORE_PAGE_SIZE
+        );
+        assert_eq!(
+            nt_file_target_page_size(0x20000, None),
+            DEFAULT_CORE_PAGE_SIZE
+        );
+    }
+
+    #[test]
+    fn nt_file_parse_keeps_offset_unit_separate_from_mapping_page_size() {
+        let data = single_nt_file_entry(1, 0x2000, "/tmp/example_program");
+
+        let libs = CoreFileProcess::parse_shared_libraries_from_nt_file(&data, 1, 0x10000).unwrap();
+
+        assert_eq!(libs.len(), 1);
+        assert_eq!(libs[0].file_off_start, 0x2000);
+        assert_eq!(libs[0].page_size, 0x10000);
+        assert_eq!(libs[0].avma_start, 0x402000);
+        assert_eq!(libs[0].avma_end, 0x409000);
+    }
+
+    #[test]
+    fn nt_file_parse_rejects_zero_offset_unit() {
+        let data = single_nt_file_entry(0, 1, "/tmp/lib.so");
+
+        let err = nt_file_offset_unit(&data).expect_err("zero offset unit must be rejected");
+
+        assert!(matches!(err, Error::InvalidData(msg) if msg.contains("offset unit is zero")));
+    }
+
+    #[test]
+    fn nt_file_parse_rejects_file_offset_overflow() {
+        let data = single_nt_file_entry(2, u64::MAX, "/tmp/lib.so");
+
+        let err = CoreFileProcess::parse_shared_libraries_from_nt_file(&data, 2, 0x1000)
+            .expect_err("file offset overflow must be rejected");
+
+        assert!(matches!(err, Error::InvalidData(msg) if msg.contains("overflows")));
     }
 }

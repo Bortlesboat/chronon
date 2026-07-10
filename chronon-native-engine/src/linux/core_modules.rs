@@ -105,40 +105,22 @@ impl CoreModuleLoader {
         let name = path_to_name(path);
         let is_python = is_python_module(&name);
         let layout = elf_loader::ElfImageLayout::new(&section_info);
-        let resolved = layout.resolve_mapping(
+        let resolved = layout.resolve_mapping_with_page_size(
             lib.file_off_start,
             lib.avma_start,
             lib.avma_end.saturating_sub(lib.avma_start),
+            lib.page_size,
         );
-        // When resolve_mapping fails (common in core files with partial or
-        // unaligned mappings), fall back to a bias-based computation so the
-        // mapping is still available for unwinding/symbolization.
         let (image_base, is_executable) = if let Some(resolved) = resolved {
             (Some(resolved.image_base), resolved.is_executable)
-        } else if let Some(seg) = chronon_process::elf::find_load_segment_for_file_offset(
-            &section_info.load_segments,
-            lib.file_off_start,
-        ) {
-            let bias = chronon_process::elf::compute_vma_bias(
-                seg.p_offset,
-                seg.p_vaddr,
-                lib.file_off_start,
-                lib.avma_start,
-            );
-            let base_svma = seg.p_vaddr.wrapping_sub(seg.p_offset);
-            (
-                Some(ModuleImageBase::new(
-                    base_svma.wrapping_add(bias),
-                    base_svma,
-                )),
-                true, // NT_FILE doesn't provide perms; assume executable
-            )
-        } else {
+        } else if section_info.load_segments.is_empty() {
             let base_avma = lib.avma_start.wrapping_sub(lib.file_off_start);
             (
                 Some(ModuleImageBase::new(base_avma, section_info.base_svma)),
                 true,
             )
+        } else {
+            (None, true)
         };
 
         modules.push(ModuleInfo {
@@ -237,7 +219,38 @@ impl ModuleSource for CoreModuleLoader {
 mod tests {
     use super::*;
     use crate::linux::test_fixtures::{fake_exec_section_info, fake_underflow_section_info};
+    use chronon_process::elf::LoadSegment;
     use std::path::PathBuf;
+
+    fn shared_page_section_info() -> Arc<ElfSectionInfo> {
+        Arc::new(ElfSectionInfo {
+            base_svma: 0,
+            text_svma: None,
+            text_file_range: None,
+            eh_frame_svma: None,
+            eh_frame: None,
+            eh_frame_hdr_svma: None,
+            eh_frame_hdr: None,
+            got_svma: None,
+            load_segments: vec![
+                LoadSegment {
+                    p_offset: 0x0,
+                    p_filesz: 0x13c04,
+                    p_memsz: 0x13c04,
+                    p_vaddr: 0x0,
+                    p_flags: 0x4,
+                },
+                LoadSegment {
+                    p_offset: 0x13c10,
+                    p_filesz: 0x400b0,
+                    p_memsz: 0x400b0,
+                    p_vaddr: 0x14c10,
+                    p_flags: 0x5,
+                },
+            ]
+            .into_boxed_slice(),
+        })
+    }
 
     #[test]
     fn test_core_module_loader_empty() {
@@ -254,6 +267,30 @@ mod tests {
 
         assert!(!resolved.is_executable);
         assert_eq!(resolved.image_base.avma, 0x7f90_3cec_7000);
+    }
+
+    #[test]
+    fn test_load_mapping_module_does_not_guess_shared_page_overlap() {
+        let path = PathBuf::from("/tmp/libshared-page.so");
+        let section_info = shared_page_section_info();
+        let mut loader = CoreModuleLoader {
+            modules: Box::default(),
+            elf_cache: HashMap::from([(path.clone(), Arc::clone(&section_info))]),
+        };
+        let lib = SharedLibrary {
+            path,
+            avma_start: 0x5555_5556_8000,
+            avma_end: 0x5555_5556_9000,
+            file_off_start: 0x13000,
+            page_size: 0x1000,
+            is_rendezvous: false,
+        };
+        let mut modules = Vec::new();
+
+        loader.load_mapping_module(&lib, &mut modules).unwrap();
+
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].image_base, None);
     }
 
     #[test]

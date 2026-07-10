@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::{FramehopSectionData, ModuleImageBase};
 use chronon_process::elf::{
     collect_load_segments, file_ranges_correlate, find_load_contribution_for_file_range,
-    LoadSegment,
+    find_load_contribution_for_file_range_pagesz, LoadSegment,
 };
 use goblin::container::{Container, Ctx, Endian};
 use goblin::elf::program_header::{ProgramHeader, PT_LOAD};
@@ -91,22 +91,69 @@ impl<'a> ElfImageLayout<'a> {
         })
     }
 
+    #[must_use]
+    pub(crate) fn resolve_mapping_with_page_size(
+        &self,
+        mapping_start_file_offset: u64,
+        mapping_start_avma: u64,
+        mapping_span: u64,
+        page_size: u64,
+    ) -> Option<ResolvedElfMapping> {
+        self.resolve_mapping_impl(
+            mapping_start_file_offset,
+            mapping_start_avma,
+            mapping_span,
+            Some(page_size),
+        )
+    }
+
+    fn resolve_mapping_impl(
+        &self,
+        mapping_start_file_offset: u64,
+        mapping_start_avma: u64,
+        mapping_span: u64,
+        page_size: Option<u64>,
+    ) -> Option<ResolvedElfMapping> {
+        let reference =
+            self.reference_contribution(mapping_start_file_offset, mapping_span, page_size)?;
+        let image_base = resolve_image_base_from_reference(
+            self.base_svma(),
+            reference.file_range(),
+            mapping_start_file_offset,
+            mapping_start_avma,
+        );
+
+        Some(ResolvedElfMapping {
+            image_base,
+            is_executable: reference.is_executable(),
+        })
+    }
+
     fn reference_contribution(
         &self,
         mapping_start_file_offset: u64,
         mapping_span: u64,
     ) -> Option<ReferenceContribution<'a>> {
-        find_load_contribution_for_file_range(
-            &self.info.load_segments,
-            mapping_start_file_offset,
-            mapping_span,
-        )
-        .map(ReferenceContribution::Segment)
-        .or_else(|| {
+        let segment = match page_size {
+            Some(page_size) => find_load_contribution_for_file_range_pagesz(
+                &self.info.load_segments,
+                mapping_start_file_offset,
+                mapping_span,
+                page_size,
+            ),
+            None => find_load_contribution_for_file_range(
+                &self.info.load_segments,
+                mapping_start_file_offset,
+                mapping_span,
+            ),
+        };
+
+        segment.map(ReferenceContribution::Segment).or_else(|| {
             self.info
                 .load_segments
                 .is_empty()
-                .then(|| self.text_reference(mapping_start_file_offset, mapping_span))?
+                .then(|| self.text_reference(mapping_start_file_offset, mapping_span))
+                .flatten()
         })
     }
 

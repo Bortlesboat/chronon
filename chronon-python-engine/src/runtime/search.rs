@@ -255,7 +255,7 @@ fn resolve_core_python_load_bias(
     python_lib: &chronon_process::process::corefile::SharedLibrary,
 ) -> Result<u64> {
     use chronon_process::elf::collect_load_segments;
-    use chronon_process::elf::compute_vma_bias_for_mapping_strict;
+    use chronon_process::elf::compute_vma_bias_for_mapping_strict_pagesz;
 
     if python_lib.is_rendezvous {
         return Ok(python_lib.avma_start);
@@ -263,11 +263,12 @@ fn resolve_core_python_load_bias(
 
     let segments = collect_load_segments(elf);
     let mapping_size = python_lib.avma_end.saturating_sub(python_lib.avma_start);
-    compute_vma_bias_for_mapping_strict(
+    compute_vma_bias_for_mapping_strict_pagesz(
         &segments,
         python_lib.file_off_start,
         python_lib.avma_start,
         mapping_size,
+        python_lib.page_size,
     )
     .ok_or_else(|| {
         Error::InvalidData(format!(

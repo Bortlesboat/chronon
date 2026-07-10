@@ -23,6 +23,164 @@ pub struct LoadSegment {
     pub p_flags: u32,
 }
 
+impl LoadSegment {
+    fn file_range(&self) -> FileRange {
+        FileRange::new(self.p_offset, self.p_filesz)
+    }
+
+    fn memory_file_range(&self) -> FileRange {
+        FileRange::new(self.p_offset, self.p_memsz)
+    }
+
+    fn page_rounded_memory_file_range(&self, page_size: PageSize) -> FileRange {
+        self.memory_file_range().page_rounded(page_size)
+    }
+
+    fn correlates_with_mapping(
+        &self,
+        mapping: FileRange,
+        prev_seg: Option<&LoadSegment>,
+        next_seg: Option<&LoadSegment>,
+        page_size: PageSize,
+    ) -> bool {
+        if self.file_range().correlates_with(mapping) {
+            return true;
+        }
+
+        if !mapping.is_page_aligned(page_size) {
+            return false;
+        }
+
+        self.contains_unshared_page_rounded_head(mapping, prev_seg, page_size)
+            || self.contains_unshared_page_rounded_tail(mapping, next_seg, page_size)
+    }
+
+    fn contains_unshared_page_rounded_head(
+        &self,
+        mapping: FileRange,
+        prev_seg: Option<&LoadSegment>,
+        page_size: PageSize,
+    ) -> bool {
+        let segment = self.file_range();
+
+        if !(segment.page_floor_start(page_size) <= mapping.start && mapping.start < segment.start)
+        {
+            return false;
+        }
+        if !(segment.start < mapping.end() && mapping.end() <= segment.end()) {
+            return false;
+        }
+
+        match prev_seg {
+            Some(prev) => prev.file_range().end() <= mapping.start,
+            None => true,
+        }
+    }
+
+    fn contains_unshared_page_rounded_tail(
+        &self,
+        mapping: FileRange,
+        next_seg: Option<&LoadSegment>,
+        page_size: PageSize,
+    ) -> bool {
+        let segment = self.file_range();
+
+        if !segment.contains_value(mapping.start) {
+            return false;
+        }
+        if !(segment.end() < mapping.end() && mapping.end() <= segment.page_ceil_end(page_size)) {
+            return false;
+        }
+
+        match next_seg {
+            Some(next) => mapping.end() <= next.p_offset,
+            None => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileRange {
+    start: u64,
+    size: u64,
+}
+
+impl FileRange {
+    fn new(start: u64, size: u64) -> Self {
+        Self { start, size }
+    }
+
+    fn from_start_end(start: u64, end: u64) -> Self {
+        Self {
+            start,
+            size: end.saturating_sub(start),
+        }
+    }
+
+    fn end(self) -> u64 {
+        self.start.saturating_add(self.size)
+    }
+
+    fn contains(self, other: FileRange) -> bool {
+        self.start <= other.start && other.end() <= self.end()
+    }
+
+    fn contains_value(self, value: u64) -> bool {
+        self.start <= value && value < self.end()
+    }
+
+    fn correlates_with(self, other: FileRange) -> bool {
+        self.contains(other) || other.contains(self)
+    }
+
+    fn is_page_aligned(self, page_size: PageSize) -> bool {
+        self.start.is_multiple_of(page_size.value())
+            && self.size >= page_size.value()
+            && self.size.is_multiple_of(page_size.value())
+    }
+
+    fn page_rounded(self, page_size: PageSize) -> Self {
+        Self::from_start_end(
+            page_size.align_down(self.start),
+            page_size.align_up(self.end()),
+        )
+    }
+
+    fn page_floor_start(self, page_size: PageSize) -> u64 {
+        page_size.align_down(self.start)
+    }
+
+    fn page_ceil_end(self, page_size: PageSize) -> u64 {
+        page_size.align_up(self.end())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageSize(u64);
+
+impl PageSize {
+    fn new(value: u64) -> Option<Self> {
+        (value != 0).then_some(Self(value))
+    }
+
+    fn value(self) -> u64 {
+        self.0
+    }
+
+    fn align_down(self, value: u64) -> u64 {
+        value - (value % self.0)
+    }
+
+    fn align_up(self, value: u64) -> u64 {
+        let remainder = value % self.0;
+        if remainder == 0 {
+            value
+        } else {
+            value.saturating_add(self.0 - remainder)
+        }
+    }
+}
+
 /// Collect PT_LOAD segments from an ELF, sorted by file offset.
 pub fn collect_load_segments(elf: &Elf) -> Vec<LoadSegment> {
     let mut segments: Vec<LoadSegment> = elf
@@ -73,16 +231,39 @@ pub fn find_load_segment_for_file_offset(
 /// This deliberately does not use simple overlap. A mapping can be larger than
 /// the file-backed part of the segment due to alignment or BSS, and some real
 /// systems expose partial mappings of a segment. We therefore accept either:
-/// - the segment fully containing the mapping's file range, or
+/// - the segment fully containing the mapping's file range, allowing the
+///   mapping to end at the page-rounded segment file end, or
 /// - the mapping's file range fully containing the segment's file range.
 pub fn find_load_contribution_for_file_range(
     segments: &[LoadSegment],
     file_off: u64,
     mapping_span: u64,
 ) -> Option<&LoadSegment> {
-    segments
-        .iter()
-        .find(|seg| file_ranges_correlate(seg.p_offset, seg.p_filesz, file_off, mapping_span))
+    find_load_contribution_for_file_range_pagesz(
+        segments,
+        file_off,
+        mapping_span,
+        system_page_size(),
+    )
+}
+
+/// Variant of [`find_load_contribution_for_file_range`] with an explicit page
+/// size for off-host inputs such as core files.
+pub fn find_load_contribution_for_file_range_pagesz(
+    segments: &[LoadSegment],
+    file_off: u64,
+    mapping_span: u64,
+    page_size: u64,
+) -> Option<&LoadSegment> {
+    let page_size = PageSize::new(page_size)?;
+    let mapping = FileRange::new(file_off, mapping_span);
+
+    segments.iter().enumerate().find_map(|(idx, seg)| {
+        let prev_seg = idx.checked_sub(1).and_then(|prev| segments.get(prev));
+        let next_seg = segments.get(idx + 1);
+        seg.correlates_with_mapping(mapping, prev_seg, next_seg, page_size)
+            .then_some(seg)
+    })
 }
 
 /// Compute the SVMA-to-AVMA bias for a mapping using the matching PT_LOAD
@@ -96,8 +277,30 @@ pub fn compute_vma_bias_for_mapping_strict(
     mapping_start_avma: u64,
     mapping_span: u64,
 ) -> Option<u64> {
-    let seg =
-        find_load_contribution_for_file_range(segments, mapping_start_file_offset, mapping_span)?;
+    compute_vma_bias_for_mapping_strict_pagesz(
+        segments,
+        mapping_start_file_offset,
+        mapping_start_avma,
+        mapping_span,
+        system_page_size(),
+    )
+}
+
+/// Variant of [`compute_vma_bias_for_mapping_strict`] with an explicit page
+/// size for off-host inputs such as core files.
+pub fn compute_vma_bias_for_mapping_strict_pagesz(
+    segments: &[LoadSegment],
+    mapping_start_file_offset: u64,
+    mapping_start_avma: u64,
+    mapping_span: u64,
+    page_size: u64,
+) -> Option<u64> {
+    let seg = find_load_contribution_for_file_range_pagesz(
+        segments,
+        mapping_start_file_offset,
+        mapping_span,
+        page_size,
+    )?;
     Some(compute_vma_bias_for_load_segment(
         seg,
         mapping_start_file_offset,
@@ -122,9 +325,7 @@ fn system_page_size() -> u64 {
 /// Check whether two file ranges mutually contain each other (either A
 /// contains B or B contains A).
 pub fn file_ranges_correlate(a_start: u64, a_size: u64, b_start: u64, b_size: u64) -> bool {
-    let a_end = a_start.saturating_add(a_size);
-    let b_end = b_start.saturating_add(b_size);
-    (a_start <= b_start && b_end <= a_end) || (b_start <= a_start && a_end <= b_end)
+    FileRange::new(a_start, a_size).correlates_with(FileRange::new(b_start, b_size))
 }
 
 /// Compute the SVMA-to-AVMA bias from a known reference point.
@@ -165,15 +366,14 @@ fn find_load_segment_for_file_offset_pagesz(
     file_off: u64,
     page_size: u64,
 ) -> Option<&LoadSegment> {
-    let page_mask = !(page_size - 1);
+    let page_size = PageSize::new(page_size)?;
 
     // Segments are sorted by p_offset ascending. Walk backwards so that
     // when two segments share a page boundary, the later segment (more
     // specific match) wins.
     segments.iter().rev().find(|seg| {
-        let seg_page_start = seg.p_offset & page_mask;
-        let seg_page_end = (seg.p_offset + seg.p_memsz + page_size - 1) & page_mask;
-        file_off >= seg_page_start && file_off < seg_page_end
+        seg.page_rounded_memory_file_range(page_size)
+            .contains_value(file_off)
     })
 }
 
@@ -359,6 +559,69 @@ mod tests {
 
         let matched = find_load_contribution_for_file_range(&segs, 0x13000, 0x41000).unwrap();
         assert_eq!(matched.p_offset, 0x13c10);
+    }
+
+    #[test]
+    fn test_find_load_contribution_accepts_page_rounded_segment_tail() {
+        let segs = vec![LoadSegment {
+            p_offset: 0,
+            p_filesz: 0x8123,
+            p_memsz: 0x8123,
+            p_vaddr: 0x400000,
+            p_flags: 0x5,
+        }];
+
+        let matched = find_load_contribution_for_file_range(&segs, 0x2000, 0x7000).unwrap();
+        assert_eq!(matched.p_offset, 0);
+
+        let bias = compute_vma_bias_for_mapping_strict(&segs, 0x2000, 0x402000, 0x7000);
+        assert_eq!(bias, Some(0));
+    }
+
+    #[test]
+    fn test_find_load_contribution_uses_explicit_page_size_for_segment_tail() {
+        let segs = vec![LoadSegment {
+            p_offset: 0,
+            p_filesz: 0x18001,
+            p_memsz: 0x18001,
+            p_vaddr: 0,
+            p_flags: 0x5,
+        }];
+
+        let target_64k =
+            find_load_contribution_for_file_range_pagesz(&segs, 0x10000, 0x10000, 0x10000);
+        assert_eq!(target_64k.map(|seg| seg.p_offset), Some(0));
+
+        let host_4k = find_load_contribution_for_file_range_pagesz(&segs, 0x10000, 0x10000, 0x1000);
+        assert_eq!(host_4k, None);
+    }
+
+    #[test]
+    fn test_find_load_contribution_accepts_unshared_page_rounded_segment_head() {
+        let segs = vec![LoadSegment {
+            p_offset: 0x13c10,
+            p_filesz: 0x3000,
+            p_memsz: 0x3000,
+            p_vaddr: 0x23c10,
+            p_flags: 0x5,
+        }];
+
+        let matched = find_load_contribution_for_file_range(&segs, 0x13000, 0x1000).unwrap();
+        assert_eq!(matched.p_offset, 0x13c10);
+
+        let bias = compute_vma_bias_for_mapping_strict(&segs, 0x13000, 0x5555_5556_8000, 0x1000);
+        assert_eq!(bias, Some(0x5555_5554_5000));
+    }
+
+    #[test]
+    fn test_find_load_contribution_rejects_shared_page_tail_guess() {
+        let segs = rust_pie_segments();
+
+        let matched = find_load_contribution_for_file_range(&segs, 0x13000, 0x1000);
+        assert_eq!(matched, None);
+
+        let strict = compute_vma_bias_for_mapping_strict(&segs, 0x13000, 0x5555_5556_8000, 0x1000);
+        assert_eq!(strict, None);
     }
 
     #[test]
