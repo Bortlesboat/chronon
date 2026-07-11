@@ -1,3 +1,5 @@
+use crate::preview::{Bounded, ScalarPreview};
+
 use super::model::NodeSummary;
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 
@@ -6,7 +8,7 @@ use chronon_process::{ProcessMemory, RemoteAddress, Result};
 /// value address (object attributes).
 #[derive(Debug, Clone)]
 pub struct CursorItem {
-    pub label: Option<String>,
+    pub label: Option<Bounded<String>>,
     pub first: RemoteAddress,
     pub second: Option<RemoteAddress>,
 }
@@ -31,7 +33,7 @@ impl CursorItem {
     }
 
     #[must_use]
-    pub fn labeled(label: String, value: RemoteAddress) -> Self {
+    pub fn labeled(label: Bounded<String>, value: RemoteAddress) -> Self {
         Self {
             label: Some(label),
             first: value,
@@ -47,11 +49,8 @@ pub trait ChildCursor<P: ProcessMemory> {
     fn next(&mut self, handle: &P) -> Result<Option<CursorItem>>;
 
     /// True when the cursor stopped without enumerating everything it knows may
-    /// exist.
-    ///
-    /// This lets adapters report incomplete enumeration caused by filtering or
-    /// scan limits, so the formatter can show an ellipsis just like it does for
-    /// planner quota limits.
+    /// exist (e.g. filtering or scan limits), so the formatter shows an ellipsis
+    /// just as it does for planner quota limits.
     fn is_incomplete(&self) -> bool {
         false
     }
@@ -73,13 +72,14 @@ pub trait GraphAdapter<P: ProcessMemory> {
         summary: &NodeSummary,
     ) -> Result<Option<Box<dyn ChildCursor<P>>>>;
 
-    /// Render a scalar object (int, float, str, ...) into at most `max_chars`
-    /// characters of human-readable text.
-    fn render_scalar(
+    /// Build a scalar object (int, float, str, ...) into a [`ScalarPreview`] of
+    /// raw data. Any memory bound (e.g. how many codepoints of a string to read)
+    /// is the adapter's own concern via its limits — the display width is the
+    /// CLI's, not the engine's.
+    fn build_scalar(
         &self,
         handle: &P,
         addr: RemoteAddress,
         summary: &NodeSummary,
-        max_chars: usize,
-    ) -> Result<String>;
+    ) -> Result<ScalarPreview>;
 }

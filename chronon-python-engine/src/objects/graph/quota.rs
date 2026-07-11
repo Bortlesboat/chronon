@@ -8,7 +8,6 @@ pub struct TraversalQuota {
     pub max_nodes: usize,
     pub max_edges: usize,
     pub max_depth: usize,
-    pub max_chars: usize,
     pub max_children_per_container: usize,
     pub max_children_per_object: usize,
 }
@@ -19,7 +18,6 @@ impl TraversalQuota {
         max_container_items: usize,
         max_object_items: usize,
         max_render_depth: usize,
-        max_value_chars: usize,
     ) -> Self {
         let breadth = max_container_items.max(1);
         let object_breadth = max_object_items.max(1);
@@ -34,7 +32,6 @@ impl TraversalQuota {
             max_nodes: structural.clamp(128, 16_384),
             max_edges: structural.saturating_mul(2).clamp(256, 32_768),
             max_depth: max_render_depth,
-            max_chars: max_value_chars,
             // Hard stop per container to avoid huge breadth fan-out.
             max_children_per_container: breadth,
             max_children_per_object: object_breadth,

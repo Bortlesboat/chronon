@@ -58,6 +58,27 @@ def _find_expected_rust_hybrid_frames(
     return None
 
 
+def _hybrid_leaf_settled_in_loop(
+    sample: list[ThreadSnapshot],
+    expected: list[tuple[str, bool]],
+    leaf_line_range: tuple[int, int],
+) -> bool:
+    """Return True once the hybrid stack is present and its leaf is in the loop.
+
+    ``rust_leaf`` emits the readiness signal before entering its infinite loop,
+    so a sample taken in the brief window after the signal is delivered but
+    before the loop is reached would resolve the leaf to the ``send_ready_signal``
+    call site rather than the loop body. Requiring the leaf line to fall inside
+    the loop range makes ``retry_sample`` wait for that steady state.
+    """
+    matched = _find_expected_rust_hybrid_frames(sample, expected)
+    if matched is None:
+        return False
+    _, frames = matched
+    min_line, max_line = leaf_line_range
+    return min_line <= frames[0].line <= max_line
+
+
 def _find_mixed_threads_main_thread(
     sample: list[ThreadSnapshot],
     script_path: Path,
@@ -456,11 +477,10 @@ class TestNativeStack:
                 profiler = Profiler(proc.pid, native=True)
                 sample = _retry_native_sample_or_skip(
                     profiler,
-                    lambda s: (
-                        _find_expected_rust_hybrid_frames(
-                            s, EXPECTED_SINGLE_THREAD_HYBRID_STACK
-                        )
-                        is not None
+                    lambda s: _hybrid_leaf_settled_in_loop(
+                        s,
+                        EXPECTED_SINGLE_THREAD_HYBRID_STACK,
+                        fixture.rust_leaf_line_range,
                     ),
                 )
 
@@ -549,10 +569,11 @@ class TestNativeStack:
                 sample = _retry_native_sample_or_skip(
                     profiler,
                     lambda s: (
-                        _find_expected_rust_hybrid_frames(
-                            s, EXPECTED_MIXED_THREAD_HYBRID_STACK
+                        _hybrid_leaf_settled_in_loop(
+                            s,
+                            EXPECTED_MIXED_THREAD_HYBRID_STACK,
+                            fixture.rust_leaf_line_range,
                         )
-                        is not None
                         and _find_mixed_threads_main_thread(
                             s, fixture.script, module_line
                         )

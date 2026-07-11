@@ -15,34 +15,10 @@
 //! traversal scans the full table region and filters entry state per slot.
 
 use crate::buffer::{get_member_isize, get_member_usize};
-use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
+use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::{set_entry_layout, set_object_layout, SetObjectLayout};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
-
-pub(super) fn container_style(type_name: &str) -> ContainerStyle {
-    if type_name == "frozenset" {
-        ContainerStyle {
-            open: "{",
-            close: "}",
-            empty: "frozenset()".into(),
-            prefix: "frozenset(".into(),
-            suffix: ")",
-            kv_separator: "",
-            trailing_comma_singleton: false,
-        }
-    } else {
-        ContainerStyle {
-            open: "{",
-            close: "}",
-            empty: "set()".into(),
-            prefix: "".into(),
-            suffix: "",
-            kv_separator: "",
-            trailing_comma_singleton: false,
-        }
-    }
-}
 
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 const ISIZE_BYTES: usize = std::mem::size_of::<isize>();

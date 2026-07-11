@@ -10,13 +10,13 @@ use crate::objects::graph::ChildCursor;
 use crate::objects::locals::layout::{
     member_def_is_absolute_object_slot, member_def_layout, member_descriptor_layout,
 };
-use crate::objects::reading::read_py_str;
+use crate::objects::reading::read_py_str_raw;
 use crate::offsets::{PyDebugOffsets, PY_TPFLAGS_HEAPTYPE};
 use chronon_process::{ProcessMemory, RemoteAddress};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
-const MAX_ATTR_NAME_CHARS: isize = 128;
+const MAX_ATTR_NAME_CHARS: usize = 128;
 const MAX_CLASS_DICT_SCAN: usize = 512;
 const MAX_SLOT_ATTRS: usize = 64;
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
@@ -94,7 +94,10 @@ pub(super) fn read_slot_values_by_names<P: ProcessMemory>(
         Some(target_names),
         None,
         |name, descr_addr, cache| {
-            let Some(idx) = target_names.iter().position(|target| *target == name) else {
+            let Some(idx) = target_names
+                .iter()
+                .position(|target| *target == name.as_str())
+            else {
                 return Ok(ControlFlow::Continue(()));
             };
             if values[idx].is_some() {
@@ -144,7 +147,7 @@ fn read_slot_attr_from_descriptor<P: ProcessMemory>(
         return Ok(None);
     }
 
-    if name.is_empty() || name == "__dict__" || name == "__weakref__" {
+    if name.is_empty() || name.as_str() == "__dict__" || name.as_str() == "__weakref__" {
         return Ok(None);
     }
 
@@ -219,7 +222,7 @@ fn scan_slot_descriptors<P: ProcessMemory>(
             if !is_data_descriptor(handle, offsets, descr_addr, &mut descriptor_cache)? {
                 continue;
             }
-            let Ok(name) = read_py_str(handle, offsets, item.first, MAX_ATTR_NAME_CHARS) else {
+            let Ok(name) = read_py_str_raw(handle, offsets, item.first, MAX_ATTR_NAME_CHARS) else {
                 continue;
             };
             if name_filter.is_some_and(|targets| !targets.contains(&name.as_str())) {
@@ -257,7 +260,7 @@ fn is_member_descriptor<P: ProcessMemory>(
         return Ok(is_member);
     }
 
-    let is_member = read_type_name(handle, offsets, type_addr, MAX_ATTR_NAME_CHARS as usize)
+    let is_member = read_type_name(handle, offsets, type_addr, MAX_ATTR_NAME_CHARS)
         .is_ok_and(|name| name == "member_descriptor");
     descriptor_cache
         .info

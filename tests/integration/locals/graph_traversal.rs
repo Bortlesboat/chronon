@@ -148,8 +148,8 @@ fn assert_graph_container_rendering(
         "placeholder-only tuple entries leaked: {local}"
     );
     assert!(
-        local.contains("..."),
-        "expected truncation marker in {local}"
+        local.contains("...(+"),
+        "expected counted truncation marker in {local}"
     );
 }
 

@@ -198,7 +198,7 @@ impl GraphPlanner {
         let Some(node) = graph.nodes.get(&child_id) else {
             return;
         };
-        if node.summary.container_style.is_none() || node.expanded {
+        if !node.summary.is_expandable || node.expanded {
             return;
         }
         let child_count_hint = node.summary.child_count_hint;
@@ -217,7 +217,7 @@ impl GraphPlanner {
         let Some(node) = graph.nodes.get(&node_id) else {
             return false;
         };
-        !node.expanded && node.summary.container_style.is_some() && depth < self.quota.max_depth
+        !node.expanded && node.summary.is_expandable && depth < self.quota.max_depth
     }
 
     fn mark_truncated(&self, graph: &mut PlannedGraph, node_id: NodeId) {
@@ -296,7 +296,7 @@ impl GraphPlanner {
 
 fn salience_score(summary: &NodeSummary, depth: usize) -> i32 {
     let mut score = 0i32;
-    if summary.container_style.is_some() {
+    if summary.is_expandable {
         score += 3;
     } else {
         score += 2;
@@ -318,10 +318,10 @@ fn salience_score(summary: &NodeSummary, depth: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::objects::graph::model::{ContainerStyle, NodeKind, PlannedNode};
+    use crate::objects::graph::model::{NodeKind, PlannedNode};
     use crate::objects::graph::traits::{ChildCursor, CursorItem};
+    use crate::preview::ScalarPreview;
     use chronon_process::{MockProcess, ProcessMemory};
-    use std::borrow::Cow;
 
     const ROOT_ADDR: usize = 1;
 
@@ -350,22 +350,14 @@ mod tests {
                     kind: NodeKind::Generic,
                     type_name: "Object".to_string(),
                     child_count_hint: Some(1),
-                    container_style: Some(ContainerStyle {
-                        open: "<",
-                        close: ">",
-                        empty: Cow::Borrowed("Object<>"),
-                        prefix: Cow::Borrowed("Object"),
-                        suffix: "",
-                        kv_separator: "=",
-                        trailing_comma_singleton: false,
-                    }),
+                    is_expandable: true,
                 }
             } else {
                 NodeSummary {
                     kind: NodeKind::Int,
                     type_name: String::new(),
                     child_count_hint: None,
-                    container_style: None,
+                    is_expandable: false,
                 }
             })
         }
@@ -380,21 +372,23 @@ mod tests {
                 .then(|| Box::new(EmptyCursor(self.0)) as Box<dyn ChildCursor<P>>))
         }
 
-        fn render_scalar(
+        fn build_scalar(
             &self,
             _handle: &P,
             _addr: RemoteAddress,
             _summary: &NodeSummary,
-            _max_chars: usize,
-        ) -> chronon_process::Result<String> {
-            Ok(String::new())
+        ) -> chronon_process::Result<ScalarPreview> {
+            Ok(ScalarPreview::Atom {
+                text: String::new(),
+                kind: crate::preview::AtomKind::Number,
+            })
         }
     }
 
     fn plan_with_incomplete_cursor(incomplete: bool) -> PlannedGraph {
         let handle = MockProcess::new(0);
         let adapter = StubAdapter(incomplete);
-        let quota = TraversalQuota::from_render_limits(16, 16, 3, 256);
+        let quota = TraversalQuota::from_render_limits(16, 16, 3);
         let mut planner = GraphPlanner::with_state(quota, TraversalQuotaState::new());
         planner
             .plan(&handle, &adapter, RemoteAddress::new(ROOT_ADDR))

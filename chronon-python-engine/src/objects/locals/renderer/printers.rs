@@ -4,10 +4,9 @@ use super::{
     type_object::{read_type_mro, read_type_name, type_module_has_prefix},
 };
 use crate::objects::graph::ChildCursor;
-use crate::objects::locals::utils::escape_and_single_quote_string;
-use crate::objects::reading::read_py_str;
-use crate::objects::text::cap_to_chars;
+use crate::objects::reading::read_py_str_preview;
 use crate::offsets::PyDebugOffsets;
+use crate::preview::{Bounded, Omitted, ScalarPreview};
 use chronon_process::{ProcessMemory, RemoteAddress};
 
 const MAX_PATH_SEGMENTS: usize = 16;
@@ -44,10 +43,10 @@ impl ScalarPrinter {
         offsets: &PyDebugOffsets,
         addr: RemoteAddress,
         type_name: &str,
-        max_chars: usize,
-    ) -> chronon_process::Result<Option<String>> {
+        max_units: usize,
+    ) -> chronon_process::Result<Option<ScalarPreview>> {
         match self {
-            Self::Path(flavor) => render_path(handle, offsets, addr, type_name, flavor, max_chars),
+            Self::Path(flavor) => render_path(handle, offsets, addr, type_name, flavor, max_units),
         }
     }
 }
@@ -86,25 +85,26 @@ fn render_path<P: ProcessMemory>(
     addr: RemoteAddress,
     type_name: &str,
     flavor: PathFlavor,
-    max_chars: usize,
-) -> chronon_process::Result<Option<String>> {
-    let string_budget = max_chars.saturating_sub(type_name.len() + 3).max(8);
+    max_units: usize,
+) -> chronon_process::Result<Option<ScalarPreview>> {
+    // `max_units` is the reader budget — how many source codepoints to pull. The
+    // CLI's fitter reserves the `TypeName('…')` affixes at display time, so we
+    // must not also reserve them here (that would double-count).
     let slots = PathSlotAddrs::read(handle, offsets, addr)?;
-    let Some(path) = read_cached_path_string(handle, offsets, slots.cached_str, string_budget)?
+    let Some(mut path) = read_cached_path_string(handle, offsets, slots.cached_str, max_units)?
         .or_else(|| {
-            read_raw_path_string(handle, offsets, slots.raw_paths, flavor, string_budget)
+            read_raw_path_string(handle, offsets, slots.raw_paths, flavor, max_units)
                 .ok()
                 .flatten()
         })
     else {
         return Ok(None);
     };
-    let path = flavor.display_path(&path);
-
-    Ok(Some(cap_to_chars(
-        format!("{}({})", type_name, escape_and_single_quote_string(&path)),
-        max_chars,
-    )))
+    flavor.display_path(&mut path);
+    Ok(Some(ScalarPreview::ReprCall {
+        type_name: type_name.to_string(),
+        inner: path,
+    }))
 }
 
 struct PathSlotAddrs {
@@ -135,12 +135,12 @@ fn read_cached_path_string<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     str_addr: Option<RemoteAddress>,
-    max_chars: usize,
-) -> chronon_process::Result<Option<String>> {
+    max_units: usize,
+) -> chronon_process::Result<Option<Bounded<String>>> {
     let Some(str_addr) = str_addr else {
         return Ok(None);
     };
-    read_py_str(handle, offsets, str_addr, max_chars as isize)
+    read_py_str_preview(handle, offsets, str_addr, max_units)
         .map(Some)
         .or(Ok(None))
 }
@@ -150,8 +150,8 @@ fn read_raw_path_string<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     raw_paths_addr: Option<RemoteAddress>,
     flavor: PathFlavor,
-    max_chars: usize,
-) -> chronon_process::Result<Option<String>> {
+    max_units: usize,
+) -> chronon_process::Result<Option<Bounded<String>>> {
     let Some(raw_paths_addr) = raw_paths_addr else {
         return Ok(None);
     };
@@ -163,7 +163,7 @@ fn read_raw_path_string<P: ProcessMemory>(
         let Some(item) = cursor.next(handle)? else {
             break;
         };
-        let Ok(raw_path) = read_py_str(handle, offsets, item.first, max_chars as isize) else {
+        let Ok(raw_path) = read_py_str_preview(handle, offsets, item.first, max_units) else {
             continue;
         };
         raw_paths.push(raw_path);
@@ -175,7 +175,17 @@ fn read_raw_path_string<P: ProcessMemory>(
     Ok(Some(join_raw_paths(flavor, &raw_paths)))
 }
 
-fn join_raw_paths(flavor: PathFlavor, raw_paths: &[String]) -> String {
+/// Combine the segments' omission into the joined path's. Reassembling drops any
+/// per-segment count, so any omitted segment yields a bare `Unknown`.
+fn joined_omission(raw_paths: &[Bounded<String>]) -> Omitted {
+    if raw_paths.iter().any(|raw| raw.omitted.is_some()) {
+        Omitted::Unknown
+    } else {
+        Omitted::None
+    }
+}
+
+fn join_raw_paths(flavor: PathFlavor, raw_paths: &[Bounded<String>]) -> Bounded<String> {
     if flavor == PathFlavor::Windows {
         return join_windows_raw_paths(raw_paths);
     }
@@ -183,60 +193,56 @@ fn join_raw_paths(flavor: PathFlavor, raw_paths: &[String]) -> String {
     let separator = flavor.separator();
     let mut out = String::new();
 
-    for raw in raw_paths.iter().filter(|raw| !raw.is_empty()) {
-        if is_absolute_path(raw, separator) {
+    for raw in raw_paths.iter().filter(|raw| !raw.as_str().is_empty()) {
+        let raw_str = raw.as_str();
+        if is_absolute_path(raw_str, separator) {
             out.clear();
-            out.push_str(raw);
+            out.push_str(raw_str);
             continue;
         }
         if out.is_empty() || out == "." {
-            out.push_str(raw);
+            out.push_str(raw_str);
             continue;
         }
         if should_insert_separator(&out, separator) {
             out.push(separator);
         }
-        out.push_str(raw);
+        out.push_str(raw_str);
     }
 
-    if out.is_empty() {
-        ".".to_string()
-    } else {
-        out
-    }
+    let value = if out.is_empty() { ".".to_string() } else { out };
+    Bounded::partial(value, joined_omission(raw_paths))
 }
 
-fn join_windows_raw_paths(raw_paths: &[String]) -> String {
+fn join_windows_raw_paths(raw_paths: &[Bounded<String>]) -> Bounded<String> {
     let mut out = String::new();
 
-    for raw in raw_paths.iter().filter(|raw| !raw.is_empty()) {
-        if is_windows_absolute(raw) {
+    for raw in raw_paths.iter().filter(|raw| !raw.as_str().is_empty()) {
+        let raw_str = raw.as_str();
+        if is_windows_absolute(raw_str) {
             out.clear();
-            out.push_str(raw);
+            out.push_str(raw_str);
             continue;
         }
-        if is_windows_rooted(raw) {
+        if is_windows_rooted(raw_str) {
             let drive = windows_drive(&out).unwrap_or("").to_string();
             out.clear();
             out.push_str(&drive);
-            out.push_str(raw);
+            out.push_str(raw_str);
             continue;
         }
         if out.is_empty() || out == "." {
-            out.push_str(raw);
+            out.push_str(raw_str);
             continue;
         }
         if should_insert_separator(&out, '\\') {
             out.push('\\');
         }
-        out.push_str(raw);
+        out.push_str(raw_str);
     }
 
-    if out.is_empty() {
-        ".".to_string()
-    } else {
-        out
-    }
+    let value = if out.is_empty() { ".".to_string() } else { out };
+    Bounded::partial(value, joined_omission(raw_paths))
 }
 
 impl PathFlavor {
@@ -247,10 +253,9 @@ impl PathFlavor {
         }
     }
 
-    fn display_path(self, path: &str) -> String {
-        match self {
-            Self::Posix => path.to_string(),
-            Self::Windows => path.replace('\\', "/"),
+    fn display_path(self, path: &mut Bounded<String>) {
+        if self == Self::Windows {
+            path.value = path.value.replace('\\', "/");
         }
     }
 }
@@ -286,67 +291,70 @@ fn windows_drive(path: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{join_raw_paths, PathFlavor};
+    use crate::preview::Bounded;
+
+    fn segs(parts: &[&str]) -> Vec<Bounded<String>> {
+        parts
+            .iter()
+            .map(|p| Bounded::complete((*p).to_string()))
+            .collect()
+    }
+
+    fn displayed(flavor: PathFlavor, path: &str) -> String {
+        let mut p = Bounded::complete(path.to_string());
+        flavor.display_path(&mut p);
+        p.value
+    }
 
     #[test]
     fn joins_posix_raw_paths() {
-        // GIVEN
-        let relative_segments = ["/tmp".to_string(), "thing".to_string()];
-        let reset_segments = ["/tmp".to_string(), "/reset".to_string()];
-        let empty_segments = ["".to_string()];
-
         // WHEN
-        let relative = join_raw_paths(PathFlavor::Posix, &relative_segments);
-        let reset = join_raw_paths(PathFlavor::Posix, &reset_segments);
-        let empty = join_raw_paths(PathFlavor::Posix, &empty_segments);
+        let relative = join_raw_paths(PathFlavor::Posix, &segs(&["/tmp", "thing"]));
+        let reset = join_raw_paths(PathFlavor::Posix, &segs(&["/tmp", "/reset"]));
+        let empty = join_raw_paths(PathFlavor::Posix, &segs(&[""]));
 
         // THEN
-        assert_eq!(relative, "/tmp/thing");
-        assert_eq!(reset, "/reset");
-        assert_eq!(empty, ".");
+        assert_eq!(relative.value, "/tmp/thing");
+        assert_eq!(reset.value, "/reset");
+        assert_eq!(empty.value, ".");
     }
 
     #[test]
     fn joins_windows_raw_paths() {
-        // GIVEN
-        let drive_segments = ["C:\\".to_string(), "tmp".to_string(), "thing".to_string()];
-        let other_drive_segments = ["C:\\tmp".to_string(), "D:\\reset".to_string()];
-        let unc_segments = ["\\\\server\\share".to_string(), "file.txt".to_string()];
-        let drive_relative_segments = ["C:".to_string(), "relative.txt".to_string()];
-        let rooted_forward_segments = ["C:/tmp".to_string(), "/reset".to_string()];
-        let rooted_back_segments = ["C:\\tmp".to_string(), "\\reset".to_string()];
-
         // WHEN
-        let drive = join_raw_paths(PathFlavor::Windows, &drive_segments);
-        let other_drive = join_raw_paths(PathFlavor::Windows, &other_drive_segments);
-        let unc = join_raw_paths(PathFlavor::Windows, &unc_segments);
-        let drive_relative = join_raw_paths(PathFlavor::Windows, &drive_relative_segments);
-        let rooted_forward = join_raw_paths(PathFlavor::Windows, &rooted_forward_segments);
-        let rooted_back = join_raw_paths(PathFlavor::Windows, &rooted_back_segments);
+        let drive = join_raw_paths(PathFlavor::Windows, &segs(&["C:\\", "tmp", "thing"]));
+        let other_drive = join_raw_paths(PathFlavor::Windows, &segs(&["C:\\tmp", "D:\\reset"]));
+        let unc = join_raw_paths(
+            PathFlavor::Windows,
+            &segs(&["\\\\server\\share", "file.txt"]),
+        );
+        let drive_relative = join_raw_paths(PathFlavor::Windows, &segs(&["C:", "relative.txt"]));
+        let rooted_forward = join_raw_paths(PathFlavor::Windows, &segs(&["C:/tmp", "/reset"]));
+        let rooted_back = join_raw_paths(PathFlavor::Windows, &segs(&["C:\\tmp", "\\reset"]));
 
         // THEN
-        assert_eq!(drive, "C:\\tmp\\thing");
-        assert_eq!(other_drive, "D:\\reset");
-        assert_eq!(unc, "\\\\server\\share\\file.txt");
-        assert_eq!(drive_relative, "C:relative.txt");
-        assert_eq!(rooted_forward, "C:/reset");
-        assert_eq!(rooted_back, "C:\\reset");
+        assert_eq!(drive.value, "C:\\tmp\\thing");
+        assert_eq!(other_drive.value, "D:\\reset");
+        assert_eq!(unc.value, "\\\\server\\share\\file.txt");
+        assert_eq!(drive_relative.value, "C:relative.txt");
+        assert_eq!(rooted_forward.value, "C:/reset");
+        assert_eq!(rooted_back.value, "C:\\reset");
     }
 
     #[test]
     fn displays_windows_paths_as_posix() {
-        // GIVEN
-        let drive_path = "C:\\tmp\\thing";
-        let unc_path = "\\\\server\\share\\file.txt";
-        let drive_relative_path = "C:relative.txt";
-
-        // WHEN
-        let drive = PathFlavor::Windows.display_path(drive_path);
-        let unc = PathFlavor::Windows.display_path(unc_path);
-        let drive_relative = PathFlavor::Windows.display_path(drive_relative_path);
-
-        // THEN
-        assert_eq!(drive, "C:/tmp/thing");
-        assert_eq!(unc, "//server/share/file.txt");
-        assert_eq!(drive_relative, "C:relative.txt");
+        // WHEN / THEN
+        assert_eq!(
+            displayed(PathFlavor::Windows, "C:\\tmp\\thing"),
+            "C:/tmp/thing"
+        );
+        assert_eq!(
+            displayed(PathFlavor::Windows, "\\\\server\\share\\file.txt"),
+            "//server/share/file.txt"
+        );
+        assert_eq!(
+            displayed(PathFlavor::Windows, "C:relative.txt"),
+            "C:relative.txt"
+        );
     }
 }

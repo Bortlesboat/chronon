@@ -4,8 +4,8 @@
 //! version-aware field layouts.
 
 use crate::buffer::{get_member_u32, get_member_usize};
-use crate::objects::bounded::DecodeBudget;
 use crate::offsets::PyDebugOffsets;
+use crate::preview::{Bounded, Omitted};
 use chronon_process::{Error, ErrorContext, ProcessMemory, RemoteAddress, Result};
 
 #[derive(Debug, Clone, Copy)]
@@ -166,12 +166,19 @@ fn decode_ucs4(raw: Vec<u8>, len: usize) -> String {
     out
 }
 
-pub fn read_py_unicode<P: ProcessMemory>(
+struct UnicodeHeader {
+    layout: UnicodeLayout,
+    bytes: Vec<u8>,
+    total_len: usize,
+}
+
+/// Parse the unicode header and return the layout, header bytes, and total
+/// codepoint length. Errors on a negative length.
+fn read_unicode_header<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     address: RemoteAddress,
-    max_len: isize,
-) -> Result<String> {
+) -> Result<UnicodeHeader> {
     let layout = UnicodeLayout::new(offsets);
     let header = handle.read_memory(address, layout.header_size)?;
 
@@ -182,36 +189,38 @@ pub fn read_py_unicode<P: ProcessMemory>(
             address.as_usize()
         )));
     }
-    if total_len == 0 {
-        return Ok(String::new());
-    }
+    Ok(UnicodeHeader {
+        layout,
+        bytes: header,
+        total_len: total_len as usize,
+    })
+}
 
-    let budget = DecodeBudget::from_total_len(total_len as usize, max_len);
-    if budget.is_empty_output() {
-        return Ok(String::new());
-    }
-    if budget.needs_ellipsis_only() {
-        return Ok(budget.finish_string(String::new()));
-    }
-
-    let state = layout.parse_state(&header, address)?;
-    let data_addr = layout.resolve_data_address(&header, address, state)?;
+/// Decode the first `read_len` codepoints of the unicode object into a String.
+fn decode_unicode_body<P: ProcessMemory>(
+    handle: &P,
+    header: &UnicodeHeader,
+    address: RemoteAddress,
+    read_len: usize,
+) -> Result<String> {
+    let state = header.layout.parse_state(&header.bytes, address)?;
+    let data_addr = header
+        .layout
+        .resolve_data_address(&header.bytes, address, state)?;
 
     let decoded = match state.kind {
         1 => {
-            let bytes = handle
-                .read_memory(data_addr, budget.read_len)
-                .with_context(|| {
-                    format!(
-                        "failed to read {} bytes of unicode data at address 0x{:x}",
-                        budget.read_len,
-                        data_addr.as_usize()
-                    )
-                })?;
+            let bytes = handle.read_memory(data_addr, read_len).with_context(|| {
+                format!(
+                    "failed to read {} bytes of unicode data at address 0x{:x}",
+                    read_len,
+                    data_addr.as_usize()
+                )
+            })?;
             decode_ucs1(bytes, state.ascii)
         }
         2 => {
-            let raw_len = checked_bytes_len(budget.read_len, 2, address)?;
+            let raw_len = checked_bytes_len(read_len, 2, address)?;
             let raw = handle.read_memory(data_addr, raw_len).with_context(|| {
                 format!(
                     "failed to read {} bytes of UTF-16 data at address 0x{:x}",
@@ -219,10 +228,10 @@ pub fn read_py_unicode<P: ProcessMemory>(
                     data_addr.as_usize()
                 )
             })?;
-            decode_ucs2(raw, budget.read_len)
+            decode_ucs2(raw, read_len)
         }
         4 => {
-            let raw_len = checked_bytes_len(budget.read_len, 4, address)?;
+            let raw_len = checked_bytes_len(read_len, 4, address)?;
             let raw = handle.read_memory(data_addr, raw_len).with_context(|| {
                 format!(
                     "failed to read {} bytes of UTF-32 data at address 0x{:x}",
@@ -230,7 +239,7 @@ pub fn read_py_unicode<P: ProcessMemory>(
                     data_addr.as_usize()
                 )
             })?;
-            decode_ucs4(raw, budget.read_len)
+            decode_ucs4(raw, read_len)
         }
         _ => {
             return Err(Error::RuntimeError(format!(
@@ -241,7 +250,51 @@ pub fn read_py_unicode<P: ProcessMemory>(
         }
     };
 
-    Ok(budget.finish_string(decoded))
+    Ok(decoded)
+}
+
+/// Read a unicode object's content as plain text, reading at most `cap`
+/// codepoints.
+///
+/// # Errors
+/// Returns an error if the string has an invalid length or if reading from
+/// remote memory fails.
+pub fn read_py_unicode_raw<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    address: RemoteAddress,
+    cap: usize,
+) -> Result<String> {
+    let header = read_unicode_header(handle, offsets, address)?;
+    let read_len = header.total_len.min(cap);
+    if read_len == 0 {
+        return Ok(String::new());
+    }
+    decode_unicode_body(handle, &header, address, read_len)
+}
+
+/// Read a unicode object as a preview: the leading `max_units` codepoints plus
+/// how many codepoints were dropped.
+///
+/// # Errors
+/// Returns an error if the string has an invalid length or if reading from
+/// remote memory fails.
+pub fn read_py_unicode_preview<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    address: RemoteAddress,
+    max_units: usize,
+) -> Result<Bounded<String>> {
+    let header = read_unicode_header(handle, offsets, address)?;
+    let total = header.total_len;
+    let read_len = total.min(max_units);
+    let value = if read_len == 0 {
+        String::new()
+    } else {
+        decode_unicode_body(handle, &header, address, read_len)?
+    };
+
+    Ok(Bounded::partial(value, Omitted::build(total, read_len)))
 }
 
 #[cfg(test)]

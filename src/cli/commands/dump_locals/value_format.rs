@@ -2,13 +2,10 @@
 
 mod bindings;
 mod layout;
-mod multiline;
-mod scan;
-mod style;
-mod tokens;
 
 use bindings::{inline_arguments, push_omitted_marker, render_bindings_section};
-use layout::{continuation_connector, output_width, ARGUMENTS_TITLE, GLOBALS_TITLE, LOCALS_TITLE};
+use chronon::value_render::output_width;
+use layout::{continuation_connector, ARGUMENTS_TITLE, GLOBALS_TITLE, LOCALS_TITLE};
 
 pub fn format_frame_locals(
     locals: &chronon::python::FrameLocals,

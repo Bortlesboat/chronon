@@ -2,7 +2,7 @@ use super::{dict::DictCursor, tuple::read_tuple_len};
 use crate::buffer::{get_member_isize, get_member_u64, get_member_usize};
 use crate::objects::graph::ChildCursor;
 use crate::objects::locals::layout::type_object_layout;
-use crate::objects::reading::read_py_str;
+use crate::objects::reading::read_py_str_raw;
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 
@@ -13,9 +13,10 @@ const MAX_MRO_ENTRIES: usize = 64;
 // Maximum entries to scan in a type dict when looking for `__module__`. The
 // scan is only a best-effort classifier for special renderers such as pathlib.
 const MAX_TYPE_DICT_SCAN: usize = 256;
-// Extra module-name characters to read so a prefix match can distinguish
-// `pathlib` from `pathlib._local` without accepting `pathlib2`.
-const MODULE_PREFIX_READ_AHEAD: usize = ".".len() + "...".len();
+// Extra chars read past the prefix so a match can distinguish `pathlib` from
+// `pathlib._local` without accepting `pathlib2`. Real module names fit within
+// this headroom, keeping the prefix-boundary char visible to the check below.
+const MODULE_PREFIX_READ_AHEAD: usize = 16;
 // Word sizes used when reading CPython object fields from the target process.
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 const ISIZE_BYTES: usize = std::mem::size_of::<isize>();
@@ -147,7 +148,7 @@ pub(super) fn type_module_has_prefix<P: ProcessMemory>(
         let Some(item) = cursor.next(handle)? else {
             break;
         };
-        let Ok(name) = read_py_str(handle, offsets, item.first, "__module__".len() as isize) else {
+        let Ok(name) = read_py_str_raw(handle, offsets, item.first, "__module__".len()) else {
             continue;
         };
         if name != "__module__" {
@@ -156,7 +157,7 @@ pub(super) fn type_module_has_prefix<P: ProcessMemory>(
         let Some(value_addr) = item.second else {
             return Ok(false);
         };
-        return Ok(read_py_str(
+        return Ok(read_py_str_raw(
             handle,
             offsets,
             value_addr,
@@ -168,8 +169,8 @@ pub(super) fn type_module_has_prefix<P: ProcessMemory>(
     Ok(false)
 }
 
-fn module_prefix_read_chars(module_prefix: &str) -> isize {
-    module_prefix.len().saturating_add(MODULE_PREFIX_READ_AHEAD) as isize
+fn module_prefix_read_chars(module_prefix: &str) -> usize {
+    module_prefix.len().saturating_add(MODULE_PREFIX_READ_AHEAD)
 }
 
 fn module_has_prefix(module: &str, module_prefix: &str) -> bool {
@@ -191,11 +192,12 @@ mod tests {
     }
 
     #[test]
-    fn module_prefix_read_budget_keeps_one_suffix_char_before_ellipsis() {
+    fn module_prefix_read_budget_reads_real_module_names_whole() {
+        // Budget = prefix + read-ahead, enough to read any real module name whole.
         let module_prefix = "pathlib";
         assert_eq!(
             module_prefix_read_chars(module_prefix),
-            module_prefix.len().saturating_add(MODULE_PREFIX_READ_AHEAD) as isize
+            module_prefix.len().saturating_add(MODULE_PREFIX_READ_AHEAD)
         );
     }
 }

@@ -27,24 +27,12 @@
 //! layout declared in this module so the same traversal still works.
 
 use crate::buffer::{get_member_i8, get_member_isize, get_member_usize};
-use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
+use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::{
     dict_entry_layout, dict_keys_layout, dict_values_values_offset, DictKeysLayout,
 };
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
-
-pub(super) fn container_style() -> ContainerStyle {
-    ContainerStyle {
-        open: "{",
-        close: "}",
-        empty: "{}".into(),
-        prefix: "".into(),
-        suffix: "",
-        kv_separator: ": ",
-        trailing_comma_singleton: false,
-    }
-}
 
 const U8_FIELD_WIDTH: usize = std::mem::size_of::<u8>();
 const ISIZE_FIELD_WIDTH: usize = std::mem::size_of::<isize>();

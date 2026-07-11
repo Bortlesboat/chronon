@@ -244,10 +244,12 @@ fn assert_render_mode_policy_normal(threads: LocalsByThread) {
     assert_object_attr_tokens_present(
         many_attrs,
         MANY_ATTRS_CLASS,
-        (0..DEFAULT_MAX_OBJECT_ATTRS)
-            .map(attr_value)
-            .chain(std::iter::once(ELLIPSIS.to_string())),
+        (0..DEFAULT_MAX_OBJECT_ATTRS).map(attr_value),
     );
+    // The omitted-attribute count is rendered as a `...(+N)` marker token; the
+    // hint may overstate for generic objects, so assert on the marker shape
+    // rather than an exact count.
+    assert_object_attr_marker_present(many_attrs, MANY_ATTRS_CLASS);
     assert_object_attr_tokens_absent(
         many_attrs,
         MANY_ATTRS_CLASS,
@@ -274,7 +276,7 @@ fn assert_render_mode_policy_verbose(threads: LocalsByThread) {
         MANY_ATTRS_CLASS,
         (DEFAULT_MAX_OBJECT_ATTRS..MANY_ATTR_COUNT).map(attr_value),
     );
-    assert_object_attr_tokens_absent(many_attrs, MANY_ATTRS_CLASS, [ELLIPSIS]);
+    assert_object_attr_marker_absent(many_attrs, MANY_ATTRS_CLASS);
 }
 
 fn assert_dict_backed_attrs(first: &[BoundValue], second: &[BoundValue]) {
@@ -420,6 +422,29 @@ where
             "unexpected attr token {unexpected} in {value}"
         );
     }
+}
+
+/// A truncated object ends with a `...(+N)` marker token reporting omitted
+/// attributes (or a bare `...` when no count is available).
+fn assert_object_attr_marker_present(value: &str, class_name: &str) {
+    let tokens = object_attr_tokens(value, class_name);
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.starts_with("...(+") || *t == ELLIPSIS),
+        "missing truncation marker token in {value}"
+    );
+}
+
+/// A fully-rendered object carries no truncation marker at all.
+fn assert_object_attr_marker_absent(value: &str, class_name: &str) {
+    let tokens = object_attr_tokens(value, class_name);
+    assert!(
+        !tokens
+            .iter()
+            .any(|t| t.starts_with("...(+") || *t == ELLIPSIS),
+        "unexpected truncation marker token in {value}"
+    );
 }
 
 fn object_attr_tokens<'a>(value: &'a str, class_name: &str) -> Vec<&'a str> {

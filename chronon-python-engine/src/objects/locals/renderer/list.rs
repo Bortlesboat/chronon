@@ -13,23 +13,11 @@
 //! buffer, so iteration is a second memory walk after the initial object read.
 
 use crate::buffer::{get_member_isize, get_member_usize};
-use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
+use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
-
-pub(super) fn container_style() -> ContainerStyle {
-    ContainerStyle {
-        open: "[",
-        close: "]",
-        empty: "[]".into(),
-        prefix: "".into(),
-        suffix: "",
-        kv_separator: "",
-        trailing_comma_singleton: false,
-    }
-}
 
 pub(super) fn read_list_len<P: ProcessMemory>(
     handle: &P,

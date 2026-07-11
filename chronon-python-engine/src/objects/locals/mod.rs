@@ -2,10 +2,10 @@
 
 mod layout;
 mod renderer;
-mod utils;
 
 use crate::objects::remote::{RemoteCodeObject, RemoteInterpreterFrame};
 use crate::offsets::{PyDebugOffsets, PY_TAG_BITS};
+use crate::preview::Bounded;
 use crate::{CodeObjectAddr, FrameAddr};
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 
@@ -72,7 +72,7 @@ pub struct LocalsReader {
 #[derive(Debug, Clone)]
 struct LocalsLayout {
     argcount: usize,
-    names: Vec<String>,
+    names: Vec<Bounded<String>>,
     has_fast_locals: bool,
 }
 
@@ -144,13 +144,13 @@ fn read_locals_layout<P: ProcessMemory>(
     // whether locals must be read from the frame's locals mapping instead.
     let has_fast_locals = !code.localspluskinds().is_null()
         && !names.is_empty()
-        && crate::objects::reading::read_py_bytes(
+        && crate::objects::reading::read_py_bytes_raw(
             handle,
             debug_offsets,
             code.localspluskinds(),
-            names.len().min(MAX_LOCALS) as isize,
+            names.len().min(MAX_LOCALS),
         )?
-        .into_iter()
+        .iter()
         .any(|kind| kind & CO_FAST_LOCAL != 0);
     Ok(LocalsLayout {
         argcount: code.argcount().max(0) as usize,
@@ -218,7 +218,7 @@ fn read_localsplus_names<P: ProcessMemory>(
     debug_offsets: &PyDebugOffsets,
     names_tuple_addr: RemoteAddress,
     max_names: usize,
-) -> Result<Vec<String>> {
+) -> Result<Vec<Bounded<String>>> {
     if names_tuple_addr.is_null() || debug_offsets.tuple_object.ob_size == 0 {
         return Ok(Vec::new());
     }
@@ -239,15 +239,15 @@ fn read_localsplus_names<P: ProcessMemory>(
         let name = if item_ptr.is_null() {
             format!("local_{i}")
         } else {
-            crate::objects::reading::read_py_str(
+            crate::objects::reading::read_py_str_raw(
                 handle,
                 debug_offsets,
                 item_ptr,
-                MAX_LOCAL_NAME_LEN as isize,
+                MAX_LOCAL_NAME_LEN,
             )
             .unwrap_or_else(|_| format!("local_{i}"))
         };
-        out.push(name);
+        out.push(Bounded::complete(name));
     }
 
     Ok(out)

@@ -74,7 +74,7 @@ fn assert_module_globals(threads: LocalFrameDataByThread) {
         "\"chronon_module_marker\""
     );
     assert_contains(
-        local_value(module, "module_payload"),
+        &local_value(module, "module_payload"),
         ["\"module_key\"", "42"],
     );
     assert!(
@@ -100,14 +100,16 @@ fn assert_class_body_locals(threads: LocalFrameDataByThread) {
     );
 }
 
-fn binding_value<'a>(frame: &'a chronon::python::FrameLocals, name: &str) -> Option<&'a str> {
+fn binding_value(frame: &chronon::python::FrameLocals, name: &str) -> Option<String> {
     frame
         .bindings
         .iter()
-        .find(|binding| binding.name == name)
-        .map(|binding| binding.value.as_str())
+        .find(|binding| binding.name.as_str() == name)
+        .map(|binding| {
+            chronon::value_render::render_plain(&binding.value, super::support::TEST_RENDER_WIDTH)
+        })
 }
 
-fn local_value<'a>(frame: &'a chronon::python::FrameLocals, name: &str) -> &'a str {
+fn local_value(frame: &chronon::python::FrameLocals, name: &str) -> String {
     binding_value(frame, name).unwrap_or_else(|| panic!("{name} missing"))
 }

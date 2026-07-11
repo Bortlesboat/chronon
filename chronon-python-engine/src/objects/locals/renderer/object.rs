@@ -4,21 +4,21 @@ use super::{
     type_object::{read_type_name, TypeInfo},
     LocalRenderMode,
 };
-use crate::objects::graph::{ChildCursor, ContainerStyle, CursorItem};
+use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::{
     dict_values_size_valid_offsets, heap_type_cached_keys_offset,
 };
-use crate::objects::locals::utils::escape_and_quote_string;
-use crate::objects::reading::read_py_str;
+use crate::objects::reading::read_py_str_raw;
 use crate::offsets::{
     PyDebugOffsets, PY_TPFLAGS_HEAPTYPE, PY_TPFLAGS_INLINE_VALUES, PY_TPFLAGS_MANAGED_DICT,
     PY_TPFLAGS_TYPE_SUBCLASS,
 };
+use crate::preview::Bounded;
 use chronon_process::{ProcessMemory, RemoteAddress};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-const MAX_ATTR_NAME_CHARS: isize = 128;
+const MAX_ATTR_NAME_CHARS: usize = 128;
 const DUNDER_MARKER: &str = "__";
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 const DICT_VALUES_U8_FIELD_WIDTH: usize = std::mem::size_of::<u8>();
@@ -63,23 +63,6 @@ enum AttributeSource {
         keys_addr: RemoteAddress,
         values_addr: RemoteAddress,
     },
-}
-
-pub(super) fn container_style(type_name: &str) -> ContainerStyle {
-    let display_name = if type_name.is_empty() {
-        "object"
-    } else {
-        type_name
-    };
-    ContainerStyle {
-        open: "<",
-        close: ">",
-        empty: format!("{display_name}<>").into(),
-        prefix: display_name.to_string().into(),
-        suffix: "",
-        kv_separator: "=",
-        trailing_comma_singleton: false,
-    }
 }
 
 pub(super) fn display_name<P: ProcessMemory>(
@@ -278,7 +261,7 @@ impl<P: ProcessMemory> ChildCursor<P> for ObjectAttrCursor {
             if !self.take_attr_scan_budget() {
                 return Ok(None);
             }
-            let Ok(name) = read_py_str(handle, &self.offsets, item.first, MAX_ATTR_NAME_CHARS)
+            let Ok(name) = read_py_str_raw(handle, &self.offsets, item.first, MAX_ATTR_NAME_CHARS)
             else {
                 self.incomplete = true;
                 continue;
@@ -322,8 +305,8 @@ impl ObjectAttrCursor {
             };
         }
 
-        let label = format_attr_name(name);
-        if self.seen_labels.contains(&label) {
+        // Dedup on the raw attribute name; the CLI decides how to display it.
+        if self.seen_labels.contains(&name) {
             return AttrItem::Skip;
         }
 
@@ -332,9 +315,9 @@ impl ObjectAttrCursor {
             return AttrItem::Stop;
         }
 
-        self.seen_labels.insert(label.clone());
+        self.seen_labels.insert(name.clone());
         self.emitted_attrs += 1;
-        AttrItem::Emit(CursorItem::labeled(label, value_addr))
+        AttrItem::Emit(CursorItem::labeled(Bounded::complete(name), value_addr))
     }
 }
 
@@ -478,25 +461,6 @@ fn read_split_values_used_hint<P: ProcessMemory>(
     Ok(buf.get(size_offset).copied().unwrap_or(0) as usize)
 }
 
-pub(super) fn format_attr_name(name: String) -> String {
-    if is_ascii_identifier(&name) {
-        name
-    } else {
-        format!("[{}]", escape_and_quote_string(&name))
-    }
-}
-
-fn is_ascii_identifier(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !(first == b'_' || first.is_ascii_alphabetic()) {
-        return false;
-    }
-    bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
-}
-
 pub(super) fn is_dunder_name(name: &str) -> bool {
     name.len() > DUNDER_MARKER.len() * 2
         && name.starts_with(DUNDER_MARKER)
@@ -528,9 +492,13 @@ mod tests {
         RemoteAddress::new(id)
     }
 
+    fn attr(name: &str) -> String {
+        name.to_string()
+    }
+
     fn emitted_label(item: AttrItem) -> Option<String> {
         match item {
-            AttrItem::Emit(item) => item.label,
+            AttrItem::Emit(item) => item.label.map(|l| l.value),
             AttrItem::Skip | AttrItem::Stop => None,
         }
     }
@@ -548,7 +516,7 @@ mod tests {
 
         // WHEN / THEN
         for (name, expected) in names {
-            assert_eq!(is_dunder_name(name), expected, "{name}");
+            assert_eq!(is_dunder_name(&attr(name)), expected, "{name}");
         }
     }
 
@@ -559,7 +527,7 @@ mod tests {
 
         // WHEN
         assert!(cursor.take_attr_scan_budget());
-        let item = cursor.maybe_emit_attr("__module__".to_string(), value_addr(1));
+        let item = cursor.maybe_emit_attr(attr("__module__"), value_addr(1));
 
         // THEN
         assert!(matches!(item, AttrItem::Skip));
@@ -573,8 +541,8 @@ mod tests {
         let mut cursor = test_cursor(LocalRenderMode::Normal, 1);
 
         // WHEN
-        let first = cursor.maybe_emit_attr("first".to_string(), value_addr(1));
-        let second = cursor.maybe_emit_attr("second".to_string(), value_addr(2));
+        let first = cursor.maybe_emit_attr(attr("first"), value_addr(1));
+        let second = cursor.maybe_emit_attr(attr("second"), value_addr(2));
 
         // THEN
         assert_eq!(emitted_label(first).as_deref(), Some("first"));
@@ -588,9 +556,9 @@ mod tests {
         let mut cursor = test_cursor(LocalRenderMode::Normal, 2);
 
         // WHEN
-        let first = cursor.maybe_emit_attr("first".to_string(), value_addr(1));
-        let duplicate = cursor.maybe_emit_attr("first".to_string(), value_addr(2));
-        let second = cursor.maybe_emit_attr("second".to_string(), value_addr(3));
+        let first = cursor.maybe_emit_attr(attr("first"), value_addr(1));
+        let duplicate = cursor.maybe_emit_attr(attr("first"), value_addr(2));
+        let second = cursor.maybe_emit_attr(attr("second"), value_addr(3));
 
         // THEN
         assert!(matches!(first, AttrItem::Emit(_)));
@@ -607,7 +575,7 @@ mod tests {
 
         // WHEN
         assert!(cursor.take_attr_scan_budget());
-        let item = cursor.maybe_emit_attr("__module__".to_string(), value_addr(1));
+        let item = cursor.maybe_emit_attr(attr("__module__"), value_addr(1));
 
         // THEN
         assert!(matches!(item, AttrItem::Skip));
@@ -634,8 +602,8 @@ mod tests {
         let mut cursor = test_cursor(LocalRenderMode::Verbose, 1);
 
         // WHEN
-        let dunder = cursor.maybe_emit_attr("__module__".to_string(), value_addr(1));
-        let plain = cursor.maybe_emit_attr("second".to_string(), value_addr(2));
+        let dunder = cursor.maybe_emit_attr(attr("__module__"), value_addr(1));
+        let plain = cursor.maybe_emit_attr(attr("second"), value_addr(2));
 
         // THEN
         assert_eq!(emitted_label(dunder).as_deref(), Some("__module__"));

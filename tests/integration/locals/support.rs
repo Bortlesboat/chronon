@@ -299,6 +299,11 @@ trait LocalFrameDataByThreadExt {
     fn into_bindings(self) -> LocalsByThread;
 }
 
+/// Width the test harness renders values at. Pinned (not read from `$COLUMNS`)
+/// so assertions on rendered strings are environment-independent, and wide
+/// enough to match the engine's old 256-char value cap.
+pub const TEST_RENDER_WIDTH: usize = 256;
+
 impl LocalFrameDataByThreadExt for LocalFrameDataByThread {
     fn into_bindings(self) -> LocalsByThread {
         self.into_iter()
@@ -311,8 +316,11 @@ impl LocalFrameDataByThreadExt for LocalFrameDataByThread {
                             data.bindings
                                 .into_iter()
                                 .map(|binding| BoundValue {
-                                    name: binding.name,
-                                    value: binding.value,
+                                    name: binding.name.value.clone(),
+                                    value: chronon::value_render::render_plain(
+                                        &binding.value,
+                                        TEST_RENDER_WIDTH,
+                                    ),
                                 })
                                 .collect(),
                         )

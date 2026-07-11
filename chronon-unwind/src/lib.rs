@@ -266,13 +266,14 @@ pub use cache::{
 };
 
 pub use chronon_python_engine::offsets::PyDebugOffsets;
+pub use chronon_python_engine::preview;
 pub use chronon_python_engine::PythonRuntime;
 pub use chronon_python_engine::{
     get_member_address, get_member_i32, get_member_i64, get_member_i8, get_member_isize,
     get_member_u32, get_member_u64, get_member_usize,
 };
 pub use chronon_python_engine::{
-    parse_linetable, read_ptr, read_py_bytes, read_py_long, read_py_str,
+    parse_linetable, read_ptr, read_py_bytes_raw, read_py_long, read_py_str_raw,
 };
 pub use chronon_python_engine::{BufferReadable, TLBCIndex};
 pub use chronon_python_engine::{

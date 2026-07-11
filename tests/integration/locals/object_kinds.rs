@@ -314,8 +314,8 @@ fn assert_bytes_truncation(threads: Vec<std::collections::HashMap<String, Vec<Bo
         "bytes should start with b\\\" in {local}"
     );
     assert!(
-        local.contains("..."),
-        "expected truncation marker in {local}"
+        local.contains("...(+"),
+        "expected counted truncation marker in {local}"
     );
 }
 

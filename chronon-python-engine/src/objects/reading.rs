@@ -2,13 +2,13 @@
 
 use crate::buffer::{get_member_u32, get_member_usize};
 use crate::constants::MAX_PYLONG_DIGITS;
-use crate::objects::bounded::DecodeBudget;
 use crate::objects::remote::RemoteBytesObject;
-use crate::objects::unicode::read_py_unicode;
+use crate::objects::unicode::{read_py_unicode_preview, read_py_unicode_raw};
 use crate::offsets::{
     PyDebugOffsets, PYLONG_BITS_IN_DIGIT, PYLONG_DIGIT_BYTES, PYLONG_NON_SIZE_BITS,
     PYLONG_SIGN_MASK, PYLONG_SIGN_NEGATIVE,
 };
+use crate::preview::{Bounded, Omitted};
 use chronon_process::{Error, ErrorContext, ProcessMemory, RemoteAddress, Result};
 
 /// Read a pointer from remote process memory.
@@ -24,33 +24,50 @@ pub fn read_ptr<P: ProcessMemory>(handle: &P, address: RemoteAddress) -> Result<
     })
 }
 
-/// Read a Python string object from remote process memory.
+/// Read a Python string as plain text, reading at most `cap` codepoints.
 ///
 /// # Errors
-/// Returns an error if the string has an invalid length or if reading from remote memory fails.
-pub fn read_py_str<P: ProcessMemory>(
+/// Returns an error if the string has an invalid length or if reading from
+/// remote memory fails.
+pub fn read_py_str_raw<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     address: RemoteAddress,
-    max_len: isize,
+    cap: usize,
 ) -> Result<String> {
-    read_py_unicode(handle, offsets, address, max_len)
+    read_py_unicode_raw(handle, offsets, address, cap)
 }
 
-/// Read a Python bytes object from remote process memory.
+/// Read a Python string as a preview: the leading `max_units` codepoints plus a
+/// count of how many were dropped.
 ///
 /// # Errors
-/// Returns an error if the bytes object has an invalid length or if reading from remote memory fails.
-pub fn read_py_bytes<P: ProcessMemory>(
+/// Returns an error if the string has an invalid length or if reading from
+/// remote memory fails.
+pub fn read_py_str_preview<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     address: RemoteAddress,
-    max_len: isize,
+    max_units: usize,
+) -> Result<Bounded<String>> {
+    read_py_unicode_preview(handle, offsets, address, max_units)
+}
+
+/// Read a Python bytes object as raw octets, reading at most `cap` bytes.
+/// The bytes analogue of [`read_py_str_raw`].
+///
+/// # Errors
+/// Returns an error if the bytes object has an invalid length or if reading from
+/// remote memory fails.
+pub fn read_py_bytes_raw<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    address: RemoteAddress,
+    cap: usize,
 ) -> Result<Vec<u8>> {
     let bytes_obj = RemoteBytesObject::read(handle, address, offsets)?;
 
     let len = bytes_obj.ob_size();
-
     if len < 0 {
         return Err(Error::RuntimeError(format!(
             "Invalid bytes length ({}) at 0x{:x}",
@@ -58,27 +75,66 @@ pub fn read_py_bytes<P: ProcessMemory>(
             address.as_usize()
         )));
     }
-    let budget = DecodeBudget::from_total_len(len as usize, max_len);
-    if budget.is_empty_output() {
+
+    let read_len = (len as usize).min(cap);
+    if read_len == 0 {
         return Ok(Vec::new());
-    }
-    if budget.needs_ellipsis_only() {
-        return Ok(budget.ellipsis_bytes());
     }
 
     let offset = bytes_obj.ob_sval_offset();
-
-    let bytes_data = handle
-        .read_memory(address + offset, budget.read_len)
+    handle
+        .read_memory(address + offset, read_len)
         .with_context(|| {
             format!(
                 "failed to read {} bytes of bytes data at address 0x{:x}",
-                budget.read_len,
+                read_len,
                 (address + offset).as_usize()
             )
-        })?;
+        })
+}
 
-    Ok(budget.finish_bytes(bytes_data))
+/// Read a Python bytes object as a preview: the leading `max_units` octets plus
+/// a count of how many were dropped. The bytes analogue of
+/// [`read_py_str_preview`].
+///
+/// # Errors
+/// Returns an error if the bytes object has an invalid length or if reading from
+/// remote memory fails.
+pub fn read_py_bytes_preview<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    address: RemoteAddress,
+    max_units: usize,
+) -> Result<Bounded<Vec<u8>>> {
+    let bytes_obj = RemoteBytesObject::read(handle, address, offsets)?;
+
+    let len = bytes_obj.ob_size();
+    if len < 0 {
+        return Err(Error::RuntimeError(format!(
+            "Invalid bytes length ({}) at 0x{:x}",
+            len,
+            address.as_usize()
+        )));
+    }
+
+    let total = len as usize;
+    let read_len = total.min(max_units);
+    let value = if read_len == 0 {
+        Vec::new()
+    } else {
+        let offset = bytes_obj.ob_sval_offset();
+        handle
+            .read_memory(address + offset, read_len)
+            .with_context(|| {
+                format!(
+                    "failed to read {} bytes of bytes data at address 0x{:x}",
+                    read_len,
+                    (address + offset).as_usize()
+                )
+            })?
+    };
+
+    Ok(Bounded::partial(value, Omitted::build(total, read_len)))
 }
 
 /// Read a Python integer (`PyLongObject`) from remote memory.
@@ -196,8 +252,36 @@ pub fn read_py_long<P: ProcessMemory>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::offsets::{LongObjectOffsets, UnicodeObjectOffsets};
+    use crate::offsets::{BytesObjectOffsets, LongObjectOffsets, UnicodeObjectOffsets};
     use chronon_process::MockProcess;
+
+    /// Helper to create debug offsets with `BytesObject` offsets.
+    fn create_bytes_test_debug_offsets() -> PyDebugOffsets {
+        PyDebugOffsets {
+            cookie: *crate::offsets::PY_DEBUG_COOKIE,
+            bytes_object: BytesObjectOffsets {
+                size: 64, // SIZEOF_BYTES_OBJ
+                ob_size: 16,
+                ob_sval: 32, // inline data starts after the header
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Helper to setup a `PyBytesObject` in mock memory: `ob_size` at its offset
+    /// and the octets inline at `ob_sval`.
+    fn setup_bytes_object(mock: &MockProcess, offsets: &PyDebugOffsets, addr: usize, data: &[u8]) {
+        let obj_size = offsets.bytes_object.size as usize;
+        let ob_size_off = offsets.bytes_object.ob_size as usize;
+        let data_off = offsets.bytes_object.ob_sval as usize;
+
+        let buffer_size = obj_size.max(data_off + data.len());
+        let mut buffer = vec![0u8; buffer_size];
+        let len = data.len() as isize;
+        buffer[ob_size_off..ob_size_off + 8].copy_from_slice(&len.to_ne_bytes());
+        buffer[data_off..data_off + data.len()].copy_from_slice(data);
+        mock.set_region(addr, &buffer);
+    }
 
     /// Helper to create debug offsets with `UnicodeObject` offsets.
     fn create_unicode_test_debug_offsets() -> PyDebugOffsets {
@@ -240,157 +324,173 @@ mod tests {
     }
 
     #[test]
-    fn test_read_py_str_simple_ascii() {
-        // GIVEN
+    fn test_read_py_str_preview_simple_ascii() {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
-
         setup_unicode_object(&mock, &offsets, 0x10000, 5, b"hello");
 
-        // WHEN
-        let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x10000), 100);
-
-        // THEN
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "hello");
+        let out = read_py_str_preview(&mock, &offsets, RemoteAddress::new(0x10000), 100).unwrap();
+        assert_eq!(out.value, "hello");
+        assert_eq!(out.omitted, Omitted::None);
     }
 
     #[test]
-    fn test_read_py_str_with_unicode() {
-        // GIVEN
+    fn test_read_py_str_preview_with_unicode() {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
-
         let string_data = "Hello 世界".as_bytes();
-        // Test string length won't exceed isize::MAX
         let string_len = string_data.len() as isize;
         setup_unicode_object(&mock, &offsets, 0x20000, string_len, string_data);
 
-        // WHEN
-        let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x20000), 100);
-
-        // THEN
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "Hello 世界");
+        let out = read_py_str_preview(&mock, &offsets, RemoteAddress::new(0x20000), 100).unwrap();
+        assert_eq!(out.value, "Hello 世界");
     }
 
     #[test]
-    fn test_read_py_str_negative_length_fails() {
-        // GIVEN
+    fn test_read_py_str_preview_negative_length_fails() {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
-
         setup_unicode_object(&mock, &offsets, 0x30000, -1, b"data");
 
-        // WHEN
-        let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x30000), 100);
-
-        // THEN
+        let result = read_py_str_preview(&mock, &offsets, RemoteAddress::new(0x30000), 100);
         assert!(result.is_err());
     }
 
     #[test]
-    fn test_read_py_str_exceeds_max_len_truncates() {
-        // GIVEN
+    fn test_read_py_str_preview_invalid_utf8_lossy() {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
-
-        let string_data = vec![b'A'; 100];
-        setup_unicode_object(&mock, &offsets, 0x40000, 100, &string_data);
-
-        // WHEN
-        let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x40000), 50);
-
-        // THEN - truncated with ellipsis, not an error
-        assert!(result.is_ok());
-        let s = result.unwrap();
-        assert!(s.ends_with("..."));
-        assert!(s.len() <= 50);
-    }
-
-    #[test]
-    fn test_read_py_str_empty_string() {
-        // GIVEN
-        let mock = MockProcess::new(1234);
-        let offsets = create_unicode_test_debug_offsets();
-
-        setup_unicode_object(&mock, &offsets, 0x50000, 0, b"");
-
-        // WHEN
-        let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x50000), 100);
-
-        // THEN
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "");
-    }
-
-    #[test]
-    fn test_read_py_str_invalid_utf8_lossy() {
-        // GIVEN
-        let mock = MockProcess::new(1234);
-        let offsets = create_unicode_test_debug_offsets();
-
         let string_data = &[0xFF, 0xFE, 0xFD, 0x41, 0x42]; // Invalid UTF-8 + "AB"
         setup_unicode_object(&mock, &offsets, 0x60000, 5, string_data);
 
-        // WHEN
-        let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x60000), 100);
-
-        // THEN
-        assert!(result.is_ok());
-        let s = result.unwrap();
-        assert!(s.contains("AB") || s.contains('\u{FFFD}'));
+        let out = read_py_str_preview(&mock, &offsets, RemoteAddress::new(0x60000), 100).unwrap();
+        assert!(out.value.contains("AB") || out.value.contains('\u{FFFD}'));
     }
 
     #[test]
-    fn test_read_py_str_exactly_at_max_len() {
-        // GIVEN
+    fn test_read_py_str_preview_null_bytes_embedded() {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
-
-        setup_unicode_object(&mock, &offsets, 0x70000, 5, b"exact");
-
-        // WHEN
-        let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x70000), 5);
-
-        // THEN
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "exact");
-    }
-
-    #[test]
-    fn test_read_py_str_null_bytes_embedded() {
-        // GIVEN
-        let mock = MockProcess::new(1234);
-        let offsets = create_unicode_test_debug_offsets();
-
         setup_unicode_object(&mock, &offsets, 0x80000, 11, b"hello\x00world");
 
-        // WHEN
-        let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x80000), 100);
-
-        // THEN
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "hello\x00world");
+        let out = read_py_str_preview(&mock, &offsets, RemoteAddress::new(0x80000), 100).unwrap();
+        assert_eq!(out.value, "hello\x00world");
     }
 
     #[test]
-    fn test_read_py_str_large_string() {
-        // GIVEN
+    fn test_read_py_str_preview_large_string() {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
-
         let string_data = vec![b'A'; 4096];
         setup_unicode_object(&mock, &offsets, 0x90000, 4096, &string_data);
 
-        // WHEN
-        let result = read_py_str(&mock, &offsets, RemoteAddress::new(0x90000), 10000);
+        let out = read_py_str_preview(&mock, &offsets, RemoteAddress::new(0x90000), 10000).unwrap();
+        assert_eq!(out.value.len(), 4096);
+        assert!(out.value.chars().all(|c| c == 'A'));
+        assert_eq!(out.omitted, Omitted::None);
+    }
 
-        // THEN
-        assert!(result.is_ok());
-        let s = result.unwrap();
-        assert_eq!(s.len(), 4096);
-        assert!(s.chars().all(|c| c == 'A'));
+    #[test]
+    fn test_read_py_bytes_raw_reads_min_of_len_and_cap() {
+        let mock = MockProcess::new(1234);
+        let offsets = create_bytes_test_debug_offsets();
+        setup_bytes_object(&mock, &offsets, 0x140000, b"Hello world");
+
+        // cap below length -> exactly `cap` leading octets, no marker, no escape.
+        let out = read_py_bytes_raw(&mock, &offsets, RemoteAddress::new(0x140000), 5).unwrap();
+        assert_eq!(out, b"Hello");
+
+        // cap above length -> the whole value.
+        let out = read_py_bytes_raw(&mock, &offsets, RemoteAddress::new(0x140000), 100).unwrap();
+        assert_eq!(out, b"Hello world");
+    }
+
+    #[test]
+    fn test_read_py_bytes_raw_small_cap_never_empty_for_nonempty_source() {
+        // Regression: unlike the display reader (which reserves marker overhead
+        // and can return empty at tiny caps), the raw reader must yield >=1 octet
+        // for cap>0 — the `co_localspluskinds` case (cap == small local count).
+        let mock = MockProcess::new(1234);
+        let offsets = create_bytes_test_debug_offsets();
+        setup_bytes_object(&mock, &offsets, 0x150000, &[0x20u8, 0x20u8]);
+
+        for cap in 1..=2 {
+            let out =
+                read_py_bytes_raw(&mock, &offsets, RemoteAddress::new(0x150000), cap).unwrap();
+            assert_eq!(out.len(), cap, "cap {cap}: expected {cap} octets");
+            assert!(out.iter().all(|&b| b == 0x20));
+        }
+    }
+
+    #[test]
+    fn test_read_py_str_raw_reads_min_of_len_and_cap() {
+        let mock = MockProcess::new(1234);
+        let offsets = create_unicode_test_debug_offsets();
+        setup_unicode_object(&mock, &offsets, 0x160000, 11, b"hello world");
+
+        let out = read_py_str_raw(&mock, &offsets, RemoteAddress::new(0x160000), 5).unwrap();
+        assert_eq!(out, "hello");
+
+        let out = read_py_str_raw(&mock, &offsets, RemoteAddress::new(0x160000), 100).unwrap();
+        assert_eq!(out, "hello world");
+    }
+
+    #[test]
+    fn test_read_py_str_raw_small_cap_never_empty_for_nonempty_source() {
+        let mock = MockProcess::new(1234);
+        let offsets = create_unicode_test_debug_offsets();
+        setup_unicode_object(&mock, &offsets, 0x170000, 3, b"abc");
+
+        for cap in 1..=3 {
+            let out = read_py_str_raw(&mock, &offsets, RemoteAddress::new(0x170000), cap).unwrap();
+            assert_eq!(out.chars().count(), cap, "cap {cap}");
+        }
+    }
+
+    #[test]
+    fn test_read_py_str_raw_empty_source_is_empty() {
+        let mock = MockProcess::new(1234);
+        let offsets = create_unicode_test_debug_offsets();
+        setup_unicode_object(&mock, &offsets, 0x180000, 0, b"");
+
+        let out = read_py_str_raw(&mock, &offsets, RemoteAddress::new(0x180000), 100).unwrap();
+        assert_eq!(out, "");
+    }
+
+    #[test]
+    fn test_read_py_str_preview_reports_dropped_codepoints() {
+        let mock = MockProcess::new(1234);
+        let offsets = create_unicode_test_debug_offsets();
+        setup_unicode_object(&mock, &offsets, 0x190000, 11, b"hello world");
+
+        // Fits: complete, no omission.
+        let full = read_py_str_preview(&mock, &offsets, RemoteAddress::new(0x190000), 100).unwrap();
+        assert_eq!(full.value, "hello world");
+        assert_eq!(full.omitted, Omitted::None);
+
+        // Clipped: keep max_units source codepoints, count the rest. No marker
+        // in the value — that is the CLI's job.
+        let cut = read_py_str_preview(&mock, &offsets, RemoteAddress::new(0x190000), 5).unwrap();
+        assert_eq!(cut.value, "hello");
+        assert_eq!(cut.omitted, Omitted::Count(6));
+    }
+
+    #[test]
+    fn test_read_py_bytes_preview_reports_dropped_octets() {
+        let mock = MockProcess::new(1234);
+        let offsets = create_bytes_test_debug_offsets();
+        setup_bytes_object(&mock, &offsets, 0x1a0000, &[0xffu8; 10]);
+
+        let full =
+            read_py_bytes_preview(&mock, &offsets, RemoteAddress::new(0x1a0000), 100).unwrap();
+        assert_eq!(full.value, vec![0xff; 10]);
+        assert_eq!(full.omitted, Omitted::None);
+
+        // max_units counts SOURCE octets, not display width (each 0xff escapes to
+        // a 4-char `\xff`). The reader keeps 4 raw octets and reports 6 dropped.
+        let cut = read_py_bytes_preview(&mock, &offsets, RemoteAddress::new(0x1a0000), 4).unwrap();
+        assert_eq!(cut.value, vec![0xff; 4]);
+        assert_eq!(cut.omitted, Omitted::Count(6));
     }
 
     /// Helper to create debug offsets with `LongObject` offsets for testing.

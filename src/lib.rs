@@ -266,6 +266,7 @@
 //! ```
 pub mod api;
 pub mod error_messages;
+pub mod value_render;
 pub use chronon_process::children;
 pub use chronon_process::state::process_exists;
 
@@ -322,6 +323,7 @@ pub use chronon_suspend as suspension;
 pub use chronon_unwind::cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use chronon_unwind::native;
+pub use chronon_unwind::preview;
 pub use chronon_unwind::python;
 pub use chronon_unwind::stack;
 pub use chronon_unwind::stats;

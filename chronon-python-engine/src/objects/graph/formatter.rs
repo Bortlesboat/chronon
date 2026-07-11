@@ -1,203 +1,137 @@
-use super::model::{ContainerStyle, NodeId, PlannedGraph, PlannedNode};
+use super::model::{NodeId, PlannedGraph, PlannedNode};
 use super::traits::GraphAdapter;
-use crate::objects::text::{cap_to_chars, chars_count};
+use crate::preview::{Edge as PreviewEdge, Omitted, Preview, ScalarPreview, Sentinel};
+use crate::NodeKind;
 use chronon_process::ProcessMemory;
 use std::collections::HashSet;
 
-const ELLIPSIS: &str = "...";
-const EDGE_SEP: &str = ", ";
-const MIN_ANY_CHILD_BUDGET: usize = 6;
-const MIN_CONTAINER_CHILD_BUDGET: usize = 8;
-
-struct RenderCtx<'a, P, A> {
+struct BuildCtx<'a, P, A> {
     handle: &'a P,
     adapter: &'a A,
     graph: &'a PlannedGraph,
 }
 
-pub struct GraphFormatter {
+/// Maps a planned object graph into a [`Preview`] tree, emitting every planned
+/// child and recording per-container *planner* omission (children not read).
+pub struct PreviewBuilder {
     max_depth: usize,
-    max_chars: usize,
     active: HashSet<NodeId>,
 }
 
-impl GraphFormatter {
+impl PreviewBuilder {
     #[must_use]
-    pub fn new(max_depth: usize, max_chars: usize) -> Self {
+    pub fn new(max_depth: usize) -> Self {
         Self {
             max_depth,
-            max_chars,
             active: HashSet::new(),
         }
     }
 
-    pub fn render<P: ProcessMemory, A: GraphAdapter<P>>(
+    pub fn build<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         handle: &P,
         adapter: &A,
         graph: &PlannedGraph,
         root: NodeId,
-    ) -> String {
-        let ctx = RenderCtx {
+    ) -> Preview {
+        let ctx = BuildCtx {
             handle,
             adapter,
             graph,
         };
-        self.render_node(&ctx, root, 0, self.max_chars)
+        self.build_node(&ctx, root, 0)
     }
 
-    fn render_node<P: ProcessMemory, A: GraphAdapter<P>>(
+    fn build_node<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
-        ctx: &RenderCtx<'_, P, A>,
+        ctx: &BuildCtx<'_, P, A>,
         node_id: NodeId,
         depth: usize,
-        max_chars: usize,
-    ) -> String {
-        if max_chars <= ELLIPSIS.len() {
-            return ELLIPSIS[..max_chars].to_string();
-        }
+    ) -> Preview {
         if depth > self.max_depth {
-            return cap_to_chars(ELLIPSIS.to_string(), max_chars);
+            return Preview::Scalar(ScalarPreview::Sentinel(Sentinel::Unknown));
         }
         if !self.active.insert(node_id) {
-            return cap_to_chars("<recursion>".to_string(), max_chars);
+            return Preview::Scalar(ScalarPreview::Sentinel(Sentinel::Recursion));
         }
 
         let out = if let Some(node) = ctx.graph.nodes.get(&node_id) {
-            if let Some(style) = &node.summary.container_style {
-                self.render_container(ctx, node, style, depth, max_chars)
+            if node.summary.is_expandable {
+                self.build_composite(ctx, node, depth)
             } else {
-                ctx.adapter
-                    .render_scalar(ctx.handle, node_id.as_remote(), &node.summary, max_chars)
-                    .unwrap_or_else(|_| "<?>".to_string())
+                let scalar = ctx
+                    .adapter
+                    .build_scalar(ctx.handle, node_id.as_remote(), &node.summary)
+                    .unwrap_or(ScalarPreview::Sentinel(Sentinel::Unknown));
+                Preview::Scalar(scalar)
             }
         } else {
-            ELLIPSIS.to_string()
+            // Node was dropped by a quota limit before it could be summarized.
+            Preview::Scalar(ScalarPreview::Sentinel(Sentinel::Unknown))
         };
 
         self.active.remove(&node_id);
-        cap_to_chars(out, max_chars)
+        out
     }
 
-    fn render_container<P: ProcessMemory, A: GraphAdapter<P>>(
+    fn build_composite<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
-        ctx: &RenderCtx<'_, P, A>,
+        ctx: &BuildCtx<'_, P, A>,
         node: &PlannedNode,
-        style: &ContainerStyle,
         depth: usize,
-        max_chars: usize,
-    ) -> String {
-        if node.edges.is_empty() && !node.truncated {
-            return cap_to_chars(style.empty.to_string(), max_chars);
+    ) -> Preview {
+        let items = node
+            .edges
+            .iter()
+            .map(|edge| self.build_edge(ctx, edge, depth))
+            .collect();
+        Preview::Composite {
+            kind: node.summary.kind,
+            type_name: node.summary.type_name.clone(),
+            items,
+            omitted: planner_omitted(node),
         }
+    }
 
-        let prefix_len = chars_count(style.prefix.as_ref());
-        let suffix_len = chars_count(style.suffix);
-        let open_len = chars_count(style.open);
-        let close_len = chars_count(style.close);
-        let kv_sep_len = chars_count(style.kv_separator);
-
-        let mut out = String::from(style.open);
-        let mut remaining =
-            max_chars.saturating_sub(prefix_len + suffix_len + open_len + close_len);
-        let mut first_edge = true;
-        let total_items = node.edges.len();
-        let mut rendered_items = 0usize;
-        let mut omitted_for_budget = false;
-
-        'edges: for edge in &node.edges {
-            if remaining <= ELLIPSIS.len() || remaining < MIN_ANY_CHILD_BUDGET {
-                omitted_for_budget = true;
-                break;
-            }
-
-            let comma = if first_edge { "" } else { EDGE_SEP };
-            let comma_len = chars_count(comma);
-            if remaining <= comma_len {
-                omitted_for_budget = true;
-                break;
-            }
-            let edge_budget = remaining - comma_len;
-
-            let mut rendered = String::new();
-            let mut child_budget = edge_budget;
-            if let Some(label) = &edge.label {
-                let label_len = chars_count(label);
-                if child_budget < label_len + kv_sep_len + MIN_ANY_CHILD_BUDGET {
-                    omitted_for_budget = true;
-                    break;
-                }
-                rendered.push_str(label);
-                rendered.push_str(style.kv_separator);
-                child_budget -= label_len + kv_sep_len;
-            }
-
-            for (i, child) in edge.children().enumerate() {
-                if i > 0 {
-                    if child_budget < kv_sep_len + MIN_ANY_CHILD_BUDGET {
-                        omitted_for_budget = true;
-                        break 'edges;
-                    }
-                    child_budget -= kv_sep_len;
-                    rendered.push_str(style.kv_separator);
-                }
-                if child_budget < MIN_ANY_CHILD_BUDGET
-                    || (is_container_node(ctx.graph, child)
-                        && child_budget < MIN_CONTAINER_CHILD_BUDGET)
-                {
-                    omitted_for_budget = true;
-                    break 'edges;
-                }
-                let child_s = self.render_node(ctx, child, depth + 1, child_budget);
-                if child_s.is_empty() {
-                    omitted_for_budget = true;
-                    break 'edges;
-                }
-                child_budget = child_budget.saturating_sub(chars_count(&child_s));
-                rendered.push_str(&child_s);
-            }
-
-            let rendered_len = chars_count(&rendered);
-            if rendered_len > edge_budget {
-                omitted_for_budget = true;
-                break;
-            }
-
-            if !first_edge {
-                out.push_str(EDGE_SEP);
-            }
-            out.push_str(&rendered);
-            remaining = remaining.saturating_sub(comma_len + rendered_len);
-            first_edge = false;
-            rendered_items += 1;
+    fn build_edge<P: ProcessMemory, A: GraphAdapter<P>>(
+        &mut self,
+        ctx: &BuildCtx<'_, P, A>,
+        edge: &super::model::PlannedEdge,
+        depth: usize,
+    ) -> PreviewEdge {
+        let child_depth = depth + 1;
+        if let Some(label) = &edge.label {
+            return PreviewEdge::Attr {
+                label: label.clone(),
+                value: self.build_node(ctx, edge.first, child_depth),
+            };
         }
-
-        let omitted = node.truncated || omitted_for_budget || rendered_items < total_items;
-        if omitted && remaining > ELLIPSIS.len() {
-            if !first_edge && remaining >= EDGE_SEP.len() + ELLIPSIS.len() {
-                out.push_str(EDGE_SEP);
-            }
-            out.push_str(ELLIPSIS);
-        } else if style.trailing_comma_singleton && rendered_items == 1 && !omitted {
-            out.push(',');
+        match edge.second {
+            Some(second) => PreviewEdge::KeyValue {
+                key: self.build_node(ctx, edge.first, child_depth),
+                value: self.build_node(ctx, second, child_depth),
+            },
+            None => PreviewEdge::Value(self.build_node(ctx, edge.first, child_depth)),
         }
-
-        out.push_str(style.close);
-
-        if !style.prefix.is_empty() || !style.suffix.is_empty() {
-            out = format!("{}{out}{}", style.prefix, style.suffix);
-        }
-
-        cap_to_chars(out, max_chars)
     }
 }
 
-fn is_container_node(graph: &PlannedGraph, node: NodeId) -> bool {
-    graph
-        .nodes
-        .get(&node)
-        .map(|n| n.summary.container_style.is_some())
-        .unwrap_or(false)
+/// The planner-side omission for a container node: how many children the planner
+/// chose not to read. Counted when the container's size is known and exceeds
+/// what was planned, bare `Unknown` when it is truncated without a usable size
+/// (e.g. a depth cutoff), and `None` when everything was planned.
+fn planner_omitted(node: &PlannedNode) -> Omitted {
+    if !node.truncated {
+        return Omitted::None;
+    }
+    if node.summary.kind == NodeKind::Generic {
+        return Omitted::Unknown;
+    }
+    let planned = node.edges.len();
+    match node.summary.child_count_hint {
+        Some(total) if total > planned => Omitted::Count(total - planned),
+        _ => Omitted::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -205,10 +139,11 @@ mod tests {
     use super::*;
     use crate::objects::graph::model::{NodeKind, NodeSummary, PlannedEdge, PlannedNode};
     use crate::objects::graph::traits::{ChildCursor, GraphAdapter};
+    use crate::preview::AtomKind;
     use chronon_process::{ProcessMemory, RemoteAddress};
     use std::collections::HashMap;
 
-    /// Minimal adapter that renders each scalar as its node address in decimal.
+    /// Minimal adapter that builds each scalar as its node address in decimal.
     struct StubAdapter;
 
     impl<P: ProcessMemory> GraphAdapter<P> for StubAdapter {
@@ -221,7 +156,7 @@ mod tests {
                 kind: NodeKind::Int,
                 type_name: String::new(),
                 child_count_hint: None,
-                container_style: None,
+                is_expandable: false,
             })
         }
 
@@ -234,14 +169,16 @@ mod tests {
             Ok(None)
         }
 
-        fn render_scalar(
+        fn build_scalar(
             &self,
             _handle: &P,
             addr: RemoteAddress,
             _summary: &NodeSummary,
-            _max_chars: usize,
-        ) -> chronon_process::Result<String> {
-            Ok(addr.as_usize().to_string())
+        ) -> chronon_process::Result<ScalarPreview> {
+            Ok(ScalarPreview::Atom {
+                text: addr.as_usize().to_string(),
+                kind: AtomKind::Number,
+            })
         }
     }
 
@@ -253,7 +190,7 @@ mod tests {
                     kind: NodeKind::Int,
                     type_name: String::new(),
                     child_count_hint: None,
-                    container_style: None,
+                    is_expandable: false,
                 },
                 edges: vec![],
                 truncated: false,
@@ -264,7 +201,7 @@ mod tests {
 
     fn container_node(
         id: usize,
-        style: ContainerStyle,
+        kind: NodeKind,
         child_ids: &[usize],
         truncated: bool,
     ) -> (NodeId, PlannedNode) {
@@ -276,10 +213,10 @@ mod tests {
             NodeId(id),
             PlannedNode {
                 summary: NodeSummary {
-                    kind: NodeKind::Tuple,
+                    kind,
                     type_name: String::new(),
                     child_count_hint: Some(child_ids.len()),
-                    container_style: Some(style),
+                    is_expandable: true,
                 },
                 edges,
                 truncated,
@@ -288,56 +225,25 @@ mod tests {
         )
     }
 
-    fn tuple_style() -> ContainerStyle {
-        ContainerStyle {
-            open: "(",
-            close: ")",
-            empty: "()".into(),
-            prefix: "".into(),
-            suffix: "",
-            kv_separator: "",
-            trailing_comma_singleton: true,
-        }
-    }
-
-    fn list_style() -> ContainerStyle {
-        ContainerStyle {
-            open: "[",
-            close: "]",
-            empty: "[]".into(),
-            prefix: "".into(),
-            suffix: "",
-            kv_separator: "",
-            trailing_comma_singleton: false,
-        }
-    }
-
     fn mock() -> chronon_process::MockProcess {
         chronon_process::MockProcess::new(0)
     }
 
-    #[test]
-    fn single_element_tuple_has_trailing_comma() {
-        let handle = mock();
-        let (root_id, root_node) = container_node(100, tuple_style(), &[1], false);
-        let (child_id, child_node) = scalar_node(1);
-        let mut nodes = HashMap::new();
-        nodes.insert(root_id, root_node);
-        nodes.insert(child_id, child_node);
-        let graph = PlannedGraph {
-            roots: vec![root_id],
-            nodes,
-        };
+    fn atom_text(pv: &Preview) -> &str {
+        match pv {
+            Preview::Scalar(ScalarPreview::Atom { text, .. }) => text,
+            other => panic!("expected atom, got {other:?}"),
+        }
+    }
 
-        let mut fmt = GraphFormatter::new(4, 256);
-        let result = fmt.render(&handle, &StubAdapter, &graph, root_id);
-        assert_eq!(result, "(1,)");
+    fn build(graph: &PlannedGraph, root: NodeId) -> Preview {
+        let handle = mock();
+        PreviewBuilder::new(4).build(&handle, &StubAdapter, graph, root)
     }
 
     #[test]
-    fn multi_element_tuple_no_trailing_comma() {
-        let handle = mock();
-        let (root_id, root_node) = container_node(100, tuple_style(), &[1, 2, 3], false);
+    fn maps_container_children_into_edges() {
+        let (root_id, root_node) = container_node(100, NodeKind::Tuple, &[1, 2, 3], false);
         let mut nodes = HashMap::new();
         nodes.insert(root_id, root_node);
         for id in [1, 2, 3] {
@@ -349,15 +255,31 @@ mod tests {
             nodes,
         };
 
-        let mut fmt = GraphFormatter::new(4, 256);
-        let result = fmt.render(&handle, &StubAdapter, &graph, root_id);
-        assert_eq!(result, "(1, 2, 3)");
+        let Preview::Composite {
+            kind,
+            items,
+            omitted,
+            ..
+        } = build(&graph, root_id)
+        else {
+            panic!("expected composite");
+        };
+        assert_eq!(kind, NodeKind::Tuple);
+        assert_eq!(omitted, Omitted::None);
+        assert_eq!(items.len(), 3);
+        let texts: Vec<&str> = items
+            .iter()
+            .map(|e| match e {
+                PreviewEdge::Value(v) => atom_text(v),
+                other => panic!("expected value edge, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, ["1", "2", "3"]);
     }
 
     #[test]
-    fn empty_tuple_renders_parens() {
-        let handle = mock();
-        let (root_id, root_node) = container_node(100, tuple_style(), &[], false);
+    fn empty_container_has_no_items_and_no_omission() {
+        let (root_id, root_node) = container_node(100, NodeKind::Tuple, &[], false);
         let mut nodes = HashMap::new();
         nodes.insert(root_id, root_node);
         let graph = PlannedGraph {
@@ -365,15 +287,18 @@ mod tests {
             nodes,
         };
 
-        let mut fmt = GraphFormatter::new(4, 256);
-        let result = fmt.render(&handle, &StubAdapter, &graph, root_id);
-        assert_eq!(result, "()");
+        let Preview::Composite { items, omitted, .. } = build(&graph, root_id) else {
+            panic!("expected composite");
+        };
+        assert!(items.is_empty());
+        assert_eq!(omitted, Omitted::None);
     }
 
     #[test]
-    fn single_element_list_no_trailing_comma() {
-        let handle = mock();
-        let (root_id, root_node) = container_node(100, list_style(), &[1], false);
+    fn truncated_container_reports_counted_planner_omission() {
+        // child_count_hint says 5 total; only 1 child planned -> Count(4).
+        let (root_id, mut root_node) = container_node(100, NodeKind::Tuple, &[1], true);
+        root_node.summary.child_count_hint = Some(5);
         let (child_id, child_node) = scalar_node(1);
         let mut nodes = HashMap::new();
         nodes.insert(root_id, root_node);
@@ -383,17 +308,16 @@ mod tests {
             nodes,
         };
 
-        let mut fmt = GraphFormatter::new(4, 256);
-        let result = fmt.render(&handle, &StubAdapter, &graph, root_id);
-        assert_eq!(result, "[1]");
+        let Preview::Composite { omitted, .. } = build(&graph, root_id) else {
+            panic!("expected composite");
+        };
+        assert_eq!(omitted, Omitted::Count(4));
     }
 
     #[test]
-    fn truncated_single_element_tuple_no_trailing_comma() {
-        // When the container is truncated (more items than shown), we get
-        // "..." instead of a trailing comma, even for tuples.
-        let handle = mock();
-        let (root_id, root_node) = container_node(100, tuple_style(), &[1], true);
+    fn truncated_without_usable_hint_is_unknown() {
+        let (root_id, mut root_node) = container_node(100, NodeKind::Tuple, &[1], true);
+        root_node.summary.child_count_hint = None;
         let (child_id, child_node) = scalar_node(1);
         let mut nodes = HashMap::new();
         nodes.insert(root_id, root_node);
@@ -403,15 +327,30 @@ mod tests {
             nodes,
         };
 
-        let mut fmt = GraphFormatter::new(4, 256);
-        let result = fmt.render(&handle, &StubAdapter, &graph, root_id);
-        assert!(
-            result.contains("..."),
-            "truncated tuple should show ellipsis, got: {result}"
-        );
-        assert!(
-            !result.ends_with(",)"),
-            "truncated tuple should not have trailing comma, got: {result}"
-        );
+        let Preview::Composite { omitted, .. } = build(&graph, root_id) else {
+            panic!("expected composite");
+        };
+        assert_eq!(omitted, Omitted::Unknown);
+    }
+
+    #[test]
+    fn missing_child_node_becomes_unknown_sentinel() {
+        // Root references child id 1, but the graph has no such node (quota drop).
+        let (root_id, root_node) = container_node(100, NodeKind::Tuple, &[1], false);
+        let mut nodes = HashMap::new();
+        nodes.insert(root_id, root_node);
+        let graph = PlannedGraph {
+            roots: vec![root_id],
+            nodes,
+        };
+
+        let Preview::Composite { items, .. } = build(&graph, root_id) else {
+            panic!("expected composite");
+        };
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            PreviewEdge::Value(Preview::Scalar(ScalarPreview::Sentinel(Sentinel::Unknown))) => {}
+            other => panic!("expected unknown sentinel, got {other:?}"),
+        }
     }
 }

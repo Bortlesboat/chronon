@@ -11,7 +11,7 @@ use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
 use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
 pub use chronon_python_engine::objects::code::parse_linetable;
-use chronon_python_engine::objects::reading::{read_py_bytes, read_py_str};
+use chronon_python_engine::objects::reading::{read_py_bytes_raw, read_py_str_raw};
 use chronon_python_engine::objects::remote::RemoteCodeObject;
 use chronon_python_engine::{CodeObjectAddr, FrameInfo, LocationInfo, TLBCIndex};
 
@@ -214,7 +214,7 @@ fn get_or_read_code_metadata<
             })?;
 
     let qualname_addr = code_object.qualname();
-    let func = read_py_str(
+    let func = read_py_str_raw(
         &unwinder.handle,
         &unwinder.debug_offsets,
         qualname_addr,
@@ -228,7 +228,7 @@ fn get_or_read_code_metadata<
     })?;
 
     let filename_addr = code_object.filename();
-    let file = read_py_str(
+    let file = read_py_str_raw(
         &unwinder.handle,
         &unwinder.debug_offsets,
         filename_addr,
@@ -242,7 +242,7 @@ fn get_or_read_code_metadata<
     })?;
 
     let linetable_addr = code_object.linetable();
-    let linetable = read_py_bytes(
+    let linetable = read_py_bytes_raw(
         &unwinder.handle,
         &unwinder.debug_offsets,
         linetable_addr,

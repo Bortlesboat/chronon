@@ -16,7 +16,7 @@ use chronon_process::debug_log;
 use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
 use chronon_python_engine::buffer::get_member_usize;
 use chronon_python_engine::constants::FRAME_CACHE_MAX_FRAMES;
-use chronon_python_engine::objects::reading::{read_ptr, read_py_str};
+use chronon_python_engine::objects::reading::{read_ptr, read_py_str_raw};
 use chronon_python_engine::objects::remote::RemoteInterpreterFrame;
 use chronon_python_engine::offsets::{
     FRAME_OWNED_BY_FRAME_OBJECT, FRAME_OWNED_BY_GENERATOR, FRAME_OWNED_BY_INTERPRETER,
@@ -662,8 +662,8 @@ struct FrameOutputBuffers<'a> {
 ///
 /// 256 bytes covers any sane dotted module name; anything beyond that is
 /// almost certainly garbage memory or a hostile target trying to make us
-/// allocate a lot. `read_py_str` will truncate with an ellipsis past the cap.
-const MAX_IMPORT_NAME_LEN: isize = 256;
+/// allocate a lot. `read_py_str_raw` caps the read to this many codepoints.
+const MAX_IMPORT_NAME_LEN: usize = 256;
 
 const FROZEN_IMPORTLIB_BOOTSTRAP: &str = "<frozen importlib._bootstrap>";
 const FIND_AND_LOAD_UNLOCKED: &str = "_find_and_load_unlocked";
@@ -718,7 +718,7 @@ impl ImportTracker {
             // New importlib region begins — flush any prior region first.
             self.flush(max_addrs, output);
             if !localsplus0.is_null() {
-                if let Ok(name) = read_py_str(
+                if let Ok(name) = read_py_str_raw(
                     &unwinder.handle,
                     &unwinder.debug_offsets,
                     localsplus0,

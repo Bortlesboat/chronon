@@ -6,8 +6,8 @@ mod planner;
 mod quota;
 mod traits;
 
-pub use formatter::GraphFormatter;
-pub use model::{ContainerStyle, NodeId, NodeKind, NodeSummary};
+pub use formatter::PreviewBuilder;
+pub use model::{NodeId, NodeKind, NodeSummary};
 pub use planner::GraphPlanner;
 pub use quota::{TraversalQuota, TraversalQuotaState};
 pub use traits::{ChildCursor, CursorItem, GraphAdapter};

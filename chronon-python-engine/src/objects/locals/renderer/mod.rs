@@ -14,15 +14,17 @@ mod tuple;
 mod type_object;
 
 use crate::objects::graph::{
-    ChildCursor, GraphAdapter, GraphFormatter, GraphPlanner, NodeId, NodeKind, NodeSummary,
+    ChildCursor, GraphAdapter, GraphPlanner, NodeId, NodeKind, NodeSummary, PreviewBuilder,
     TraversalQuota, TraversalQuotaState,
 };
-use crate::objects::locals::utils::{escape_and_quote_string, format_bytes};
-use crate::objects::reading::{read_py_bytes, read_py_long, read_py_str};
+use crate::objects::reading::{
+    read_py_bytes_preview, read_py_long, read_py_str_preview, read_py_str_raw,
+};
 use crate::offsets::{
     PyDebugOffsets, PY_TPFLAGS_BYTES_SUBCLASS, PY_TPFLAGS_DICT_SUBCLASS, PY_TPFLAGS_LIST_SUBCLASS,
     PY_TPFLAGS_LONG_SUBCLASS, PY_TPFLAGS_TUPLE_SUBCLASS, PY_TPFLAGS_UNICODE_SUBCLASS,
 };
+use crate::preview::{AtomKind, Bounded, Preview, ScalarPreview, Sentinel};
 use chronon_process::{ProcessMemory, RemoteAddress};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -35,8 +37,8 @@ use type_object::{read_object_type_addr, read_type_name, TypeInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalBinding {
-    pub name: String,
-    pub value: String,
+    pub name: Bounded<String>,
+    pub value: Preview,
     pub kind: NodeKind,
     pub is_argument: bool,
 }
@@ -61,7 +63,7 @@ const DEFAULT_MAX_TYPE_NAME: usize = 96;
 // preview so a huge module still cannot produce unbounded output.
 const MAPPING_BINDING_SAFETY_LIMIT: usize = 16 * 1024;
 const MAPPING_SCAN_SAFETY_LIMIT: usize = MAPPING_BINDING_SAFETY_LIMIT * 4;
-const MAPPING_PREVIEW_NAME_CHARS: isize = 96;
+const MAPPING_PREVIEW_NAME_CHARS: usize = 96;
 const MAPPING_PREVIEW_LIMITS: RenderLimits = RenderLimits {
     max_value_chars: 160,
     max_container_items: 8,
@@ -117,7 +119,7 @@ pub struct Renderer<'a, P: ProcessMemory> {
     quota_state: TraversalQuotaState,
     object_type_cache: RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
     scalar_printer_cache: RefCell<HashMap<RemoteAddress, Option<printers::ScalarPrinter>>>,
-    scalar_repr_cache: RefCell<HashMap<RemoteAddress, Option<String>>>,
+    scalar_repr_cache: RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
     slot_attrs_cache: RefCell<HashMap<RemoteAddress, object_slots::SlotAttrRead>>,
 }
 
@@ -134,7 +136,6 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
                 .max_object_attrs
                 .max(limits.max_object_attr_candidates),
             limits.max_render_depth,
-            limits.max_value_chars,
         );
         Self {
             handle,
@@ -154,9 +155,15 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
         self.quota_state = TraversalQuotaState::new();
     }
 
-    pub fn render(&mut self, addr: RemoteAddress) -> (NodeKind, String) {
+    pub fn render(&mut self, addr: RemoteAddress) -> (NodeKind, Preview) {
         if addr.is_null() {
-            return (NodeKind::None, "None".to_string());
+            return (
+                NodeKind::None,
+                Preview::Scalar(ScalarPreview::Atom {
+                    text: "None".to_string(),
+                    kind: AtomKind::Constant,
+                }),
+            );
         }
 
         let adapter = PythonGraphAdapter {
@@ -173,7 +180,10 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             Ok(g) => g,
             Err(_) => {
                 self.quota_state = planner.state();
-                return (NodeKind::Generic, "<?>".to_string());
+                return (
+                    NodeKind::Generic,
+                    Preview::Scalar(ScalarPreview::Sentinel(Sentinel::Unknown)),
+                );
             }
         };
         self.quota_state = planner.state();
@@ -189,9 +199,9 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             .map(|n| n.summary.kind)
             .unwrap_or(NodeKind::Generic);
 
-        let mut formatter = GraphFormatter::new(self.quota.max_depth, self.quota.max_chars);
-        let text = formatter.render(self.handle, &adapter, &graph, root);
-        (kind, text)
+        let mut builder = PreviewBuilder::new(self.quota.max_depth);
+        let preview = builder.build(self.handle, &adapter, &graph, root);
+        (kind, preview)
     }
 }
 
@@ -226,7 +236,8 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
             continue;
         };
 
-        let Ok(name) = read_py_str(handle, offsets, entry.first, MAPPING_PREVIEW_NAME_CHARS) else {
+        let Ok(name) = read_py_str_raw(handle, offsets, entry.first, MAPPING_PREVIEW_NAME_CHARS)
+        else {
             continue;
         };
         if render_mode == LocalRenderMode::Normal && object::is_dunder_name(&name) {
@@ -236,7 +247,7 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
         renderer.reset_quota_state();
         let (kind, value) = renderer.render(value_addr);
         bindings.push(LocalBinding {
-            name: object::format_attr_name(name),
+            name: Bounded::complete(name),
             value,
             kind,
             is_argument: false,
@@ -269,7 +280,7 @@ struct PythonGraphAdapter<'a> {
     render_mode: LocalRenderMode,
     object_type_cache: &'a RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
     scalar_printer_cache: &'a RefCell<HashMap<RemoteAddress, Option<printers::ScalarPrinter>>>,
-    scalar_repr_cache: &'a RefCell<HashMap<RemoteAddress, Option<String>>>,
+    scalar_repr_cache: &'a RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
     slot_attrs_cache: &'a RefCell<HashMap<RemoteAddress, object_slots::SlotAttrRead>>,
 }
 
@@ -315,7 +326,7 @@ impl PythonGraphAdapter<'_> {
         addr: RemoteAddress,
         type_name: &str,
         max_chars: usize,
-    ) -> chronon_process::Result<Option<String>> {
+    ) -> chronon_process::Result<Option<ScalarPreview>> {
         if let Some(cached) = self.scalar_repr_cache.borrow().get(&addr).cloned() {
             return Ok(cached);
         }
@@ -338,7 +349,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 kind: NodeKind::None,
                 type_name: "NoneType".to_string(),
                 child_count_hint: Some(0),
-                container_style: None,
+                is_expandable: false,
             });
         }
 
@@ -347,28 +358,19 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 kind: NodeKind::None,
                 type_name: String::new(),
                 child_count_hint: Some(0),
-                container_style: None,
+                is_expandable: false,
             });
         };
-        let (kind, type_name) =
+        let (kind, mut type_name) =
             classify_type(handle, self.offsets, self.limits.max_type_name, type_addr)?;
-        let (child_count_hint, container_style) = match kind {
-            NodeKind::List => (
-                read_list_len(handle, self.offsets, addr).ok(),
-                Some(list::container_style()),
-            ),
-            NodeKind::Tuple => (
-                read_tuple_len(handle, self.offsets, addr).ok(),
-                Some(tuple::container_style()),
-            ),
+        let (child_count_hint, is_expandable) = match kind {
+            NodeKind::List => (read_list_len(handle, self.offsets, addr).ok(), true),
+            NodeKind::Tuple => (read_tuple_len(handle, self.offsets, addr).ok(), true),
             NodeKind::Dict => (
                 read_dict_nentries_hint(handle, self.offsets, addr).ok(),
-                Some(dict::container_style()),
+                true,
             ),
-            NodeKind::Set => (
-                read_set_used_hint(handle, self.offsets, addr).ok(),
-                Some(set::container_style(&type_name)),
-            ),
+            NodeKind::Set => (read_set_used_hint(handle, self.offsets, addr).ok(), true),
             NodeKind::Generic => {
                 if self
                     .scalar_repr_for(handle, addr, &type_name, self.limits.max_value_chars)
@@ -376,7 +378,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                     .flatten()
                     .is_some()
                 {
-                    (None, None)
+                    (None, false)
                 } else if let Some(attr_count) = object::read_attr_count_hint(
                     handle,
                     self.offsets,
@@ -388,31 +390,29 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 .flatten()
                 .filter(|count| *count > 0)
                 {
-                    (
-                        Some(attr_count),
-                        Some(object::container_style(
-                            &object::display_name(
-                                handle,
-                                self.offsets,
-                                addr,
-                                &type_name,
-                                self.limits.max_type_name,
-                            )
-                            .unwrap_or_else(|_| type_name.clone()),
-                        )),
+                    // Resolve the display name (metaclass/type-subclass aware) into
+                    // `type_name` so the CLI can label the object without another read.
+                    type_name = object::display_name(
+                        handle,
+                        self.offsets,
+                        addr,
+                        &type_name,
+                        self.limits.max_type_name,
                     )
+                    .unwrap_or_else(|_| type_name.clone());
+                    (Some(attr_count), true)
                 } else {
-                    (None, None)
+                    (None, false)
                 }
             }
-            _ => (None, None),
+            _ => (None, false),
         };
 
         Ok(NodeSummary {
             kind,
             type_name,
             child_count_hint,
-            container_style,
+            is_expandable,
         })
     }
 
@@ -441,24 +441,36 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
         Ok(cursor)
     }
 
-    fn render_scalar(
+    fn build_scalar(
         &self,
         handle: &P,
         addr: RemoteAddress,
         summary: &NodeSummary,
-        max_chars: usize,
-    ) -> chronon_process::Result<String> {
+    ) -> chronon_process::Result<ScalarPreview> {
+        let max_units = self.limits.max_value_chars;
         match summary.kind {
-            NodeKind::None => Ok("None".to_string()),
-            NodeKind::Bool => read_py_long(handle, self.offsets, addr)
-                .map(|v| if v != 0 { "True" } else { "False" }.to_string()),
-            NodeKind::Int => read_py_long(handle, self.offsets, addr).map(|v| v.to_string()),
-            NodeKind::Float => float::render_scalar(handle, self.offsets, addr),
-            NodeKind::String => read_py_str(handle, self.offsets, addr, max_chars as isize)
-                .map(|s| escape_and_quote_string(&s)),
-            NodeKind::Bytes => {
-                read_py_bytes(handle, self.offsets, addr, max_chars as isize).map(format_bytes)
+            NodeKind::None => Ok(ScalarPreview::Atom {
+                text: "None".to_string(),
+                kind: AtomKind::Constant,
+            }),
+            NodeKind::Bool => {
+                read_py_long(handle, self.offsets, addr).map(|v| ScalarPreview::Atom {
+                    text: if v != 0 { "True" } else { "False" }.to_string(),
+                    kind: AtomKind::Constant,
+                })
             }
+            NodeKind::Int => {
+                read_py_long(handle, self.offsets, addr).map(|v| ScalarPreview::Atom {
+                    text: v.to_string(),
+                    kind: AtomKind::Number,
+                })
+            }
+            NodeKind::Float => float::build_scalar(handle, self.offsets, addr),
+            NodeKind::String => {
+                read_py_str_preview(handle, self.offsets, addr, max_units).map(ScalarPreview::Str)
+            }
+            NodeKind::Bytes => read_py_bytes_preview(handle, self.offsets, addr, max_units)
+                .map(ScalarPreview::Bytes),
             NodeKind::Generic
             | NodeKind::List
             | NodeKind::Tuple
@@ -466,7 +478,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             | NodeKind::Set => {
                 if summary.kind == NodeKind::Generic {
                     if let Some(repr) = self
-                        .scalar_repr_for(handle, addr, &summary.type_name, max_chars)
+                        .scalar_repr_for(handle, addr, &summary.type_name, max_units)
                         .ok()
                         .flatten()
                     {
@@ -478,7 +490,10 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 } else {
                     summary.type_name.as_str()
                 };
-                Ok(format!("<{name} at 0x{:x}>", addr.as_usize()))
+                Ok(ScalarPreview::Addr {
+                    type_name: name.to_string(),
+                    addr: addr.as_usize(),
+                })
             }
         }
     }

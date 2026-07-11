@@ -1,20 +1,7 @@
 use chronon_process::RemoteAddress;
-use std::borrow::Cow;
 use std::collections::HashMap;
 
-/// Delimiter and bracket configuration for rendering a container type.
-#[derive(Debug, Clone)]
-pub struct ContainerStyle {
-    pub open: &'static str,
-    pub close: &'static str,
-    pub empty: Cow<'static, str>,
-    pub prefix: Cow<'static, str>,
-    pub suffix: &'static str,
-    pub kv_separator: &'static str,
-    /// When true, a trailing comma is appended after the last element when
-    /// the container holds exactly one item (e.g. Python's `(42,)`).
-    pub trailing_comma_singleton: bool,
-}
+use crate::preview::Bounded;
 
 /// Opaque handle for a node in the planned object graph, derived from its
 /// remote address so that identity is stable across planning and rendering.
@@ -61,8 +48,7 @@ impl NodeKind {
 /// Summary produced by [`GraphAdapter::summarize`] for a single remote object.
 ///
 /// Captures just enough information for the planner to decide whether to
-/// expand children and for the formatter to choose delimiters, without
-/// reading the full object content yet.
+/// expand children, without reading the full object content yet.
 #[derive(Debug, Clone)]
 pub struct NodeSummary {
     /// Coarse type tag that drives renderer dispatch.
@@ -73,8 +59,10 @@ pub struct NodeSummary {
     /// Estimated child count (e.g. `ob_size` for tuples), used by the planner
     /// to decide how many edges to budget.  `None` for scalars.
     pub child_count_hint: Option<usize>,
-    /// Delimiter/bracket style for containers; `None` for scalars.
-    pub container_style: Option<ContainerStyle>,
+    /// True when this node is a container/object whose children the planner
+    /// should expand; false for scalars. The CLI derives the actual brackets
+    /// from `kind` + `type_name`.
+    pub is_expandable: bool,
 }
 
 /// A single edge in the planned graph — either a one-child edge (list/tuple/set
@@ -82,24 +70,20 @@ pub struct NodeSummary {
 /// edge (object attribute).
 #[derive(Debug, Clone)]
 pub struct PlannedEdge {
-    pub label: Option<String>,
+    pub label: Option<Bounded<String>>,
     pub first: NodeId,
     pub second: Option<NodeId>,
 }
 
 impl PlannedEdge {
     #[must_use]
-    pub fn new(label: Option<String>, first: NodeId, second: Option<NodeId>) -> Self {
+    pub fn new(label: Option<Bounded<String>>, first: NodeId, second: Option<NodeId>) -> Self {
         debug_assert!(label.is_none() || second.is_none());
         Self {
             label,
             first,
             second,
         }
-    }
-
-    pub fn children(&self) -> impl Iterator<Item = NodeId> {
-        std::iter::once(self.first).chain(self.second)
     }
 }
 
@@ -117,7 +101,8 @@ pub struct PlannedNode {
 }
 
 /// The complete planned object graph: a set of roots and the nodes reachable
-/// from them, ready to be rendered by [`super::GraphFormatter`].
+/// from them, ready to be turned into a [`crate::preview::Preview`] tree by
+/// [`super::PreviewBuilder`].
 #[derive(Debug, Clone, Default)]
 pub struct PlannedGraph {
     pub roots: Vec<NodeId>,
