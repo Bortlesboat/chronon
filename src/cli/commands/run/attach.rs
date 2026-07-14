@@ -40,6 +40,49 @@ use super::session::{print_profiling_banner, run_profiling_session, ProfilingSes
 use super::startup;
 use super::RunConfig;
 
+/// A parent waiting on our piped stderr cannot drain it while we suspend that
+/// same parent. Give Chronon a private, non-blocking pipe endpoint so changing
+/// its flags does not also change the inherited endpoint in the parent.
+#[cfg(target_os = "linux")]
+fn prevent_parent_stderr_deadlock(pid: i32, config: &RunConfig) {
+    if nix::unistd::getppid().as_raw() != pid
+        || !(config.opts.capture.blocking || config.opts.capture.native_enabled())
+    {
+        return;
+    }
+    let _ = replace_with_nonblocking_pipe(libc::STDERR_FILENO);
+}
+
+#[cfg(target_os = "linux")]
+fn replace_with_nonblocking_pipe(fd: std::os::fd::RawFd) -> nix::Result<bool> {
+    use nix::fcntl::{fcntl, open, FcntlArg, OFlag};
+    use nix::sys::stat::{fstat, Mode, SFlag};
+    use nix::unistd::{close, dup2};
+
+    let kind = SFlag::from_bits_truncate(fstat(fd)?.st_mode) & SFlag::S_IFMT;
+    if kind != SFlag::S_IFIFO {
+        return Ok(false);
+    }
+    let flags = OFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFL)?);
+    if flags.contains(OFlag::O_NONBLOCK) {
+        return Ok(true);
+    }
+
+    // dup/dup2 alone would still share the same open file description, and
+    // therefore the same status flags, with the parent. Reopening the pipe via
+    // procfs creates a distinct open file description for Chronon.
+    let access_mode = flags & OFlag::O_ACCMODE;
+    let private_fd = open(
+        format!("/proc/self/fd/{fd}").as_str(),
+        access_mode | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let replaced = dup2(private_fd, fd);
+    let _ = close(private_fd);
+    replaced?;
+    Ok(true)
+}
+
 fn extract_cpython_version(text: &str) -> Option<&str> {
     let start = text.find("CPython ")? + "CPython ".len();
     let remainder = &text[start..];
@@ -168,6 +211,9 @@ fn internal_native_only_capture() -> crate::cli::CaptureOptions {
 /// Probes the target until it becomes ready for the requested profiling mode,
 /// then runs the profiling session until interrupted or the duration elapses.
 pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, config: &RunConfig) {
+    #[cfg(target_os = "linux")]
+    prevent_parent_stderr_deadlock(pid, config);
+
     let mode = config.opts.capture.profiling_mode_for_output(config.format);
     let unwinder_config = config.opts.capture.to_unwinder_config(mode);
     let internal_subprocess = internal_subprocess_profiler_active();

@@ -46,8 +46,8 @@ perf.data
 perf.data.old
 perf_user.data
 myperf.dat
-profile.json
-profile.json.gz
+profile*.json
+profile*.json.gz
 flamegraph.svg
 flamegraph.html
 flame*.html
