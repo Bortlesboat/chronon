@@ -96,7 +96,7 @@ impl LocalsReader {
         let slots = read_localsplus_slots(handle, debug_offsets, frame_addr, layout.names.len())?;
         let mut out = Vec::with_capacity(layout.names.len());
 
-        let limits = RenderLimits::default();
+        let limits = RenderLimits::for_mode(render_mode);
 
         let mut renderer = Renderer::new(handle, debug_offsets, limits, render_mode);
         for (idx, (name, addr)) in layout.names.iter().zip(&slots).enumerate() {

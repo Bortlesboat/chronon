@@ -10,6 +10,7 @@ use layout::{continuation_connector, ARGUMENTS_TITLE, GLOBALS_TITLE, LOCALS_TITL
 pub fn format_frame_locals(
     locals: &chronon::python::FrameLocals,
     is_last_frame: bool,
+    no_truncate: bool,
 ) -> Vec<String> {
     if locals.bindings.is_empty() && !locals.truncated() {
         return Vec::new();
@@ -27,7 +28,14 @@ pub fn format_frame_locals(
         if let Some(line) = inline_arguments(connector, args.clone(), width) {
             lines.push(line);
         } else {
-            render_bindings_section(&mut lines, connector, ARGUMENTS_TITLE, args, width);
+            render_bindings_section(
+                &mut lines,
+                connector,
+                ARGUMENTS_TITLE,
+                args,
+                width,
+                no_truncate,
+            );
         }
     }
 
@@ -49,6 +57,7 @@ pub fn format_frame_locals(
                 .iter()
                 .filter(|binding| !binding.is_argument),
             width,
+            no_truncate,
         );
         if locals.truncated() {
             push_omitted_marker(&mut lines, connector, locals.is_globals_namespace());

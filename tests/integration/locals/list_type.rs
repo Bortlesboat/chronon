@@ -30,3 +30,32 @@ fn assert_list_locals(threads: Vec<std::collections::HashMap<String, Vec<BoundVa
     assert!(local.contains("[1, 2, 3"), "got {local}");
     assert!(arg.contains("[1, 2, 3"), "got {arg}");
 }
+
+#[test]
+fn test_verbose_wide_list_is_not_truncated_process() {
+    // 50 elements is well past the normal 16-item container cap; verbose must
+    // capture every element with no `...(+N)` marker.
+    let threads = run_script_and_get_frame_data_with_mode_and_frames(
+        &simple_roundtrip_script("list(range(50))"),
+        true,
+        chronon::LocalRenderMode::Verbose,
+        &["first_func"],
+    );
+    let local = frame_binding_full(&threads, &["first_func"], "first_func", "the_local");
+
+    let expected = format!(
+        "[{}]",
+        (0..50)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert_eq!(
+        local, expected,
+        "expected full 50-element list, got {local}"
+    );
+    assert!(
+        !local.contains("..."),
+        "expected no truncation marker in verbose output: {local}"
+    );
+}

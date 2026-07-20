@@ -385,3 +385,43 @@ fn assert_recursive_containers(threads: Vec<std::collections::HashMap<String, Ve
         "expected recursion/truncation marker in {local}"
     );
 }
+
+#[test]
+fn test_verbose_recursive_container_terminates_via_cycle_guard() {
+    // Verbose lifts the depth cap, so a self-referential container must be
+    // stopped by the preview builder's cycle guard, not by a depth limit. The
+    // walk must terminate and mark the back-edge as `<recursion>`.
+    let script = r#"
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def first_func():
+    x = [1, 2]
+    x.append(x)
+    the_local = x
+    second_func(the_local)
+
+def second_func(the_argument):
+    sock.sendall(b"ready")
+    time.sleep(10_000)
+
+first_func()
+"#;
+    let threads = run_script_and_get_frame_data_with_mode_and_frames(
+        script,
+        true,
+        chronon::LocalRenderMode::Verbose,
+        &["first_func"],
+    );
+    let local = frame_binding_full(&threads, &["first_func"], "first_func", "the_local");
+    // Non-back-edge elements are present in full, and the cycle is broken with a
+    // recursion sentinel rather than looping forever.
+    assert!(
+        local.contains("<recursion>"),
+        "expected recursion marker in {local}"
+    );
+    assert!(
+        local.starts_with("[1, 2"),
+        "expected full leading elements in {local}"
+    );
+}

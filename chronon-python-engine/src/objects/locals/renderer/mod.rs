@@ -58,6 +58,11 @@ const OBJECT_ATTR_SCAN_BUDGET_MULTIPLIER: usize = 4;
 const DEFAULT_MAX_OBJECT_ATTR_CANDIDATES: usize =
     DEFAULT_MAX_OBJECT_ATTRS * OBJECT_ATTR_SCAN_BUDGET_MULTIPLIER;
 const DEFAULT_MAX_TYPE_NAME: usize = 96;
+// Verbose keeps value/name length bounded — just far above norma mode — while
+// leaving container breadth and object-attribute counts uncapped, since every
+// cursor iterates one element at a time with no count-sized allocation.
+const VERBOSE_MAX_VALUE_CHARS: usize = 1 << 20; // 1 MiB of codepoints/octets
+const VERBOSE_MAX_NAME_CHARS: usize = 64 * 1024;
 // Mapping-backed module globals can be legitimately wide. Keep only a high
 // safety cap on the number of bindings while rendering each value as a compact
 // preview so a huge module still cannot produce unbounded output.
@@ -97,6 +102,27 @@ impl Default for RenderLimits {
 }
 
 impl RenderLimits {
+    #[must_use]
+    pub fn verbose() -> Self {
+        let default = Self::default();
+        Self {
+            max_value_chars: VERBOSE_MAX_VALUE_CHARS,
+            max_container_items: usize::MAX,
+            max_object_attrs: usize::MAX,
+            max_object_attr_candidates: usize::MAX,
+            max_render_depth: default.max_render_depth,
+            max_type_name: default.max_type_name,
+        }
+    }
+
+    #[must_use]
+    pub fn for_mode(render_mode: LocalRenderMode) -> Self {
+        match render_mode {
+            LocalRenderMode::Verbose => Self::verbose(),
+            LocalRenderMode::Normal => Self::default(),
+        }
+    }
+
     fn object_attr_limits(self) -> object::ObjectAttrLimits {
         object::ObjectAttrLimits::new(self.max_object_attrs, self.max_object_attr_candidates)
     }
@@ -130,13 +156,16 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
         limits: RenderLimits,
         render_mode: LocalRenderMode,
     ) -> Self {
-        let quota = TraversalQuota::from_render_limits(
-            limits.max_container_items,
-            limits
-                .max_object_attrs
-                .max(limits.max_object_attr_candidates),
-            limits.max_render_depth,
-        );
+        let quota = match render_mode {
+            LocalRenderMode::Verbose => TraversalQuota::breadth_unbounded(limits.max_render_depth),
+            LocalRenderMode::Normal => TraversalQuota::from_render_limits(
+                limits.max_container_items,
+                limits
+                    .max_object_attrs
+                    .max(limits.max_object_attr_candidates),
+                limits.max_render_depth,
+            ),
+        };
         Self {
             handle,
             offsets,
@@ -221,9 +250,14 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
         return Ok((Vec::new(), false));
     }
 
+    let (limits, name_chars) = match render_mode {
+        LocalRenderMode::Verbose => (RenderLimits::verbose(), VERBOSE_MAX_NAME_CHARS),
+        LocalRenderMode::Normal => (MAPPING_PREVIEW_LIMITS, MAPPING_PREVIEW_NAME_CHARS),
+    };
+
     let mut cursor =
         DictCursor::new(handle, offsets, mapping_addr)?.with_scan_limit(MAPPING_SCAN_SAFETY_LIMIT);
-    let mut renderer = Renderer::new(handle, offsets, MAPPING_PREVIEW_LIMITS, render_mode);
+    let mut renderer = Renderer::new(handle, offsets, limits, render_mode);
     let mut bindings = Vec::new();
     let mut omitted = false;
 
@@ -236,8 +270,7 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
             continue;
         };
 
-        let Ok(name) = read_py_str_raw(handle, offsets, entry.first, MAPPING_PREVIEW_NAME_CHARS)
-        else {
+        let Ok(name) = read_py_str_raw(handle, offsets, entry.first, name_chars) else {
             continue;
         };
         if render_mode == LocalRenderMode::Normal && object::is_dunder_name(&name) {

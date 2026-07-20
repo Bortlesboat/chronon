@@ -989,6 +989,7 @@ fn print_results(
     print_dump_header(out, header)?;
 
     let filters = display_filters(opts);
+    let locals_no_truncate = opts.capture.locals_mode == Some(chronon::LocalRenderMode::Verbose);
     let mut source_provider = SourceProvider::new();
     let mut formatter = build_frame_formatter(opts, &mut source_provider, python_version);
 
@@ -1052,6 +1053,7 @@ fn print_results(
                                 let local_lines = super::dump_locals::format_frame_locals(
                                     frame_locals,
                                     is_last_frame,
+                                    locals_no_truncate,
                                 );
                                 if rendered_frame.has_source() && !local_lines.is_empty() {
                                     writeln!(out)?;

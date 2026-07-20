@@ -44,8 +44,10 @@ fn push_binding_lines(
     connector: &str,
     binding: &LocalBinding,
     width: usize,
+    no_truncate: bool,
 ) {
-    let (styled_name, name_width) = render_name(&binding.name, width);
+    let name_budget = if no_truncate { usize::MAX } else { width };
+    let (styled_name, name_width) = render_name(&binding.name, name_budget);
     let budget: usize = value_width_budget(width, connector, BINDING_INDENT, name_width, 2);
 
     // Render once, unfitted, to learn the natural width. When it already fits the
@@ -53,9 +55,13 @@ fn push_binding_lines(
     // budget >= natural width drops nothing), so the common case renders once.
     let rendered = render_preview(&binding.value, usize::MAX);
     if rendered.width > budget {
-        let item_budget = continuation_width_budget(width, connector, MULTILINE_VALUE_INDENT)
-            .saturating_sub(1)
-            .max(MIN_VALUE_WIDTH);
+        let item_budget = if no_truncate {
+            usize::MAX
+        } else {
+            continuation_width_budget(width, connector, MULTILINE_VALUE_INDENT)
+                .saturating_sub(1)
+                .max(MIN_VALUE_WIDTH)
+        };
         if let Some(value) = multiline(&binding.value, item_budget) {
             lines.reserve(value.items.len() + 2);
             lines.push(format!(
@@ -92,9 +98,10 @@ fn push_binding_lines(
         }
     }
 
-    // Single line. Reuse the unfitted render when it fits; only re-render (to
-    // truncate) when the value overflowed but couldn't be split across lines.
-    let value = if rendered.width <= budget {
+    // Single line. Reuse the unfitted render when it fits (or when no-truncate is
+    // in force, where the unfitted render is exactly what we want); only re-render
+    // to truncate when the value overflowed but couldn't be split across lines.
+    let value = if no_truncate || rendered.width <= budget {
         rendered.styled
     } else {
         render_styled(&binding.value, budget)
@@ -170,10 +177,11 @@ pub(super) fn render_bindings_section<'a>(
     title: &str,
     bindings: impl IntoIterator<Item = &'a LocalBinding>,
     width: usize,
+    no_truncate: bool,
 ) {
     lines.push(section_header(connector, title));
     for binding in bindings {
-        push_binding_lines(lines, connector, binding, width);
+        push_binding_lines(lines, connector, binding, width, no_truncate);
     }
 }
 
@@ -208,7 +216,17 @@ mod tests {
 
     fn binding_lines(connector: &str, binding: &LocalBinding, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
-        push_binding_lines(&mut lines, connector, binding, width);
+        push_binding_lines(&mut lines, connector, binding, width, false);
+        lines
+    }
+
+    fn binding_lines_no_truncate(
+        connector: &str,
+        binding: &LocalBinding,
+        width: usize,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        push_binding_lines(&mut lines, connector, binding, width, true);
         lines
     }
 
@@ -453,5 +471,68 @@ mod tests {
         let mut locals = Vec::new();
         push_omitted_marker(&mut locals, "", false);
         assert_eq!(strip_ansi(&locals[0]).trim(), "...: more locals omitted");
+    }
+
+    #[test]
+    fn no_truncate_emits_full_string_without_marker() {
+        // A string far wider than the line budget is emitted in full, with no
+        // `...` marker, when no-truncate (verbose) is in force.
+        let body = "a".repeat(300);
+        let value = string(&body, Omitted::None);
+        let lines = strip_ansi_lines(binding_lines_no_truncate(
+            "",
+            &binding("msg", value, NodeKind::String),
+            40,
+        ));
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains(&format!("\"{body}\"")),
+            "expected full string body: {joined:?}"
+        );
+        assert!(
+            !joined.contains("..."),
+            "expected no truncation marker: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn no_truncate_emits_all_container_items_without_marker() {
+        // Every element of a wide list is rendered (across multiline items) with
+        // no trailing `...(+N)` marker.
+        let big: Vec<Preview> = (0..40).map(num).collect();
+        let value = list(big, Omitted::None);
+        let lines = strip_ansi_lines(binding_lines_no_truncate(
+            "",
+            &binding("xs", value, NodeKind::List),
+            40,
+        ));
+        let joined = lines.join("\n");
+        for n in 0..40 {
+            assert!(
+                joined.contains(&n.to_string()),
+                "expected element {n} present: {joined:?}"
+            );
+        }
+        assert!(
+            !joined.contains("..."),
+            "expected no truncation marker: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn no_truncate_keeps_engine_reported_omission_visible() {
+        // No-truncate skips the CLI's width clip, but an omission the engine
+        // itself reported still surfaces — the flag governs display fitting, not
+        // whatever the capture already dropped. (In practice verbose capture
+        // reports None, but the CLI must not silently swallow a real count.)
+        colored::control::set_override(true);
+        let value = string("hello", Omitted::Count(5));
+        let lines = binding_lines_no_truncate("", &binding("msg", value, NodeKind::String), 80);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains(&style_truncation("...(+5)")),
+            "expected upstream count marker preserved: {joined:?}"
+        );
+        colored::control::unset_override();
     }
 }

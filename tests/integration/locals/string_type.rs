@@ -62,3 +62,29 @@ fn assert_long_string_truncation(threads: Vec<std::collections::HashMap<String, 
         "expected counted truncation marker in {local}"
     );
 }
+
+#[test]
+fn test_verbose_long_string_is_not_truncated_process() {
+    let threads = run_script_and_get_frame_data_with_mode_and_frames(
+        &simple_roundtrip_script("\"A\" * 500"),
+        true,
+        chronon::LocalRenderMode::Verbose,
+        &["first_func"],
+    );
+    assert_verbose_long_string_full(&threads);
+}
+
+fn assert_verbose_long_string_full(threads: &[LocalFrameDataByFunction]) {
+    let local = frame_binding_full(threads, &["first_func"], "first_func", "the_local");
+    // Verbose captures the whole 500-char string: the full body is present and
+    // there is no truncation marker of any kind.
+    assert_eq!(
+        local,
+        format!("\"{}\"", "A".repeat(500)),
+        "expected full 500-char string, got {local}"
+    );
+    assert!(
+        !local.contains("..."),
+        "expected no truncation marker in verbose output: {local}"
+    );
+}

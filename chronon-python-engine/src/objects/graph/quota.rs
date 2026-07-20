@@ -14,6 +14,17 @@ pub struct TraversalQuota {
 
 impl TraversalQuota {
     #[must_use]
+    pub const fn breadth_unbounded(max_depth: usize) -> Self {
+        Self {
+            max_nodes: usize::MAX,
+            max_edges: usize::MAX,
+            max_depth,
+            max_children_per_container: usize::MAX,
+            max_children_per_object: usize::MAX,
+        }
+    }
+
+    #[must_use]
     pub fn from_render_limits(
         max_container_items: usize,
         max_object_items: usize,
@@ -71,5 +82,32 @@ impl TraversalQuotaState {
         }
         self.edges += 1;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breadth_unbounded_caps_depth_but_not_breadth() {
+        let quota = TraversalQuota::breadth_unbounded(3);
+        assert_eq!(quota.max_depth, 3);
+        assert_eq!(quota.max_children_per_container, usize::MAX);
+        assert_eq!(quota.max_children_per_object, usize::MAX);
+        assert_eq!(quota.max_nodes, usize::MAX);
+        assert_eq!(quota.max_edges, usize::MAX);
+    }
+
+    #[test]
+    fn breadth_unbounded_never_refuses_a_node_or_edge() {
+        let quota = TraversalQuota::breadth_unbounded(3);
+        let mut state = TraversalQuotaState::new();
+        // Far past the normal node/edge clamp (16_384 / 32_768): breadth is the
+        // dimension verbose must not cap, so the counters keep granting.
+        for _ in 0..100_000 {
+            assert!(state.try_take_node(&quota));
+            assert!(state.try_take_edge(&quota));
+        }
     }
 }

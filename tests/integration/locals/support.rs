@@ -234,6 +234,24 @@ pub fn binding_value<'a>(bindings: &'a [BoundValue], name: &str) -> Option<&'a s
         .map(|b| b.value.as_str())
 }
 
+/// Render a named frame's binding at an unbounded width, so the returned string
+/// reflects exactly what the engine captured with no CLI width-fitting. Used to
+/// assert that `--locals=verbose` captures full values (no truncation markers).
+pub fn frame_binding_full(
+    threads: &[LocalFrameDataByFunction],
+    required_frames: &[&str],
+    frame_name: &str,
+    binding_name: &str,
+) -> String {
+    let data = frame_data(threads, required_frames, frame_name);
+    let binding = data
+        .bindings
+        .iter()
+        .find(|b| b.name.value == binding_name)
+        .unwrap_or_else(|| panic!("{binding_name} missing"));
+    chronon::value_render::render_plain(&binding.value, usize::MAX)
+}
+
 pub fn local_value<'a>(bindings: &'a [BoundValue], name: &str) -> &'a str {
     binding_value(bindings, name).unwrap_or_else(|| panic!("{name} missing"))
 }
