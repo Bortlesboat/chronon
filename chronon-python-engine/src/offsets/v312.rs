@@ -2,9 +2,11 @@
 //!
 //! The patched 3.12 fork has `debug_offsets` at a non-zero offset and uses a
 //! 9-byte cookie. It backports some 3.15 features (`holds_gil`, `base_frame`, etc.)
-//! but lacks 3.14+ features (TLBC, `code_object_generation`, etc.)
+//! and exposes a code-object generation counter in its extensible tail block.
+//! It does not support free-threaded-only features such as TLBC.
 
 use bytemuck::{Pod, Zeroable};
+use chronon_process::{ErrorContext, ProcessMemory, Result};
 
 use super::canonical::{
     CodeObjectOffsets, GCOffsets, InterpreterFrameOffsets, InterpreterStateOffsets, PyDebugOffsets,
@@ -16,6 +18,7 @@ use super::common::{
     PyObjectOffsets, RuntimeStateOffsets, SetObjectOffsets, TupleObjectOffsets, TypeObjectOffsets,
     UnicodeObjectOffsets, PY_DEBUG_COOKIE,
 };
+use crate::InterpreterStateAddr;
 
 /// Fields before `debug_offsets` in the patched 3.12 fork's _`PyRuntimeState`.
 /// Used to calculate the offset to _`Py_DebugOffsets`. I know, i know...
@@ -109,6 +112,40 @@ pub struct CodeObjectOffsets312 {
     pub co_code_adaptive: u64,
 }
 
+/// PEP 768 fields backported after the original 3.12 debug-offset layout.
+///
+/// This has a 3.12-specific shape: `remote_debugger_pending` is not present in
+/// the canonical 3.15 layout, but must be represented here to keep later tail
+/// groups aligned.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub struct DebuggerSupportOffsets312 {
+    pub eval_breaker: u64,
+    pub remote_debugger_support: u64,
+    pub remote_debugging_enabled: u64,
+    pub remote_debugger_pending: u64,
+    pub debugger_pending_call: u64,
+    pub debugger_script_path: u64,
+    pub debugger_script_path_size: u64,
+}
+
+/// GC statistics fields backported after debugger support.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub struct GCStatsOffsets312 {
+    pub generation_stats_size: u64,
+    pub generation_stats: u64,
+    pub total_gc_time_ns: u64,
+}
+
+/// Extensible tail of the patched 3.12 debug-offset table.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub struct ExtraOffsets312 {
+    pub last_profiled_frame_seq: u64,
+    pub code_object_generation: u64,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct PyDebugOffsets312 {
@@ -133,6 +170,9 @@ pub struct PyDebugOffsets312 {
     pub unicode_object: UnicodeObjectOffsets,
     pub gc: GCOffsets312,
     pub gen_object: GenObjectOffsets,
+    pub debugger_support: DebuggerSupportOffsets312,
+    pub gc_stats: GCStatsOffsets312,
+    pub extra: ExtraOffsets312,
 }
 
 /// Convert Python 3.12 fork debug offsets to canonical format
@@ -161,7 +201,7 @@ pub fn convert_to_canonical(src: &PyDebugOffsets312) -> PyDebugOffsets {
             gil_runtime_state_enabled: 0,
             gil_runtime_state_locked: src.interpreter_state.gil_runtime_state_locked,
             gil_runtime_state_holder: src.interpreter_state.gil_runtime_state_holder,
-            code_object_generation: 0,
+            code_object_generation: src.extra.code_object_generation,
             tlbc_generation: 0,
         },
         thread_state: ThreadStateOffsets {
@@ -230,6 +270,31 @@ pub fn convert_to_canonical(src: &PyDebugOffsets312) -> PyDebugOffsets {
     }
 }
 
+/// Whether the patched 3.12 generation counter must be read separately from
+/// the bounded interpreter-state snapshot.
+#[must_use]
+pub fn has_extended_code_object_generation(offsets: &PyDebugOffsets) -> bool {
+    offsets.minor_version() == 12 && offsets.interpreter_state.code_object_generation != 0
+}
+
+/// Read the generation counter stored in the patched 3.12 interpreter tail.
+pub fn read_code_object_generation<P: ProcessMemory>(
+    process: &P,
+    interp_addr: InterpreterStateAddr,
+    offsets: &PyDebugOffsets,
+) -> Result<u64> {
+    debug_assert!(has_extended_code_object_generation(offsets));
+    let generation_offset = offsets.interpreter_state.code_object_generation as usize;
+    process
+        .read_u64(interp_addr.as_remote() + generation_offset)
+        .with_context(|| {
+            format!(
+                "failed to read the Python 3.12 code-object generation counter from interpreter at 0x{:x}",
+                interp_addr.as_usize()
+            )
+        })
+}
+
 /// Parse debug offsets for patched Python 3.12 fork (9-byte cookie at the runtime offset).
 #[must_use]
 pub fn parse(data: &[u8]) -> Option<PyDebugOffsets> {
@@ -246,4 +311,25 @@ pub fn parse(data: &[u8]) -> Option<PyDebugOffsets> {
     }
 
     Some(convert_to_canonical(offsets312))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_exposes_code_object_generation() {
+        const CODE_OBJECT_GENERATION_OFFSET: u64 = 0x3120_0001;
+
+        let mut raw = PyDebugOffsets312::zeroed();
+        raw.cookie[..PY_DEBUG_COOKIE.len()].copy_from_slice(PY_DEBUG_COOKIE);
+        raw.version = (3 << 24) | (12 << 16);
+        raw.extra.code_object_generation = CODE_OBJECT_GENERATION_OFFSET;
+
+        let parsed = parse(bytemuck::bytes_of(&raw)).unwrap();
+        assert_eq!(
+            parsed.interpreter_state.code_object_generation,
+            CODE_OBJECT_GENERATION_OFFSET
+        );
+    }
 }

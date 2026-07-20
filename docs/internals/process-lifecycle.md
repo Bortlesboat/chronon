@@ -564,7 +564,7 @@ across Python releases as new fields were added.
 
     | Version | Notes |
     |---------|-------|
-    | 3.12 | Patched fork only. Debug offsets at a fixed byte offset from `PyRuntime`, not at offset 0. Uses a 9-byte cookie field (first 8 checked). |
+    | 3.12 | Patched fork only. Debug offsets at a fixed byte offset from `PyRuntime`, not at offset 0. Uses a 9-byte cookie field (first 8 checked) and backports code-object generation tracking. |
     | 3.13 | First standard version with debug offsets at offset 0. |
     | 3.14 | Adds GIL state tracking, code object generation counters, generator support. |
     | 3.15+ | Canonical format. Adds per-thread GIL flags, exception state, GC frame tracking. |

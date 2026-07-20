@@ -25,7 +25,7 @@ use chronon_python_engine::buffer::{
 use chronon_python_engine::constants::{
     INTERP_STATE_BUFFER_SIZE, SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE,
 };
-use chronon_python_engine::offsets::PyDebugOffsets;
+use chronon_python_engine::offsets::{v312, PyDebugOffsets};
 use chronon_python_engine::{
     FrameAddr, InterpreterStateAddr, ProfilingMode, PythonRuntime, ThreadSelection, ThreadStateAddr,
 };
@@ -140,8 +140,11 @@ fn required_interpreter_state_bytes(
         .include::<i32>(interp.gil_runtime_state_locked)
         .include::<usize>(interp.gil_runtime_state_holder)
         .include::<usize>(interp.threads_head)
-        .include::<usize>(interp.next)
-        .include_optional::<u64>(interp.code_object_generation);
+        .include::<usize>(interp.next);
+
+    if !v312::has_extended_code_object_generation(offsets) {
+        read_size.include_optional::<u64>(interp.code_object_generation);
+    }
 
     if runtime.should_check_tlbc_generation(offsets) {
         read_size.include::<u32>(interp.tlbc_generation);
@@ -546,7 +549,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             &self.debug_offsets,
             self.python_config.gc,
         );
-        self.update_caches_from_interpreter(&buffer);
+        let code_object_generation = self.read_code_object_generation(interp_addr, &buffer)?;
+        self.update_caches_from_interpreter(code_object_generation, &buffer);
         // Buffer no longer needed; return it to the reusable scratch slot.
         self.interpreter_scratch = buffer;
 
@@ -708,14 +712,29 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         }))
     }
 
+    fn read_code_object_generation(
+        &mut self,
+        interp_addr: InterpreterStateAddr,
+        buffer: &[u8],
+    ) -> Result<u64> {
+        let generation_offset = self.debug_offsets.interpreter_state.code_object_generation;
+        if generation_offset == 0 {
+            return Ok(0);
+        }
+        if v312::has_extended_code_object_generation(&self.debug_offsets) {
+            let generation =
+                v312::read_code_object_generation(&self.handle, interp_addr, &self.debug_offsets)?;
+            self.stats.memory_reads += 1;
+            self.stats.memory_bytes_read += std::mem::size_of::<u64>() as u64;
+            return Ok(generation);
+        }
+        Ok(get_member_u64(buffer, generation_offset as usize))
+    }
+
     /// Update code object and TLBC caches based on generation counters.
     // CPython offset values fit in usize on 64-bit platforms
-    fn update_caches_from_interpreter(&mut self, buffer: &[u8]) {
-        let code_gen = get_member_u64(
-            buffer,
-            self.debug_offsets.interpreter_state.code_object_generation as usize,
-        );
-        self.check_code_object_generation(code_gen);
+    fn update_caches_from_interpreter(&mut self, code_object_generation: u64, buffer: &[u8]) {
+        self.check_code_object_generation(code_object_generation);
 
         if self
             .runtime
@@ -1460,7 +1479,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 self.python_config.gc,
             );
 
-            self.update_caches_from_interpreter(&buffer);
+            let code_object_generation =
+                self.read_code_object_generation(current_interpreter, &buffer)?;
+            self.update_caches_from_interpreter(code_object_generation, &buffer);
             // Buffer no longer needed; return it to the reusable scratch slot.
             self.interpreter_scratch = buffer;
 

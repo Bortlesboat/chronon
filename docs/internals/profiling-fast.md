@@ -254,14 +254,14 @@ returned for a new, unrelated code object that the allocator happened
 to place at the same address. The profiler would report the wrong
 function name and wrong line numbers.
 
-On Python 3.14+, CPython exposes a code-object **generation counter**
-that increments whenever code objects are created or destroyed. Chronon
-reads this generation on each sample. When it changes, the entire code
-object cache is cleared - simple and correct. In practice, generation
-changes are rare during steady-state profiling. Most code loading
-happens at startup. Dynamic `import` or `exec()` during profiling will
-trigger a flush, but the cache quickly repopulates with the hot code
-objects on subsequent samples.
+On Python 3.14+ and Chronon's patched 3.12 runtime, CPython exposes a
+code-object **generation counter** that changes when code objects are
+destroyed. Chronon reads this generation on each sample. When it changes,
+the entire code object cache is cleared - simple and correct. In practice,
+generation changes are rare during steady-state profiling. Most code loading
+happens at startup. Dynamic `import` or `exec()` during profiling may trigger
+a flush as old code is collected, but the cache quickly repopulates with the
+hot code objects on subsequent samples.
 
 Parsing a code object requires multiple remote reads: the struct itself
 (~200 bytes), the qualified name string, the filename string, and the
