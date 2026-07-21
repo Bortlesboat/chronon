@@ -13,10 +13,46 @@ use super::enums::{
     CoreLibMethod, LocalsDisplayMode, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod,
     StatsFormat, ThreadMode,
 };
+use super::output::{
+    fatal_with, internal_subprocess_profiler_active, CliDiagnostic, PYROSCOPE_BASIC_AUTH_ENV,
+    PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
+};
 use super::{
     parse_dump_source_context, parse_nonzero_usize, parse_positive_usize, parse_stack_size,
     DEFAULT_BINARY_COMPRESSION, DEFAULT_DUMP_SOURCE_CONTEXT,
 };
+use crate::pyroscope::{
+    PyroscopeAuth, PyroscopeBasicAuth, PyroscopeBearerToken, PyroscopeHeader, PyroscopeOptions,
+};
+
+fn parse_pyroscope_label(value: &str) -> Result<(String, String), String> {
+    let (key, value) = value
+        .split_once('=')
+        .ok_or_else(|| "expected KEY=VALUE".to_string())?;
+    if key.is_empty() {
+        return Err("key must not be empty".to_string());
+    }
+    Ok((key.to_string(), value.to_string()))
+}
+
+fn parse_pyroscope_header(value: &str) -> Result<PyroscopeHeader, String> {
+    let (key, value) = parse_pyroscope_label(value)?;
+    PyroscopeHeader::new(key, value)
+}
+
+fn parse_basic_auth(value: &str) -> Result<PyroscopeBasicAuth, String> {
+    let (username, password) = value
+        .split_once(':')
+        .ok_or_else(|| "expected USER:PASSWORD".to_string())?;
+    if username.is_empty() {
+        return Err("username must not be empty".to_string());
+    }
+    PyroscopeBasicAuth::new(username, password)
+}
+
+fn parse_bearer_token(value: &str) -> Result<PyroscopeBearerToken, String> {
+    PyroscopeBearerToken::new(value)
+}
 
 #[derive(Args, Clone, Copy, Debug, Default)]
 pub(crate) struct BaseProfileArgs {
@@ -109,6 +145,190 @@ pub(crate) struct RunCaptureArgs {
 }
 
 #[derive(Args)]
+struct PyroscopeArgs {
+    /// Pyroscope server URL (--format pyroscope)
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:4040",
+        help_heading = "Pyroscope",
+        value_name = "URL"
+    )]
+    pyroscope_url: String,
+
+    /// Pyroscope service_name label (--format pyroscope)
+    #[arg(long, help_heading = "Pyroscope", value_name = "NAME")]
+    pyroscope_service_name: Option<String>,
+
+    /// Extra Pyroscope label as KEY=VALUE (--format pyroscope)
+    #[arg(long = "pyroscope-label", value_parser = parse_pyroscope_label, help_heading = "Pyroscope", value_name = "KEY=VALUE")]
+    pyroscope_labels: Vec<(String, String)>,
+
+    /// X-Scope-OrgID tenant header for multi-tenant Pyroscope
+    #[arg(long, help_heading = "Pyroscope", value_name = "TENANT")]
+    pyroscope_tenant_id: Option<String>,
+
+    /// Pyroscope basic auth as USER:PASSWORD (prefer CHRONON_PYROSCOPE_BASIC_AUTH to keep secrets out of argv)
+    #[arg(long, value_parser = parse_basic_auth, conflicts_with = "pyroscope_bearer_token", help_heading = "Pyroscope", value_name = "USER:PASSWORD")]
+    pyroscope_basic_auth: Option<PyroscopeBasicAuth>,
+
+    /// Pyroscope bearer token (prefer CHRONON_PYROSCOPE_BEARER_TOKEN to keep secrets out of argv)
+    #[arg(
+        long,
+        value_parser = parse_bearer_token,
+        conflicts_with = "pyroscope_basic_auth",
+        help_heading = "Pyroscope",
+        value_name = "TOKEN"
+    )]
+    pyroscope_bearer_token: Option<PyroscopeBearerToken>,
+
+    /// Extra Pyroscope HTTP header as KEY=VALUE
+    #[arg(long = "pyroscope-header", value_parser = parse_pyroscope_header, help_heading = "Pyroscope", value_name = "KEY=VALUE")]
+    pyroscope_headers: Vec<PyroscopeHeader>,
+
+    /// Pyroscope upload window interval
+    #[arg(
+        long,
+        default_value = "10s",
+        value_parser = parse_positive_millis_default,
+        help_heading = "Pyroscope",
+        value_name = "DURATION"
+    )]
+    pyroscope_upload_interval: Duration,
+
+    /// Pyroscope HTTP upload timeout
+    #[arg(
+        long,
+        default_value = "10s",
+        value_parser = parse_positive_millis_default,
+        help_heading = "Pyroscope",
+        value_name = "DURATION"
+    )]
+    pyroscope_upload_timeout: Duration,
+
+    /// Maximum queued Pyroscope upload windows before dropping oldest
+    #[arg(
+        long,
+        default_value = "6",
+        value_parser = parse_positive_usize,
+        help_heading = "Pyroscope",
+        value_name = "N"
+    )]
+    pyroscope_queue_size: usize,
+
+    /// Pyroscope upload retries per window
+    #[arg(
+        long,
+        default_value = "3",
+        help_heading = "Pyroscope",
+        value_name = "N"
+    )]
+    pyroscope_max_retries: u32,
+}
+
+impl PyroscopeArgs {
+    fn into_options(mut self, output_format: OutputFormat) -> PyroscopeOptions {
+        let load_environment = matches!(output_format, OutputFormat::Pyroscope);
+        if load_environment && internal_subprocess_profiler_active() {
+            if let Ok(value) = std::env::var(PYROSCOPE_HEADERS_ENV) {
+                match serde_json::from_str::<Vec<(String, String)>>(&value) {
+                    Ok(headers) => {
+                        for (name, value) in headers {
+                            match PyroscopeHeader::new(name, value) {
+                                Ok(header) => self.pyroscope_headers.push(header),
+                                Err(err) => fatal_with(
+                                    CliDiagnostic::error(
+                                        "The child profiler received an invalid forwarded Pyroscope header.",
+                                    )
+                                    .cause(err)
+                                    .fix("Restart the parent Chronon process. If this repeats, report it as an internal forwarding error."),
+                                ),
+                            }
+                        }
+                    }
+                    Err(err) => fatal_with(
+                        CliDiagnostic::error(
+                            "The child profiler couldn't decode its forwarded Pyroscope headers.",
+                        )
+                        .cause(err.to_string())
+                        .fix(
+                            "Restart the parent Chronon process. If this repeats, report it as an internal forwarding error.",
+                        ),
+                    ),
+                }
+            }
+        }
+        let explicit_auth = self.pyroscope_basic_auth.is_some()
+            || self.pyroscope_bearer_token.is_some()
+            || self
+                .pyroscope_headers
+                .iter()
+                .any(|header| header.name().eq_ignore_ascii_case("authorization"));
+        let environment_auth = (load_environment && !explicit_auth)
+            .then(pyroscope_auth_from_env)
+            .flatten();
+        let auth = self
+            .pyroscope_basic_auth
+            .map(PyroscopeAuth::Basic)
+            .or_else(|| self.pyroscope_bearer_token.map(PyroscopeAuth::Bearer))
+            .or(environment_auth);
+        PyroscopeOptions {
+            url: self.pyroscope_url,
+            service_name: self.pyroscope_service_name,
+            labels: self.pyroscope_labels,
+            tenant_id: self.pyroscope_tenant_id,
+            auth,
+            headers: self.pyroscope_headers,
+            upload_interval: self.pyroscope_upload_interval,
+            upload_timeout: self.pyroscope_upload_timeout,
+            queue_size: self.pyroscope_queue_size,
+            max_retries: self.pyroscope_max_retries,
+        }
+    }
+}
+
+fn pyroscope_auth_from_env() -> Option<PyroscopeAuth> {
+    let basic = std::env::var(PYROSCOPE_BASIC_AUTH_ENV).ok();
+    let bearer = std::env::var(PYROSCOPE_BEARER_TOKEN_ENV).ok();
+    if basic.is_some() && bearer.is_some() {
+        fatal_with(
+            CliDiagnostic::error("Conflicting Pyroscope authentication environment variables.")
+                .detail(format!(
+                    "Both {PYROSCOPE_BASIC_AUTH_ENV} and {PYROSCOPE_BEARER_TOKEN_ENV} are set."
+                ))
+                .fix("Keep exactly one Pyroscope authentication environment variable."),
+        );
+    }
+    if let Some(value) = basic {
+        return Some(PyroscopeAuth::Basic(parse_basic_auth(&value).unwrap_or_else(
+            |err| {
+                fatal_with(
+                    CliDiagnostic::error(format!(
+                        "The {PYROSCOPE_BASIC_AUTH_ENV} value is not valid Pyroscope basic authentication."
+                    ))
+                    .cause(err)
+                    .fix(format!(
+                        "Set {PYROSCOPE_BASIC_AUTH_ENV} to USER:PASSWORD, or remove it and pass --pyroscope-basic-auth."
+                    )),
+                )
+            },
+        )));
+    }
+    bearer.map(|value| {
+        PyroscopeAuth::Bearer(PyroscopeBearerToken::new(value).unwrap_or_else(|err| {
+            fatal_with(
+                CliDiagnostic::error(format!(
+                    "The {PYROSCOPE_BEARER_TOKEN_ENV} value is not a valid Pyroscope bearer token."
+                ))
+                .cause(err)
+                .fix(format!(
+                    "Set {PYROSCOPE_BEARER_TOKEN_ENV} to a non-empty HTTP-safe token, or remove it and pass --pyroscope-bearer-token."
+                )),
+            )
+        }))
+    })
+}
+
+#[derive(Args)]
 pub(crate) struct RunArgs {
     /// PID of running process to attach to
     #[arg(short = 'p', long)]
@@ -143,6 +363,9 @@ pub(crate) struct RunArgs {
         value_name = "BOOL"
     )]
     binary_compression: bool,
+
+    #[command(flatten)]
+    pyroscope: Box<PyroscopeArgs>,
 
     /// Profiling duration (e.g. `30`, `30s`, `1.5m`, `250ms`). 0 = until exit or Ctrl-C
     #[arg(
@@ -437,6 +660,7 @@ impl RunArgs {
             None
         };
         let capture = CaptureOptions::for_run(self.mode, self.capture, stats_format.is_some());
+        let pyroscope = (*self.pyroscope).into_options(self.format);
         let config = commands::run::RunConfig {
             output,
             format: self.format,
@@ -452,6 +676,7 @@ impl RunArgs {
                 binary_compression: self.binary_compression,
                 gecko_skip_idle: self.gecko_skip_idle,
                 full_filenames: self.full_filenames,
+                pyroscope,
             },
             startup_timeout: self.startup_timeout,
             bundle,

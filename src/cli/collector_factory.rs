@@ -10,9 +10,27 @@ use chronon_formats::collectors::{
 
 use super::opcode_names;
 use crate::cli::commands::run::RunOptions;
-use crate::cli::{OutputFormat, PythonVersion};
+use crate::cli::output::pid_program_name;
+use crate::cli::{OutputFormat, ProfileMode, PythonVersion};
+use crate::pyroscope::{
+    PyroscopeCollector, PyroscopeConfig, PyroscopeProfileKind, PyroscopeRuntime,
+};
+use chronon_formats::collectors::FrameFilters;
 
 const NUMERIC_OPCODE_NAMES: OpcodeNameTable = [None; 256];
+
+fn pyroscope_profile_kind(mode: ProfileMode) -> PyroscopeProfileKind {
+    match mode {
+        ProfileMode::Cpu => PyroscopeProfileKind::ProcessCpu,
+        ProfileMode::Wall | ProfileMode::All => PyroscopeProfileKind::Wall,
+        ProfileMode::Gil => PyroscopeProfileKind::Gil,
+        ProfileMode::Exception => PyroscopeProfileKind::Exception,
+    }
+}
+
+pub(crate) fn pyroscope_fallback_service_name(pid: i32) -> String {
+    pid_program_name(pid).unwrap_or_else(|| format!("pid-{pid}"))
+}
 
 pub struct CollectorContext<'a> {
     pub format: OutputFormat,
@@ -145,6 +163,9 @@ fn build_format_collector(
             }
             Ok(Box::new(c))
         }
+        OutputFormat::Pyroscope => {
+            Err("pyroscope format is handled by build_run_collector".to_string())
+        }
         OutputFormat::Binary => {
             Err("binary format is not handled by build_format_collector".to_string())
         }
@@ -171,6 +192,28 @@ pub fn build_run_collector(
             .map_err(|e| format!("Failed to create binary collector: {e}"))?
             .with_filter_python_runtime(filter_runtime)
             .with_hide_importlib(hide_importlib);
+            Ok(Box::new(c))
+        }
+        OutputFormat::Pyroscope => {
+            let config = PyroscopeConfig::new(
+                opts.pyroscope.clone(),
+                pyroscope_fallback_service_name(ctx.pid),
+                pyroscope_profile_kind(opts.capture.mode),
+                (!opts.capture.native_only)
+                    .then(|| PyroscopeRuntime::python(ctx.python_version.to_string())),
+            )
+            .map_err(|err| err.to_string())?;
+            let c = PyroscopeCollector::new(
+                config,
+                ctx.sample_interval_us,
+                FrameFilters {
+                    python_runtime: filter_runtime,
+                    importlib: hide_importlib,
+                },
+                opts.full_filenames,
+                opcode_labels,
+            )
+            .map_err(|err| err.to_string())?;
             Ok(Box::new(c))
         }
         format => build_format_collector(

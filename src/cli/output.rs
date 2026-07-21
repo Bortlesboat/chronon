@@ -25,6 +25,9 @@ pub mod symbols {
 
 pub(crate) const INTERNAL_SUBPROCESS_PROFILER_ENV: &str = "CHRONON_SUBPROCESS_PROFILER";
 pub(crate) const MERGE_BUNDLE_DIR_ENV: &str = "CHRONON_MERGE_BUNDLE_DIR";
+pub(crate) const PYROSCOPE_BASIC_AUTH_ENV: &str = "CHRONON_PYROSCOPE_BASIC_AUTH";
+pub(crate) const PYROSCOPE_BEARER_TOKEN_ENV: &str = "CHRONON_PYROSCOPE_BEARER_TOKEN";
+pub(crate) const PYROSCOPE_HEADERS_ENV: &str = "CHRONON_INTERNAL_PYROSCOPE_HEADERS";
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -575,6 +578,19 @@ pub fn output_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnost
     )
 }
 
+pub fn pyroscope_upload_error_diagnostic(err: &io::Error) -> CliDiagnostic {
+    CliDiagnostic::error(
+        "Chronon collected samples, but couldn't upload any profile windows to Pyroscope.",
+    )
+    .cause(err.to_string())
+    .detail(
+        "HTTP 400 usually indicates an invalid profile, label, or header; 401/403 indicates an authentication or tenant mismatch; 429/5xx indicates server-side throttling or failure.",
+    )
+    .fix(
+        "Verify --pyroscope-url is reachable, then check the --pyroscope-service-name, authentication, tenant, label, and header options.",
+    )
+}
+
 pub fn output_path_check_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnostic {
     path_write_error_diagnostic(
         Severity::Error,
@@ -933,5 +949,18 @@ mod tests {
         assert!(rendered.contains("couldn't write `tmp/out/profile.svg`"));
         assert!(rendered.contains("parent directory"));
         assert!(rendered.contains("Create the destination directory first"));
+    }
+
+    #[test]
+    fn pyroscope_upload_diagnostic_explains_status_classes() {
+        let err = std::io::Error::other(
+            "Pyroscope upload failed with HTTP 401 Unauthorized: invalid token",
+        );
+        let rendered = super::pyroscope_upload_error_diagnostic(&err).render();
+
+        assert!(rendered.contains("couldn't upload any profile windows"));
+        assert!(rendered.contains("401 Unauthorized"));
+        assert!(rendered.contains("authentication or tenant mismatch"));
+        assert!(rendered.contains("--pyroscope-url"));
     }
 }

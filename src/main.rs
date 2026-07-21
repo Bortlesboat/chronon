@@ -6,6 +6,8 @@ mod control;
 mod subprocess_tracker;
 mod telemetry;
 
+pub(crate) use chronon_formats::collectors::pyroscope;
+
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

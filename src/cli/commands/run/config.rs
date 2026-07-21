@@ -10,6 +10,7 @@ use chronon_process::startup::ExecutableKind;
 use crate::cli::duration::{parse_plain_decimal, split_suffix, NANOS_PER_SECOND};
 use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
 use crate::cli::{CaptureOptions, OutputFormat, StartupMethod, StatsFormat};
+use crate::pyroscope::PyroscopeOptions;
 
 /// Options for run command.
 #[derive(Default)]
@@ -22,6 +23,7 @@ pub struct RunOptions {
     pub gecko_skip_idle: bool,
     /// Show full file paths instead of basenames in output.
     pub full_filenames: bool,
+    pub pyroscope: PyroscopeOptions,
 }
 
 /// How a profiling run participates in the merged-subprocess bundle pipeline.

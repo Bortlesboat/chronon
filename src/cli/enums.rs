@@ -160,6 +160,8 @@ pub enum OutputFormat {
     Chrometrace,
     /// Collapsed/folded stack format (for FlameGraph tools)
     Stackcollapse,
+    /// Stream pprof windows to Grafana Pyroscope
+    Pyroscope,
 }
 
 impl OutputFormat {
@@ -172,6 +174,7 @@ impl OutputFormat {
             OutputFormat::Speedscope => "profile.speedscope.json",
             OutputFormat::Chrometrace => "profile.chrometrace.json",
             OutputFormat::Stackcollapse => "profile.folded",
+            OutputFormat::Pyroscope => "pyroscope",
         }
     }
 
@@ -184,6 +187,7 @@ impl OutputFormat {
             OutputFormat::Speedscope => "speedscope",
             OutputFormat::Chrometrace => "chrometrace",
             OutputFormat::Stackcollapse => "stackcollapse",
+            OutputFormat::Pyroscope => "pyroscope",
         }
     }
 
@@ -196,6 +200,7 @@ impl OutputFormat {
             OutputFormat::Speedscope => "speedscope JSON",
             OutputFormat::Chrometrace => "Chrome Trace Event JSON (Perfetto)",
             OutputFormat::Stackcollapse => "collapsed stacks",
+            OutputFormat::Pyroscope => "Pyroscope remote stream",
         }
     }
 
@@ -208,7 +213,10 @@ impl OutputFormat {
             }
             OutputFormat::Gecko => Some("https://profiler.firefox.com/"),
             OutputFormat::Chrometrace => Some("https://ui.perfetto.dev/"),
-            OutputFormat::Flamegraph | OutputFormat::Binary | OutputFormat::Stackcollapse => None,
+            OutputFormat::Flamegraph
+            | OutputFormat::Binary
+            | OutputFormat::Stackcollapse
+            | OutputFormat::Pyroscope => None,
         }
     }
 
@@ -216,6 +224,11 @@ impl OutputFormat {
     #[must_use]
     pub fn supports_merge(self) -> bool {
         matches!(self, Self::Gecko | Self::Speedscope | Self::Chrometrace)
+    }
+
+    #[must_use]
+    pub fn writes_local_file(self) -> bool {
+        !matches!(self, Self::Pyroscope)
     }
 }
 
