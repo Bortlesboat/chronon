@@ -388,7 +388,7 @@ mod tests {
     fn plan_with_incomplete_cursor(incomplete: bool) -> PlannedGraph {
         let handle = MockProcess::new(0);
         let adapter = StubAdapter(incomplete);
-        let quota = TraversalQuota::from_render_limits(16, 16, 3);
+        let quota = TraversalQuota::new(16_384, 32_768, 3, 16, 16);
         let mut planner = GraphPlanner::with_state(quota, TraversalQuotaState::new());
         planner
             .plan(&handle, &adapter, RemoteAddress::new(ROOT_ADDR))

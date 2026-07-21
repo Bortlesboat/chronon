@@ -43,7 +43,7 @@ pub struct LocalBinding {
     pub is_argument: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LocalRenderMode {
     #[default]
@@ -51,80 +51,136 @@ pub enum LocalRenderMode {
     Verbose,
 }
 
-/// Default number of object attributes shown by normal local rendering before
-/// the object is elided with `...`.
-pub const DEFAULT_MAX_OBJECT_ATTRS: usize = 10;
-const OBJECT_ATTR_SCAN_BUDGET_MULTIPLIER: usize = 4;
-const DEFAULT_MAX_OBJECT_ATTR_CANDIDATES: usize =
-    DEFAULT_MAX_OBJECT_ATTRS * OBJECT_ATTR_SCAN_BUDGET_MULTIPLIER;
-const DEFAULT_MAX_TYPE_NAME: usize = 96;
-// Verbose keeps value/name length bounded — just far above norma mode — while
-// leaving container breadth and object-attribute counts uncapped, since every
-// cursor iterates one element at a time with no count-sized allocation.
-const VERBOSE_MAX_VALUE_CHARS: usize = 1 << 20; // 1 MiB of codepoints/octets
-const VERBOSE_MAX_NAME_CHARS: usize = 64 * 1024;
-// Mapping-backed module globals can be legitimately wide. Keep only a high
-// safety cap on the number of bindings while rendering each value as a compact
-// preview so a huge module still cannot produce unbounded output.
-const MAPPING_BINDING_SAFETY_LIMIT: usize = 16 * 1024;
-const MAPPING_SCAN_SAFETY_LIMIT: usize = MAPPING_BINDING_SAFETY_LIMIT * 4;
-const MAPPING_PREVIEW_NAME_CHARS: usize = 96;
-const MAPPING_PREVIEW_LIMITS: RenderLimits = RenderLimits {
-    max_value_chars: 160,
-    max_container_items: 8,
-    max_object_attrs: 4,
-    max_object_attr_candidates: 16,
-    max_render_depth: 2,
-    max_type_name: DEFAULT_MAX_TYPE_NAME,
-};
-
+/// The single source of truth for every render limit, selected once per frame
+/// from the [`LocalRenderMode`] and threaded through every reader — scalar and
+/// name lengths, container/object/scanned/slot breadth, graph node/edge budgets,
+/// and depth — so no reader keeps its own separate limit.
+///
+/// Normal mode keeps conservative values that yield a compact preview. Verbose
+/// uses much larger — but still finite — values.
 #[derive(Debug, Clone, Copy)]
-pub struct RenderLimits {
+pub struct RenderPolicy {
+    /// Codepoints/octets read for a single scalar value (str/bytes/repr).
     pub max_value_chars: usize,
-    pub max_container_items: usize,
-    pub max_object_attrs: usize,
-    pub max_object_attr_candidates: usize,
-    pub max_render_depth: usize,
+    /// Codepoints read for a binding, attribute, or dict-key name.
+    pub max_name_chars: usize,
+    /// Codepoints read for a type's `tp_name` (a fixed-buffer C-string read).
     pub max_type_name: usize,
+    /// Children rendered per container (list/tuple/dict/set).
+    pub max_container_items: usize,
+    /// Attributes emitted per object before it is elided with `...`.
+    pub max_object_attrs: usize,
+    /// Attribute candidates scanned per object (dict entries + descriptors).
+    pub max_scanned_attrs: usize,
+    /// Slotted attributes read per object.
+    pub max_slot_attrs: usize,
+    /// Nodes visited while planning a single value's graph.
+    pub max_nodes: usize,
+    /// Edges visited while planning a single value's graph.
+    pub max_edges: usize,
+    /// Nesting depth expanded before eliding deeper values with `...`.
+    pub max_depth: usize,
+    /// Total nodes budgeted across every value in one frame. Once exhausted, the
+    /// remaining bindings are dropped and the frame is flagged truncated so the
+    /// CLI shows a "more locals omitted" marker.
+    pub max_frame_nodes: usize,
+    /// Maximum bindings rendered for a mapping-backed namespace (module globals,
+    /// class bodies) before the rest are omitted. Bounds a legitimately huge
+    /// module so it cannot produce unbounded output.
+    pub max_frame_bindings: usize,
+    /// Maximum bindings scanned.
+    pub max_scanned_frame_bindings: usize,
+    /// The render mode this policy was created for.
+    pub render_mode: LocalRenderMode,
 }
 
-impl Default for RenderLimits {
-    fn default() -> Self {
-        Self {
-            max_value_chars: 256,
-            max_container_items: 16,
-            max_object_attrs: DEFAULT_MAX_OBJECT_ATTRS,
-            max_object_attr_candidates: DEFAULT_MAX_OBJECT_ATTR_CANDIDATES,
-            max_render_depth: 3,
-            max_type_name: DEFAULT_MAX_TYPE_NAME,
+impl RenderPolicy {
+    /// Conservative limits for `--locals` (normal mode): a compact preview.
+    const NORMAL: Self = Self {
+        max_value_chars: 256,
+        max_name_chars: 96,
+        max_type_name: 96,
+        max_container_items: 16,
+        max_object_attrs: 10,
+        max_scanned_attrs: 40,
+        max_slot_attrs: 64,
+        max_nodes: 16_384,
+        max_edges: 32_768,
+        max_depth: 3,
+        max_frame_nodes: 262_144,
+        max_frame_bindings: 16 * 1024,
+        max_scanned_frame_bindings: 64 * 1024,
+        render_mode: LocalRenderMode::Normal,
+    };
+
+    /// Limits for `--locals=verbose`: much larger, but every one still finite so
+    /// a corrupt length, a pathological container, or the interpreter's own
+    /// bookkeeping graph cannot exhaust memory or stall the dump. Depth stays at
+    /// the normal cap so a value nested past it still shows `...`.
+    const VERBOSE: Self = Self {
+        max_value_chars: 1 << 20, // 1 MiB of codepoints/octets
+        max_name_chars: 64 * 1024,
+        max_type_name: 96,
+        max_container_items: 16_384,
+        max_object_attrs: 16_384,
+        max_scanned_attrs: 65_536,
+        max_slot_attrs: 16_384,
+        max_nodes: 131_072,
+        max_edges: 262_144,
+        max_depth: 3,
+        max_frame_nodes: 2_097_152,
+        max_frame_bindings: 64 * 1024,
+        max_scanned_frame_bindings: 256 * 1024,
+        render_mode: LocalRenderMode::Verbose,
+    };
+
+    /// The compact preview used to render each entry of a mapping-backed
+    /// namespace (module globals, class bodies). Derived from the active policy
+    /// but tightened so a single wide module cannot dominate the dump; verbose
+    /// keeps the full policy so globals are shown like any other value.
+    #[must_use]
+    fn for_mapping_entries(self) -> Self {
+        match self.render_mode {
+            LocalRenderMode::Verbose => self,
+            LocalRenderMode::Normal => Self {
+                max_value_chars: 160,
+                max_container_items: 8,
+                max_object_attrs: 4,
+                max_scanned_attrs: 16,
+                max_depth: 2,
+                ..self
+            },
         }
     }
-}
-
-impl RenderLimits {
-    #[must_use]
-    pub fn verbose() -> Self {
-        let default = Self::default();
-        Self {
-            max_value_chars: VERBOSE_MAX_VALUE_CHARS,
-            max_container_items: usize::MAX,
-            max_object_attrs: usize::MAX,
-            max_object_attr_candidates: usize::MAX,
-            max_render_depth: default.max_render_depth,
-            max_type_name: default.max_type_name,
-        }
-    }
 
     #[must_use]
-    pub fn for_mode(render_mode: LocalRenderMode) -> Self {
+    pub const fn for_mode(render_mode: LocalRenderMode) -> Self {
         match render_mode {
-            LocalRenderMode::Verbose => Self::verbose(),
-            LocalRenderMode::Normal => Self::default(),
+            LocalRenderMode::Verbose => Self::VERBOSE,
+            LocalRenderMode::Normal => Self::NORMAL,
         }
     }
 
     fn object_attr_limits(self) -> object::ObjectAttrLimits {
-        object::ObjectAttrLimits::new(self.max_object_attrs, self.max_object_attr_candidates)
+        object::ObjectAttrLimits::new(
+            self.max_object_attrs,
+            self.max_scanned_attrs,
+            self.max_slot_attrs,
+            self.max_name_chars,
+        )
+    }
+
+    pub fn show_dunders(self) -> bool {
+        match self.render_mode {
+            LocalRenderMode::Normal => false,
+            LocalRenderMode::Verbose => true,
+        }
+    }
+}
+
+impl Default for RenderPolicy {
+    fn default() -> Self {
+        Self::NORMAL
     }
 }
 
@@ -139,10 +195,10 @@ const SUBCLASS_MASK: u64 = PY_TPFLAGS_LONG_SUBCLASS
 pub struct Renderer<'a, P: ProcessMemory> {
     pub handle: &'a P,
     pub offsets: &'a PyDebugOffsets,
-    pub limits: RenderLimits,
-    render_mode: LocalRenderMode,
+    pub policy: RenderPolicy,
     quota: TraversalQuota,
     quota_state: TraversalQuotaState,
+    frame_nodes: usize,
     object_type_cache: RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
     scalar_printer_cache: RefCell<HashMap<RemoteAddress, Option<printers::ScalarPrinter>>>,
     scalar_repr_cache: RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
@@ -150,29 +206,21 @@ pub struct Renderer<'a, P: ProcessMemory> {
 }
 
 impl<'a, P: ProcessMemory> Renderer<'a, P> {
-    pub fn new(
-        handle: &'a P,
-        offsets: &'a PyDebugOffsets,
-        limits: RenderLimits,
-        render_mode: LocalRenderMode,
-    ) -> Self {
-        let quota = match render_mode {
-            LocalRenderMode::Verbose => TraversalQuota::breadth_unbounded(limits.max_render_depth),
-            LocalRenderMode::Normal => TraversalQuota::from_render_limits(
-                limits.max_container_items,
-                limits
-                    .max_object_attrs
-                    .max(limits.max_object_attr_candidates),
-                limits.max_render_depth,
-            ),
-        };
+    pub fn new(handle: &'a P, offsets: &'a PyDebugOffsets, policy: RenderPolicy) -> Self {
+        let quota = TraversalQuota::new(
+            policy.max_nodes,
+            policy.max_edges,
+            policy.max_depth,
+            policy.max_container_items,
+            policy.max_scanned_attrs,
+        );
         Self {
             handle,
             offsets,
-            limits,
-            render_mode,
+            policy,
             quota,
             quota_state: TraversalQuotaState::new(),
+            frame_nodes: 0,
             object_type_cache: RefCell::new(HashMap::new()),
             scalar_printer_cache: RefCell::new(HashMap::new()),
             scalar_repr_cache: RefCell::new(HashMap::new()),
@@ -182,6 +230,14 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
 
     pub fn reset_quota_state(&mut self) {
         self.quota_state = TraversalQuotaState::new();
+    }
+
+    /// Whether the per-frame node budget has been spent. Callers stop rendering
+    /// further bindings once this is true and flag the frame truncated so the CLI
+    /// shows a "more locals omitted" marker.
+    #[must_use]
+    pub fn frame_budget_exhausted(&self) -> bool {
+        self.frame_nodes >= self.policy.max_frame_nodes
     }
 
     pub fn render(&mut self, addr: RemoteAddress) -> (NodeKind, Preview) {
@@ -197,18 +253,24 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
 
         let adapter = PythonGraphAdapter {
             offsets: self.offsets,
-            limits: self.limits,
-            render_mode: self.render_mode,
+            policy: self.policy,
             object_type_cache: &self.object_type_cache,
             scalar_printer_cache: &self.scalar_printer_cache,
             scalar_repr_cache: &self.scalar_repr_cache,
             slot_attrs_cache: &self.slot_attrs_cache,
         };
-        let mut planner = GraphPlanner::with_state(self.quota, self.quota_state);
+        // Cap this value's node budget to what the frame has left, so one huge
+        // value cannot overrun the per-frame total.
+        let mut quota = self.quota;
+        quota.max_nodes = quota
+            .max_nodes
+            .min(self.policy.max_frame_nodes.saturating_sub(self.frame_nodes));
+        let mut planner = GraphPlanner::with_state(quota, self.quota_state);
         let graph = match planner.plan(self.handle, &adapter, addr) {
             Ok(g) => g,
             Err(_) => {
                 self.quota_state = planner.state();
+                self.frame_nodes = self.frame_nodes.saturating_add(self.quota_state.nodes);
                 return (
                     NodeKind::Generic,
                     Preview::Scalar(ScalarPreview::Sentinel(Sentinel::Unknown)),
@@ -216,6 +278,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             }
         };
         self.quota_state = planner.state();
+        self.frame_nodes = self.frame_nodes.saturating_add(self.quota_state.nodes);
         let root = graph
             .roots
             .first()
@@ -241,7 +304,7 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     mapping_addr: RemoteAddress,
-    render_mode: LocalRenderMode,
+    render_policy: &RenderPolicy,
 ) -> chronon_process::Result<(Vec<LocalBinding>, bool)> {
     // We only know how to walk CPython dict storage here. Other mapping types
     // could execute Python code for iteration, so they intentionally degrade to
@@ -250,18 +313,26 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
         return Ok((Vec::new(), false));
     }
 
-    let (limits, name_chars) = match render_mode {
-        LocalRenderMode::Verbose => (RenderLimits::verbose(), VERBOSE_MAX_NAME_CHARS),
-        LocalRenderMode::Normal => (MAPPING_PREVIEW_LIMITS, MAPPING_PREVIEW_NAME_CHARS),
-    };
+    // Each mapping entry is rendered with the compact per-entry policy so one
+    // wide module cannot dominate the dump; the per-entry policy also carries the
+    // name-length cap, per-frame node budget, and binding count.
+    let policy = render_policy.for_mapping_entries();
+    let max_bindings = policy.max_frame_bindings;
 
-    let mut cursor =
-        DictCursor::new(handle, offsets, mapping_addr)?.with_scan_limit(MAPPING_SCAN_SAFETY_LIMIT);
-    let mut renderer = Renderer::new(handle, offsets, limits, render_mode);
+    let mut cursor = DictCursor::new(handle, offsets, mapping_addr)?
+        .with_scan_limit(policy.max_scanned_frame_bindings);
+    let mut renderer = Renderer::new(handle, offsets, policy);
     let mut bindings = Vec::new();
     let mut omitted = false;
 
-    while bindings.len() < MAPPING_BINDING_SAFETY_LIMIT {
+    while bindings.len() < max_bindings {
+        // Stop once the frame's total node budget is spent; the remaining entries
+        // are omitted and flagged so the CLI shows a truncation marker.
+        if renderer.frame_budget_exhausted() {
+            omitted = true;
+            break;
+        }
+
         let Some(entry) = cursor.next(handle)? else {
             omitted = cursor.is_incomplete();
             break;
@@ -270,10 +341,10 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
             continue;
         };
 
-        let Ok(name) = read_py_str_raw(handle, offsets, entry.first, name_chars) else {
+        let Ok(name) = read_py_str_raw(handle, offsets, entry.first, policy.max_name_chars) else {
             continue;
         };
-        if render_mode == LocalRenderMode::Normal && object::is_dunder_name(&name) {
+        if !policy.show_dunders() && object::is_dunder_name(&name) {
             continue;
         }
 
@@ -287,7 +358,7 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
         });
     }
 
-    if bindings.len() == MAPPING_BINDING_SAFETY_LIMIT {
+    if bindings.len() == max_bindings {
         omitted = cursor.next(handle)?.is_some() || cursor.is_incomplete();
     }
 
@@ -302,15 +373,15 @@ fn is_dict_like<P: ProcessMemory>(
     let Ok(Some(type_addr)) = read_object_type_addr(handle, offsets, addr) else {
         return false;
     };
-    classify_type(handle, offsets, DEFAULT_MAX_TYPE_NAME, type_addr)
+    let max_type_name = RenderPolicy::NORMAL.max_type_name;
+    classify_type(handle, offsets, max_type_name, type_addr)
         .map(|(kind, _)| kind == NodeKind::Dict)
         .unwrap_or(false)
 }
 
 struct PythonGraphAdapter<'a> {
     offsets: &'a PyDebugOffsets,
-    limits: RenderLimits,
-    render_mode: LocalRenderMode,
+    policy: RenderPolicy,
     object_type_cache: &'a RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
     scalar_printer_cache: &'a RefCell<HashMap<RemoteAddress, Option<printers::ScalarPrinter>>>,
     scalar_repr_cache: &'a RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
@@ -395,7 +466,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             });
         };
         let (kind, mut type_name) =
-            classify_type(handle, self.offsets, self.limits.max_type_name, type_addr)?;
+            classify_type(handle, self.offsets, self.policy.max_type_name, type_addr)?;
         let (child_count_hint, is_expandable) = match kind {
             NodeKind::List => (read_list_len(handle, self.offsets, addr).ok(), true),
             NodeKind::Tuple => (read_tuple_len(handle, self.offsets, addr).ok(), true),
@@ -406,7 +477,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             NodeKind::Set => (read_set_used_hint(handle, self.offsets, addr).ok(), true),
             NodeKind::Generic => {
                 if self
-                    .scalar_repr_for(handle, addr, &type_name, self.limits.max_value_chars)
+                    .scalar_repr_for(handle, addr, &type_name, self.policy.max_value_chars)
                     .ok()
                     .flatten()
                     .is_some()
@@ -417,7 +488,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                     self.offsets,
                     addr,
                     self.slot_attrs_cache,
-                    self.limits.object_attr_limits(),
+                    self.policy.object_attr_limits(),
                 )
                 .ok()
                 .flatten()
@@ -430,7 +501,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                         self.offsets,
                         addr,
                         &type_name,
-                        self.limits.max_type_name,
+                        self.policy.max_type_name,
                     )
                     .unwrap_or_else(|_| type_name.clone());
                     (Some(attr_count), true)
@@ -465,8 +536,8 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 self.offsets,
                 addr,
                 self.slot_attrs_cache,
-                self.render_mode,
-                self.limits.object_attr_limits(),
+                self.policy.render_mode,
+                self.policy.object_attr_limits(),
             )?
             .map(|cursor| Box::new(cursor) as Box<dyn ChildCursor<P>>),
             _ => None,
@@ -480,7 +551,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
         addr: RemoteAddress,
         summary: &NodeSummary,
     ) -> chronon_process::Result<ScalarPreview> {
-        let max_units = self.limits.max_value_chars;
+        let max_units = self.policy.max_value_chars;
         match summary.kind {
             NodeKind::None => Ok(ScalarPreview::Atom {
                 text: "None".to_string(),

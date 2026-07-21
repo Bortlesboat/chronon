@@ -1,7 +1,6 @@
 use super::support::*;
 
-const DEFAULT_MAX_OBJECT_ATTRS: usize =
-    chronon_python_engine::objects::locals::DEFAULT_MAX_OBJECT_ATTRS;
+const DEFAULT_MAX_OBJECT_ATTRS: usize = 10;
 const ELLIPSIS: &str = "...";
 const FIRST_FUNC: &str = "first_func";
 const SECOND_FUNC: &str = "second_func";
@@ -77,6 +76,131 @@ fn test_render_mode_policy_verbose_core() {
         "verbose render mode policy core test",
         assert_render_mode_policy_verbose,
     );
+}
+
+// A `__slots__` object with more slots than the normal cap: normal mode elides
+// with a marker, verbose shows every slot. Guards the slot scanner honoring the
+// render policy rather than a hardcoded MAX_SLOT_ATTRS.
+const MANY_SLOTS_CLASS: &str = "ManySlots";
+const MANY_SLOT_PREFIX: &str = "s";
+const MANY_SLOT_COUNT: usize = 80;
+const THE_MANY_SLOTS_LOCAL: &str = "the_many_slots";
+
+#[test]
+fn test_verbose_shows_all_slots_process() {
+    // Render at unbounded width so the assertion sees the engine's full capture
+    // rather than a terminal-width-clipped view.
+    let threads = run_script_and_get_frame_data_with_mode_and_frames(
+        &many_slots_script(),
+        true,
+        chronon::LocalRenderMode::Verbose,
+        RENDER_POLICY_FRAMES,
+    );
+    let value = frame_binding_full(
+        &threads,
+        RENDER_POLICY_FRAMES,
+        FIRST_FUNC,
+        THE_MANY_SLOTS_LOCAL,
+    );
+    // Every slot present, no truncation marker.
+    assert_object_attr_tokens_present(
+        &value,
+        MANY_SLOTS_CLASS,
+        (0..MANY_SLOT_COUNT).map(slot_value),
+    );
+    assert_object_attr_marker_absent(&value, MANY_SLOTS_CLASS);
+}
+
+#[test]
+fn test_normal_caps_slots_process() {
+    let threads =
+        run_script_and_get_locals_with_frames(&many_slots_script(), true, RENDER_POLICY_FRAMES);
+    let first = frame_bindings(&threads, RENDER_POLICY_FRAMES, FIRST_FUNC);
+    let value = local_value(first, THE_MANY_SLOTS_LOCAL);
+    // Normal mode still elides an 80-slot object with a marker.
+    assert_object_attr_marker_present(value, MANY_SLOTS_CLASS);
+}
+
+fn slot_value(idx: usize) -> String {
+    format!("{MANY_SLOT_PREFIX}{idx}={idx}")
+}
+
+// A dict-backed instance attribute whose *name* exceeds the normal 96-char cap.
+// Verbose reads the attribute name at the policy's (wide) name length instead of
+// the old hardcoded 128-char cap, so a long attr name shows in full.
+const LONG_ATTR_NAME_LEN: usize = 200;
+const LONG_ATTR_CLASS: &str = "LongAttr";
+const THE_LONG_ATTR_LOCAL: &str = "the_long_attr";
+
+#[test]
+fn test_verbose_shows_full_long_attribute_name_process() {
+    let long_name = format!("a_{}", "x".repeat(LONG_ATTR_NAME_LEN - 2));
+    let threads = run_script_and_get_frame_data_with_mode_and_frames(
+        &long_attr_name_script(&long_name),
+        true,
+        chronon::LocalRenderMode::Verbose,
+        RENDER_POLICY_FRAMES,
+    );
+    let value = frame_binding_full(
+        &threads,
+        RENDER_POLICY_FRAMES,
+        FIRST_FUNC,
+        THE_LONG_ATTR_LOCAL,
+    );
+    // The whole attribute name appears (as `name=1`), un-clipped.
+    assert!(
+        value.contains(&format!("{long_name}=1")),
+        "expected full attr name in {value}"
+    );
+}
+
+fn long_attr_name_script(long_name: &str) -> String {
+    r#"
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+class {long_attr_class}:
+    def __init__(self):
+        setattr(self, "{long_name}", 1)
+
+long_attr_obj = {long_attr_class}()
+
+def first_func():
+    {the_long_attr_local} = long_attr_obj
+    sock.sendall(b"ready")
+    time.sleep(10_000)
+
+first_func()
+"#
+    .replace("{long_attr_class}", LONG_ATTR_CLASS)
+    .replace("{long_name}", long_name)
+    .replace("{the_long_attr_local}", THE_LONG_ATTR_LOCAL)
+}
+
+fn many_slots_script() -> String {
+    r#"
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+class {many_slots_class}:
+    __slots__ = tuple(f"{many_slot_prefix}{i}" for i in range({many_slot_count}))
+    def __init__(self):
+        for i in range({many_slot_count}):
+            setattr(self, f"{many_slot_prefix}{i}", i)
+
+many_slots_obj = {many_slots_class}()
+
+def first_func():
+    {the_many_slots_local} = many_slots_obj
+    sock.sendall(b"ready")
+    time.sleep(10_000)
+
+first_func()
+"#
+    .replace("{many_slots_class}", MANY_SLOTS_CLASS)
+    .replace("{many_slot_prefix}", MANY_SLOT_PREFIX)
+    .replace("{many_slot_count}", &MANY_SLOT_COUNT.to_string())
+    .replace("{the_many_slots_local}", THE_MANY_SLOTS_LOCAL)
 }
 
 fn instance_attrs_script() -> String {

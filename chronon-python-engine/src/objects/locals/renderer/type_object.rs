@@ -8,10 +8,12 @@ use chronon_process::{ProcessMemory, RemoteAddress};
 
 // Maximum base classes to read from `tp_mro` before treating the type walk as
 // bounded. Real MROs are small; this prevents corrupt targets from driving an
-// unbounded remote read.
+// unbounded remote read. Intentionally mode-independent: a corruption guard,
+// not a user-facing render limit, so verbose does not lift it.
 const MAX_MRO_ENTRIES: usize = 64;
 // Maximum entries to scan in a type dict when looking for `__module__`. The
-// scan is only a best-effort classifier for special renderers such as pathlib.
+// scan is only a best-effort classifier for special renderers such as pathlib,
+// so it is a fixed functional bound, not a mode-varying render limit.
 const MAX_TYPE_DICT_SCAN: usize = 256;
 // Extra chars read past the prefix so a match can distinguish `pathlib` from
 // `pathlib._local` without accepting `pathlib2`. Real module names fit within

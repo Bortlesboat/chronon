@@ -16,9 +16,13 @@ use chronon_process::{ProcessMemory, RemoteAddress};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
+// Safety bounds for the *functional* descriptor scan (e.g. resolving pathlib
+// slots and comparing a descriptor's type name). These are intentionally
+// mode-independent: they bound classification work, not user-facing display, so
+// verbose must not lift them. The display path takes its name/scan caps from the
+// RenderPolicy instead.
 const MAX_ATTR_NAME_CHARS: usize = 128;
 const MAX_CLASS_DICT_SCAN: usize = 512;
-const MAX_SLOT_ATTRS: usize = 64;
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 
 #[derive(Debug, Clone)]
@@ -50,15 +54,24 @@ pub(super) fn read_slot_attrs_with_limit<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
     max_descriptor_candidates: usize,
+    max_slot_attrs: usize,
+    name_chars: usize,
 ) -> chronon_process::Result<SlotAttrRead> {
     let mut attrs = Vec::new();
-    let max_slot_attrs = MAX_SLOT_ATTRS.min(max_descriptor_candidates);
+    let max_slot_attrs = max_slot_attrs.min(max_descriptor_candidates);
     let incomplete = scan_slot_descriptors(
         handle,
         offsets,
         obj_addr,
         None,
-        Some(max_descriptor_candidates),
+        // The display path bounds the total candidate scan by the policy budget,
+        // scans each class dict up to that same budget, and reads names at the
+        // policy's name length.
+        ScanBounds {
+            max_descriptor_candidates: Some(max_descriptor_candidates),
+            max_per_class: max_descriptor_candidates,
+            name_chars,
+        },
         |name, descr_addr, cache| {
             if let Some(attr) =
                 read_slot_attr_from_descriptor(handle, offsets, obj_addr, name, descr_addr, cache)?
@@ -92,7 +105,11 @@ pub(super) fn read_slot_values_by_names<P: ProcessMemory>(
         offsets,
         obj_addr,
         Some(target_names),
-        None,
+        ScanBounds {
+            max_descriptor_candidates: None,
+            max_per_class: MAX_CLASS_DICT_SCAN,
+            name_chars: MAX_ATTR_NAME_CHARS,
+        },
         |name, descr_addr, cache| {
             let Some(idx) = target_names
                 .iter()
@@ -176,12 +193,22 @@ fn read_slot_attr_from_descriptor<P: ProcessMemory>(
     Ok(Some(SlotAttr { name, value_addr }))
 }
 
+/// How far a descriptor scan may read. `max_descriptor_candidates` bounds the
+/// total across the whole MRO (the display path caps this; the functional path
+/// leaves it open); `max_per_class` and `name_chars` are per-class-dict bounds.
+#[derive(Debug, Clone, Copy)]
+struct ScanBounds {
+    max_descriptor_candidates: Option<usize>,
+    max_per_class: usize,
+    name_chars: usize,
+}
+
 fn scan_slot_descriptors<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
     name_filter: Option<&[&str]>,
-    max_descriptor_candidates: Option<usize>,
+    bounds: ScanBounds,
     mut visit: impl FnMut(
         String,
         RemoteAddress,
@@ -205,9 +232,10 @@ fn scan_slot_descriptors<P: ProcessMemory>(
             continue;
         };
         let mut scanned = 0usize;
-        while scanned < MAX_CLASS_DICT_SCAN {
+        while scanned < bounds.max_per_class {
             scanned += 1;
-            if max_descriptor_candidates
+            if bounds
+                .max_descriptor_candidates
                 .is_some_and(|max_candidates| scanned_candidates >= max_candidates)
             {
                 return Ok(true);
@@ -222,7 +250,7 @@ fn scan_slot_descriptors<P: ProcessMemory>(
             if !is_data_descriptor(handle, offsets, descr_addr, &mut descriptor_cache)? {
                 continue;
             }
-            let Ok(name) = read_py_str_raw(handle, offsets, item.first, MAX_ATTR_NAME_CHARS) else {
+            let Ok(name) = read_py_str_raw(handle, offsets, item.first, bounds.name_chars) else {
                 continue;
             };
             if name_filter.is_some_and(|targets| !targets.contains(&name.as_str())) {
@@ -235,7 +263,7 @@ fn scan_slot_descriptors<P: ProcessMemory>(
                 return Ok(false);
             }
         }
-        if scanned >= MAX_CLASS_DICT_SCAN {
+        if scanned >= bounds.max_per_class {
             return Ok(true);
         }
     }

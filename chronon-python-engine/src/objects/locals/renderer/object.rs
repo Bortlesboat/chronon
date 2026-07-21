@@ -18,7 +18,6 @@ use chronon_process::{ProcessMemory, RemoteAddress};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-const MAX_ATTR_NAME_CHARS: usize = 128;
 const DUNDER_MARKER: &str = "__";
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 const DICT_VALUES_U8_FIELD_WIDTH: usize = std::mem::size_of::<u8>();
@@ -121,6 +120,7 @@ pub(super) struct ObjectAttrCursor {
     slot_idx: usize,
     seen_labels: HashSet<String>,
     policy: ObjectAttrPolicy,
+    name_chars: usize,
     scanned_attrs: usize,
     emitted_attrs: usize,
     incomplete: bool,
@@ -129,7 +129,7 @@ pub(super) struct ObjectAttrCursor {
 #[derive(Debug, Clone, Copy)]
 struct ObjectAttrPolicy {
     hide_dunder_attrs: bool,
-    max_visible_attrs: Option<usize>,
+    max_visible_attrs: usize,
     max_scanned_attrs: usize,
 }
 
@@ -137,13 +137,22 @@ struct ObjectAttrPolicy {
 pub(super) struct ObjectAttrLimits {
     visible: usize,
     candidates: usize,
+    slots: usize,
+    name_chars: usize,
 }
 
 impl ObjectAttrLimits {
-    pub(super) fn new(max_visible_attrs: usize, max_scanned_attrs: usize) -> Self {
+    pub(super) fn new(
+        max_visible_attrs: usize,
+        max_scanned_attrs: usize,
+        max_slot_attrs: usize,
+        max_name_chars: usize,
+    ) -> Self {
         Self {
             visible: max_visible_attrs,
             candidates: max_scanned_attrs.max(max_visible_attrs),
+            slots: max_slot_attrs.max(max_visible_attrs),
+            name_chars: max_name_chars,
         }
     }
 }
@@ -159,12 +168,12 @@ impl ObjectAttrPolicy {
         match render_mode {
             LocalRenderMode::Normal => Self {
                 hide_dunder_attrs: true,
-                max_visible_attrs: Some(limits.visible),
+                max_visible_attrs: limits.visible,
                 max_scanned_attrs: limits.candidates,
             },
             LocalRenderMode::Verbose => Self {
                 hide_dunder_attrs: false,
-                max_visible_attrs: None,
+                max_visible_attrs: limits.visible,
                 max_scanned_attrs: limits.candidates,
             },
         }
@@ -210,6 +219,7 @@ impl ObjectAttrCursor {
             slot_idx: 0,
             seen_labels: HashSet::new(),
             policy: ObjectAttrPolicy::for_render_mode(render_mode, limits),
+            name_chars: limits.name_chars,
             scanned_attrs: 0,
             emitted_attrs: 0,
             incomplete: slot_read.incomplete,
@@ -228,7 +238,14 @@ fn cached_slot_attrs<P: ProcessMemory>(
         return Ok(attrs);
     }
 
-    let attrs = read_slot_attrs_with_limit(handle, offsets, addr, limits.candidates)?;
+    let attrs = read_slot_attrs_with_limit(
+        handle,
+        offsets,
+        addr,
+        limits.candidates,
+        limits.slots,
+        limits.name_chars,
+    )?;
     slot_attrs_cache.borrow_mut().insert(addr, attrs.clone());
     Ok(attrs)
 }
@@ -261,7 +278,7 @@ impl<P: ProcessMemory> ChildCursor<P> for ObjectAttrCursor {
             if !self.take_attr_scan_budget() {
                 return Ok(None);
             }
-            let Ok(name) = read_py_str_raw(handle, &self.offsets, item.first, MAX_ATTR_NAME_CHARS)
+            let Ok(name) = read_py_str_raw(handle, &self.offsets, item.first, self.name_chars)
             else {
                 self.incomplete = true;
                 continue;
@@ -291,10 +308,7 @@ impl ObjectAttrCursor {
     }
 
     fn maybe_emit_attr(&mut self, name: String, value_addr: RemoteAddress) -> AttrItem {
-        let cap_reached = self
-            .policy
-            .max_visible_attrs
-            .is_some_and(|max_visible_attrs| self.emitted_attrs >= max_visible_attrs);
+        let cap_reached = self.emitted_attrs >= self.policy.max_visible_attrs;
 
         if self.policy.hide_dunder_attrs && is_dunder_name(&name) {
             self.incomplete = true;
@@ -480,8 +494,14 @@ mod tests {
             seen_labels: HashSet::new(),
             policy: ObjectAttrPolicy::for_render_mode(
                 render_mode,
-                ObjectAttrLimits::new(max_visible_attrs, max_visible_attrs * 2),
+                ObjectAttrLimits::new(
+                    max_visible_attrs,
+                    max_visible_attrs * 2,
+                    max_visible_attrs,
+                    128,
+                ),
             ),
+            name_chars: 128,
             scanned_attrs: 0,
             emitted_attrs: 0,
             incomplete: false,
@@ -586,18 +606,18 @@ mod tests {
     #[test]
     fn normal_policy_never_scans_fewer_attrs_than_visible_cap() {
         // GIVEN
-        let limits = ObjectAttrLimits::new(3, 1);
+        let limits = ObjectAttrLimits::new(3, 1, 1, 128);
 
         // WHEN
         let policy = ObjectAttrPolicy::for_render_mode(LocalRenderMode::Normal, limits);
 
         // THEN
-        assert_eq!(policy.max_visible_attrs, Some(3));
+        assert_eq!(policy.max_visible_attrs, 3);
         assert_eq!(policy.max_scanned_attrs, 3);
     }
 
     #[test]
-    fn verbose_mode_emits_dunders_and_ignores_visible_cap() {
+    fn verbose_mode_emits_dunders_and_caps_visible_attrs() {
         // GIVEN
         let mut cursor = test_cursor(LocalRenderMode::Verbose, 1);
 
@@ -607,7 +627,7 @@ mod tests {
 
         // THEN
         assert_eq!(emitted_label(dunder).as_deref(), Some("__module__"));
-        assert_eq!(emitted_label(plain).as_deref(), Some("second"));
-        assert!(!cursor.incomplete);
+        assert!(matches!(plain, AttrItem::Stop));
+        assert!(cursor.incomplete);
     }
 }

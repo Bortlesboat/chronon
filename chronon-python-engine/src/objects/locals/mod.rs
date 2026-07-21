@@ -10,13 +10,11 @@ use crate::{CodeObjectAddr, FrameAddr};
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 
 #[doc(hidden)]
-pub use renderer::DEFAULT_MAX_OBJECT_ATTRS;
-use renderer::{render_mapping_bindings, RenderLimits, Renderer};
+use renderer::{render_mapping_bindings, RenderPolicy, Renderer};
 pub use renderer::{LocalBinding, LocalRenderMode};
 use std::collections::HashMap;
 
 const MAX_LOCALS: usize = 1024;
-const MAX_LOCAL_NAME_LEN: usize = 96;
 const CO_FAST_LOCAL: u8 = 0x20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,9 +40,14 @@ impl FrameBindings {
 
     /// Bindings read from a frame's own locals (fast locals or a plain mapping).
     fn locals(bindings: Vec<LocalBinding>) -> Self {
+        Self::locals_with_truncation(bindings, false)
+    }
+
+    /// Fast-local bindings plus whether the per-frame budget cut the list short.
+    fn locals_with_truncation(bindings: Vec<LocalBinding>, truncated: bool) -> Self {
         Self {
             is_globals_namespace: false,
-            truncated: false,
+            truncated,
             bindings,
         }
     }
@@ -66,7 +69,7 @@ impl FrameBindings {
 
 #[derive(Debug, Default)]
 pub struct LocalsReader {
-    code_cache: HashMap<CodeObjectAddr, LocalsLayout>,
+    code_cache: HashMap<(CodeObjectAddr, LocalRenderMode), LocalsLayout>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,21 +90,27 @@ impl LocalsReader {
         code_addr: CodeObjectAddr,
         render_mode: LocalRenderMode,
     ) -> Result<FrameBindings> {
-        let layout = self.locals_layout(handle, debug_offsets, code_addr)?;
+        let policy = RenderPolicy::for_mode(render_mode);
+        let layout = self.locals_layout(handle, debug_offsets, code_addr, &policy)?;
 
         if !layout.has_fast_locals {
-            return read_frame_mapping_bindings(handle, debug_offsets, frame, render_mode);
+            return read_frame_mapping_bindings(handle, debug_offsets, frame, &policy);
         }
 
         let slots = read_localsplus_slots(handle, debug_offsets, frame_addr, layout.names.len())?;
         let mut out = Vec::with_capacity(layout.names.len());
 
-        let limits = RenderLimits::for_mode(render_mode);
-
-        let mut renderer = Renderer::new(handle, debug_offsets, limits, render_mode);
+        let mut renderer = Renderer::new(handle, debug_offsets, policy);
+        let mut truncated = false;
         for (idx, (name, addr)) in layout.names.iter().zip(&slots).enumerate() {
             if addr.is_null() {
                 continue;
+            }
+            // Stop once the frame's total node budget is spent; remaining locals
+            // are omitted and the frame is flagged so the CLI shows a marker.
+            if renderer.frame_budget_exhausted() {
+                truncated = true;
+                break;
             }
             renderer.reset_quota_state();
             let (kind, value) = renderer.render(*addr);
@@ -113,7 +122,7 @@ impl LocalsReader {
             });
         }
 
-        Ok(FrameBindings::locals(out))
+        Ok(FrameBindings::locals_with_truncation(out, truncated))
     }
 
     fn locals_layout<P: ProcessMemory>(
@@ -121,13 +130,20 @@ impl LocalsReader {
         handle: &P,
         debug_offsets: &PyDebugOffsets,
         code_addr: CodeObjectAddr,
+        render_policy: &RenderPolicy,
     ) -> Result<&LocalsLayout> {
         use std::collections::hash_map::Entry;
-        match self.code_cache.entry(code_addr) {
+        match self
+            .code_cache
+            .entry((code_addr, render_policy.render_mode))
+        {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                Ok(entry.insert(read_locals_layout(handle, debug_offsets, code_addr)?))
-            }
+            Entry::Vacant(entry) => Ok(entry.insert(read_locals_layout(
+                handle,
+                debug_offsets,
+                code_addr,
+                render_policy,
+            )?)),
         }
     }
 }
@@ -136,9 +152,11 @@ fn read_locals_layout<P: ProcessMemory>(
     handle: &P,
     debug_offsets: &PyDebugOffsets,
     code_addr: CodeObjectAddr,
+    render_policy: &RenderPolicy,
 ) -> Result<LocalsLayout> {
     let code = RemoteCodeObject::read(handle, code_addr, debug_offsets)?;
-    let names = read_localsplus_names(handle, debug_offsets, code.localsplusnames(), MAX_LOCALS)?;
+    let names =
+        read_localsplus_names(handle, debug_offsets, code.localsplusnames(), render_policy)?;
     // `co_localsplusnames` can be empty for module and class-body code. The
     // kind bytes tell us whether this code object has real fast-local slots or
     // whether locals must be read from the frame's locals mapping instead.
@@ -169,14 +187,14 @@ fn read_frame_mapping_bindings<P: ProcessMemory>(
     handle: &P,
     debug_offsets: &PyDebugOffsets,
     frame: &RemoteInterpreterFrame,
-    render_mode: LocalRenderMode,
+    render_policy: &RenderPolicy,
 ) -> Result<FrameBindings> {
     let Some(mapping) = frame.locals_mapping(debug_offsets) else {
         return Ok(FrameBindings::empty_locals());
     };
 
     let (bindings, truncated) =
-        render_mapping_bindings(handle, debug_offsets, mapping.addr, render_mode)?;
+        render_mapping_bindings(handle, debug_offsets, mapping.addr, render_policy)?;
     Ok(FrameBindings::from_namespace(
         mapping.is_globals,
         truncated,
@@ -217,7 +235,7 @@ fn read_localsplus_names<P: ProcessMemory>(
     handle: &P,
     debug_offsets: &PyDebugOffsets,
     names_tuple_addr: RemoteAddress,
-    max_names: usize,
+    render_policy: &RenderPolicy,
 ) -> Result<Vec<Bounded<String>>> {
     if names_tuple_addr.is_null() || debug_offsets.tuple_object.ob_size == 0 {
         return Ok(Vec::new());
@@ -227,7 +245,7 @@ fn read_localsplus_names<P: ProcessMemory>(
     let tuple_buf = handle.read_memory(names_tuple_addr, tuple_size)?;
     let size =
         crate::buffer::get_member_usize(&tuple_buf, debug_offsets.tuple_object.ob_size as usize);
-    let count = size.min(max_names);
+    let count = size.min(MAX_LOCALS);
     let ptr_size = std::mem::size_of::<usize>();
     let items_addr = names_tuple_addr + debug_offsets.tuple_object.ob_item as usize;
 
@@ -237,17 +255,17 @@ fn read_localsplus_names<P: ProcessMemory>(
         let item_ptr =
             RemoteAddress::new(crate::buffer::get_member_usize(&items_buf, i * ptr_size));
         let name = if item_ptr.is_null() {
-            format!("local_{i}")
+            Bounded::complete(format!("local_{i}"))
         } else {
-            crate::objects::reading::read_py_str_raw(
+            crate::objects::reading::read_py_str_preview(
                 handle,
                 debug_offsets,
                 item_ptr,
-                MAX_LOCAL_NAME_LEN,
+                render_policy.max_name_chars,
             )
-            .unwrap_or_else(|_| format!("local_{i}"))
+            .unwrap_or_else(|_| Bounded::complete(format!("local_{i}")))
         };
-        out.push(Bounded::complete(name));
+        out.push(name);
     }
 
     Ok(out)
