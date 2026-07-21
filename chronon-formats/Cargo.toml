@@ -13,15 +13,35 @@ categories = ["development-tools::profiling"]
 workspace = true
 
 [dependencies]
-chronon-unwind = { path = "../chronon-unwind" }
 bitflags = "2.4"
+bytes = { version = "1", optional = true }
+chronon-unwind = { path = "../chronon-unwind" }
+fastrand = { version = "2", optional = true }
+flate2 = { version = "1", optional = true }
 hashbrown = "0.15"
+hostname = { version = "0.4", optional = true }
+httpdate = { version = "1", optional = true }
 inferno = "0.12"
 itoa = "1.0"
 memchr = "2.7"
+prost = { version = "0.14", optional = true }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-native-roots", "blocking"] }
 rustc-hash = "2.1"
+tracing = { version = "0.1", optional = true, features = ["release_max_level_debug"] }
+uuid = { version = "1", optional = true, features = ["v4"] }
 zstd = { version = "0.13", optional = true }
 
 [features]
 default = ["compression"]
 compression = ["zstd"]
+pyroscope = [
+    "dep:bytes",
+    "dep:fastrand",
+    "dep:flate2",
+    "dep:hostname",
+    "dep:httpdate",
+    "dep:prost",
+    "dep:reqwest",
+    "dep:tracing",
+    "dep:uuid",
+]

@@ -5,6 +5,8 @@ mod chrometrace;
 mod flamegraph;
 pub mod gecko;
 pub mod opcode_labels;
+#[cfg(feature = "pyroscope")]
+pub mod pyroscope;
 mod speedscope;
 mod stackcollapse;
 pub(crate) mod stacks;
@@ -65,6 +67,10 @@ pub trait Collector {
     /// # Errors
     /// Returns an I/O error if writing the output fails.
     fn snapshot(&mut self, output: &str) -> std::io::Result<()>;
+
+    fn supports_snapshot(&self) -> bool {
+        true
+    }
 
     /// Finalize and write output, consuming the collector.
     ///

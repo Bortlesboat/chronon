@@ -337,6 +337,18 @@ impl StringHashCache {
             .map
             .get_or_insert_with(s, |s| FxBuildHasher.hash_one::<&str>(s))
     }
+
+    #[cfg(feature = "pyroscope")]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(feature = "pyroscope")]
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+    }
 }
 
 /// FxHash of a [`FrameKeyRef`], reusing per-string hashes from `string_cache`

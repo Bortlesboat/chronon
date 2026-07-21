@@ -32,6 +32,7 @@ bench = false
 [[bin]]
 name = "chronon"
 path = "src/main.rs"
+required-features = ["pyroscope"]
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false }
@@ -70,13 +71,14 @@ mach2 = "0.4"
 core-foundation = "0.10"
 
 [features]
-default = ["native", "compression", "debuginfod"]
+default = ["native", "compression", "debuginfod", "pyroscope"]
 # Native stack unwinding support (Linux and macOS)
 native = ["chronon-unwind/native"]
 # Binary format compression support (zstd)
 compression = ["zstd"]
 # Debuginfod support for fetching debug symbols (Linux only)
 debuginfod = ["chronon-unwind/debuginfod"]
+pyroscope = ["chronon-formats/pyroscope"]
 
 [dev-dependencies]
 divan = "0.1"
