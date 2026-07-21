@@ -21,53 +21,109 @@ use super::window::WindowSnapshot;
 const NANOSECONDS: &str = "nanoseconds";
 const STRING_HASH_CACHE_LIMIT: usize = 65_536;
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct StringId(i64);
+
+impl StringId {
+    fn get(self) -> i64 {
+        self.0
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct FunctionId(u64);
+
+impl FunctionId {
+    fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+struct LocationId(u64);
+
+impl LocationId {
+    fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct FunctionKey {
+    name: StringId,
+    filename: StringId,
+    start_line: i64,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct LocationKey {
+    function_id: FunctionId,
+    line: i64,
+}
+
+/// Encodes one completed upload window as a self-contained pprof profile.
+///
+/// Frames are interned into pprof functions and locations, then stacks that resolve
+/// to the same sequence of locations are coalesced by summing their sampled time.
 pub(super) fn encode_pprof(
     snapshot: &WindowSnapshot,
     spec: ProfileTypeSpec,
 ) -> PyroscopeResult<Vec<u8>> {
     let mut strings = StringTable::new();
+    let sample_type_id = strings.index(spec.sample_type);
     let sample_type = ValueType {
-        r#type: strings.index(spec.sample_type),
-        unit: strings.index(NANOSECONDS),
+        r#type: sample_type_id.get(),
+        unit: strings.index(NANOSECONDS).get(),
     };
     let period_type = sample_type.clone();
 
     let mut functions: Vec<Function> = Vec::new();
     let mut locations: Vec<Location> = Vec::new();
-    let mut function_ids: FxHashMap<(i64, i64, i64), u64> = FxHashMap::default();
-    let mut location_ids: FxHashMap<(u64, i64), u64> = FxHashMap::default();
-    let mut frame_to_location: Vec<u64> = Vec::with_capacity(snapshot.frames.len());
+    let mut function_ids: FxHashMap<FunctionKey, FunctionId> = FxHashMap::default();
+    let mut location_ids: FxHashMap<LocationKey, LocationId> = FxHashMap::default();
+    let mut frame_to_location: Vec<LocationId> = Vec::with_capacity(snapshot.frames.len());
     for frame in snapshot.frames.iter() {
         let name = strings.index(&frame.name);
         let filename = strings.index(&frame.file);
         let function_id = *function_ids
-            .entry((name, filename, frame.start_line))
+            .entry(FunctionKey {
+                name,
+                filename,
+                start_line: frame.start_line,
+            })
             .or_insert_with(|| {
-                let id = functions.len() as u64 + 1;
+                let id = FunctionId(functions.len() as u64 + 1);
                 functions.push(Function {
-                    id,
-                    name,
+                    id: id.get(),
+                    name: name.get(),
                     // system_name is the raw/mangled linker symbol; we have no mangled
                     // form, so leave it empty rather than duplicating the display name.
                     system_name: 0,
-                    filename,
+                    filename: filename.get(),
                     start_line: frame.start_line,
                 });
                 id
             });
         let location_id = *location_ids
-            .entry((function_id, frame.line))
+            .entry(LocationKey {
+                function_id,
+                line: frame.line,
+            })
             .or_insert_with(|| {
-                let id = locations.len() as u64 + 1;
+                let id = LocationId(locations.len() as u64 + 1);
                 locations.push(Location {
-                    id,
+                    id: id.get(),
                     mapping_id: 1,
                     // Frames are already symbolized (mapping.has_functions = true), so
                     // the raw PC is redundant and, being ASLR-varying, only fragments
                     // the server's cross-run location dedup. Emit 0 like the reference SDK.
                     address: 0,
                     line: vec![Line {
-                        function_id,
+                        function_id: function_id.get(),
                         line: frame.line,
                     }],
                     is_folded: false,
@@ -79,7 +135,7 @@ pub(super) fn encode_pprof(
 
     // Sort by resolved location ids so the same window always encodes to the same
     // bytes, independent of hash-map iteration order.
-    let mut sample_weights: FxHashMap<Vec<u64>, Nanos> = FxHashMap::default();
+    let mut sample_weights: FxHashMap<Vec<LocationId>, Nanos> = FxHashMap::default();
     for (stack, weight) in snapshot
         .stacks
         .iter()
@@ -93,15 +149,15 @@ pub(super) fn encode_pprof(
     }
     let mut samples: Vec<Sample> = sample_weights
         .into_iter()
-        .map(|(location_id, weight)| Sample {
-            location_id,
+        .map(|(location_ids, weight)| Sample {
+            location_id: location_ids.into_iter().map(LocationId::get).collect(),
             value: vec![weight.get()],
             label: Vec::new(),
         })
         .collect();
     samples.sort_unstable_by(|a, b| a.location_id.cmp(&b.location_id));
 
-    let default_sample_type = sample_type.r#type;
+    let default_sample_type = sample_type_id.get();
     let profile = Profile {
         sample_type: vec![sample_type],
         sample: samples,
@@ -135,6 +191,10 @@ pub(super) fn encode_pprof(
     Ok(bytes)
 }
 
+/// Discards frames unused by a completed window and remaps its stacks to dense ids.
+///
+/// This keeps each queued window self-contained and prevents the uploader from
+/// retaining the collector's full, process-lifetime frame table.
 pub(super) fn compact_window(
     frames: &[RemoteFrame],
     stacks: FxHashMap<Vec<FrameId>, Nanos>,
@@ -168,22 +228,22 @@ pub(super) fn compact_window(
 
 #[derive(Default)]
 struct StringTable {
-    indexes: FxHashMap<String, i64>,
+    indexes: FxHashMap<String, StringId>,
 }
 
 impl StringTable {
     fn new() -> Self {
         let mut table = Self::default();
         // pprof requires string_table[0] to be the empty string.
-        table.indexes.insert(String::new(), 0);
+        table.indexes.insert(String::new(), StringId(0));
         table
     }
 
-    fn index(&mut self, value: &str) -> i64 {
+    fn index(&mut self, value: &str) -> StringId {
         if let Some(index) = self.indexes.get(value) {
             return *index;
         }
-        let index = self.indexes.len() as i64;
+        let index = StringId(self.indexes.len() as i64);
         self.indexes.insert(value.to_string(), index);
         index
     }
@@ -191,7 +251,7 @@ impl StringTable {
     fn into_vec(self) -> Vec<String> {
         let mut values = vec![String::new(); self.indexes.len()];
         for (value, index) in self.indexes {
-            values[index as usize] = value;
+            values[index.index()] = value;
         }
         values
     }

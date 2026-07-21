@@ -29,7 +29,6 @@ impl WindowAccumulator {
                 self.stacks.insert(stack.to_vec(), weight);
             }
         }
-        self.sample_count += 1;
     }
 }
 

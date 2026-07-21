@@ -16,9 +16,10 @@ const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_QUEUE_SIZE: usize = 6;
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const MAX_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_RETRIES: u32 = 10;
+const MAX_MAX_RETRIES: u32 = 10;
 const PUSH_SERVICE: &str = "push.v1.PusherService";
 const PUSH_METHOD: &str = "Push";
+const READY_PATH: &str = "ready";
 const MANAGED_HEADERS: [HeaderName; 4] = [
     CONTENT_TYPE,
     CONTENT_ENCODING,
@@ -170,6 +171,8 @@ pub struct PyroscopeOptions {
     pub url: String,
     pub service_name: Option<String>,
     pub labels: Vec<(String, String)>,
+    /// `(label name, target environment variable)` pairs resolved once the target PID is known.
+    pub labels_from_env: Vec<(String, String)>,
     pub tenant_id: Option<String>,
     pub auth: Option<PyroscopeAuth>,
     pub headers: Vec<PyroscopeHeader>,
@@ -185,6 +188,7 @@ impl Default for PyroscopeOptions {
             url: DEFAULT_URL.to_string(),
             service_name: None,
             labels: Vec::new(),
+            labels_from_env: Vec::new(),
             tenant_id: None,
             auth: None,
             headers: Vec::new(),
@@ -200,6 +204,27 @@ impl PyroscopeOptions {
     pub fn validate(&self) -> PyroscopeResult<()> {
         self.validate_inner()
             .map_err(PyroscopeError::InvalidConfiguration)
+    }
+
+    /// Verify that the configured Pyroscope server is ready before profiling starts.
+    pub fn preflight(&self) -> PyroscopeResult<()> {
+        self.validate()?;
+        let ready_url = build_endpoint_url(&self.url, &[READY_PATH])
+            .map_err(PyroscopeError::InvalidConfiguration)?;
+        let headers = build_headers(&self.headers).map_err(PyroscopeError::InvalidConfiguration)?;
+        let tenant_id = self
+            .tenant_id
+            .as_deref()
+            .map(parse_tenant_id)
+            .transpose()
+            .map_err(PyroscopeError::InvalidConfiguration)?;
+        super::upload::preflight(
+            ready_url,
+            self.upload_timeout,
+            headers,
+            self.auth.as_ref(),
+            tenant_id.as_ref(),
+        )
     }
 
     fn validate_inner(&self) -> Result<(), String> {
@@ -257,6 +282,12 @@ impl PyroscopeConfig {
         let push_url = build_push_url(&options.url)?;
         let headers = build_headers(&options.headers)?;
         validate_options(&options, &service_name, &headers)?;
+        if !options.labels_from_env.is_empty() {
+            return Err(
+                "Pyroscope target environment labels must be resolved before creating the collector"
+                    .to_string(),
+            );
+        }
         let tenant_id = options
             .tenant_id
             .as_deref()
@@ -294,24 +325,28 @@ impl PyroscopeConfig {
 }
 
 fn build_push_url(value: &str) -> Result<Url, String> {
-    let mut url = Url::parse(value).map_err(|err| format!("invalid --pyroscope-url: {err}"))?;
+    build_endpoint_url(value, &[PUSH_SERVICE, PUSH_METHOD])
+}
+
+fn build_endpoint_url(value: &str, path: &[&str]) -> Result<Url, String> {
+    let mut url =
+        Url::parse(value).map_err(|err| format!("invalid --pyroscope-base-url: {err}"))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!(
-            "unsupported --pyroscope-url scheme `{}`; use http:// or https://",
+            "unsupported --pyroscope-base-url scheme `{}`; use http:// or https://",
             url.scheme()
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(
-            "--pyroscope-url must not contain credentials; use a Pyroscope authentication option"
+            "--pyroscope-base-url must not contain credentials; use a Pyroscope authentication option"
                 .to_string(),
         );
     }
     url.path_segments_mut()
         .map_err(|_| "Pyroscope URL cannot be used as a base URL".to_string())?
         .pop_if_empty()
-        .push(PUSH_SERVICE)
-        .push(PUSH_METHOD);
+        .extend(path);
     url.set_fragment(None);
     Ok(url)
 }
@@ -342,9 +377,9 @@ fn validate_options(
     if options.queue_size == 0 {
         return Err("--pyroscope-queue-size must be greater than zero".to_string());
     }
-    if options.max_retries > MAX_RETRIES {
+    if options.max_retries > MAX_MAX_RETRIES {
         return Err(format!(
-            "--pyroscope-max-retries must not exceed {MAX_RETRIES}"
+            "--pyroscope-max-retries must not exceed {MAX_MAX_RETRIES}"
         ));
     }
     if options
@@ -382,6 +417,33 @@ fn validate_options(
                 "duplicate Pyroscope label `{name}` with values `{prev}` and `{value}`"
             ));
         }
+    }
+    let mut environment_labels = BTreeMap::new();
+    for (name, variable) in &options.labels_from_env {
+        validate_label_name(name, "--pyroscope-label-from-env")?;
+        validate_environment_variable_name(variable)?;
+        if seen.contains_key(name) {
+            return Err(format!(
+                "duplicate Pyroscope label `{name}` configured by both --pyroscope-label and --pyroscope-label-from-env"
+            ));
+        }
+        if let Some(previous) = environment_labels.insert(name, variable) {
+            return Err(format!(
+                "duplicate Pyroscope label `{name}` from target environment variables `{previous}` and `{variable}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_environment_variable_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("target environment variable names must not be empty".to_string());
+    }
+    if name.as_bytes().contains(&b'=') || name.as_bytes().contains(&0) {
+        return Err(format!(
+            "invalid target environment variable name `{name}` in --pyroscope-label-from-env"
+        ));
     }
     Ok(())
 }
@@ -476,6 +538,9 @@ fn current_user() -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
 
     use super::super::proto::LabelPair;
     use super::*;
@@ -492,6 +557,29 @@ mod tests {
         kind: PyroscopeProfileKind,
     ) -> PyroscopeResult<PyroscopeConfig> {
         PyroscopeConfig::new(options, "svc".to_string(), kind, None)
+    }
+
+    fn serve_one(response: &'static str) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/profiles/", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let size = stream.read(&mut chunk).unwrap();
+                if size == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..size]);
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (url, server)
     }
 
     #[test]
@@ -605,6 +693,43 @@ mod tests {
     }
 
     #[test]
+    fn validates_target_environment_label_selectors() {
+        let options = PyroscopeOptions {
+            labels_from_env: vec![
+                (
+                    "deployment.environment".to_string(),
+                    "DEPLOYMENT".to_string(),
+                ),
+                ("REGION".to_string(), "REGION".to_string()),
+            ],
+            ..PyroscopeOptions::default()
+        };
+        options.validate().unwrap();
+        assert_eq!(
+            test_config(options, PyroscopeProfileKind::Wall)
+                .err()
+                .unwrap()
+                .to_string(),
+            "Pyroscope target environment labels must be resolved before creating the collector"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_static_and_environment_labels() {
+        let options = PyroscopeOptions {
+            labels: vec![("region".to_string(), "us-east".to_string())],
+            labels_from_env: vec![("region".to_string(), "REGION".to_string())],
+            ..PyroscopeOptions::default()
+        };
+
+        assert!(options
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("configured by both --pyroscope-label and --pyroscope-label-from-env"));
+    }
+
+    #[test]
     fn rejects_colon_in_label_name() {
         let options = PyroscopeOptions {
             labels: vec![("env:prod".to_string(), "1".to_string())],
@@ -632,6 +757,45 @@ mod tests {
     }
 
     #[test]
+    fn preflight_checks_ready_endpoint_with_request_context() {
+        let (url, server) = serve_one("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready");
+        let options = PyroscopeOptions {
+            url,
+            tenant_id: Some("team-a".to_string()),
+            auth: Some(PyroscopeAuth::Bearer(
+                PyroscopeBearerToken::new("secret-token").unwrap(),
+            )),
+            headers: vec![PyroscopeHeader::new("X-Test", "present").unwrap()],
+            upload_timeout: Duration::from_secs(2),
+            ..PyroscopeOptions::default()
+        };
+
+        options.preflight().unwrap();
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /profiles/ready http/1.1\r\n"));
+        assert!(request.contains("authorization: bearer secret-token\r\n"));
+        assert!(request.contains("x-scope-orgid: team-a\r\n"));
+        assert!(request.contains("x-test: present\r\n"));
+    }
+
+    #[test]
+    fn preflight_rejects_unready_server_before_sampling() {
+        let (url, server) =
+            serve_one("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 9\r\n\r\nnot ready");
+        let options = PyroscopeOptions {
+            url,
+            upload_timeout: Duration::from_secs(2),
+            ..PyroscopeOptions::default()
+        };
+
+        let error = options.preflight().unwrap_err().to_string();
+        server.join().unwrap();
+        assert!(error.contains("pre-flight check failed"));
+        assert!(error.contains("HTTP 503 Service Unavailable"));
+        assert!(error.contains("not ready"));
+    }
+
+    #[test]
     fn rejects_non_http_urls() {
         let options = PyroscopeOptions {
             url: "file:///tmp/profiles".to_string(),
@@ -641,7 +805,7 @@ mod tests {
 
         assert_eq!(
             result.err().unwrap().to_string(),
-            "unsupported --pyroscope-url scheme `file`; use http:// or https://"
+            "unsupported --pyroscope-base-url scheme `file`; use http:// or https://"
         );
     }
 
@@ -657,7 +821,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string(),
-            "--pyroscope-url must not contain credentials; use a Pyroscope authentication option"
+            "--pyroscope-base-url must not contain credentials; use a Pyroscope authentication option"
         );
     }
 
@@ -723,7 +887,7 @@ mod tests {
         );
 
         let retries = PyroscopeOptions {
-            max_retries: MAX_RETRIES + 1,
+            max_retries: MAX_MAX_RETRIES + 1,
             ..PyroscopeOptions::default()
         };
         assert_eq!(

@@ -278,6 +278,17 @@ pub fn command_line(pid: i32) -> Option<String> {
     format_nul_separated_cmdline(&bytes)
 }
 
+/// Read one environment variable from a live target process.
+///
+/// # Errors
+/// Returns an error when `/proc/<pid>/environ` cannot be read or the selected
+/// value is not valid UTF-8.
+pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
+    let bytes = std::fs::read(format!("/proc/{pid}/environ"))
+        .map_err(|err| map_proc_file_error(pid, err))?;
+    super::environment_variable_from_nul_separated(&bytes, name)
+}
+
 impl ProcessMemory for LinuxProcess {
     fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()> {
         let addr = addr.as_usize();
@@ -433,5 +444,26 @@ mod tests {
         );
         assert_eq!(format_nul_separated_cmdline(b""), None);
         assert_eq!(format_nul_separated_cmdline(b"\0\0"), None);
+    }
+
+    #[test]
+    fn parses_selected_environment_variable() {
+        let bytes = b"FIRST=one\0EMPTY=\0WITH_EQUALS=a=b\0";
+        assert_eq!(
+            crate::process::environment_variable_from_nul_separated(bytes, "FIRST").unwrap(),
+            Some("one".to_string())
+        );
+        assert_eq!(
+            crate::process::environment_variable_from_nul_separated(bytes, "EMPTY").unwrap(),
+            Some(String::new())
+        );
+        assert_eq!(
+            crate::process::environment_variable_from_nul_separated(bytes, "WITH_EQUALS").unwrap(),
+            Some("a=b".to_string())
+        );
+        assert_eq!(
+            crate::process::environment_variable_from_nul_separated(bytes, "MISSING").unwrap(),
+            None
+        );
     }
 }

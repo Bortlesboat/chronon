@@ -16,6 +16,25 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem;
 
+pub(crate) fn environment_variable_from_nul_separated(
+    bytes: &[u8],
+    name: &str,
+) -> Result<Option<String>> {
+    let name = name.as_bytes();
+    let Some(value) = bytes.split(|byte| *byte == 0).find_map(|entry| {
+        let separator = entry.iter().position(|byte| *byte == b'=')?;
+        (entry[..separator] == *name).then_some(&entry[separator + 1..])
+    }) else {
+        return Ok(None);
+    };
+    String::from_utf8(value.to_vec()).map(Some).map_err(|_| {
+        Error::InvalidData(format!(
+            "target environment variable `{}` is not valid UTF-8",
+            String::from_utf8_lossy(name)
+        ))
+    })
+}
+
 /// Read each non-empty range with one [`ProcessMemory::read`] call apiece.
 pub(crate) fn read_each<P: ProcessMemory + ?Sized>(
     handle: &P,

@@ -160,15 +160,21 @@ impl PyroscopeCollector {
             return;
         }
         self.max_seen = self.max_seen.max(end);
+        let mut first_segment = true;
         while cursor < end {
             let win_start = cursor.align_down(self.upload_interval);
             let win_end = win_start.saturating_add(self.upload_interval);
             let segment_end = end.min(win_end);
             let weight = segment_end.saturating_sub(cursor).as_nanos();
-            self.windows
+            let window = self
+                .windows
                 .entry(win_start)
-                .or_insert_with(|| WindowAccumulator::new(win_start))
-                .add(stack, weight);
+                .or_insert_with(|| WindowAccumulator::new(win_start));
+            window.add(stack, weight);
+            if first_segment {
+                window.sample_count += 1;
+                first_segment = false;
+            }
             cursor = segment_end;
         }
         self.flush_ready_windows();

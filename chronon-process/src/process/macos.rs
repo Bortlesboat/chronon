@@ -127,7 +127,7 @@ pub fn executable_path(pid: i32) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(cstr.to_bytes())))
 }
 
-fn format_procargs(bytes: &[u8]) -> Option<String> {
+fn procargs_argv_start(bytes: &[u8]) -> Option<(usize, usize)> {
     let argc_size = std::mem::size_of::<libc::c_int>();
     let argc = libc::c_int::from_ne_bytes(bytes.get(..argc_size)?.try_into().ok()?);
     let argc = usize::try_from(argc).ok()?;
@@ -141,6 +141,12 @@ fn format_procargs(bytes: &[u8]) -> Option<String> {
     while cursor < bytes.len() && bytes[cursor] == 0 {
         cursor += 1;
     }
+
+    Some((argc, cursor))
+}
+
+fn format_procargs(bytes: &[u8]) -> Option<String> {
+    let (argc, mut cursor) = procargs_argv_start(bytes)?;
 
     let mut command_line = String::new();
     for _ in 0..argc {
@@ -161,18 +167,18 @@ fn format_procargs(bytes: &[u8]) -> Option<String> {
     (!command_line.is_empty()).then_some(command_line)
 }
 
-/// Resolve the command line for a process ID via `KERN_PROCARGS2`.
-#[must_use]
-pub fn command_line(pid: i32) -> Option<String> {
+fn procargs_bytes(pid: i32) -> Result<Vec<u8>> {
     if pid <= 0 {
-        return None;
+        return Err(Error::ProcessNotFound(format!("pid {pid}")));
     }
 
     // SAFETY: `sysconf(_SC_ARG_MAX)` has no pointer arguments and only queries
     // the process-local libc configuration.
     let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
     if arg_max <= 0 {
-        return None;
+        return Err(Error::OsError(
+            "sysconf(_SC_ARG_MAX) returned no usable process-argument limit".to_string(),
+        ));
     }
 
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
@@ -191,11 +197,45 @@ pub fn command_line(pid: i32) -> Option<String> {
         )
     };
     if result != 0 {
-        return None;
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ESRCH) => Error::ProcessNotFound(format!("pid {pid}")),
+            Some(libc::EACCES) | Some(libc::EPERM) => Error::PermissionDenied(format!("pid {pid}")),
+            _ => Error::Io(err),
+        });
     }
 
     bytes.truncate(size);
+    Ok(bytes)
+}
+
+/// Resolve the command line for a process ID via `KERN_PROCARGS2`.
+#[must_use]
+pub fn command_line(pid: i32) -> Option<String> {
+    let bytes = procargs_bytes(pid).ok()?;
     format_procargs(&bytes)
+}
+
+/// Read one environment variable from a live target process.
+///
+/// # Errors
+/// Returns an error when `KERN_PROCARGS2` cannot be read or the selected value
+/// is not valid UTF-8.
+pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
+    let bytes = procargs_bytes(pid)?;
+    let (argc, mut cursor) = procargs_argv_start(&bytes).ok_or_else(|| {
+        Error::InvalidData(format!("could not parse process arguments for pid {pid}"))
+    })?;
+    for _ in 0..argc {
+        let tail = bytes.get(cursor..).ok_or_else(|| {
+            Error::InvalidData(format!("truncated process arguments for pid {pid}"))
+        })?;
+        let end = tail.iter().position(|byte| *byte == 0).ok_or_else(|| {
+            Error::InvalidData(format!("unterminated process argument for pid {pid}"))
+        })?;
+        cursor += end + 1;
+    }
+    super::environment_variable_from_nul_separated(&bytes[cursor..], name)
 }
 
 /// RAII wrapper for a Mach port send right.
@@ -519,6 +559,25 @@ mod tests {
         );
         assert_eq!(format_procargs(&[]), None);
         assert_eq!(format_procargs(&(0 as libc::c_int).to_ne_bytes()), None);
+    }
+
+    #[test]
+    fn test_procargs_environment_starts_after_argv() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(2 as libc::c_int).to_ne_bytes());
+        bytes.extend_from_slice(b"/usr/bin/python3\0\0python3\0script.py\0DEPLOYMENT=prod\0");
+        let (argc, mut cursor) = procargs_argv_start(&bytes).unwrap();
+        for _ in 0..argc {
+            cursor += bytes[cursor..].iter().position(|byte| *byte == 0).unwrap() + 1;
+        }
+        assert_eq!(
+            crate::process::environment_variable_from_nul_separated(
+                &bytes[cursor..],
+                "DEPLOYMENT",
+            )
+            .unwrap(),
+            Some("prod".to_string())
+        );
     }
 
     #[test]

@@ -32,6 +32,43 @@ pub(crate) fn pyroscope_fallback_service_name(pid: i32) -> String {
     pid_program_name(pid).unwrap_or_else(|| format!("pid-{pid}"))
 }
 
+#[cfg(target_os = "linux")]
+fn target_environment_variable(pid: i32, name: &str) -> chronon_process::Result<Option<String>> {
+    chronon_process::process::linux::environment_variable(pid, name)
+}
+
+#[cfg(target_os = "macos")]
+fn target_environment_variable(pid: i32, name: &str) -> chronon_process::Result<Option<String>> {
+    chronon_process::process::macos::environment_variable(pid, name)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn target_environment_variable(_pid: i32, _name: &str) -> chronon_process::Result<Option<String>> {
+    Err(chronon_process::Error::RuntimeError(
+        "reading target environment variables is unsupported on this platform".to_string(),
+    ))
+}
+
+fn resolve_pyroscope_environment_labels(
+    mut options: crate::pyroscope::PyroscopeOptions,
+    pid: i32,
+) -> Result<crate::pyroscope::PyroscopeOptions, String> {
+    for (label, variable) in std::mem::take(&mut options.labels_from_env) {
+        let value = target_environment_variable(pid, &variable).map_err(|err| {
+            format!(
+                "Failed to read target environment variable `{variable}` from process {pid}: {err}"
+            )
+        })?;
+        let Some(value) = value else {
+            return Err(format!(
+                "Target process {pid} does not define environment variable `{variable}` requested by --pyroscope-label-from-env"
+            ));
+        };
+        options.labels.push((label, value));
+    }
+    Ok(options)
+}
+
 pub struct CollectorContext<'a> {
     pub format: OutputFormat,
     pub pid: i32,
@@ -195,8 +232,9 @@ pub fn build_run_collector(
             Ok(Box::new(c))
         }
         OutputFormat::Pyroscope => {
+            let options = resolve_pyroscope_environment_labels(opts.pyroscope.clone(), ctx.pid)?;
             let config = PyroscopeConfig::new(
-                opts.pyroscope.clone(),
+                options,
                 pyroscope_fallback_service_name(ctx.pid),
                 pyroscope_profile_kind(opts.capture.mode),
                 (!opts.capture.native_only)
@@ -325,5 +363,27 @@ mod tests {
 
         assert!(plan.labels.is_none());
         assert!(plan.warning.is_none());
+    }
+
+    #[test]
+    fn resolves_label_from_target_environment() {
+        let Ok(expected) = std::env::var("PATH") else {
+            return;
+        };
+        let options = crate::pyroscope::PyroscopeOptions {
+            labels_from_env: vec![("target.path".to_string(), "PATH".to_string())],
+            ..crate::pyroscope::PyroscopeOptions::default()
+        };
+
+        let resolved = resolve_pyroscope_environment_labels(
+            options,
+            i32::try_from(std::process::id()).unwrap(),
+        )
+        .unwrap();
+
+        assert!(resolved.labels_from_env.is_empty());
+        assert!(resolved
+            .labels
+            .contains(&("target.path".to_string(), expected)));
     }
 }

@@ -380,12 +380,20 @@ fn finalize_pending_python(
 /// through the environment rather than argv, which is world-readable via
 /// `/proc/<pid>/cmdline`.
 fn append_pyroscope_run_flags(opts: &PyroscopeOptions, cmd: &mut Command) {
-    cmd.arg("--pyroscope-url").arg(&opts.url);
+    cmd.arg("--pyroscope-base-url").arg(&opts.url);
     if let Some(service_name) = &opts.service_name {
         cmd.arg("--pyroscope-service-name").arg(service_name);
     }
     for (name, value) in &opts.labels {
         cmd.arg("--pyroscope-label").arg(format!("{name}={value}"));
+    }
+    for (name, variable) in &opts.labels_from_env {
+        let selector = if name == variable {
+            variable.clone()
+        } else {
+            format!("{name}={variable}")
+        };
+        cmd.arg("--pyroscope-label-from-env").arg(selector);
     }
     if let Some(tenant_id) = &opts.tenant_id {
         cmd.arg("--pyroscope-tenant-id").arg(tenant_id);
@@ -1049,6 +1057,37 @@ mod tests {
         assert!(cmd
             .get_envs()
             .any(|(key, value)| { key == PYROSCOPE_BEARER_TOKEN_ENV && value.is_none() }));
+    }
+
+    #[test]
+    fn profiler_command_forwards_target_environment_label_selectors() {
+        let mut config = subprocess_config(OutputFormat::Pyroscope);
+        config.pyroscope.labels_from_env = vec![
+            ("REGION".to_string(), "REGION".to_string()),
+            (
+                "deployment.environment".to_string(),
+                "DEPLOYMENT".to_string(),
+            ),
+        ];
+
+        let cmd = build_profiler_command(
+            Path::new("/tmp/chronon"),
+            4242,
+            "ignored.pyroscope",
+            &config,
+        );
+        let args = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>();
+
+        assert!(args
+            .windows(2)
+            .any(|pair| { pair[0] == "--pyroscope-label-from-env" && pair[1] == "REGION" }));
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--pyroscope-label-from-env"
+                && pair[1] == "deployment.environment=DEPLOYMENT"
+        }));
     }
 
     #[test]

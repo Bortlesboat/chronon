@@ -122,6 +122,20 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
         );
     }
 
+    if matches!(config.format, OutputFormat::Pyroscope) {
+        if let Err(err) = config.opts.pyroscope.preflight() {
+            fatal_with(
+                CliDiagnostic::error(
+                    "Chronon couldn't connect to Pyroscope. Aborting before profiling starts.",
+                )
+                .cause(err.to_string())
+                .fix(
+                    "Check the spelling and reachability of --pyroscope-base-url, plus any authentication, tenant, and header options.",
+                ),
+            );
+        }
+    }
+
     let running = Arc::new(AtomicBool::new(true));
     if let Err(err) = ctrlc::set_handler({
         let running = running.clone();

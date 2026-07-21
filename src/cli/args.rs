@@ -35,6 +35,20 @@ fn parse_pyroscope_label(value: &str) -> Result<(String, String), String> {
     Ok((key.to_string(), value.to_string()))
 }
 
+fn parse_pyroscope_label_from_env(value: &str) -> Result<(String, String), String> {
+    let (label, variable) = value.split_once('=').unwrap_or((value, value));
+    if label.is_empty() {
+        return Err("label name must not be empty".to_string());
+    }
+    if variable.is_empty() {
+        return Err("environment variable name must not be empty".to_string());
+    }
+    if variable.contains('=') || variable.contains('\0') {
+        return Err("environment variable name must not contain `=` or NUL".to_string());
+    }
+    Ok((label.to_string(), variable.to_string()))
+}
+
 fn parse_pyroscope_header(value: &str) -> Result<PyroscopeHeader, String> {
     let (key, value) = parse_pyroscope_label(value)?;
     PyroscopeHeader::new(key, value)
@@ -146,14 +160,14 @@ pub(crate) struct RunCaptureArgs {
 
 #[derive(Args)]
 struct PyroscopeArgs {
-    /// Pyroscope server URL (--format pyroscope)
+    /// Pyroscope server base URL; the push path is appended (--format pyroscope)
     #[arg(
         long,
         default_value = "http://127.0.0.1:4040",
         help_heading = "Pyroscope",
         value_name = "URL"
     )]
-    pyroscope_url: String,
+    pyroscope_base_url: String,
 
     /// Pyroscope service_name label (--format pyroscope)
     #[arg(long, help_heading = "Pyroscope", value_name = "NAME")]
@@ -162,6 +176,10 @@ struct PyroscopeArgs {
     /// Extra Pyroscope label as KEY=VALUE (--format pyroscope)
     #[arg(long = "pyroscope-label", value_parser = parse_pyroscope_label, help_heading = "Pyroscope", value_name = "KEY=VALUE")]
     pyroscope_labels: Vec<(String, String)>,
+
+    /// Label populated from the target process environment as ENV_VAR or LABEL=ENV_VAR
+    #[arg(long = "pyroscope-label-from-env", value_parser = parse_pyroscope_label_from_env, help_heading = "Pyroscope", value_name = "[LABEL=]ENV_VAR")]
+    pyroscope_labels_from_env: Vec<(String, String)>,
 
     /// X-Scope-OrgID tenant header for multi-tenant Pyroscope
     #[arg(long, help_heading = "Pyroscope", value_name = "TENANT")]
@@ -272,9 +290,10 @@ impl PyroscopeArgs {
             .or_else(|| self.pyroscope_bearer_token.map(PyroscopeAuth::Bearer))
             .or(environment_auth);
         PyroscopeOptions {
-            url: self.pyroscope_url,
+            url: self.pyroscope_base_url,
             service_name: self.pyroscope_service_name,
             labels: self.pyroscope_labels,
+            labels_from_env: self.pyroscope_labels_from_env,
             tenant_id: self.pyroscope_tenant_id,
             auth,
             headers: self.pyroscope_headers,
@@ -732,5 +751,27 @@ impl BenchmarkArgs {
             show_stats: self.show_stats,
         };
         (self.pid, self.duration, self.threads, opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_pyroscope_label_from_env;
+
+    #[test]
+    fn parses_pyroscope_target_environment_label_selectors() {
+        assert_eq!(
+            parse_pyroscope_label_from_env("REGION").unwrap(),
+            ("REGION".to_string(), "REGION".to_string())
+        );
+        assert_eq!(
+            parse_pyroscope_label_from_env("deployment.environment=DEPLOYMENT").unwrap(),
+            (
+                "deployment.environment".to_string(),
+                "DEPLOYMENT".to_string()
+            )
+        );
+        assert!(parse_pyroscope_label_from_env("label=").is_err());
+        assert!(parse_pyroscope_label_from_env("label=ENV=bad").is_err());
     }
 }

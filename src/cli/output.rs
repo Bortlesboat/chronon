@@ -587,7 +587,7 @@ pub fn pyroscope_upload_error_diagnostic(err: &io::Error) -> CliDiagnostic {
         "HTTP 400 usually indicates an invalid profile, label, or header; 401/403 indicates an authentication or tenant mismatch; 429/5xx indicates server-side throttling or failure.",
     )
     .fix(
-        "Verify --pyroscope-url is reachable, then check the --pyroscope-service-name, authentication, tenant, label, and header options.",
+        "Verify --pyroscope-base-url is reachable, then check the --pyroscope-service-name, authentication, tenant, label, and header options.",
     )
 }
 
@@ -961,6 +961,6 @@ mod tests {
         assert!(rendered.contains("couldn't upload any profile windows"));
         assert!(rendered.contains("401 Unauthorized"));
         assert!(rendered.contains("authentication or tenant mismatch"));
-        assert!(rendered.contains("--pyroscope-url"));
+        assert!(rendered.contains("--pyroscope-base-url"));
     }
 }

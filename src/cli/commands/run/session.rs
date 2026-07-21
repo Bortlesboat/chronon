@@ -203,12 +203,10 @@ pub(super) fn run_profiling_loop(
         opcode_plan.labels,
     )
     .unwrap_or_else(|err| {
-        let fix = if matches!(collector_format, OutputFormat::Pyroscope) {
-            "Check --pyroscope-url and the Pyroscope service name, authentication, tenant, labels, and headers, then retry."
-        } else {
+        let fix = if collector_format.writes_local_file() {
             "Check the requested format and output path, then retry."
         } else {
-            "Check --pyroscope-url, the Pyroscope service name, authentication, tenant, labels and target environment label variables, then retry."
+            "Check --pyroscope-base-url, the Pyroscope service name, authentication, tenant, labels and target environment label variables, then retry."
         };
         fatal_with(
             CliDiagnostic::error("Chronon couldn't create the requested output collector.")

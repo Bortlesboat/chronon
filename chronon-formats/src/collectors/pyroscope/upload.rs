@@ -12,7 +12,7 @@ use reqwest::header::{
     HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER, USER_AGENT,
 };
 use reqwest::redirect::Policy;
-use reqwest::StatusCode;
+use reqwest::{StatusCode, Url};
 use uuid::Uuid;
 
 use super::config::{PyroscopeAuth, PyroscopeUploadConfig, TENANT_HEADER};
@@ -24,7 +24,8 @@ use super::window::WindowSnapshot;
 const USER_AGENT_VALUE: &str = concat!("chronon/", env!("CARGO_PKG_VERSION"));
 const MAX_RESPONSE_BODY_BYTES: u64 = 16 * 1024;
 const BASE_BACKOFF_MILLIS: u64 = 100;
-pub(super) const FINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+// Kept short so a Ctrl-C during shutdown does not block on an unreachable server.
+pub(super) const FINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Longest an upload backs off before retrying, so a hostile `Retry-After` cannot
 /// stall the run indefinitely.
@@ -202,6 +203,60 @@ pub(super) fn build_client(timeout: Duration, mut headers: HeaderMap) -> Pyrosco
         .map_err(PyroscopeError::HttpClient)
 }
 
+pub(super) fn preflight(
+    ready_url: Url,
+    timeout: Duration,
+    headers: HeaderMap,
+    auth: Option<&PyroscopeAuth>,
+    tenant_id: Option<&HeaderValue>,
+) -> PyroscopeResult<()> {
+    let client = build_client(timeout, headers)?;
+    let request = apply_credentials(client.get(ready_url.clone()), auth, tenant_id);
+    let response = request
+        .send()
+        .map_err(|err| PyroscopeError::Preflight(format!("could not reach {ready_url}: {err}")))?;
+    if response.status().is_success() {
+        discard_response_body(response);
+        return Ok(());
+    }
+
+    let status = response.status();
+    let body = read_error_body(response);
+    Err(PyroscopeError::Preflight(http_failure_detail(
+        &format!("{ready_url} returned"),
+        status,
+        &body,
+    )))
+}
+
+fn http_failure_detail(context: &str, status: StatusCode, body: &str) -> String {
+    if body.is_empty() {
+        format!("{context} HTTP {status}")
+    } else {
+        format!("{context} HTTP {status}: {body}")
+    }
+}
+
+fn apply_credentials(
+    mut request: reqwest::blocking::RequestBuilder,
+    auth: Option<&PyroscopeAuth>,
+    tenant_id: Option<&HeaderValue>,
+) -> reqwest::blocking::RequestBuilder {
+    match auth {
+        Some(PyroscopeAuth::Basic(auth)) => {
+            request = request.basic_auth(auth.username(), Some(auth.password()));
+        }
+        Some(PyroscopeAuth::Bearer(token)) => {
+            request = request.header(AUTHORIZATION, token.authorization());
+        }
+        None => {}
+    }
+    if let Some(tenant_id) = tenant_id {
+        request = request.header(TENANT_HEADER, tenant_id);
+    }
+    request
+}
+
 pub(super) fn uploader_loop(
     queue: Arc<UploadQueue>,
     config: PyroscopeUploadConfig,
@@ -233,23 +288,12 @@ fn upload_snapshot(
 
     for attempt in 0..=config.max_retries {
         let request_timeout = queue.request_timeout(config.upload_timeout)?;
-        let mut request = client
+        let request = client
             .post(config.push_url.clone())
             .timeout(request_timeout)
             .header(CONTENT_TYPE, "application/proto")
             .header(CONTENT_ENCODING, "gzip");
-        match &config.auth {
-            Some(PyroscopeAuth::Basic(auth)) => {
-                request = request.basic_auth(auth.username(), Some(auth.password()));
-            }
-            Some(PyroscopeAuth::Bearer(token)) => {
-                request = request.header(AUTHORIZATION, token.authorization());
-            }
-            None => {}
-        }
-        if let Some(tenant_id) = &config.tenant_id {
-            request = request.header(TENANT_HEADER, tenant_id);
-        }
+        let request = apply_credentials(request, config.auth.as_ref(), config.tenant_id.as_ref());
 
         let mut retry_after = None;
         match request.body(body.clone()).send() {
