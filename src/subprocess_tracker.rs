@@ -16,9 +16,11 @@ use colored::Colorize;
 
 use crate::cli::output::{
     symbols, write_status_line, write_summary_line, write_ui_line, write_warning_line, UiEventKind,
-    INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV,
+    INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV, PYROSCOPE_BASIC_AUTH_ENV,
+    PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
 };
 use crate::cli::{merge_bundle, CaptureOptions, OutputFormat, ProfileMode};
+use crate::pyroscope::{PyroscopeAuth, PyroscopeOptions};
 
 use chronon::children::{self, ChildProcessMonitor};
 
@@ -166,6 +168,7 @@ pub struct SubprocessConfig {
     pub quiet: bool,
     /// Show full file paths instead of basenames in output.
     pub full_filenames: bool,
+    pub pyroscope: PyroscopeOptions,
     /// Polling interval for subprocess discovery.
     pub poll_interval: Duration,
     /// Startup attach/probe timeout.
@@ -373,6 +376,66 @@ fn finalize_pending_python(
     }
 }
 
+/// Forwards the Pyroscope options to a spawned child `chronon run`. Credentials go
+/// through the environment rather than argv, which is world-readable via
+/// `/proc/<pid>/cmdline`.
+fn append_pyroscope_run_flags(opts: &PyroscopeOptions, cmd: &mut Command) {
+    cmd.arg("--pyroscope-url").arg(&opts.url);
+    if let Some(service_name) = &opts.service_name {
+        cmd.arg("--pyroscope-service-name").arg(service_name);
+    }
+    for (name, value) in &opts.labels {
+        cmd.arg("--pyroscope-label").arg(format!("{name}={value}"));
+    }
+    if let Some(tenant_id) = &opts.tenant_id {
+        cmd.arg("--pyroscope-tenant-id").arg(tenant_id);
+    }
+    match &opts.auth {
+        Some(PyroscopeAuth::Basic(auth)) => {
+            cmd.env(
+                PYROSCOPE_BASIC_AUTH_ENV,
+                format!("{}:{}", auth.username(), auth.password()),
+            );
+            cmd.env_remove(PYROSCOPE_BEARER_TOKEN_ENV);
+        }
+        Some(PyroscopeAuth::Bearer(token)) => {
+            cmd.env_remove(PYROSCOPE_BASIC_AUTH_ENV);
+            cmd.env(PYROSCOPE_BEARER_TOKEN_ENV, token.expose());
+        }
+        None => {
+            cmd.env_remove(PYROSCOPE_BASIC_AUTH_ENV);
+            cmd.env_remove(PYROSCOPE_BEARER_TOKEN_ENV);
+        }
+    }
+    if opts.headers.is_empty() {
+        cmd.env_remove(PYROSCOPE_HEADERS_ENV);
+    } else {
+        cmd.env(
+            PYROSCOPE_HEADERS_ENV,
+            serde_json::to_string(
+                &opts
+                    .headers
+                    .iter()
+                    .map(|header| (header.name(), header.value()))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("Pyroscope headers contain only strings"),
+        );
+    }
+    cmd.arg("--pyroscope-upload-interval")
+        .arg(crate::cli::duration::format_for_round_trip(
+            opts.upload_interval,
+        ))
+        .arg("--pyroscope-upload-timeout")
+        .arg(crate::cli::duration::format_for_round_trip(
+            opts.upload_timeout,
+        ))
+        .arg("--pyroscope-queue-size")
+        .arg(opts.queue_size.to_string())
+        .arg("--pyroscope-max-retries")
+        .arg(opts.max_retries.to_string());
+}
+
 /// Spawn a `chronon run --pid <child_pid> --subprocesses …` process.
 fn build_profiler_command(
     chronon_exe: &Path,
@@ -421,6 +484,9 @@ fn build_profiler_command(
     }
     if config.full_filenames {
         cmd.arg("--full-filenames");
+    }
+    if matches!(child_format, OutputFormat::Pyroscope) {
+        append_pyroscope_run_flags(&config.pyroscope, &mut cmd);
     }
     if config.quiet {
         cmd.arg("--quiet");
@@ -478,7 +544,6 @@ fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> Result<Child, St
         child_pid,
         output = %output,
         mode = subprocess_mode_tag(config.capture),
-        command = ?cmd,
         "spawning internal subprocess profiler"
     );
 
@@ -755,6 +820,7 @@ mod tests {
             gecko_skip_idle: false,
             quiet: false,
             full_filenames: false,
+            pyroscope: PyroscopeOptions::default(),
             poll_interval: Duration::from_millis(100),
             startup_timeout: Duration::from_millis(500),
             bundle_dir: None,
@@ -930,6 +996,84 @@ mod tests {
         assert!(cmd
             .get_envs()
             .any(|(key, value)| { key == MERGE_BUNDLE_DIR_ENV && value.is_none() }));
+    }
+
+    #[test]
+    fn profiler_command_keeps_pyroscope_headers_out_of_argv() {
+        let mut config = subprocess_config(OutputFormat::Pyroscope);
+        config.pyroscope.service_name = Some("shared-service".to_string());
+        config.pyroscope.headers =
+            vec![
+                crate::pyroscope::PyroscopeHeader::new("Authorization", "Bearer secret-token")
+                    .unwrap(),
+            ];
+
+        let cmd = build_profiler_command(
+            Path::new("/tmp/chronon"),
+            4242,
+            "ignored.pyroscope",
+            &config,
+        );
+        assert!(!cmd
+            .get_args()
+            .any(|arg| arg.to_string_lossy().contains("secret-token")));
+        let args = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>();
+        assert!(args
+            .windows(2)
+            .any(|pair| { pair[0] == "--pyroscope-service-name" && pair[1] == "shared-service" }));
+        let value = cmd
+            .get_envs()
+            .find_map(|(key, value)| {
+                if key == PYROSCOPE_HEADERS_ENV {
+                    value
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let headers: Vec<(String, String)> = serde_json::from_str(value.to_str().unwrap()).unwrap();
+
+        assert_eq!(
+            headers,
+            vec![(
+                "authorization".to_string(),
+                "Bearer secret-token".to_string()
+            )]
+        );
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| { key == PYROSCOPE_BASIC_AUTH_ENV && value.is_none() }));
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| { key == PYROSCOPE_BEARER_TOKEN_ENV && value.is_none() }));
+    }
+
+    #[test]
+    fn profiler_command_keeps_bearer_tokens_out_of_argv() {
+        let mut config = subprocess_config(OutputFormat::Pyroscope);
+        config.pyroscope.auth = Some(PyroscopeAuth::Bearer(
+            crate::pyroscope::PyroscopeBearerToken::new("secret-token").unwrap(),
+        ));
+
+        let cmd = build_profiler_command(
+            Path::new("/tmp/chronon"),
+            4242,
+            "ignored.pyroscope",
+            &config,
+        );
+
+        assert!(!cmd
+            .get_args()
+            .any(|arg| arg.to_string_lossy().contains("secret-token")));
+        assert!(cmd.get_envs().any(|(key, value)| {
+            key == PYROSCOPE_BEARER_TOKEN_ENV && value.is_some_and(|value| value == "secret-token")
+        }));
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| key == PYROSCOPE_BASIC_AUTH_ENV && value.is_none()));
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::cli::output::{
     internal_subprocess_profiler_active, warn_with, write_status_line, CliDiagnostic,
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
-use crate::cli::ProfileMode;
+use crate::cli::{OutputFormat, ProfileMode};
 use crate::subprocess_tracker;
 
 use super::startup::is_benign_child_cleanup_error;
@@ -48,10 +48,8 @@ impl TrackerGuard {
             shutdown_tx: Some(shutdown_tx),
         }
     }
-}
 
-impl Drop for TrackerGuard {
-    fn drop(&mut self) {
+    pub(super) fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -69,6 +67,12 @@ impl Drop for TrackerGuard {
                 );
             }
         }
+    }
+}
+
+impl Drop for TrackerGuard {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -106,6 +110,11 @@ pub(super) fn start_subprocess_tracker(
         }
     }
 
+    let mut pyroscope = config.opts.pyroscope.clone();
+    if matches!(config.format, OutputFormat::Pyroscope) && pyroscope.service_name.is_none() {
+        pyroscope.service_name =
+            Some(crate::cli::collector_factory::pyroscope_fallback_service_name(pid));
+    }
     let sub_config = subprocess_tracker::SubprocessConfig {
         output: config.output.clone(),
         format: config.format,
@@ -115,6 +124,7 @@ pub(super) fn start_subprocess_tracker(
         gecko_skip_idle: config.opts.gecko_skip_idle,
         quiet: config.quiet,
         full_filenames: config.opts.full_filenames,
+        pyroscope,
         poll_interval: config.poll_interval,
         startup_timeout: config.startup_timeout,
         bundle_dir: config
