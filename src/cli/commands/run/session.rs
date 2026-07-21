@@ -23,7 +23,8 @@ use crate::cli::merge_bundle::{
 };
 use crate::cli::output::{
     fatal_with, internal_subprocess_profiler_active, output_write_error_diagnostic,
-    pid_program_name, symbols, warn_with, write_profile_summary, write_status_line, CliDiagnostic,
+    pid_program_name, pyroscope_upload_error_diagnostic, symbols, warn_with, write_profile_summary,
+    write_status_line, write_summary_line, CliDiagnostic,
 };
 use crate::cli::stats_output::{
     failed_sample_stats_json, print_failed_sample_stats, print_sampling_stats_summary,
@@ -31,7 +32,7 @@ use crate::cli::stats_output::{
     ImpactMetrics, SamplingCounts, SamplingStatsSummary,
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
-use crate::cli::StatsFormat;
+use crate::cli::{OutputFormat, StatsFormat};
 use crate::control::{self, ControlCommand};
 
 use super::config::{calculate_sample_interval, format_rate};
@@ -115,13 +116,13 @@ pub(super) fn run_profiling_session(
         prepare_fresh_merge_bundle(bundle.bundle_dir())?;
     }
 
-    let tracker_handle = if session.config.subprocesses {
+    let mut tracker_handle = if session.config.subprocesses {
         start_subprocess_tracker(session.pid, session.running.clone(), session.config)
     } else {
         None
     };
 
-    let result = run_profiling_loop(unwinder, session);
+    let result = run_profiling_loop(unwinder, session, tracker_handle.as_mut());
     drop(tracker_handle);
     result?;
 
@@ -151,6 +152,7 @@ fn prepare_fresh_merge_bundle(bundle_dir: &std::path::Path) -> Result<(), CliDia
 pub(super) fn run_profiling_loop(
     unwinder: &mut InitializedAnyUnwinder,
     session: &ProfilingSession<'_>,
+    tracker: Option<&mut super::lifecycle::TrackerGuard>,
 ) -> Result<(), CliDiagnostic> {
     let merge_root_bundle_dir = session
         .config
@@ -201,10 +203,17 @@ pub(super) fn run_profiling_loop(
         opcode_plan.labels,
     )
     .unwrap_or_else(|err| {
+        let fix = if matches!(collector_format, OutputFormat::Pyroscope) {
+            "Check --pyroscope-url and the Pyroscope service name, authentication, tenant, labels, and headers, then retry."
+        } else {
+            "Check the requested format and output path, then retry."
+        } else {
+            "Check --pyroscope-url, the Pyroscope service name, authentication, tenant, labels and target environment label variables, then retry."
+        };
         fatal_with(
             CliDiagnostic::error("Chronon couldn't create the requested output collector.")
                 .cause(err)
-                .fix("Check the requested format and output path, then retry."),
+                .fix(fix),
         )
     });
 
@@ -254,6 +263,9 @@ pub(super) fn run_profiling_loop(
     })?;
     let sample_count = collector.sample_count();
     let elapsed_secs = start_time.elapsed().as_secs_f64();
+    if let Some(tracker) = tracker {
+        tracker.shutdown();
+    }
     crate::telemetry::record_run_efficiency(crate::telemetry::RunEfficiency {
         samples: sample_count,
         iterations: result.total_attempts,
@@ -267,6 +279,7 @@ pub(super) fn run_profiling_loop(
         &result,
         elapsed_secs,
         &collector_output,
+        session.config.format,
         session.config.stats_format.is_some(),
     );
     if result.stop_via_control {
@@ -290,6 +303,14 @@ pub(super) fn run_profiling_loop(
     // the user-facing summary comes from the replay step that produces the
     // merged file (finish_replay_output → write_profile_summary).
     if wrote_profile && merge_root_bundle_dir.is_none() {
+        if !session.config.format.writes_local_file() {
+            write_summary_line(format_args!(
+                "{} Uploaded profile windows to Pyroscope at {}",
+                symbols::BULLET.green(),
+                session.config.opts.pyroscope.url.cyan().bold()
+            ));
+            return Ok(());
+        }
         write_profile_summary(&collector_output, session.config.format);
     }
 
@@ -305,6 +326,7 @@ fn finalize_output(
     loop_result: &SampleLoopResult,
     elapsed_secs: f64,
     output: &str,
+    format: OutputFormat,
     show_stats: bool,
 ) -> Result<bool, CliDiagnostic> {
     let sample_count = collector.sample_count();
@@ -331,32 +353,46 @@ fn finalize_output(
         }
     }
 
-    if sample_count == 0 {
+    let has_samples = sample_count != 0;
+    if !has_samples {
         if !internal_subprocess {
             warn_with(
                 CliDiagnostic::warning("Chronon did not collect any stack samples.")
                     .fix("Check that the target stayed alive long enough and try a longer duration or a lower sample rate."),
             );
         }
-        collector
-            .finish(output)
-            .map_err(|err| output_write_error_diagnostic(output, &err))?;
-        return Ok(false);
-    }
-
-    if !internal_subprocess {
-        write_status_line(format_args!(
-            "{} Writing to {}...",
-            symbols::BULLET.blue(),
-            output.cyan().bold()
-        ));
+    } else if !internal_subprocess {
+        if format.writes_local_file() {
+            write_status_line(format_args!(
+                "{} Writing to {}...",
+                symbols::BULLET.blue(),
+                output.cyan().bold()
+            ));
+        } else {
+            write_status_line(format_args!(
+                "{} Flushing Pyroscope upload windows...",
+                symbols::BULLET.blue()
+            ));
+        }
     }
 
     collector
         .finish(output)
-        .map_err(|err| output_write_error_diagnostic(output, &err))?;
+        .map_err(|err| collector_finish_error_diagnostic(format, output, &err))?;
 
-    Ok(true)
+    Ok(has_samples)
+}
+
+fn collector_finish_error_diagnostic(
+    format: OutputFormat,
+    output: &str,
+    err: &std::io::Error,
+) -> CliDiagnostic {
+    if format.writes_local_file() {
+        output_write_error_diagnostic(output, err)
+    } else {
+        pyroscope_upload_error_diagnostic(err)
+    }
 }
 
 fn write_process_bundle_metadata_if_needed(

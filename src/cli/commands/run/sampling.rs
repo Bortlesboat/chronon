@@ -14,8 +14,8 @@ use colored::Colorize;
 use chronon_formats::collectors::Collector;
 
 use crate::cli::output::{
-    mark_progress_line_active, progress_ui_enabled, snapshot_write_error_diagnostic, symbols,
-    warn_with, write_status_line, CliDiagnostic,
+    internal_subprocess_profiler_active, mark_progress_line_active, progress_ui_enabled,
+    snapshot_write_error_diagnostic, symbols, warn_with, write_status_line, CliDiagnostic,
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::control::{self, ControlChannel, ControlCommand};
@@ -206,6 +206,20 @@ fn handle_control_command(
 ) -> bool {
     match cmd {
         ControlCommand::Snapshot => {
+            if !collector.supports_snapshot() {
+                warn_with(
+                    CliDiagnostic::warning(
+                        "Chronon can't create local snapshots for Pyroscope streaming output.",
+                    )
+                    .detail("Completed profile windows are already uploaded continuously.")
+                    .fix("Query the running profile in Pyroscope or Grafana instead."),
+                );
+                ctl.respond_err(
+                    cmd,
+                    "local snapshots are unavailable for Pyroscope streaming",
+                );
+                return false;
+            }
             let Some(output_base) = snapshot_output_base else {
                 warn_with(
                     CliDiagnostic::warning(
@@ -446,11 +460,13 @@ pub(super) fn sample_loop(
         }
 
         if !ctx.running.load(Ordering::SeqCst) {
-            tracing::debug!(target: "chronon::session", "sample_loop exit: user interrupted");
-            write_status_line(format_args!(
-                "{} Interrupted by user",
-                symbols::BULLET.yellow()
-            ));
+            tracing::debug!(target: "chronon::session", "sample_loop exit: interrupted");
+            if !internal_subprocess_profiler_active() {
+                write_status_line(format_args!(
+                    "{} Interrupted by user",
+                    symbols::BULLET.yellow()
+                ));
+            }
             break;
         }
 

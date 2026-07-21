@@ -25,6 +25,8 @@ mod startup;
 pub(crate) use config::parse_rate_arg;
 pub use config::{BundleConfig, RunConfig, RunOptions};
 
+const MAX_PYROSCOPE_RATE_HZ: u64 = 1_000_000;
+
 /// Entry point for the `run` subcommand.
 ///
 /// Validates options, installs a Ctrl-C handler, and dispatches to either
@@ -62,6 +64,20 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
         }
     }
 
+    if let Some(diagnostic) = pyroscope_rate_diagnostic(config.format, config.rate) {
+        fatal_with(diagnostic);
+    }
+
+    if matches!(config.format, OutputFormat::Pyroscope) {
+        if let Err(err) = config.opts.pyroscope.validate() {
+            fatal_with(
+                CliDiagnostic::error("The Pyroscope streaming configuration is invalid.")
+                    .cause(err.to_string())
+                    .fix("Correct the reported Pyroscope option before starting the target."),
+            );
+        }
+    }
+
     if matches!(config.format, OutputFormat::Gecko)
         && !matches!(config.opts.capture.mode, ProfileMode::Wall)
     {
@@ -76,11 +92,11 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
         );
     }
 
-    // Child-spool collectors write to a derived bundle path, not config.output.
     if !config
         .bundle
         .as_ref()
         .is_some_and(BundleConfig::is_child_spool)
+        && config.format.writes_local_file()
     {
         check_output_writable(&config.output);
         if path_is_on_nfs(&config.output) {
@@ -127,6 +143,21 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
     }
 }
 
+fn pyroscope_rate_diagnostic(format: OutputFormat, rate: u64) -> Option<CliDiagnostic> {
+    if !matches!(format, OutputFormat::Pyroscope) || (1..=MAX_PYROSCOPE_RATE_HZ).contains(&rate) {
+        return None;
+    }
+    Some(
+        CliDiagnostic::error("The requested Pyroscope sample rate cannot be represented exactly.")
+            .detail(
+                "Pyroscope streaming currently timestamps samples at microsecond resolution, so `--rate max` and rates above 1 MHz would overstate profile weights.",
+            )
+            .fix(format!(
+                "Use `--rate {MAX_PYROSCOPE_RATE_HZ}` or lower, or choose a local output format for maximum-rate sampling."
+            )),
+    )
+}
+
 fn check_output_writable(path: &str) {
     // truncate(false) so the probe doesn't clobber an existing output file
     // before profiling has had a chance to produce a replacement.
@@ -151,4 +182,17 @@ fn path_is_on_nfs(path: &str) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn path_is_on_nfs(_path: &str) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unrepresentable_pyroscope_rates() {
+        assert!(pyroscope_rate_diagnostic(OutputFormat::Pyroscope, 0).is_some());
+        assert!(pyroscope_rate_diagnostic(OutputFormat::Pyroscope, 1_000_001).is_some());
+        assert!(pyroscope_rate_diagnostic(OutputFormat::Pyroscope, 1_000_000).is_none());
+        assert!(pyroscope_rate_diagnostic(OutputFormat::Flamegraph, 0).is_none());
+    }
 }
