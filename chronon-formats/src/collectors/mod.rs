@@ -4,6 +4,7 @@ mod binary;
 mod chrometrace;
 mod flamegraph;
 pub mod gecko;
+mod multiplex;
 pub mod opcode_labels;
 #[cfg(feature = "pyroscope")]
 pub mod pyroscope;
@@ -16,6 +17,7 @@ pub use binary::BinaryCollector;
 pub use chrometrace::ChrometraceCollector;
 pub use flamegraph::FlamegraphCollector;
 pub use gecko::{GeckoCollector, GeckoOptions};
+pub use multiplex::MultiplexCollector;
 pub use opcode_labels::{OpcodeLabels, OpcodeNameTable};
 pub use speedscope::SpeedscopeCollector;
 pub use stackcollapse::StackCollapseCollector;

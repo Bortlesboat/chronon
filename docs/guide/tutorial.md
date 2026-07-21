@@ -231,6 +231,9 @@ chronon run --pid 12345 --format speedscope -o profile.speedscope.json
 
 # Compact binary (fastest capture, replay later)
 chronon run --pid 12345 --format binary -o profile.bin
+
+# Write a local flamegraph and stream the same samples to Pyroscope
+chronon run --pid 12345 --format flamegraph --format pyroscope -o profile.svg
 ```
 
 See [How-To Guides](how-to.md#how-to-output-to-firefox-profiler) for

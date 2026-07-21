@@ -41,6 +41,10 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
         UiVerbosity::Normal
     });
 
+    if let Some(diagnostic) = output_formats_diagnostic(&config.formats) {
+        fatal_with(diagnostic);
+    }
+
     if config
         .bundle
         .as_ref()
@@ -52,11 +56,11 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
                     .fix("Add `--subprocesses`, or use `chronon replay --merge ...` to merge existing binary profiles."),
             );
         }
-        if !config.format.supports_merge() {
+        if config.formats.len() != 1 || !config.primary_format().supports_merge() {
             fatal_with(
                 CliDiagnostic::error(format!(
                     "`{}` output does not support live merged subprocess replay.",
-                    config.format.cli_name()
+                    config.primary_format().cli_name()
                 ))
                 .detail("`run --subprocesses --merge` currently supports only `gecko`, `speedscope`, and `chrometrace`.")
                 .fix("Choose `-f gecko`, `-f speedscope`, or `-f chrometrace`."),
@@ -64,11 +68,13 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
         }
     }
 
-    if let Some(diagnostic) = pyroscope_rate_diagnostic(config.format, config.rate) {
+    if let Some(diagnostic) =
+        pyroscope_rate_diagnostic(config.has_format(OutputFormat::Pyroscope), config.rate)
+    {
         fatal_with(diagnostic);
     }
 
-    if matches!(config.format, OutputFormat::Pyroscope) {
+    if config.has_format(OutputFormat::Pyroscope) {
         if let Err(err) = config.opts.pyroscope.validate() {
             fatal_with(
                 CliDiagnostic::error("The Pyroscope streaming configuration is invalid.")
@@ -78,7 +84,7 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
         }
     }
 
-    if matches!(config.format, OutputFormat::Gecko)
+    if config.has_format(OutputFormat::Gecko)
         && !matches!(config.opts.capture.mode, ProfileMode::Wall)
     {
         fatal_with(
@@ -96,7 +102,7 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
         .bundle
         .as_ref()
         .is_some_and(BundleConfig::is_child_spool)
-        && config.format.writes_local_file()
+        && config.primary_format().writes_local_file()
     {
         check_output_writable(&config.output);
         if path_is_on_nfs(&config.output) {
@@ -122,7 +128,7 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
         );
     }
 
-    if matches!(config.format, OutputFormat::Pyroscope) {
+    if config.has_format(OutputFormat::Pyroscope) {
         if let Err(err) = config.opts.pyroscope.preflight() {
             fatal_with(
                 CliDiagnostic::error(
@@ -157,8 +163,36 @@ pub fn run(pid: Option<i32>, command: &[String], config: &RunConfig) -> ExitCode
     }
 }
 
-fn pyroscope_rate_diagnostic(format: OutputFormat, rate: u64) -> Option<CliDiagnostic> {
-    if !matches!(format, OutputFormat::Pyroscope) || (1..=MAX_PYROSCOPE_RATE_HZ).contains(&rate) {
+fn output_formats_diagnostic(formats: &[OutputFormat]) -> Option<CliDiagnostic> {
+    for (index, format) in formats.iter().enumerate() {
+        if formats[..index].contains(format) {
+            return Some(
+                CliDiagnostic::error(format!(
+                    "Output format `{}` was requested more than once.",
+                    format.cli_name()
+                ))
+                .fix("Remove the duplicate `--format` option."),
+            );
+        }
+    }
+
+    let local_formats: Vec<_> = formats
+        .iter()
+        .filter(|format| format.writes_local_file())
+        .collect();
+    if local_formats.len() > 1 {
+        return Some(
+            CliDiagnostic::error("A run can write only one local output format at a time.")
+                .detail("Repeated `--format` is supported for one local format plus `pyroscope`.")
+                .fix("Keep one local `--format` value and add `--format pyroscope`."),
+        );
+    }
+
+    None
+}
+
+fn pyroscope_rate_diagnostic(pyroscope_enabled: bool, rate: u64) -> Option<CliDiagnostic> {
+    if !pyroscope_enabled || (1..=MAX_PYROSCOPE_RATE_HZ).contains(&rate) {
         return None;
     }
     Some(
@@ -204,9 +238,24 @@ mod tests {
 
     #[test]
     fn rejects_unrepresentable_pyroscope_rates() {
-        assert!(pyroscope_rate_diagnostic(OutputFormat::Pyroscope, 0).is_some());
-        assert!(pyroscope_rate_diagnostic(OutputFormat::Pyroscope, 1_000_001).is_some());
-        assert!(pyroscope_rate_diagnostic(OutputFormat::Pyroscope, 1_000_000).is_none());
-        assert!(pyroscope_rate_diagnostic(OutputFormat::Flamegraph, 0).is_none());
+        assert!(pyroscope_rate_diagnostic(true, 0).is_some());
+        assert!(pyroscope_rate_diagnostic(true, 1_000_001).is_some());
+        assert!(pyroscope_rate_diagnostic(true, 1_000_000).is_none());
+        assert!(pyroscope_rate_diagnostic(false, 0).is_none());
+    }
+
+    #[test]
+    fn accepts_local_output_with_pyroscope() {
+        assert!(
+            output_formats_diagnostic(&[OutputFormat::Flamegraph, OutputFormat::Pyroscope,])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_two_local_outputs() {
+        assert!(
+            output_formats_diagnostic(&[OutputFormat::Flamegraph, OutputFormat::Binary,]).is_some()
+        );
     }
 }

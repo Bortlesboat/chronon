@@ -427,6 +427,38 @@ pub fn attach(pid: i32) -> Result<Process> {
     Ok(Process::MacOS(macos::MacOSProcess::new(pid)?))
 }
 
+/// Read one environment variable from a live target process.
+///
+/// # Errors
+/// Returns an error if the target's environment cannot be read, the value is
+/// not valid UTF-8, or the current platform is unsupported.
+#[cfg(target_os = "linux")]
+pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
+    linux::environment_variable(pid, name)
+}
+
+/// Read one environment variable from a live target process.
+///
+/// # Errors
+/// Returns an error if the target's environment cannot be read, the value is
+/// not valid UTF-8, or the current platform is unsupported.
+#[cfg(target_os = "macos")]
+pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
+    macos::environment_variable(pid, name)
+}
+
+/// Read one environment variable from a live target process.
+///
+/// # Errors
+/// Returns an error if the target's environment cannot be read, the value is
+/// not valid UTF-8, or the current platform is unsupported.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn environment_variable(_pid: i32, _name: &str) -> Result<Option<String>> {
+    Err(Error::RuntimeError(
+        "reading target environment variables is unsupported on this platform".to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

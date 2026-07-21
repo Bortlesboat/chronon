@@ -167,7 +167,7 @@ chronon run --pid <PID> [OPTIONS]
 Options:
   -p, --pid <PID>             Attach to running process
   -o, --output <FILE>         Output file (default profile.<ext> based on --format: .svg/.bin/.gecko.json/.speedscope.json/.chrometrace.json/.folded)
-  -f, --format <FORMAT>       Output format: flamegraph|binary|gecko|speedscope|chrometrace|stackcollapse [default: flamegraph]
+  -f, --format <FORMAT>       Output format: flamegraph|binary|gecko|speedscope|chrometrace|stackcollapse|pyroscope [default: flamegraph]
   -d, --duration <SECONDS>    Profiling duration (0 = until exit or Ctrl-C) [default: 0]
   -r, --rate <RATE>           Sample rate per captured thread (e.g., 100, 1k, 10k, 0 = max) [default: 100]
       --mode <MODE>           Sampling mode: wall|cpu|gil|all|exception [default: wall]
@@ -190,6 +190,9 @@ Options:
       --show-stats            Print unwinder and failed-sample statistics after profiling
   -q, --quiet                 Suppress progress and status output (warnings/errors and summary still print)
 ```
+
+Repeat `--format` to write one local profile while also streaming the same
+samples to Pyroscope, for example `-f flamegraph -f pyroscope`.
 
 Examples:
 ```bash

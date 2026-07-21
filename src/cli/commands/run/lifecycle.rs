@@ -111,13 +111,13 @@ pub(super) fn start_subprocess_tracker(
     }
 
     let mut pyroscope = config.opts.pyroscope.clone();
-    if matches!(config.format, OutputFormat::Pyroscope) && pyroscope.service_name.is_none() {
+    if config.has_format(OutputFormat::Pyroscope) && pyroscope.service_name.is_none() {
         pyroscope.service_name =
             Some(crate::cli::collector_factory::pyroscope_fallback_service_name(pid));
     }
     let sub_config = subprocess_tracker::SubprocessConfig {
         output: config.output.clone(),
-        format: config.format,
+        formats: config.formats.clone(),
         rate: config.rate,
         capture: config.opts.capture,
         binary_compression: config.opts.binary_compression,

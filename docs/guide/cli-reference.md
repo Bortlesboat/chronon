@@ -92,7 +92,7 @@ For format-specific workflow details, see
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse` |
+| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse`, `pyroscope`. Repeat once to combine one local format with Pyroscope. |
 | `--output <FILE>`, `-o <FILE>` | auto | Output file path. Default: `profile.<ext>` |
 | `--binary-compression <BOOL>` | `true` | Enable/disable zstd compression for `binary` output |
 | `--gecko-skip-idle` | off | Skip idle threads in Gecko output |

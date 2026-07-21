@@ -131,6 +131,8 @@ Examples:
   chronon run -r 10k --native -- ./app    10kHz hybrid profiling
   chronon run --opcodes -f stackcollapse -- python3 app.py
   chronon run -f gecko -- python3 app.py  Firefox Profiler format
+  chronon run -f flamegraph -f pyroscope -- python3 app.py
+                                              Write SVG and stream to Pyroscope
   chronon run --subprocesses -- gunicorn  Track child workers"
     )]
     Run(RunArgs),
@@ -189,7 +191,7 @@ mod tests {
     use clap::{error::ErrorKind, Parser, ValueEnum};
 
     use super::enums::LocalsDisplayMode;
-    use super::{CaptureOptions, Cli, Commands, ProfileMode, StartupMethod};
+    use super::{CaptureOptions, Cli, Commands, OutputFormat, ProfileMode, StartupMethod};
 
     #[test]
     fn native_only_marks_native_unwinding_enabled() {
@@ -354,6 +356,40 @@ mod tests {
         assert!(config.quiet);
         assert!(config.stats_format.is_none());
         assert!(!config.opts.capture.collect_stats);
+    }
+
+    #[test]
+    fn run_cli_accepts_repeated_formats_for_local_output_and_pyroscope() {
+        for formats in [["pyroscope", "flamegraph"], ["flamegraph", "pyroscope"]] {
+            let cli = Cli::try_parse_from([
+                "chronon", "run", "--pid", "1234", "--format", formats[0], "--format", formats[1],
+            ])
+            .expect("run CLI should accept repeated output formats");
+
+            let Commands::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            let (_, _, config) = args.into_parts();
+
+            assert_eq!(config.formats.len(), 2);
+            assert!(config.has_format(OutputFormat::Flamegraph));
+            assert!(config.has_format(OutputFormat::Pyroscope));
+            assert_eq!(config.output, "profile.svg");
+        }
+    }
+
+    #[test]
+    fn explicit_format_replaces_the_default_format() {
+        let cli = Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--format", "pyroscope"])
+            .expect("run CLI should accept Pyroscope output");
+
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        let (_, _, config) = args.into_parts();
+
+        assert_eq!(config.formats, vec![OutputFormat::Pyroscope]);
+        assert_eq!(config.output, "pyroscope");
     }
 
     #[test]

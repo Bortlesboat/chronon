@@ -244,9 +244,8 @@ struct PyroscopeArgs {
 }
 
 impl PyroscopeArgs {
-    fn into_options(mut self, output_format: OutputFormat) -> PyroscopeOptions {
-        let load_environment = matches!(output_format, OutputFormat::Pyroscope);
-        if load_environment && internal_subprocess_profiler_active() {
+    fn into_options(mut self, pyroscope_enabled: bool) -> PyroscopeOptions {
+        if pyroscope_enabled && internal_subprocess_profiler_active() {
             if let Ok(value) = std::env::var(PYROSCOPE_HEADERS_ENV) {
                 match serde_json::from_str::<Vec<(String, String)>>(&value) {
                     Ok(headers) => {
@@ -281,7 +280,7 @@ impl PyroscopeArgs {
                 .pyroscope_headers
                 .iter()
                 .any(|header| header.name().eq_ignore_ascii_case("authorization"));
-        let environment_auth = (load_environment && !explicit_auth)
+        let environment_auth = (pyroscope_enabled && !explicit_auth)
             .then(pyroscope_auth_from_env)
             .flatten();
         let auth = self
@@ -369,9 +368,15 @@ pub(crate) struct RunArgs {
     #[arg(short = 'o', long, help_heading = "Output", value_hint = ValueHint::FilePath)]
     output: Option<String>,
 
-    /// Output format
-    #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Flamegraph, help_heading = "Output")]
-    pub(crate) format: OutputFormat,
+    /// Output format; repeat to combine one local output with Pyroscope
+    #[arg(
+        short = 'f',
+        long,
+        value_enum,
+        default_value = "flamegraph",
+        help_heading = "Output"
+    )]
+    pub(crate) format: Vec<OutputFormat>,
 
     /// Compress binary output with zstd (--format binary only)
     #[arg(
@@ -660,9 +665,11 @@ pub(crate) struct BenchmarkArgs {
 
 impl RunArgs {
     pub(crate) fn into_parts(self) -> (Option<i32>, Vec<String>, commands::run::RunConfig) {
+        let formats = self.format;
+        let primary_format = OutputFormat::primary(&formats);
         let output = self
             .output
-            .unwrap_or_else(|| self.format.default_filename().to_string());
+            .unwrap_or_else(|| primary_format.default_filename().to_string());
         let stats_format = (self.show_stats && !self.quiet).then_some(self.stats_format);
         let bundle = if self.merge {
             Some(commands::run::BundleConfig::merge_root(
@@ -679,10 +686,11 @@ impl RunArgs {
             None
         };
         let capture = CaptureOptions::for_run(self.mode, self.capture, stats_format.is_some());
-        let pyroscope = (*self.pyroscope).into_options(self.format);
+        let pyroscope_enabled = formats.contains(&OutputFormat::Pyroscope);
+        let pyroscope = (*self.pyroscope).into_options(pyroscope_enabled);
         let config = commands::run::RunConfig {
             output,
-            format: self.format,
+            formats,
             duration: self.duration,
             rate: self.rate,
             control: self.control,

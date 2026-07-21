@@ -5,7 +5,8 @@
 
 use chronon_formats::collectors::{
     BinaryCollector, ChrometraceCollector, Collector, FlamegraphCollector, GeckoCollector,
-    GeckoOptions, OpcodeLabels, OpcodeNameTable, SpeedscopeCollector, StackCollapseCollector,
+    GeckoOptions, MultiplexCollector, OpcodeLabels, OpcodeNameTable, SpeedscopeCollector,
+    StackCollapseCollector,
 };
 
 use super::opcode_names;
@@ -32,29 +33,12 @@ pub(crate) fn pyroscope_fallback_service_name(pid: i32) -> String {
     pid_program_name(pid).unwrap_or_else(|| format!("pid-{pid}"))
 }
 
-#[cfg(target_os = "linux")]
-fn target_environment_variable(pid: i32, name: &str) -> chronon_process::Result<Option<String>> {
-    chronon_process::process::linux::environment_variable(pid, name)
-}
-
-#[cfg(target_os = "macos")]
-fn target_environment_variable(pid: i32, name: &str) -> chronon_process::Result<Option<String>> {
-    chronon_process::process::macos::environment_variable(pid, name)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn target_environment_variable(_pid: i32, _name: &str) -> chronon_process::Result<Option<String>> {
-    Err(chronon_process::Error::RuntimeError(
-        "reading target environment variables is unsupported on this platform".to_string(),
-    ))
-}
-
 fn resolve_pyroscope_environment_labels(
     mut options: crate::pyroscope::PyroscopeOptions,
     pid: i32,
 ) -> Result<crate::pyroscope::PyroscopeOptions, String> {
     for (label, variable) in std::mem::take(&mut options.labels_from_env) {
-        let value = target_environment_variable(pid, &variable).map_err(|err| {
+        let value = chronon_process::environment_variable(pid, &variable).map_err(|err| {
             format!(
                 "Failed to read target environment variable `{variable}` from process {pid}: {err}"
             )
@@ -70,7 +54,7 @@ fn resolve_pyroscope_environment_labels(
 }
 
 pub struct CollectorContext<'a> {
-    pub format: OutputFormat,
+    pub formats: &'a [OutputFormat],
     pub pid: i32,
     pub output: &'a str,
     pub python_version: PythonVersion,
@@ -216,58 +200,69 @@ pub fn build_run_collector(
 ) -> Result<Box<dyn Collector>, String> {
     let filter_runtime = opts.capture.filters_python_runtime();
     let hide_importlib = opts.capture.hide_importlib;
+    let mut collectors = Vec::with_capacity(ctx.formats.len());
 
-    match ctx.format {
-        OutputFormat::Binary => {
-            let c = BinaryCollector::new(
-                ctx.output,
-                ctx.python_version.as_tuple(),
-                ctx.start_timestamp_us,
-                ctx.sample_interval_us,
-                opts.binary_compression,
-            )
-            .map_err(|e| format!("Failed to create binary collector: {e}"))?
-            .with_filter_python_runtime(filter_runtime)
-            .with_hide_importlib(hide_importlib);
-            Ok(Box::new(c))
-        }
-        OutputFormat::Pyroscope => {
-            let options = resolve_pyroscope_environment_labels(opts.pyroscope.clone(), ctx.pid)?;
-            let config = PyroscopeConfig::new(
-                options,
-                pyroscope_fallback_service_name(ctx.pid),
-                pyroscope_profile_kind(opts.capture.mode),
-                (!opts.capture.native_only)
-                    .then(|| PyroscopeRuntime::python(ctx.python_version.to_string())),
-            )
-            .map_err(|err| err.to_string())?;
-            let c = PyroscopeCollector::new(
-                config,
-                ctx.sample_interval_us,
-                FrameFilters {
-                    python_runtime: filter_runtime,
-                    importlib: hide_importlib,
+    for &format in ctx.formats {
+        let collector: Box<dyn Collector> = match format {
+            OutputFormat::Binary => {
+                let c = BinaryCollector::new(
+                    ctx.output,
+                    ctx.python_version.as_tuple(),
+                    ctx.start_timestamp_us,
+                    ctx.sample_interval_us,
+                    opts.binary_compression,
+                )
+                .map_err(|e| format!("Failed to create binary collector: {e}"))?
+                .with_filter_python_runtime(filter_runtime)
+                .with_hide_importlib(hide_importlib);
+                Box::new(c)
+            }
+            OutputFormat::Pyroscope => {
+                let options =
+                    resolve_pyroscope_environment_labels(opts.pyroscope.clone(), ctx.pid)?;
+                let config = PyroscopeConfig::new(
+                    options,
+                    pyroscope_fallback_service_name(ctx.pid),
+                    pyroscope_profile_kind(opts.capture.mode),
+                    (!opts.capture.native_only)
+                        .then(|| PyroscopeRuntime::python(ctx.python_version.to_string())),
+                )
+                .map_err(|err| err.to_string())?;
+                let c = PyroscopeCollector::new(
+                    config,
+                    ctx.sample_interval_us,
+                    FrameFilters {
+                        python_runtime: filter_runtime,
+                        importlib: hide_importlib,
+                    },
+                    opts.full_filenames,
+                    opcode_labels.clone(),
+                )
+                .map_err(|err| err.to_string())?;
+                Box::new(c)
+            }
+            format => build_format_collector(
+                format,
+                FormatCollectorParams {
+                    pid: ctx.pid,
+                    output: ctx.output,
+                    start_timestamp_us: ctx.start_timestamp_us,
+                    sample_interval_us: ctx.sample_interval_us,
+                    filter_python_runtime: filter_runtime,
+                    hide_importlib,
+                    full_filenames: opts.full_filenames,
+                    gecko_skip_idle: opts.gecko_skip_idle,
+                    opcode_labels: opcode_labels.clone(),
                 },
-                opts.full_filenames,
-                opcode_labels,
-            )
-            .map_err(|err| err.to_string())?;
-            Ok(Box::new(c))
-        }
-        format => build_format_collector(
-            format,
-            FormatCollectorParams {
-                pid: ctx.pid,
-                output: ctx.output,
-                start_timestamp_us: ctx.start_timestamp_us,
-                sample_interval_us: ctx.sample_interval_us,
-                filter_python_runtime: filter_runtime,
-                hide_importlib,
-                full_filenames: opts.full_filenames,
-                gecko_skip_idle: opts.gecko_skip_idle,
-                opcode_labels,
-            },
-        ),
+            )?,
+        };
+        collectors.push(collector);
+    }
+
+    match collectors.len() {
+        0 => Err("at least one output format is required".to_string()),
+        1 => Ok(collectors.pop().unwrap()),
+        _ => Ok(Box::new(MultiplexCollector::new(collectors))),
     }
 }
 

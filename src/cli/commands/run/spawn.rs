@@ -207,7 +207,10 @@ fn bootstrap_spawn_target(
         pid.to_string().yellow().bold()
     ));
 
-    let mode = config.opts.capture.profiling_mode_for_output(config.format);
+    let mode = config
+        .opts
+        .capture
+        .profiling_mode_for_output(config.primary_format());
     let unwinder_config = config.opts.capture.to_unwinder_config(mode);
     tracing::debug!(
         target: "chronon::startup::spawn",

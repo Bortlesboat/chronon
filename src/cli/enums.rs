@@ -145,7 +145,7 @@ pub enum StatsFormat {
     Json,
 }
 
-#[derive(Clone, Copy, ValueEnum, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Default)]
 pub enum OutputFormat {
     /// Flamegraph SVG output
     #[default]
@@ -229,6 +229,19 @@ impl OutputFormat {
     #[must_use]
     pub fn writes_local_file(self) -> bool {
         !matches!(self, Self::Pyroscope)
+    }
+
+    /// The first requested format that writes a local file, falling back to the
+    /// first format when every requested format streams remotely.
+    ///
+    /// Panics if `formats` is empty; callers always pass a non-empty list.
+    #[must_use]
+    pub fn primary(formats: &[OutputFormat]) -> OutputFormat {
+        formats
+            .iter()
+            .copied()
+            .find(|format| format.writes_local_file())
+            .unwrap_or(formats[0])
     }
 }
 

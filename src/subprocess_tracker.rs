@@ -154,8 +154,8 @@ pub(crate) fn python_readiness_grace_window(startup_timeout: Duration) -> Durati
 pub struct SubprocessConfig {
     /// Base output path (e.g., `profile.svg`).
     pub output: String,
-    /// Output format for child profiles.
-    pub format: OutputFormat,
+    /// Output formats for child profiles.
+    pub formats: Vec<OutputFormat>,
     /// Target sample rate per captured thread in Hz (0 = max speed).
     pub rate: u64,
     /// Shared capture options copied from the parent profiling session.
@@ -453,14 +453,14 @@ fn build_profiler_command(
 ) -> Command {
     let mut cmd = Command::new(chronon_exe);
     let bundle_dir = config.bundle_dir.as_ref();
-    let (child_format, child_capture) = match (bundle_dir, config.format) {
-        (Some(_), OutputFormat::Gecko) => {
+    let (child_formats, child_capture) = match bundle_dir {
+        Some(_) if config.formats.contains(&OutputFormat::Gecko) => {
             let mut capture = config.capture;
             capture.mode = ProfileMode::All;
-            (OutputFormat::Binary, capture)
+            (vec![OutputFormat::Binary], capture)
         }
-        (Some(_), _) => (OutputFormat::Binary, config.capture),
-        (None, _) => (config.format, config.capture),
+        Some(_) => (vec![OutputFormat::Binary], config.capture),
+        None => (config.formats.clone(), config.capture),
     };
 
     cmd.arg("run")
@@ -468,8 +468,6 @@ fn build_profiler_command(
         .arg(child_pid.to_string())
         .arg("--output")
         .arg(output)
-        .arg("--format")
-        .arg(child_format.cli_name())
         .arg("--rate")
         .arg(config.rate.to_string())
         .arg("--subprocesses")
@@ -482,6 +480,10 @@ fn build_profiler_command(
             config.startup_timeout,
         ));
 
+    for format in &child_formats {
+        cmd.arg("--format").arg(format.cli_name());
+    }
+
     child_capture.append_run_flags(&mut cmd);
 
     if config.binary_compression {
@@ -493,7 +495,7 @@ fn build_profiler_command(
     if config.full_filenames {
         cmd.arg("--full-filenames");
     }
-    if matches!(child_format, OutputFormat::Pyroscope) {
+    if child_formats.contains(&OutputFormat::Pyroscope) {
         append_pyroscope_run_flags(&config.pyroscope, &mut cmd);
     }
     if config.quiet {
@@ -821,7 +823,7 @@ mod tests {
     fn subprocess_config(format: OutputFormat) -> SubprocessConfig {
         SubprocessConfig {
             output: format.default_filename().to_string(),
-            format,
+            formats: vec![format],
             rate: 150,
             capture: CaptureOptions::default(),
             binary_compression: false,
@@ -1057,6 +1059,26 @@ mod tests {
         assert!(cmd
             .get_envs()
             .any(|(key, value)| { key == PYROSCOPE_BEARER_TOKEN_ENV && value.is_none() }));
+    }
+
+    #[test]
+    fn profiler_command_forwards_all_output_formats() {
+        let mut config = subprocess_config(OutputFormat::Flamegraph);
+        config.formats.push(OutputFormat::Pyroscope);
+
+        let cmd =
+            build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile.4242.svg", &config);
+        let args = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>();
+
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--format" && pair[1] == "flamegraph"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--format" && pair[1] == "pyroscope"));
     }
 
     #[test]

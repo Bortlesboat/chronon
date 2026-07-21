@@ -160,14 +160,20 @@ pub(super) fn run_profiling_loop(
         .as_ref()
         .filter(|bundle| bundle.is_merge_root())
         .map(BundleConfig::bundle_dir);
-    let (collector_output, collector_format) = if let Some(bundle_dir) = merge_root_bundle_dir {
-        let spool = spool_path_for_process(bundle_dir, session.pid)
+    let collector_output = if let Some(bundle_dir) = merge_root_bundle_dir {
+        spool_path_for_process(bundle_dir, session.pid)
             .to_string_lossy()
-            .into_owned();
-        (spool, crate::cli::OutputFormat::Binary)
+            .into_owned()
     } else {
-        (session.config.output.clone(), session.config.format)
+        session.config.output.clone()
     };
+    let merge_formats = [OutputFormat::Binary];
+    let collector_formats: &[OutputFormat] = if merge_root_bundle_dir.is_some() {
+        &merge_formats
+    } else {
+        &session.config.formats
+    };
+    let collector_format = OutputFormat::primary(collector_formats);
     let start_time = Instant::now();
     let start_timestamp_us = u64::try_from(
         SystemTime::now()
@@ -180,8 +186,13 @@ pub(super) fn run_profiling_loop(
         .checked_div(session.target_rate)
         .unwrap_or(0);
     let python_version = unwinder.python_version().into();
+    let opcode_format = collector_formats
+        .iter()
+        .copied()
+        .find(|format| !matches!(format, OutputFormat::Binary))
+        .unwrap_or(collector_format);
     let opcode_plan = collector_factory::plan_opcode_labels(
-        collector_format,
+        opcode_format,
         python_version,
         session.config.opts.capture.opcodes,
     );
@@ -190,7 +201,7 @@ pub(super) fn run_profiling_loop(
     }
 
     let collector_ctx = collector_factory::CollectorContext {
-        format: collector_format,
+        formats: collector_formats,
         pid: session.pid,
         output: &collector_output,
         python_version,
@@ -277,7 +288,7 @@ pub(super) fn run_profiling_loop(
         &result,
         elapsed_secs,
         &collector_output,
-        session.config.format,
+        collector_formats,
         session.config.stats_format.is_some(),
     );
     if result.stop_via_control {
@@ -301,15 +312,16 @@ pub(super) fn run_profiling_loop(
     // the user-facing summary comes from the replay step that produces the
     // merged file (finish_replay_output → write_profile_summary).
     if wrote_profile && merge_root_bundle_dir.is_none() {
-        if !session.config.format.writes_local_file() {
+        if session.config.has_format(OutputFormat::Pyroscope) {
             write_summary_line(format_args!(
                 "{} Uploaded profile windows to Pyroscope at {}",
                 symbols::BULLET.green(),
                 session.config.opts.pyroscope.url.cyan().bold()
             ));
-            return Ok(());
         }
-        write_profile_summary(&collector_output, session.config.format);
+        if session.config.primary_format().writes_local_file() {
+            write_profile_summary(&collector_output, session.config.primary_format());
+        }
     }
 
     Ok(())
@@ -324,7 +336,7 @@ fn finalize_output(
     loop_result: &SampleLoopResult,
     elapsed_secs: f64,
     output: &str,
-    format: OutputFormat,
+    formats: &[OutputFormat],
     show_stats: bool,
 ) -> Result<bool, CliDiagnostic> {
     let sample_count = collector.sample_count();
@@ -352,6 +364,8 @@ fn finalize_output(
     }
 
     let has_samples = sample_count != 0;
+    let writes_local = formats.iter().any(|format| format.writes_local_file());
+    let streams_pyroscope = formats.contains(&OutputFormat::Pyroscope);
     if !has_samples {
         if !internal_subprocess {
             warn_with(
@@ -360,36 +374,43 @@ fn finalize_output(
             );
         }
     } else if !internal_subprocess {
-        if format.writes_local_file() {
-            write_status_line(format_args!(
+        match (writes_local, streams_pyroscope) {
+            (true, true) => write_status_line(format_args!(
+                "{} Writing to {} and flushing Pyroscope upload windows...",
+                symbols::BULLET.blue(),
+                output.cyan().bold()
+            )),
+            (true, false) => write_status_line(format_args!(
                 "{} Writing to {}...",
                 symbols::BULLET.blue(),
                 output.cyan().bold()
-            ));
-        } else {
-            write_status_line(format_args!(
+            )),
+            (false, _) => write_status_line(format_args!(
                 "{} Flushing Pyroscope upload windows...",
                 symbols::BULLET.blue()
-            ));
+            )),
         }
     }
 
-    collector
-        .finish(output)
-        .map_err(|err| collector_finish_error_diagnostic(format, output, &err))?;
+    collector.finish(output).map_err(|err| {
+        collector_finish_error_diagnostic(writes_local, streams_pyroscope, output, &err)
+    })?;
 
     Ok(has_samples)
 }
 
 fn collector_finish_error_diagnostic(
-    format: OutputFormat,
+    writes_local: bool,
+    streams_pyroscope: bool,
     output: &str,
     err: &std::io::Error,
 ) -> CliDiagnostic {
-    if format.writes_local_file() {
-        output_write_error_diagnostic(output, err)
-    } else {
-        pyroscope_upload_error_diagnostic(err)
+    match (writes_local, streams_pyroscope) {
+        (true, true) => CliDiagnostic::error("Chronon couldn't finalize every requested output.")
+            .cause(err.to_string())
+            .fix("Check both the local output path and the Pyroscope connection, then retry."),
+        (true, false) => output_write_error_diagnostic(output, err),
+        (false, _) => pyroscope_upload_error_diagnostic(err),
     }
 }
 
@@ -468,7 +489,7 @@ fn finalize_merged_output(
 
     run_merge_from_bundle_dir(
         bundle_dir,
-        session.config.format,
+        session.config.primary_format(),
         &session.config.output,
         session.config.opts.capture.opcodes,
         &MergeReplayOptions {

@@ -214,7 +214,10 @@ pub(super) fn run_attach(pid: i32, target_rate: u64, running: Arc<AtomicBool>, c
     #[cfg(target_os = "linux")]
     prevent_parent_stderr_deadlock(pid, config);
 
-    let mode = config.opts.capture.profiling_mode_for_output(config.format);
+    let mode = config
+        .opts
+        .capture
+        .profiling_mode_for_output(config.primary_format());
     let unwinder_config = config.opts.capture.to_unwinder_config(mode);
     let internal_subprocess = internal_subprocess_profiler_active();
 

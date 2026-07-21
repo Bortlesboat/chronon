@@ -359,9 +359,6 @@ fn validate_options(
     if service_name.trim().is_empty() {
         return Err("--pyroscope-service-name must contain a non-whitespace character".to_string());
     }
-    if options.upload_interval.is_zero() {
-        return Err("--pyroscope-upload-interval must be greater than zero".to_string());
-    }
     if options.upload_interval.as_micros() == 0 {
         return Err("--pyroscope-upload-interval must be at least 1us".to_string());
     }

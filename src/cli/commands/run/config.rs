@@ -122,8 +122,8 @@ impl SpawnStartup {
 pub struct RunConfig {
     /// Output file path (e.g. `profile.json`).
     pub output: String,
-    /// Output format (flamegraph, binary, gecko, speedscope, chrometrace, etc.).
-    pub format: OutputFormat,
+    /// Requested output formats. Multiple formats use a multiplex collector.
+    pub formats: Vec<OutputFormat>,
     /// Maximum profiling duration (zero means until exit or Ctrl-C).
     pub duration: Duration,
     /// Target sample rate per captured thread in Hz (0 = max speed).
@@ -148,6 +148,19 @@ pub struct RunConfig {
     pub bundle: Option<BundleConfig>,
     /// User-selected startup-probe technique; resolved into [`SpawnStartup`].
     pub startup_method: StartupMethod,
+}
+
+impl RunConfig {
+    /// The local format, or Pyroscope when no local output was requested.
+    #[must_use]
+    pub fn primary_format(&self) -> OutputFormat {
+        OutputFormat::primary(&self.formats)
+    }
+
+    #[must_use]
+    pub fn has_format(&self, format: OutputFormat) -> bool {
+        self.formats.contains(&format)
+    }
 }
 
 /// Threshold above which we warn about overhead (100 kHz)
