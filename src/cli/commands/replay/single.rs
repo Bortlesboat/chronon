@@ -2,6 +2,7 @@
 //! through a collector.
 
 use std::io::{self, Write};
+use std::path::Path;
 
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -17,7 +18,9 @@ use crate::cli::{OutputFormat, ReplayOutputFormat};
 
 use super::driver::{IdentityReplayPolicy, ReplayDriver, REPLAY_PREPARED_BATCH_LIMIT};
 use super::frame_table::build_frame_table;
-use super::types::{new_replay_progress_bar, ReplayError, ReplayFrame};
+use super::types::{
+    new_replay_progress_bar, validate_replay_output_path, ReplayError, ReplayFrame,
+};
 
 pub(super) fn run_single(
     out: &mut impl Write,
@@ -38,6 +41,8 @@ pub(super) fn run_single(
     print_metadata(out, input, &reader)?;
 
     let output = output.as_deref().unwrap_or(format.default_filename());
+    validate_replay_output_path(Path::new(output), std::iter::once(Path::new(input)))
+        .unwrap_or_else(|err| fatal_with(err));
 
     writeln!(
         out,
@@ -63,6 +68,7 @@ pub(super) fn run_single(
         output,
         reader.start_timestamp(),
         reader.sample_interval(),
+        python_version,
         opcode_plan.labels,
         &replay_options,
     ) {
@@ -266,12 +272,13 @@ pub(super) mod tests {
     };
     use chronon_unwind::python::stack::ThreadStatus;
     use chronon_unwind::types::{FrameInfo, FrameList, FrameRef, LocationInfo};
-    use tempfile::NamedTempFile;
+    use tempfile::{NamedTempFile, TempDir};
 
     use super::super::driver::materialize_frame_list;
     use super::super::frame_table::build_frame_table;
     use super::super::types::statusflags_to_threadstatus;
-    use super::replay_with_collector_hidden;
+    use super::{replay_with_collector_hidden, run_single};
+    use crate::cli::ReplayOutputFormat;
 
     pub(in super::super) fn simple_frame_list(func: &str) -> FrameList {
         FrameList::owned(vec![FrameInfo::new(
@@ -314,6 +321,32 @@ pub(super) mod tests {
         assert!(status.contains(ThreadStatus::HAS_GIL));
         assert!(status.contains(ThreadStatus::ON_CPU));
         assert!(status.contains(ThreadStatus::HAS_EXCEPTION));
+    }
+
+    #[test]
+    fn binary_replay_preserves_python_version() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let input = temp_dir.path().join("input.bin");
+        let output = temp_dir.path().join("output.bin");
+        write_binary_spool(
+            &input,
+            &[(7, 7, 1_001_000, ThreadStatus::HAS_GIL, "target")],
+        )
+        .expect("write input");
+
+        run_single(
+            &mut Vec::new(),
+            &input.to_string_lossy(),
+            Some(ReplayOutputFormat::Binary),
+            Some(output.to_string_lossy().into_owned()),
+            false,
+            false,
+            false,
+        )
+        .expect("replay binary");
+
+        let reader = ProfileReader::open(output).expect("open replay output");
+        assert_eq!(reader.python_version(), (3, 14, 0));
     }
 
     #[test]

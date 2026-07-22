@@ -10,10 +10,10 @@ use chronon_formats::collectors::binary_format::ProfileReader;
 use crate::cli::collector_factory;
 use crate::cli::merge_bundle::{self, read_process_metadata, MergeBundle};
 use crate::cli::output::{warn_with, CliDiagnostic};
-use crate::cli::OutputFormat;
+use crate::cli::{OutputFormat, PythonVersion};
 
 use super::frame_table::build_frame_table_with_interner;
-use super::merge::{preview_with_remainder, MergeSource};
+use super::merge::{mixed_python_version_diagnostic, preview_with_remainder, MergeSource};
 use super::single::replay_open_diagnostic;
 use super::types::IdentityGroup;
 
@@ -104,6 +104,7 @@ pub(super) fn discover_merge_sources(
     let mut shared_strings = FxHashSet::default();
     let mut sources = Vec::with_capacity(source_specs.len());
     let mut empty_spools = Vec::new();
+    let mut binary_python_version: Option<(PathBuf, PythonVersion)> = None;
     // Opcode warnings only depend on (format, opcodes, python_version), and the
     // first two are loop-invariant — so dedupe by (major, minor) instead of
     // re-formatting the same warning string for every source.
@@ -111,6 +112,20 @@ pub(super) fn discover_merge_sources(
     for spec in source_specs {
         let reader = ProfileReader::open(&spec.path)
             .map_err(|err| replay_open_diagnostic(&spec.path.display().to_string(), err))?;
+        let python_version = reader.python_version().into();
+        let sample_count = reader.sample_count();
+        if sample_count > 0 && matches!(format, OutputFormat::Binary) {
+            if let Some((first_path, first_version)) = &binary_python_version {
+                if *first_version != python_version {
+                    return Err(mixed_python_version_diagnostic(&[
+                        (first_path.clone(), *first_version),
+                        (spec.path.clone(), python_version),
+                    ]));
+                }
+            } else {
+                binary_python_version = Some((spec.path.clone(), python_version));
+            }
+        }
         let frame_table =
             build_frame_table_with_interner(&reader, &mut shared_strings).map_err(|error| {
                 CliDiagnostic::error("Chronon couldn't read a merged input's frame table.")
@@ -132,14 +147,12 @@ pub(super) fn discover_merge_sources(
                 .fix("The file may be truncated or corrupted."));
             }
         };
-        let python_version = reader.python_version().into();
         let opcode_plan = collector_factory::plan_opcode_labels(format, python_version, opcodes);
         if let Some(message) = opcode_plan.warning.as_deref() {
             if warned_opcode_versions.insert((python_version.major, python_version.minor)) {
                 warn_with(CliDiagnostic::warning(message));
             }
         }
-        let sample_count = reader.sample_count();
         let start_timestamp = reader.start_timestamp();
         let sample_interval = reader.sample_interval();
         drop(reader);
@@ -148,6 +161,7 @@ pub(super) fn discover_merge_sources(
             sample_count,
             start_timestamp,
             sample_interval,
+            python_version,
             frame_table,
             cursor,
             identity_group: spec.identity_group,

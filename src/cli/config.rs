@@ -17,7 +17,7 @@ pub(crate) struct NativeOnlyModeError {
 }
 
 /// Python version with named fields for clarity.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PythonVersion {
     pub major: u8,
     pub minor: u8,

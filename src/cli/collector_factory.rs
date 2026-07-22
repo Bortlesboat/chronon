@@ -71,6 +71,7 @@ pub struct ReplayOptions {
     pub gecko_skip_idle: bool,
     pub full_filenames: bool,
     pub hide_importlib: bool,
+    pub binary_compression: bool,
 }
 
 pub(crate) struct OpcodeLabelPlan {
@@ -198,6 +199,30 @@ fn build_format_collector(
     }
 }
 
+struct BinaryCollectorParams<'a> {
+    output: &'a str,
+    python_version: PythonVersion,
+    start_timestamp_us: u64,
+    sample_interval_us: Option<NonZeroU64>,
+    compression: bool,
+    filter_python_runtime: bool,
+    hide_importlib: bool,
+}
+
+fn build_binary_collector(p: BinaryCollectorParams<'_>) -> io::Result<Box<dyn Collector>> {
+    let collector = BinaryCollector::new(
+        p.output,
+        p.python_version.as_tuple(),
+        p.start_timestamp_us,
+        p.sample_interval_us,
+        p.compression,
+    )
+    .map_err(|error| collector_io_error("binary", error))?
+    .with_filter_python_runtime(p.filter_python_runtime)
+    .with_hide_importlib(p.hide_importlib);
+    Ok(Box::new(collector))
+}
+
 pub fn build_run_collector(
     ctx: &CollectorContext,
     opts: &RunOptions,
@@ -209,19 +234,15 @@ pub fn build_run_collector(
 
     for &format in ctx.formats {
         let collector: Box<dyn Collector> = match format {
-            OutputFormat::Binary => {
-                let c = BinaryCollector::new(
-                    ctx.output,
-                    ctx.python_version.as_tuple(),
-                    ctx.start_timestamp_us,
-                    ctx.sample_interval_us,
-                    opts.binary_compression,
-                )
-                .map_err(|error| collector_io_error("binary", error))?
-                .with_filter_python_runtime(filter_runtime)
-                .with_hide_importlib(hide_importlib);
-                Box::new(c)
-            }
+            OutputFormat::Binary => build_binary_collector(BinaryCollectorParams {
+                output: ctx.output,
+                python_version: ctx.python_version,
+                start_timestamp_us: ctx.start_timestamp_us,
+                sample_interval_us: ctx.sample_interval_us,
+                compression: opts.binary_compression,
+                filter_python_runtime: filter_runtime,
+                hide_importlib,
+            })?,
             OutputFormat::Pyroscope => {
                 let options = resolve_pyroscope_environment_labels(opts.pyroscope.clone(), ctx.pid)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -281,16 +302,22 @@ pub fn build_replay_collector_with_options(
     output: &str,
     start_timestamp_us: u64,
     sample_interval_us: Option<NonZeroU64>,
+    python_version: PythonVersion,
     opcode_labels: Option<OpcodeLabels>,
     options: &ReplayOptions,
 ) -> io::Result<Box<dyn Collector>> {
     const REPLAY_PID: i32 = 0;
 
     match format {
-        OutputFormat::Binary => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "replay does not support binary output",
-        )),
+        OutputFormat::Binary => build_binary_collector(BinaryCollectorParams {
+            output,
+            python_version,
+            start_timestamp_us,
+            sample_interval_us,
+            compression: options.binary_compression,
+            filter_python_runtime: options.filter_python_runtime,
+            hide_importlib: options.hide_importlib,
+        }),
         format => build_format_collector(
             format,
             FormatCollectorParams {

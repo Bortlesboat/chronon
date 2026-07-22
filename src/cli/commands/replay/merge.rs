@@ -1,7 +1,7 @@
 //! Multi-source merged replay.
 
 use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use colored::Colorize;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -12,13 +12,14 @@ use chronon_formats::collectors::{Collector, OpcodeLabels};
 use crate::cli::collector_factory;
 use crate::cli::merge_bundle::MergeBundle;
 use crate::cli::output::{fatal_with, symbols, write_status_line, CliDiagnostic};
-use crate::cli::{OutputFormat, ReplayOutputFormat};
+use crate::cli::{OutputFormat, PythonVersion, ReplayOutputFormat};
 
 use super::discovery::{discover_merge_sources, MergeSourceInput};
 use super::driver::{ReplayDriver, ReplayIdentity, ReplayPolicy, REPLAY_PREPARED_BATCH_LIMIT};
 use super::single::finish_replay_output;
 use super::types::{
-    new_replay_progress_bar, FrameTable, IdentityGroup, MergeReplayOptions, OutputPid, ReplayError,
+    new_replay_progress_bar, validate_replay_output_path, FrameTable, IdentityGroup,
+    MergeReplayOptions, OutputPid, ReplayError,
 };
 
 pub(super) struct MergeSource {
@@ -26,6 +27,7 @@ pub(super) struct MergeSource {
     pub(super) sample_count: u32,
     pub(super) start_timestamp: u64,
     pub(super) sample_interval: Option<NonZeroU64>,
+    pub(super) python_version: PythonVersion,
     pub(super) frame_table: FrameTable,
     pub(super) cursor: ReplayCursor,
     pub(super) identity_group: IdentityGroup,
@@ -39,6 +41,7 @@ struct MergeReplaySummary {
     total_samples: u64,
     start_timestamp: u64,
     sample_interval: Option<NonZeroU64>,
+    python_version: PythonVersion,
 }
 
 pub(super) struct MergeIdentityNamespaces {
@@ -94,7 +97,7 @@ pub(super) fn run_merged_cli(
     let Some(format) = format else {
         fatal_with(
             CliDiagnostic::error("Merged replay requires an output format.")
-                .fix("Pass `--format gecko`, `--format speedscope`, or `--format chrometrace`."),
+                .fix("Pass `--format binary`, `--format gecko`, `--format speedscope`, or `--format chrometrace`."),
         )
     };
     let format = if format.supports_merge() {
@@ -103,10 +106,10 @@ pub(super) fn run_merged_cli(
         fatal_with(
             CliDiagnostic::error("This replay format does not support `--merge`.")
                 .detail(format!(
-                    "`{}` merged replay currently supports only `gecko`, `speedscope`, and `chrometrace`.",
+                    "`{}` merged replay currently supports only `binary`, `gecko`, `speedscope`, and `chrometrace`.",
                     format.as_output_format().cli_name()
                 ))
-                .fix("Pick `-f gecko`, `-f speedscope`, or `-f chrometrace`."),
+                .fix("Pick `-f binary`, `-f gecko`, `-f speedscope`, or `-f chrometrace`."),
         )
     };
 
@@ -120,6 +123,7 @@ pub(super) fn run_merged_cli(
             gecko_skip_idle: false,
             full_filenames,
             hide_importlib,
+            binary_compression: false,
         },
     };
 
@@ -225,12 +229,18 @@ fn merge_replay_core(
                 .fix("Pass one or more `.bin`/`.chronon` files, or a directory containing them. If you used a shell glob, double-check that it actually matched any files."),
         );
     }
-    let summary = summarize_merged_sources(sources)?;
+    validate_replay_output_path(
+        Path::new(output),
+        sources.iter().map(|source| source.path.as_path()),
+    )?;
+
+    let summary = summarize_merged_sources(sources, format)?;
     let mut collector = collector_factory::build_replay_collector_with_options(
         format,
         output,
         summary.start_timestamp,
         merged_replay_sample_interval(format, summary.sample_interval, options),
+        summary.python_version,
         sources
             .first()
             .and_then(|source| source.opcode_labels.clone()),
@@ -316,9 +326,10 @@ fn merged_replay_sample_interval(
     options: &MergeReplayOptions,
 ) -> Option<NonZeroU64> {
     match (format, options.downsample_stride) {
-        (OutputFormat::Speedscope, Some(stride)) => sample_interval.and_then(|interval| {
-            NonZeroU64::new(interval.get().saturating_mul(stride.get() as u64))
-        }),
+        (OutputFormat::Speedscope | OutputFormat::Binary, Some(stride)) => sample_interval
+            .and_then(|interval| {
+                NonZeroU64::new(interval.get().saturating_mul(stride.get() as u64))
+            }),
         _ => sample_interval,
     }
 }
@@ -375,43 +386,59 @@ fn merged_effective_thread_id(raw_pid: i32, thread_id: u64, output_pid: OutputPi
     thread_id
 }
 
-fn summarize_merged_sources(sources: &[MergeSource]) -> Result<MergeReplaySummary, CliDiagnostic> {
-    let Some(start_timestamp) = sources.iter().map(|source| source.start_timestamp).min() else {
+fn summarize_merged_sources(
+    sources: &[MergeSource],
+    format: OutputFormat,
+) -> Result<MergeReplaySummary, CliDiagnostic> {
+    let Some(first_source) = sources.first() else {
         return Err(
             CliDiagnostic::error("No profile sources were available to merge.")
                 .fix("Add at least one valid profile to the merge bundle and retry."),
         );
     };
+    let start_timestamp = sources
+        .iter()
+        .map(|source| source.start_timestamp)
+        .min()
+        .unwrap_or(first_source.start_timestamp);
     let total_samples: u64 = sources.iter().map(|s| u64::from(s.sample_count)).sum();
 
-    let mut interval_examples = Vec::<(PathBuf, Option<NonZeroU64>)>::new();
-    for source in sources {
-        let sample_interval = source.sample_interval;
-        if !interval_examples
-            .iter()
-            .any(|(_, interval)| *interval == sample_interval)
-        {
-            interval_examples.push((source.path.clone(), sample_interval));
-        }
-    }
+    let interval_examples = distinct_source_values(sources, |source| source.sample_interval);
 
     if interval_examples.len() > 1 {
         return Err(mixed_sample_interval_diagnostic(&interval_examples));
     }
 
-    let sample_interval = interval_examples
-        .first()
-        .map(|(_, interval)| *interval)
-        .ok_or_else(|| {
-            CliDiagnostic::error("No profile sources were available to merge.")
-                .fix("Add at least one valid profile to the merge bundle and retry.")
-        })?;
+    let sample_interval = first_source.sample_interval;
+
+    if matches!(format, OutputFormat::Binary) {
+        let version_examples = distinct_source_values(sources, |source| source.python_version);
+        if version_examples.len() > 1 {
+            return Err(mixed_python_version_diagnostic(&version_examples));
+        }
+    }
 
     Ok(MergeReplaySummary {
         total_samples,
         start_timestamp,
         sample_interval,
+        python_version: first_source.python_version,
     })
+}
+
+fn distinct_source_values<T: Copy + Eq + std::hash::Hash>(
+    sources: &[MergeSource],
+    value: impl Fn(&MergeSource) -> T,
+) -> Vec<(PathBuf, T)> {
+    let mut seen = FxHashSet::default();
+    let mut examples = Vec::<(PathBuf, T)>::new();
+    for source in sources {
+        let value = value(source);
+        if seen.insert(value) {
+            examples.push((source.path.clone(), value));
+        }
+    }
+    examples
 }
 
 pub(super) fn preview_with_remainder<T>(
@@ -446,12 +473,27 @@ fn mixed_sample_interval_diagnostic(examples: &[(PathBuf, Option<NonZeroU64>)]) 
         .fix("Replay inputs captured with the same `--rate`, or replay them separately.")
 }
 
+pub(super) fn mixed_python_version_diagnostic(
+    examples: &[(PathBuf, PythonVersion)],
+) -> CliDiagnostic {
+    let detail = preview_with_remainder(examples, 4, |(path, version)| {
+        format!("{}: {version}", path.display())
+    });
+    CliDiagnostic::error(
+        "Chronon can't merge profiles from different Python versions into a single `-f binary` output.",
+    )
+    .detail(format!(
+        "The binary format header stores one Python version, but the inputs disagree: {detail}"
+    ))
+    .fix("Merge to `-f gecko`, `-f speedscope`, or `-f chrometrace` (which tolerate mixed versions), or merge only same-version inputs to binary.")
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
     use std::path::Path;
 
-    use chronon_formats::collectors::binary_format::ProfileReader;
+    use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
     use chronon_formats::collectors::{Collector, ReplaySampleInfo};
     use chronon_unwind::python::stack::ThreadStatus;
     use chronon_unwind::types::FrameList;
@@ -466,10 +508,10 @@ mod tests {
 
     #[test]
     fn merged_summary_rejects_empty_sources() {
-        assert!(summarize_merged_sources(&[]).is_err());
+        assert!(summarize_merged_sources(&[], OutputFormat::Gecko).is_err());
     }
     use crate::cli::merge_bundle;
-    use crate::cli::OutputFormat;
+    use crate::cli::{OutputFormat, PythonVersion};
 
     #[derive(Default)]
     struct MergeRecordingCollector {
@@ -541,6 +583,7 @@ mod tests {
         let sample_count = reader.sample_count();
         let start_timestamp = reader.start_timestamp();
         let sample_interval = reader.sample_interval();
+        let python_version = reader.python_version().into();
         let cursor = reader.replay_records().expect("open replay stream");
         drop(reader);
         MergeSource {
@@ -548,6 +591,7 @@ mod tests {
             sample_count,
             start_timestamp,
             sample_interval,
+            python_version,
             frame_table,
             cursor,
             identity_group: IdentityGroup(0),
@@ -826,5 +870,80 @@ mod tests {
             &MergeReplayOptions::default(),
         ));
         assert!(!output_path.exists());
+    }
+
+    fn binary_output_pids(path: &Path) -> Vec<u32> {
+        let reader = ProfileReader::open(path).expect("open merged binary");
+        let mut cursor = reader.samples().expect("open sample stream");
+        let mut pids = Vec::new();
+        while let Some(sample) = cursor.next() {
+            let pid = sample.expect("read sample").process_id.as_u32();
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        pids.sort_unstable();
+        pids
+    }
+
+    #[test]
+    fn merged_binary_output_roundtrips_all_processes() {
+        let (_temp_dir, bundle_dir) = create_merge_bundle();
+        write_bundle_process(
+            &bundle_dir,
+            101,
+            "parent",
+            &[
+                (1_000, ThreadStatus::HAS_GIL, "parent"),
+                (2_000, ThreadStatus::HAS_GIL, "parent"),
+            ],
+        );
+        write_bundle_process(
+            &bundle_dir,
+            202,
+            "child",
+            &[(1_500, ThreadStatus::ON_CPU, "child")],
+        );
+        let bundle = finalize_bundle(&bundle_dir);
+
+        let output_path = bundle_dir
+            .parent()
+            .expect("bundle parent")
+            .join("merged.bin");
+        assert!(run_merge_from_bundle(
+            &bundle,
+            OutputFormat::Binary,
+            &output_path.to_string_lossy(),
+            false,
+            &MergeReplayOptions::default(),
+        ));
+
+        let reader = ProfileReader::open(&output_path).expect("open merged binary");
+        assert_eq!(reader.sample_count(), 3);
+        assert_eq!(binary_output_pids(&output_path), vec![101, 202]);
+    }
+
+    #[test]
+    fn merged_binary_refuses_mixed_python_versions() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let spool_a = temp_dir.path().join("a.bin");
+        let spool_b = temp_dir.path().join("b.bin");
+        write_binary_spool(&spool_a, &[(101, 101, 1_000, ThreadStatus::HAS_GIL, "a")])
+            .expect("write spool a");
+        write_binary_spool(&spool_b, &[(202, 202, 1_000, ThreadStatus::ON_CPU, "b")])
+            .expect("write spool b");
+
+        let mut sources = vec![
+            merge_source_from_spool(&spool_a, 101, Some("a")),
+            merge_source_from_spool(&spool_b, 202, Some("b")),
+        ];
+        sources[1].python_version = PythonVersion::from((3, 12, 0));
+
+        let error = summarize_merged_sources(&sources, OutputFormat::Binary)
+            .expect_err("mixed Python versions must be rejected for binary output");
+        assert_eq!(
+            error.to_string(),
+            "Chronon can't merge profiles from different Python versions into a single `-f binary` output."
+        );
     }
 }

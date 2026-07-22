@@ -195,7 +195,7 @@ impl OutputFormat {
                 cli_name: "binary",
                 label: "binary profile",
                 viewer_url: None,
-                supports_merge: false,
+                supports_merge: true,
             },
             Self::Gecko => FormatMeta {
                 default_filename: "profile.gecko.json",
@@ -286,6 +286,8 @@ pub enum ReplayOutputFormat {
     /// Flamegraph SVG output
     #[default]
     Flamegraph,
+    /// Binary profile format (for post-processing)
+    Binary,
     /// Firefox Profiler JSON format (<https://profiler.firefox.com/>)
     Gecko,
     /// Speedscope JSON format (<https://www.speedscope.app/>)
@@ -301,6 +303,7 @@ impl ReplayOutputFormat {
     pub fn as_output_format(self) -> OutputFormat {
         match self {
             Self::Flamegraph => OutputFormat::Flamegraph,
+            Self::Binary => OutputFormat::Binary,
             Self::Gecko => OutputFormat::Gecko,
             Self::Speedscope => OutputFormat::Speedscope,
             Self::Chrometrace => OutputFormat::Chrometrace,

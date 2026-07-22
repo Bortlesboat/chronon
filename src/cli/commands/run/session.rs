@@ -510,15 +510,7 @@ fn finalize_merged_output(
         session.config.primary_format(),
         &session.config.output,
         session.config.opts.capture.opcodes(),
-        &MergeReplayOptions {
-            downsample_stride: bundle.merge_root_downsample(),
-            collector: collector_factory::ReplayOptions {
-                filter_python_runtime: false,
-                gecko_skip_idle: session.config.opts.gecko_skip_idle,
-                full_filenames: session.config.opts.full_filenames,
-                hide_importlib: session.config.opts.capture.hide_importlib(),
-            },
-        },
+        &merge_replay_options(session, bundle),
     ) {
         warn_with(
             CliDiagnostic::warning(
@@ -546,6 +538,7 @@ fn merge_replay_options(
             gecko_skip_idle: session.config.opts.gecko_skip_idle,
             full_filenames: session.config.opts.full_filenames,
             hide_importlib: session.config.opts.capture.hide_importlib(),
+            binary_compression: session.config.opts.binary_compression,
         },
     }
 }

@@ -74,8 +74,8 @@ pub fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
                     "`{}` output does not support live merged subprocess replay.",
                     config.primary_format().cli_name()
                 ))
-                .detail("`run --subprocesses --merge` currently supports only `gecko`, `speedscope`, and `chrometrace`.")
-                .fix("Choose `-f gecko`, `-f speedscope`, or `-f chrometrace`."),
+                .detail("`run --subprocesses --merge` currently supports only `binary`, `gecko`, `speedscope`, and `chrometrace`.")
+                .fix("Choose `-f binary`, `-f gecko`, `-f speedscope`, or `-f chrometrace`."),
             );
         }
     }

@@ -3,7 +3,9 @@
 //! Single-source and merged replay share the frame table, merged identity
 //! newtypes, replay options, and progress plumbing defined here.
 
+use std::io;
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::rc::Rc;
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -13,8 +15,64 @@ use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::FrameInfo;
 
 use crate::cli::collector_factory::ReplayOptions;
+use crate::cli::output::CliDiagnostic;
 
 pub(super) const REPLAY_PROGRESS_FLUSH_INTERVAL: u64 = 4_096;
+
+pub(super) fn validate_replay_output_path<'a>(
+    output: &Path,
+    inputs: impl IntoIterator<Item = &'a Path>,
+) -> Result<(), CliDiagnostic> {
+    let Some(output_identity) =
+        file_identity(output).map_err(|error| replay_output_identity_diagnostic(output, &error))?
+    else {
+        return Ok(());
+    };
+
+    for input in inputs {
+        let input_identity = file_identity(input)
+            .map_err(|error| replay_output_identity_diagnostic(input, &error))?;
+        if input_identity.as_ref() == Some(&output_identity) {
+            return Err(
+                CliDiagnostic::error("Chronon won't overwrite a replay input.")
+                    .detail(format!(
+                        "The output path `{}` refers to the input profile `{}`.",
+                        output.display(),
+                        input.display()
+                    ))
+                    .fix("Choose a different output with `--output` (`-o`)."),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    match path.metadata() {
+        Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn file_identity(path: &Path) -> io::Result<Option<std::path::PathBuf>> {
+    match std::fs::canonicalize(path) {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn replay_output_identity_diagnostic(path: &Path, error: &io::Error) -> CliDiagnostic {
+    CliDiagnostic::error("Chronon couldn't inspect a replay path.")
+        .cause(format!("{}: {error}", path.display()))
+        .fix("Check that the path is accessible, then retry.")
+}
 
 /// Whole-profile frame table, owned by a `MergeSource` for the duration of
 /// replay. `Box<[T]>` because it never grows once built and we want owned-
@@ -122,5 +180,45 @@ impl From<chronon_formats::collectors::binary_format::Error> for ReplayError {
 impl From<std::io::Error> for ReplayError {
     fn from(error: std::io::Error) -> Self {
         Self::Collector(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::validate_replay_output_path;
+    #[test]
+    fn replay_rejects_an_aliased_input() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let input = temp_dir.path().join("profile.bin");
+        let alias = temp_dir.path().join("alias.bin");
+        std::fs::write(&input, b"profile contents").expect("write input");
+        std::fs::hard_link(&input, &alias).expect("create hard link");
+
+        let error = validate_replay_output_path(&alias, std::iter::once(input.as_path()))
+            .expect_err("replay must not overwrite an aliased input");
+        assert_eq!(error.to_string(), "Chronon won't overwrite a replay input.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_preserves_output_identity_errors() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let output = temp_dir.path().join("loop");
+        symlink(&output, &output).expect("create symlink loop");
+        let expected_error = output
+            .metadata()
+            .expect_err("symlink loop must fail")
+            .to_string();
+
+        let error = validate_replay_output_path(&output, std::iter::empty())
+            .expect_err("identity errors must not be treated as absent paths");
+        assert_eq!(error.to_string(), "Chronon couldn't inspect a replay path.");
+        let rendered = error.render();
+        assert!(rendered.contains(&output.display().to_string()));
+        assert!(rendered.contains(&expected_error));
     }
 }
