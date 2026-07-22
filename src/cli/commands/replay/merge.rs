@@ -614,14 +614,23 @@ mod tests {
         display_name: &str,
         samples: &[(u64, ThreadStatus, &str)],
     ) {
-        let spool_path = merge_bundle::spool_path_for_process(bundle_dir, pid);
         let owned_samples: Vec<_> = samples
             .iter()
             .map(|&(timestamp_us, status, func_name)| {
                 (pid, pid as u64, timestamp_us, status, func_name)
             })
             .collect();
-        write_binary_spool(&spool_path, &owned_samples).expect("write spool");
+        write_bundle_spool(bundle_dir, pid, display_name, &owned_samples);
+    }
+
+    fn write_bundle_spool(
+        bundle_dir: &Path,
+        pid: i32,
+        display_name: &str,
+        samples: &[(i32, u64, u64, ThreadStatus, &str)],
+    ) {
+        let spool_path = merge_bundle::spool_path_for_process(bundle_dir, pid);
+        write_binary_spool(&spool_path, samples).expect("write spool");
         merge_bundle::write_process_metadata(
             &spool_path,
             &merge_bundle::ProcessMetadata {
@@ -872,18 +881,19 @@ mod tests {
         assert!(!output_path.exists());
     }
 
-    fn binary_output_pids(path: &Path) -> Vec<u32> {
+    fn binary_output_samples(path: &Path) -> Vec<(u32, u64, u64)> {
         let reader = ProfileReader::open(path).expect("open merged binary");
         let mut cursor = reader.samples().expect("open sample stream");
-        let mut pids = Vec::new();
+        let mut samples = Vec::new();
         while let Some(sample) = cursor.next() {
-            let pid = sample.expect("read sample").process_id.as_u32();
-            if !pids.contains(&pid) {
-                pids.push(pid);
-            }
+            let sample = sample.expect("read sample");
+            samples.push((
+                sample.process_id.as_u32(),
+                sample.thread_id.as_u64(),
+                sample.timestamp_us,
+            ));
         }
-        pids.sort_unstable();
-        pids
+        samples
     }
 
     #[test]
@@ -920,7 +930,97 @@ mod tests {
 
         let reader = ProfileReader::open(&output_path).expect("open merged binary");
         assert_eq!(reader.sample_count(), 3);
-        assert_eq!(binary_output_pids(&output_path), vec![101, 202]);
+        let identities: Vec<_> = binary_output_samples(&output_path)
+            .into_iter()
+            .map(|(pid, thread_id, _)| (pid, thread_id))
+            .collect();
+        assert_eq!(identities, vec![(101, 101), (101, 101), (202, 202)]);
+    }
+
+    #[test]
+    fn merged_binary_downsample_scales_header_interval() {
+        let (_temp_dir, bundle_dir) = create_merge_bundle();
+        write_bundle_process(
+            &bundle_dir,
+            101,
+            "parent",
+            &[
+                (1_001_000, ThreadStatus::HAS_GIL, "parent"),
+                (1_002_000, ThreadStatus::HAS_GIL, "parent"),
+                (1_003_000, ThreadStatus::HAS_GIL, "parent"),
+            ],
+        );
+        let bundle = finalize_bundle(&bundle_dir);
+
+        let output_path = bundle_dir
+            .parent()
+            .expect("bundle parent")
+            .join("downsampled.bin");
+        assert!(run_merge_from_bundle(
+            &bundle,
+            OutputFormat::Binary,
+            &output_path.to_string_lossy(),
+            false,
+            &MergeReplayOptions {
+                downsample_stride: NonZeroUsize::new(2),
+                ..MergeReplayOptions::default()
+            },
+        ));
+
+        let reader = ProfileReader::open(output_path).expect("open downsampled binary");
+        assert_eq!(
+            reader.sample_interval().map(|interval| interval.get()),
+            Some(2_000)
+        );
+    }
+
+    #[test]
+    fn merged_binary_preserves_per_thread_timestamps_when_sources_interleave() {
+        let (_temp_dir, bundle_dir) = create_merge_bundle();
+        write_bundle_spool(
+            &bundle_dir,
+            101,
+            "parent",
+            &[
+                (101, 101, 1_001_000, ThreadStatus::HAS_GIL, "parent-a"),
+                (101, 111, 1_001_250, ThreadStatus::ON_CPU, "parent-b"),
+                (101, 101, 1_002_000, ThreadStatus::HAS_GIL, "parent-a"),
+                (101, 111, 1_002_250, ThreadStatus::ON_CPU, "parent-b"),
+            ],
+        );
+        write_bundle_process(
+            &bundle_dir,
+            202,
+            "child",
+            &[
+                (1_001_500, ThreadStatus::ON_CPU, "child"),
+                (1_002_500, ThreadStatus::ON_CPU, "child"),
+            ],
+        );
+        let bundle = finalize_bundle(&bundle_dir);
+
+        let output_path = bundle_dir.parent().expect("bundle parent").join("iv.bin");
+        assert!(run_merge_from_bundle(
+            &bundle,
+            OutputFormat::Binary,
+            &output_path.to_string_lossy(),
+            false,
+            &MergeReplayOptions::default(),
+        ));
+
+        let mut by_thread: std::collections::BTreeMap<(u32, u64), Vec<u64>> =
+            std::collections::BTreeMap::new();
+        for (pid, thread, ts) in binary_output_samples(&output_path) {
+            by_thread.entry((pid, thread)).or_default().push(ts);
+        }
+        assert_eq!(
+            by_thread,
+            std::collections::BTreeMap::from([
+                ((101, 101), vec![1_001_000, 1_002_000]),
+                ((101, 111), vec![1_001_250, 1_002_250]),
+                ((202, 202), vec![1_001_500, 1_002_500]),
+            ])
+        );
     }
 
     #[test]
