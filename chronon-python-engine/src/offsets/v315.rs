@@ -30,11 +30,11 @@ wire_offsets! {
     /// Python 3.15 thread-state offset group in wire order.
     pub struct ThreadStateOffsets315 -> ThreadStateOffsets {
         present {
-            size, prev, next, interp, current_frame, base_frame, last_profiled_frame, thread_id,
-            native_thread_id, datastack_chunk, status, holds_gil, gil_requested, current_exception,
-            exc_state,
+            size, prev, next, interp, current_frame, base_frame, last_profiled_frame,
+            last_profiled_frame_seq, thread_id, native_thread_id, datastack_chunk, status,
+            holds_gil, gil_requested, current_exception, exc_state,
         }
-        missing { last_profiled_frame_seq, gc_frame }
+        missing { gc_frame }
     }
 }
 

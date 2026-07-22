@@ -569,6 +569,7 @@ mod tests {
     fn canonical_offsets_normalize_wire_zero_sentinels() {
         assert_eq!(std::mem::size_of::<v313::PyDebugOffsets313>(), 584);
         assert_eq!(std::mem::size_of::<v314::PyDebugOffsets314>(), 760);
+        assert_eq!(std::mem::size_of::<v315::PyDebugOffsets315>(), 888);
 
         let mut raw313 = wire_offsets_313();
         raw313.interpreter_state.threads_head = 0x100;
@@ -591,6 +592,7 @@ mod tests {
             .gil_runtime_state_enabled
             .is_none());
         assert!(offsets315.thread_state.base_frame.is_none());
+        assert!(offsets315.thread_state.last_profiled_frame_seq.is_none());
         assert!(offsets315.interpreter_frame.stackpointer.is_none());
         assert!(offsets315.interpreter_frame.tlbc_index.is_none());
         assert!(offsets315.code_object.co_tlbc.is_none());
@@ -599,6 +601,7 @@ mod tests {
         assert!(offsets315.set_object.is_some());
 
         raw315.thread_state.base_frame = 8;
+        raw315.thread_state.last_profiled_frame_seq = 12;
         raw315.interpreter_frame.stackpointer = 16;
         raw315.interpreter_frame.tlbc_index = 24;
         raw315.code_object.co_tlbc = 32;
@@ -606,6 +609,10 @@ mod tests {
         assert_eq!(
             offsets315.thread_state.base_frame,
             Some(chronon_process::StructOffset::new(8))
+        );
+        assert_eq!(
+            offsets315.thread_state.last_profiled_frame_seq,
+            Some(chronon_process::StructOffset::new(12))
         );
         assert_eq!(
             offsets315.interpreter_frame.stackpointer,
@@ -644,6 +651,16 @@ mod tests {
 
     #[test]
     fn parse_debug_offsets_keeps_315_tail_groups_aligned() {
+        assert_eq!(
+            std::mem::offset_of!(v315::ThreadStateOffsets315, last_profiled_frame_seq),
+            std::mem::offset_of!(v315::ThreadStateOffsets315, last_profiled_frame)
+                + std::mem::size_of::<u64>()
+        );
+        assert_eq!(
+            std::mem::offset_of!(v315::ThreadStateOffsets315, thread_id),
+            std::mem::offset_of!(v315::ThreadStateOffsets315, last_profiled_frame_seq)
+                + std::mem::size_of::<u64>()
+        );
         assert_eq!(
             std::mem::offset_of!(v315::PyDebugOffsets315, tuple_object),
             std::mem::offset_of!(v315::PyDebugOffsets315, heap_type_object)
