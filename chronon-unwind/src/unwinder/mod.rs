@@ -16,8 +16,7 @@ pub use remote::{
 
 #[cfg(target_os = "linux")]
 pub use remote::{
-    CoreFileUnwinder, HybridCoreFileUnwinder, HybridUnwinder, InitializedCoreFileUnwinder,
-    InitializedHybridCoreFileUnwinder, InitializedHybridUnwinder,
+    CoreFileUnwinder, HybridUnwinder, InitializedHybridCoreFileUnwinder, InitializedHybridUnwinder,
 };
 
 #[cfg(target_os = "macos")]

@@ -220,10 +220,7 @@ fn test_monitor_discovers_new_child() -> Result<(), Box<dyn std::error::Error>> 
     // GIVEN
     let fixture = spawn_ready_sleep_fixture();
 
-    let mut monitor = ChildProcessMonitor::new(
-        Pid::from_raw(std::process::id() as i32),
-        Duration::from_millis(50),
-    )?;
+    let mut monitor = ChildProcessMonitor::new(Pid::from_raw(std::process::id() as i32));
 
     // WHEN
     wait_until_monitor_sees(&mut monitor, &[fixture.pid()])?;
@@ -244,10 +241,7 @@ fn test_monitor_deduplicates() -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN
     let fixture = spawn_ready_sleep_fixture();
 
-    let mut monitor = ChildProcessMonitor::new(
-        Pid::from_raw(std::process::id() as i32),
-        Duration::from_millis(50),
-    )?;
+    let mut monitor = ChildProcessMonitor::new(Pid::from_raw(std::process::id() as i32));
 
     // WHEN
     wait_until_monitor_sees(&mut monitor, &[fixture.pid()])?;
@@ -269,10 +263,7 @@ fn test_monitor_accumulates_seen_pids() -> Result<(), Box<dyn std::error::Error>
     // GIVEN
     let fixture1 = spawn_ready_sleep_fixture();
 
-    let mut monitor = ChildProcessMonitor::new(
-        Pid::from_raw(std::process::id() as i32),
-        Duration::from_millis(50),
-    )?;
+    let mut monitor = ChildProcessMonitor::new(Pid::from_raw(std::process::id() as i32));
     wait_until_monitor_sees(&mut monitor, &[fixture1.pid()])?;
 
     let fixture2 = spawn_ready_sleep_fixture();
@@ -332,10 +323,7 @@ fn test_monitor_with_python_filter() -> Result<(), Box<dyn std::error::Error>> {
     let native_sleeper = NativeSleeper::spawn();
     let native_pid = native_sleeper.pid();
 
-    let mut monitor = ChildProcessMonitor::new(
-        Pid::from_raw(std::process::id() as i32),
-        Duration::from_millis(50),
-    )?;
+    let mut monitor = ChildProcessMonitor::new(Pid::from_raw(std::process::id() as i32));
     wait_until_monitor_sees(&mut monitor, &[py_fixture.pid(), native_pid])?;
 
     // WHEN

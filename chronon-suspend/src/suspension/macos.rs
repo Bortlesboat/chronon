@@ -20,8 +20,7 @@ use std::mem;
 use tracing::{debug, trace};
 
 use super::{
-    ControllerLivenessHint, DetachReport, EventKind, EventQueue, PollResult, StopReason,
-    ThreadResumed, ThreadStopped,
+    ControllerLivenessHint, DetachReport, PollResult, StopReason, ThreadResumed, ThreadStopped,
 };
 
 extern "C" {
@@ -46,7 +45,6 @@ pub struct ProcessController {
     pid: i32,
     task: mach_port_t,
     threads: BTreeMap<u32, ThreadInfo>,
-    event_queue: Option<EventQueue>,
 }
 
 // SAFETY: ProcessController is safe to send across threads because:
@@ -59,44 +57,7 @@ impl ProcessController {
             pid,
             task,
             threads: BTreeMap::new(),
-            event_queue: None,
         }
-    }
-
-    pub fn enable_event_recording(&mut self) -> EventQueue {
-        let queue = EventQueue::new();
-        self.event_queue = Some(queue.clone());
-        queue
-    }
-
-    fn record_event(&self, thread_id: Option<u32>, kind: EventKind) {
-        if let Some(ref queue) = self.event_queue {
-            queue.record(thread_id, kind);
-        }
-    }
-
-    #[must_use]
-    pub fn pid(&self) -> i32 {
-        self.pid
-    }
-
-    #[must_use]
-    pub fn task(&self) -> mach_port_t {
-        self.task
-    }
-
-    #[must_use]
-    pub fn thread_count(&self) -> usize {
-        self.threads.len()
-    }
-
-    /// Returns `true` when the controller currently tracks no threads.
-    ///
-    /// This reflects only controller-owned thread state and is not
-    /// authoritative proof that the OS process has exited.
-    #[must_use]
-    pub fn is_process_dead(&self) -> bool {
-        self.threads.is_empty()
     }
 
     #[must_use]
@@ -126,7 +87,6 @@ impl ProcessController {
                     state: ThreadState::Running,
                     generation: 0,
                 });
-                self.record_event(Some(thread_port), EventKind::ThreadSeized);
             } else {
                 // Already tracked, release the duplicate send right
                 unsafe { mach_port_deallocate(mach_task_self(), thread_port) };
@@ -168,7 +128,6 @@ impl ProcessController {
             let generation = info.generation;
             let token = ThreadStopped::new(tid, generation, reason);
             let _ = info;
-            self.record_event(Some(tid), EventKind::ThreadStopped { reason });
             return Ok(token);
         }
         Err(Error::ThreadNotFound {
@@ -202,7 +161,6 @@ impl ProcessController {
                 if let Some(info) = self.threads.get_mut(&tid) {
                     info.state = ThreadState::Running;
                 }
-                self.record_event(Some(tid), EventKind::ThreadResumed);
                 Ok(ThreadResumed::new(tid, generation))
             }
             Some(_) => Err(Error::StaleThreadStopToken {
@@ -214,10 +172,6 @@ impl ProcessController {
     pub fn drain_events(&mut self) -> Result<PollResult> {
         let new_threads = self.refresh_thread_list()?;
         Ok(PollResult { new_threads })
-    }
-
-    pub fn refresh_threads(&mut self) -> Result<PollResult> {
-        self.drain_events()
     }
 
     fn refresh_thread_list(&mut self) -> Result<usize> {
@@ -235,7 +189,6 @@ impl ProcessController {
         for tid in dead_threads {
             if let Some(info) = self.threads.remove(&tid) {
                 debug!(target: "chronon::mach::thread", tid, "thread exited, removing from tracking");
-                self.record_event(Some(tid), EventKind::ThreadDetached);
                 unsafe { mach_port_deallocate(mach_task_self(), info.port) };
             }
         }
@@ -244,7 +197,6 @@ impl ProcessController {
         for thread_port in current_threads {
             if !self.threads.contains_key(&thread_port) {
                 debug!(target: "chronon::mach::thread", thread_port, "new thread discovered");
-                self.record_event(Some(thread_port), EventKind::ThreadCreated);
                 self.threads.insert(
                     thread_port,
                     ThreadInfo {
@@ -267,7 +219,6 @@ impl ProcessController {
         let mut report = DetachReport::default();
         for (&tid, info) in &self.threads {
             trace!(target: "chronon::mach::thread", tid, "detaching thread");
-            self.record_event(Some(tid), EventKind::ThreadDetached);
             unsafe { mach_port_deallocate(mach_task_self(), info.port) };
             report.detached_threads += 1;
         }

@@ -26,12 +26,6 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 pub struct InternedString(Rc<str>);
 
 impl InternedString {
-    #[inline]
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
     /// Borrow as the underlying `Rc<str>`. Lets external caches keyed by
     /// `Rc::as_ptr` (such as [`StringHashCache`]) share this string's memo.
     #[inline]
@@ -441,11 +435,6 @@ where
         }
     }
 }
-
-/// 64-bit FNV-1a prime for stack fingerprinting.
-pub const FNV_PRIME: u64 = 0x0100_0000_01b3;
-/// 64-bit FNV-1a offset basis.
-pub const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
 #[inline]
 pub fn write_escaped_json(writer: &mut impl IoWrite, s: &str) -> io::Result<()> {

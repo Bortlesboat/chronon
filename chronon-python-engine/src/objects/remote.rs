@@ -10,11 +10,10 @@ use crate::buffer::{
     RemoteStructReadSize,
 };
 use crate::constants::{
-    SIZEOF_BYTES_OBJ, SIZEOF_CODE_OBJ, SIZEOF_GC_RUNTIME_STATE, SIZEOF_INTERP_FRAME,
-    SIZEOF_THREAD_STATE,
+    SIZEOF_BYTES_OBJ, SIZEOF_CODE_OBJ, SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE,
 };
 use crate::offsets::{
-    BytesObjectOffsets, CodeObjectOffsets, GCOffsets, InterpreterFrameOffsets, PyDebugOffsets,
+    BytesObjectOffsets, CodeObjectOffsets, InterpreterFrameOffsets, PyDebugOffsets,
     ThreadStateOffsets, PY_TAG_BITS,
 };
 use crate::types::address::{
@@ -34,7 +33,6 @@ use chronon_process::{
 /// # Variants:
 /// - Basic: `impl_remote_read!(StructName, SIZEOF_CONST, offsets_field, "description")`
 /// - With address: `impl_remote_read!(StructName, SIZEOF_CONST, offsets_field, "description", addr_type)`
-/// - With min size: `impl_remote_read!(StructName, SIZEOF_CONST, offsets_field, "description", @min_size)`
 macro_rules! impl_remote_read {
     // Basic variant: buffer + offsets only, no address conversion
     ($struct_name:ident, $size_const:expr, $offsets_field:ident, $desc:literal) => {
@@ -85,47 +83,6 @@ macro_rules! impl_remote_read {
                 let mut buffer = [0u8; $size_const];
                 handle
                     .read(address.as_remote(), &mut buffer)
-                    .with_context(|| {
-                        format!(
-                            concat!("failed to read ", $desc, " at 0x{:x}"),
-                            address.as_usize()
-                        )
-                    })?;
-                Ok(Self {
-                    buffer,
-                    offsets: debug_offsets.$offsets_field,
-                })
-            }
-
-            #[inline]
-            pub const fn buffer_size() -> usize {
-                $size_const
-            }
-        }
-    };
-
-    // Variant with min size (reads up to offsets.size bytes)
-    ($struct_name:ident, $size_const:expr, $offsets_field:ident, $desc:literal, @min_size) => {
-        impl $struct_name {
-            /// Read from remote process memory.
-            ///
-            /// # Errors
-            /// Returns an error if reading from remote memory fails.
-            #[inline]
-            pub fn read<P: ProcessMemory>(
-                handle: &P,
-                address: RemoteAddress,
-                debug_offsets: &PyDebugOffsets,
-            ) -> Result<Self> {
-                // CPython struct size fits in usize on 64-bit platforms
-                let read_size = debug_offsets
-                    .$offsets_field
-                    .size
-                    .as_usize()
-                    .min($size_const);
-                let mut buffer = [0u8; $size_const];
-                handle
-                    .read(address, &mut buffer[..read_size])
                     .with_context(|| {
                         format!(
                             concat!("failed to read ", $desc, " at 0x{:x}"),
@@ -540,16 +497,6 @@ impl RemoteInterpreterFrame {
         )?)))
     }
 
-    /// Return the stack pointer, or NULL when its offset is unavailable.
-    #[inline]
-    pub fn stackpointer(&self) -> Result<RemoteAddress> {
-        self.offsets
-            .stackpointer
-            .map_or(Ok(RemoteAddress::NULL), |offset| {
-                get_member_usize(&self.buffer, offset.as_usize()).map(RemoteAddress::new)
-            })
-    }
-
     /// Only valid for free-threaded (GIL-disabled) Python builds.
     /// Returns 0 for non-free-threaded builds or if `tlbc_index` offset is not set.
     #[inline]
@@ -557,12 +504,6 @@ impl RemoteInterpreterFrame {
         self.offsets.tlbc_index.map_or(Ok(0), |offset| {
             get_member_i32(&self.buffer, offset.as_usize())
         })
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8] {
-        &self.buffer
     }
 }
 
@@ -837,38 +778,6 @@ impl RemoteThreadState {
                 )
             })
     }
-
-    #[inline]
-    #[must_use]
-    pub const fn buffer_size() -> usize {
-        SIZEOF_THREAD_STATE
-    }
-}
-
-/// Typed wrapper for reading GC runtime state from remote memory.
-pub struct RemoteGcRuntimeState {
-    buffer: [u8; SIZEOF_GC_RUNTIME_STATE],
-    offsets: GCOffsets,
-}
-
-impl_remote_read!(RemoteGcRuntimeState, SIZEOF_GC_RUNTIME_STATE, gc, "GC state", @min_size);
-
-impl RemoteGcRuntimeState {
-    // CPython offset values fit in usize on 64-bit platforms
-    #[inline]
-    pub fn collecting(&self) -> Result<i32> {
-        get_member_i32(&self.buffer, self.offsets.collecting.as_usize())
-    }
-
-    /// Get the active garbage-collection frame when its offset is available.
-    #[inline]
-    pub fn frame(&self) -> Result<RemoteAddress> {
-        self.offsets
-            .frame
-            .map(|offset| get_member_usize(&self.buffer, offset.as_usize()).map(RemoteAddress::new))
-            .transpose()
-            .map(|address| address.unwrap_or(RemoteAddress::NULL))
-    }
 }
 
 /// Failure while reading a thread-local bytecode array from `PyCodeObject`.
@@ -1030,12 +939,6 @@ impl RemoteCodeObject {
                 RemoteAddress::new(usize::from_ne_bytes(bytes))
             })
             .collect())
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn buffer_size() -> usize {
-        SIZEOF_CODE_OBJ
     }
 }
 

@@ -374,11 +374,6 @@ impl ProcessController {
     }
 
     #[must_use]
-    pub fn pid(&self) -> i32 {
-        self.pid
-    }
-
-    #[must_use]
     pub fn thread_count(&self) -> usize {
         self.threads.len()
     }
@@ -425,7 +420,6 @@ impl ProcessController {
         );
         Ok(())
     }
-
     pub fn refresh_threads(&mut self) -> Result<PollResult> {
         self.drain_events_internal()?;
         self.discover_new_threads()

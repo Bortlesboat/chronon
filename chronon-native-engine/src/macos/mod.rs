@@ -10,8 +10,8 @@ use memmap2::Mmap;
 use std::fs::File;
 use std::path::Path;
 
+pub use mach::get_thread_id;
 pub(crate) use mach::MachCapture;
-pub use mach::{get_thread_id, MachThreadInfo};
 pub use modules::{native_macho_slice, DyldModuleManager, MachoSectionInfo, ModuleInfo};
 pub use remote_memory::{ForeignMemory, SectionBytes, VmSubData};
 

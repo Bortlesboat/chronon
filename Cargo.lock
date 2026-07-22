@@ -347,7 +347,6 @@ version = "0.8.0"
 dependencies = [
  "bytemuck",
  "chronon-process",
- "chronon-python-engine",
  "chronon-suspend",
  "flate2",
  "framehop",
@@ -363,7 +362,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "uuid",
  "wholesym",
 ]
 
@@ -432,7 +430,6 @@ name = "chronon-unwind"
 version = "0.8.0"
 dependencies = [
  "bitflags",
- "bytemuck",
  "chronon-native-engine",
  "chronon-process",
  "chronon-python-engine",
@@ -440,7 +437,6 @@ dependencies = [
  "core-foundation",
  "libc",
  "mach2",
- "memchr",
  "rustc-hash",
  "thiserror",
  "tracing",

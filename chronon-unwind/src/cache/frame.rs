@@ -556,15 +556,6 @@ impl FrameCache {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.slot_index.clear();
-        for entry in &mut self.entries {
-            *entry = None;
-        }
-        self.sample_tracking = SampleTracking::Skip;
-        self.seen_thread_ids.clear();
-    }
-
     pub fn is_empty(&self) -> bool {
         self.entries.iter().all(std::option::Option::is_none)
     }
@@ -1226,33 +1217,5 @@ mod tests {
         let expected_frames = vec![make_frame("b"), make_frame("c")];
         assert_eq!(frame_info, expected_frames);
         assert_eq!(frame_addrs, vec![addr(0x2000), addr(0x3000)]);
-    }
-
-    #[test]
-    fn test_clear_empties_cache() {
-        let mut cache = FrameCache::default();
-
-        cache.store_for_test(
-            tid(1),
-            ThreadStateAddr::NULL,
-            vec![make_frame("a")],
-            vec![addr(0x1000)],
-        );
-        cache.store_for_test(
-            tid(2),
-            ThreadStateAddr::NULL,
-            vec![make_frame("b")],
-            vec![addr(0x2000)],
-        );
-        assert_eq!(cache.len(), 2);
-
-        cache.clear();
-
-        assert!(cache.is_empty());
-        assert_eq!(cache.len(), 0);
-
-        // Previously cached threads should miss
-        let result = cache.lookup_full(tid(1), addr(0x1000), addr(0x1000));
-        assert!(result.is_none());
     }
 }

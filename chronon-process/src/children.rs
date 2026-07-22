@@ -1,7 +1,6 @@
 //! Child process discovery and subprocess tracking.
 
 use std::path::Path;
-use std::time::Duration;
 
 use nix::unistd::Pid;
 
@@ -303,27 +302,15 @@ pub fn subprocess_output_path(base_output: &str, pid: Pid) -> String {
 pub struct ChildProcessMonitor {
     root_pid: Pid,
     seen_pids: Vec<Pid>,
-    poll_interval: Duration,
 }
 
 impl ChildProcessMonitor {
-    pub fn new(root_pid: Pid, poll_interval: Duration) -> std::io::Result<Self> {
-        if poll_interval.is_zero() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "poll interval must be greater than zero",
-            ));
-        }
-        Ok(Self {
+    #[must_use]
+    pub fn new(root_pid: Pid) -> Self {
+        Self {
             root_pid,
             seen_pids: Vec::new(),
-            poll_interval,
-        })
-    }
-
-    #[inline]
-    pub fn poll_interval(&self) -> Duration {
-        self.poll_interval
+        }
     }
 
     #[inline]
@@ -401,8 +388,7 @@ mod tests {
     #[test]
     fn monitor_poll_reports_nonexistent_pid() -> crate::Result<()> {
         // GIVEN
-        let mut monitor =
-            ChildProcessMonitor::new(Pid::from_raw(999_999_999), Duration::from_millis(100))?;
+        let mut monitor = ChildProcessMonitor::new(Pid::from_raw(999_999_999));
 
         // WHEN
         assert!(monitor.poll().is_err());
@@ -415,8 +401,7 @@ mod tests {
     #[test]
     fn monitor_poll_stops_when_at_capacity() -> crate::Result<()> {
         // GIVEN
-        let mut monitor =
-            ChildProcessMonitor::new(Pid::from_raw(999_999_999), Duration::from_millis(100))?;
+        let mut monitor = ChildProcessMonitor::new(Pid::from_raw(999_999_999));
         let self_pid = Pid::from_raw(std::process::id() as i32);
         for _ in 0..MAX_CHILD_PROFILERS {
             monitor.seen_pids.push(self_pid);
@@ -431,12 +416,7 @@ mod tests {
     #[test]
     fn monitor_poll_deduplicates_across_calls() -> crate::Result<()> {
         // GIVEN
-        let mut monitor = ChildProcessMonitor::new(
-            Pid::from_raw(std::process::id() as i32),
-            Duration::from_millis(100),
-        )?;
-
-        assert!(ChildProcessMonitor::new(Pid::from_raw(1), Duration::ZERO).is_err());
+        let mut monitor = ChildProcessMonitor::new(Pid::from_raw(std::process::id() as i32));
 
         // WHEN
         let first = monitor.poll()?;

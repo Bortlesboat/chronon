@@ -143,9 +143,8 @@ pub use buffer::{
 pub use objects::preview;
 pub use objects::{
     clear_last_profiled_frames, read_interpreters_head, InterpreterStateWalk, LinkedListWalkError,
-    RemoteBytesObject, RemoteCodeObject, RemoteGcRuntimeState, RemoteInterpreterFrame,
-    RemoteInterpreterState, RemoteInterpreterStateReadSpec, RemoteThreadState, ThreadStateWalk,
-    TlbcArrayError,
+    RemoteBytesObject, RemoteCodeObject, RemoteInterpreterFrame, RemoteInterpreterState,
+    RemoteInterpreterStateReadSpec, RemoteThreadState, ThreadStateWalk, TlbcArrayError,
 };
 pub use objects::{
     parse_linetable, read_ptr, read_py_bytes_preview, read_py_bytes_raw, read_py_long,

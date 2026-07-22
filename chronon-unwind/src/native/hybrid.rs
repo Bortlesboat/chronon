@@ -68,15 +68,6 @@ impl HybridFrame {
         }
     }
 
-    /// Get the line number for this frame (if available).
-    #[must_use]
-    pub fn line(&self) -> Option<u32> {
-        match self {
-            HybridFrame::Python(f) => u32::try_from(f.location.lineno).ok(),
-            HybridFrame::Native(f) => f.symbol.as_ref().and_then(|s| s.line),
-        }
-    }
-
     /// Check if this is a Python frame.
     #[must_use]
     pub fn is_python(&self) -> bool {
@@ -108,18 +99,6 @@ impl HybridStack {
     #[must_use]
     pub fn with_frames(frames: Vec<HybridFrame>) -> Self {
         Self { frames }
-    }
-
-    /// Get the number of frames.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.frames.len()
-    }
-
-    /// Check if the stack is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
     }
 
     /// Iterate over frames (top to bottom).
@@ -543,7 +522,7 @@ mod tests {
 
         // Expected: some_c_func, my_python_func, <module>, main
         // (_PyEval_EvalFrameDefault is replaced with Python frames)
-        assert_eq!(hybrid.len(), 4);
+        assert_eq!(hybrid.frames.len(), 4);
         assert!(hybrid.frames[0].is_native()); // some_c_func
         assert!(hybrid.frames[1].is_python()); // my_python_func
         assert!(hybrid.frames[2].is_python()); // <module>
@@ -557,7 +536,7 @@ mod tests {
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
-        assert_eq!(hybrid.len(), 1);
+        assert_eq!(hybrid.frames.len(), 1);
         assert!(hybrid.frames[0].is_python());
     }
 
@@ -572,7 +551,7 @@ mod tests {
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
-        assert_eq!(hybrid.len(), 2);
+        assert_eq!(hybrid.frames.len(), 2);
         assert!(hybrid.frames[0].is_native());
         assert!(hybrid.frames[1].is_native());
     }
@@ -650,7 +629,7 @@ mod tests {
         // All 4 Python frames should be inserted at the single eval frame
         assert_eq!(hybrid.python_frame_count(), 4);
         assert_eq!(hybrid.native_frame_count(), 1); // main
-        assert_eq!(hybrid.len(), 5);
+        assert_eq!(hybrid.frames.len(), 5);
 
         // Verify order
         assert!(hybrid.frames[0].is_python()); // func1
@@ -735,7 +714,7 @@ mod tests {
         // Fast path: no Python frames, all native frames kept
         // Note: This is the fast path - it keeps ALL native frames including eval frames
         assert_eq!(hybrid.native_frame_count(), 4);
-        assert_eq!(hybrid.len(), 4);
+        assert_eq!(hybrid.frames.len(), 4);
     }
 
     #[test]
@@ -762,7 +741,7 @@ mod tests {
 
         // Expected order:
         // py_func1, py_func2, py_func3, c_callback, py_callback, py_inner, main
-        assert_eq!(hybrid.len(), 7);
+        assert_eq!(hybrid.frames.len(), 7);
         assert_eq!(hybrid.python_frame_count(), 5);
         assert_eq!(hybrid.native_frame_count(), 2);
 
@@ -956,7 +935,7 @@ mod tests {
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
         // func1 goes with first eval, func2 with second eval
-        assert_eq!(hybrid.len(), 3);
+        assert_eq!(hybrid.frames.len(), 3);
         assert_eq!(hybrid.frames[0].func_name(), "func1");
         assert_eq!(hybrid.frames[1].func_name(), "func2");
         assert_eq!(hybrid.frames[2].func_name(), "main");

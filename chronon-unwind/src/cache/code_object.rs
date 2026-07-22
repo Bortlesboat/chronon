@@ -113,10 +113,6 @@ impl CodeObjectCache {
         &self.stats
     }
 
-    pub fn stats_mut(&mut self) -> &mut CodeObjectCacheStats {
-        &mut self.stats
-    }
-
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
@@ -150,11 +146,6 @@ impl CodeObjectCache {
 
     pub fn insert(&mut self, address: CodeObjectAddr, metadata: CachedCodeMetadata) {
         self.entries.insert(address, metadata);
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.location_cache.clear();
     }
 
     #[must_use]

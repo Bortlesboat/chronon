@@ -137,14 +137,6 @@ impl TLBCCache {
         self.entries.insert(code_addr, entry);
     }
 
-    pub fn remove(&mut self, code_addr: CodeObjectAddr) -> Option<TLBCCacheEntry> {
-        self.entries.remove(&code_addr)
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()

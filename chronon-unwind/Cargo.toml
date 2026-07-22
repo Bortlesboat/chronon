@@ -24,9 +24,7 @@ chronon-suspend = { path = "../chronon-suspend" }
 libc = "0.2"
 tracing = "0.1"
 bitflags = "2.4"
-bytemuck = { version = "1.14", features = ["derive"] }
 rustc-hash = "2.1"
-memchr = "2.7"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"

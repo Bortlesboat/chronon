@@ -238,7 +238,7 @@ impl FrameList {
                 tail,
                 start_idx,
             } => fresh.len() + (tail.len() - start_idx),
-            FrameListInner::Hybrid(h) => h.len(),
+            FrameListInner::Hybrid(h) => h.frames.len(),
         }
     }
 
@@ -254,42 +254,6 @@ impl FrameList {
     #[must_use]
     pub fn is_hybrid(&self) -> bool {
         matches!(self.inner, FrameListInner::Hybrid(_))
-    }
-
-    /// Get a stable cache ID if this stack is fully cached.
-    ///
-    /// The ID is meaningful only while the underlying shared frame storage is alive.
-    #[inline]
-    #[must_use]
-    pub fn cache_id(&self) -> Option<usize> {
-        match &self.inner {
-            FrameListInner::Cached {
-                fresh,
-                tail,
-                start_idx,
-            } if fresh.is_empty() && *start_idx == 0 => Some(Rc::as_ptr(tail) as usize),
-            _ => None,
-        }
-    }
-
-    /// Get the first (top-of-stack) Python frame, if any.
-    ///
-    /// For hybrid stacks, returns the first Python frame (leading native frames are skipped).
-    #[inline]
-    #[must_use]
-    pub fn first(&self) -> Option<&FrameInfo> {
-        match &self.inner {
-            FrameListInner::Owned(v) => v.first(),
-            FrameListInner::Cached {
-                fresh,
-                tail,
-                start_idx,
-            } => fresh.first().or_else(|| tail.get(*start_idx)),
-            FrameListInner::Hybrid(h) => h.frames.iter().find_map(|f| match f {
-                HybridFrame::Python(pf) => Some(pf),
-                HybridFrame::Native(_) => None,
-            }),
-        }
     }
 
     /// Iterate over Python frames in stack order (top to bottom).

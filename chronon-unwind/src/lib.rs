@@ -282,8 +282,7 @@ pub use chronon_python_engine::{FrameInfo, LocationInfo, SYNTHETIC_FILENAME};
 pub use chronon_python_engine::{LocalRenderMode, NodeKind};
 pub use chronon_python_engine::{ProfilingMode, ThreadSelection};
 pub use chronon_python_engine::{
-    RemoteBytesObject, RemoteCodeObject, RemoteGcRuntimeState, RemoteInterpreterFrame,
-    RemoteThreadState,
+    RemoteBytesObject, RemoteCodeObject, RemoteInterpreterFrame, RemoteThreadState,
 };
 
 // Re-export process types
@@ -293,7 +292,7 @@ pub use chronon_process::{NativeThreadId, RemoteAddress, StructOffset};
 // Re-export types that remain in chronon-unwind
 pub use chronon_python_engine::constants::*;
 pub use python::stack::{ActivityRank, ThreadInfo, ThreadStatus};
-pub use stats::{ErrorStatsFormatter, SampleErrorKind, SampleErrorSnapshot, SampleErrorStats};
+pub use stats::{SampleErrorKind, SampleErrorSnapshot, SampleErrorStats};
 pub use types::frame::{
     FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter, FrameListIter,
     FrameRef,
@@ -306,8 +305,7 @@ pub use unwinder::{
 
 #[cfg(target_os = "linux")]
 pub use unwinder::{
-    CoreFileUnwinder, HybridCoreFileUnwinder, HybridUnwinder, InitializedCoreFileUnwinder,
-    InitializedHybridCoreFileUnwinder, InitializedHybridUnwinder,
+    CoreFileUnwinder, HybridUnwinder, InitializedHybridCoreFileUnwinder, InitializedHybridUnwinder,
 };
 
 #[cfg(target_os = "macos")]

@@ -718,7 +718,7 @@ impl IteratorCore {
                     }
                 }
 
-                // decode_sample_record_into saves/restores cursor on error, so the
+                // The decoder saves/restores the cursor on error, so the
                 // buffer position is never corrupted by a partial decode.
                 let result = {
                     let mut cursor =

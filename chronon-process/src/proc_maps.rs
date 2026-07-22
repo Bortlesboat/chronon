@@ -38,12 +38,6 @@ impl ProcMapPermissions {
     pub fn is_executable(self) -> bool {
         self.executable
     }
-
-    /// Return whether the mapping is private or shared.
-    #[must_use]
-    pub fn sharing(self) -> ProcMapSharing {
-        self.sharing
-    }
 }
 
 impl fmt::Display for ProcMapPermissions {
@@ -87,12 +81,6 @@ impl ProcMapEntry {
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         (!self.path.is_empty() && !self.is_special()).then(|| Path::new(&self.path))
-    }
-
-    /// Return the mapping path as written by the kernel, without a deleted suffix.
-    #[must_use]
-    pub fn path_text(&self) -> &str {
-        &self.path
     }
 
     /// Consume the entry and return its normalized file path, if any.

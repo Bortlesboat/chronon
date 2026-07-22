@@ -38,15 +38,6 @@ use mach2::{structs::arm_thread_state64_t, thread_status::ARM_THREAD_STATE64};
 /// Thread act port array type (matches mach2's typedef)
 type ThreadActPortArrayT = *mut thread_act_t;
 
-/// Information about a Mach thread.
-#[derive(Debug, Clone)]
-pub struct MachThreadInfo {
-    /// The Mach thread port
-    pub thread_act: thread_act_t,
-    /// Thread ID (from `thread_identifier_info`)
-    pub thread_id: u64,
-}
-
 /// Mach-based thread state capturer.
 ///
 /// Handles the Mach dance (suspend, `get_state`, resume) and

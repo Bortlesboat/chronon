@@ -139,23 +139,6 @@ impl PythonCaches {
         self.code_objects.check_generation(generation);
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.frame.clear();
-        self.predicted_tstates.clear();
-        self.code_objects.clear();
-        if let Some(cache) = self.tlbc.as_mut() {
-            cache.clear();
-        }
-    }
-
-    pub(crate) fn cleanup_reusable(&mut self) {
-        self.frame.clear();
-        self.code_objects.clear();
-        if let Some(cache) = self.tlbc.as_mut() {
-            cache.clear();
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn disable_tlbc(&mut self) {
         self.tlbc = None;
@@ -164,23 +147,7 @@ impl PythonCaches {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
-
-    use chronon_process::RemoteAddress;
-
     use super::*;
-    use crate::cache::CachedCodeMetadata;
-
-    fn metadata() -> CachedCodeMetadata {
-        CachedCodeMetadata {
-            func_name: Rc::from("function"),
-            file_name: Rc::from("module.py"),
-            basename_start: 0,
-            first_lineno: 1,
-            linetable: Rc::from([]),
-            addr_code_adaptive: RemoteAddress::NULL,
-        }
-    }
 
     #[test]
     fn configuration_disable_clears_predictions() {
@@ -192,35 +159,6 @@ mod tests {
         caches.configure_frame_cache(false);
 
         assert_eq!(caches.predicted_tstate(interp), None);
-    }
-
-    #[test]
-    fn clear_resets_every_cache_without_disabling_frame_cache() {
-        let mut caches = PythonCaches::new(PythonRuntime::Gil314Plus);
-        let interp = InterpreterStateAddr::new(0x1000);
-        let tstate = ThreadStateAddr::new(0x2000);
-        let code = chronon_python_engine::CodeObjectAddr::new(0x3000);
-
-        caches.enable_frame_cache();
-        caches.remember_tstate(interp, tstate);
-        caches.code_objects_mut().insert(code, metadata());
-        caches.clear();
-
-        assert!(caches.frame_cache_enabled());
-        assert_eq!(caches.predicted_tstate(interp), None);
-        assert!(caches.code_objects().is_empty());
-    }
-
-    #[test]
-    fn reusable_cleanup_preserves_interpreter_predictions() {
-        let mut caches = PythonCaches::new(PythonRuntime::Gil314Plus);
-        let interp = InterpreterStateAddr::new(0x1000);
-        let tstate = ThreadStateAddr::new(0x2000);
-
-        caches.remember_tstate(interp, tstate);
-        caches.cleanup_reusable();
-
-        assert_eq!(caches.predicted_tstate(interp), Some(tstate));
     }
 
     #[test]

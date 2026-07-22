@@ -177,15 +177,6 @@ impl NativeStack {
         self.frames.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &NativeFrame> {
-        self.frames.iter()
-    }
-
-    #[must_use]
-    pub fn frames(&self) -> &[NativeFrame] {
-        &self.frames
-    }
-
     #[must_use]
     pub fn is_truncated(&self) -> bool {
         self.truncated
@@ -230,11 +221,6 @@ pub struct NativeUnwinderStats {
 }
 
 impl NativeUnwinderStats {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn record_sample(&mut self) {
         self.samples_captured += 1;
     }

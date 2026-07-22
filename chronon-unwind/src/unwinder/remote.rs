@@ -517,11 +517,6 @@ impl RemoteUnwinder<Process, NoNativeCapture, Uninitialized, NativeDisabled> {
 pub type CoreFileUnwinder =
     RemoteUnwinder<Process, crate::native::CoreFileCapture<Process>, Uninitialized, NativeDisabled>;
 
-/// Core file unwinder with native unwinding enabled.
-#[cfg(target_os = "linux")]
-pub type HybridCoreFileUnwinder =
-    RemoteUnwinder<Process, crate::native::CoreFileCapture<Process>, Uninitialized, NativeEnabled>;
-
 #[cfg(target_os = "linux")]
 impl CoreFileUnwinder {
     /// Create an unwinder from a core file with native frame support.
@@ -653,51 +648,10 @@ pub type InitializedHybridUnwinder =
 pub type InitializedPythonUnwinder =
     RemoteUnwinder<Process, NoNativeCapture, Initialized, NativeDisabled>;
 
-/// Initialized core file unwinder (no native frames).
-#[cfg(target_os = "linux")]
-pub type InitializedCoreFileUnwinder =
-    RemoteUnwinder<Process, crate::native::CoreFileCapture<Process>, Initialized, NativeDisabled>;
-
 /// Initialized core file unwinder with native unwinding enabled.
 #[cfg(target_os = "linux")]
 pub type InitializedHybridCoreFileUnwinder =
     RemoteUnwinder<Process, crate::native::CoreFileCapture<Process>, Initialized, NativeEnabled>;
-
-impl<C: ThreadCapture + NativeCaptureConfigExt>
-    RemoteUnwinder<Process, C, Uninitialized, NativeEnabled>
-{
-    /// Attach with native frame support using a caller-supplied thread-capture
-    /// backend.
-    ///
-    /// Like [`HybridUnwinder::attach_with_config`], but takes an arbitrary
-    /// [`ThreadCapture`] so callers can override how thread state is captured
-    /// (e.g. crashflare substitutes signal-time registers and stack for the
-    /// crashing thread).
-    ///
-    /// # Errors
-    /// Returns an error if the process cannot be attached to or the Python runtime cannot be found.
-    pub fn attach_with_native_capture(
-        pid: libc::pid_t,
-        capture: C,
-        config: UnwinderConfig,
-    ) -> Result<Self> {
-        use crate::native::NativeUnwinder;
-
-        let builder = UnwinderBuilder::from_pid(pid)?;
-
-        #[cfg(target_os = "linux")]
-        let mut native_unwinder = NativeUnwinder::new(pid, config.native.into())?;
-
-        #[cfg(target_os = "macos")]
-        let mut native_unwinder =
-            NativeUnwinder::new(pid, builder.handle.task(), config.native.into())?;
-
-        native_unwinder.refresh_modules()?;
-        let mut unwinder = builder.build_with_native(capture, native_unwinder)?;
-        unwinder.apply_config(config)?;
-        Ok(unwinder)
-    }
-}
 
 impl HybridUnwinder {
     /// Attach to a process for unwinding with native frame support.
@@ -1064,26 +1018,8 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         self.core.caches.tlbc_generation()
     }
 
-    pub fn clear_all_caches(&mut self) {
-        self.core.caches.clear();
-    }
-
     pub fn check_tlbc_generation(&mut self, new_generation: u32) -> bool {
         self.core.caches.check_tlbc_generation(new_generation)
-    }
-
-    #[inline]
-    pub fn stats_inc(&mut self, f: impl FnOnce(&mut UnwinderStats)) {
-        if self.core.debug_config.collect_stats {
-            f(&mut self.core.stats);
-        }
-    }
-
-    #[inline]
-    pub fn stats_add(&mut self, f: impl FnOnce(&mut UnwinderStats, u64), val: u64) {
-        if self.core.debug_config.collect_stats {
-            f(&mut self.core.stats, val);
-        }
     }
 
     pub fn check_code_object_generation(&mut self, new_generation: u64) {
@@ -1124,10 +1060,6 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState>
     #[must_use]
     pub fn native_unwinder(&self) -> &crate::native::NativeUnwinder {
         &self.native_unwinder
-    }
-
-    pub fn native_unwinder_mut(&mut self) -> &mut crate::native::NativeUnwinder {
-        &mut self.native_unwinder
     }
 
     /// Get the names of all loaded native modules.

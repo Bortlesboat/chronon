@@ -25,12 +25,6 @@ impl X86_64Regs {
         Self { rip, rsp, rbp }
     }
 
-    /// Get instruction pointer
-    #[must_use]
-    pub fn ip(&self) -> u64 {
-        self.rip
-    }
-
     /// Get stack pointer
     #[must_use]
     pub fn sp(&self) -> u64 {
@@ -59,12 +53,6 @@ impl Aarch64Regs {
         Self { pc, sp, fp, lr }
     }
 
-    /// Get program counter
-    #[must_use]
-    pub fn ip(&self) -> u64 {
-        self.pc
-    }
-
     /// Get stack pointer
     #[must_use]
     pub fn sp(&self) -> u64 {
@@ -85,15 +73,6 @@ pub enum CapturedRegs {
 }
 
 impl CapturedRegs {
-    /// Get the instruction pointer / program counter
-    #[must_use]
-    pub fn ip(&self) -> u64 {
-        match self {
-            CapturedRegs::X86_64(r) => r.ip(),
-            CapturedRegs::Aarch64(r) => r.ip(),
-        }
-    }
-
     /// Get the stack pointer
     #[must_use]
     pub fn sp(&self) -> u64 {

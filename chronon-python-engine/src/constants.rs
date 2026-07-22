@@ -21,7 +21,6 @@ pub const SIZEOF_UNICODE_OBJ: usize = 80;
 pub const SIZEOF_LONG_OBJ: usize = 48;
 pub const SIZEOF_GC_RUNTIME_STATE: usize = 512;
 
-pub const MAX_TLBC_SIZE: usize = 2048;
 pub const MAX_PYLONG_DIGITS: usize = 10_000;
 pub const INTERP_STATE_BUFFER_SIZE: usize = 8192;
 pub const FRAME_CACHE_MAX_FRAMES: usize = 1024;

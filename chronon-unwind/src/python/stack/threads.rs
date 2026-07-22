@@ -69,12 +69,6 @@ impl ThreadStatus {
         }
     }
 
-    #[must_use]
-    pub fn as_i32(&self) -> i32 {
-        // Bitflags value is small and fits in i32
-        self.bits() as i32
-    }
-
     /// Coarse activity classification for sorting threads in `chronon dump`
     /// so the interesting thread surfaces first under `| head`. `IN_GC` is a
     /// global flag and `UNKNOWN` carries no signal, so both fall through to

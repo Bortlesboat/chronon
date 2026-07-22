@@ -157,22 +157,6 @@ impl<P: ProcessMemory> RDebugReader<P> {
         Ok(reader)
     }
 
-    /// Get the `r_brk` callback address from the linker rendezvous structure.
-    ///
-    /// # Errors
-    /// Returns an error if reading the `r_debug` structure fails.
-    pub fn r_brk_address(&self) -> Result<u64> {
-        let r_debug = self.read_r_debug()?;
-        #[cfg(target_pointer_width = "64")]
-        {
-            Ok(r_debug.r_brk)
-        }
-        #[cfg(target_pointer_width = "32")]
-        {
-            Ok(r_debug.r_brk as u64)
-        }
-    }
-
     /// Read current linker state.
     ///
     /// # Errors
@@ -222,11 +206,6 @@ impl<P: ProcessMemory> RDebugReader<P> {
         }
 
         self.read_struct(self.rendezvous_addr)
-    }
-
-    /// Get the rendezvous address (for debugging).
-    pub fn rendezvous_addr(&self) -> u64 {
-        self.rendezvous_addr
     }
 
     /// Read the `l_next` pointer from a `link_map` entry at `addr`.

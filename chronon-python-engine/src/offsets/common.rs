@@ -2,8 +2,6 @@
 
 pub const PY_DEBUG_COOKIE: &[u8; 8] = b"xdebugpy";
 
-pub const FRAME_SUSPENDED_YIELD_FROM: i8 = -1;
-pub const FRAME_CLEARED: i8 = 4;
 // CPython _PyInterpreterFrame.owner values (enum _frameowner in pycore_interpframe_structs.h).
 // Only THREAD and GENERATOR frames contain active user code suitable for unwinding.
 // FRAME_OBJECT frames are stale (kept alive by sys._getframe() or similar).
@@ -50,7 +48,6 @@ pub const PYLONG_SIGN_MASK: usize = 3;
 pub const PYLONG_SIGN_NEGATIVE: usize = 2;
 pub const PYLONG_NON_SIZE_BITS: u32 = 3;
 
-pub const PY_CODE_LOCATION_INFO_SHORT0: u8 = 0;
 pub const PY_CODE_LOCATION_INFO_ONE_LINE0: u8 = 10;
 pub const PY_CODE_LOCATION_INFO_ONE_LINE1: u8 = 11;
 pub const PY_CODE_LOCATION_INFO_ONE_LINE2: u8 = 12;
@@ -61,7 +58,6 @@ pub const PY_CODE_LOCATION_INFO_NONE: u8 = 15;
 pub const PY_DATA_STACK_CHUNK_SIZE: usize = 16 * 1024;
 pub const STACK_CHUNK_PREVIOUS_OFFSET: usize = 0;
 pub const STACK_CHUNK_SIZE_OFFSET: usize = std::mem::size_of::<usize>();
-pub const STACK_CHUNK_TOP_OFFSET: usize = std::mem::size_of::<usize>() * 2;
 pub const STACK_CHUNK_DATA_OFFSET: usize = std::mem::size_of::<usize>() * 3;
 
 wire_offset_group!(pub struct WireRuntimeStateOffsets { size, finalizing, interpreters_head });

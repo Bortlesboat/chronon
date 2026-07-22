@@ -38,13 +38,6 @@ pub enum NodeKind {
     Generic,
 }
 
-impl NodeKind {
-    #[must_use]
-    pub const fn is_container(self) -> bool {
-        matches!(self, Self::List | Self::Tuple | Self::Dict | Self::Set)
-    }
-}
-
 /// Summary produced by [`GraphAdapter::summarize`] for a single remote object.
 ///
 /// Captures just enough information for the planner to decide whether to

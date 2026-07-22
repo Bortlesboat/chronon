@@ -36,6 +36,6 @@ pub use chronon_native_engine::linux::{ModuleInfo as LinuxModuleInfo, ModuleMana
 #[cfg(target_os = "macos")]
 pub use chronon_native_engine::macos::mach;
 #[cfg(target_os = "macos")]
-pub use chronon_native_engine::macos::mach::{get_thread_id, MachThreadInfo};
+pub use chronon_native_engine::macos::mach::get_thread_id;
 #[cfg(target_os = "macos")]
 pub use chronon_native_engine::macos::{DyldModuleManager, ModuleInfo as MacOSModuleInfo};

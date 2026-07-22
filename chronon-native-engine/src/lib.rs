@@ -54,7 +54,7 @@
 //! // Step 5 — inspect the result.
 //! // NativeStack is ordered innermost (top of stack) to outermost (main).
 //! println!("{} frames (truncated={})", native_stack.len(), native_stack.is_truncated());
-//! for frame in native_stack.frames() {
+//! for frame in &native_stack.frames {
 //!     if let Some(sym) = &frame.symbol {
 //!         // sym.name:   function name (e.g. "PyEval_EvalFrameDefault")
 //!         // sym.module: shared library (e.g. "libpython3.13.so")

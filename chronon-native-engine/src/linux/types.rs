@@ -139,11 +139,6 @@ impl ModuleInfo {
             section_info: &mut self.section_info,
         }
     }
-
-    #[must_use]
-    pub fn mapping_span(&self) -> u64 {
-        self.avma_range.end.saturating_sub(self.avma_range.start)
-    }
 }
 
 /// ELF section addresses and data needed for DWARF unwinding.

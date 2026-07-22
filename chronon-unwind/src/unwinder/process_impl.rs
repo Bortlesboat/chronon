@@ -1245,11 +1245,6 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         &self.core.stats.error_stats
     }
 
-    /// Clean up all caches.
-    pub fn cleanup(&mut self) {
-        self.core.caches.cleanup_reusable();
-    }
-
     fn thread_list_error(&mut self, error: LinkedListWalkError) -> Error {
         let kind = match error {
             LinkedListWalkError::Cycle { .. } => SampleErrorKind::ThreadListCycle,

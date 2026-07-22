@@ -82,24 +82,6 @@ pub struct ThreadDecoderState {
     scratch: Vec<u32>,
 }
 
-/// Decode a sample record from bytes and report which record shape was seen.
-pub fn decode_sample_record_into<S: BuildHasher>(
-    cursor: &mut ReadCursor,
-    start_timestamp: u64,
-    thread_states: &mut HashMap<(NativeThreadId, ProfileProcessId), ThreadDecoderState, S>,
-    needs_swap: bool,
-    out: &mut Vec<DecodedSample>,
-) -> Result<DecodedRecordKind> {
-    decode_sample_record_into_with_key(
-        cursor,
-        start_timestamp,
-        thread_states,
-        needs_swap,
-        out,
-        |thread_id, process_id| (thread_id, process_id),
-    )
-}
-
 pub(crate) fn decode_sample_record_into_keyed<S: BuildHasher>(
     cursor: &mut ReadCursor,
     start_timestamp: u64,

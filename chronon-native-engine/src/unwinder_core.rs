@@ -167,11 +167,6 @@ impl NativeUnwinderCore {
         self.stats.record_module_refresh();
     }
 
-    #[must_use]
-    pub fn pid(&self) -> i32 {
-        self.pid
-    }
-
     pub fn set_config(&mut self, config: NativeConfig) -> crate::Result<()> {
         if config.symbolize {
             match self.symbolizer.as_mut() {

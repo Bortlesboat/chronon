@@ -653,8 +653,14 @@ pub fn spawn_tracker(
     config: SubprocessConfig,
 ) -> std::io::Result<JoinHandle<TrackerRun>> {
     let poll_interval = config.poll_interval;
+    if poll_interval.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "poll interval must be greater than zero",
+        ));
+    }
     let subprocess_startup_timeout = python_readiness_grace_window(config.startup_timeout);
-    let mut monitor = ChildProcessMonitor::new(Pid::from_raw(root_pid), poll_interval)?;
+    let mut monitor = ChildProcessMonitor::new(Pid::from_raw(root_pid));
 
     std::thread::Builder::new()
         .name(format!("subprocess-tracker-{root_pid}"))
@@ -963,6 +969,18 @@ mod tests {
             bundle_dir: None,
             control_dir: None,
         }
+    }
+
+    #[test]
+    fn spawn_tracker_rejects_zero_poll_interval() {
+        let mut config = subprocess_config(OutputFormat::Binary);
+        config.poll_interval = Duration::ZERO;
+        let (_shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+
+        let error = spawn_tracker(1, Arc::new(AtomicBool::new(true)), shutdown_rx, config)
+            .expect_err("zero poll interval should be rejected");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

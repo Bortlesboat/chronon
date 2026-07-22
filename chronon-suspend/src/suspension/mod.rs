@@ -2,7 +2,7 @@
 //!
 //! Per-thread suspension with RAII guards for minimal-perturbation stack capture.
 //! Both Linux (ptrace seize-once) and macOS (Mach APIs) export a `ProcessController`
-//! with the same public interface.
+//! with a similar core interface and platform-specific diagnostics.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -278,27 +278,6 @@ impl EventQueue {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    #[must_use]
-    pub fn events_for_thread(&self, tid: ThreadId) -> Vec<ControllerEvent> {
-        self.events()
-            .into_iter()
-            .filter(|e| e.thread_id == Some(tid))
-            .collect()
     }
 }
 

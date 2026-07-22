@@ -238,7 +238,6 @@ pub struct CoreFileProcess {
     segments: Vec<ProgramHeader>,
     pub shared_libs: Vec<SharedLibrary>,
     elf_cache: RefCell<HashMap<PathBuf, CachedElf>>,
-    pub python_binary_path: Option<PathBuf>,
     executable_path: Option<PathBuf>,
 }
 
@@ -252,7 +251,6 @@ impl Clone for CoreFileProcess {
             segments: self.segments.clone(),
             shared_libs: self.shared_libs.clone(),
             elf_cache: RefCell::new(HashMap::new()),
-            python_binary_path: self.python_binary_path.clone(),
             executable_path: self.executable_path.clone(),
         }
     }
@@ -263,16 +261,6 @@ impl CoreFileProcess {
     #[must_use]
     pub fn shared_libs(&self) -> &[SharedLibrary] {
         &self.shared_libs
-    }
-
-    /// Return the command line recorded in this core file, if present.
-    pub fn command_line(&self) -> Result<Option<String>> {
-        let prpsinfo = self.find_note_descriptor(NT_PRPSINFO)?;
-        Ok(command_line::from_core_image(
-            &self.segments,
-            &self.mmap,
-            prpsinfo.as_deref(),
-        ))
     }
 
     /// Return the command line recorded in a core file without fully opening it.
@@ -395,7 +383,6 @@ impl CoreFileProcess {
             segments,
             shared_libs: Vec::new(),
             elf_cache: RefCell::new(HashMap::new()),
-            python_binary_path: None,
             executable_path: None,
         };
 
@@ -427,8 +414,6 @@ impl CoreFileProcess {
                 process.find_shared_libraries_from_nt_file()?;
             }
         }
-
-        process.python_binary_path = process.find_python_library().map(|lib| lib.path.clone());
 
         Ok(process)
     }
@@ -1127,18 +1112,6 @@ impl CoreFileProcess {
         })
     }
 
-    pub fn python_binary_path(&self) -> Option<&Path> {
-        self.python_binary_path.as_deref()
-    }
-
-    /// Load and cache the ELF file at the given path.
-    ///
-    /// # Errors
-    /// Returns an error if the ELF file cannot be opened or parsed.
-    pub fn get_or_load_elf(&self, path: &Path) -> Result<()> {
-        self.with_cached_elf(path, |_| Ok(()))
-    }
-
     /// Find the Python runtime library or executable among the shared libs.
     ///
     /// Looks for `libpython<version>.so` first, then falls back to a
@@ -1383,7 +1356,6 @@ mod tests {
             segments: vec![segment],
             shared_libs: Vec::new(),
             elf_cache: RefCell::new(HashMap::new()),
-            python_binary_path: None,
             executable_path: None,
         }
     }
@@ -1500,7 +1472,6 @@ mod tests {
             segments: vec![segment],
             shared_libs: Vec::new(),
             elf_cache: RefCell::new(HashMap::new()),
-            python_binary_path: None,
             executable_path: Some(PathBuf::from("/tmp/rendezvous-entry")),
         };
 

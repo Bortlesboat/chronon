@@ -118,8 +118,9 @@
 //! });
 //! events.record(Some(tid), EventKind::ThreadResumed);
 //!
+//! let events = events.events();
 //! assert_eq!(events.len(), 3);
-//! assert_eq!(events.events_for_thread(tid).len(), 3);
+//! assert_eq!(events.iter().filter(|event| event.thread_id == Some(tid)).count(), 3);
 //! # Ok::<(), chronon_suspend::Error>(())
 //! ```
 //!
