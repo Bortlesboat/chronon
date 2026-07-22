@@ -59,11 +59,6 @@ macro_rules! impl_remote_read {
                     offsets: debug_offsets.$offsets_field,
                 })
             }
-
-            #[inline]
-            pub const fn buffer_size() -> usize {
-                $size_const
-            }
         }
     };
 

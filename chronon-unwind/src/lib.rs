@@ -23,7 +23,7 @@
 //! Reads from a core file, no live process needed.
 //!
 //! **Linux core file, Python + native frames** -- Use
-//! [`CoreFileUnwinder`], then call `.into_native()?` to enable hybrid mode
+//! `CoreFileUnwinder`, then call `.into_native()?` to enable hybrid mode
 //! before initializing.
 //!
 //! All variants follow the same protocol: create the unwinder (which

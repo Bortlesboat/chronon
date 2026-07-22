@@ -6,7 +6,7 @@ use std::path::Path;
 
 /// Whether a mapping is private or shared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcMapSharing {
+enum ProcMapSharing {
     Private,
     Shared,
 }

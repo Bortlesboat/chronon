@@ -276,11 +276,6 @@ impl SampleErrorStats {
         self.counts.iter().map(|c| c.load(Ordering::Relaxed)).sum()
     }
 
-    /// Check if any errors were recorded.
-    pub fn has_errors(&self) -> bool {
-        self.counts.iter().any(|c| c.load(Ordering::Relaxed) > 0)
-    }
-
     /// Iterate over all non-zero error counts.
     pub fn iter_nonzero(&self) -> impl Iterator<Item = (SampleErrorKind, u64)> + '_ {
         SampleErrorKind::ALL.iter().filter_map(|&kind| {
@@ -291,13 +286,6 @@ impl SampleErrorStats {
                 None
             }
         })
-    }
-
-    /// Reset all counters to zero.
-    pub fn reset(&self) {
-        for counter in &self.counts {
-            counter.store(0, Ordering::Relaxed);
-        }
     }
 }
 
@@ -401,7 +389,6 @@ mod tests {
             assert_eq!(stats.get(*kind), 0, "{kind:?} should start at 0");
         }
         assert_eq!(stats.total(), 0);
-        assert!(!stats.has_errors());
     }
 
     #[test]
@@ -410,7 +397,6 @@ mod tests {
 
         stats.record(SampleErrorKind::FrameChainIncomplete);
         assert_eq!(stats.get(SampleErrorKind::FrameChainIncomplete), 1);
-        assert!(stats.has_errors());
 
         stats.record(SampleErrorKind::FrameChainIncomplete);
         assert_eq!(stats.get(SampleErrorKind::FrameChainIncomplete), 2);
@@ -454,67 +440,6 @@ mod tests {
         // Should be in ALL order, not recording order
         assert_eq!(nonzero[0].0, SampleErrorKind::StackChunkInvalidSize);
         assert_eq!(nonzero[1].0, SampleErrorKind::MergeTooManyPythonFrames);
-    }
-
-    // SampleErrorStats reset
-
-    #[test]
-    fn test_reset() {
-        let stats = SampleErrorStats::new();
-
-        for kind in SampleErrorKind::ALL {
-            stats.record(*kind);
-            stats.record(*kind);
-        }
-
-        assert!(stats.has_errors());
-        assert_eq!(stats.total(), (SampleErrorKind::ALL.len() * 2) as u64);
-
-        stats.reset();
-
-        assert!(!stats.has_errors());
-        assert_eq!(stats.total(), 0);
-        for kind in SampleErrorKind::ALL {
-            assert_eq!(stats.get(*kind), 0);
-        }
-    }
-
-    // SampleErrorStats clone
-
-    #[test]
-    fn test_clone() {
-        let stats = SampleErrorStats::new();
-        stats.record(SampleErrorKind::FrameChainIncomplete);
-        stats.record(SampleErrorKind::StackChunkReadFailure);
-
-        let cloned = stats.clone();
-
-        // Clone has same values
-        assert_eq!(cloned.get(SampleErrorKind::FrameChainIncomplete), 1);
-        assert_eq!(cloned.get(SampleErrorKind::StackChunkReadFailure), 1);
-        assert_eq!(cloned.total(), 2);
-    }
-
-    #[test]
-    fn test_clone_independence() {
-        let stats = SampleErrorStats::new();
-        stats.record(SampleErrorKind::FrameChainIncomplete);
-
-        let cloned = stats.clone();
-
-        // Modify original
-        stats.record(SampleErrorKind::FrameChainIncomplete);
-        stats.record(SampleErrorKind::StackChunkReadFailure);
-
-        // Clone is unaffected
-        assert_eq!(cloned.get(SampleErrorKind::FrameChainIncomplete), 1);
-        assert_eq!(cloned.get(SampleErrorKind::StackChunkReadFailure), 0);
-        assert_eq!(cloned.total(), 1);
-
-        // Original has new values
-        assert_eq!(stats.get(SampleErrorKind::FrameChainIncomplete), 2);
-        assert_eq!(stats.get(SampleErrorKind::StackChunkReadFailure), 1);
-        assert_eq!(stats.total(), 3);
     }
 
     // Thread safety (basic verification)

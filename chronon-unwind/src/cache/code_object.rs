@@ -113,11 +113,6 @@ impl CodeObjectCache {
         &self.stats
     }
 
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
     /// Clears cache if generation changed to prevent using stale code object pointers.
     pub fn check_generation(&mut self, new_generation: u64) -> bool {
         if new_generation == self.generation {
@@ -146,21 +141,6 @@ impl CodeObjectCache {
 
     pub fn insert(&mut self, address: CodeObjectAddr, metadata: CachedCodeMetadata) {
         self.entries.insert(address, metadata);
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[must_use]
-    pub fn contains(&self, address: CodeObjectAddr) -> bool {
-        self.entries.contains_key(&address)
     }
 }
 
@@ -194,8 +174,8 @@ mod tests {
         let mut cache = CodeObjectCache::new();
         cache.insert(code_addr(0x1000), make_metadata("foo"));
 
-        assert_eq!(cache.len(), 1);
-        assert!(cache.contains(code_addr(0x1000)));
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.contains_key(&code_addr(0x1000)));
 
         let meta = cache.get(code_addr(0x1000)).unwrap();
         assert_eq!(meta, &make_metadata("foo"));
@@ -217,14 +197,14 @@ mod tests {
         cache.insert(code_addr(0x1000), make_metadata("foo"));
         cache.insert(code_addr(0x2000), make_metadata("bar"));
 
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.len(), 2);
 
         assert!(!cache.check_generation(0));
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.len(), 2);
 
         assert!(cache.check_generation(1));
-        assert!(cache.is_empty());
-        assert_eq!(cache.generation(), 1);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.generation, 1);
         assert_eq!(cache.stats().invalidations, 1);
     }
 }

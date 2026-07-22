@@ -319,12 +319,7 @@ impl ChildProcessMonitor {
     }
 
     #[inline]
-    pub fn seen_count(&self) -> usize {
-        self.seen_pids.len()
-    }
-
-    #[inline]
-    pub fn at_capacity(&self) -> bool {
+    fn at_capacity(&self) -> bool {
         self.seen_pids.len() >= MAX_CHILD_PROFILERS
     }
 
@@ -394,7 +389,7 @@ mod tests {
         assert!(monitor.poll().is_err());
 
         // THEN
-        assert_eq!(monitor.seen_count(), 0);
+        assert!(monitor.seen_pids().is_empty());
         Ok(())
     }
 
@@ -420,14 +415,14 @@ mod tests {
 
         // WHEN
         let first = monitor.poll()?;
-        let count_after_first = monitor.seen_count();
+        let count_after_first = monitor.seen_pids().len();
         let second = monitor.poll()?;
 
         // THEN
         for pid in &second {
             assert!(!first.contains(pid), "PID {pid} reported twice");
         }
-        assert!(monitor.seen_count() >= count_after_first);
+        assert!(monitor.seen_pids().len() >= count_after_first);
         Ok(())
     }
 

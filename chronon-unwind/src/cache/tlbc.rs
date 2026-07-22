@@ -136,21 +136,6 @@ impl TLBCCache {
     pub fn insert(&mut self, code_addr: CodeObjectAddr, entry: TLBCCacheEntry) {
         self.entries.insert(code_addr, entry);
     }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[must_use]
-    pub fn contains(&self, code_addr: CodeObjectAddr) -> bool {
-        self.entries.contains_key(&code_addr)
-    }
 }
 
 impl Default for TLBCCache {
@@ -186,16 +171,16 @@ mod tests {
             },
         );
 
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.entries.len(), 1);
 
         // Same generation - no invalidation
         assert!(!cache.check_generation(0));
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.entries.len(), 1);
 
         // New generation - invalidates
         assert!(cache.check_generation(1));
-        assert!(cache.is_empty());
-        assert_eq!(cache.generation(), 1);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.generation, 1);
         assert_eq!(cache.stats().invalidations, 1);
     }
 
@@ -223,7 +208,7 @@ mod tests {
         // Stale removal is NOT a miss - it's a separate category
         assert_eq!(cache.stats().misses, 0);
         // Stale entry should be actually removed from cache
-        assert!(!cache.contains(code_addr(0x1000)));
+        assert!(!cache.entries.contains_key(&code_addr(0x1000)));
 
         // Now a lookup for the same address is a true miss
         assert!(cache.get(code_addr(0x1000), 1).is_none());

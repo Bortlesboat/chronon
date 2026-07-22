@@ -56,7 +56,7 @@ pub struct DecodedSample {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecodedRecordKind {
+pub(crate) enum DecodedRecordKind {
     Single,
     Repeat,
 }
@@ -74,9 +74,9 @@ fn validate_stack_count(count: u32) -> Result<usize> {
 
 /// Per-thread state for delta decoding.
 #[derive(Debug, Default)]
-pub struct ThreadDecoderState {
-    pub prev_timestamp: u64,
-    pub current_stack: Vec<u32>,
+pub(crate) struct ThreadDecoderState {
+    pub(crate) prev_timestamp: u64,
+    pub(crate) current_stack: Vec<u32>,
     /// Scratch buffer reused across decode calls to avoid per-sample allocation.
     /// Decoders build the new stack here, then swap with `current_stack` on success.
     scratch: Vec<u32>,

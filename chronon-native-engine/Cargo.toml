@@ -15,7 +15,6 @@ workspace = true
 [dependencies]
 chronon-process = { path = "../chronon-process" }
 chronon-suspend = { path = "../chronon-suspend" }
-libc = "0.2"
 tracing = "0.1"
 goblin = "0.9"
 scroll = "0.12"
@@ -30,6 +29,7 @@ gimli = "0.32"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
+libc = "0.2"
 flate2 = "1"
 object = { version = "0.37", default-features = false, features = ["std", "read_core", "elf", "macho", "unaligned"] }
 

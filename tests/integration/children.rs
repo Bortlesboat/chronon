@@ -232,7 +232,7 @@ fn test_monitor_discovers_new_child() -> Result<(), Box<dyn std::error::Error>> 
         fixture.pid(),
         monitor.seen_pids()
     );
-    assert!(monitor.seen_count() >= 1);
+    assert!(!monitor.seen_pids().is_empty());
     Ok(())
 }
 
