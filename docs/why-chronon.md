@@ -188,7 +188,7 @@ To avoid redundant memory reads, Chronon caches all of these at multiple levels:
 
 | Cache | What it avoids per sample | When it's refreshed |
 |---|---|---|
-| Frame chunk | One `process_vm_readv` per Python frame | Hits are validated against CPython's per-thread `last_profiled_frame` pointer |
+| Frame chunk | One `process_vm_readv` per Python frame | Hits are validated against CPython's per-thread `last_profiled_frame` pointer and pop sequence |
 | Code object | Re-reading `PyCodeObject` plus its filename, qualname, and line table; re-parsing the line table to map a bytecode offset to a source line | When CPython's code-object generation counter ticks (module imports, `exec`) |
 | Thread-Local Bytecode | Re-reading the per-thread bytecode pointer array off each code object (free-threaded 3.14+) | When the interpreter's TLBC generation counter ticks (thread create/destroy) |
 | Native symbol | DWARF lookups and debuginfod fetches (occasionally over HTTP) for an instruction address | Only when the loaded module list changes |

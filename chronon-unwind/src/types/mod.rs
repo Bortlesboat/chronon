@@ -17,8 +17,8 @@ pub use chronon_python_engine::{
 pub use chronon_python_engine::{FrameInfo, LocationInfo, SYNTHETIC_FILENAME};
 pub use chronon_python_engine::{ProfilingMode, ThreadSelection};
 pub use frame::{
-    FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter, FrameListIter,
-    FrameRef, FrameWalkContext, StackChunkInfo, StackChunkList,
+    FrameCacheAnchor, FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter,
+    FrameListIter, FrameRef, FrameWalkContext, StackChunkInfo, StackChunkList,
 };
 
 /// Helper module for address-related utilities used by internal APIs.
@@ -99,7 +99,7 @@ mod tests {
             initial_frame: FrameAddr::new(0x1000),
             base_frame: FrameAddr::NULL,
             gc_frame: FrameAddr::NULL,
-            last_profiled_frame: FrameAddr::NULL,
+            frame_cache_anchor: None,
             thread_id: thread_id(),
             max_addrs: FRAME_CACHE_MAX_FRAMES,
         };
@@ -108,7 +108,7 @@ mod tests {
             initial_frame: FrameAddr::new(0x1000),
             base_frame: FrameAddr::NULL,
             gc_frame: FrameAddr::NULL,
-            last_profiled_frame: FrameAddr::NULL,
+            frame_cache_anchor: None,
             thread_id: thread_id(),
             max_addrs: FRAME_CACHE_MAX_FRAMES,
         };
@@ -121,7 +121,7 @@ mod tests {
             initial_frame: FrameAddr::new(0x1000),
             base_frame: FrameAddr::NULL,
             gc_frame: FrameAddr::NULL,
-            last_profiled_frame: FrameAddr::NULL,
+            frame_cache_anchor: None,
             thread_id: thread_id(),
             max_addrs: FRAME_CACHE_MAX_FRAMES,
         };

@@ -112,9 +112,10 @@ stack begins**. And that's not something the profiler can figure out
 alone. It requires the target to cooperate.
 
 This is one of the rare places where Chronon doesn't just *read* the
-target's memory - it **writes** to it. The mechanism is a single
-pointer in each thread's state called `last_profiled_frame`, and it
-works like a bookmark left between the pages of a book. The surrounding
+target's memory - it **writes** to it. The mechanism is a frame address and
+sequence counter in each thread's state, called `last_profiled_frame` and
+`last_profiled_frame_seq`. Together they work like a bookmark left between
+the pages of a book. The surrounding
 sampling flow is described in [Sampling Python](sampling-python.md).
 
 Here's the protocol. After Chronon finishes sampling a thread, it
@@ -149,21 +150,22 @@ The bookmark slides down automatically as frames pop. When the profiler
 comes back for the next sample, it finds the bookmark sitting on
 `bar()` - the deepest frame that was on the stack both then and now.
 
+Each pop that advances the bookmark also increments
+`last_profiled_frame_seq`. The sequence distinguishes the original frame from
+a later frame that happens to reuse the same address.
+
 When no profiler is attached, the pointer is NULL. CPython sees NULL,
 skips the check, and the mechanism costs nothing - zero overhead for
 unprofiled processes.
 
-On the next sample, Chronon reads back both `current_frame` (the
-thread's actual top frame right now) and `last_profiled_frame` (the
-bookmark it left behind, possibly updated by CPython). Comparing
-these two values tells the profiler exactly what happened to the
-stack, and the comparison produces one of three outcomes:
+On the next sample, Chronon reads back `current_frame` and the bookmark pair.
+Comparing both the address and sequence with the cached anchor tells the
+profiler what happened to the stack and produces one of three outcomes:
 
-**Full hit** - `current_frame == last_profiled_frame`. Either the
-stack is exactly the same as last time, or functions did return
-between samples but CPython tracked each pop and slid the bookmark
-down, and then new calls pushed it right back to where it was. Either
-way, the profiler knows the entire cached stack is still valid.
+**Full hit** - `current_frame == last_profiled_frame` and the sequence is
+unchanged. The stack has not popped past the cached top frame, so the entire
+cached stack is still valid. If functions return and new calls reuse the same
+address, the changed sequence prevents a false hit.
 
 ```
     Sample N (cached)            Sample N+1 (current)
@@ -176,15 +178,15 @@ way, the profiler knows the entire cached stack is still valid.
     qux()   @ 0x1000  ◄ bookmark qux()   @ 0x1000  ◄ current_frame
 ```
 
-The bookmark matches the current frame, so this is a full hit.
-Chronon only re-reads `qux()` to get its current line number - the
-thread may have advanced to a different line within the same function.
-**Cost: 1 read instead of 5.**
+The bookmark matches the current frame, so this is a full hit. Chronon
+revalidates the live bookmark pair and re-reads `qux()` to get its current line
+number. The thread may have advanced to a different line within the same
+function, but the remaining frames come from the cache.
 
-**Partial hit** - `last_profiled_frame` doesn't match the current top,
-but Chronon finds it deeper in the cached address list. This means new
-frames were pushed on top (the thread called deeper into new functions)
-but the bottom of the stack is unchanged.
+**Partial hit** - `last_profiled_frame` doesn't match the current top, but
+Chronon finds it deeper in the cached address list and the sequence advanced by
+the expected number of real frame pops. This means the cached callers below the
+bookmark are unchanged.
 
 ```
     Sample N (cached)            Sample N+1 (current)
@@ -211,8 +213,8 @@ containing the call to `new1()`. Its cached line number is stale. By
 contrast, `foo()` and `main()` were already paused at their respective
 call instructions (the call to `bar()` and the call to `foo()`) and
 haven't moved. Callers are frozen at their call sites and are always
-safe to reuse.
-**Cost: 2 reads instead of 5.**
+safe to reuse. Chronon revalidates the bookmark pair before accepting the
+cached tail.
 
 **Miss** - `last_profiled_frame` is not found anywhere in the current
 stack. The call path changed completely - perhaps the thread finished
@@ -411,15 +413,16 @@ optimizations interact:
 
 ```mermaid
 flowchart TD
-    start(["Sample thread T"]) --> read["Read current_frame\nand last_profiled_frame"]
+    start(["Sample thread T"]) --> read["Read current frame\nand frame-cache anchor"]
     read --> cache{"Frame cache\nlookup"}
 
-    cache -->|Full hit| reread["Re-read top frame\nfor line number (1 read)"]
+    cache -->|Full hit| reread["Revalidate bookmark pair\nand re-read top frame"]
     reread --> done
 
     cache -->|Partial hit| chunks_p["Copy stack chunks"]
     chunks_p --> walk_new["Walk new frames only"]
-    walk_new --> tail["Append cached tail"]
+    walk_new --> validate["Revalidate frame-cache anchor"]
+    validate --> tail["Append cached tail"]
     tail --> code
 
     cache -->|Miss| chunks_m["Copy stack chunks"]
@@ -434,13 +437,6 @@ flowchart TD
 
     store["Store in frame cache"] --> done(["Done"])
 ```
-
-| Scenario | Remote reads | Notes |
-|----------|-------------|-------|
-| Full cache hit (50-frame stack) | **1** | Re-read top frame for line number |
-| Partial hit (5 new + 45 cached) | **~8** | 2 chunk copies + 5 frame parses + 1 code object |
-| Full miss (50 frames, warm code cache) | **~4** | 2 chunk copies + 50 frames from local + 0 code objects |
-| Full miss (50 frames, cold code cache) | **~154** | 2 chunks + 50 frames + ~2 reads per new code object |
 
 Chronon tracks hit rates for all caches and reports them at the end of
 profiling. The frame cache reports hits, partial hits, misses, frames

@@ -899,13 +899,20 @@ impl<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     }
 
     pub fn is_frame_cache_enabled(&self) -> bool {
-        // Frame caching requires a wire layout that exports last_profiled_frame.
+        // The sequence is required to distinguish a live frame from a later
+        // frame that reuses the same interpreter-frame address.
         self.core.caches.frame_cache_enabled()
             && self
                 .core
                 .debug_offsets
                 .thread_state
                 .last_profiled_frame
+                .is_some()
+            && self
+                .core
+                .debug_offsets
+                .thread_state
+                .last_profiled_frame_seq
                 .is_some()
     }
 

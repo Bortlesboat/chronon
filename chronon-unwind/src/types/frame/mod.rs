@@ -3,7 +3,8 @@
 mod list;
 
 pub use chronon_python_engine::types::frame::{
-    FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList, SYNTHETIC_FILENAME,
+    FrameCacheAnchor, FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList,
+    SYNTHETIC_FILENAME,
 };
 pub use list::{
     FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter, FrameListIter,

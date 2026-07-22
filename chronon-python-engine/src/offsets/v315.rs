@@ -34,7 +34,7 @@ wire_offsets! {
             native_thread_id, datastack_chunk, status, holds_gil, gil_requested, current_exception,
             exc_state,
         }
-        missing { gc_frame }
+        missing { last_profiled_frame_seq, gc_frame }
     }
 }
 

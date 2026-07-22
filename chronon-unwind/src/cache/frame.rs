@@ -8,17 +8,18 @@
 //! identical stack trace for thousands of consecutive samples.
 //!
 //! We write a `last_profiled_frame` pointer into each thread's state in the target
-//! process, recording where we saw this thread last time. On the next sample, if
-//! `current_frame == last_profiled_frame`, we have a full cache hit and return the
-//! cached frame list with zero remote reads. If `last_profiled_frame` is found
-//! deeper in the stack, we have a partial hit - read only the new frames and
-//! concatenate with the cached tail. Otherwise, the stack has completely changed
-//! and we read everything.
+//! process, recording where we saw this thread last time. `CPython` pairs it with
+//! `last_profiled_frame_seq`, which advances whenever the bookmarked frame pops
+//! and `CPython` moves the bookmark. Cache entries store both values so a later
+//! frame that reuses the same address cannot be mistaken for the original frame.
+//! On the next sample, if the current frame and anchor pair match, we have a full
+//! cache hit. If the anchor is found deeper in the stack with the expected
+//! sequence advance, we reuse only its cached callers. Otherwise, the stack has
+//! changed and we read everything.
 //!
-//! Even on a full cache hit, we re-read the top frame from memory because the
-//! instruction pointer (and thus line number) changes even when the call stack
-//! doesn't. Frame data is stored in `Rc<Vec<FrameInfo>>` so cache hits can return
-//! references without copying.
+//! Before accepting a hit, we re-read the marker pair and the top frame. The
+//! marker rejects concurrent changes, while the top-frame read refreshes its
+//! instruction pointer. Parent frames are stored in `Rc<Vec<FrameInfo>>`.
 //!
 //! # How `last_profiled_frame` Works
 //!
@@ -27,11 +28,11 @@
 //! 1. **Profiler writes**: Each sample writes the current frame pointer into
 //!    `CPython`'s thread state (`tstate->last_profiled_frame`).
 //!
-//! 2. **`CPython` updates on frame pop**: When a frame is popped in `_PyEval_FrameClearAndPop`,
-//!    if it matches `last_profiled_frame`, `CPython` updates the pointer to the parent frame.
-//!    This keeps the cache valid when functions return between samples.
+//! 2. **`CPython` updates on frame pop**: When the bookmarked frame is popped,
+//!    `CPython` updates the pointer to its parent and increments the sequence.
+//!    Transient frames above the bookmark do not change either value.
 //!
-//! 3. **Profiler reads back**: The next sample reads `last_profiled_frame` to detect
+//! 3. **Profiler reads back**: The next sample reads the bookmark pair to detect
 //!    if the stack is unchanged or partially cached.
 //!
 //! ```text
@@ -82,10 +83,9 @@
 //!
 //!     current_frame == last_profiled_frame == 0x1000  →  FULL HIT
 //!     Return cached [qux, baz, bar, foo, main], re-read qux() for line number
-//!     Remote reads: 1 (instead of 5)
 //! ```
 //!
-//! # Case 2: Full Cache Hit (frames returned, `CPython` tracked)
+//! # Case 2: Returned Frames Tracked by `CPython`
 //!
 //! Functions returned between samples, but `CPython` updated `last_profiled_frame`.
 //!
@@ -106,8 +106,7 @@
 //!                              0x1000   │ then 0x3000 (when baz pops)
 //!
 //!     last_profiled_frame = 0x3000 (CPython tracked the returns)
-//!     current_frame = 0x3000  →  FULL HIT despite functions returning!
-//!     Remote reads: 1 (instead of 3)
+//!     current_frame = 0x3000  →  re-read bar(), reuse its cached callers
 //! ```
 //!
 //! # Case 3: Partial Cache Hit
@@ -134,7 +133,6 @@
 //!     last_profiled_frame (0x3000) found in cache  →  PARTIAL HIT
 //!     Read [new2, new1] from memory, append cached [foo, main]
 //!     Skip bar() - it was executing, line number may have changed
-//!     Remote reads: 2 (instead of 5)
 //! ```
 //!
 //! # Case 4: Cache Miss
@@ -154,7 +152,6 @@
 //!
 //!     last_profiled_frame (0x3000) NOT in current stack  →  MISS
 //!     foo() and bar() returned, took different code path
-//!     Remote reads: 3 (full stack)
 //! ```
 //!
 //! # Why We Skip the Matched Frame
@@ -206,7 +203,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::python::stack::frames::CompleteChain;
-use crate::types::{FrameInfo, NativeThreadId};
+use crate::types::{FrameCacheAnchor, FrameInfo, NativeThreadId};
 use chronon_python_engine::{FrameAddr, ThreadStateAddr};
 use rustc_hash::FxHashSet;
 
@@ -242,8 +239,18 @@ pub struct FrameCacheStats {
 struct Entry {
     thread_id: NativeThreadId,
     thread_state_addr: ThreadStateAddr,
+    anchor_sequence: usize,
     addrs: Vec<FrameAddr>,
     frames: Rc<Vec<FrameInfo>>,
+}
+
+fn partial_match_index(entry: &Entry, anchor: FrameCacheAnchor) -> Option<usize> {
+    let match_idx = entry.addrs.iter().position(|&addr| addr == anchor.frame)?;
+    let real_pops = entry.addrs[..match_idx]
+        .iter()
+        .filter(|addr| !addr.is_null())
+        .count();
+    (entry.anchor_sequence.wrapping_add(real_pops) == anchor.sequence).then_some(match_idx)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -399,52 +406,65 @@ impl FrameCache {
         self.entries.iter().position(std::option::Option::is_none)
     }
 
-    /// Returns a shared frame stack when the current stack is a full cache hit.
-    ///
-    /// Uses `last_profiled_frame` (written to `CPython`'s thread state during last sample)
-    /// to detect unchanged stacks without reading remote memory.
-    pub fn lookup_full(
-        &mut self,
+    pub(crate) fn full_candidate(
+        &self,
         thread_id: NativeThreadId,
+        thread_state_addr: ThreadStateAddr,
         frame_addr: FrameAddr,
-        last_profiled_frame: FrameAddr,
+        anchor: FrameCacheAnchor,
     ) -> Option<Rc<Vec<FrameInfo>>> {
-        if last_profiled_frame.is_null() {
+        if anchor.frame.is_null() {
             return None;
         }
 
         let entry = self.find(thread_id)?;
-        if frame_addr == last_profiled_frame && entry.addrs.first() == Some(&frame_addr) {
-            let frames = Rc::clone(&entry.frames);
-            self.stats.hits += 1;
-            self.stats.frames_from_cache += frames.len().saturating_sub(1) as u64;
-            return Some(frames);
-        }
-        None
+        (entry.thread_state_addr == thread_state_addr
+            && frame_addr == anchor.frame
+            && entry.addrs.first() == Some(&frame_addr)
+            && entry.anchor_sequence == anchor.sequence)
+            .then(|| Rc::clone(&entry.frames))
     }
 
-    /// Extends `frame_info` and `frame_addrs` with cached frames ABOVE `last_profiled_frame`.
-    ///
-    /// We skip the frame at `last_profiled_frame` itself because that frame was executing
-    /// when it was cached, so its line number may have changed. Only its callers (frames
-    /// above it in the stack) are frozen and can be trusted.
-    ///
-    /// Returns `Some(n)` with the number of frames extended on cache hit, or `None` on cache miss.
-    pub fn extend_above(
+    pub(crate) fn record_full_hit(&mut self, frame_count: usize) {
+        self.stats.hits += 1;
+        self.stats.frames_from_cache += frame_count.saturating_sub(1) as u64;
+    }
+
+    pub(crate) fn has_partial_candidate(
+        &self,
+        thread_id: NativeThreadId,
+        thread_state_addr: ThreadStateAddr,
+        anchor: FrameCacheAnchor,
+    ) -> bool {
+        if anchor.frame.is_null() {
+            return false;
+        }
+
+        self.find(thread_id).is_some_and(|entry| {
+            entry.thread_state_addr == thread_state_addr
+                && partial_match_index(entry, anchor).is_some()
+        })
+    }
+
+    pub(crate) fn extend_above(
         &mut self,
         thread_id: NativeThreadId,
-        last_profiled_frame: FrameAddr,
+        thread_state_addr: ThreadStateAddr,
+        anchor: FrameCacheAnchor,
         frame_info: &mut Vec<FrameInfo>,
         frame_addrs: &mut Vec<FrameAddr>,
         max_addrs: usize,
     ) -> Option<usize> {
-        if last_profiled_frame.is_null() {
+        if anchor.frame.is_null() {
             return None;
         }
 
         let entry = self.find(thread_id)?;
+        if entry.thread_state_addr != thread_state_addr {
+            return None;
+        }
 
-        let match_idx = entry.addrs.iter().position(|&a| a == last_profiled_frame)?;
+        let match_idx = partial_match_index(entry, anchor)?;
 
         // Skip the matched frame - only trust frames ABOVE it (callers)
         let start_idx = match_idx + 1;
@@ -478,20 +498,22 @@ impl FrameCache {
         self.stats.misses += 1;
     }
 
-    pub(crate) fn store_chain(
+    pub(crate) fn store_chain_with_anchor(
         &mut self,
         thread_id: NativeThreadId,
         thread_state_addr: ThreadStateAddr,
+        anchor_sequence: usize,
         chain: CompleteChain,
     ) -> Rc<Vec<FrameInfo>> {
         let (frames, addrs) = chain.into_parts();
-        self.store_parts(thread_id, thread_state_addr, frames, addrs)
+        self.store_parts(thread_id, thread_state_addr, anchor_sequence, frames, addrs)
     }
 
     fn store_parts(
         &mut self,
         thread_id: NativeThreadId,
         thread_state_addr: ThreadStateAddr,
+        anchor_sequence: usize,
         frames: Vec<FrameInfo>,
         addrs: Vec<FrameAddr>,
     ) -> Rc<Vec<FrameInfo>> {
@@ -514,6 +536,7 @@ impl FrameCache {
         self.entries[slot_idx] = Some(Entry {
             thread_id,
             thread_state_addr,
+            anchor_sequence,
             addrs: clamped_addrs,
             frames: rc.clone(),
         });
@@ -521,21 +544,6 @@ impl FrameCache {
         self.slot_index.insert(thread_id, slot_idx);
 
         rc
-    }
-
-    #[cfg(test)]
-    fn store_for_test(
-        &mut self,
-        thread_id: NativeThreadId,
-        thread_state_addr: ThreadStateAddr,
-        frames: Vec<FrameInfo>,
-        addrs: Vec<FrameAddr>,
-    ) -> Rc<Vec<FrameInfo>> {
-        self.store_chain(
-            thread_id,
-            thread_state_addr,
-            CompleteChain::for_test(frames, addrs),
-        )
     }
 
     fn invalidate_observed_threads(&mut self, seen_thread_ids: &FxHashSet<NativeThreadId>) {
@@ -598,6 +606,25 @@ mod tests {
         tid
     }
 
+    fn anchor(frame: FrameAddr, sequence: usize) -> FrameCacheAnchor {
+        FrameCacheAnchor { frame, sequence }
+    }
+
+    fn store(
+        cache: &mut FrameCache,
+        thread_id: NativeThreadId,
+        thread_state_addr: ThreadStateAddr,
+        frames: Vec<FrameInfo>,
+        addrs: Vec<FrameAddr>,
+    ) -> Rc<Vec<FrameInfo>> {
+        cache.store_chain_with_anchor(
+            thread_id,
+            thread_state_addr,
+            0,
+            CompleteChain::for_test(frames, addrs),
+        )
+    }
+
     fn invalidate_after_observing(cache: &mut FrameCache, thread_ids: &[u64]) {
         for _ in 1..INVALIDATION_INTERVAL {
             cache.begin_sample(false);
@@ -616,9 +643,14 @@ mod tests {
 
         let frames = vec![make_frame("foo"), make_frame("bar")];
         let addrs = vec![addr(0x1000), addr(0x2000)];
-        cache.store_for_test(tid(1), ThreadStateAddr::NULL, frames, addrs);
+        store(&mut cache, tid(1), ThreadStateAddr::NULL, frames, addrs);
 
-        let result = cache.lookup_full(tid(1), addr(0x1000), FrameAddr::NULL);
+        let result = cache.full_candidate(
+            tid(1),
+            ThreadStateAddr::NULL,
+            addr(0x1000),
+            anchor(FrameAddr::NULL, 0),
+        );
         assert!(result.is_none());
     }
 
@@ -628,12 +660,78 @@ mod tests {
 
         let frames = vec![make_frame("foo"), make_frame("bar")];
         let addrs = vec![addr(0x1000), addr(0x2000)];
-        cache.store_for_test(tid(1), ThreadStateAddr::NULL, frames, addrs);
+        store(&mut cache, tid(1), ThreadStateAddr::NULL, frames, addrs);
 
         let list = cache
-            .lookup_full(tid(1), addr(0x1000), addr(0x1000))
+            .full_candidate(
+                tid(1),
+                ThreadStateAddr::NULL,
+                addr(0x1000),
+                anchor(addr(0x1000), 0),
+            )
             .expect("expected full hit");
         assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn full_hit_rejects_recycled_frame_address_with_new_sequence() {
+        let mut cache = FrameCache::default();
+        let tstate = ThreadStateAddr::new(0xCAFE);
+        cache.store_chain_with_anchor(
+            tid(1),
+            tstate,
+            17,
+            CompleteChain::for_test(
+                vec![make_frame("leaf"), make_frame("caller")],
+                vec![addr(0x1000), addr(0x2000)],
+            ),
+        );
+
+        assert!(cache
+            .full_candidate(
+                tid(1),
+                tstate,
+                addr(0x1000),
+                FrameCacheAnchor {
+                    frame: addr(0x1000),
+                    sequence: 18,
+                },
+            )
+            .is_none());
+        assert!(cache
+            .full_candidate(
+                tid(1),
+                tstate,
+                addr(0x1000),
+                FrameCacheAnchor {
+                    frame: addr(0x1000),
+                    sequence: 17,
+                },
+            )
+            .is_some());
+    }
+
+    #[test]
+    fn full_hit_requires_matching_thread_state() {
+        let mut cache = FrameCache::default();
+        cache.store_chain_with_anchor(
+            tid(1),
+            ThreadStateAddr::new(0xCAFE),
+            17,
+            CompleteChain::for_test(vec![make_frame("leaf")], vec![addr(0x1000)]),
+        );
+
+        assert!(cache
+            .full_candidate(
+                tid(1),
+                ThreadStateAddr::new(0xBEEF),
+                addr(0x1000),
+                FrameCacheAnchor {
+                    frame: addr(0x1000),
+                    sequence: 17,
+                },
+            )
+            .is_none());
     }
 
     #[test]
@@ -642,12 +740,18 @@ mod tests {
 
         let frames = vec![make_frame("foo"), make_frame("bar"), make_frame("baz")];
         let addrs = vec![addr(0x1000), addr(0x2000), addr(0x3000)];
-        cache.store_for_test(tid(1), ThreadStateAddr::NULL, frames, addrs);
+        store(&mut cache, tid(1), ThreadStateAddr::NULL, frames, addrs);
 
         let mut frame_info = Vec::new();
         let mut frame_addrs = Vec::new();
-        let result =
-            cache.extend_above(tid(1), addr(0x2000), &mut frame_info, &mut frame_addrs, 10);
+        let result = cache.extend_above(
+            tid(1),
+            ThreadStateAddr::NULL,
+            anchor(addr(0x2000), 1),
+            &mut frame_info,
+            &mut frame_addrs,
+            10,
+        );
 
         assert_eq!(result, Some(1));
         assert_eq!(frame_info, vec![make_frame("baz")]);
@@ -655,22 +759,117 @@ mod tests {
     }
 
     #[test]
+    fn partial_hit_requires_sequence_advanced_by_real_pops() {
+        let mut cache = FrameCache::default();
+        let tstate = ThreadStateAddr::new(0xCAFE);
+        cache.store_chain_with_anchor(
+            tid(1),
+            tstate,
+            40,
+            CompleteChain::for_test(
+                vec![
+                    make_frame("leaf"),
+                    make_frame("<GC>"),
+                    make_frame("anchor"),
+                    make_frame("caller"),
+                ],
+                vec![addr(0x1000), FrameAddr::NULL, addr(0x2000), addr(0x3000)],
+            ),
+        );
+
+        let mut frame_info = Vec::new();
+        let mut frame_addrs = Vec::new();
+        assert_eq!(
+            cache.extend_above(
+                tid(1),
+                tstate,
+                FrameCacheAnchor {
+                    frame: addr(0x2000),
+                    sequence: 41,
+                },
+                &mut frame_info,
+                &mut frame_addrs,
+                10,
+            ),
+            Some(1)
+        );
+        assert_eq!(frame_info, vec![make_frame("caller")]);
+
+        frame_info.clear();
+        frame_addrs.clear();
+        assert!(cache
+            .extend_above(
+                tid(1),
+                tstate,
+                FrameCacheAnchor {
+                    frame: addr(0x2000),
+                    sequence: 42,
+                },
+                &mut frame_info,
+                &mut frame_addrs,
+                10,
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn partial_hit_sequence_wraps_like_uintptr() {
+        let mut cache = FrameCache::default();
+        let tstate = ThreadStateAddr::new(0xCAFE);
+        cache.store_chain_with_anchor(
+            tid(1),
+            tstate,
+            usize::MAX,
+            CompleteChain::for_test(
+                vec![
+                    make_frame("leaf"),
+                    make_frame("anchor"),
+                    make_frame("caller"),
+                ],
+                vec![addr(0x1000), addr(0x2000), addr(0x3000)],
+            ),
+        );
+
+        let mut frame_info = Vec::new();
+        let mut frame_addrs = Vec::new();
+        assert_eq!(
+            cache.extend_above(
+                tid(1),
+                tstate,
+                FrameCacheAnchor {
+                    frame: addr(0x2000),
+                    sequence: 0,
+                },
+                &mut frame_info,
+                &mut frame_addrs,
+                10,
+            ),
+            Some(1)
+        );
+        assert_eq!(frame_info, vec![make_frame("caller")]);
+        assert_eq!(frame_addrs, vec![addr(0x3000)]);
+    }
+
+    #[test]
     fn test_invalidate_stale() {
         let mut cache = FrameCache::default();
 
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(1),
             ThreadStateAddr::NULL,
             vec![make_frame("a")],
             vec![addr(0x1000)],
         );
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(2),
             ThreadStateAddr::NULL,
             vec![make_frame("b")],
             vec![addr(0x2000)],
         );
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(3),
             ThreadStateAddr::NULL,
             vec![make_frame("c")],
@@ -691,7 +890,8 @@ mod tests {
     #[test]
     fn test_sample_protocol_throttles_invalidation() {
         let mut cache = FrameCache::default();
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(1),
             ThreadStateAddr::NULL,
             vec![make_frame("a")],
@@ -735,7 +935,8 @@ mod tests {
     fn cancelled_invalidation_keeps_entries_and_retries_next_sample() {
         let mut cache = FrameCache::default();
         for thread_id in [1, 2] {
-            cache.store_for_test(
+            store(
+                &mut cache,
                 tid(thread_id),
                 ThreadStateAddr::NULL,
                 vec![make_frame("frame")],
@@ -783,7 +984,13 @@ mod tests {
             addr(0x4000),
             addr(0x5000),
         ];
-        let rc = cache.store_for_test(tid(1), ThreadStateAddr::NULL, frames.clone(), addrs);
+        let rc = store(
+            &mut cache,
+            tid(1),
+            ThreadStateAddr::NULL,
+            frames.clone(),
+            addrs,
+        );
 
         // All frames are kept
         assert_eq!(rc.len(), 5);
@@ -802,7 +1009,8 @@ mod tests {
     fn predicted_top_frame_skips_null_synthetic_addrs() {
         let mut cache = FrameCache::default();
 
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(1),
             ThreadStateAddr::new(0xCAFE),
             vec![make_frame("<GC>"), make_frame("real")],
@@ -834,7 +1042,7 @@ mod tests {
             addr(0x4000),
             addr(0x5000),
         ];
-        cache.store_for_test(tid(1), ThreadStateAddr::NULL, frames, addrs);
+        store(&mut cache, tid(1), ThreadStateAddr::NULL, frames, addrs);
 
         let mut frame_info = vec![make_frame("existing")];
         let mut frame_addrs = vec![addr(0x9999)];
@@ -844,7 +1052,8 @@ mod tests {
         // We skip "b" and extend with frames above it: "c", "d" (limited by capacity)
         let extended = cache.extend_above(
             tid(1),
-            addr(0x2000),
+            ThreadStateAddr::NULL,
+            anchor(addr(0x2000), 1),
             &mut frame_info,
             &mut frame_addrs,
             max_addrs,
@@ -869,7 +1078,7 @@ mod tests {
 
         let frames = vec![make_frame("a"), make_frame("b")];
         let addrs = vec![addr(0x1000), addr(0x2000)];
-        cache.store_for_test(tid(1), ThreadStateAddr::NULL, frames, addrs);
+        store(&mut cache, tid(1), ThreadStateAddr::NULL, frames, addrs);
 
         let mut frame_info = vec![make_frame("x"), make_frame("y"), make_frame("z")];
         let mut frame_addrs = vec![addr(0x100), addr(0x200), addr(0x300)];
@@ -877,7 +1086,8 @@ mod tests {
 
         let extended = cache.extend_above(
             tid(1),
-            addr(0x1000),
+            ThreadStateAddr::NULL,
+            anchor(addr(0x1000), 0),
             &mut frame_info,
             &mut frame_addrs,
             max_addrs,
@@ -894,29 +1104,54 @@ mod tests {
 
         let frames = vec![make_frame("a"), make_frame("b"), make_frame("c")];
         let addrs = vec![addr(0x1000), addr(0x2000), addr(0x3000)];
-        cache.store_for_test(tid(1), ThreadStateAddr::NULL, frames, addrs);
+        store(&mut cache, tid(1), ThreadStateAddr::NULL, frames, addrs);
 
         assert!(cache
-            .lookup_full(tid(1), addr(0x1000), FrameAddr::NULL)
+            .full_candidate(
+                tid(1),
+                ThreadStateAddr::NULL,
+                addr(0x1000),
+                anchor(FrameAddr::NULL, 0),
+            )
             .is_none());
         cache.record_miss();
         assert_eq!(cache.stats().misses, 1);
         assert_eq!(cache.stats().hits, 0);
 
-        cache.lookup_full(tid(1), addr(0x1000), addr(0x1000));
+        let frames = cache
+            .full_candidate(
+                tid(1),
+                ThreadStateAddr::NULL,
+                addr(0x1000),
+                anchor(addr(0x1000), 0),
+            )
+            .expect("expected full hit");
+        cache.record_full_hit(frames.len());
         assert_eq!(cache.stats().hits, 1);
         // frames_from_cache = 2 (3 frames - 1 for re-read top frame)
         assert_eq!(cache.stats().frames_from_cache, 2);
 
         let mut frame_info = Vec::new();
         let mut frame_addrs = Vec::new();
-        cache.extend_above(tid(1), addr(0x2000), &mut frame_info, &mut frame_addrs, 10);
+        cache.extend_above(
+            tid(1),
+            ThreadStateAddr::NULL,
+            anchor(addr(0x2000), 1),
+            &mut frame_info,
+            &mut frame_addrs,
+            10,
+        );
         assert_eq!(cache.stats().partial_hits, 1);
         // 1 more frame from cache (index 2)
         assert_eq!(cache.stats().frames_from_cache, 3);
 
         assert!(cache
-            .lookup_full(tid(999), addr(0x1000), addr(0x1000))
+            .full_candidate(
+                tid(999),
+                ThreadStateAddr::NULL,
+                addr(0x1000),
+                anchor(addr(0x1000), 0),
+            )
             .is_none());
         cache.record_miss();
         assert_eq!(cache.stats().misses, 2);
@@ -926,7 +1161,8 @@ mod tests {
     fn test_lookup_wrong_thread() {
         let mut cache = FrameCache::default();
 
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(1),
             ThreadStateAddr::NULL,
             vec![make_frame("a")],
@@ -934,7 +1170,12 @@ mod tests {
         );
 
         // Lookup for thread 2 (doesn't exist) should miss
-        let result = cache.lookup_full(tid(2), addr(0x1000), addr(0x1000));
+        let result = cache.full_candidate(
+            tid(2),
+            ThreadStateAddr::NULL,
+            addr(0x1000),
+            anchor(addr(0x1000), 0),
+        );
         assert!(result.is_none());
     }
 
@@ -944,16 +1185,28 @@ mod tests {
 
         let frames = vec![make_frame("a"), make_frame("b"), make_frame("c")];
         let addrs = vec![addr(0x1000), addr(0x2000), addr(0x3000)];
-        cache.store_for_test(tid(1), ThreadStateAddr::NULL, frames, addrs);
+        store(&mut cache, tid(1), ThreadStateAddr::NULL, frames, addrs);
 
         assert!(cache
-            .lookup_full(tid(1), addr(0x500), addr(0x2000))
+            .full_candidate(
+                tid(1),
+                ThreadStateAddr::NULL,
+                addr(0x500),
+                anchor(addr(0x2000), 0),
+            )
             .is_none());
 
         let mut frame_info = Vec::new();
         let mut frame_addrs = Vec::new();
         assert_eq!(
-            cache.extend_above(tid(1), addr(0x2000), &mut frame_info, &mut frame_addrs, 10,),
+            cache.extend_above(
+                tid(1),
+                ThreadStateAddr::NULL,
+                anchor(addr(0x2000), 1),
+                &mut frame_info,
+                &mut frame_addrs,
+                10,
+            ),
             Some(1)
         );
     }
@@ -964,22 +1217,39 @@ mod tests {
 
         let frames = vec![make_frame("a"), make_frame("b")];
         let addrs = vec![addr(0x1000), addr(0x2000)];
-        cache.store_for_test(tid(1), ThreadStateAddr::NULL, frames, addrs);
+        store(&mut cache, tid(1), ThreadStateAddr::NULL, frames, addrs);
 
         // Full hit requires: frame_addr == last_profiled AND addrs[0] == frame_addr
         // Case 1: frame_addr == last_profiled == addrs[0] -> Full hit
-        let result = cache.lookup_full(tid(1), addr(0x1000), addr(0x1000));
+        let result = cache.full_candidate(
+            tid(1),
+            ThreadStateAddr::NULL,
+            addr(0x1000),
+            anchor(addr(0x1000), 0),
+        );
         assert!(result.is_some());
 
         // Case 2: frame_addr == last_profiled but != addrs[0] -> Miss (stack changed)
         // last_profiled=0x2000 is in cache but at index 1, not 0
         assert!(cache
-            .lookup_full(tid(1), addr(0x2000), addr(0x2000))
+            .full_candidate(
+                tid(1),
+                ThreadStateAddr::NULL,
+                addr(0x2000),
+                anchor(addr(0x2000), 0),
+            )
             .is_none());
         let mut frame_info = Vec::new();
         let mut frame_addrs = Vec::new();
         assert_eq!(
-            cache.extend_above(tid(1), addr(0x2000), &mut frame_info, &mut frame_addrs, 10,),
+            cache.extend_above(
+                tid(1),
+                ThreadStateAddr::NULL,
+                anchor(addr(0x2000), 1),
+                &mut frame_info,
+                &mut frame_addrs,
+                10,
+            ),
             Some(0)
         );
     }
@@ -989,7 +1259,8 @@ mod tests {
         let mut cache = FrameCache::default();
 
         // Store initial frames
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(1),
             ThreadStateAddr::NULL,
             vec![make_frame("old")],
@@ -998,7 +1269,8 @@ mod tests {
         assert_eq!(cache.len(), 1);
 
         // Store new frames for same thread
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(1),
             ThreadStateAddr::NULL,
             vec![make_frame("new")],
@@ -1008,7 +1280,12 @@ mod tests {
 
         // Verify new frames are stored
         let list = cache
-            .lookup_full(tid(1), addr(0x2000), addr(0x2000))
+            .full_candidate(
+                tid(1),
+                ThreadStateAddr::NULL,
+                addr(0x2000),
+                anchor(addr(0x2000), 0),
+            )
             .expect("expected full hit");
         let expected = vec![make_frame("new")];
         assert_eq!(&*list, &expected);
@@ -1023,13 +1300,15 @@ mod tests {
         let mut cache = FrameCache::new(config);
 
         // Fill both slots
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(1),
             ThreadStateAddr::NULL,
             vec![make_frame("a")],
             vec![addr(0x1000)],
         );
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(2),
             ThreadStateAddr::NULL,
             vec![make_frame("b")],
@@ -1042,7 +1321,8 @@ mod tests {
         assert_eq!(cache.len(), 1);
 
         // Thread 3 should take the freed slot
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(3),
             ThreadStateAddr::NULL,
             vec![make_frame("c")],
@@ -1051,7 +1331,12 @@ mod tests {
         assert_eq!(cache.len(), 2);
 
         // Verify thread 3 is accessible
-        let result = cache.lookup_full(tid(3), addr(0x3000), addr(0x3000));
+        let result = cache.full_candidate(
+            tid(3),
+            ThreadStateAddr::NULL,
+            addr(0x3000),
+            anchor(addr(0x3000), 0),
+        );
         assert!(result.is_some());
     }
 
@@ -1064,13 +1349,15 @@ mod tests {
         let mut cache = FrameCache::new(config);
 
         // Fill all slots
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(1),
             ThreadStateAddr::NULL,
             vec![make_frame("a")],
             vec![addr(0x1000)],
         );
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(2),
             ThreadStateAddr::NULL,
             vec![make_frame("b")],
@@ -1079,7 +1366,13 @@ mod tests {
 
         // Try to store thread 3 - no slots available
         let frames = vec![make_frame("c")];
-        let rc = cache.store_for_test(tid(3), ThreadStateAddr::NULL, frames, vec![addr(0x3000)]);
+        let rc = store(
+            &mut cache,
+            tid(3),
+            ThreadStateAddr::NULL,
+            frames,
+            vec![addr(0x3000)],
+        );
 
         // Frames should still be returned wrapped in Rc
         assert_eq!(rc.len(), 1);
@@ -1087,7 +1380,12 @@ mod tests {
 
         // But thread 3 should not be cached
         assert_eq!(cache.len(), 2);
-        let result = cache.lookup_full(tid(3), addr(0x3000), addr(0x3000));
+        let result = cache.full_candidate(
+            tid(3),
+            ThreadStateAddr::NULL,
+            addr(0x3000),
+            anchor(addr(0x3000), 0),
+        );
         assert!(result.is_none());
     }
 
@@ -1100,7 +1398,8 @@ mod tests {
         let mut cache = FrameCache::new(config);
 
         // Store for thread 1 in slot 0
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(1),
             ThreadStateAddr::NULL,
             vec![make_frame("a")],
@@ -1112,7 +1411,8 @@ mod tests {
         invalidate_after_observing(&mut cache, &[]);
 
         // Now slot 0 is free, store thread 2 there
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(2),
             ThreadStateAddr::NULL,
             vec![make_frame("b")],
@@ -1129,7 +1429,8 @@ mod tests {
     fn test_extend_above_null_last_profiled() {
         let mut cache = FrameCache::default();
 
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(1),
             ThreadStateAddr::NULL,
             vec![make_frame("a")],
@@ -1141,7 +1442,8 @@ mod tests {
 
         let result = cache.extend_above(
             tid(1),
-            FrameAddr::NULL,
+            ThreadStateAddr::NULL,
+            anchor(FrameAddr::NULL, 0),
             &mut frame_info,
             &mut frame_addrs,
             10,
@@ -1155,7 +1457,8 @@ mod tests {
     fn test_extend_above_thread_not_found() {
         let mut cache = FrameCache::default();
 
-        cache.store_for_test(
+        store(
+            &mut cache,
             tid(1),
             ThreadStateAddr::NULL,
             vec![make_frame("a")],
@@ -1168,7 +1471,8 @@ mod tests {
         // Thread 999 doesn't exist
         let result = cache.extend_above(
             tid(999),
-            addr(0x1000),
+            ThreadStateAddr::NULL,
+            anchor(addr(0x1000), 0),
             &mut frame_info,
             &mut frame_addrs,
             10,
@@ -1183,15 +1487,21 @@ mod tests {
 
         let frames = vec![make_frame("a"), make_frame("b")];
         let addrs = vec![addr(0x1000), addr(0x2000)];
-        cache.store_for_test(tid(1), ThreadStateAddr::NULL, frames, addrs);
+        store(&mut cache, tid(1), ThreadStateAddr::NULL, frames, addrs);
 
         let mut frame_info = Vec::new();
         let mut frame_addrs = Vec::new();
 
         // Match at last frame (0x2000 at index 1)
         // Skip it, no frames above -> Some(0)
-        let result =
-            cache.extend_above(tid(1), addr(0x2000), &mut frame_info, &mut frame_addrs, 10);
+        let result = cache.extend_above(
+            tid(1),
+            ThreadStateAddr::NULL,
+            anchor(addr(0x2000), 1),
+            &mut frame_info,
+            &mut frame_addrs,
+            10,
+        );
 
         assert_eq!(result, Some(0));
         assert!(frame_info.is_empty());
@@ -1204,14 +1514,20 @@ mod tests {
 
         let frames = vec![make_frame("a"), make_frame("b"), make_frame("c")];
         let addrs = vec![addr(0x1000), addr(0x2000), addr(0x3000)];
-        cache.store_for_test(tid(1), ThreadStateAddr::NULL, frames, addrs);
+        store(&mut cache, tid(1), ThreadStateAddr::NULL, frames, addrs);
 
         let mut frame_info = Vec::new();
         let mut frame_addrs = Vec::new();
 
         // Match at 0x1000 (index 0), skip it, get frames b and c
-        let result =
-            cache.extend_above(tid(1), addr(0x1000), &mut frame_info, &mut frame_addrs, 10);
+        let result = cache.extend_above(
+            tid(1),
+            ThreadStateAddr::NULL,
+            anchor(addr(0x1000), 0),
+            &mut frame_info,
+            &mut frame_addrs,
+            10,
+        );
 
         assert_eq!(result, Some(2));
         let expected_frames = vec![make_frame("b"), make_frame("c")];

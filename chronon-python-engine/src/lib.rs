@@ -157,7 +157,8 @@ pub use types::address::{
     ThreadStateMarker,
 };
 pub use types::frame::{
-    FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList, SYNTHETIC_FILENAME,
+    FrameCacheAnchor, FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList,
+    SYNTHETIC_FILENAME,
 };
 pub use types::profiling::{ProfilingMode, ThreadSelection};
 pub use types::tlbc::TLBCIndex;

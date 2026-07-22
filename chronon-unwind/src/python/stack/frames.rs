@@ -7,12 +7,14 @@
 use crate::python::objects::code::parse_code_object;
 use crate::python::stack::prefetch::FrameSnapshot;
 use crate::stats::SampleErrorKind;
-use crate::types::frame::{FrameList, FrameWalkContext, StackChunkInfo, StackChunkList};
+use crate::types::frame::{
+    FrameCacheAnchor, FrameList, FrameWalkContext, StackChunkInfo, StackChunkList,
+};
 use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
 use crate::{IncompleteFrameWalkReason, ProcessMemory};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
-use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
+use chronon_process::{Error, ErrorContext, RemoteAddress, RemoteRead, Result};
 use chronon_python_engine::buffer::get_member_usize;
 use chronon_python_engine::constants::FRAME_CACHE_MAX_FRAMES;
 use chronon_python_engine::objects::reading::{read_ptr, read_py_str_raw};
@@ -947,7 +949,11 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         );
         self.record_frame(frame, frame_addr)?;
 
-        if !self.ctx.last_profiled_frame.is_null() && frame_addr == self.ctx.last_profiled_frame {
+        if self
+            .ctx
+            .frame_cache_anchor
+            .is_some_and(|anchor| frame_addr == anchor.frame)
+        {
             Ok(FrameStep::StoppedAtCache {
                 resume: next_frame_addr,
             })
@@ -996,7 +1002,9 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             self.ctx.initial_frame.as_usize(),
             self.ctx.base_frame.as_usize(),
             self.ctx.gc_frame.as_usize(),
-            self.ctx.last_profiled_frame.as_usize()
+            self.ctx
+                .frame_cache_anchor
+                .map_or(0, |anchor| anchor.frame.as_usize())
         );
 
         let mut cached_walk_resume = None;
@@ -1081,17 +1089,96 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     }
 }
 
+fn read_frame_cache_anchor<P: ProcessMemory>(
+    process: &P,
+    tstate: ThreadStateAddr,
+    frame_offset: chronon_process::StructOffset,
+    sequence_offset: chronon_process::StructOffset,
+) -> Result<(FrameCacheAnchor, u64)> {
+    let frame_address = tstate
+        .as_remote()
+        .checked_offset(frame_offset)
+        .ok_or(Error::IntegerOverflow("frame-cache marker address"))?;
+    let word_size = std::mem::size_of::<usize>();
+    if sequence_offset.as_usize() == frame_offset.as_usize() + word_size {
+        return process
+            .read_value::<[usize; 2]>(frame_address)
+            .map(|[frame, sequence]| {
+                (
+                    FrameCacheAnchor {
+                        frame: FrameAddr::new(frame),
+                        sequence,
+                    },
+                    1,
+                )
+            });
+    }
+
+    let sequence_address = tstate
+        .as_remote()
+        .checked_offset(sequence_offset)
+        .ok_or(Error::IntegerOverflow("frame-cache sequence address"))?;
+    let mut frame_bytes = [0; std::mem::size_of::<usize>()];
+    let mut sequence_bytes = [0; std::mem::size_of::<usize>()];
+    let mut reads = [
+        RemoteRead::new(frame_address, &mut frame_bytes),
+        RemoteRead::new(sequence_address, &mut sequence_bytes),
+    ];
+    process.read_vectored(&mut reads)?;
+    Ok((
+        FrameCacheAnchor {
+            frame: FrameAddr::new(usize::from_ne_bytes(frame_bytes)),
+            sequence: usize::from_ne_bytes(sequence_bytes),
+        },
+        2,
+    ))
+}
+
 impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     FrameWalker<'a, P, C, S, N>
 {
+    fn frame_cache_anchor_matches(&mut self) -> bool {
+        let offsets = self.unwinder.core.debug_offsets.thread_state;
+        let (Some(frame_offset), Some(sequence_offset), Some(expected)) = (
+            offsets.last_profiled_frame,
+            offsets.last_profiled_frame_seq,
+            self.ctx.frame_cache_anchor,
+        ) else {
+            return false;
+        };
+
+        let word_size = std::mem::size_of::<usize>();
+        match read_frame_cache_anchor(
+            &self.unwinder.core.handle,
+            self.owner_tstate,
+            frame_offset,
+            sequence_offset,
+        ) {
+            Ok((anchor, reads)) => {
+                self.unwinder.core.stats.memory_reads += reads;
+                self.unwinder.core.stats.memory_bytes_read += (2 * word_size) as u64;
+                anchor == expected
+            }
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    tstate = format_args!("0x{:x}", self.owner_tstate.as_usize()),
+                    "failed to re-read frame-cache anchor"
+                );
+                false
+            }
+        }
+    }
+
     fn try_full_cache_hit(&mut self) -> Result<Option<FrameList>> {
         let frame_addr = self.ctx.initial_frame;
-        let Some(cache) = self.unwinder.frame_cache_mut() else {
+        let Some(anchor) = self.ctx.frame_cache_anchor else {
             return Ok(None);
         };
-        let Some(cached_rc) =
-            cache.lookup_full(self.ctx.thread_id, frame_addr, self.ctx.last_profiled_frame)
-        else {
+        let cached_rc = self.unwinder.frame_cache().and_then(|cache| {
+            cache.full_candidate(self.ctx.thread_id, self.owner_tstate, frame_addr, anchor)
+        });
+        let Some(cached_rc) = cached_rc else {
             return Ok(None);
         };
 
@@ -1102,6 +1189,13 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             false,
             self.top_frame_snapshot.as_ref(),
         )?;
+        if !self.frame_cache_anchor_matches() {
+            return Ok(None);
+        }
+
+        if let Some(cache) = self.unwinder.frame_cache_mut() {
+            cache.record_full_hit(cached_rc.len());
+        }
 
         self.unwinder.core.stats.frames_read_from_memory += 1;
         let result = if let Ok(current_frame) = parsed.frame_result {
@@ -1125,15 +1219,27 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     /// must be rejected.
     fn extend_from_cache_or_walk(&mut self, walk_resume_addr: FrameAddr) -> Result<bool> {
         let original_ctx = self.ctx;
-        let cache_hit = self.unwinder.frame_cache_mut().and_then(|cache| {
-            cache.extend_above(
-                original_ctx.thread_id,
-                original_ctx.last_profiled_frame,
-                &mut self.frame_info,
-                &mut self.frame_addrs,
-                FRAME_CACHE_MAX_FRAMES,
-            )
-        });
+        let cache_hit = if let Some(anchor) = original_ctx.frame_cache_anchor {
+            let local_candidate = self.unwinder.frame_cache().is_some_and(|cache| {
+                cache.has_partial_candidate(original_ctx.thread_id, self.owner_tstate, anchor)
+            });
+            if local_candidate && self.frame_cache_anchor_matches() {
+                self.unwinder.frame_cache_mut().and_then(|cache| {
+                    cache.extend_above(
+                        original_ctx.thread_id,
+                        self.owner_tstate,
+                        anchor,
+                        &mut self.frame_info,
+                        &mut self.frame_addrs,
+                        FRAME_CACHE_MAX_FRAMES,
+                    )
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if cache_hit.is_some() {
             return Ok(true);
         }
@@ -1148,7 +1254,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         let frames_before_walk = self.frame_info.len();
         self.ctx = FrameWalkContext {
             initial_frame: walk_resume_addr,
-            last_profiled_frame: FrameAddr::NULL,
+            frame_cache_anchor: None,
             max_addrs: FRAME_CACHE_MAX_FRAMES,
             ..original_ctx
         };
@@ -1186,7 +1292,9 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             frame_addr.as_usize(),
             self.ctx.base_frame.as_usize(),
             self.ctx.gc_frame.as_usize(),
-            self.ctx.last_profiled_frame.as_usize(),
+            self.ctx
+                .frame_cache_anchor
+                .map_or(0, |anchor| anchor.frame.as_usize()),
             thread_id
         );
 
@@ -1252,12 +1360,20 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
 
         // The completed walk is safe to publish through the frame cache.
         if let Some(cache) = self.unwinder.frame_cache_mut() {
+            let anchor = self.ctx.frame_cache_anchor.ok_or_else(|| {
+                Error::InvalidData("frame cache is enabled without an anchor".to_string())
+            })?;
             let chain_result = chain_result
                 .seal(self.frame_info, self.frame_addrs)
                 .ok_or_else(|| {
                     Error::InvalidData("cannot cache an incomplete frame chain".to_string())
                 })?;
-            let rc = cache.store_chain(thread_id, self.owner_tstate, chain_result);
+            let rc = cache.store_chain_with_anchor(
+                thread_id,
+                self.owner_tstate,
+                anchor.sequence,
+                chain_result,
+            );
             Ok(FrameList::from_cache(rc))
         } else {
             Ok(FrameList::owned(self.frame_info))
@@ -1269,11 +1385,66 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
 mod tests {
     use super::*;
     use crate::types::{StackChunkInfo, StackChunkList};
-    use chronon_process::RemoteAddress;
+    use chronon_process::{MockProcess, RemoteAddress, StructOffset};
     use chronon_python_engine::offsets::STACK_CHUNK_DATA_OFFSET;
 
     fn addr(val: usize) -> FrameAddr {
         FrameAddr::new(val)
+    }
+
+    #[test]
+    fn live_frame_cache_anchor_read_observes_sequence_change() {
+        let process = MockProcess::new(1);
+        let tstate = ThreadStateAddr::new(0x1_000);
+        let frame_offset = StructOffset::new(0x20);
+        let sequence_offset = StructOffset::new(0x20 + std::mem::size_of::<usize>());
+        process.set_value(0x1_020, [0x2_000_usize, 17]);
+
+        let (original, reads) =
+            read_frame_cache_anchor(&process, tstate, frame_offset, sequence_offset)
+                .expect("read original anchor");
+        process.set_value(0x1_020, [0x2_000_usize, 18]);
+        let (changed, _) = read_frame_cache_anchor(&process, tstate, frame_offset, sequence_offset)
+            .expect("read changed anchor");
+
+        assert_eq!(reads, 1);
+        assert_eq!(
+            original,
+            FrameCacheAnchor {
+                frame: FrameAddr::new(0x2_000),
+                sequence: 17,
+            }
+        );
+        assert_eq!(
+            changed,
+            FrameCacheAnchor {
+                frame: FrameAddr::new(0x2_000),
+                sequence: 18,
+            }
+        );
+    }
+
+    #[test]
+    fn live_frame_cache_anchor_read_supports_split_offsets() {
+        let process = MockProcess::new(1);
+        let tstate = ThreadStateAddr::new(0x1_000);
+        let frame_offset = StructOffset::new(0x20);
+        let sequence_offset = StructOffset::new(0x80);
+        process.set_value(0x1_020, 0x2_000_usize);
+        process.set_value(0x1_080, 17_usize);
+
+        let (anchor, reads) =
+            read_frame_cache_anchor(&process, tstate, frame_offset, sequence_offset)
+                .expect("read split anchor");
+
+        assert_eq!(
+            anchor,
+            FrameCacheAnchor {
+                frame: FrameAddr::new(0x2_000),
+                sequence: 17,
+            }
+        );
+        assert_eq!(reads, 2);
     }
 
     /// Create a test stack chunk with specified parameters

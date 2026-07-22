@@ -32,8 +32,8 @@ wire_offsets! {
             status,
         }
         missing {
-            base_frame, last_profiled_frame, holds_gil, gil_requested, gc_frame, current_exception,
-            exc_state,
+            base_frame, last_profiled_frame, last_profiled_frame_seq, holds_gil, gil_requested,
+            gc_frame, current_exception, exc_state,
         }
     }
 }

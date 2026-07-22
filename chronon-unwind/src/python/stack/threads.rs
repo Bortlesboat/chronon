@@ -477,7 +477,7 @@ struct CollectFramesContext {
     frame_addr: FrameAddr,
     base_frame_addr: FrameAddr,
     gc_frame: FrameAddr,
-    last_profiled_frame: FrameAddr,
+    frame_cache_anchor: Option<crate::types::FrameCacheAnchor>,
     frame_snapshot: Option<FrameSnapshot>,
     tid: NativeThreadId,
     interp_matches: bool,
@@ -587,7 +587,7 @@ fn collect_frames_for_thread<
         frame_addr,
         base_frame_addr,
         gc_frame,
-        last_profiled_frame,
+        frame_cache_anchor,
         frame_snapshot,
         tid,
         interp_matches,
@@ -626,7 +626,7 @@ fn collect_frames_for_thread<
         initial_frame: frame_addr,
         base_frame: base_frame_addr,
         gc_frame,
-        last_profiled_frame,
+        frame_cache_anchor,
         thread_id: tid,
         max_addrs: FRAME_CACHE_MAX_FRAMES,
     };
@@ -691,7 +691,10 @@ fn collect_frames_for_thread<
             .ok_or_else(|| {
                 Error::InvalidData("last_profiled_frame address overflow".to_string())
             })?;
-        if interp_matches && frame_addr != last_profiled_frame {
+        let previous_frame = frame_cache_anchor
+            .ok_or_else(|| Error::InvalidData("frame cache requires an anchor".to_string()))?
+            .frame;
+        if interp_matches && frame_addr != previous_frame {
             if let Err(write_err) = unwinder
                 .core
                 .handle
@@ -805,10 +808,15 @@ pub(crate) fn unwind_stack_for_thread<
 
     let base_frame_addr = ts.base_frame()?;
 
-    let last_profiled_frame = if unwinder.is_frame_cache_enabled() {
-        ts.last_profiled_frame()?
+    let frame_cache_anchor = if unwinder.is_frame_cache_enabled() {
+        Some(crate::types::FrameCacheAnchor {
+            frame: ts.last_profiled_frame()?,
+            sequence: ts.last_profiled_frame_seq()?.ok_or_else(|| {
+                Error::InvalidData("frame cache requires a sequence value".to_string())
+            })?,
+        })
     } else {
-        FrameAddr::NULL
+        None
     };
 
     let (frame_list, incomplete_reason) = collect_frames_for_thread(
@@ -818,7 +826,7 @@ pub(crate) fn unwind_stack_for_thread<
             frame_addr,
             base_frame_addr,
             gc_frame,
-            last_profiled_frame,
+            frame_cache_anchor,
             frame_snapshot,
             tid,
             interp_matches,

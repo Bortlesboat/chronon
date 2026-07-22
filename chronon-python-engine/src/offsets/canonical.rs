@@ -152,6 +152,7 @@ pub struct ThreadStateOffsets {
     pub current_frame: StructOffset,
     pub base_frame: Option<StructOffset>,
     pub last_profiled_frame: Option<StructOffset>,
+    pub last_profiled_frame_seq: Option<StructOffset>,
     pub thread_id: StructOffset,
     pub native_thread_id: StructOffset,
     pub datastack_chunk: StructOffset,

@@ -541,6 +541,7 @@ fn required_thread_state_bytes(
         .include::<usize>(offsets.next)
         .include_optional_offset::<usize>(offsets.base_frame)
         .include_optional_offset::<usize>(offsets.last_profiled_frame)
+        .include_optional_offset::<usize>(offsets.last_profiled_frame_seq)
         .include_optional_offset::<i32>(offsets.holds_gil)
         .include_optional_offset::<i32>(offsets.gil_requested)
         .include_optional_offset::<usize>(offsets.gc_frame)
@@ -688,6 +689,15 @@ impl RemoteThreadState {
             .map_or(Ok(FrameAddr::NULL), |offset| {
                 get_member_usize(&self.buffer, offset.as_usize()).map(FrameAddr::new)
             })
+    }
+
+    /// Get the generation paired with the frame-cache marker when exported.
+    #[inline]
+    pub fn last_profiled_frame_seq(&self) -> Result<Option<usize>> {
+        self.offsets
+            .last_profiled_frame_seq
+            .map(|offset| get_member_usize(&self.buffer, offset.as_usize()))
+            .transpose()
     }
 
     // CPython offset values fit in usize on 64-bit platforms
@@ -1123,12 +1133,28 @@ mod tests {
     }
 
     #[test]
+    fn thread_state_reads_last_profiled_frame_sequence() -> Result<()> {
+        let mut debug_offsets = crate::offsets::test_offsets();
+        debug_offsets.thread_state.size =
+            crate::offsets::RemoteStructSize::from_wire(SIZEOF_THREAD_STATE as u64)
+                .expect("nonzero thread-state test size");
+        debug_offsets.thread_state.last_profiled_frame_seq = Some(StructOffset::new(128));
+        let mut buffer = [0; SIZEOF_THREAD_STATE];
+        buffer[128..128 + std::mem::size_of::<usize>()].copy_from_slice(&73usize.to_ne_bytes());
+
+        let state = RemoteThreadState::read_spec(&debug_offsets)?.parse_array(buffer);
+        assert_eq!(state.last_profiled_frame_seq()?, Some(73));
+        Ok(())
+    }
+
+    #[test]
     fn absent_thread_offsets_do_not_read_the_first_field() -> Result<()> {
         let mut debug_offsets = crate::offsets::test_offsets();
         debug_offsets.thread_state.size =
             crate::offsets::RemoteStructSize::from_wire(SIZEOF_THREAD_STATE as u64)
                 .expect("nonzero thread-state test size");
         debug_offsets.thread_state.holds_gil = None;
+        debug_offsets.thread_state.last_profiled_frame_seq = None;
         debug_offsets.thread_state.current_exception = None;
         debug_offsets.thread_state.exc_state = None;
         debug_offsets.err_stackitem = None;
@@ -1137,6 +1163,7 @@ mod tests {
         let state = RemoteThreadState::read_spec(&debug_offsets)?.parse_array(buffer);
 
         assert_eq!(state.holds_gil()?, None);
+        assert_eq!(state.last_profiled_frame_seq()?, None);
         assert_eq!(state.current_exception()?, RemoteAddress::NULL);
         assert_eq!(state.exc_state_exc_value()?, RemoteAddress::NULL);
         Ok(())

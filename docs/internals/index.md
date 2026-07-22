@@ -146,11 +146,13 @@ one-syscall-per-frame walk. CPython stores interpreter frames in
 per-thread stack chunks, so Chronon copies each chunk once and then walks
 the frame chain out of local memory. When a stack is stable across
 samples, the frame cache goes further. Chronon writes a
-`last_profiled_frame` bookmark into the thread state; CPython moves that
-bookmark down as frames return. On the next sample, the bookmark tells
-Chronon which cached callers are still valid. A full cache hit only
-re-reads the executing frame for its current line number, while a partial
-hit reads the newly pushed frames and reuses the preserved tail.
+`last_profiled_frame` bookmark into the thread state; CPython moves the
+bookmark down and advances its paired sequence counter as frames return. On
+the next sample, the pair tells Chronon which cached callers are still valid
+without confusing a recycled frame address for the original. A full cache hit
+revalidates the pair and re-reads the executing frame for its current line
+number, while a partial hit reads the newly pushed frames and reuses the
+preserved tail.
 
 The same idea repeats lower in the stack. Code objects and line tables
 are immutable enough to cache behind CPython generation counters.

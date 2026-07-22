@@ -115,6 +115,13 @@ pub struct StackChunkInfo {
 /// Stack chunk list - just a Vec of chunks.
 pub type StackChunkList = Vec<StackChunkInfo>;
 
+/// Frame-cache marker read from a Python thread state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameCacheAnchor {
+    pub frame: FrameAddr,
+    pub sequence: usize,
+}
+
 /// Context for walking a frame chain.
 ///
 /// All fields are public for struct literal construction.
@@ -123,7 +130,7 @@ pub struct FrameWalkContext {
     pub initial_frame: FrameAddr,
     pub base_frame: FrameAddr,
     pub gc_frame: FrameAddr,
-    pub last_profiled_frame: FrameAddr,
+    pub frame_cache_anchor: Option<FrameCacheAnchor>,
     pub thread_id: NativeThreadId,
     pub max_addrs: usize,
 }
@@ -205,7 +212,7 @@ mod tests {
             initial_frame: FrameAddr::new(0x1000),
             base_frame: FrameAddr::NULL,
             gc_frame: FrameAddr::NULL,
-            last_profiled_frame: FrameAddr::NULL,
+            frame_cache_anchor: None,
             thread_id,
             max_addrs: crate::constants::FRAME_CACHE_MAX_FRAMES,
         };

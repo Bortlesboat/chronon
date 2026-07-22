@@ -64,7 +64,7 @@ wire_offsets! {
             native_thread_id, datastack_chunk, status, current_exception, exc_state, holds_gil,
             gil_requested, gc_frame,
         }
-        missing {}
+        missing { last_profiled_frame_seq }
     }
 }
 
@@ -163,6 +163,9 @@ pub fn convert_to_canonical(src: &PyDebugOffsets312) -> Option<PyDebugOffsets> {
     let mut cookie = [0u8; 8];
     cookie.copy_from_slice(&src.cookie[..8]);
 
+    let mut thread_state: ThreadStateOffsets = src.thread_state.try_into().ok()?;
+    thread_state.last_profiled_frame_seq =
+        chronon_process::StructOffset::try_new(src.extra.last_profiled_frame_seq);
     let mut interpreter_state: InterpreterStateOffsets = src.interpreter_state.try_into().ok()?;
     interpreter_state.code_object_generation =
         chronon_process::StructOffset::try_new(src.extra.code_object_generation);
@@ -173,7 +176,7 @@ pub fn convert_to_canonical(src: &PyDebugOffsets312) -> Option<PyDebugOffsets> {
         free_threaded: src.free_threaded,
         runtime_state: src.runtime_state.try_into().ok()?,
         interpreter_state,
-        thread_state: src.thread_state.try_into().ok()?,
+        thread_state,
         err_stackitem: Some(src.err_stackitem.try_into().ok()?),
         interpreter_frame: src.interpreter_frame.try_into().ok()?,
         code_object: src.code_object.try_into().ok()?,

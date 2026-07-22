@@ -725,6 +725,21 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn patched_312_tail_exports_last_profiled_frame_sequence() {
+        let mut raw = wire_offsets_312();
+        raw.cookie[..PY_DEBUG_COOKIE.len()].copy_from_slice(PY_DEBUG_COOKIE);
+        raw.version = py_version_hex(3, 12);
+        raw.extra.last_profiled_frame_seq = 0x138;
+
+        let parsed = v312::convert_to_canonical(&raw).expect("valid patched 3.12 offsets");
+        assert_eq!(
+            parsed.thread_state.last_profiled_frame_seq,
+            Some(chronon_process::StructOffset::new(0x138))
+        );
+    }
+
     /// Pack a `PY_VERSION_HEX` with just major/minor (bits 24..32 / 16..24).
     #[cfg(target_os = "linux")]
     fn py_version_hex(major: u32, minor: u32) -> u64 {
