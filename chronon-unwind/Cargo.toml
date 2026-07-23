@@ -1,6 +1,6 @@
 [package]
 name = "chronon-unwind"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Unified Python + Native + Hybrid stack unwinding for chronon profiler"
 license = "MIT"

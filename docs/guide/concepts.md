@@ -208,7 +208,7 @@ is spent.
 
 ## Output formats
 
-Chronon produces output in six formats. Each serves a different analysis
+Chronon produces output in seven formats. Each serves a different analysis
 workflow.
 
 ### Flamegraph
@@ -255,6 +255,13 @@ similar tools. Each line is a semicolon-separated stack with a sample
 count. Useful for piping into custom analysis scripts or for tools that
 expect this de facto interchange format.
 
+### Pyroscope
+
+Streams bounded pprof windows to a Grafana Pyroscope server during capture.
+Best for continuous or centralized profiling where a local file is not the
+primary artifact. Repeat `--format` to pair it with one local output, such as
+`-f flamegraph -f pyroscope`, without sampling the target twice.
+
 ### Choosing a format
 
 | Situation | Format |
@@ -267,6 +274,7 @@ expect this de facto interchange format.
 | Production capture, minimal overhead | `binary` |
 | Mixing Chronon traces with other Chrome traces | `chrometrace` |
 | Custom scripts or FlameGraph toolchain pipelines | `stackcollapse` |
+| Continuous or centralized profiling | `pyroscope` |
 
 When in doubt, use the default `flamegraph`. It works everywhere and
 requires no additional tools.

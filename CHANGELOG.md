@@ -8,15 +8,101 @@ This file records the changes in each release.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-07-22
+
+### Added
+
+- **`chronon run -f pyroscope` streams profiles directly to Grafana
+  Pyroscope.** The exporter validates the server before attaching, uploads
+  bounded pprof windows with retries and shutdown flushing, and supports
+  service names, static labels, labels read from each target's environment,
+  tenant IDs, custom headers, and basic or bearer authentication. Pyroscope
+  settings propagate to recursively profiled subprocesses without putting
+  credentials in child command lines.
+- **A run can produce a local profile and a Pyroscope stream from the same
+  samples.** Repeat `--format`, for example `-f flamegraph -f pyroscope`;
+  Chronon accepts one local format alongside the remote stream and reports
+  the outcome of each collector independently.
+- **`chronon replay -f binary` can rewrite or merge binary profiles.** Merged
+  output preserves process IDs, timestamps, Python version, and sampling
+  interval metadata, and `--merge-downsample` adjusts the stored interval.
+  Binary merges reject inputs from different Python versions because the
+  output header can describe only one runtime.
+- **Merged subprocess runs now support live control snapshots.** A `snapshot`
+  sent to a `--subprocesses --merge` session fans out through the process tree
+  and produces one sequenced merged profile without stopping collection.
+- **`chronon run --show-stats --stats-format json`** emits machine-readable
+  sampling, unwinder, cache, impact, and failed-sample statistics.
+- **`chronon dump` accepts a bare PID** (`chronon dump 1234`) as shorthand for
+  `--pid 1234`, and live and core-file dump headers include the target command
+  line when the platform exposes it.
+- **The Python API supports open-ended and configurable binary recordings.**
+  `profile_process(duration_secs=None)` records until cancellation or target
+  exit, `compression=` controls zstd output, and `profile_self()` accepts the
+  same duration and compression controls and exposes its completed `result`.
+  Recorded `Sample` objects expose `process_id`, and `Frame` objects expose
+  `is_native`.
+- Chronon warns before profiling to a path on NFS, where streaming spool
+  writes can otherwise make sampling unexpectedly slow.
+
 ### Changed
 
-- Linux native thread discovery now polls `/proc/<pid>/task` at a bounded
-  cadence and explicitly seizes each new thread. `ThreadCreated` is now a unit
-  event. Discovery observes threads that are present during a scan.
+- **`--quiet` now leaves only warnings and errors.** Progress, status, and
+  final profile and subprocess summaries are all suppressed.
+- **CPython support is explicitly validated through 3.15.** The Python
+  bindings and hybrid native-stack evaluation-frame recognition now support
+  CPython 3.15, including free-threaded builds; later interpreter layouts are
+  rejected until they have been validated instead of being assumed compatible.
+- **`chronon dump --locals=verbose` uses large but finite safety limits.** It
+  still includes dunder and interpreter bookkeeping attributes and raises the
+  normal breadth and value limits substantially, while bounding pathological
+  or corrupt object graphs and retaining the depth limit.
+- **Locals truncation is reported consistently across value shapes.** Clipped
+  names and scalars and omitted container or object entries retain their
+  omission metadata through CLI rendering and show a counted `...(+N)` marker
+  whenever the source size is known.
+- **Profiler-impact statistics use cumulative per-thread stop time.** The
+  target-stopped percentage can exceed 100% on multithreaded targets instead
+  of being clamped to wall time, reflecting the quantity being measured.
+- **Recorded-profile metadata is more explicit in the Python API.**
+  `Profile.sample_interval_us` can be `None` when an input does not specify an
+  interval, and statement end positions and columns are populated only when
+  opcode capture is enabled.
+- **The public Rust crates now use structured process, capture, frame, and
+  error types.** Process-facing APIs use typed PIDs, stack iteration uses the
+  structured frame list, and low-level errors retain their sources. Native
+  unwinding and binary compression are now unconditional build capabilities
+  rather than Cargo features.
+- Linux native thread discovery now scans `/proc/<pid>/task` at a bounded
+  cadence and explicitly seizes discovered threads. This makes ownership and
+  shutdown deterministic, but threads that exist for less than one discovery
+  interval may not be sampled.
 
 ### Fixed
 
-- Fixed a Linux shutdown deadlock when thread creation races process exit.
+- **Prevented stale or incorrect Python stacks when CPython reuses memory.**
+  Frame-cache hits now validate CPython's frame-pop sequence, including the
+  Python 3.15 layout, and Python 3.12 code-object generation changes invalidate
+  cached names and line tables.
+- **Restored native unwinding and symbols for page-rounded split ELF
+  mappings.** Legitimate rounded mapping tails now resolve to their load
+  segment, core files use the target page size, and transient missing image
+  bases no longer poison the symbol cache with permanent `<unknown>` frames.
+- Runtime discovery skips uninitialized duplicate `libpython` mappings and
+  continues looking for the live interpreter instead of failing the attach.
+- `chronon run` now follows macOS dyld, framework-Python, native-launcher, and
+  wrapper transitions more reliably, and treats an initially unclassifiable
+  wrapper as advisory rather than rejecting the launch.
+- Fixed startup and shutdown hangs under load: traced-startup handoff waits
+  long enough for a real detach stop, profiling a direct parent no longer
+  deadlocks on a shared stderr pipe, and Linux thread creation racing process
+  exit no longer leaves an unseen ptrace stop behind.
+- Torn or freed code objects containing embedded NULs are rejected instead of
+  producing garbage function names or filenames in exported profiles.
+- Replay refuses an output path that refers to one of its inputs, including
+  through a hard link, rather than truncating the source profile.
+- `chronon dump --native-only` now rejects the Python-only `--locals` and
+  `--opcodes` options during argument parsing.
 
 ## [0.8.0] - 2026-06-22
 
@@ -485,6 +571,8 @@ First stable release.
 
 Initial release.
 
+[0.9.0]: https://github.com/hudson-trading/chronon/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/hudson-trading/chronon/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/hudson-trading/chronon/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/hudson-trading/chronon/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hudson-trading/chronon/compare/v0.5.0...v0.6.0

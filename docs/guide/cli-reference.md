@@ -98,6 +98,16 @@ For format-specific workflow details, see
 | `--gecko-skip-idle` | off | Skip idle threads in Gecko output |
 | `--full-filenames` | off | Show full file paths instead of basenames in output (useful when disambiguating identically-named files across packages) |
 
+Pyroscope output uses `http://127.0.0.1:4040` by default. Configure it with
+`--pyroscope-base-url`, `--pyroscope-service-name`, repeatable
+`--pyroscope-label KEY=VALUE`, and
+`--pyroscope-label-from-env [LABEL=]ENV_VAR`. Multi-tenant, authenticated
+servers can use `--pyroscope-tenant-id`, `--pyroscope-basic-auth`,
+`--pyroscope-bearer-token`, or repeatable `--pyroscope-header` values.
+Upload interval, timeout, queue size, and retry count are independently
+configurable. Prefer the authentication environment variables documented
+below so secrets do not appear in process listings.
+
 !!! tip "Choose output format before tuning sample settings"
 
     Start by picking the consumer workflow (`flamegraph`, Gecko, Speedscope, or binary capture).
@@ -112,6 +122,8 @@ For recursive child-process behavior and output naming, see
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--subprocesses` | off | Track and profile child processes recursively |
+| `--merge` | off | Merge a subprocess tree into one final profile (requires `--subprocesses`) |
+| `--merge-downsample <N>` | off | Keep every Nth logical sample per process in merged output (requires `--merge`) |
 | `--poll-interval <DURATION>` | `500ms` | How often to scan for new child processes. Accepts unit suffixes (`500ms`, `1s`); bare numbers are milliseconds. |
 | `--startup-timeout <DURATION>` | `500ms` | How long to wait after the initial traced attach for the target's Python runtime to become ready. Accepts unit suffixes; bare numbers are milliseconds. Increase for targets with heavy import paths (large ML stacks). |
 
@@ -141,7 +153,7 @@ Supported commands:
 
 | Command | Description |
 |---------|-------------|
-| `snapshot` | Flush current data to disk with a sequenced filename, continue profiling |
+| `snapshot` | Flush current data to disk with a sequenced filename, continue profiling. Under `--subprocesses --merge`, fan out to descendants and produce one merged snapshot. |
 | `stop` | Stop profiling gracefully |
 | `enable` | Resume sample collection (after a previous `disable`) |
 | `disable` | Pause sample collection; profiling continues but samples are discarded |
@@ -152,6 +164,7 @@ Supported commands:
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--show-stats` | off | Display detailed error statistics after profiling |
+| `--stats-format <FORMAT>` | `text` | Format for `--show-stats`: `text` or machine-readable `json` |
 | `--quiet`, `-q` | off | Suppress progress, status, and summary output. Only warnings and errors are still printed. Wins over `--show-stats`. Propagates to subprocess profilers when `--subprocesses` is set. |
 
 `--show-stats` is where Chronon politely explains why reality disagreed with your assumptions.
@@ -228,6 +241,7 @@ printf 'stop\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
 Capture a single-shot stack trace from a live process or core file.
 
 ```
+chronon dump <PID> [OPTIONS]
 chronon dump --pid <PID> [OPTIONS]
 chronon dump --core <FILE> [OPTIONS]
 ```
@@ -238,7 +252,8 @@ One of these is required:
 
 | Option | Description |
 |--------|-------------|
-| `--pid <PID>`, `-p <PID>` | Process ID to dump |
+| `<PID>` | Process ID to dump, as a positional shorthand |
+| `--pid <PID>`, `-p <PID>` | Process ID to dump (equivalent to positional `<PID>`) |
 | `--core <FILE>`, `-c <FILE>` | Core file to analyze (Linux only) |
 
 
@@ -426,11 +441,13 @@ chronon replay <INPUT> [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse`. Note that `binary` is not a replay output (the binary input is what you started with). |
+| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse` |
 | `--output <FILE>`, `-o <FILE>` | auto | Output file path |
 | `--opcodes` | off | Insert synthetic per-frame opcode markers into the replayed output (requires the original profile to have been captured with `--opcodes`) |
 | `--full-filenames` | off | Show full file paths instead of basenames in output |
 | `--hide-importlib` | off | Drop importlib bootstrap frames from the replayed output. Useful when the binary was captured with `--show-importlib`; under the default capture, the bootstrap frames are already gone and this flag is a no-op. |
+| `--merge` | off | Merge multiple input profiles into one output; supported by `binary`, `gecko`, `speedscope`, and `chrometrace` |
+| `--merge-downsample <N>` | off | Keep every Nth logical sample per process while merging |
 
 !!! note "Progress and intermediate files"
 
@@ -456,6 +473,9 @@ chronon replay profile.bin --format gecko -o profile.gecko.json
 # Replay to Speedscope format
 chronon replay profile.bin --format speedscope -o profile.speedscope.json
 
+# Merge subprocess spools into another binary profile
+chronon replay profile.*.bin --merge --format binary -o merged.bin
+
 # Replay as collapsed stacks with synthetic opcode frames
 chronon replay profile.bin --format stackcollapse --opcodes -o profile.folded
 ```
@@ -472,6 +492,8 @@ chronon replay profile.bin --format stackcollapse --opcodes -o profile.folded
 | `DEBUGINFOD_URLS` | Space-separated list of debuginfod server URLs for symbol resolution |
 | `CHRONON_DEBUG_DIRS` | Colon-separated list of directories to search for `.build-id` debug files |
 | `CHRONON_DEBUGINFOD_CACHE_DIR` | Directory for caching downloaded debuginfod files |
+| `CHRONON_PYROSCOPE_BASIC_AUTH` | Pyroscope credentials as `USER:PASSWORD` |
+| `CHRONON_PYROSCOPE_BEARER_TOKEN` | Pyroscope bearer token |
 
 ## See also
 

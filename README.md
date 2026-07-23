@@ -66,7 +66,7 @@ Open `profile.svg` in your browser for an interactive visualization.
 Get an instant snapshot of what all threads are doing:
 
 ```bash
-chronon dump --pid <PID>
+chronon dump <PID>
 ```
 
 ### Analyze a Core Dump
@@ -143,7 +143,7 @@ chronon/
 ├── chronon-unwind/         # Frame-pointer and DWARF unwinding
 ├── chronon-python-engine/  # Python frame walking and local variable inspection
 ├── chronon-native-engine/  # Native stack unwinding and symbol resolution
-├── chronon-formats/        # Output format serializers (flamegraph, gecko, speedscope, binary, chrometrace, stackcollapse)
+├── chronon-formats/        # Local output serializers and the Pyroscope exporter
 ├── chronon/                # CLI and high-level API
 └── chronon-py/             # Python bindings
 ```
@@ -182,7 +182,8 @@ Options:
       --startup-timeout <MS>  Startup probe timeout after initial traced attach [default: 500]
       --control <SPEC>        Runtime control channel: fifo:<path> or unix:<path>
       --show-stats            Print unwinder and failed-sample statistics after profiling
-  -q, --quiet                 Suppress progress and status output (warnings/errors and summary still print)
+      --stats-format <FORMAT> Stats output format: text|json [default: text]
+  -q, --quiet                 Suppress all output except warnings and errors
 ```
 
 Repeat `--format` to write one local profile while also streaming the same
@@ -218,6 +219,7 @@ printf 'stop\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
 Single-shot stack dump with source code.
 
 ```
+chronon dump <PID> [OPTIONS]
 chronon dump --pid <PID> [OPTIONS]
 chronon dump --core <FILE> [OPTIONS]
 
@@ -245,16 +247,19 @@ Replay a binary profile into different output formats.
 chronon replay <INPUT> [OPTIONS]
 
 Options:
-  -f, --format <FORMAT>     Output format: flamegraph|gecko|speedscope|chrometrace|stackcollapse [default: flamegraph]
+  -f, --format <FORMAT>     Output format: flamegraph|binary|gecko|speedscope|chrometrace|stackcollapse [default: flamegraph]
   -o, --output <FILE>       Output file path (default depends on format)
       --opcodes             Insert synthetic per-frame opcode frames into the replayed output
       --full-filenames      Show full file paths instead of basenames in output
+      --merge               Merge multiple profiles into one output
+      --merge-downsample N  Keep every Nth logical sample per process while merging
 ```
 
 Examples:
 ```bash
 chronon replay profile.bin                              # flamegraph SVG
 chronon replay profile.bin -f speedscope -o out.json    # speedscope JSON
+chronon replay profile.*.bin --merge -f binary -o merged.bin
 ```
 
 ### benchmark
