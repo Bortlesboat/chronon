@@ -31,6 +31,8 @@ pub type Result<T> = std::result::Result<T, SpawnTraceError>;
 pub enum SpawnTraceWait {
     /// Waiting for the child's first traced stop after `TRACEME`.
     InitialTraceStop,
+    /// Waiting for the traced child to stop before detaching.
+    DetachStop,
 }
 
 impl SpawnTraceWait {
@@ -38,6 +40,7 @@ impl SpawnTraceWait {
     pub const fn description(self) -> &'static str {
         match self {
             Self::InitialTraceStop => "initial trace stop",
+            Self::DetachStop => "detach stop",
         }
     }
 }
@@ -133,6 +136,7 @@ fn wait_for_startup_stop(
     deadline: Instant,
     wait_flags: WaitPidFlag,
     is_startup_stop: fn(&WaitStatus) -> bool,
+    wait: SpawnTraceWait,
 ) -> Result<Option<ProcessExit>> {
     loop {
         match waitpid(pid, Some(wait_flags)) {
@@ -140,6 +144,7 @@ fn wait_for_startup_stop(
                 tracing::trace!(
                     target: "chronon::ptrace::startup",
                     pid = pid.as_raw(),
+                    wait = wait.description(),
                     "startup trace stop reached"
                 );
                 return Ok(None);
@@ -150,7 +155,8 @@ fn wait_for_startup_stop(
                     target: "chronon::ptrace::startup",
                     pid = pid.as_raw(),
                     ?status,
-                    "startup tracee exited before initial stop"
+                    wait = wait.description(),
+                    "startup tracee exited while waiting for trace stop"
                 );
                 return terminal_process_exit(status).map(Some);
             }
@@ -178,9 +184,10 @@ fn wait_for_startup_stop(
             tracing::debug!(
                 target: "chronon::ptrace::startup",
                 pid = pid.as_raw(),
-                "startup timed out waiting for initial trace stop"
+                wait = wait.description(),
+                "startup timed out waiting for trace stop"
             );
-            return Err(SpawnTraceError::timed_out(SpawnTraceWait::InitialTraceStop));
+            return Err(SpawnTraceError::timed_out(wait));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -233,7 +240,13 @@ fn stop_tracee_for_cleanup(
         ));
     }
 
-    wait_for_startup_stop(pid, deadline, wait_flags, is_startup_stop)
+    wait_for_startup_stop(
+        pid,
+        deadline,
+        wait_flags,
+        is_startup_stop,
+        SpawnTraceWait::DetachStop,
+    )
 }
 
 /// A platform-independent trace session attached to a spawned child.

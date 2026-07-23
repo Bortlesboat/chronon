@@ -46,6 +46,7 @@ impl SpawnTraceSessionImpl {
             Instant::now() + config.initial_attach_timeout,
             startup_wait_flags(),
             is_startup_stop,
+            super::SpawnTraceWait::InitialTraceStop,
         )? {
             return Err(SpawnTraceError::process_gone(exit));
         }
@@ -252,25 +253,12 @@ fn detach_tracee(pid: Pid, detach_stop_timeout: Duration) -> Result<Option<Proce
             );
         }
     }
-    let recovered_exit = match stop_tracee_for_cleanup(
+    let recovered_exit = stop_tracee_for_cleanup(
         pid,
         Instant::now() + detach_stop_timeout,
         startup_wait_flags(),
         is_startup_stop,
-    ) {
-        Ok(exit) => exit,
-        Err(err) => {
-            // This is often benign: the process may have exited between the
-            // initial detach attempt and the forced stop.
-            tracing::trace!(
-                target: "chronon::ptrace::startup",
-                pid = pid.as_raw(),
-                error = %err,
-                "linux startup detach cleanup stop failed (may be benign if process exited)"
-            );
-            None
-        }
-    };
+    )?;
     if let Err(err) = ptrace::detach(pid, Some(Signal::SIGCONT)) {
         if !is_benign_detach_error(err) {
             return Err(SpawnTraceError::operation("ptrace detach", err));

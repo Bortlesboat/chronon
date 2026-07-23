@@ -27,9 +27,8 @@ const STARTUP_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 /// Minimum interval between repeated debug progress updates while startup is
 /// still waiting for Python readiness.
 const STARTUP_DEBUG_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
-/// How long to wait for a ptrace-stop when forcing one during detach cleanup.
-pub(super) const STARTUP_DETACH_STOP_TIMEOUT: Duration = Duration::from_millis(250);
-
+/// How long to wait for a ptrace-stop when handing off from startup tracing.
+const STARTUP_DETACH_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Throttle interval for forked-child probing inside the startup loop.
 ///
 /// `python_child_pids` enumerates the wrapper's direct children and probes
@@ -731,6 +730,7 @@ mod tests {
 
         let (_token, deadlines) = attach_traced_startup(42, context, |_pid, config| {
             assert_eq!(config.initial_attach_timeout, Duration::from_secs(2));
+            assert_eq!(config.detach_stop_timeout, Duration::from_secs(2));
             std::thread::sleep(Duration::from_millis(50));
             Ok::<_, SpawnTraceError>(())
         })

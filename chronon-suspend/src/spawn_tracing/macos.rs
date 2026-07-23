@@ -49,6 +49,7 @@ impl SpawnTraceSessionImpl {
             Instant::now() + config.initial_attach_timeout,
             startup_wait_flags(),
             is_startup_stop,
+            super::SpawnTraceWait::InitialTraceStop,
         )? {
             return Err(SpawnTraceError::process_gone(exit));
         }
