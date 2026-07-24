@@ -8,7 +8,8 @@ use chronon_suspend::spawn_tracing::{SpawnTraceError, SpawnTraceWait};
 use chronon_suspend::ProcessExit;
 
 use crate::cli::output::{
-    permission_error_diagnostic, CliDiagnostic, UnsupportedPythonRuntimeMessage,
+    permission_error_diagnostic, source_error_diagnostic, CliDiagnostic,
+    UnsupportedPythonRuntimeMessage,
 };
 
 use super::types::{detect_unsupported_python_runtime_from_executable, StartupProbeContext};
@@ -164,6 +165,17 @@ impl PartialEq for StartupError {
 impl Eq for StartupError {}
 
 impl StartupError {
+    fn is_permission_denied(&self) -> bool {
+        match self {
+            Self::ChildStatus { source } => source.kind() == std::io::ErrorKind::PermissionDenied,
+            Self::PermissionDenied { .. } => true,
+            Self::Cleanup { startup, .. } => startup.is_permission_denied(),
+            Self::ChildDiscovery { source, .. } => source.is_permission_denied(),
+            Self::Classification { source, .. } => source.is_permission_denied(),
+            _ => false,
+        }
+    }
+
     /// Create an [`Operation`](Self::Operation) error.
     pub(super) fn operation(
         step: &'static str,
@@ -242,12 +254,15 @@ impl StartupError {
 
 impl StartupError {
     pub(crate) fn into_diagnostic(self, command: &str, executable: &str) -> CliDiagnostic {
+        let permission_denied = self.is_permission_denied();
         match self {
-            Self::ChildStatus { source } => CliDiagnostic::error(
+            Self::ChildStatus { source } => source_error_diagnostic(
                 "Chronon couldn't check whether the spawned process was still running.",
-            )
-            .cause(source.to_string())
-            .fix("Retry the command. If this keeps happening, capture the full diagnostic and report it."),
+                "",
+                &source,
+                permission_denied,
+                "Retry the command. If this keeps happening, capture the full diagnostic and report it.",
+            ),
             Self::ProcessGone(exit) => process_gone_diagnostic(command, executable, exit),
             Self::Cleanup { startup, cleanup } => startup
                 .into_diagnostic(command, executable)
@@ -271,31 +286,39 @@ impl StartupError {
                 CliDiagnostic::error(summary),
                 &chronon::Error::PermissionDenied(detail),
             ),
-            Self::Operation { step, source } => CliDiagnostic::error(
+            Self::Operation { step, source } => source_error_diagnostic(
                 "Chronon hit an operating-system error while preparing the spawned process for profiling.",
-            )
-            .cause(format!("{step} failed: {source}"))
-            .fix("Retry the command. If this keeps happening, capture the full diagnostic and report it."),
+                format!("{step} failed"),
+                source.as_ref(),
+                permission_denied,
+                "Retry the command. If this keeps happening, capture the full diagnostic and report it.",
+            ),
             Self::Invariant { detail } => CliDiagnostic::error(
                 "Chronon reached an invalid internal startup state.",
             )
             .cause(detail)
             .fix("Retry the command. If this keeps happening, capture the full diagnostic and report it."),
-            Self::Trace(error) => CliDiagnostic::error(
+            Self::Trace(error) => source_error_diagnostic(
                 "Chronon hit an operating-system error while tracing the spawned process.",
-            )
-            .cause(error.to_string())
-            .fix("Retry the command. If this keeps happening, capture the full diagnostic and report it."),
-            Self::ChildDiscovery { root_pid, source } => CliDiagnostic::error(
+                "",
+                &error,
+                permission_denied,
+                "Retry the command. If this keeps happening, capture the full diagnostic and report it.",
+            ),
+            Self::ChildDiscovery { root_pid, source } => source_error_diagnostic(
                 "Chronon couldn't inspect the spawned process tree.",
-            )
-            .cause(format!("Failed to discover children of process {root_pid}: {source}"))
-            .fix("Retry the command. If this persists, check access to the target process tree."),
-            Self::Classification { pid, source } => CliDiagnostic::error(
+                format!("Failed to discover children of process {root_pid}"),
+                &source,
+                permission_denied,
+                "Retry the command. If this persists, check access to the target process tree.",
+            ),
+            Self::Classification { pid, source } => source_error_diagnostic(
                 "Chronon couldn't classify the spawned process executable.",
-            )
-            .cause(format!("Failed to classify process {pid}: {source}"))
-            .fix("Check that the target executable is readable and is a valid native binary."),
+                format!("Failed to classify process {pid}"),
+                &source,
+                permission_denied,
+                "Check that the target executable is readable and is a valid native binary.",
+            ),
         }
     }
 }
@@ -383,6 +406,7 @@ pub(super) fn attached_pid_startup_diagnostic(
     startup_timeout: Duration,
     error: StartupError,
 ) -> CliDiagnostic {
+    let permission_denied = error.is_permission_denied();
     match error {
         StartupError::ProcessGone(exit) => CliDiagnostic::error(
             "The target process exited before Chronon could begin sampling.",
@@ -406,42 +430,90 @@ pub(super) fn attached_pid_startup_diagnostic(
             CliDiagnostic::error(summary),
             &chronon::Error::PermissionDenied(detail),
         ),
-        StartupError::Operation { step, source } => CliDiagnostic::error(
+        StartupError::Operation { step, source } => source_error_diagnostic(
             "Chronon hit an operating-system error while probing the target process for startup readiness.",
-        )
-        .cause(format!("{step} failed: {source}"))
-        .fix("Retry the attach. If this keeps happening, capture the diagnostic and report it."),
-        StartupError::Trace(error) => CliDiagnostic::error(
+            format!("{step} failed"),
+            source.as_ref(),
+            permission_denied,
+            "Retry the attach. If this keeps happening, capture the diagnostic and report it.",
+        ),
+        StartupError::Trace(error) => source_error_diagnostic(
             "Chronon hit an operating-system error while tracing the target during startup.",
-        )
-        .cause(error.to_string())
-        .fix("Retry the attach. If this keeps happening, capture the diagnostic and report it."),
+            "",
+            &error,
+            permission_denied,
+            "Retry the attach. If this keeps happening, capture the diagnostic and report it.",
+        ),
         StartupError::Invariant { detail } => CliDiagnostic::error(
             "Chronon reached an invalid internal startup state.",
         )
         .cause(detail)
         .fix("Retry the attach. If this keeps happening, capture the diagnostic and report it."),
-        StartupError::ChildDiscovery { root_pid, source } => CliDiagnostic::error(
+        StartupError::ChildDiscovery { root_pid, source } => source_error_diagnostic(
             "Chronon couldn't inspect the target process tree.",
-        )
-        .cause(format!("Failed to discover children of process {root_pid}: {source}"))
-        .fix("Retry the attach. If this persists, check access to the target process tree."),
+            format!("Failed to discover children of process {root_pid}"),
+            &source,
+            permission_denied,
+            "Retry the attach. If this persists, check access to the target process tree.",
+        ),
         StartupError::Classification {
             pid: classified_pid,
             source,
-        } => CliDiagnostic::error("Chronon couldn't classify the target process executable.")
-            .cause(format!("Failed to classify process {classified_pid}: {source}"))
-            .fix("Check that the process executable and memory mappings are readable."),
-        StartupError::ChildStatus { source } => CliDiagnostic::error(
+        } => source_error_diagnostic(
+            "Chronon couldn't classify the target process executable.",
+            format!("Failed to classify process {classified_pid}"),
+            &source,
+            permission_denied,
+            "Check that the process executable and memory mappings are readable.",
+        ),
+        StartupError::ChildStatus { source } => source_error_diagnostic(
             "Chronon couldn't check whether the target process was still running.",
-        )
-        .cause(source.to_string())
-        .fix(format!(
-            "Retry the attach to `{}`. If this keeps happening, capture the full diagnostic and report it.",
-            program_display_name(executable)
-        )),
+            "",
+            &source,
+            permission_denied,
+            format!(
+                "Retry the attach to `{}`. If this keeps happening, capture the full diagnostic and report it.",
+                program_display_name(executable)
+            ),
+        ),
         StartupError::Cleanup { startup, .. } => {
             attached_pid_startup_diagnostic(pid, executable, startup_timeout, *startup)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn classification_error(code: i32) -> StartupError {
+        StartupError::Classification {
+            pid: 123,
+            source: chronon_process::startup::ExecutableClassificationError::ProcessMappings {
+                pid: 123,
+                source: std::io::Error::from_raw_os_error(code),
+            },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_errors_preserve_typed_permission_category() {
+        assert!(classification_error(libc::EACCES).is_permission_denied());
+        assert!(StartupError::ChildStatus {
+            source: std::io::Error::from_raw_os_error(libc::EPERM),
+        }
+        .is_permission_denied());
+        assert!(StartupError::ChildDiscovery {
+            root_pid: 123,
+            source: chronon::Error::PermissionDenied("test".to_owned()),
+        }
+        .is_permission_denied());
+        assert!(!classification_error(libc::ENOENT).is_permission_denied());
+        assert!(!StartupError::ChildStatus {
+            source: std::io::Error::from_raw_os_error(libc::ENOENT),
+        }
+        .is_permission_denied());
     }
 }

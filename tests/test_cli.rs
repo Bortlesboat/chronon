@@ -1257,6 +1257,22 @@ outer_function()
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn test_dump_missing_core_reports_open_error() {
+        let directory = TempDir::new().expect("tempdir");
+        let core_path = directory.path().join("missing.core");
+        let output = run_chronon(&["dump", "--core", core_path.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty(), "unexpected stdout: {output:?}");
+        assert!(
+            stderr.contains(core_path.to_str().unwrap()),
+            "diagnostic did not identify the core path: {stderr}"
+        );
+    }
+
+    #[test]
     fn test_dump_subprocesses_dumps_child_processes() {
         // GIVEN a Python parent that spawns a Python child; both connect to the
         // listener and signal readiness before sleeping in distinctly-named

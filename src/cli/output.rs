@@ -395,12 +395,53 @@ pub fn ensure_process_exists(pid: i32) {
     match process_liveness(Pid::from_raw(pid)) {
         Ok(ProcessLiveness::Alive) => {}
         Ok(ProcessLiveness::Gone) => fatal_with(process_missing_diagnostic(pid)),
-        Err(error) => fatal_with(
-            CliDiagnostic::error(format!("Chronon couldn't inspect process {pid}."))
-                .cause(error.to_string())
-                .fix("Check the PID and process permissions, then retry."),
-        ),
+        Err(error) => fatal_with(target_error_diagnostic(
+            format!("Chronon couldn't inspect process {pid}."),
+            &error,
+        )),
     }
+}
+
+pub(crate) fn error_chain_summary(error: &(dyn Error + 'static)) -> String {
+    let outer = error.to_string();
+    let mut root = error;
+    while let Some(source) = root.source() {
+        root = source;
+    }
+    let root = root.to_string();
+
+    if outer.trim().is_empty() {
+        return root;
+    }
+    if root.trim().is_empty() || outer.ends_with(&root) {
+        return outer;
+    }
+    format!("{outer}: {root}")
+}
+
+pub(crate) fn source_error_diagnostic(
+    summary: impl Into<String>,
+    context: impl AsRef<str>,
+    source: &(dyn Error + 'static),
+    permission_denied: bool,
+    fallback_fix: impl Into<String>,
+) -> CliDiagnostic {
+    let context = context.as_ref();
+    let chain = error_chain_summary(source);
+    let cause = if context.is_empty() {
+        chain
+    } else {
+        format!("{context}: {chain}")
+    };
+
+    if permission_denied {
+        return permission_error_diagnostic(
+            CliDiagnostic::error(summary),
+            &ChrononError::PermissionDenied(cause),
+        );
+    }
+
+    CliDiagnostic::error(summary).cause(cause).fix(fallback_fix)
 }
 
 fn add_permission_guidance(mut message: CliDiagnostic) -> CliDiagnostic {
@@ -565,7 +606,7 @@ pub fn target_error_diagnostic(summary: impl Into<String>, err: &ChrononError) -
     if err.is_permission_denied() {
         permission_error_diagnostic(CliDiagnostic::error(summary), err)
     } else {
-        CliDiagnostic::error(summary).cause(err.to_string())
+        CliDiagnostic::error(summary).cause(error_chain_summary(err))
     }
 }
 

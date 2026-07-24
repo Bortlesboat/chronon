@@ -449,6 +449,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_error_wrappers_preserve_os_error_codes() {
+        for (error, expected_code) in [
+            (
+                NativeError::Io(std::io::Error::from_raw_os_error(libc::EACCES)),
+                libc::EACCES,
+            ),
+            (
+                NativeError::Process(Error::Io(std::io::Error::from_raw_os_error(libc::EPERM))),
+                libc::EPERM,
+            ),
+        ] {
+            let error = map_native_error(error);
+            assert!(error.is_permission_denied());
+            assert_eq!(error.os_error_code(), Some(expected_code));
+        }
+
+        let error = map_native_error(NativeError::Io(std::io::Error::from_raw_os_error(
+            libc::ENOENT,
+        )));
+        assert!(!error.is_permission_denied());
+        assert_eq!(error.os_error_code(), Some(libc::ENOENT));
+    }
+
+    #[test]
     fn test_native_config_default() {
         let config = NativeConfig::default();
         assert!(config.symbolize);

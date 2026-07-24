@@ -111,6 +111,24 @@ pub enum ExecutableClassificationError {
 }
 
 impl ExecutableClassificationError {
+    /// Whether executable inspection failed because the operating system denied access.
+    #[must_use]
+    pub fn is_permission_denied(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::ProcessExecutable { source, .. } | Self::ProcessMappings { source, .. } => {
+                source.kind() == std::io::ErrorKind::PermissionDenied
+            }
+            Self::Open { source, .. } | Self::Map { source, .. } => {
+                source.kind() == std::io::ErrorKind::PermissionDenied
+            }
+            #[cfg(target_os = "macos")]
+            Self::ProcessExecutableInspection { source, .. }
+            | Self::MappedImages { source, .. } => source.is_permission_denied(),
+            _ => false,
+        }
+    }
+
     /// Whether process inspection lost a race with `exec` or process exit.
     ///
     /// Callers iterating a process-tree snapshot should discard the affected
@@ -253,6 +271,19 @@ pub fn lib_name_matches_libpython(lib: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_classification_distinguishes_permission_errors() {
+        let error = |code| ExecutableClassificationError::ProcessMappings {
+            pid: 123,
+            source: std::io::Error::from_raw_os_error(code),
+        };
+
+        assert!(error(libc::EACCES).is_permission_denied());
+        assert!(error(libc::EPERM).is_permission_denied());
+        assert!(!error(libc::ENOENT).is_permission_denied());
+    }
 
     #[test]
     fn libpython_match_validates_version() {

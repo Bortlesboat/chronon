@@ -18,9 +18,10 @@ use crate::cli::formatter::{DisplayFilters, FrameFormatter};
 use crate::cli::native_unwinder::CoreNativeOnlyUnwinder;
 use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::{
-    detected_unsupported_python_runtime, fatal_with, non_python_summary, print_no_frames,
-    print_thread_header, process_missing_diagnostic, symbols, target_pid_diagnostic, warn_with,
-    with_buffered_stdout, write_summary_line, CliDiagnostic, UnsupportedPythonRuntimeMessage,
+    detected_unsupported_python_runtime, error_chain_summary, fatal_with, non_python_summary,
+    print_no_frames, print_thread_header, process_missing_diagnostic, symbols,
+    target_pid_diagnostic, warn_with, with_buffered_stdout, write_summary_line, CliDiagnostic,
+    UnsupportedPythonRuntimeMessage,
 };
 use crate::cli::source::SourceProvider;
 use crate::cli::unwinder::AnyUnwinder;
@@ -46,39 +47,27 @@ fn dump_native_only_live(
         match AnyUnwinder::create_native_only(pid, ProfilingMode::All, native_config, false) {
             Ok(unwinder) => unwinder,
             Err(err) => {
-                return Ok(warn_or_fatal(
-                    role,
-                    pid,
-                    opts.capture,
-                    &err.to_string(),
-                    || {
-                        target_error_diagnostic(
-                            format!(
-                                "Chronon couldn't attach to process {pid} for native-only dumping."
-                            ),
-                            &err,
-                        )
-                    },
-                ))
+                return Ok(warn_or_fatal(role, pid, opts.capture, &err, || {
+                    target_error_diagnostic(
+                        format!(
+                            "Chronon couldn't attach to process {pid} for native-only dumping."
+                        ),
+                        &err,
+                    )
+                }))
             }
         };
     let mut unwinder = match unwinder.init(ThreadSelection::AllThreads) {
         Ok(unwinder) => unwinder,
         Err(err) => {
-            return Ok(warn_or_fatal(
-                role,
-                pid,
-                opts.capture,
-                &err.to_string(),
-                || {
-                    target_error_diagnostic(
+            return Ok(warn_or_fatal(role, pid, opts.capture, &err, || {
+                target_error_diagnostic(
                     format!(
                         "Chronon attached to process {pid}, but native-only dumping could not be initialized."
                     ),
                     &err,
                 )
-                },
-            ))
+            }))
         }
     };
     let source_desc = format!("PID {pid}");
@@ -111,7 +100,7 @@ fn create_core_native_unwinder(
                     "Chronon couldn't open core file `{}` for native-only analysis.",
                     core_path.display()
                 ))
-                .cause(e.to_string())
+                .cause(error_chain_summary(&e))
                 .fix("Check that the core-file path is correct and readable, and that any companion binaries are still available."),
             )
         })
@@ -139,7 +128,7 @@ fn run_core_native_only_dump(
                     CliDiagnostic::warning(
                         "Python-aware core unwinding failed, so Chronon will fall back to pure native core unwinding.",
                     )
-                    .cause(err.to_string()),
+                    .cause(error_chain_summary(&err)),
                 );
             }
 
@@ -224,13 +213,13 @@ fn warn_or_fatal(
     role: TargetRole,
     pid: i32,
     capture: crate::cli::CaptureOptions,
-    reason: &str,
+    error: &impl Display,
     rich: impl FnOnce() -> CliDiagnostic,
 ) -> LiveDumpOutcome {
     match role {
         TargetRole::Primary => fatal_with(rich()),
         TargetRole::Subprocess => {
-            log_subprocess_warning(pid, capture, reason);
+            log_subprocess_warning(pid, capture, error.to_string());
             LiveDumpOutcome::Failed
         }
     }
@@ -498,8 +487,19 @@ fn live_cmdline_for_pid(_pid: i32) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn core_file_cmdline(core_path: &Path) -> io::Result<Option<String>> {
-    chronon::CoreFileProcess::command_line_from_path(core_path).map_err(io::Error::other)
+fn core_file_cmdline(core_path: &Path) -> Option<String> {
+    match chronon::CoreFileProcess::command_line_from_path(core_path) {
+        Ok(command_line) => command_line,
+        Err(error) => {
+            tracing::debug!(
+                target: "chronon::dump",
+                path = %core_path.display(),
+                %error,
+                "could not read command line from core file"
+            );
+            None
+        }
+    }
 }
 
 pub fn run(target: DumpTarget, lib_method: &CoreLibMethod, opts: &DumpOptions) -> io::Result<()> {
@@ -549,7 +549,7 @@ fn dispatch_dump(
 
                 let header = DumpHeader::new(
                     format!("core file {}", core_path.display()),
-                    core_file_cmdline(&core_path)?,
+                    core_file_cmdline(&core_path),
                 );
 
                 if opts.capture.native_only() {
@@ -567,7 +567,7 @@ fn dispatch_dump(
                                         "Chronon couldn't open core file `{}` for hybrid analysis.",
                                         core_path.display()
                                     ))
-                                    .cause(e.to_string())
+                                    .cause(error_chain_summary(&e))
                                     .fix("Check that the core file and matching binaries are present and readable."),
                                 )
                             });
@@ -580,7 +580,7 @@ fn dispatch_dump(
                                     "Chronon couldn't open core file `{}`.",
                                     core_path.display()
                                 ))
-                                .cause(e.to_string())
+                                .cause(error_chain_summary(&e))
                                 .fix("Check that the core-file path is correct and readable."),
                             )
                         });
@@ -589,7 +589,7 @@ fn dispatch_dump(
                             CliDiagnostic::error(
                                 "Chronon couldn't apply the core-file configuration.",
                             )
-                            .cause(error.to_string()),
+                            .cause(error_chain_summary(&error)),
                         );
                     }
                     let mut unwinder = unwinder
@@ -599,7 +599,7 @@ fn dispatch_dump(
                                 "Chronon opened core file `{}`, but analysis could not be initialized.",
                                 core_path.display()
                             ))
-                            .cause(e.to_string())
+                            .cause(error_chain_summary(&e))
                             .fix("Make sure the core file matches the target binaries and Python runtime.");
                             fatal_with(diagnostic)
                         });
@@ -651,13 +651,25 @@ fn dump_live_pid(
     config: &chronon::UnwinderConfig,
     role: TargetRole,
 ) -> io::Result<LiveDumpOutcome> {
-    if process_liveness(Pid::from_raw(p)).map_err(io::Error::other)? == ProcessLiveness::Gone {
-        return Ok(skip_or_fatal(
-            role,
-            p,
-            "exited before Chronon could attach",
-            || process_missing_diagnostic(p),
-        ));
+    match process_liveness(Pid::from_raw(p)) {
+        Ok(ProcessLiveness::Alive) => {}
+        Ok(ProcessLiveness::Gone) => {
+            return Ok(skip_or_fatal(
+                role,
+                p,
+                "exited before Chronon could attach",
+                || process_missing_diagnostic(p),
+            ));
+        }
+        Err(error) => {
+            return Ok(warn_or_fatal(role, p, opts.capture, &error, || {
+                target_pid_diagnostic(
+                    format!("Chronon couldn't inspect process {p} before dumping."),
+                    &error,
+                    p,
+                )
+            }));
+        }
     }
 
     tracing::debug!(
@@ -704,21 +716,13 @@ fn dump_live_pid(
             if matches!(role, TargetRole::Primary) {
                 dump_python_runtime_diagnostics_for_failure(p);
             }
-            return Ok(warn_or_fatal(
-                role,
-                p,
-                opts.capture,
-                &err.to_string(),
-                || {
-                    target_pid_diagnostic(
-                        format!(
-                            "Chronon couldn't determine whether process {p} is running Python."
-                        ),
-                        &err,
-                        p,
-                    )
-                },
-            ));
+            return Ok(warn_or_fatal(role, p, opts.capture, &err, || {
+                target_pid_diagnostic(
+                    format!("Chronon couldn't determine whether process {p} is running Python."),
+                    &err,
+                    p,
+                )
+            }));
         }
     }
 
@@ -734,19 +738,13 @@ fn dump_live_pid(
             if matches!(role, TargetRole::Primary) {
                 dump_python_runtime_diagnostics_for_failure(p);
             }
-            return Ok(warn_or_fatal(
-                role,
-                p,
-                opts.capture,
-                &err.to_string(),
-                || {
-                    target_pid_diagnostic(
-                        format!("Chronon couldn't attach to process {p} for dumping."),
-                        &err,
-                        p,
-                    )
-                },
-            ));
+            return Ok(warn_or_fatal(role, p, opts.capture, &err, || {
+                target_pid_diagnostic(
+                    format!("Chronon couldn't attach to process {p} for dumping."),
+                    &err,
+                    p,
+                )
+            }));
         }
     };
     tracing::debug!(
@@ -760,19 +758,15 @@ fn dump_live_pid(
             if matches!(role, TargetRole::Primary) {
                 dump_python_runtime_diagnostics_for_failure(p);
             }
-            return Ok(warn_or_fatal(
-                role,
-                p,
-                opts.capture,
-                &err.to_string(),
-                || {
-                    target_pid_diagnostic(
-                        format!("Chronon attached to process {p}, but dumping could not be initialized."),
-                        &err,
-                        p,
-                    )
-                },
-            ));
+            return Ok(warn_or_fatal(role, p, opts.capture, &err, || {
+                target_pid_diagnostic(
+                    format!(
+                        "Chronon attached to process {p}, but dumping could not be initialized."
+                    ),
+                    &err,
+                    p,
+                )
+            }));
         }
     };
     let source_desc = format!("PID {p}");
@@ -794,15 +788,28 @@ fn dump_descendants(
     config: &chronon::UnwinderConfig,
 ) -> io::Result<()> {
     let mut descendants: Vec<i32> =
-        chronon_process::children::discover_all_descendants(Pid::from_raw(root))
-            .map_err(io::Error::other)?
-            .into_iter()
-            .map(Pid::as_raw)
-            .collect();
+        match chronon_process::children::discover_all_descendants(Pid::from_raw(root)) {
+            Ok(descendants) => descendants,
+            Err(error) => fatal_with(target_pid_diagnostic(
+                format!("Chronon couldn't inspect subprocesses under process {root}."),
+                &error,
+                root,
+            )),
+        }
+        .into_iter()
+        .map(Pid::as_raw)
+        .collect();
     // Never dump Chronon itself: when the target is an ancestor of this process,
     // discovery includes our own PID and we'd try to attach to ourselves.
     let self_pid =
-        chronon_process::process_id_from_u32(std::process::id()).map_err(io::Error::other)?;
+        chronon_process::process_id_from_u32(std::process::id()).unwrap_or_else(|error| {
+            fatal_with(
+                CliDiagnostic::error(
+                    "Chronon couldn't identify its own process while scanning subprocesses.",
+                )
+                .cause(error_chain_summary(&error)),
+            )
+        });
     descendants.retain(|&pid| pid != self_pid);
     // Sort for stable, predictable output regardless of discovery order.
     descendants.sort_unstable();
@@ -857,7 +864,19 @@ fn run_dump<U: InitUnwinder>(
     opts: &DumpOptions,
     role: TargetRole,
 ) -> io::Result<LiveDumpOutcome> {
-    let v = unwinder.python_version().map_err(io::Error::other)?;
+    let v = match unwinder.python_version() {
+        Ok(version) => version,
+        Err(error) => {
+            let pid = unwinder.pid();
+            return Ok(warn_or_fatal(role, pid, opts.capture, &error, || {
+                target_pid_diagnostic(
+                    format!("Chronon couldn't determine the Python version for process {pid}."),
+                    &error,
+                    pid,
+                )
+            }));
+        }
+    };
     let python_version = if v.major > 0 {
         tracing::debug!(
             target: "chronon::dump",
@@ -919,8 +938,8 @@ where
                     role,
                     unwinder.pid(),
                     opts.capture,
-                    &err.to_string(),
-                    || unstable_trace_diagnostic().cause(err.to_string()),
+                    &err,
+                    || unstable_trace_diagnostic().cause(error_chain_summary(&err)),
                 ))
             }
         };

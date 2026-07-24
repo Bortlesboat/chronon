@@ -6,7 +6,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error(transparent)]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
     #[cfg(target_os = "linux")]
     #[error("failed to parse process mappings: {source}")]
@@ -14,7 +14,7 @@ pub enum Error {
         #[source]
         source: chronon_process::proc_maps::ProcMapsParseError,
     },
-    #[error(transparent)]
+    #[error("{0}")]
     Process(#[from] chronon_process::Error),
     #[error("invalid module address range 0x{start:x}..0x{end:x}")]
     InvalidModuleRange { start: u64, end: u64 },
