@@ -24,7 +24,9 @@ pub enum CpuState {
     Running,
     /// Thread is sleeping, stopped, or otherwise not runnable.
     Idle,
-    /// State could not be determined (e.g. `/proc` unreadable).
+    /// State could not be determined, for example an unreadable `/proc` entry.
+    /// A core file lands here too, since its per-thread notes carry no scheduler
+    /// state and its pid does not resolve under `/proc`.
     Unknown,
 }
 

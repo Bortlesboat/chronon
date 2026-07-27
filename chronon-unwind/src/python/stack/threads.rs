@@ -23,24 +23,7 @@ use chronon_python_engine::{
     RemoteInterpreterStateReadSpec, ThreadStateAddr,
 };
 
-/// CPU execution state of a thread, as reported by the OS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CpuState {
-    /// Thread is currently executing on a CPU core.
-    Running,
-    /// Thread is idle (sleeping, waiting for I/O, etc.).
-    Idle,
-    /// Could not determine thread state (e.g., core file or OS error).
-    Unknown,
-}
-
-fn map_process_cpu_state(state: chronon_process::state::CpuState) -> CpuState {
-    match state {
-        chronon_process::state::CpuState::Running => CpuState::Running,
-        chronon_process::state::CpuState::Idle => CpuState::Idle,
-        chronon_process::state::CpuState::Unknown => CpuState::Unknown,
-    }
-}
+pub use chronon_process::state::CpuState;
 
 bitflags! {
     /// Thread status flags indicating various runtime states.
@@ -284,7 +267,7 @@ pub fn get_native_thread_status<
     // /proc/<pid>/task/<tid>/stat must use that kernel thread id.
     let state = chronon_process::state::thread_cpu_state(unwinder.core.handle.pid(), tid);
     tracing::trace!(name: "Thread CPU state", tid = %tid, ?state, "Thread CPU state");
-    map_process_cpu_state(state)
+    state
 }
 
 #[cfg(target_os = "macos")]
@@ -359,7 +342,7 @@ pub fn get_native_thread_status<
 ) -> CpuState {
     let state = chronon_process::state::thread_cpu_state(unwinder.core.handle.pid(), thread_handle);
     tracing::trace!(name: "Thread CPU state", %thread_handle, ?state, "Thread CPU state");
-    map_process_cpu_state(state)
+    state
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
