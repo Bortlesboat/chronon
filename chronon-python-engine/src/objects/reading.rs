@@ -68,31 +68,7 @@ pub fn read_py_bytes_raw<P: ProcessMemory>(
     address: RemoteAddress,
     cap: usize,
 ) -> Result<Vec<u8>> {
-    let bytes_obj = RemoteBytesObject::read(handle, address, offsets)?;
-
-    let len = bytes_obj.ob_size()?;
-    if len < 0 {
-        return Err(Error::InvalidRemoteObject {
-            object: RemoteObjectKind::Bytes,
-            address: address.as_usize(),
-            cause: RemoteObjectErrorCause::NegativeLength { length: len },
-        });
-    }
-
-    let read_len = (len as usize).min(cap);
-    if read_len == 0 {
-        return Ok(Vec::new());
-    }
-
-    let offset = bytes_obj.ob_sval_offset();
-    let data_address = crate::types::checked_remote_add(address, offset)?;
-    handle.read_memory(data_address, read_len).with_context(|| {
-        format!(
-            "failed to read {} bytes of bytes data at address 0x{:x}",
-            read_len,
-            data_address.as_usize()
-        )
-    })
+    Ok(read_py_bytes_preview(handle, offsets, address, cap)?.value)
 }
 
 /// Read a Python bytes object as a preview: the leading `max_units` octets plus
