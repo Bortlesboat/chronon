@@ -36,20 +36,12 @@ pub fn write_option_display_array<T: std::fmt::Display>(
     Ok(())
 }
 
+/// Write `count` copies of `value` as a comma-separated JSON array (no
+/// surrounding brackets). `"null"` as the value gives a null-filled column.
 #[inline]
-pub fn write_null_array(writer: &mut impl Write, count: usize) -> std::io::Result<()> {
-    for i in 0..count {
-        if i > 0 {
-            write!(writer, ",")?;
-        }
-        write!(writer, "null")?;
-    }
-    Ok(())
-}
-
-pub fn write_repeated_u32(
+pub fn write_repeated<T: std::fmt::Display>(
     writer: &mut impl Write,
-    value: u32,
+    value: T,
     count: usize,
 ) -> std::io::Result<()> {
     for i in 0..count {

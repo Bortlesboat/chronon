@@ -436,6 +436,22 @@ where
     }
 }
 
+/// Comma placement for a JSON array or object being streamed element by
+/// element. Call [`Separator::next`] before writing each element: it writes a
+/// comma for every call but the first.
+#[derive(Default)]
+pub struct Separator(bool);
+
+impl Separator {
+    #[inline]
+    pub fn next(&mut self, w: &mut impl IoWrite) -> io::Result<()> {
+        if std::mem::replace(&mut self.0, true) {
+            w.write_all(b",")?;
+        }
+        Ok(())
+    }
+}
+
 #[inline]
 pub fn write_escaped_json(writer: &mut impl IoWrite, s: &str) -> io::Result<()> {
     let bytes = s.as_bytes();

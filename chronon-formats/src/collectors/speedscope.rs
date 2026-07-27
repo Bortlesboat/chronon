@@ -11,7 +11,7 @@ use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
 use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
 use super::utils::{
     insert_process_name, read_u32, read_u64_opt, remove_file_quiet, write_atomic,
-    write_escaped_json, ThreadKey,
+    write_escaped_json, Separator, ThreadKey,
 };
 use super::FrameFilters;
 use super::{Collector, OpcodeLabels};
@@ -285,16 +285,13 @@ impl SpeedscopeCollector {
     ) -> io::Result<()> {
         write!(writer, r#""profiles":["#)?;
 
-        let mut first_profile = true;
+        let mut profile_sep = Separator::default();
         for &thread_id in thread_ids {
             let profile = profiles.get(&thread_id).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing thread profile")
             })?;
 
-            if !first_profile {
-                write!(writer, ",")?;
-            }
-            first_profile = false;
+            profile_sep.next(writer)?;
 
             write!(writer, r#"{{"type":"sampled","#)?;
             write!(writer, r#""name":""#)?;
@@ -305,12 +302,9 @@ impl SpeedscopeCollector {
             write!(writer, r#""endValue":{},"#, profile.end_value_us)?;
 
             write!(writer, r#""samples":["#)?;
-            let mut first_run = true;
+            let mut run_sep = Separator::default();
             profile.spool.for_each_record(|record| {
-                if !first_run {
-                    write!(writer, ",")?;
-                }
-                first_run = false;
+                run_sep.next(writer)?;
                 write!(writer, "[")?;
                 for (j, frame_idx) in record.stack.iter().enumerate() {
                     if j > 0 {
@@ -324,12 +318,9 @@ impl SpeedscopeCollector {
             write!(writer, "],")?;
 
             write!(writer, r#""weights":["#)?;
-            let mut first_weight = true;
+            let mut weight_sep = Separator::default();
             profile.spool.for_each_record(|record| {
-                if !first_weight {
-                    write!(writer, ",")?;
-                }
-                first_weight = false;
+                weight_sep.next(writer)?;
                 write!(writer, "{}", record.weight_us)
             })?;
             write!(writer, "]}}")?;

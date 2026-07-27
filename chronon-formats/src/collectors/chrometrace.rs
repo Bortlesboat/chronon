@@ -12,7 +12,7 @@ use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameList, FrameRef};
 
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
-use super::utils::{remove_file_quiet, write_escaped_json, ThreadKey};
+use super::utils::{remove_file_quiet, write_escaped_json, Separator, ThreadKey};
 use super::FrameFilters;
 use super::{Collector, OpcodeLabels};
 
@@ -127,7 +127,7 @@ impl FrameInterner {
 
 struct TraceWriter {
     writer: BufWriter<File>,
-    wrote_event: bool,
+    events: Separator,
     next_flow_id: u64,
     seen_processes: FxHashSet<i32>,
     full_filenames: bool,
@@ -137,7 +137,7 @@ impl TraceWriter {
     fn new(writer: BufWriter<File>) -> Self {
         Self {
             writer,
-            wrote_event: false,
+            events: Separator::default(),
             next_flow_id: 1,
             seen_processes: FxHashSet::default(),
             full_filenames: false,
@@ -146,12 +146,7 @@ impl TraceWriter {
 
     #[inline]
     fn begin_event(&mut self) -> io::Result<()> {
-        if self.wrote_event {
-            self.writer.write_all(b",")?;
-        } else {
-            self.wrote_event = true;
-        }
-        Ok(())
+        self.events.next(&mut self.writer)
     }
 
     fn ensure_process_metadata(
@@ -253,9 +248,10 @@ impl TraceWriter {
             ts_us
         )?;
 
-        let mut wrote_arg = false;
+        let mut args = Separator::default();
 
         if let Some(file) = &frame.file {
+            args.next(&mut self.writer)?;
             let display = if self.full_filenames {
                 file.as_ref()
             } else {
@@ -264,29 +260,20 @@ impl TraceWriter {
             write!(self.writer, r#""file":""#)?;
             write_escaped_json(&mut self.writer, display)?;
             write!(self.writer, r#"""#)?;
-            wrote_arg = true;
         }
 
         if let Some(line) = frame.line {
-            if wrote_arg {
-                self.writer.write_all(b",")?;
-            }
+            args.next(&mut self.writer)?;
             write!(self.writer, r#""line":{line}"#)?;
-            wrote_arg = true;
         }
 
         if let Some(col) = frame.col {
-            if wrote_arg {
-                self.writer.write_all(b",")?;
-            }
+            args.next(&mut self.writer)?;
             write!(self.writer, r#""col":{col}"#)?;
-            wrote_arg = true;
         }
 
         if let Some(module) = &frame.module {
-            if wrote_arg {
-                self.writer.write_all(b",")?;
-            }
+            args.next(&mut self.writer)?;
             let display = if self.full_filenames {
                 module.as_ref()
             } else {
@@ -295,20 +282,14 @@ impl TraceWriter {
             write!(self.writer, r#""module":""#)?;
             write_escaped_json(&mut self.writer, display)?;
             write!(self.writer, r#"""#)?;
-            wrote_arg = true;
         }
 
         if let Some(offset) = frame.offset {
-            if wrote_arg {
-                self.writer.write_all(b",")?;
-            }
+            args.next(&mut self.writer)?;
             write!(self.writer, r#""offset":{offset}"#)?;
-            wrote_arg = true;
         }
 
-        if wrote_arg {
-            self.writer.write_all(b",")?;
-        }
+        args.next(&mut self.writer)?;
         write!(
             self.writer,
             r#""has_gil":{},"on_cpu":{},"has_exception":{}"#,

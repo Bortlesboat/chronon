@@ -54,16 +54,14 @@ use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
 use super::utils::{
     read_i32, read_u64, read_u64_opt, remove_file_quiet, sidecar_path, stream_file,
-    unknown_pc_name, write_atomic, write_escaped_json, ThreadKey,
+    unknown_pc_name, write_atomic, write_escaped_json, Separator, ThreadKey,
 };
 use super::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo};
 
 use state::{PendingMarker as InternalPendingMarker, ThreadState, FINAL_MARKER_NAMES};
 use strings::StringTable as InternalStringTable;
 use thread::{MarkerData as InternalMarkerData, ThreadData as InternalThreadData};
-use write::{
-    write_display_array, write_null_array, write_option_display_array, write_repeated_u32,
-};
+use write::{write_display_array, write_option_display_array, write_repeated};
 
 const GECKO_FORMAT_VERSION: u32 = 32;
 const GECKO_PREPROCESSED_VERSION: u32 = 57;
@@ -867,12 +865,9 @@ impl GeckoCollector {
             (thread.data.pid, !thread.data.is_main, thread.data.tid)
         });
 
-        let mut first_thread = true;
+        let mut thread_sep = Separator::default();
         for thread in threads {
-            if !first_thread {
-                write!(writer, ",")?;
-            }
-            first_thread = false;
+            thread_sep.next(writer)?;
             self.write_thread(
                 writer,
                 &thread.data,
@@ -962,7 +957,7 @@ impl GeckoCollector {
         has_non_default_weight: bool,
     ) -> std::io::Result<()> {
         write!(writer, r#""samples":{{"stack":["#)?;
-        let mut first_stack = true;
+        let mut stack_sep = Separator::default();
         let delta_sidecar = spool.map(|spool| sidecar_path(spool.path(), "time_deltas.json"));
         let weight_sidecar = spool
             .filter(|_| has_non_default_weight)
@@ -981,32 +976,23 @@ impl GeckoCollector {
             )),
             None => None,
         };
-        let mut first_delta = true;
-        let mut first_weight = true;
+        let mut delta_sep = Separator::default();
+        let mut weight_sep = Separator::default();
         let actual_len = match spool {
             Some(spool) => spool.for_each_record(|record| {
-                if !first_stack {
-                    write!(writer, ",")?;
-                }
-                first_stack = false;
+                stack_sep.next(writer)?;
                 match record.stack_idx {
                     Some(v) => write!(writer, "{v}")?,
                     None => writer.write_all(b"null")?,
                 }
 
                 if let Some(delta_writer) = delta_writer.as_mut() {
-                    if !first_delta {
-                        write!(delta_writer, ",")?;
-                    }
-                    first_delta = false;
+                    delta_sep.next(delta_writer)?;
                     Self::write_millis_from_us(delta_writer, record.delta_us)?;
                 }
 
                 if let Some(weight_writer) = weight_writer.as_mut() {
-                    if !first_weight {
-                        write!(weight_writer, ",")?;
-                    }
-                    first_weight = false;
+                    weight_sep.next(weight_writer)?;
                     write!(weight_writer, "{}", record.weight)?;
                 }
 
@@ -1073,7 +1059,7 @@ impl GeckoCollector {
         write!(writer, r#"],"category":["#)?;
         write_display_array(writer, table.categories())?;
         write!(writer, r#"],"subcategory":["#)?;
-        write_repeated_u32(writer, DEFAULT_SUBCATEGORY, table.len())?;
+        write_repeated(writer, DEFAULT_SUBCATEGORY, table.len())?;
         write!(writer, r#"],"prefix":["#)?;
         write_option_display_array(writer, table.prefixes())?;
         write!(writer, r#"],"length":{}}},"#, table.len())?;
@@ -1089,25 +1075,25 @@ impl GeckoCollector {
         write!(writer, r#""frameTable":{{"address":["#)?;
         write_option_display_array(writer, table.addresses())?;
         write!(writer, r#"],"inlineDepth":["#)?;
-        write_repeated_u32(writer, 0, frame_count)?;
+        write_repeated(writer, 0, frame_count)?;
         write!(writer, r#"],"category":["#)?;
         write_display_array(writer, table.categories())?;
         write!(writer, r#"],"subcategory":["#)?;
-        write_repeated_u32(writer, DEFAULT_SUBCATEGORY, frame_count)?;
+        write_repeated(writer, DEFAULT_SUBCATEGORY, frame_count)?;
         write!(writer, r#"],"func":["#)?;
         write_display_array(writer, table.funcs())?;
         write!(writer, r#"],"nativeSymbol":["#)?;
-        write_null_array(writer, frame_count)?;
+        write_repeated(writer, "null", frame_count)?;
         write!(writer, r#"],"innerWindowID":["#)?;
-        write_null_array(writer, frame_count)?;
+        write_repeated(writer, "null", frame_count)?;
         write!(writer, r#"],"implementation":["#)?;
-        write_null_array(writer, frame_count)?;
+        write_repeated(writer, "null", frame_count)?;
         write!(writer, r#"],"line":["#)?;
         write_option_display_array(writer, table.lines())?;
         write!(writer, r#"],"column":["#)?;
         write_option_display_array(writer, table.columns())?;
         write!(writer, r#"],"optimizations":["#)?;
-        write_null_array(writer, frame_count)?;
+        write_repeated(writer, "null", frame_count)?;
         write!(writer, r#"],"length":{frame_count}}},"#)?;
         Ok(())
     }
@@ -1143,11 +1129,11 @@ impl GeckoCollector {
         let table = &thread.resource_table;
         let resource_count = table.len();
         write!(writer, r#""resourceTable":{{"lib":["#)?;
-        write_null_array(writer, resource_count)?;
+        write_repeated(writer, "null", resource_count)?;
         write!(writer, r#"],"name":["#)?;
         write_display_array(writer, table.names())?;
         write!(writer, r#"],"host":["#)?;
-        write_null_array(writer, resource_count)?;
+        write_repeated(writer, "null", resource_count)?;
         write!(writer, r#"],"type":["#)?;
         write_display_array(writer, table.types())?;
         write!(writer, r#"],"length":{resource_count}}},"#)?;
