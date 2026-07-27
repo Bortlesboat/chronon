@@ -116,30 +116,24 @@ impl From<ThreadStatus> for StatusFlags {
 
 impl fmt::Display for ThreadStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut first = true;
-        write!(f, "[")?;
-        if self.has_gil() {
-            write!(f, "GIL")?;
-            first = false;
+        // Only these three are rendered; the rest of the flags are reported
+        // through the accessors.
+        let mut set = [
+            (self.has_gil(), "GIL"),
+            (self.is_on_cpu(), "CPU"),
+            (self.in_gc(), "GC"),
+        ]
+        .into_iter()
+        .filter_map(|(present, label)| present.then_some(label));
+
+        let Some(first) = set.next() else {
+            return f.write_str("[IDLE]");
+        };
+        write!(f, "[{first}")?;
+        for label in set {
+            write!(f, ", {label}")?;
         }
-        if self.is_on_cpu() {
-            if !first {
-                write!(f, ", ")?;
-            }
-            write!(f, "CPU")?;
-            first = false;
-        }
-        if self.in_gc() {
-            if !first {
-                write!(f, ", ")?;
-            }
-            write!(f, "GC")?;
-            first = false;
-        }
-        if first {
-            write!(f, "IDLE")?;
-        }
-        write!(f, "]")
+        f.write_str("]")
     }
 }
 
