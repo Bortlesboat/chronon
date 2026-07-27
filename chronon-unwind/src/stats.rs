@@ -8,187 +8,142 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Categories of sample failures for statistics tracking.
-///
-/// Each variant represents a distinct failure reason that can occur
-/// during stack sampling. These are designed to be distinguishable
-/// for debugging and optimization purposes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum SampleErrorKind {
-    // Stack Chunks (0-9)
-    /// Stack chunk size is 0 or exceeds 64MB limit
-    StackChunkInvalidSize = 0,
-    /// Failed to read stack chunk from remote memory
-    StackChunkReadFailure = 1,
-    /// Stack chunk list cycle detected (corrupted remote memory)
-    StackChunkCycle = 2,
-    /// Too many stack chunks (possible corrupted chunk list)
-    StackChunkTooMany = 3,
+/// Declare [`SampleErrorKind`] together with everything reports need from it, so
+/// a new kind cannot be added without a category, a description, and a slot in
+/// `ALL`.
+macro_rules! sample_error_kinds {
+    ($($category:literal { $($(#[$meta:meta])* $variant:ident = $discriminant:literal => $description:literal,)* })*) => {
+        /// Categories of sample failures for statistics tracking.
+        ///
+        /// Each variant represents a distinct failure reason that can occur
+        /// during stack sampling. These are designed to be distinguishable
+        /// for debugging and optimization purposes.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum SampleErrorKind {
+            $($($(#[$meta])* $variant = $discriminant,)*)*
+        }
 
-    // Frame Parsing (10-19)
-    /// Unknown frame owner type
-    FrameUnknownOwner = 10,
-    /// Failed to parse the initial frame in a chain (generic fallback)
-    FrameParseFailure = 11,
-    /// Initial frame had null code object address
-    FrameInitialNullCode = 12,
-    /// Initial frame was owned by a frame object (e.g. sys._getframe() keeping it alive)
-    FrameInitialFrameObjectOwned = 13,
-    /// Initial frame had an invalid owner value (likely memory corruption)
-    FrameInitialGarbageOwner = 14,
+        impl SampleErrorKind {
+            /// All variants for iteration, in declaration order so display stays
+            /// grouped by category.
+            pub const ALL: &'static [SampleErrorKind] = &[$($(SampleErrorKind::$variant,)*)*];
 
-    // Frame Chain (20-29)
-    /// Too many frames in chain (>1024, possible infinite loop)
-    FrameChainTooMany = 20,
-    /// Broken frame chain (expected vs actual address mismatch)
-    FrameChainBroken = 21,
-    /// Incomplete walk (didn't reach base frame)
-    FrameChainIncomplete = 22,
+            /// Category name for grouping in display.
+            #[must_use]
+            pub const fn category(self) -> &'static str {
+                match self {
+                    $($(Self::$variant)|* => $category,)*
+                }
+            }
 
-    // Code Objects (30-39)
-    /// Failed to read code object from remote memory
-    CodeObjectReadFailure = 30,
-    /// NULL TLBC pointer (free-threaded Python)
-    CodeObjectTlbcNull = 31,
-    /// Invalid TLBC array size
-    CodeObjectTlbcInvalidSize = 32,
-
-    // Thread State (40-49)
-    /// Failed to read thread state from remote memory
-    ThreadStateReadFailure = 40,
-
-    // Native Unwinding (50-59)
-    /// Failed to capture thread registers
-    NativeRegisterCapture = 50,
-    /// Failed to read native stack memory
-    NativeStackRead = 51,
-    /// Native stack copy was too small and unwind was truncated
-    NativeStackTruncated = 52,
-    /// Framehop error: unwinding did not advance frame/stack pointer
-    NativeFramehopDidNotAdvance = 53,
-    /// Framehop error: return address became NULL
-    NativeFramehopReturnAddressNull = 54,
-    /// Framehop error: frame pointer unwinding moved backwards
-    NativeFramehopMovedBackwards = 55,
-    /// Framehop error: integer overflow during unwind calculations
-    NativeFramehopIntegerOverflow = 56,
-
-    // Stack Merging (60-69)
-    /// More Python frame groups than native eval frames during merge
-    MergeTooManyPythonFrames = 60,
-    /// Fewer Python frame groups than native eval frames during merge
-    MergeTooFewPythonFrames = 61,
-
-    // Thread List (70-79)
-    /// Thread list cycle detected (corrupted remote memory)
-    ThreadListCycle = 70,
-    /// Too many threads (>4096, possible corrupted thread list)
-    ThreadListTooMany = 71,
+            /// Short human-readable description.
+            #[must_use]
+            pub const fn description(self) -> &'static str {
+                match self {
+                    $($(Self::$variant => $description,)*)*
+                }
+            }
+        }
+    };
 }
 
-/// Number of error kinds (must match the last discriminant + 1)
-const ERROR_KIND_COUNT: usize = 72;
-
-impl SampleErrorKind {
-    /// All variants for iteration, ordered by category for grouped display.
-    pub const ALL: &'static [SampleErrorKind] = &[
-        SampleErrorKind::StackChunkInvalidSize,
-        SampleErrorKind::StackChunkReadFailure,
-        SampleErrorKind::StackChunkCycle,
-        SampleErrorKind::StackChunkTooMany,
-        SampleErrorKind::FrameUnknownOwner,
-        SampleErrorKind::FrameParseFailure,
-        SampleErrorKind::FrameInitialNullCode,
-        SampleErrorKind::FrameInitialFrameObjectOwned,
-        SampleErrorKind::FrameInitialGarbageOwner,
-        SampleErrorKind::FrameChainTooMany,
-        SampleErrorKind::FrameChainBroken,
-        SampleErrorKind::FrameChainIncomplete,
-        SampleErrorKind::CodeObjectReadFailure,
-        SampleErrorKind::CodeObjectTlbcNull,
-        SampleErrorKind::CodeObjectTlbcInvalidSize,
-        SampleErrorKind::ThreadStateReadFailure,
-        SampleErrorKind::NativeRegisterCapture,
-        SampleErrorKind::NativeStackRead,
-        SampleErrorKind::NativeStackTruncated,
-        SampleErrorKind::NativeFramehopDidNotAdvance,
-        SampleErrorKind::NativeFramehopReturnAddressNull,
-        SampleErrorKind::NativeFramehopMovedBackwards,
-        SampleErrorKind::NativeFramehopIntegerOverflow,
-        SampleErrorKind::MergeTooManyPythonFrames,
-        SampleErrorKind::MergeTooFewPythonFrames,
-        SampleErrorKind::ThreadListCycle,
-        SampleErrorKind::ThreadListTooMany,
-    ];
-
-    /// Category name for grouping in display.
-    #[must_use]
-    pub fn category(&self) -> &'static str {
-        match self {
-            Self::StackChunkInvalidSize
-            | Self::StackChunkReadFailure
-            | Self::StackChunkCycle
-            | Self::StackChunkTooMany => "Stack Chunks",
-            Self::FrameUnknownOwner
-            | Self::FrameParseFailure
-            | Self::FrameInitialNullCode
-            | Self::FrameInitialFrameObjectOwned
-            | Self::FrameInitialGarbageOwner => "Frame Parsing",
-            Self::FrameChainTooMany | Self::FrameChainBroken | Self::FrameChainIncomplete => {
-                "Frame Chain"
-            }
-            Self::CodeObjectReadFailure
-            | Self::CodeObjectTlbcNull
-            | Self::CodeObjectTlbcInvalidSize => "Code Objects",
-            Self::ThreadStateReadFailure => "Thread State",
-            Self::NativeRegisterCapture
-            | Self::NativeStackRead
-            | Self::NativeStackTruncated
-            | Self::NativeFramehopDidNotAdvance
-            | Self::NativeFramehopReturnAddressNull
-            | Self::NativeFramehopMovedBackwards
-            | Self::NativeFramehopIntegerOverflow => "Native Unwinding",
-            Self::MergeTooManyPythonFrames | Self::MergeTooFewPythonFrames => "Stack Merging",
-            Self::ThreadListCycle | Self::ThreadListTooMany => "Thread List",
-        }
+sample_error_kinds! {
+    // Discriminants are grouped in tens by category so a new kind slots in next
+    // to its siblings without renumbering.
+    "Stack Chunks" {
+        /// Stack chunk size is 0 or exceeds 64MB limit
+        StackChunkInvalidSize = 0 => "Invalid chunk size",
+        /// Failed to read stack chunk from remote memory
+        StackChunkReadFailure = 1 => "Chunk read failure",
+        /// Stack chunk list cycle detected (corrupted remote memory)
+        StackChunkCycle = 2 => "Chunk list cycle",
+        /// Too many stack chunks (possible corrupted chunk list)
+        StackChunkTooMany = 3 => "Too many chunks",
     }
 
-    /// Short human-readable description.
-    #[must_use]
-    pub fn description(&self) -> &'static str {
-        match self {
-            Self::StackChunkInvalidSize => "Invalid chunk size",
-            Self::StackChunkReadFailure => "Chunk read failure",
-            Self::FrameUnknownOwner => "Unknown frame owner",
-            Self::FrameChainTooMany => "Too many frames",
-            Self::FrameChainBroken => "Broken chain",
-            Self::FrameChainIncomplete => "Incomplete walk",
-            Self::CodeObjectReadFailure | Self::ThreadStateReadFailure => "Read failure",
-            Self::CodeObjectTlbcNull => "NULL TLBC pointer",
-            Self::CodeObjectTlbcInvalidSize => "Invalid TLBC size",
-            Self::NativeRegisterCapture => "Register capture failed",
-            Self::NativeStackRead => "Stack read failed",
-            Self::NativeStackTruncated => "Stack copy too small (truncated unwind)",
-            Self::NativeFramehopDidNotAdvance => "Framehop: did not advance",
-            Self::NativeFramehopReturnAddressNull => "Framehop: return address is NULL",
-            Self::NativeFramehopMovedBackwards => "Framehop: frame pointer moved backwards",
-            Self::NativeFramehopIntegerOverflow => "Framehop: integer overflow",
-            Self::MergeTooManyPythonFrames => "Too many Python frames for native eval slots",
-            Self::MergeTooFewPythonFrames => "Too few Python frames for native eval slots",
-            Self::ThreadListCycle => "Cycle detected",
-            Self::ThreadListTooMany => "Too many threads",
-            Self::StackChunkCycle => "Chunk list cycle",
-            Self::StackChunkTooMany => "Too many chunks",
-            Self::FrameParseFailure => "Initial frame parse failed",
-            Self::FrameInitialNullCode => "Initial frame: null code object",
-            Self::FrameInitialFrameObjectOwned => {
-                "Initial frame: held by frame object (sys._getframe)"
-            }
-            Self::FrameInitialGarbageOwner => "Initial frame: invalid owner (memory corruption)",
-        }
+    "Frame Parsing" {
+        /// Unknown frame owner type
+        FrameUnknownOwner = 10 => "Unknown frame owner",
+        /// Failed to parse the initial frame in a chain (generic fallback)
+        FrameParseFailure = 11 => "Initial frame parse failed",
+        /// Initial frame had null code object address
+        FrameInitialNullCode = 12 => "Initial frame: null code object",
+        /// Initial frame was owned by a frame object (e.g. sys._getframe() keeping it alive)
+        FrameInitialFrameObjectOwned = 13 => "Initial frame: held by frame object (sys._getframe)",
+        /// Initial frame had an invalid owner value (likely memory corruption)
+        FrameInitialGarbageOwner = 14 => "Initial frame: invalid owner (memory corruption)",
+    }
+
+    "Frame Chain" {
+        /// Too many frames in chain (>1024, possible infinite loop)
+        FrameChainTooMany = 20 => "Too many frames",
+        /// Broken frame chain (expected vs actual address mismatch)
+        FrameChainBroken = 21 => "Broken chain",
+        /// Incomplete walk (didn't reach base frame)
+        FrameChainIncomplete = 22 => "Incomplete walk",
+    }
+
+    "Code Objects" {
+        /// Failed to read code object from remote memory
+        CodeObjectReadFailure = 30 => "Read failure",
+        /// NULL TLBC pointer (free-threaded Python)
+        CodeObjectTlbcNull = 31 => "NULL TLBC pointer",
+        /// Invalid TLBC array size
+        CodeObjectTlbcInvalidSize = 32 => "Invalid TLBC size",
+    }
+
+    "Thread State" {
+        /// Failed to read thread state from remote memory
+        ThreadStateReadFailure = 40 => "Read failure",
+    }
+
+    "Native Unwinding" {
+        /// Failed to capture thread registers
+        NativeRegisterCapture = 50 => "Register capture failed",
+        /// Failed to read native stack memory
+        NativeStackRead = 51 => "Stack read failed",
+        /// Native stack copy was too small and unwind was truncated
+        NativeStackTruncated = 52 => "Stack copy too small (truncated unwind)",
+        /// Framehop error: unwinding did not advance frame/stack pointer
+        NativeFramehopDidNotAdvance = 53 => "Framehop: did not advance",
+        /// Framehop error: return address became NULL
+        NativeFramehopReturnAddressNull = 54 => "Framehop: return address is NULL",
+        /// Framehop error: frame pointer unwinding moved backwards
+        NativeFramehopMovedBackwards = 55 => "Framehop: frame pointer moved backwards",
+        /// Framehop error: integer overflow during unwind calculations
+        NativeFramehopIntegerOverflow = 56 => "Framehop: integer overflow",
+    }
+
+    "Stack Merging" {
+        /// More Python frame groups than native eval frames during merge
+        MergeTooManyPythonFrames = 60 => "Too many Python frames for native eval slots",
+        /// Fewer Python frame groups than native eval frames during merge
+        MergeTooFewPythonFrames = 61 => "Too few Python frames for native eval slots",
+    }
+
+    "Thread List" {
+        /// Thread list cycle detected (corrupted remote memory)
+        ThreadListCycle = 70 => "Cycle detected",
+        /// Too many threads (>4096, possible corrupted thread list)
+        ThreadListTooMany = 71 => "Too many threads",
     }
 }
+
+/// Counters are indexed by discriminant, so the arrays have to span the largest
+/// one rather than just the number of variants.
+const ERROR_KIND_COUNT: usize = {
+    let mut highest = 0;
+    let mut index = 0;
+    while index < SampleErrorKind::ALL.len() {
+        let discriminant = SampleErrorKind::ALL[index] as usize;
+        if discriminant > highest {
+            highest = discriminant;
+        }
+        index += 1;
+    }
+    highest + 1
+};
 
 impl fmt::Display for SampleErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
