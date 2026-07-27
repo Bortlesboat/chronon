@@ -77,8 +77,8 @@ impl std::fmt::Display for PythonVersion {
 #[derive(Debug, Clone, Copy)]
 pub struct CaptureOptions {
     native_only: bool,
-    native_stack_size_explicit: bool,
-    native_max_frames_explicit: bool,
+    native_stack_size: Option<chronon::NativeStackSize>,
+    native_max_frames: Option<std::num::NonZeroUsize>,
     unwinder: chronon::UnwinderConfig,
 }
 
@@ -92,8 +92,8 @@ impl Default for CaptureOptions {
         unwinder.python.track_imports = true;
         Self {
             native_only: false,
-            native_stack_size_explicit: false,
-            native_max_frames_explicit: false,
+            native_stack_size: None,
+            native_max_frames: None,
             unwinder,
         }
     }
@@ -129,20 +129,18 @@ impl CaptureOptions {
 
     #[cfg(test)]
     pub(crate) fn set_native_stack_size(&mut self, value: usize) {
-        self.native_stack_size_explicit = true;
         let Ok(value) = chronon::NativeStackSize::try_from(value) else {
             panic!("test native stack size must be valid");
         };
-        self.unwinder.native.stack_size = value;
+        self.native_stack_size = Some(value);
     }
 
     #[cfg(test)]
     pub(crate) fn set_native_max_frames(&mut self, value: usize) {
-        self.native_max_frames_explicit = true;
         let Some(value) = std::num::NonZeroUsize::new(value) else {
             panic!("test native max frames must be nonzero");
         };
-        self.unwinder.native.max_frames = value;
+        self.native_max_frames = Some(value);
     }
 
     pub(crate) fn enable_native_only(&mut self) {
@@ -164,14 +162,12 @@ impl CaptureOptions {
 
     #[must_use]
     pub(crate) fn native_stack_size(self) -> Option<chronon::NativeStackSize> {
-        self.native_stack_size_explicit
-            .then_some(self.unwinder.native.stack_size)
+        self.native_stack_size
     }
 
     #[must_use]
     pub(crate) fn native_max_frames(self) -> Option<std::num::NonZeroUsize> {
-        self.native_max_frames_explicit
-            .then_some(self.unwinder.native.max_frames)
+        self.native_max_frames
     }
 
     #[must_use]
@@ -233,23 +229,17 @@ impl CaptureOptions {
     #[must_use]
     pub(crate) fn for_run(mode: ProfileMode, args: RunCaptureArgs, collect_stats: bool) -> Self {
         let native_enabled = args.base.native || args.python.native_only;
-        let mut native = chronon::NativeUnwindConfig {
+        let native = chronon::NativeUnwindConfig {
             enabled: native_enabled,
             hide_python_runtime: args.base.native && !args.python.show_python_runtime,
             include_native_threads: args.native_all_threads,
             ..Default::default()
         };
-        if let Some(stack_size) = args.tuning.native_stack_size {
-            native.stack_size = stack_size;
-        }
-        if let Some(max_frames) = args.tuning.native_max_frames {
-            native.max_frames = max_frames;
-        }
 
         Self {
             native_only: args.python.native_only,
-            native_stack_size_explicit: args.tuning.native_stack_size.is_some(),
-            native_max_frames_explicit: args.tuning.native_max_frames.is_some(),
+            native_stack_size: args.tuning.native_stack_size,
+            native_max_frames: args.tuning.native_max_frames,
             unwinder: chronon::UnwinderConfig {
                 profiling: chronon::ProfilingConfig {
                     mode: mode.to_profiling_mode(),
@@ -344,6 +334,12 @@ impl CaptureOptions {
         let mut unwinder = self.unwinder;
         unwinder.profiling.mode = mode;
         unwinder.profiling.skip_non_matching_threads = !matches!(mode, chronon::ProfilingMode::All);
+        if let Some(stack_size) = self.native_stack_size {
+            unwinder.native.stack_size = stack_size;
+        }
+        if let Some(max_frames) = self.native_max_frames {
+            unwinder.native.max_frames = max_frames;
+        }
         unwinder
     }
 
