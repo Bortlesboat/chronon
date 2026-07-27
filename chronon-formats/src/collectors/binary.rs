@@ -13,7 +13,7 @@ use super::binary_format::{
     Error as BinaryError, ProfileFramePosition, ProfileProcessId, ProfileWriter,
     Result as BinaryResult, StatusFlags, WriteOptions,
 };
-use super::stacks::FrameFilters;
+use super::stacks::{FrameFilters, ImportlibFrameCache};
 use super::utils::unknown_pc_name;
 use chronon_unwind::types::{FrameList, FrameRef};
 
@@ -26,6 +26,7 @@ pub struct BinaryCollector {
     sample_count: u64,
     filters: FrameFilters,
     positions: bool,
+    importlib_cache: ImportlibFrameCache,
 }
 
 impl BinaryCollector {
@@ -58,6 +59,7 @@ impl BinaryCollector {
             sample_count: 0,
             filters: FrameFilters::default(),
             positions: false,
+            importlib_cache: ImportlibFrameCache::default(),
         })
     }
 
@@ -113,7 +115,7 @@ impl BinaryCollector {
         self.frame_indices.clear();
 
         for frame_ref in frame_list.iter_all_flamegraph_order() {
-            if self.filters.skip_frame(&frame_ref) {
+            if self.importlib_cache.skip_frame(self.filters, &frame_ref) {
                 continue;
             }
             let frame_idx = match frame_ref {

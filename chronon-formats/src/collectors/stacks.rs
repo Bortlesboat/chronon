@@ -98,11 +98,19 @@ const IMPORTLIB_CACHE_CAP: usize = 4096;
 /// Memoizes [`is_importlib_frame`] per filename, keyed by `Rc<str>` pointer so
 /// repeated frames skip the path scan.
 #[derive(Default)]
-struct ImportlibFrameCache {
+pub(crate) struct ImportlibFrameCache {
     map: RcStrPtrCache<bool>,
 }
 
 impl ImportlibFrameCache {
+    /// Same verdict as [`FrameFilters::skip_frame`], but memoized per filename.
+    #[inline]
+    pub(crate) fn skip_frame(&mut self, filters: FrameFilters, frame: &FrameRef<'_>) -> bool {
+        skip_frame_with_importlib(filters, frame, |file_name| {
+            self.is_importlib_frame(file_name)
+        })
+    }
+
     #[inline]
     fn is_importlib_frame(&mut self, file_name: &Rc<str>) -> bool {
         if let Some(decision) = self.map.get(file_name) {
@@ -291,13 +299,6 @@ impl StackCounts {
     }
 
     #[inline]
-    fn skip_frame(&mut self, filters: FrameFilters, frame: &FrameRef<'_>) -> bool {
-        skip_frame_with_importlib(filters, frame, |file_name| {
-            self.importlib_cache.is_importlib_frame(file_name)
-        })
-    }
-
-    #[inline]
     fn collect_frames<'a>(
         &mut self,
         frames: impl Iterator<Item = FrameRef<'a>>,
@@ -305,7 +306,7 @@ impl StackCounts {
     ) {
         self.frame_buf.clear();
         for frame_ref in frames {
-            if self.skip_frame(filters, &frame_ref) {
+            if self.importlib_cache.skip_frame(filters, &frame_ref) {
                 continue;
             }
             match frame_ref {
@@ -324,7 +325,7 @@ impl StackCounts {
         let mut hasher = FxBuildHasher.build_hasher();
         let mut seen = false;
         for frame in frames {
-            if self.skip_frame(filters, &frame) {
+            if self.importlib_cache.skip_frame(filters, &frame) {
                 continue;
             }
             seen = true;
@@ -497,9 +498,7 @@ fn stack_matches_frames<'a>(
 ) -> bool {
     let mut stored = stored.iter();
     for frame in frames {
-        if skip_frame_with_importlib(filters, &frame, |file_name| {
-            importlib_cache.is_importlib_frame(file_name)
-        }) {
+        if importlib_cache.skip_frame(filters, &frame) {
             continue;
         }
         if !stored
