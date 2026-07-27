@@ -27,20 +27,34 @@ use chronon_python_engine::{
 
 type NativeUnwindResult = std::result::Result<crate::native::NativeStack, Error>;
 
-enum CapturedNativeState {
-    Live(LiveNativeCapture<CapturedWhileStopped>),
+/// Per-thread native state, carrying the `LiveNativeCapture` typestate so the
+/// stopped and post-resume forms are the same enum. Only `Live` tracks the
+/// transition; the other backends never hold a stopped thread.
+enum NativeCapture<State> {
+    Live(LiveNativeCapture<State>),
     #[cfg(target_os = "macos")]
     RawUnwind(NativeUnwindResult),
     #[cfg(target_os = "linux")]
     Core(chronon_process::capture::CapturedState),
 }
 
-enum ReadyNativeState {
-    Live(LiveNativeCapture<ReadyToUnwind>),
-    #[cfg(target_os = "macos")]
-    RawUnwind(NativeUnwindResult),
-    #[cfg(target_os = "linux")]
-    Core(chronon_process::capture::CapturedState),
+type CapturedNativeState = NativeCapture<CapturedWhileStopped>;
+type ReadyNativeState = NativeCapture<ReadyToUnwind>;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl NativeCapture<CapturedWhileStopped> {
+    /// Carry the backends that never hold a stopped thread past the resume.
+    /// `Live` needs a resume token, so it cannot cross on its own. Naming both
+    /// typestates keeps the crossing one-way.
+    fn without_live(self) -> Option<ReadyNativeState> {
+        match self {
+            Self::Live(_) => None,
+            #[cfg(target_os = "macos")]
+            Self::RawUnwind(unwind_result) => Some(NativeCapture::RawUnwind(unwind_result)),
+            #[cfg(target_os = "linux")]
+            Self::Core(capture) => Some(NativeCapture::Core(capture)),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -713,7 +727,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         let native_state = self.finish_thread_unwind(state)?;
         let mut unwind_result = unwind_result?;
 
-        if let (Some(native_state), Some(ref mut thread_info)) =
+        if let (Some(native_state), Some(thread_info)) =
             (native_state, &mut unwind_result.thread_info)
         {
             let Some(native_stack) = self.unwind_native_stack(native_state) else {
@@ -967,27 +981,14 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             }
             let resumed = resumed?;
             return Ok(match native_state {
-                Some(CapturedNativeState::Live(capture)) => {
+                Some(NativeCapture::Live(capture)) => {
                     Some(ReadyNativeState::Live(capture.after_resume(resumed)?))
                 }
-                #[cfg(target_os = "macos")]
-                Some(CapturedNativeState::RawUnwind(unwind_result)) => {
-                    Some(ReadyNativeState::RawUnwind(unwind_result))
-                }
-                #[cfg(target_os = "linux")]
-                Some(CapturedNativeState::Core(capture)) => Some(ReadyNativeState::Core(capture)),
+                Some(other) => other.without_live(),
                 None => None,
             });
         }
-        Ok(native_state.and_then(|capture| match capture {
-            CapturedNativeState::Live(_) => None,
-            #[cfg(target_os = "macos")]
-            CapturedNativeState::RawUnwind(unwind_result) => {
-                Some(ReadyNativeState::RawUnwind(unwind_result))
-            }
-            #[cfg(target_os = "linux")]
-            CapturedNativeState::Core(capture) => Some(ReadyNativeState::Core(capture)),
-        }))
+        Ok(native_state.and_then(NativeCapture::without_live))
     }
 
     /// Resume a thread after unwinding (no-op on unsupported platforms).
