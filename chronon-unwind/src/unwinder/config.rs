@@ -139,13 +139,11 @@ pub struct PythonUnwindConfig {
     pub opcodes: bool,
     /// Enable frame caching for faster repeated samples.
     pub cache_frames: bool,
-    /// Collect Python local variables for dump-style output.
-    pub locals: bool,
+    /// Collect Python local variables for dump-style output, at the given
+    /// rendering detail. `None` disables collection.
+    pub locals: Option<chronon_python_engine::LocalRenderMode>,
     /// Synthesize `<import foo.bar>` frames around importlib bootstrap regions.
     pub track_imports: bool,
-    /// Rendering detail for collected Python local variables. Ignored when
-    /// `locals` is false.
-    pub locals_mode: chronon_python_engine::LocalRenderMode,
 }
 
 /// Debug and statistics options.

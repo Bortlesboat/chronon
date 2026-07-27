@@ -81,9 +81,8 @@ mod tests {
                 gc: true,
                 opcodes: false,
                 cache_frames: false,
-                locals: false,
+                locals: None,
                 track_imports: false,
-                locals_mode: chronon_python_engine::LocalRenderMode::Normal,
             },
             debug: DebugConfig {
                 debug: false,

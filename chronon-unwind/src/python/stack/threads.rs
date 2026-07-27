@@ -833,17 +833,20 @@ pub(crate) fn unwind_stack_for_thread<
         },
     )?;
 
-    let python_frame_locals = if collect_locals && unwinder.core.python_config.locals {
-        let expected_python_frames = frame_list.iter().filter(|f| !f.is_synthetic()).count();
-        Some(crate::python::collect_thread_frame_locals(
-            unwinder,
-            frame_addr,
-            expected_python_frames,
-            unwinder.core.python_config.locals_mode,
-        ))
-    } else {
-        None
-    };
+    let python_frame_locals = unwinder
+        .core
+        .python_config
+        .locals
+        .filter(|_| collect_locals)
+        .map(|locals_mode| {
+            let expected_python_frames = frame_list.iter().filter(|f| !f.is_synthetic()).count();
+            crate::python::collect_thread_frame_locals(
+                unwinder,
+                frame_addr,
+                expected_python_frames,
+                locals_mode,
+            )
+        });
 
     debug_log!(
         "Thread frames collected",

@@ -206,10 +206,7 @@ impl CaptureOptions {
 
     #[must_use]
     pub(crate) fn locals_mode(self) -> Option<chronon::LocalRenderMode> {
-        self.unwinder
-            .python
-            .locals
-            .then_some(self.unwinder.python.locals_mode)
+        self.unwinder.python.locals
     }
 
     #[cfg(test)]
@@ -299,8 +296,7 @@ impl CaptureOptions {
             },
             false,
         );
-        capture.unwinder.python.locals = locals_mode.is_some();
-        capture.unwinder.python.locals_mode = locals_mode.unwrap_or_default();
+        capture.unwinder.python.locals = locals_mode;
         capture
     }
 

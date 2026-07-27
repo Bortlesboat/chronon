@@ -200,8 +200,7 @@ import time
 fn locals_config(locals_enabled: bool, locals_mode: chronon::LocalRenderMode) -> UnwinderConfig {
     UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            locals: locals_enabled,
-            locals_mode,
+            locals: locals_enabled.then_some(locals_mode),
             ..Default::default()
         },
         ..Default::default()

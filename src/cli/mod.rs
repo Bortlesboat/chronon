@@ -723,8 +723,8 @@ mod tests {
                 opts.capture
                     .to_unwinder_config(chronon::ProfilingMode::All)
                     .python
-                    .locals_mode,
-                expected_render_mode
+                    .locals,
+                Some(expected_render_mode)
             );
         }
 
@@ -756,11 +756,7 @@ mod tests {
         assert!(!opts.display.locals);
         assert_eq!(opts.capture.locals_mode(), None);
         let unwinder_config = opts.capture.to_unwinder_config(chronon::ProfilingMode::All);
-        assert!(!unwinder_config.python.locals);
-        assert_eq!(
-            unwinder_config.python.locals_mode,
-            chronon::LocalRenderMode::Normal
-        );
+        assert_eq!(unwinder_config.python.locals, None);
     }
 
     #[test]
