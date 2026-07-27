@@ -789,7 +789,7 @@ mod tests {
             -1,
             ExecutableKind::PythonBinary,
             Some(StartupProbeFailure::Unwinder(Arc::new(
-                chronon::Error::PermissionDenied("task_for_pid failed".to_string()),
+                chronon::Error::permission_denied("task_for_pid failed"),
             ))),
         ) {
             Ok(_) => panic!("permission failures must not downgrade to a Python-readiness error"),

@@ -284,7 +284,7 @@ impl StartupError {
             } => CliDiagnostic::error(summary).cause(detail).fix(fix),
             Self::PermissionDenied { summary, detail } => permission_error_diagnostic(
                 CliDiagnostic::error(summary),
-                &chronon::Error::PermissionDenied(detail),
+                &chronon::Error::permission_denied(detail),
             ),
             Self::Operation { step, source } => source_error_diagnostic(
                 "Chronon hit an operating-system error while preparing the spawned process for profiling.",
@@ -428,7 +428,7 @@ pub(super) fn attached_pid_startup_diagnostic(
         } => CliDiagnostic::error(summary).cause(detail).fix(fix),
         StartupError::PermissionDenied { summary, detail } => permission_error_diagnostic(
             CliDiagnostic::error(summary),
-            &chronon::Error::PermissionDenied(detail),
+            &chronon::Error::permission_denied(detail),
         ),
         StartupError::Operation { step, source } => source_error_diagnostic(
             "Chronon hit an operating-system error while probing the target process for startup readiness.",
@@ -507,7 +507,7 @@ mod tests {
         .is_permission_denied());
         assert!(StartupError::ChildDiscovery {
             root_pid: 123,
-            source: chronon::Error::PermissionDenied("test".to_owned()),
+            source: chronon::Error::permission_denied("test"),
         }
         .is_permission_denied());
         assert!(!classification_error(libc::ENOENT).is_permission_denied());

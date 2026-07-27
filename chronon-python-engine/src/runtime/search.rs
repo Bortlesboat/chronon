@@ -330,7 +330,7 @@ pub fn get_py_runtime_address_from_core(
 fn map_proc_maps_read_error(pid: i32, maps_file_path: &str, err: std::io::Error) -> Error {
     match err.kind() {
         std::io::ErrorKind::NotFound => Error::ProcessNotFound { pid },
-        std::io::ErrorKind::PermissionDenied => Error::PermissionDenied(format!(
+        std::io::ErrorKind::PermissionDenied => Error::permission_denied(format!(
             "Cannot read process memory map file '{maps_file_path}' for PID {pid}: {err}"
         )),
         _ => Error::Io(err).with_context(format!(
@@ -664,7 +664,7 @@ pub fn find_section_in_elf(data: &[u8], secname: &str, elf_file: &Path) -> Resul
 /// `mach_vm_read_overwrite` failures all read the same way.
 #[cfg(target_os = "macos")]
 fn macos_permission_denied(detail: impl std::fmt::Display) -> Error {
-    Error::PermissionDenied(format!(
+    Error::permission_denied(format!(
         "{detail}. This typically requires running as root or having the \
          'com.apple.system-task-ports' entitlement."
     ))

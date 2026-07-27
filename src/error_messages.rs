@@ -73,8 +73,8 @@ pub fn summarize_permission_detail(detail: &str) -> String {
 
 /// Format a permission-denied error for compact string-based surfaces.
 #[must_use]
-pub fn format_permission_denied(detail: &str) -> String {
-    if detail.contains("cannot ptrace own process") {
+pub fn format_permission_denied(error: &crate::Error) -> String {
+    if error.is_self_ptrace_denied() {
         return concat!(
             "Chronon blocked ptrace on the process's own PID. ",
             "Linux does not allow a process to ptrace its own threads. ",
@@ -84,7 +84,7 @@ pub fn format_permission_denied(detail: &str) -> String {
     }
 
     let guidance = permission_guidance();
-    let detail = summarize_permission_detail(detail);
+    let detail = summarize_permission_detail(&error.to_string());
     if detail.is_empty() {
         format!(
             "Chronon does not have permission to access the target process. {}",

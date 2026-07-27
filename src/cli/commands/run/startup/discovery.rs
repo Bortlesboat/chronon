@@ -465,7 +465,7 @@ mod tests {
             pid: 123,
             source: ExecutableClassificationError::ProcessExecutableInspection {
                 pid: 123,
-                source: chronon::Error::PermissionDenied("pid 123".to_owned()),
+                source: chronon::Error::permission_denied("pid 123"),
             },
         };
         assert!(!should_skip_child_snapshot(

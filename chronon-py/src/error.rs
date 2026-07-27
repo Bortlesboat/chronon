@@ -3,7 +3,6 @@
 use chronon_formats::collectors::binary_format;
 use pyo3::exceptions::{PyIOError, PyPermissionError, PyRuntimeError, PyValueError};
 use pyo3::PyErr;
-use std::error::Error as _;
 use std::io;
 use std::sync::Arc;
 
@@ -102,8 +101,8 @@ impl From<chronon::api::Error> for SamplingError {
     fn from(error: chronon::api::Error) -> Self {
         match error {
             chronon::api::Error::PermissionDenied { source } => Self::PermissionDenied {
-                message: format_permission_denied(&source),
-                source: std::sync::Arc::new(source),
+                message: chronon::error_messages::format_permission_denied(&source),
+                source: Arc::new(source),
             },
             chronon::api::Error::NotPython => {
                 Self::NotPython(chronon::error_messages::not_python_message().to_string())
@@ -113,17 +112,6 @@ impl From<chronon::api::Error> for SamplingError {
             error => Self::Api(Arc::new(error)),
         }
     }
-}
-
-fn format_permission_denied(source: &chronon::Error) -> String {
-    let mut detail = source.to_string();
-    let mut current = source.source();
-    while let Some(error) = current {
-        detail.push('\n');
-        detail.push_str(&error.to_string());
-        current = error.source();
-    }
-    chronon::error_messages::format_permission_denied(&detail)
 }
 
 impl From<SamplingError> for PyErr {
@@ -194,10 +182,11 @@ mod tests {
     }
 
     #[test]
-    fn permission_wording_uses_the_full_error_chain() {
-        let source = chronon::Error::PermissionDenied(
-            "cannot ptrace own process (pid 1): a process cannot ptrace itself".to_string(),
-        )
+    fn self_ptrace_wording_survives_context_wrapping() {
+        let source = chronon::Error::PermissionDenied {
+            cause: chronon::PermissionDeniedCause::SelfPtrace,
+            detail: "cannot ptrace own process (pid 1): a process cannot ptrace itself".to_string(),
+        }
         .with_context("failed to initialize process controller for pid 1");
         let error = SamplingError::from(chronon::api::Error::PermissionDenied { source });
 

@@ -11,7 +11,7 @@
 //! returning `EINVAL` (per ptrace(2): group-stop has no siginfo).
 
 use crate::ProcessExit;
-use chronon_process::{Error, NativeThreadId, Result};
+use chronon_process::{Error, NativeThreadId, PermissionDeniedCause, Result};
 use nix::libc;
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
@@ -82,7 +82,7 @@ fn map_proc_task_read_error(pid: i32, path: &str, err: std::io::Error) -> Error 
     match err.kind() {
         std::io::ErrorKind::NotFound => Error::ProcessNotFound { pid },
         std::io::ErrorKind::PermissionDenied => {
-            Error::PermissionDenied(format!("cannot read {path}: {err}"))
+            Error::permission_denied(format!("cannot read {path}: {err}"))
         }
         _ => Error::Io(err).with_context(format!("cannot read {path}")),
     }
@@ -450,16 +450,19 @@ impl ProcessController {
             Err(nix::errno::Errno::EPERM) => {
                 let is_self = self.pid == chronon_process::process_id_from_u32(std::process::id())?;
                 if is_self {
-                    return Err(Error::PermissionDenied(format!(
-                        "cannot ptrace own process (pid {}): a process cannot ptrace \
-                         its own threads. Use native=True only when profiling a \
-                         different process",
-                        self.pid,
-                    )));
+                    return Err(Error::PermissionDenied {
+                        cause: PermissionDeniedCause::SelfPtrace,
+                        detail: format!(
+                            "cannot ptrace own process (pid {}): a process cannot ptrace \
+                             its own threads. Use native=True only when profiling a \
+                             different process",
+                            self.pid,
+                        ),
+                    });
                 }
                 // EPERM here commonly means either ptrace policy blocked the
                 // attach, or another tracer is still attached to the target.
-                return Err(Error::PermissionDenied(format!(
+                return Err(Error::permission_denied(format!(
                     "ptrace seize failed for tid {tid} in pid {} (EPERM). \
                      The target may already be traced, or the kernel may be \
                      denying ptrace access.\nCheck /proc/sys/kernel/yama/ptrace_scope, \

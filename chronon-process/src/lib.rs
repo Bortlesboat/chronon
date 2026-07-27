@@ -149,7 +149,7 @@ pub use types::address::LibprocThreadHandle;
 pub use types::address::{AddressDiff, NativeThreadId, RemoteAddress, StructOffset};
 pub use types::error::{
     BinaryFormat, Error, ErrorContext, MergeAlignmentCause, NativeFramehopErrorKind,
-    PyLongOverflowCause, RemoteObjectErrorCause, RemoteObjectKind, Result,
+    PermissionDeniedCause, PyLongOverflowCause, RemoteObjectErrorCause, RemoteObjectKind, Result,
 };
 pub use types::registers::{Aarch64Regs, CapturedRegs, X86_64Regs};
 

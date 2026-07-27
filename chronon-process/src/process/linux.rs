@@ -15,7 +15,7 @@ fn map_proc_file_error(pid: i32, e: std::io::Error) -> Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         Error::ProcessNotFound { pid }
     } else if e.kind() == std::io::ErrorKind::PermissionDenied {
-        Error::PermissionDenied(format!("pid {pid}"))
+        Error::permission_denied(format!("pid {pid}"))
     } else {
         Error::Io(e)
     }

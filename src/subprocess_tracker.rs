@@ -1061,7 +1061,7 @@ mod tests {
             now + Duration::from_millis(500),
             Duration::from_millis(1_500),
             |_pid| Ok(chronon_process::state::ProcessLiveness::Alive),
-            |_pid| Err(chronon_process::Error::PermissionDenied("EACCES".into())),
+            |_pid| Err(chronon_process::Error::permission_denied("EACCES")),
         );
 
         assert!(outcome.ready.is_empty());

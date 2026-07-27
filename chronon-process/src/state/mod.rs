@@ -225,7 +225,7 @@ fn send_signal(pid: Pid, signal: libc::c_int) -> Result<()> {
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
         Some(libc::ESRCH) => Err(Error::ProcessNotFound { pid: pid.as_raw() }),
-        Some(libc::EPERM) => Err(Error::PermissionDenied(format!("pid {pid}"))),
+        Some(libc::EPERM) => Err(Error::permission_denied(format!("pid {pid}"))),
         _ => Err(Error::Io(err).with_context(format!("kill(pid={pid}, signal={signal}) failed"))),
     }
 }

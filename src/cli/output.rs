@@ -437,7 +437,7 @@ pub(crate) fn source_error_diagnostic(
     if permission_denied {
         return permission_error_diagnostic(
             CliDiagnostic::error(summary),
-            &ChrononError::PermissionDenied(cause),
+            &ChrononError::permission_denied(cause),
         );
     }
 
@@ -519,7 +519,7 @@ fn walk_permission_chain(err: &ChrononError) -> PermissionChainInfo {
                         contexts.push(trimmed.to_string());
                     }
                 }
-                ChrononError::PermissionDenied(detail)
+                ChrononError::PermissionDenied { detail, .. }
                     if os_detail.is_none() && permission_detail.is_none() =>
                 {
                     let detail = summarize_permission_detail(detail);
@@ -893,9 +893,7 @@ mod tests {
 
     #[test]
     fn permission_diagnostic_adds_guidance() {
-        let err = ChrononError::PermissionDenied(
-            "ptrace seize failed: Operation not permitted".to_string(),
-        );
+        let err = ChrononError::permission_denied("ptrace seize failed: Operation not permitted");
         let rendered =
             super::target_error_diagnostic("Chronon couldn't attach to process 1234.", &err)
                 .render();

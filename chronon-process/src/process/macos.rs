@@ -231,7 +231,7 @@ fn procargs_bytes(pid: i32) -> Result<Vec<u8>> {
         let err = std::io::Error::last_os_error();
         return Err(match err.raw_os_error() {
             Some(libc::ESRCH) => Error::ProcessNotFound(format!("pid {pid}")),
-            Some(libc::EACCES) | Some(libc::EPERM) => Error::PermissionDenied(format!("pid {pid}")),
+            Some(libc::EACCES) | Some(libc::EPERM) => Error::permission_denied(format!("pid {pid}")),
             _ => Error::Io(err),
         });
     }
@@ -310,7 +310,7 @@ pub fn get_task_for_pid(pid: i32) -> Result<OwnedMachPort> {
     if result != KERN_SUCCESS || task == MACH_PORT_NULL {
         return Err(match classify_pid_access(pid) {
             PidAccess::NotFound => Error::ProcessNotFound { pid },
-            PidAccess::Exists => Error::PermissionDenied(format!("pid {pid}")),
+            PidAccess::Exists => Error::permission_denied(format!("pid {pid}")),
         });
     }
     Ok(OwnedMachPort(task))
@@ -392,7 +392,7 @@ pub fn for_each_mapped_region<T>(
             break;
         }
         if kr != KERN_SUCCESS {
-            return Err(Error::PermissionDenied(format!(
+            return Err(Error::permission_denied(format!(
                 "mach_vm_region failed for pid {pid} at 0x{address:x}: kern_return {kr}"
             )));
         }
@@ -561,7 +561,7 @@ mod tests {
         // Just verify we get a reasonable error if we don't have permission
         if let Err(err) = result {
             match err {
-                Error::PermissionDenied(_) => {}
+                Error::PermissionDenied { .. } => {}
                 e => panic!("Unexpected error: {:?}", e),
             }
         }

@@ -46,7 +46,7 @@ impl ProcessExitWatcher {
             let err = std::io::Error::last_os_error();
             return match err.raw_os_error() {
                 Some(libc::ESRCH) => Err(crate::Error::ProcessNotFound { pid }),
-                Some(libc::EPERM) => Err(crate::Error::PermissionDenied(format!("pid {pid}"))),
+                Some(libc::EPERM) => Err(crate::Error::permission_denied(format!("pid {pid}"))),
                 _ => {
                     Err(crate::Error::Io(err).with_context(format!("pidfd_open(pid={pid}) failed")))
                 }

@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn test_map_attach_error_preserves_permission_denied() {
-        let err = chronon_unwind::Error::PermissionDenied("ptrace denied".to_string());
+        let err = chronon_unwind::Error::permission_denied("ptrace denied");
         match map_attach_error(err) {
             Error::PermissionDenied { source } => {
                 assert!(source.to_string().contains("ptrace denied"));
@@ -451,7 +451,7 @@ mod tests {
 
     #[test]
     fn test_map_sample_error_preserves_permission_denied() {
-        let err = chronon_unwind::Error::PermissionDenied("ptrace denied".to_string());
+        let err = chronon_unwind::Error::permission_denied("ptrace denied");
         match map_sample_error(err) {
             Error::PermissionDenied { source } => {
                 assert!(source.to_string().contains("ptrace denied"));
@@ -515,8 +515,8 @@ mod tests {
         let rendered = format!(
             "{}",
             Error::PermissionDenied {
-                source: chronon_unwind::Error::PermissionDenied(
-                    "ptrace seize failed: Operation not permitted".to_string(),
+                source: chronon_unwind::Error::permission_denied(
+                    "ptrace seize failed: Operation not permitted",
                 ),
             }
         );

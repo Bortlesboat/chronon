@@ -99,6 +99,16 @@ pub enum NativeFramehopErrorKind {
     ReturnAddressIsNull,
 }
 
+/// Why the operating system refused Chronon access to the target process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PermissionDeniedCause {
+    /// Chronon asked to ptrace the process it is running in. Linux always refuses that.
+    #[error("a process cannot ptrace its own threads")]
+    SelfPtrace,
+    #[error("the operating system refused access to the target process")]
+    Denied,
+}
+
 /// Concrete reasons why native/Python stack merge alignment failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum MergeAlignmentCause {
@@ -134,8 +144,14 @@ pub enum MergeAlignmentCause {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Permission denied (corresponds to `PyExc_PermissionError`)
-    #[error("Permission denied: {0}")]
-    PermissionDenied(String),
+    // Displays `detail` rather than `cause`: `detail` carries the OS text that the
+    // user-facing renderers print, while `cause` only classifies the denial.
+    #[error("Permission denied: {detail}")]
+    PermissionDenied {
+        #[source]
+        cause: PermissionDeniedCause,
+        detail: String,
+    },
 
     #[error(fmt = fmt_binary_parse)]
     BinaryParse {
@@ -445,6 +461,15 @@ impl Error {
         }
     }
 
+    /// Create a permission-denied error for a denial Chronon does not classify further.
+    #[must_use]
+    pub fn permission_denied(detail: impl Into<String>) -> Self {
+        Error::PermissionDenied {
+            cause: PermissionDeniedCause::Denied,
+            detail: detail.into(),
+        }
+    }
+
     /// Create a native/Python stack merge alignment error with its underlying cause.
     #[must_use]
     pub fn native_python_merge_alignment_failed(source: MergeAlignmentCause) -> Self {
@@ -526,8 +551,26 @@ impl Error {
     #[must_use]
     pub fn is_permission_denied(&self) -> bool {
         self.find_in_chain(
-            |e| e.has_permission_error() || matches!(e, Error::PermissionDenied(_)),
+            |e| e.has_permission_error() || matches!(e, Error::PermissionDenied { .. }),
             |io| matches!(io.raw_os_error(), Some(libc::EPERM | libc::EACCES)),
+        )
+    }
+
+    /// Check if a permission failure anywhere in the chain came from Chronon
+    /// asking to ptrace its own process.
+    #[must_use]
+    pub fn is_self_ptrace_denied(&self) -> bool {
+        self.find_in_chain(
+            |e| {
+                matches!(
+                    e,
+                    Error::PermissionDenied {
+                        cause: PermissionDeniedCause::SelfPtrace,
+                        ..
+                    }
+                )
+            },
+            |_| false,
         )
     }
 
@@ -596,7 +639,7 @@ mod tests {
 
     #[test]
     fn test_error_display() {
-        let err = Error::PermissionDenied("access denied".to_string());
+        let err = Error::permission_denied("access denied");
         assert!(err.to_string().contains("Permission denied"));
         assert!(err.to_string().contains("access denied"));
 
@@ -701,8 +744,16 @@ mod tests {
 
     #[test]
     fn test_is_permission_denied() {
-        let err = Error::PermissionDenied("no access".to_string());
+        let err = Error::permission_denied("no access");
         assert!(err.is_permission_denied());
+        assert!(!err.is_self_ptrace_denied());
+
+        let err = Error::PermissionDenied {
+            cause: PermissionDeniedCause::SelfPtrace,
+            detail: "cannot ptrace own process (pid 1)".to_string(),
+        }
+        .with_context("failed to initialize process controller");
+        assert!(err.is_self_ptrace_denied());
 
         let err = Error::InvalidData("other error".to_string());
         assert!(!err.is_permission_denied());
