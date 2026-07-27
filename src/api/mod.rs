@@ -259,19 +259,6 @@ impl Sampler {
         })
     }
 
-    fn fill_stack_trace(&mut self, out: &mut StackTrace) -> Result<()> {
-        out.clear();
-        let results = self.unwinder.get_stack_trace().map_err(map_sample_error)?;
-
-        for interp in &results {
-            for thread_info in &interp.threads {
-                out.push_thread(Self::convert_thread_info(thread_info));
-            }
-        }
-
-        Ok(())
-    }
-
     /// Sample all threads once.
     ///
     /// Returns a reference to the internal buffer - valid until next `sample()`.
@@ -281,10 +268,16 @@ impl Sampler {
     /// Returns an error if the sampling operation fails.
     #[inline]
     pub fn sample(&mut self) -> Result<&StackTrace> {
-        let mut result = std::mem::take(&mut self.result);
-        let fill_result = self.fill_stack_trace(&mut result);
-        self.result = result;
-        fill_result?;
+        self.result.clear();
+        let results = self.unwinder.get_stack_trace().map_err(map_sample_error)?;
+
+        for interp in &results {
+            for thread_info in &interp.threads {
+                self.result
+                    .push_thread(Self::convert_thread_info(thread_info));
+            }
+        }
+
         Ok(&self.result)
     }
 

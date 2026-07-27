@@ -13,6 +13,7 @@
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+use std::rc::Rc;
 
 use chronon_unwind::types::FrameList;
 
@@ -24,7 +25,7 @@ pub struct StackCollapseCollector {
     stack_counts: StackCounts,
     sample_count: u64,
     filters: FrameFilters,
-    opcode_labels: Option<Box<OpcodeLabels>>,
+    opcode_labels: Option<Rc<OpcodeLabels>>,
 }
 
 impl StackCollapseCollector {
@@ -112,7 +113,7 @@ impl Collector for StackCollapseCollector {
     }
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
-        self.opcode_labels = opcode_labels.map(Box::new);
+        self.opcode_labels = opcode_labels.map(Rc::new);
     }
 
     fn replay_collect_prepared(

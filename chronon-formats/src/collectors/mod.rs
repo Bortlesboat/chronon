@@ -47,7 +47,7 @@ macro_rules! frame_filter_builders {
         /// Enable opcode frame expansion.
         #[must_use]
         pub fn with_opcode_names(mut self, labels: OpcodeLabels) -> Self {
-            self.opcode_labels = Some(Box::new(labels));
+            self.opcode_labels = Some(std::rc::Rc::new(labels));
             self
         }
     };

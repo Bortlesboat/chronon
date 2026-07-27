@@ -1,5 +1,7 @@
 //! Flamegraph collector - aggregates stacks for flamegraph SVG output.
 
+use std::rc::Rc;
+
 use crate::output::write_flamegraph_svg;
 use chronon_unwind::types::FrameList;
 
@@ -12,7 +14,7 @@ pub struct FlamegraphCollector {
     sample_count: u64,
     pid: i32,
     filters: FrameFilters,
-    opcode_labels: Option<Box<OpcodeLabels>>,
+    opcode_labels: Option<Rc<OpcodeLabels>>,
 }
 
 impl FlamegraphCollector {
@@ -70,7 +72,7 @@ impl Collector for FlamegraphCollector {
     }
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
-        self.opcode_labels = opcode_labels.map(Box::new);
+        self.opcode_labels = opcode_labels.map(Rc::new);
     }
 
     fn replay_collect_prepared(

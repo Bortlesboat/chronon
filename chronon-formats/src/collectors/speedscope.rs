@@ -2,6 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
@@ -133,7 +134,7 @@ pub struct SpeedscopeCollector {
     sample_count: u64,
     sample_buf: Vec<u32>,
     filters: FrameFilters,
-    opcode_labels: Option<Box<OpcodeLabels>>,
+    opcode_labels: Option<Rc<OpcodeLabels>>,
     full_filenames: bool,
     process_names: FxHashMap<i32, String>,
 }
@@ -373,13 +374,11 @@ impl Collector for SpeedscopeCollector {
             return Ok(());
         }
 
-        let labels = self.opcode_labels.take();
-        if let Some(ref labels) = labels {
-            self.process_frames(labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()))?
-        } else {
-            self.process_frames(frame_list.iter_all_flamegraph_order())?
+        match self.opcode_labels.clone() {
+            Some(labels) => self
+                .process_frames(labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()))?,
+            None => self.process_frames(frame_list.iter_all_flamegraph_order())?,
         }
-        self.opcode_labels = labels;
         if self.sample_buf.is_empty() {
             return Ok(());
         }
@@ -440,7 +439,7 @@ impl Collector for SpeedscopeCollector {
     }
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
-        self.opcode_labels = opcode_labels.map(Box::new);
+        self.opcode_labels = opcode_labels.map(Rc::new);
     }
 
     fn set_process_name(&mut self, process_id: i32, process_name: &str) {

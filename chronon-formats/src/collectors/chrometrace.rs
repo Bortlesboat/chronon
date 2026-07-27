@@ -373,7 +373,7 @@ pub struct ChrometraceCollector {
     threads: FxHashMap<ThreadKey, ThreadState>,
     thread_ids_scratch: Vec<ThreadKey>,
     filters: FrameFilters,
-    opcode_labels: Option<Box<OpcodeLabels>>,
+    opcode_labels: Option<Rc<OpcodeLabels>>,
     process_names: FxHashMap<i32, String>,
 }
 
@@ -574,7 +574,7 @@ impl Collector for ChrometraceCollector {
     }
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
-        self.opcode_labels = opcode_labels.map(Box::new);
+        self.opcode_labels = opcode_labels.map(Rc::new);
     }
 
     fn sample_count(&self) -> u64 {

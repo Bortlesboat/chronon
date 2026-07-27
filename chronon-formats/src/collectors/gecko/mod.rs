@@ -46,6 +46,7 @@ use rustc_hash::FxHashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use chronon_unwind::native::NativeFrame;
 use chronon_unwind::python::stack::ThreadStatus;
@@ -298,7 +299,7 @@ pub struct GeckoCollector {
     sample_count: u64,
     options: GeckoOptions,
     filters: FrameFilters,
-    opcode_labels: Option<Box<OpcodeLabels>>,
+    opcode_labels: Option<Rc<OpcodeLabels>>,
 }
 
 impl GeckoCollector {
@@ -507,16 +508,13 @@ impl GeckoCollector {
         }
 
         let mut frame_data = std::mem::take(&mut self.frame_data_buf);
-        let labels = self.opcode_labels.take();
-        if let Some(ref labels) = labels {
-            self.collect_frame_data_into(
+        match self.opcode_labels.clone() {
+            Some(labels) => self.collect_frame_data_into(
                 labels.expand_stack(frame_list.iter_all()),
                 &mut frame_data,
-            )
-        } else {
-            self.collect_frame_data_into(frame_list.iter_all(), &mut frame_data)
+            ),
+            None => self.collect_frame_data_into(frame_list.iter_all(), &mut frame_data),
         }?;
-        self.opcode_labels = labels;
 
         let result = samples.iter().try_for_each(|sample| {
             let elapsed_us = sample.timestamp_us.saturating_sub(self.start_timestamp_us);
@@ -1227,28 +1225,24 @@ impl Collector for GeckoCollector {
         let elapsed_us = timestamp_us.saturating_sub(self.start_timestamp_us);
         // Microsecond timestamps converted to millisecond f64 for Gecko metadata and markers.
         let time_ms = elapsed_us as f64 / 1000.0;
-        let labels = self.opcode_labels.take();
-        let result = if let Some(ref labels) = labels {
-            self.process_and_add_sample(
+        match self.opcode_labels.clone() {
+            Some(labels) => self.process_and_add_sample(
                 process_id,
                 thread_id,
                 elapsed_us,
                 time_ms,
                 labels.expand_stack(frame_list.iter_all()),
                 status,
-            )
-        } else {
-            self.process_and_add_sample(
+            ),
+            None => self.process_and_add_sample(
                 process_id,
                 thread_id,
                 elapsed_us,
                 time_ms,
                 frame_list.iter_all(),
                 status,
-            )
-        };
-        self.opcode_labels = labels;
-        result
+            ),
+        }
     }
 
     fn snapshot(&mut self, output: &str) -> io::Result<()> {
@@ -1290,7 +1284,7 @@ impl Collector for GeckoCollector {
     }
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
-        self.opcode_labels = opcode_labels.map(Box::new);
+        self.opcode_labels = opcode_labels.map(Rc::new);
     }
 
     fn replay_prepare_sample(
