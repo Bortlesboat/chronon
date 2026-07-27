@@ -33,36 +33,34 @@ impl BinaryStateLabels {
     }
 }
 
-const HAS_GIL: MarkerLabel = MarkerLabel::new("Has GIL", "HasGIL", Category::Gil);
-const NO_GIL: MarkerLabel = MarkerLabel::new("No GIL", "NoGIL", Category::Gil);
-const ON_CPU: MarkerLabel = MarkerLabel::new("On CPU", "OnCPU", Category::Cpu);
-const OFF_CPU: MarkerLabel = MarkerLabel::new("Off CPU", "OffCPU", Category::Cpu);
-const PYTHON_CODE: MarkerLabel = MarkerLabel::new("Python Code", "PythonCode", Category::CodeType);
-const NATIVE_CODE: MarkerLabel = MarkerLabel::new("Native Code", "NativeCode", Category::CodeType);
-const WAITING_FOR_GIL: MarkerLabel =
-    MarkerLabel::new("Waiting for GIL", "WaitingForGIL", Category::Gil);
-const GC_COLLECTING: MarkerLabel = MarkerLabel::new("GC Collecting", "GCCollecting", Category::Gc);
-const HAS_EXCEPTION: MarkerLabel =
-    MarkerLabel::new("Has Exception", "HasException", Category::Exception);
-const NO_EXCEPTION: MarkerLabel =
-    MarkerLabel::new("No Exception", "NoException", Category::Exception);
+/// Declare the labels and the name list together. `finalize` pre-interns the
+/// names in `FINAL_MARKER_NAMES` so the string array lands in a canonical order.
+/// A label missing from the list still gets interned when its marker is
+/// appended, just later, which shifts that order and trips a debug assertion.
+macro_rules! marker_labels {
+    ($($label:ident = ($name:literal, $marker_type:literal, $category:expr);)*) => {
+        $(const $label: MarkerLabel = MarkerLabel::new($name, $marker_type, $category);)*
+
+        pub(super) const FINAL_MARKER_NAMES: [&str; [$($name),*].len()] = [$($name),*];
+    };
+}
+
+marker_labels! {
+    HAS_GIL = ("Has GIL", "HasGIL", Category::Gil);
+    NO_GIL = ("No GIL", "NoGIL", Category::Gil);
+    ON_CPU = ("On CPU", "OnCPU", Category::Cpu);
+    OFF_CPU = ("Off CPU", "OffCPU", Category::Cpu);
+    PYTHON_CODE = ("Python Code", "PythonCode", Category::CodeType);
+    NATIVE_CODE = ("Native Code", "NativeCode", Category::CodeType);
+    WAITING_FOR_GIL = ("Waiting for GIL", "WaitingForGIL", Category::Gil);
+    GC_COLLECTING = ("GC Collecting", "GCCollecting", Category::Gc);
+    HAS_EXCEPTION = ("Has Exception", "HasException", Category::Exception);
+    NO_EXCEPTION = ("No Exception", "NoException", Category::Exception);
+}
 
 const GIL_LABELS: BinaryStateLabels = BinaryStateLabels::new(HAS_GIL, NO_GIL);
 const CPU_LABELS: BinaryStateLabels = BinaryStateLabels::new(ON_CPU, OFF_CPU);
 const EXCEPTION_LABELS: BinaryStateLabels = BinaryStateLabels::new(HAS_EXCEPTION, NO_EXCEPTION);
-
-pub(super) const FINAL_MARKER_NAMES: [&str; 10] = [
-    HAS_GIL.name,
-    NO_GIL.name,
-    ON_CPU.name,
-    OFF_CPU.name,
-    PYTHON_CODE.name,
-    NATIVE_CODE.name,
-    WAITING_FOR_GIL.name,
-    GC_COLLECTING.name,
-    HAS_EXCEPTION.name,
-    NO_EXCEPTION.name,
-];
 
 pub(super) struct PendingMarker {
     pub(super) name: &'static str,
