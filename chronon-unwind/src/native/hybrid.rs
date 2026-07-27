@@ -12,7 +12,9 @@
 //!   LLVM suffix)
 
 use crate::native::{NativeFrame, NativeStack};
+use crate::stats::SampleErrorKind;
 use crate::types::FrameInfo;
+use chronon_process::MergeAlignmentCause;
 use std::fmt::Write as _;
 
 /// Error that can occur during stack merging.
@@ -32,6 +34,50 @@ pub enum MergeError {
         python_groups: usize,
         eval_frames: usize,
     },
+}
+
+impl MergeError {
+    /// The `(python_groups, eval_frames)` pair that failed to line up.
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        match self {
+            Self::TooManyPythonFrames {
+                python_groups,
+                eval_frames,
+            }
+            | Self::TooFewPythonFrames {
+                python_groups,
+                eval_frames,
+            } => (*python_groups, *eval_frames),
+        }
+    }
+
+    pub(crate) fn error_kind(&self) -> SampleErrorKind {
+        match self {
+            Self::TooManyPythonFrames { .. } => SampleErrorKind::MergeTooManyPythonFrames,
+            Self::TooFewPythonFrames { .. } => SampleErrorKind::MergeTooFewPythonFrames,
+        }
+    }
+}
+
+impl From<MergeError> for MergeAlignmentCause {
+    fn from(error: MergeError) -> Self {
+        match error {
+            MergeError::TooManyPythonFrames {
+                python_groups,
+                eval_frames,
+            } => MergeAlignmentCause::TooManyPythonFrames {
+                python_groups,
+                eval_frames,
+            },
+            MergeError::TooFewPythonFrames {
+                python_groups,
+                eval_frames,
+            } => MergeAlignmentCause::TooFewPythonFrames {
+                python_groups,
+                eval_frames,
+            },
+        }
+    }
 }
 
 /// A frame that can be either Python or Native.

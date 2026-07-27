@@ -673,7 +673,6 @@ mod error_api {
         };
         let sample_err = SamplerError::Sample {
             source: chronon::Error::InvalidData("test sample".to_string()),
-            kind: None,
         };
 
         // WHEN

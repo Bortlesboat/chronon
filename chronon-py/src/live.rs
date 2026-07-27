@@ -132,10 +132,11 @@ mod tests {
     #[test]
     fn native_merge_alignment_failures_are_retryable() {
         let error = chronon::api::Error::Sample {
-            source: chronon::Error::InvalidData(
-                "Native/Python stack merge alignment failed".to_string(),
+            source: chronon::Error::native_python_merge_alignment_failed(
+                chronon::MergeAlignmentCause::NativeFramehop(
+                    chronon::NativeFramehopErrorKind::CouldNotReadStack,
+                ),
             ),
-            kind: Some(chronon::api::SampleFailureKind::NativePythonMergeAlignment),
         };
         assert!(error.is_retryable_live_sample_failure());
     }
@@ -144,7 +145,6 @@ mod tests {
     fn unrelated_sample_failures_are_not_retryable() {
         let error = chronon::api::Error::Sample {
             source: chronon::Error::InvalidData("thread list corrupted".to_string()),
-            kind: None,
         };
         assert!(!error.is_retryable_live_sample_failure());
     }

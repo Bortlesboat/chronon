@@ -463,10 +463,11 @@ mod tests {
     #[test]
     fn test_map_sample_error_non_permission_stays_sample() {
         let err = chronon_unwind::Error::InvalidData("something broke".to_string());
-        match map_sample_error(err) {
-            Error::Sample { source, kind } => {
+        let mapped = map_sample_error(err);
+        assert!(mapped.sample_failure_kind().is_none());
+        match mapped {
+            Error::Sample { source } => {
                 assert!(source.to_string().contains("something broke"));
-                assert!(kind.is_none());
             }
             other => panic!("expected Sample, got {other:?}"),
         }
@@ -480,8 +481,13 @@ mod tests {
                 eval_frames: 2,
             },
         );
-        match map_sample_error(err) {
-            Error::Sample { source, kind } => {
+        let mapped = map_sample_error(err);
+        assert_eq!(
+            mapped.sample_failure_kind(),
+            Some(SampleFailureKind::NativePythonMergeAlignment)
+        );
+        match mapped {
+            Error::Sample { source } => {
                 let message = source.to_string();
                 assert!(message.contains("Native/Python stack merge alignment failed"));
                 assert!(matches!(
@@ -493,7 +499,6 @@ mod tests {
                         }
                     }
                 ));
-                assert_eq!(kind, Some(SampleFailureKind::NativePythonMergeAlignment));
             }
             other => panic!("expected Sample, got {other:?}"),
         }

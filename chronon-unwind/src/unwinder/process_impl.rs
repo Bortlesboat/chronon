@@ -97,24 +97,10 @@ fn is_fatal_native_truncation(kind: Option<NativeFramehopErrorKind>) -> bool {
 
 #[inline]
 fn merge_alignment_failure_cause(kind: Option<NativeFramehopErrorKind>) -> MergeAlignmentCause {
-    match kind {
-        Some(NativeFramehopErrorKind::CouldNotReadStack) => {
-            MergeAlignmentCause::NativeStackTruncation
-        }
-        Some(NativeFramehopErrorKind::DidNotAdvance) => {
-            MergeAlignmentCause::NativeFramehopDidNotAdvance
-        }
-        Some(NativeFramehopErrorKind::ReturnAddressIsNull) => {
-            MergeAlignmentCause::NativeFramehopReturnAddressNull
-        }
-        Some(NativeFramehopErrorKind::FramepointerUnwindingMovedBackwards) => {
-            MergeAlignmentCause::NativeFramehopMovedBackwards
-        }
-        Some(NativeFramehopErrorKind::IntegerOverflow) => {
-            MergeAlignmentCause::NativeFramehopIntegerOverflow
-        }
-        None => MergeAlignmentCause::NativeStackPreparationFailed,
-    }
+    kind.map_or(
+        MergeAlignmentCause::NativeStackPreparationFailed,
+        MergeAlignmentCause::NativeFramehop,
+    )
 }
 
 #[inline]
@@ -1161,47 +1147,20 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                         self.core.hybrid_buf = hybrid_buf;
                         // Record merge error only when no framehop error explains the failure
                         if framehop_error_kind.is_none() {
-                            let (merge_kind, py_groups, eval_frames) = match &err {
-                                crate::native::hybrid::MergeError::TooManyPythonFrames {
-                                    python_groups,
-                                    eval_frames,
-                                } => (
-                                    SampleErrorKind::MergeTooManyPythonFrames,
-                                    *python_groups,
-                                    *eval_frames,
-                                ),
-                                crate::native::hybrid::MergeError::TooFewPythonFrames {
-                                    python_groups,
-                                    eval_frames,
-                                } => (
-                                    SampleErrorKind::MergeTooFewPythonFrames,
-                                    *python_groups,
-                                    *eval_frames,
-                                ),
-                            };
-                            self.core.stats.error_stats.record_with_log(merge_kind, || {
-                                format!(
-                                    "stack merge alignment failed: python_groups={py_groups}, native_eval_frames={eval_frames}"
-                                )
-                            });
+                            let (py_groups, eval_frames) = err.counts();
+                            self.core
+                                .stats
+                                .error_stats
+                                .record_with_log(err.error_kind(), || {
+                                    format!(
+                                        "stack merge alignment failed: python_groups={py_groups}, native_eval_frames={eval_frames}"
+                                    )
+                                });
                         }
-                        let cause = match err {
-                            crate::native::hybrid::MergeError::TooManyPythonFrames {
-                                python_groups,
-                                eval_frames,
-                            } => MergeAlignmentCause::TooManyPythonFrames {
-                                python_groups,
-                                eval_frames,
-                            },
-                            crate::native::hybrid::MergeError::TooFewPythonFrames {
-                                python_groups,
-                                eval_frames,
-                            } => MergeAlignmentCause::TooFewPythonFrames {
-                                python_groups,
-                                eval_frames,
-                            },
-                        };
-                        NativeMergeResult::MergeFailed(python_frames, cause)
+                        NativeMergeResult::MergeFailed(
+                            python_frames,
+                            MergeAlignmentCause::from(err),
+                        )
                     }
                 }
             }

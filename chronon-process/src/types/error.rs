@@ -83,6 +83,22 @@ pub enum RemoteObjectErrorCause {
     },
 }
 
+/// Reasons framehop aborted a native unwind, decoupled from `framehop::Error`
+/// so crates that never link framehop can still name them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NativeFramehopErrorKind {
+    #[error("could not read the stack")]
+    CouldNotReadStack,
+    #[error("frame pointer unwinding moved backwards")]
+    FramepointerUnwindingMovedBackwards,
+    #[error("unwinding did not advance")]
+    DidNotAdvance,
+    #[error("integer overflow during unwinding")]
+    IntegerOverflow,
+    #[error("return address is null")]
+    ReturnAddressIsNull,
+}
+
 /// Concrete reasons why native/Python stack merge alignment failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum MergeAlignmentCause {
@@ -96,16 +112,8 @@ pub enum MergeAlignmentCause {
         python_groups: usize,
         eval_frames: usize,
     },
-    #[error("native stack truncation prevented merge alignment")]
-    NativeStackTruncation,
-    #[error("native framehop did not advance during merge alignment")]
-    NativeFramehopDidNotAdvance,
-    #[error("native framehop stopped on a null return address during merge alignment")]
-    NativeFramehopReturnAddressNull,
-    #[error("native framehop moved backwards during merge alignment")]
-    NativeFramehopMovedBackwards,
-    #[error("native framehop overflowed while preparing merge alignment")]
-    NativeFramehopIntegerOverflow,
+    #[error("native framehop stopped the unwind before merge alignment")]
+    NativeFramehop(#[source] NativeFramehopErrorKind),
     #[error("native stack preparation failed before merge alignment")]
     NativeStackPreparationFailed,
 }

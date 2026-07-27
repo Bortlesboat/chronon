@@ -14,10 +14,7 @@ pub enum Error {
     NotPython,
     /// Sampling failed.
     #[error("failed to collect sample: {source}")]
-    Sample {
-        source: chronon_unwind::Error,
-        kind: Option<SampleFailureKind>,
-    },
+    Sample { source: chronon_unwind::Error },
     /// Permission denied (with details about what failed).
     #[error("permission denied: {source}")]
     PermissionDenied { source: chronon_unwind::Error },
@@ -40,7 +37,9 @@ impl Error {
     #[must_use]
     pub fn sample_failure_kind(&self) -> Option<SampleFailureKind> {
         match self {
-            Error::Sample { kind, .. } => *kind,
+            Error::Sample { source } if source.is_native_python_merge_alignment_failed() => {
+                Some(SampleFailureKind::NativePythonMergeAlignment)
+            }
             _ => None,
         }
     }
@@ -89,13 +88,7 @@ pub(super) fn map_sample_error(err: chronon_unwind::Error) -> Error {
         return Error::PermissionDenied { source: err };
     }
 
-    let kind = if err.is_native_python_merge_alignment_failed() {
-        Some(SampleFailureKind::NativePythonMergeAlignment)
-    } else {
-        None
-    };
-
-    Error::Sample { source: err, kind }
+    Error::Sample { source: err }
 }
 
 /// Result type for sampling operations.

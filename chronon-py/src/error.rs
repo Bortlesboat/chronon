@@ -163,7 +163,6 @@ mod tests {
     fn sample_errors_use_python_layer_wording() {
         let error = SamplingError::from(chronon::api::Error::Sample {
             source: chronon::Error::InvalidData("thread list corrupted".to_string()),
-            kind: None,
         });
 
         assert!(matches!(&error, SamplingError::Api(_)));

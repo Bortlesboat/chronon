@@ -3,7 +3,7 @@
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 
-pub use chronon_process::basename_start;
+pub use chronon_process::{basename_start, NativeFramehopErrorKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeFrame {
@@ -109,15 +109,6 @@ pub enum NativeUnwindStopReason {
     Complete,
     MaxFrames,
     FramehopError(framehop::Error),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativeFramehopErrorKind {
-    CouldNotReadStack,
-    FramepointerUnwindingMovedBackwards,
-    DidNotAdvance,
-    IntegerOverflow,
-    ReturnAddressIsNull,
 }
 
 /// Frames from innermost (top) to outermost (bottom).
