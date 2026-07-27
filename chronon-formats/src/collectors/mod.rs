@@ -54,6 +54,61 @@ macro_rules! frame_filter_builders {
 }
 pub(crate) use frame_filter_builders;
 
+/// The `Collector` half shared by the collectors that aggregate identical stacks
+/// into counts. They share the four fields these methods touch and override only
+/// `snapshot` themselves.
+macro_rules! stack_count_collector {
+    () => {
+        fn collect(
+            &mut self,
+            _process_id: i32,
+            _thread_id: u64,
+            _timestamp_us: u64,
+            frame_list: &chronon_unwind::types::FrameList,
+            _status: chronon_unwind::python::stack::ThreadStatus,
+        ) -> std::io::Result<()> {
+            if self.stack_counts.record_frame_list(
+                frame_list,
+                self.filters,
+                self.opcode_labels.as_deref(),
+            ) {
+                self.sample_count += 1;
+            }
+            Ok(())
+        }
+
+        fn finish(mut self: Box<Self>, output: &str) -> std::io::Result<()> {
+            self.snapshot(output)
+        }
+
+        fn set_opcode_labels(&mut self, opcode_labels: Option<$crate::collectors::OpcodeLabels>) {
+            self.opcode_labels = opcode_labels.map(std::rc::Rc::new);
+        }
+
+        fn replay_collect_prepared(
+            &mut self,
+            _process_id: i32,
+            _thread_id: u64,
+            frame_list: &chronon_unwind::types::FrameList,
+            samples: &[$crate::collectors::ReplaySampleInfo],
+        ) -> std::io::Result<()> {
+            let count = samples.len() as u64;
+            self.sample_count += self.stack_counts.record_frame_list_count(
+                frame_list,
+                self.filters,
+                self.opcode_labels.as_deref(),
+                count,
+            );
+            Ok(())
+        }
+
+        fn sample_count(&self) -> u64 {
+            self.sample_count
+        }
+    };
+}
+pub(crate) use stack_count_collector;
+
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::FrameList;
 use std::num::NonZeroU64;

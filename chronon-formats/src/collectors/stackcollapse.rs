@@ -15,10 +15,8 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::rc::Rc;
 
-use chronon_unwind::types::FrameList;
-
 use super::stacks::{FrameFilters, StackCounts};
-use super::{Collector, OpcodeLabels, ReplaySampleInfo};
+use super::{Collector, OpcodeLabels};
 
 /// Collector that writes collapsed/folded stack traces as plain text.
 pub struct StackCollapseCollector {
@@ -86,54 +84,9 @@ impl StackCollapseCollector {
 }
 
 impl Collector for StackCollapseCollector {
-    fn collect(
-        &mut self,
-        _process_id: i32,
-        _thread_id: u64,
-        _timestamp_us: u64,
-        frame_list: &FrameList,
-        _status: chronon_unwind::python::stack::ThreadStatus,
-    ) -> io::Result<()> {
-        if self.stack_counts.record_frame_list(
-            frame_list,
-            self.filters,
-            self.opcode_labels.as_deref(),
-        ) {
-            self.sample_count += 1;
-        }
-        Ok(())
-    }
+    super::stack_count_collector!();
 
     fn snapshot(&mut self, output: &str) -> io::Result<()> {
         self.write_collapsed(output)
-    }
-
-    fn finish(mut self: Box<Self>, output: &str) -> io::Result<()> {
-        self.snapshot(output)
-    }
-
-    fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
-        self.opcode_labels = opcode_labels.map(Rc::new);
-    }
-
-    fn replay_collect_prepared(
-        &mut self,
-        _process_id: i32,
-        _thread_id: u64,
-        frame_list: &FrameList,
-        samples: &[ReplaySampleInfo],
-    ) -> io::Result<()> {
-        let count = samples.len() as u64;
-        self.sample_count += self.stack_counts.record_frame_list_count(
-            frame_list,
-            self.filters,
-            self.opcode_labels.as_deref(),
-            count,
-        );
-        Ok(())
-    }
-
-    fn sample_count(&self) -> u64 {
-        self.sample_count
     }
 }
