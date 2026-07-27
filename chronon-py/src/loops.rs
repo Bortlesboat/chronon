@@ -65,7 +65,7 @@ fn record_sample_failure(
     error: chronon::api::Error,
 ) -> Result<(), SamplingError> {
     if error.is_permission_denied() {
-        return Err(SamplingError::from_api(error));
+        return Err(error.into());
     }
     *consecutive_failures += 1;
     if *consecutive_failures < MAX_CONSECUTIVE_SAMPLE_FAILURES {
@@ -203,10 +203,7 @@ pub(crate) struct AttachedSampler {
 
 impl AttachedSampler {
     pub(crate) fn attach(pid: i32, config: CaptureConfig) -> Result<Self, SamplingError> {
-        let sampler = config
-            .sampler_builder()
-            .attach(pid)
-            .map_err(SamplingError::from_api)?;
+        let sampler = config.sampler_builder().attach(pid)?;
         Ok(Self { pid, sampler })
     }
 
@@ -284,10 +281,7 @@ pub(crate) fn sample_until_stream(
     duration: Option<Duration>,
     mut emit: impl FnMut(u64, &[chronon::Thread]) -> bool,
 ) -> Result<(), SamplingError> {
-    let mut sampler = config
-        .sampler_builder()
-        .attach(pid)
-        .map_err(SamplingError::from_api)?;
+    let mut sampler = config.sampler_builder().attach(pid)?;
 
     let start_timestamp_us =
         epoch_micros_now().map_err(|error| SamplingError::Clock(std::sync::Arc::new(error)))?;

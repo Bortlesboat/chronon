@@ -1,14 +1,18 @@
 use crate::capture::{validate_pid, CaptureOptions, SamplingMode};
 use crate::convert::{snapshot_threads_from, StreamInterners, ThreadSnapshot};
-use crate::error::sampler_err_to_py;
+use crate::error::SamplingError;
 use crate::thread_flags::py_bool;
-use pyo3::exceptions::{PyPermissionError, PyRuntimeError};
+use pyo3::exceptions::PyPermissionError;
 use pyo3::prelude::*;
 use std::thread;
 use std::time::Duration;
 
 const LIVE_SAMPLE_RETRIES: u32 = 3;
 const LIVE_SAMPLE_RETRY_DELAY: Duration = Duration::from_millis(2);
+
+fn attach_sampler(options: &CaptureOptions, pid: i32) -> Result<chronon::Sampler, SamplingError> {
+    Ok(options.sampler_builder().attach(pid)?)
+}
 
 #[pyclass(module = "chronon.types", unsendable)]
 /// Live profiler that wraps `chronon::Sampler`.
@@ -45,10 +49,7 @@ impl Profiler {
     fn new(pid: i32, native: bool, mode: SamplingMode, blocking: bool) -> PyResult<Self> {
         validate_pid(pid)?;
         let options = CaptureOptions::new(mode, native, blocking, false);
-        let sampler = options
-            .sampler_builder()
-            .attach(pid)
-            .map_err(sampler_err_to_py)?;
+        let sampler = attach_sampler(&options, pid)?;
         Ok(Self {
             sampler,
             sample_interners: StreamInterners::with_capacity(256),
@@ -58,9 +59,10 @@ impl Profiler {
     }
 
     /// Take a single sample, returning typed thread snapshots.
-    fn sample(&mut self) -> PyResult<Vec<ThreadSnapshot>> {
+    fn sample(&mut self) -> Result<Vec<ThreadSnapshot>, SamplingError> {
         // Sampler is !Send due to Rc-backed interning, so this ptrace cycle holds the GIL.
-        for attempt in 0..=LIVE_SAMPLE_RETRIES {
+        let mut retries_left = LIVE_SAMPLE_RETRIES;
+        loop {
             match self.sampler.sample() {
                 Ok(trace) => {
                     return Ok(snapshot_threads_from(
@@ -69,23 +71,16 @@ impl Profiler {
                     ));
                 }
                 Err(error) => {
-                    if attempt == LIVE_SAMPLE_RETRIES || !error.is_retryable_live_sample_failure() {
-                        return Err(sampler_err_to_py(error));
+                    if retries_left == 0 || !error.is_retryable_live_sample_failure() {
+                        return Err(error.into());
                     }
+                    retries_left -= 1;
 
                     thread::sleep(LIVE_SAMPLE_RETRY_DELAY);
-                    self.sampler = self
-                        .options
-                        .sampler_builder()
-                        .attach(self.pid)
-                        .map_err(sampler_err_to_py)?;
+                    self.sampler = attach_sampler(&self.options, self.pid)?;
                 }
             }
         }
-
-        Err(PyRuntimeError::new_err(
-            "live sample retry loop exhausted unexpectedly",
-        ))
     }
 
     /// Get the Python version of the attached process.

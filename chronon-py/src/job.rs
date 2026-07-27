@@ -309,11 +309,10 @@ impl ProfileProcessJob {
             .send(request)
             .map_err(|_| PyRuntimeError::new_err("cannot snapshot: profiling thread has exited"))?;
 
-        let result = py
-            .detach(move || response_rx.recv())
+        py.detach(move || response_rx.recv())
             .map_err(|_| SnapshotError::WorkerExited)
-            .and_then(|result| result);
-        result.map(|()| path).map_err(SnapshotError::into_pyerr)
+            .and_then(|result| result)?;
+        Ok(path)
     }
 
     /// Wait for the background profiling job to finish.
@@ -342,7 +341,7 @@ impl ProfileProcessJob {
         match data {
             JobData::Done(result) | JobData::Cancelled(Some(result)) => Ok(result),
             JobData::Cancelled(None) => Err(PyRuntimeError::new_err("profile job cancelled")),
-            JobData::Failed(error) => Err(error.into_pyerr()),
+            JobData::Failed(error) => Err(error.into()),
             JobData::Pending | JobData::Running => {
                 Err(PyRuntimeError::new_err("unexpected profile job state"))
             }
@@ -447,11 +446,11 @@ pub fn profile_process(
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             let _ = handle.join();
-            return Err(error.into_pyerr());
+            return Err(error.into());
         }
         Err(_) => {
             let _ = handle.join();
-            return Err(SamplingError::WorkerPanicked.into_pyerr());
+            return Err(SamplingError::WorkerPanicked.into());
         }
     }
 

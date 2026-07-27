@@ -1,5 +1,5 @@
 use super::common::{normalize_index, SharedProfileData};
-use crate::error::binary_err_to_py;
+use crate::error::ProfileError;
 use crate::thread_flags::{impl_thread_flag_getters, repr_fields};
 use chronon_formats::collectors::binary_format::{
     LendingIterator, ProfileSample, ResolvedFrame, SampleCursor, StatusCounts, StatusFlags,
@@ -25,8 +25,8 @@ impl Frame {
         self.shared.reader.resolve(self.frame_idx)
     }
 
-    fn resolved_or_error(&self) -> PyResult<ResolvedFrame<'_>> {
-        self.resolved().map_err(binary_err_to_py)
+    fn resolved_or_error(&self) -> Result<ResolvedFrame<'_>, ProfileError> {
+        Ok(self.resolved()?)
     }
 }
 
@@ -59,46 +59,46 @@ impl Hash for Frame {
 #[pymethods]
 impl Frame {
     #[getter]
-    fn file(&self) -> PyResult<&str> {
+    fn file(&self) -> Result<&str, ProfileError> {
         Ok(self.resolved_or_error()?.file_name)
     }
 
     #[getter]
-    fn function(&self) -> PyResult<&str> {
+    fn function(&self) -> Result<&str, ProfileError> {
         Ok(self.resolved_or_error()?.func_name)
     }
 
     #[getter]
-    fn line(&self) -> PyResult<i32> {
+    fn line(&self) -> Result<i32, ProfileError> {
         Ok(self.resolved_or_error()?.line)
     }
 
     #[getter]
-    fn end_line(&self) -> PyResult<Option<i32>> {
+    fn end_line(&self) -> Result<Option<i32>, ProfileError> {
         self.resolved_or_error().map(|frame| frame.end_line)
     }
 
     #[getter]
-    fn column(&self) -> PyResult<Option<i32>> {
+    fn column(&self) -> Result<Option<i32>, ProfileError> {
         self.resolved_or_error().map(|frame| frame.column)
     }
 
     #[getter]
-    fn end_column(&self) -> PyResult<Option<i32>> {
+    fn end_column(&self) -> Result<Option<i32>, ProfileError> {
         self.resolved_or_error().map(|frame| frame.end_column)
     }
 
     #[getter]
-    fn opcode(&self) -> PyResult<Option<u8>> {
+    fn opcode(&self) -> Result<Option<u8>, ProfileError> {
         self.resolved_or_error().map(|frame| frame.opcode)
     }
 
     #[getter]
-    fn is_native(&self) -> PyResult<bool> {
+    fn is_native(&self) -> Result<bool, ProfileError> {
         Ok(self.resolved_or_error()?.is_native())
     }
 
-    fn __repr__(&self) -> PyResult<String> {
+    fn __repr__(&self) -> Result<String, ProfileError> {
         let frame = self.resolved_or_error()?;
         match frame.opcode {
             Some(op) => Ok(format!(
@@ -112,7 +112,7 @@ impl Frame {
         }
     }
 
-    fn __str__(&self) -> PyResult<String> {
+    fn __str__(&self) -> Result<String, ProfileError> {
         let frame = self.resolved_or_error()?;
         Ok(format!(
             "{} ({}:{})",
@@ -138,11 +138,8 @@ impl PartialEq for Sample {
 impl Eq for Sample {}
 
 impl Sample {
-    fn resolve_frame(&self, frame_idx: u32) -> PyResult<Frame> {
-        self.shared
-            .reader
-            .resolve(frame_idx)
-            .map_err(binary_err_to_py)?;
+    fn resolve_frame(&self, frame_idx: u32) -> Result<Frame, ProfileError> {
+        self.shared.reader.resolve(frame_idx)?;
 
         Ok(Frame {
             shared: Arc::clone(&self.shared),
@@ -181,7 +178,7 @@ impl_thread_flag_getters!(Sample, sample.status;
     fn __getitem__(&self, index: isize) -> PyResult<Frame> {
         let len = self.sample.frames.len();
         let idx = normalize_index(index, len)?;
-        self.resolve_frame(self.sample.frames[idx])
+        Ok(self.resolve_frame(self.sample.frames[idx])?)
     }
 
     fn __repr__(&self) -> String {
@@ -208,7 +205,7 @@ impl FrameIter {
         slf
     }
 
-    fn __next__(&mut self) -> PyResult<Option<Frame>> {
+    fn __next__(&mut self) -> Result<Option<Frame>, ProfileError> {
         let frames = &self.sample.sample.frames;
         if self.index >= frames.len() {
             return Ok(None);
@@ -385,6 +382,15 @@ pub struct SampleIter {
     pub(super) yielded: usize,
 }
 
+impl SampleIter {
+    fn next_owned(&mut self) -> Result<Option<ProfileSample>, ProfileError> {
+        match self.stream.next() {
+            Some(sample) => Ok(Some(sample?.to_owned())),
+            None => Ok(None),
+        }
+    }
+}
+
 #[pymethods]
 impl SampleIter {
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -392,10 +398,9 @@ impl SampleIter {
     }
 
     fn __next__(&mut self) -> PyResult<Option<Sample>> {
-        let Some(sample_res) = self.stream.next() else {
+        let Some(sample) = self.next_owned()? else {
             return Ok(None);
         };
-        let sample = sample_res.map_err(binary_err_to_py)?.to_owned();
         self.yielded = self
             .yielded
             .checked_add(1)

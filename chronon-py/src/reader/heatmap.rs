@@ -1,7 +1,6 @@
 use super::{
-    binary_err_to_py,
     common::{basename, SharedProfileData},
-    CollapsedStack, HeatmapData, LineOpcodeStat, OpcodePosition, RuntimeStats,
+    CollapsedStack, HeatmapData, LineOpcodeStat, OpcodePosition, ProfileError, RuntimeStats,
 };
 use chronon_formats::collectors::binary_format::{
     LendingIterator, ResolvedFrame, StatusCounts, StatusFlags,
@@ -229,6 +228,37 @@ fn finalize_opcode_stats(opcode_rows: LineOpcodeMap) -> Vec<LineOpcodeStat> {
     opcode_stats
 }
 
+fn accumulate_heatmap_state(
+    shared: &SharedProfileData,
+    ctx: &HeatmapContext<'_>,
+) -> Result<HeatmapState, ProfileError> {
+    let mut state = HeatmapState::default();
+    let mut resolved_buf: Vec<ResolvedFrame<'_>> = Vec::new();
+    let mut compact_buf: Vec<ResolvedFrame<'_>> = Vec::new();
+
+    let mut stream = shared.reader.samples()?;
+    while let Some(sample_res) = stream.next() {
+        let sample = sample_res?;
+        state.runtime_all.record(sample.status);
+        resolved_buf.clear();
+        for &frame_idx in sample.frames {
+            resolved_buf.push(shared.reader.resolve(frame_idx)?);
+        }
+        update_line_and_opcode_stats(&mut state, ctx, &resolved_buf);
+        update_collapsed_all(&mut state, ctx, &resolved_buf);
+        update_anchor_stats(
+            &mut state,
+            ctx,
+            sample.thread_id.as_u64(),
+            sample.status,
+            &resolved_buf,
+            &mut compact_buf,
+        );
+    }
+
+    Ok(state)
+}
+
 pub(super) fn compute_heatmap_payload(
     shared: &SharedProfileData,
     source_file: &str,
@@ -246,29 +276,7 @@ pub(super) fn compute_heatmap_payload(
         sample_interval_us,
     };
 
-    let mut state = HeatmapState::default();
-    let mut resolved_buf: Vec<ResolvedFrame<'_>> = Vec::new();
-    let mut compact_buf: Vec<ResolvedFrame<'_>> = Vec::new();
-
-    let mut stream = shared.reader.samples().map_err(binary_err_to_py)?;
-    while let Some(sample_res) = stream.next() {
-        let sample = sample_res.map_err(binary_err_to_py)?;
-        state.runtime_all.record(sample.status);
-        resolved_buf.clear();
-        for &frame_idx in sample.frames {
-            resolved_buf.push(shared.reader.resolve(frame_idx).map_err(binary_err_to_py)?);
-        }
-        update_line_and_opcode_stats(&mut state, &ctx, &resolved_buf);
-        update_collapsed_all(&mut state, &ctx, &resolved_buf);
-        update_anchor_stats(
-            &mut state,
-            &ctx,
-            sample.thread_id.as_u64(),
-            sample.status,
-            &resolved_buf,
-            &mut compact_buf,
-        );
-    }
+    let state = accumulate_heatmap_state(shared, &ctx)?;
 
     let HeatmapState {
         cumulative_by_line,

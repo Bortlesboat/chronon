@@ -82,7 +82,7 @@ impl ProcessRecordStream {
             Ok(Err(error)) => {
                 self.receiver.take();
                 self.join_worker(py)?;
-                Err(error.into_pyerr())
+                Err(error.into())
             }
             Err(_) => {
                 self.receiver.take();

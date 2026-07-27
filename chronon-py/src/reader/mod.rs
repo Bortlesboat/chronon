@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::error::binary_err_to_py;
+use crate::error::ProfileError;
 
 mod common;
 use common::{open_shared_profile, SharedProfileData};
@@ -18,9 +18,9 @@ pub use types::{
     Sample, SampleIter,
 };
 
-fn make_sample_iter(shared: Arc<SharedProfileData>) -> PyResult<SampleIter> {
+fn make_sample_iter(shared: Arc<SharedProfileData>) -> Result<SampleIter, ProfileError> {
     Ok(SampleIter {
-        stream: shared.reader.samples().map_err(binary_err_to_py)?,
+        stream: shared.reader.samples()?,
         shared,
         yielded: 0,
     })
@@ -59,7 +59,7 @@ impl Profile {
         self.shared.sample_count
     }
 
-    fn __iter__(&self) -> PyResult<SampleIter> {
+    fn __iter__(&self) -> Result<SampleIter, ProfileError> {
         make_sample_iter(Arc::clone(&self.shared))
     }
 

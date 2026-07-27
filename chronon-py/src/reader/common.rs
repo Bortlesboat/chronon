@@ -1,4 +1,4 @@
-use crate::error::binary_err_to_py;
+use crate::error::ProfileError;
 use chronon_formats::collectors::binary_format::ProfileReader;
 use pyo3::exceptions::{PyIndexError, PyOverflowError};
 use pyo3::prelude::*;
@@ -62,8 +62,8 @@ pub(super) fn normalize_index(index: isize, len: usize) -> PyResult<usize> {
     usize::try_from(normalized).map_err(|_| PyIndexError::new_err("index out of range"))
 }
 
-pub(super) fn open_shared_profile(path: PathBuf) -> PyResult<Arc<SharedProfileData>> {
-    let reader = ProfileReader::open(path).map_err(binary_err_to_py)?;
+pub(super) fn open_shared_profile(path: PathBuf) -> Result<Arc<SharedProfileData>, ProfileError> {
+    let reader = ProfileReader::open(path)?;
 
     Ok(Arc::new(SharedProfileData {
         python_version: reader.python_version(),
