@@ -14,7 +14,7 @@ use crate::collectors::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo}
 
 use super::config::PyroscopeConfig;
 use super::encode::{compact_window, FrameInterner};
-use super::error::{PyroscopeError, Result as PyroscopeResult};
+use super::error::{PyroscopeConfigError, PyroscopeError, Result as PyroscopeResult};
 use super::units::{FrameId, Micros};
 use super::upload::{build_client, uploader_loop, UploadQueue, UploadStats, FINAL_DRAIN_TIMEOUT};
 use super::window::{
@@ -52,11 +52,8 @@ impl PyroscopeCollector {
         let bridge_gaps = config.upload.profile_kind.bridges_gaps();
         let queue = Arc::new(UploadQueue::new(config.queue_size));
         let uploader_queue = queue.clone();
-        let upload_interval = u64::try_from(config.upload_interval.as_micros()).map_err(|_| {
-            PyroscopeError::InvalidConfiguration(
-                "--pyroscope-upload-interval is too large".to_string(),
-            )
-        })?;
+        let upload_interval = u64::try_from(config.upload_interval.as_micros())
+            .map_err(|_| PyroscopeConfigError::UploadIntervalTooLarge)?;
         let client = build_client(config.upload.upload_timeout, config.headers)?;
         let upload_config = config.upload;
         let uploader = thread::Builder::new()
@@ -65,9 +62,7 @@ impl PyroscopeCollector {
             .map_err(PyroscopeError::UploaderThread)?;
 
         if sample_interval_us == 0 {
-            return Err(PyroscopeError::InvalidConfiguration(
-                "Pyroscope sampling requires a rate between 1 Hz and 1 MHz".to_string(),
-            ));
+            return Err(PyroscopeConfigError::SampleRateOutOfRange.into());
         }
 
         Ok(Self {

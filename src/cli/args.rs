@@ -51,7 +51,7 @@ fn parse_pyroscope_label_from_env(value: &str) -> Result<(String, String), Strin
 
 fn parse_pyroscope_header(value: &str) -> Result<PyroscopeHeader, String> {
     let (key, value) = parse_pyroscope_label(value)?;
-    PyroscopeHeader::new(key, value)
+    PyroscopeHeader::new(key, value).map_err(|err| err.to_string())
 }
 
 fn parse_basic_auth(value: &str) -> Result<PyroscopeBasicAuth, String> {
@@ -61,11 +61,11 @@ fn parse_basic_auth(value: &str) -> Result<PyroscopeBasicAuth, String> {
     if username.is_empty() {
         return Err("username must not be empty".to_string());
     }
-    PyroscopeBasicAuth::new(username, password)
+    PyroscopeBasicAuth::new(username, password).map_err(|err| err.to_string())
 }
 
 fn parse_bearer_token(value: &str) -> Result<PyroscopeBearerToken, String> {
-    PyroscopeBearerToken::new(value)
+    PyroscopeBearerToken::new(value).map_err(|err| err.to_string())
 }
 
 #[derive(Args, Clone, Copy, Debug, Default)]
@@ -256,7 +256,7 @@ impl PyroscopeArgs {
                                     CliDiagnostic::error(
                                         "The child profiler received an invalid forwarded Pyroscope header.",
                                     )
-                                    .cause(err)
+                                    .cause(err.to_string())
                                     .fix("Restart the parent Chronon process. If this repeats, report it as an internal forwarding error."),
                                 ),
                             }
@@ -337,7 +337,7 @@ fn pyroscope_auth_from_env() -> Option<PyroscopeAuth> {
                 CliDiagnostic::error(format!(
                     "The {PYROSCOPE_BEARER_TOKEN_ENV} value is not a valid Pyroscope bearer token."
                 ))
-                .cause(err)
+                .cause(err.to_string())
                 .fix(format!(
                     "Set {PYROSCOPE_BEARER_TOKEN_ENV} to a non-empty HTTP-safe token, or remove it and pass --pyroscope-bearer-token."
                 )),

@@ -14,4 +14,4 @@ pub use config::{
     PyroscopeAuth, PyroscopeBasicAuth, PyroscopeBearerToken, PyroscopeConfig, PyroscopeHeader,
     PyroscopeOptions, PyroscopeProfileKind, PyroscopeRuntime,
 };
-pub use error::PyroscopeError;
+pub use error::{PyroscopeConfigError, PyroscopeError};

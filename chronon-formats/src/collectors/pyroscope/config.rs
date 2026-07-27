@@ -7,7 +7,7 @@ use reqwest::header::{
 };
 use reqwest::Url;
 
-use super::error::{PyroscopeError, Result as PyroscopeResult};
+use super::error::{PyroscopeConfigError, Result as PyroscopeResult};
 use super::proto::LabelPair;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:4040";
@@ -35,10 +35,13 @@ pub struct PyroscopeBasicAuth {
 }
 
 impl PyroscopeBasicAuth {
-    pub fn new(username: impl Into<String>, password: impl Into<String>) -> Result<Self, String> {
+    pub fn new(
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Result<Self, PyroscopeConfigError> {
         let username = username.into();
         if username.trim().is_empty() {
-            return Err("Pyroscope basic authentication requires a non-empty username".to_string());
+            return Err(PyroscopeConfigError::EmptyBasicAuthUsername);
         }
         Ok(Self {
             username,
@@ -62,13 +65,13 @@ pub struct PyroscopeBearerToken {
 }
 
 impl PyroscopeBearerToken {
-    pub fn new(token: impl AsRef<str>) -> Result<Self, String> {
+    pub fn new(token: impl AsRef<str>) -> Result<Self, PyroscopeConfigError> {
         let token = token.as_ref();
         if token.trim().is_empty() {
-            return Err("Pyroscope bearer token must not be empty".to_string());
+            return Err(PyroscopeConfigError::EmptyBearerToken);
         }
         let authorization = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|err| format!("invalid Pyroscope bearer token: {err}"))?;
+            .map_err(|source| PyroscopeConfigError::BearerToken { source })?;
         Ok(Self {
             token: token.to_string(),
             authorization,
@@ -98,13 +101,24 @@ pub struct PyroscopeHeader {
 }
 
 impl PyroscopeHeader {
-    pub fn new(name: impl AsRef<str>, value: impl AsRef<str>) -> Result<Self, String> {
+    pub fn new(
+        name: impl AsRef<str>,
+        value: impl AsRef<str>,
+    ) -> Result<Self, PyroscopeConfigError> {
         let raw_name = name.as_ref();
-        let name = HeaderName::from_bytes(raw_name.as_bytes())
-            .map_err(|err| format!("invalid Pyroscope header name `{raw_name}`: {err}"))?;
+        let name = HeaderName::from_bytes(raw_name.as_bytes()).map_err(|source| {
+            PyroscopeConfigError::InvalidHeaderName {
+                name: raw_name.to_string(),
+                source,
+            }
+        })?;
         let visible_value = value.as_ref().to_string();
-        let value = HeaderValue::from_str(&visible_value)
-            .map_err(|err| format!("invalid Pyroscope header value for `{name}`: {err}"))?;
+        let value = HeaderValue::from_str(&visible_value).map_err(|source| {
+            PyroscopeConfigError::InvalidHeaderValue {
+                name: name.clone(),
+                source,
+            }
+        })?;
         Ok(Self {
             name,
             value,
@@ -206,32 +220,6 @@ impl Default for PyroscopeOptions {
 
 impl PyroscopeOptions {
     pub fn validate(&self) -> PyroscopeResult<()> {
-        self.validate_inner()
-            .map_err(PyroscopeError::InvalidConfiguration)
-    }
-
-    /// Verify that the configured Pyroscope server is ready before profiling starts.
-    pub fn preflight(&self) -> PyroscopeResult<()> {
-        self.validate()?;
-        let ready_url = build_endpoint_url(&self.url, &[READY_PATH])
-            .map_err(PyroscopeError::InvalidConfiguration)?;
-        let headers = build_headers(&self.headers).map_err(PyroscopeError::InvalidConfiguration)?;
-        let tenant_id = self
-            .tenant_id
-            .as_deref()
-            .map(parse_tenant_id)
-            .transpose()
-            .map_err(PyroscopeError::InvalidConfiguration)?;
-        super::upload::preflight(
-            ready_url,
-            self.upload_timeout,
-            headers,
-            self.auth.as_ref(),
-            tenant_id.as_ref(),
-        )
-    }
-
-    fn validate_inner(&self) -> Result<(), String> {
         build_push_url(&self.url)?;
         let headers = build_headers(&self.headers)?;
         validate_options(
@@ -241,6 +229,21 @@ impl PyroscopeOptions {
         )?;
         self.tenant_id.as_deref().map(parse_tenant_id).transpose()?;
         Ok(())
+    }
+
+    /// Verify that the configured Pyroscope server is ready before profiling starts.
+    pub fn preflight(&self) -> PyroscopeResult<()> {
+        self.validate()?;
+        let ready_url = build_endpoint_url(&self.url, &[READY_PATH])?;
+        let headers = build_headers(&self.headers)?;
+        let tenant_id = self.tenant_id.as_deref().map(parse_tenant_id).transpose()?;
+        super::upload::preflight(
+            ready_url,
+            self.upload_timeout,
+            headers,
+            self.auth.as_ref(),
+            tenant_id.as_ref(),
+        )
     }
 }
 
@@ -268,16 +271,6 @@ impl PyroscopeConfig {
         profile_kind: PyroscopeProfileKind,
         runtime: Option<PyroscopeRuntime>,
     ) -> PyroscopeResult<Self> {
-        Self::new_inner(options, fallback_service_name, profile_kind, runtime)
-            .map_err(PyroscopeError::InvalidConfiguration)
-    }
-
-    fn new_inner(
-        options: PyroscopeOptions,
-        fallback_service_name: String,
-        profile_kind: PyroscopeProfileKind,
-        runtime: Option<PyroscopeRuntime>,
-    ) -> Result<Self, String> {
         let service_name = options
             .service_name
             .as_deref()
@@ -287,10 +280,7 @@ impl PyroscopeConfig {
         let headers = build_headers(&options.headers)?;
         validate_options(&options, &service_name, &headers)?;
         if !options.labels_from_env.is_empty() {
-            return Err(
-                "Pyroscope target environment labels must be resolved before creating the collector"
-                    .to_string(),
-            );
+            return Err(PyroscopeConfigError::UnresolvedEnvironmentLabels.into());
         }
         let tenant_id = options
             .tenant_id
@@ -328,27 +318,22 @@ impl PyroscopeConfig {
     }
 }
 
-fn build_push_url(value: &str) -> Result<Url, String> {
+fn build_push_url(value: &str) -> Result<Url, PyroscopeConfigError> {
     build_endpoint_url(value, &[PUSH_SERVICE, PUSH_METHOD])
 }
 
-fn build_endpoint_url(value: &str, path: &[&str]) -> Result<Url, String> {
-    let mut url =
-        Url::parse(value).map_err(|err| format!("invalid --pyroscope-base-url: {err}"))?;
+fn build_endpoint_url(value: &str, path: &[&str]) -> Result<Url, PyroscopeConfigError> {
+    let mut url = Url::parse(value).map_err(|err| PyroscopeConfigError::Url(err.to_string()))?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(format!(
-            "unsupported --pyroscope-base-url scheme `{}`; use http:// or https://",
-            url.scheme()
-        ));
+        return Err(PyroscopeConfigError::UrlScheme {
+            scheme: url.scheme().to_string(),
+        });
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(
-            "--pyroscope-base-url must not contain credentials; use a Pyroscope authentication option"
-                .to_string(),
-        );
+        return Err(PyroscopeConfigError::UrlCredentials);
     }
     url.path_segments_mut()
-        .map_err(|_| "Pyroscope URL cannot be used as a base URL".to_string())?
+        .map_err(|_| PyroscopeConfigError::UrlNotABase)?
         .pop_if_empty()
         .extend(path);
     url.set_fragment(None);
@@ -359,64 +344,60 @@ fn validate_options(
     options: &PyroscopeOptions,
     service_name: &str,
     headers: &HeaderMap,
-) -> Result<(), String> {
+) -> Result<(), PyroscopeConfigError> {
     if service_name.trim().is_empty() {
-        return Err("--pyroscope-service-name must contain a non-whitespace character".to_string());
+        return Err(PyroscopeConfigError::EmptyServiceName);
     }
     if options.upload_interval.as_micros() == 0 {
-        return Err("--pyroscope-upload-interval must be at least 1us".to_string());
+        return Err(PyroscopeConfigError::UploadIntervalTooSmall);
     }
     if options.upload_timeout.is_zero() {
-        return Err("--pyroscope-upload-timeout must be greater than zero".to_string());
+        return Err(PyroscopeConfigError::ZeroUploadTimeout);
     }
     if options.upload_timeout > MAX_UPLOAD_TIMEOUT {
-        return Err(format!(
-            "--pyroscope-upload-timeout must not exceed {}s",
-            MAX_UPLOAD_TIMEOUT.as_secs()
-        ));
+        return Err(PyroscopeConfigError::UploadTimeoutTooLarge {
+            max_secs: MAX_UPLOAD_TIMEOUT.as_secs(),
+        });
     }
     if options.queue_size == 0 {
-        return Err("--pyroscope-queue-size must be greater than zero".to_string());
+        return Err(PyroscopeConfigError::ZeroQueueSize);
     }
     if options.max_retries > MAX_MAX_RETRIES {
-        return Err(format!(
-            "--pyroscope-max-retries must not exceed {MAX_MAX_RETRIES}"
-        ));
+        return Err(PyroscopeConfigError::TooManyRetries {
+            max: MAX_MAX_RETRIES,
+        });
     }
     if options
         .tenant_id
         .as_ref()
         .is_some_and(|tenant| tenant.trim().is_empty())
     {
-        return Err("--pyroscope-tenant-id must not be empty".to_string());
+        return Err(PyroscopeConfigError::EmptyTenantId);
     }
     if let Some(header) = MANAGED_HEADERS
         .iter()
         .find(|header| headers.contains_key(*header))
     {
-        return Err(format!(
-            "Pyroscope header `{header}` is managed by Chronon; remove its --pyroscope-header option"
-        ));
+        return Err(PyroscopeConfigError::ManagedHeader {
+            name: header.clone(),
+        });
     }
     if headers.contains_key(AUTHORIZATION) && options.auth.is_some() {
-        return Err(
-            "Pyroscope Authorization header cannot be combined with auth options".to_string(),
-        );
+        return Err(PyroscopeConfigError::AuthorizationHeaderConflict);
     }
     if headers.contains_key(&TENANT_HEADER) && options.tenant_id.is_some() {
-        return Err(
-            "Pyroscope X-Scope-OrgID header cannot be combined with --pyroscope-tenant-id"
-                .to_string(),
-        );
+        return Err(PyroscopeConfigError::TenantHeaderConflict);
     }
 
     let mut seen = BTreeMap::new();
     for (name, value) in &options.labels {
         validate_label_name(name, "--pyroscope-label")?;
         if let Some(prev) = seen.insert(name, value) {
-            return Err(format!(
-                "duplicate Pyroscope label `{name}` with values `{prev}` and `{value}`"
-            ));
+            return Err(PyroscopeConfigError::DuplicateLabel {
+                name: name.clone(),
+                first: prev.clone(),
+                second: value.clone(),
+            });
         }
     }
     let mut environment_labels = BTreeMap::new();
@@ -424,27 +405,27 @@ fn validate_options(
         validate_label_name(name, "--pyroscope-label-from-env")?;
         validate_environment_variable_name(variable)?;
         if seen.contains_key(name) {
-            return Err(format!(
-                "duplicate Pyroscope label `{name}` configured by both --pyroscope-label and --pyroscope-label-from-env"
-            ));
+            return Err(PyroscopeConfigError::DuplicateLabelSource { name: name.clone() });
         }
         if let Some(previous) = environment_labels.insert(name, variable) {
-            return Err(format!(
-                "duplicate Pyroscope label `{name}` from target environment variables `{previous}` and `{variable}`"
-            ));
+            return Err(PyroscopeConfigError::DuplicateEnvironmentLabel {
+                name: name.clone(),
+                first: previous.clone(),
+                second: variable.clone(),
+            });
         }
     }
     Ok(())
 }
 
-fn validate_environment_variable_name(name: &str) -> Result<(), String> {
+fn validate_environment_variable_name(name: &str) -> Result<(), PyroscopeConfigError> {
     if name.is_empty() {
-        return Err("target environment variable names must not be empty".to_string());
+        return Err(PyroscopeConfigError::EmptyEnvironmentVariableName);
     }
     if name.as_bytes().contains(&b'=') || name.as_bytes().contains(&0) {
-        return Err(format!(
-            "invalid target environment variable name `{name}` in --pyroscope-label-from-env"
-        ));
+        return Err(PyroscopeConfigError::InvalidEnvironmentVariableName {
+            name: name.to_string(),
+        });
     }
     Ok(())
 }
@@ -482,42 +463,47 @@ fn build_labels(
         .collect()
 }
 
-fn build_headers(configured: &[PyroscopeHeader]) -> Result<HeaderMap, String> {
+fn build_headers(configured: &[PyroscopeHeader]) -> Result<HeaderMap, PyroscopeConfigError> {
     let mut headers = HeaderMap::with_capacity(configured.len());
     for header in configured {
         if headers
             .insert(header.name.clone(), header.value.clone())
             .is_some()
         {
-            return Err(format!("duplicate Pyroscope header `{}`", header.name));
+            return Err(PyroscopeConfigError::DuplicateHeader {
+                name: header.name.clone(),
+            });
         }
     }
     Ok(headers)
 }
 
-fn validate_label_name(name: &str, flag: &str) -> Result<(), String> {
+fn validate_label_name(name: &str, flag: &'static str) -> Result<(), PyroscopeConfigError> {
     if name.is_empty() {
-        return Err("Pyroscope label names must not be empty".to_string());
+        return Err(PyroscopeConfigError::EmptyLabelName);
     }
     if name
         .chars()
         .any(|c| !(c == '_' || c == '.' || c.is_ascii_alphanumeric()))
     {
-        return Err(format!("invalid Pyroscope label name `{name}`"));
+        return Err(PyroscopeConfigError::InvalidLabelName {
+            name: name.to_string(),
+        });
     }
     if name == "__name__" || name == "service_name" {
-        return Err(format!(
-            "`{name}` is managed by Chronon; pass a different `{flag}`"
-        ));
+        return Err(PyroscopeConfigError::ManagedLabelName {
+            name: name.to_string(),
+            flag,
+        });
     }
     Ok(())
 }
 
-fn parse_tenant_id(value: &str) -> Result<HeaderValue, String> {
+fn parse_tenant_id(value: &str) -> Result<HeaderValue, PyroscopeConfigError> {
     if value.trim().is_empty() {
-        return Err("--pyroscope-tenant-id must not be empty".to_string());
+        return Err(PyroscopeConfigError::EmptyTenantId);
     }
-    HeaderValue::from_str(value).map_err(|err| format!("invalid --pyroscope-tenant-id: {err}"))
+    HeaderValue::from_str(value).map_err(|source| PyroscopeConfigError::TenantId { source })
 }
 
 fn current_host() -> String {
