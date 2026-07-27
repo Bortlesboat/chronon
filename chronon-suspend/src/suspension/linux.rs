@@ -570,18 +570,8 @@ impl ProcessController {
             }) if *current_generation == generation
         ) {
             trace!(target: "chronon::ptrace::thread", tid, "resuming group-stopped thread with PTRACE_LISTEN");
-            return match ptrace_listen(nix_tid) {
-                Ok(()) => {
-                    self.threads
-                        .insert(tid, ThreadState::Running { generation });
-                    self.record_event(Some(tid), EventKind::ThreadResumed)?;
-                    Ok(ThreadResumed::new(native_tid, generation))
-                }
-                Err(nix::errno::Errno::ESRCH) => {
-                    self.finish_resume_after_esrch(tid, native_tid, generation)
-                }
-                Err(error) => Err(ptrace_error(format!("listen on thread {tid}"), error)),
-            };
+            let result = ptrace_listen(nix_tid);
+            return self.finish_resume(result, tid, native_tid, generation, "listen on");
         }
 
         let resume_signal = match self.threads.get(&tid) {
@@ -608,18 +598,7 @@ impl ProcessController {
         #[cfg(not(test))]
         let continue_result = ptrace::cont(nix_tid, resume_signal);
 
-        match continue_result {
-            Ok(()) => {
-                self.threads
-                    .insert(tid, ThreadState::Running { generation });
-                self.record_event(Some(tid), EventKind::ThreadResumed)?;
-                Ok(ThreadResumed::new(native_tid, generation))
-            }
-            Err(nix::errno::Errno::ESRCH) => {
-                self.finish_resume_after_esrch(tid, native_tid, generation)
-            }
-            Err(error) => Err(ptrace_error(format!("continue thread {tid}"), error)),
-        }
+        self.finish_resume(continue_result, tid, native_tid, generation, "continue")
     }
 
     /// Drain pending ptrace events and terminal wait statuses.
@@ -728,6 +707,30 @@ impl ProcessController {
                 format!("resume thread {tid}"),
                 nix::errno::Errno::ESRCH,
             )),
+        }
+    }
+
+    /// Record a resume attempt, whichever ptrace request performed it.
+    /// `operation` names the request for the error message.
+    fn finish_resume(
+        &mut self,
+        result: nix::Result<()>,
+        tid: i32,
+        native_tid: NativeThreadId,
+        generation: u64,
+        operation: &str,
+    ) -> Result<ThreadResumed> {
+        match result {
+            Ok(()) => {
+                self.threads
+                    .insert(tid, ThreadState::Running { generation });
+                self.record_event(Some(tid), EventKind::ThreadResumed)?;
+                Ok(ThreadResumed::new(native_tid, generation))
+            }
+            Err(nix::errno::Errno::ESRCH) => {
+                self.finish_resume_after_esrch(tid, native_tid, generation)
+            }
+            Err(error) => Err(ptrace_error(format!("{operation} thread {tid}"), error)),
         }
     }
 
