@@ -107,3 +107,31 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 }
+
+/// Renders an error together with its `source` chain, joined by `: `.
+///
+/// Needed where an error is logged through `Display` alone. Several variants
+/// here and in `chronon_process` name only their own context and leave the
+/// operating system cause to `source`, so `%error` on its own drops the errno.
+pub(crate) struct ErrorChain<'a>(pub &'a (dyn std::error::Error + 'static));
+
+impl std::fmt::Display for ErrorChain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut rendered = self.0.to_string();
+        let mut current = self.0.source();
+        while let Some(error) = current {
+            let text = error.to_string();
+            // The variants disagree on whether their own `Display` already
+            // interpolates the source: `chronon_process::Error::Io` renders
+            // "IO error: {0}" and also returns that error from `source`, while
+            // `MemoryRead` names only the address and size. Appending
+            // unconditionally prints the cause twice for the former.
+            if !rendered.ends_with(&text) {
+                rendered.push_str(": ");
+                rendered.push_str(&text);
+            }
+            current = error.source();
+        }
+        f.write_str(&rendered)
+    }
+}

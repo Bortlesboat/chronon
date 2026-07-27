@@ -123,174 +123,179 @@ pub enum MergeAlignmentCause {
 ///   caused by: failed to read 1024 bytes at address 0x7f345678
 ///   caused by: Permission denied (os error 13)
 /// ```
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Permission denied (corresponds to `PyExc_PermissionError`)
+    #[error("Permission denied: {0}")]
     PermissionDenied(String),
 
+    #[error(fmt = fmt_binary_parse)]
     BinaryParse {
         format: BinaryFormat,
         path: Option<PathBuf>,
         source: goblin::error::Error,
     },
 
-    CoreNoteParse {
-        source: goblin::error::Error,
-    },
+    #[error("failed to parse ELF core note")]
+    CoreNoteParse { source: goblin::error::Error },
 
-    CoreThreadStateParse {
-        source: scroll::Error,
-    },
+    #[error("failed to parse NT_PRSTATUS thread state")]
+    CoreThreadStateParse { source: scroll::Error },
 
+    #[error("failed to parse core-file {context}")]
     CoreDataParse {
         context: String,
         source: Box<dyn StdError + Send + Sync>,
     },
 
     #[cfg(target_os = "linux")]
+    #[error("failed to parse process mappings")]
     ProcMapsParse {
         source: crate::proc_maps::ProcMapsParseError,
     },
 
+    #[error("integer overflow in {0}")]
     IntegerOverflow(&'static str),
 
-    CoreLibraryHasNoLoadSegments {
-        path: PathBuf,
-    },
+    #[error("ELF library '{}' has no PT_LOAD segments", path.display())]
+    CoreLibraryHasNoLoadSegments { path: PathBuf },
 
-    CoreLibraryExtentOverflow {
-        path: PathBuf,
-    },
+    #[error("ELF library extent overflow for '{}'", path.display())]
+    CoreLibraryExtentOverflow { path: PathBuf },
 
+    #[error("invalid CPython debug offsets cookie")]
     InvalidDebugOffsetsCookie,
 
+    #[error("Python runtime search is unsupported on this platform")]
     RuntimeSearchUnsupported,
 
+    #[error("cannot write to a core file")]
     CoreFileWriteUnsupported,
 
-    ElfCacheEntryMissing {
-        path: PathBuf,
-    },
+    #[error("ELF cache entry is missing for {}", path.display())]
+    ElfCacheEntryMissing { path: PathBuf },
 
+    #[error("process memory file is unavailable after initialization")]
     ProcessMemoryFileUnavailable,
 
-    ProcessWatcherInvalidEvents {
-        descriptor: i32,
-        events: i16,
-    },
+    #[error("process watcher descriptor {descriptor} returned invalid events {events:#x}")]
+    ProcessWatcherInvalidEvents { descriptor: i32, events: i16 },
 
-    ChildProcessBufferOverflow {
-        count: i32,
-    },
+    #[error("child process buffer size overflow for count {count}")]
+    ChildProcessBufferOverflow { count: i32 },
 
+    #[error("callback requested early termination")]
     CallbackAborted,
 
+    #[error("stopped thread guard has already been consumed")]
     ThreadGuardConsumed,
 
-    StaleThreadStopToken {
-        tid: u64,
-    },
+    #[error("stop token for thread {tid} is stale")]
+    StaleThreadStopToken { tid: u64 },
 
+    #[error("native capture is disabled")]
     NativeCaptureDisabled,
 
+    #[error("native unwinder is unavailable")]
     NativeUnwinderUnavailable,
 
+    #[error("statistics collection is disabled")]
     StatisticsCollectionDisabled,
 
+    #[error("operation requires a core file process")]
     CoreFileRequired,
 
+    #[error("core file contains no thread states")]
     CoreFileHasNoThreadStates,
 
-    AttachedProcessTaskPortUnavailable {
-        pid: i32,
-    },
+    #[error("attached process {pid} has no Mach task port")]
+    AttachedProcessTaskPortUnavailable { pid: i32 },
 
-    MainThreadSelectionUnsupported {
-        version: String,
-    },
+    #[error("main-thread selection is unsupported for Python {version}")]
+    MainThreadSelectionUnsupported { version: String },
 
-    BlockingThreadNotStopped {
-        tstate: usize,
-    },
+    #[error("thread state 0x{tstate:x} is not stopped for blocking capture")]
+    BlockingThreadNotStopped { tstate: usize },
 
-    InvalidNativeThreadId {
-        tid: i128,
-    },
+    #[error("native thread id {tid} is invalid on this platform")]
+    InvalidNativeThreadId { tid: i128 },
 
-    InvalidPythonThreadId {
-        tid: isize,
-    },
+    #[error("Python thread id {tid} is invalid")]
+    InvalidPythonThreadId { tid: isize },
 
-    InvalidCoreThreadId {
-        tid: i32,
-    },
+    #[error("core-file thread id {tid} is invalid")]
+    InvalidCoreThreadId { tid: i32 },
 
+    #[error("native unwind failed")]
     NativeUnwind {
         source: Box<dyn StdError + Send + Sync>,
     },
 
+    #[error("invalid Python {structure}")]
     InvalidPythonStructure {
         structure: &'static str,
         source: Box<dyn StdError + Send + Sync>,
     },
 
+    #[error("{operation} timed out for {target}")]
     OperationTimedOut {
         operation: &'static str,
         target: String,
     },
 
+    #[error(fmt = fmt_native_operation_failed)]
     NativeOperationFailed {
         operation: &'static str,
         target: Option<u64>,
         code: i32,
     },
 
+    #[error("invalid {object} object at 0x{address:x}")]
     InvalidRemoteObject {
         object: RemoteObjectKind,
         address: usize,
+        #[source]
         cause: RemoteObjectErrorCause,
     },
 
     /// Native/Python stack merge alignment failed during sampling.
-    NativePythonMergeAlignmentFailed {
-        source: MergeAlignmentCause,
-    },
+    #[error("Native/Python stack merge alignment failed")]
+    NativePythonMergeAlignmentFailed { source: MergeAlignmentCause },
 
     /// Invalid data read from remote process
+    #[error("Invalid data: {0}")]
     InvalidData(String),
 
     /// Target process is not a Python process (or unsupported Python version)
+    #[error("Not a Python process: {0}")]
     NotPython(String),
 
     /// Target is CPython, but its debug-offset wire layout is unsupported.
-    UnsupportedPythonVersion {
-        major: u32,
-        minor: u32,
-    },
+    #[error("Unsupported CPython {major}.{minor} debug-offset layout")]
+    UnsupportedPythonVersion { major: u32, minor: u32 },
 
-    PythonVersionComponentOutOfRange {
-        component: &'static str,
-        value: u32,
-    },
+    #[error("Python {component} version {value} exceeds the supported range")]
+    PythonVersionComponentOutOfRange { component: &'static str, value: u32 },
 
-    ProcessIdOutOfRange {
-        pid: u32,
-    },
+    #[error("process ID {pid} exceeds the platform range")]
+    ProcessIdOutOfRange { pid: u32 },
 
     /// Process not found (corresponds to `PyExc_ProcessLookupError`)
-    ProcessNotFound {
-        pid: i32,
-    },
+    #[error("process {pid} not found")]
+    ProcessNotFound { pid: i32 },
 
     /// Native thread no longer exists.
-    ThreadNotFound {
-        tid: NativeThreadId,
-    },
+    #[error("thread {tid} not found")]
+    ThreadNotFound { tid: NativeThreadId },
 
-    /// IO error
-    Io(io::Error),
+    /// IO error.
+    // Not `#[error(transparent)]`: that forwards `source()` past the `io::Error`,
+    // hiding the raw errno that `find_in_chain` looks for.
+    #[error("IO error: {0}")]
+    Io(#[from] io::Error),
 
     /// Failed to read memory from remote process
+    #[error("failed to read {size} bytes at address 0x{address:x}")]
     MemoryRead {
         address: usize,
         size: usize,
@@ -298,6 +303,7 @@ pub enum Error {
     },
 
     /// Failed to write memory to remote process
+    #[error("failed to write {size} bytes at address 0x{address:x}")]
     MemoryWrite {
         address: usize,
         size: usize,
@@ -305,6 +311,9 @@ pub enum Error {
     },
 
     /// Buffer bounds check failed when reading a member at an offset.
+    #[error(
+        "{context}: buffer bounds error (offset={offset}, size={size}, buffer_len={buffer_len})"
+    )]
     BufferBoundsError {
         offset: usize,
         size: usize,
@@ -315,198 +324,57 @@ pub enum Error {
     /// Error with additional context describing what operation was attempted.
     /// Use `.context()` or `.with_context()` to wrap errors with context.
     /// Automatically captures the current span trace for diagnostics.
+    #[error("{context}{}", SpanTraceSuffix(span_trace))]
     WithContext {
         context: String,
-        source: Box<Error>,
+        // Erased rather than `Box<Error>`: thiserror hands `source()` the box itself
+        // for a sized inner type, which would defeat the `downcast_ref::<Error>()`
+        // done by `find_in_chain` and by the CLI diagnostic renderer.
+        source: Box<dyn StdError + Send + Sync>,
         span_trace: SpanTrace,
     },
 }
 
-/// Result type alias for chronon operations
-pub type Result<T> = std::result::Result<T, Error>;
+fn fmt_binary_parse(
+    format: &BinaryFormat,
+    path: &Option<PathBuf>,
+    _source: &goblin::error::Error,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    write!(f, "failed to parse {format}")?;
+    if let Some(path) = path {
+        write!(f, " file '{}'", path.display())?;
+    }
+    Ok(())
+}
 
-impl fmt::Display for Error {
+fn fmt_native_operation_failed(
+    operation: &&'static str,
+    target: &Option<u64>,
+    code: &i32,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    write!(f, "native operation {operation} failed")?;
+    if let Some(target) = target {
+        write!(f, " for target {target}")?;
+    }
+    write!(f, " with status {code}")
+}
+
+/// Trailing span-trace block for `WithContext`. Writes nothing when no spans were captured.
+struct SpanTraceSuffix<'a>(&'a SpanTrace);
+
+impl fmt::Display for SpanTraceSuffix<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Write this error's message
-        match self {
-            Error::PermissionDenied(msg) => write!(f, "Permission denied: {msg}")?,
-            Error::BinaryParse { format, path, .. } => {
-                write!(f, "failed to parse {format}")?;
-                if let Some(path) = path {
-                    write!(f, " file '{}'", path.display())?;
-                }
-            }
-            Error::CoreNoteParse { .. } => f.write_str("failed to parse ELF core note")?,
-            Error::CoreThreadStateParse { .. } => {
-                f.write_str("failed to parse NT_PRSTATUS thread state")?
-            }
-            Error::CoreDataParse { context, .. } => {
-                write!(f, "failed to parse core-file {context}")?
-            }
-            #[cfg(target_os = "linux")]
-            Error::ProcMapsParse { .. } => f.write_str("failed to parse process mappings")?,
-            Error::IntegerOverflow(context) => write!(f, "integer overflow in {context}")?,
-            Error::CoreLibraryHasNoLoadSegments { path } => {
-                write!(f, "ELF library '{}' has no PT_LOAD segments", path.display())?
-            }
-            Error::CoreLibraryExtentOverflow { path } => {
-                write!(f, "ELF library extent overflow for '{}'", path.display())?
-            }
-            Error::InvalidDebugOffsetsCookie => {
-                f.write_str("invalid CPython debug offsets cookie")?
-            }
-            Error::RuntimeSearchUnsupported => {
-                f.write_str("Python runtime search is unsupported on this platform")?
-            }
-            Error::CoreFileWriteUnsupported => f.write_str("cannot write to a core file")?,
-            Error::ElfCacheEntryMissing { path } => {
-                write!(f, "ELF cache entry is missing for {}", path.display())?
-            }
-            Error::ProcessMemoryFileUnavailable => {
-                f.write_str("process memory file is unavailable after initialization")?
-            }
-            Error::ProcessWatcherInvalidEvents { descriptor, events } => write!(
-                f,
-                "process watcher descriptor {descriptor} returned invalid events {events:#x}"
-            )?,
-            Error::ChildProcessBufferOverflow { count } => {
-                write!(f, "child process buffer size overflow for count {count}")?
-            }
-            Error::CallbackAborted => f.write_str("callback requested early termination")?,
-            Error::ThreadGuardConsumed => {
-                f.write_str("stopped thread guard has already been consumed")?
-            }
-            Error::StaleThreadStopToken { tid } => {
-                write!(f, "stop token for thread {tid} is stale")?
-            }
-            Error::NativeCaptureDisabled => f.write_str("native capture is disabled")?,
-            Error::NativeUnwinderUnavailable => f.write_str("native unwinder is unavailable")?,
-            Error::StatisticsCollectionDisabled => {
-                f.write_str("statistics collection is disabled")?
-            }
-            Error::CoreFileRequired => f.write_str("operation requires a core file process")?,
-            Error::CoreFileHasNoThreadStates => {
-                f.write_str("core file contains no thread states")?
-            }
-            Error::AttachedProcessTaskPortUnavailable { pid } => {
-                write!(f, "attached process {pid} has no Mach task port")?
-            }
-            Error::MainThreadSelectionUnsupported { version } => {
-                write!(f, "main-thread selection is unsupported for Python {version}")?
-            }
-            Error::BlockingThreadNotStopped { tstate } => {
-                write!(f, "thread state 0x{tstate:x} is not stopped for blocking capture")?
-            }
-            Error::InvalidNativeThreadId { tid } => {
-                write!(f, "native thread id {tid} is invalid on this platform")?
-            }
-            Error::InvalidPythonThreadId { tid } => {
-                write!(f, "Python thread id {tid} is invalid")?
-            }
-            Error::InvalidCoreThreadId { tid } => {
-                write!(f, "core-file thread id {tid} is invalid")?
-            }
-            Error::NativeUnwind { .. } => f.write_str("native unwind failed")?,
-            Error::InvalidPythonStructure { structure, .. } => {
-                write!(f, "invalid Python {structure}")?
-            }
-            Error::OperationTimedOut { operation, target } => {
-                write!(f, "{operation} timed out for {target}")?
-            }
-            Error::NativeOperationFailed {
-                operation,
-                target,
-                code,
-            } => {
-                write!(f, "native operation {operation} failed")?;
-                if let Some(target) = target {
-                    write!(f, " for target {target}")?;
-                }
-                write!(f, " with status {code}")?;
-            }
-            Error::InvalidRemoteObject {
-                object,
-                address,
-                ..
-            } => write!(f, "invalid {object} object at 0x{address:x}")?,
-            Error::NativePythonMergeAlignmentFailed { .. } => {
-                write!(f, "Native/Python stack merge alignment failed")?
-            }
-            Error::InvalidData(msg) => write!(f, "Invalid data: {msg}")?,
-            Error::NotPython(msg) => write!(f, "Not a Python process: {msg}")?,
-            Error::UnsupportedPythonVersion { major, minor } => write!(
-                f,
-                "Unsupported CPython {major}.{minor} debug-offset layout"
-            )?,
-            Error::PythonVersionComponentOutOfRange { component, value } => {
-                write!(f, "Python {component} version {value} exceeds the supported range")?
-            }
-            Error::ProcessIdOutOfRange { pid } => {
-                write!(f, "process ID {pid} exceeds the platform range")?
-            }
-            Error::ProcessNotFound { pid } => write!(f, "process {pid} not found")?,
-            Error::ThreadNotFound { tid } => write!(f, "thread {tid} not found")?,
-            Error::Io(err) => write!(f, "IO error: {err}")?,
-            Error::MemoryRead { address, size, .. } => write!(
-                f,
-                "failed to read {size} bytes at address 0x{address:x}"
-            )?,
-            Error::MemoryWrite { address, size, .. } => write!(
-                f,
-                "failed to write {size} bytes at address 0x{address:x}"
-            )?,
-            Error::BufferBoundsError {
-                offset,
-                size,
-                buffer_len,
-                context,
-            } => write!(
-                f,
-                "{context}: buffer bounds error (offset={offset}, size={size}, buffer_len={buffer_len})"
-            )?,
-            Error::WithContext {
-                context,
-                span_trace,
-                ..
-            } => {
-                write!(f, "{context}")?;
-                // Include span trace in outermost context for diagnostic value
-                if span_trace.status() == tracing_error::SpanTraceStatus::CAPTURED {
-                    write!(f, "\n\nSpan Trace:\n{span_trace}")?;
-                }
-            }
+        if self.0.status() == tracing_error::SpanTraceStatus::CAPTURED {
+            write!(f, "\n\nSpan Trace:\n{}", self.0)?;
         }
-
         Ok(())
     }
 }
 
-impl StdError for Error {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        match self {
-            Error::MemoryRead { source, .. } | Error::MemoryWrite { source, .. } => Some(source),
-            Error::Io(err) => Some(err),
-            Error::BinaryParse { source, .. } | Error::CoreNoteParse { source } => Some(source),
-            Error::CoreThreadStateParse { source } => Some(source),
-            Error::CoreDataParse { source, .. } => Some(source.as_ref()),
-            #[cfg(target_os = "linux")]
-            Error::ProcMapsParse { source } => Some(source),
-            Error::NativePythonMergeAlignmentFailed { source } => Some(source),
-            Error::NativeUnwind { source } | Error::InvalidPythonStructure { source, .. } => {
-                Some(source.as_ref())
-            }
-            Error::InvalidRemoteObject { cause, .. } => Some(cause),
-            Error::WithContext { source, .. } => Some(source.as_ref()),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(err: io::Error) -> Self {
-        Error::Io(err)
-    }
-}
+/// Result type alias for chronon operations
+pub type Result<T> = std::result::Result<T, Error>;
 
 /// Extension trait for adding context to Results containing Error.
 ///

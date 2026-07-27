@@ -14,7 +14,7 @@ use chronon_process::{Error, Result};
 use chronon_process::CapturedRegs;
 
 #[cfg(target_os = "linux")]
-use chronon_native_engine::linux::{CoreModuleLoader, LinkMapReader, ModuleManager};
+use chronon_native_engine::linux::{CoreModuleLoader, ModuleManager};
 #[cfg(target_os = "linux")]
 use chronon_process::process::corefile::SharedLibrary;
 #[cfg(target_os = "linux")]
@@ -30,49 +30,6 @@ use mach2::port::mach_port_t;
 fn map_native_error(error: NativeError) -> Error {
     Error::NativeUnwind {
         source: Box::new(error),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn map_process_error_to_native(error: Error) -> NativeError {
-    match error {
-        Error::Io(error) => NativeError::Io(error),
-        Error::MemoryRead {
-            address,
-            size,
-            source,
-        } => NativeError::MemoryRead {
-            address,
-            size,
-            source: Box::new(source),
-        },
-        error => NativeError::Io(std::io::Error::other(error)),
-    }
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-struct RDebugReaderAdapter<'a, P>(&'a super::r_debug::RDebugReader<P>);
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-impl<P: crate::ProcessMemory> LinkMapReader for RDebugReaderAdapter<'_, P> {
-    fn is_consistent(&self) -> chronon_native_engine::error::Result<bool> {
-        self.0.is_consistent().map_err(map_process_error_to_native)
-    }
-
-    fn read_link_map_next(&self, addr: u64) -> chronon_native_engine::error::Result<u64> {
-        self.0
-            .read_link_map_next(addr)
-            .map_err(map_process_error_to_native)
-    }
-
-    fn link_map_tail(&self) -> chronon_native_engine::error::Result<u64> {
-        self.0.link_map_tail().map_err(map_process_error_to_native)
     }
 }
 
@@ -408,8 +365,7 @@ impl NativeUnwinder {
         let Some(reader) = r_debug_reader else {
             return Ok(false);
         };
-        let adapter = RDebugReaderAdapter(reader);
-        if !self.module_manager.check_for_changes(Some(&adapter)) {
+        if !self.module_manager.check_for_changes(Some(reader)) {
             return Ok(false);
         }
 
@@ -417,7 +373,7 @@ impl NativeUnwinder {
         self.refresh_modules()?;
         let generation_after = self.module_manager.generation();
         let modules_changed = generation_after != generation_before;
-        self.module_manager.update_link_map_tail(Some(&adapter));
+        self.module_manager.update_link_map_tail(Some(reader));
         tracing::debug!(
             target: "chronon::unwinder::native",
             generation_before,

@@ -499,6 +499,20 @@ impl<P: ProcessMemory> RDebugReader<P> {
     }
 }
 
+impl<P: ProcessMemory> crate::linux::LinkMapReader for RDebugReader<P> {
+    fn is_consistent(&self) -> crate::error::Result<bool> {
+        Ok(RDebugReader::is_consistent(self)?)
+    }
+
+    fn read_link_map_next(&self, addr: u64) -> crate::error::Result<u64> {
+        Ok(RDebugReader::read_link_map_next(self, addr)?)
+    }
+
+    fn link_map_tail(&self) -> crate::error::Result<u64> {
+        Ok(RDebugReader::link_map_tail(self)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -121,7 +121,7 @@ impl ModuleManager {
             Err(error) => {
                 tracing::trace!(
                     target: "chronon::native::modules",
-                    %error,
+                    error = %crate::error::ErrorChain(&error),
                     "linker state unreadable; skipping module refresh"
                 );
                 return false;
@@ -180,7 +180,7 @@ impl ModuleManager {
                 Err(error) => {
                     tracing::trace!(
                         target: "chronon::native::modules",
-                        %error,
+                        error = %crate::error::ErrorChain(&error),
                         "link-map tail unreadable after refresh; keeping refresh pending"
                     );
                 }
