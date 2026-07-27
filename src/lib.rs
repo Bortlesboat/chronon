@@ -293,19 +293,26 @@ pub use api::{
 
 pub use api::{sample, sample_with};
 
-pub use chronon_unwind::{
+pub use chronon_python_engine::buffer::{
     get_member_address, get_member_i32, get_member_i64, get_member_u32, get_member_u64,
-    is_prerelease_version, is_python_process, validate_debug_offsets, ActivityRank, CodeObjectAddr,
-    CodeObjectCache, CodeObjectCacheStats, DebugConfig, Error, ErrorContext, FrameAddr, FrameCache,
-    FrameCacheConfig, FrameCacheStats, FrameInfo, FrameList, FrameRef, IncompleteFrameWalkReason,
-    Initialized, InitializedPythonUnwinder, InterpreterResult, InterpreterStateAddr,
-    LocalRenderMode, LocationInfo, MockProcess, NativeStackSize, NativeStackSizeError,
-    NativeThreadId, NativeUnwindConfig, NoNativeCapture, NodeKind, ObjectAddr, ObjectType,
-    PhaseTimingStats, Pid, Process, ProcessMemory, ProfilingConfig, ProfilingMode, PyDebugOffsets,
-    PythonRuntime, PythonUnwindConfig, PythonUnwinder, RemoteAddress, RemoteRead, RemoteUnwinder,
-    Result, SampleErrorKind, SampleErrorSnapshot, SampleErrorStats, StructOffset, TLBCCacheStats,
-    TLBCIndex, ThreadInfo, ThreadSample, ThreadSelection, ThreadStateAddr, ThreadStatus,
-    UnwinderConfig, UnwinderStats, DEFAULT_NATIVE_STACK_SIZE, FRAME_CACHE_MAX_FRAMES,
+};
+pub use chronon_python_engine::offsets::PyDebugOffsets;
+pub use chronon_python_engine::{
+    is_prerelease_version, is_python_process, validate_debug_offsets, CodeObjectAddr, FrameAddr,
+    InterpreterStateAddr, LocalRenderMode, NodeKind, ObjectAddr, ObjectType, TLBCIndex,
+    ThreadStateAddr,
+};
+
+pub use chronon_unwind::{
+    ActivityRank, CodeObjectCache, CodeObjectCacheStats, DebugConfig, Error, ErrorContext,
+    FrameCache, FrameCacheConfig, FrameCacheStats, FrameInfo, FrameList, FrameRef,
+    IncompleteFrameWalkReason, Initialized, InitializedPythonUnwinder, InterpreterResult,
+    LocationInfo, MockProcess, NativeStackSize, NativeStackSizeError, NativeThreadId,
+    NativeUnwindConfig, NoNativeCapture, PhaseTimingStats, Pid, Process, ProcessMemory,
+    ProfilingConfig, ProfilingMode, PythonRuntime, PythonUnwindConfig, PythonUnwinder,
+    RemoteAddress, RemoteRead, RemoteUnwinder, Result, SampleErrorKind, SampleErrorSnapshot,
+    SampleErrorStats, StructOffset, TLBCCacheStats, ThreadInfo, ThreadSample, ThreadSelection,
+    ThreadStatus, UnwinderConfig, UnwinderStats, DEFAULT_NATIVE_STACK_SIZE, FRAME_CACHE_MAX_FRAMES,
     INTERP_STATE_BUFFER_SIZE, MAX_NATIVE_STACK_SIZE, MAX_PYLONG_DIGITS, SYNTHETIC_FILENAME,
 };
 
@@ -334,10 +341,10 @@ pub use chronon_unwind::{
     ReadyToUnwind, SourceLocation, SymbolizerWrapper,
 };
 
+pub use chronon_python_engine::preview;
 pub use chronon_unwind::cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use chronon_unwind::native;
-pub use chronon_unwind::preview;
 pub use chronon_unwind::python;
 pub use chronon_unwind::stats;
 pub use chronon_unwind::types;

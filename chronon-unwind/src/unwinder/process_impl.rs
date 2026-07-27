@@ -218,7 +218,7 @@ impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Proces
         mut self,
         selection: ThreadSelection,
     ) -> Result<RemoteUnwinder<Process, C, Initialized, N>> {
-        crate::validate_debug_offsets(&self.core.debug_offsets)?;
+        chronon_python_engine::validate_debug_offsets(&self.core.debug_offsets)?;
 
         self.core.profiling_config.only_active_thread = selection == ThreadSelection::OnlyActive;
 

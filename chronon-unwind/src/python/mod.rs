@@ -1,12 +1,8 @@
 //! Python runtime readers and stack walkers for `chronon-unwind`.
 //!
-//! This module re-exports the low-level CPython readers from
-//! `chronon-python-engine` and layers on thread iteration, frame walking, and
-//! locals extraction for live processes and core files.
+//! Thread iteration, frame walking, and locals extraction for live processes
+//! and core files, built on the CPython readers in `chronon-python-engine`.
 
-pub mod buffer {
-    pub use chronon_python_engine::buffer::*;
-}
 pub mod locals;
 pub mod objects {
     //! Python object parsing from remote memory.
@@ -15,13 +11,7 @@ pub mod objects {
 pub mod runtime {
     //! Python runtime detection and search.
 
-    pub mod version {
-        pub use chronon_python_engine::runtime::version::*;
-    }
-
     pub use chronon_python_engine::runtime::search;
-    pub use chronon_python_engine::runtime::search::get_py_runtime_address;
-    pub use chronon_python_engine::runtime::version::PythonRuntime;
 }
 pub mod stack {
     //! Stack trace collection from Python threads.

@@ -263,34 +263,18 @@ pub use cache::{
     TLBCCacheStats,
 };
 
-pub use chronon_python_engine::offsets::PyDebugOffsets;
-pub use chronon_python_engine::preview;
+pub use chronon_python_engine::constants::{
+    DEFAULT_NATIVE_STACK_SIZE, FRAME_CACHE_MAX_FRAMES, INTERP_STATE_BUFFER_SIZE, MAX_PYLONG_DIGITS,
+};
 pub use chronon_python_engine::PythonRuntime;
-pub use chronon_python_engine::{
-    get_member_address, get_member_i32, get_member_i64, get_member_i8, get_member_isize,
-    get_member_u32, get_member_u64, get_member_usize,
-};
-pub use chronon_python_engine::{
-    parse_linetable, read_ptr, read_py_bytes_raw, read_py_long, read_py_str_raw,
-};
-pub use chronon_python_engine::{BufferReadable, TLBCIndex};
-pub use chronon_python_engine::{
-    CodeObjectAddr, CodeObjectMarker, FrameAddr, FrameMarker, InterpreterStateAddr,
-    InterpreterStateMarker, ObjectAddr, ObjectType, ThreadStateAddr, ThreadStateMarker,
-};
 pub use chronon_python_engine::{FrameInfo, LocationInfo, SYNTHETIC_FILENAME};
-pub use chronon_python_engine::{LocalRenderMode, NodeKind};
 pub use chronon_python_engine::{ProfilingMode, ThreadSelection};
-pub use chronon_python_engine::{
-    RemoteBytesObject, RemoteCodeObject, RemoteInterpreterFrame, RemoteThreadState,
-};
 
 // Re-export process types
 pub use chronon_process::{Error, ErrorContext, Result};
 pub use chronon_process::{NativeThreadId, RemoteAddress, StructOffset};
 
 // Re-export types that remain in chronon-unwind
-pub use chronon_python_engine::constants::*;
 pub use python::stack::{ActivityRank, ThreadInfo, ThreadStatus};
 pub use stats::{SampleErrorKind, SampleErrorSnapshot, SampleErrorStats};
 pub use types::frame::{
@@ -336,12 +320,14 @@ pub use chronon_process::{CoreFileProcess, CoreThreadState, LibDiscoveryMethod, 
 #[cfg(target_os = "macos")]
 pub use chronon_process::MacOSProcess;
 
-pub use chronon_python_engine::{
-    is_prerelease_version, is_python_module, is_python_process, validate_debug_offsets,
-};
-
 #[cfg(test)]
-pub(crate) fn test_debug_offsets() -> PyDebugOffsets {
+pub(crate) fn test_debug_offsets() -> chronon_python_engine::offsets::PyDebugOffsets {
+    use chronon_python_engine::constants::{
+        SIZEOF_BYTES_OBJ, SIZEOF_CODE_OBJ, SIZEOF_GC_RUNTIME_STATE, SIZEOF_GEN_OBJ,
+        SIZEOF_INTERP_FRAME, SIZEOF_LONG_OBJ, SIZEOF_THREAD_STATE, SIZEOF_TYPE_OBJ,
+        SIZEOF_UNICODE_OBJ,
+    };
+
     let mut wire = chronon_python_engine::offsets::v315::PyDebugOffsets315 {
         cookie: *chronon_python_engine::offsets::PY_DEBUG_COOKIE,
         version: (3 << 24) | (15 << 16) | 0xF0,
