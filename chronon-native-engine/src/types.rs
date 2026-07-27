@@ -124,7 +124,6 @@ pub enum NativeFramehopErrorKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeStack {
     pub frames: Vec<NativeFrame>,
-    pub truncated: bool,
     pub stop_reason: NativeUnwindStopReason,
 }
 
@@ -133,36 +132,19 @@ impl NativeStack {
     pub fn new() -> Self {
         Self {
             frames: Vec::new(),
-            truncated: false,
             stop_reason: NativeUnwindStopReason::Complete,
         }
     }
 
     #[must_use]
     pub fn complete(frames: Vec<NativeFrame>) -> Self {
-        Self::with_frames(frames, false)
-    }
-
-    #[must_use]
-    pub fn with_frames(frames: Vec<NativeFrame>, truncated: bool) -> Self {
-        let stop_reason = if truncated {
-            NativeUnwindStopReason::MaxFrames
-        } else {
-            NativeUnwindStopReason::Complete
-        };
-        Self {
-            frames,
-            truncated,
-            stop_reason,
-        }
+        Self::with_stop_reason(frames, NativeUnwindStopReason::Complete)
     }
 
     #[must_use]
     pub fn with_stop_reason(frames: Vec<NativeFrame>, stop_reason: NativeUnwindStopReason) -> Self {
-        let truncated = !matches!(stop_reason, NativeUnwindStopReason::Complete);
         Self {
             frames,
-            truncated,
             stop_reason,
         }
     }
@@ -179,7 +161,7 @@ impl NativeStack {
 
     #[must_use]
     pub fn is_truncated(&self) -> bool {
-        self.truncated
+        !matches!(self.stop_reason, NativeUnwindStopReason::Complete)
     }
 
     #[must_use]
