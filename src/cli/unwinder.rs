@@ -56,6 +56,19 @@ pub enum InitializedAnyUnwinder {
     NativeOnly(Box<NativeOnlyUnwinder>),
 }
 
+/// Run the same expression against whichever unwinder is held, for the calls
+/// that read the same on all three. The methods that still match by hand below
+/// are the ones where native-only genuinely answers differently.
+macro_rules! dispatch {
+    ($target:expr, |$unwinder:ident| $call:expr) => {
+        match $target {
+            InitializedAnyUnwinder::Python($unwinder) => $call,
+            InitializedAnyUnwinder::Hybrid($unwinder) => $call,
+            InitializedAnyUnwinder::NativeOnly($unwinder) => $call,
+        }
+    };
+}
+
 impl InitializedAnyUnwinder {
     #[must_use]
     pub(crate) fn allows_exec_transitions(&self) -> bool {
@@ -65,11 +78,7 @@ impl InitializedAnyUnwinder {
     pub(crate) fn detach_and_take_root_process_exit(
         &mut self,
     ) -> Result<Option<chronon_suspend::ProcessExit>> {
-        match self {
-            InitializedAnyUnwinder::Python(u) => u.detach_and_take_root_process_exit(),
-            InitializedAnyUnwinder::Hybrid(u) => u.detach_and_take_root_process_exit(),
-            InitializedAnyUnwinder::NativeOnly(u) => u.detach_and_take_root_process_exit(),
-        }
+        dispatch!(self, |u| u.detach_and_take_root_process_exit())
     }
 
     /// Code-object cache statistics, when Python unwinding is active.
@@ -155,54 +164,30 @@ impl UninitUnwinder for AnyUnwinder {
 
 impl InitUnwinder for InitializedAnyUnwinder {
     fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
-        match self {
-            InitializedAnyUnwinder::Python(u) => u.get_stack_trace(),
-            InitializedAnyUnwinder::Hybrid(u) => u.get_stack_trace(),
-            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::get_stack_trace(u.as_mut()),
-        }
+        dispatch!(self, |u| InitUnwinder::get_stack_trace(u.as_mut()))
     }
 
     fn for_each_thread_sample<F>(&mut self, callback: F) -> Result<()>
     where
         F: FnMut(ThreadSample<'_>) -> Result<()>,
     {
-        match self {
-            InitializedAnyUnwinder::Python(u) => u.for_each_thread_sample(callback),
-            InitializedAnyUnwinder::Hybrid(u) => u.for_each_thread_sample(callback),
-            InitializedAnyUnwinder::NativeOnly(u) => u.for_each_thread_sample(callback),
-        }
+        dispatch!(self, |u| u.for_each_thread_sample(callback))
     }
 
     fn frame_cache(&self) -> Option<&FrameCache> {
-        match self {
-            InitializedAnyUnwinder::Python(u) => u.frame_cache(),
-            InitializedAnyUnwinder::Hybrid(u) => u.frame_cache(),
-            InitializedAnyUnwinder::NativeOnly(u) => u.frame_cache(),
-        }
+        dispatch!(self, |u| u.frame_cache())
     }
 
     fn get_stats(&self) -> Result<&UnwinderStats> {
-        match self {
-            InitializedAnyUnwinder::Python(u) => u.get_stats(),
-            InitializedAnyUnwinder::Hybrid(u) => u.get_stats(),
-            InitializedAnyUnwinder::NativeOnly(u) => u.get_stats(),
-        }
+        dispatch!(self, |u| u.get_stats())
     }
 
     fn error_stats(&self) -> &chronon::SampleErrorStats {
-        match self {
-            InitializedAnyUnwinder::Python(u) => u.error_stats(),
-            InitializedAnyUnwinder::Hybrid(u) => u.error_stats(),
-            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::error_stats(u.as_ref()),
-        }
+        dispatch!(self, |u| InitUnwinder::error_stats(u.as_ref()))
     }
 
     fn python_version(&self) -> Result<super::PythonVersion> {
-        match self {
-            InitializedAnyUnwinder::Python(u) => InitUnwinder::python_version(u.as_ref()),
-            InitializedAnyUnwinder::Hybrid(u) => InitUnwinder::python_version(u.as_ref()),
-            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::python_version(u.as_ref()),
-        }
+        dispatch!(self, |u| InitUnwinder::python_version(u.as_ref()))
     }
 
     fn supports_exception_detection(&self) -> bool {
@@ -214,11 +199,7 @@ impl InitUnwinder for InitializedAnyUnwinder {
     }
 
     fn pid(&self) -> i32 {
-        match self {
-            InitializedAnyUnwinder::Python(u) => u.pid(),
-            InitializedAnyUnwinder::Hybrid(u) => u.pid(),
-            InitializedAnyUnwinder::NativeOnly(u) => InitUnwinder::pid(u.as_ref()),
-        }
+        dispatch!(self, |u| InitUnwinder::pid(u.as_ref()))
     }
 }
 
