@@ -403,7 +403,7 @@ pub enum FrameSkipReason {
     /// Frame is owned by a frame object (e.g. `sys._getframe()` reference keeping it alive)
     FrameObjectOwned,
     /// Frame owner field contains an invalid value (likely memory corruption)
-    GarbageOwner,
+    GarbageOwner(u8),
 }
 
 impl FrameSkipReason {
@@ -411,7 +411,7 @@ impl FrameSkipReason {
         match self {
             Self::NullCodeObject | Self::InterpreterOwned => None,
             Self::FrameObjectOwned => Some(SampleErrorKind::FrameInitialFrameObjectOwned),
-            Self::GarbageOwner => Some(SampleErrorKind::FrameInitialGarbageOwner),
+            Self::GarbageOwner(_) => Some(SampleErrorKind::FrameInitialGarbageOwner),
         }
     }
 }
@@ -430,29 +430,14 @@ pub struct ParsedFrame {
     pub localsplus0: RemoteAddress,
 }
 
-/// Result of frame validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameValidation {
-    Valid,
-    NullCodeObject,
-    InterpreterOwned,
-    FrameObjectOwned,
-    GarbageOwner(u8),
-}
-
-/// Validate whether a frame object is valid for unwinding.
+/// Validate whether a frame object is valid for unwinding. The outer error
+/// means the owner field could not be read; the inner one means it was read and
+/// the frame is not user code.
 pub fn validate_frame(
     frame: &RemoteInterpreterFrame,
     code_object_addr: CodeObjectAddr,
-) -> crate::Result<FrameValidation> {
-    let owner = frame.owner()?;
-    Ok(match validate_frame_result(code_object_addr, owner) {
-        Ok(()) => FrameValidation::Valid,
-        Err(FrameSkipReason::NullCodeObject) => FrameValidation::NullCodeObject,
-        Err(FrameSkipReason::InterpreterOwned) => FrameValidation::InterpreterOwned,
-        Err(FrameSkipReason::FrameObjectOwned) => FrameValidation::FrameObjectOwned,
-        Err(FrameSkipReason::GarbageOwner) => FrameValidation::GarbageOwner(owner),
-    })
+) -> crate::Result<std::result::Result<(), FrameSkipReason>> {
+    Ok(validate_frame_result(code_object_addr, frame.owner()?))
 }
 
 fn validate_frame_result(
@@ -496,7 +481,7 @@ fn validate_frame_result(
             "validate_frame: error - invalid owner value {}",
             owner
         );
-        return Err(FrameSkipReason::GarbageOwner);
+        return Err(FrameSkipReason::GarbageOwner(owner));
     }
 
     debug_log!("Frame valid", "validate_frame: valid");
@@ -598,7 +583,7 @@ fn process_interpreter_frame<
     let owner = frame.owner()?;
 
     if let Err(reason) = validate_frame_result(code_object, owner) {
-        if reason == FrameSkipReason::GarbageOwner {
+        if matches!(reason, FrameSkipReason::GarbageOwner(_)) {
             unwinder.core.stats.error_stats.record_with_log(
                 SampleErrorKind::FrameUnknownOwner,
                 || {
@@ -1765,5 +1750,45 @@ mod tests {
         let slice = result.unwrap();
         assert_eq!(slice[0], 0x77);
         assert_eq!(slice.len(), 10); // Should have 10 bytes remaining
+    }
+
+    #[test]
+    fn test_validate_frame_result_reports_the_offending_owner_byte() {
+        let code = CodeObjectAddr::new(0x1000);
+
+        for (code_object, owner, expected) in [
+            (code, FRAME_OWNED_BY_THREAD, Ok(())),
+            (code, FRAME_OWNED_BY_GENERATOR, Ok(())),
+            (
+                code,
+                FRAME_OWNED_BY_INTERPRETER,
+                Err(FrameSkipReason::InterpreterOwned),
+            ),
+            (
+                code,
+                FRAME_OWNED_BY_FRAME_OBJECT,
+                Err(FrameSkipReason::FrameObjectOwned),
+            ),
+            (code, 0x7f, Err(FrameSkipReason::GarbageOwner(0x7f))),
+            (code, 0xff, Err(FrameSkipReason::GarbageOwner(0xff))),
+            (
+                CodeObjectAddr::NULL,
+                FRAME_OWNED_BY_THREAD,
+                Err(FrameSkipReason::NullCodeObject),
+            ),
+            // A null code object outranks a bad owner, so this row fails if the
+            // checks are ever reordered.
+            (
+                CodeObjectAddr::NULL,
+                0x7f,
+                Err(FrameSkipReason::NullCodeObject),
+            ),
+        ] {
+            assert_eq!(
+                validate_frame_result(code_object, owner),
+                expected,
+                "owner {owner:#x}"
+            );
+        }
     }
 }

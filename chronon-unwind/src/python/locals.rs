@@ -1,6 +1,7 @@
 //! Local-variable extraction for Python frames.
 
-use crate::python::stack::frames::{validate_frame, FrameValidation};
+use crate::python::stack::frames::{validate_frame, FrameSkipReason};
+use crate::stats::SampleErrorKind;
 use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
@@ -83,7 +84,7 @@ pub fn collect_thread_frame_locals<
         };
 
         match validate_frame(&frame, code_addr) {
-            Ok(FrameValidation::Valid) => {
+            Ok(Ok(())) => {
                 let locals = local_reader
                     .read_frame(
                         &unwinder.core.handle,
@@ -97,10 +98,23 @@ pub fn collect_thread_frame_locals<
 
                 out.push(locals);
             }
-            Ok(_) | Err(_) => {
-                // Preserve 1:1 ordering with non-synthetic Python frames in thread.stack
-                // so dump formatting cannot misalign locals across frames.
-                out.push(FrameLocals::empty());
+            skipped => {
+                // Nothing pushed: the sampling walk records no frame for a
+                // skipped one either, so an entry here would shift every later
+                // frame's locals onto its caller, and contextvars.Context.run
+                // alone is enough to trigger that. A garbage owner still earns
+                // the counter the sampling walk would have given it.
+                if let Ok(Err(FrameSkipReason::GarbageOwner(owner))) = skipped {
+                    unwinder.core.stats.error_stats.record_with_log(
+                        SampleErrorKind::FrameUnknownOwner,
+                        || {
+                            format!(
+                                "interpreter frame with code_object=0x{:x} has invalid owner value {owner}",
+                                code_addr.as_usize(),
+                            )
+                        },
+                    );
+                }
             }
         }
 
