@@ -1,27 +1,27 @@
 [package]
 name = "chronon-process"
-version = "0.9.1"
-edition = "2021"
 description = "Process memory abstraction for chronon profiler"
-license = "MIT"
-repository = "https://github.com/hudson-trading/chronon"
-readme = "../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
 keywords = ["profiler", "python", "process", "memory"]
-categories = ["development-tools::profiling"]
 
 [lints]
 workspace = true
 
 [dependencies]
-libc = "0.2"
-nix = { version = "0.29", features = ["process", "fs", "mman", "uio", "event"] }
-memmap2 = "0.9"
-goblin = "0.9"
-scroll = "0.12"
-bytemuck = { version = "1.14", features = ["derive"] }
-tracing = "0.1"
+libc.workspace = true
+nix = { workspace = true, features = ["process", "fs", "mman", "uio", "event"] }
+memmap2.workspace = true
+goblin.workspace = true
+scroll.workspace = true
+bytemuck.workspace = true
+tracing.workspace = true
 tracing-error = "0.2"
-memchr = "2.7"
+memchr.workspace = true
 lru = "0.12"
 smallvec = { version = "1.13", features = ["const_generics"] }
 thiserror.workspace = true

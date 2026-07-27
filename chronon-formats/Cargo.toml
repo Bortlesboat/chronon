@@ -1,13 +1,13 @@
 [package]
 name = "chronon-formats"
-version = "0.9.1"
-edition = "2021"
 description = "Profile formats and collectors for chronon"
-license = "MIT"
-repository = "https://github.com/hudson-trading/chronon"
-readme = "../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
 keywords = ["profiler", "python", "formats", "flamegraph"]
-categories = ["development-tools::profiling"]
 
 [lints]
 workspace = true
@@ -23,12 +23,12 @@ hostname = { version = "0.4", optional = true }
 httpdate = { version = "1", optional = true }
 inferno = "0.12"
 itoa = "1.0"
-memchr = "2.7"
+memchr.workspace = true
 prost = { version = "0.14", optional = true }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-native-roots", "blocking"] }
-rustc-hash = "2.1"
+rustc-hash.workspace = true
 thiserror.workspace = true
-tracing = { version = "0.1", optional = true, features = ["release_max_level_debug"] }
+tracing = { workspace = true, optional = true, features = ["release_max_level_debug"] }
 uuid = { version = "1", optional = true, features = ["v4"] }
 zstd = "0.13"
 

@@ -1,13 +1,13 @@
 [package]
 name = "chronon-unwind"
-version = "0.9.1"
-edition = "2021"
 description = "Unified Python + Native + Hybrid stack unwinding for chronon profiler"
-license = "MIT"
-repository = "https://github.com/hudson-trading/chronon"
-readme = "../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
 keywords = ["profiler", "python", "unwinding", "stack"]
-categories = ["development-tools::profiling"]
 
 [lints]
 workspace = true
@@ -21,10 +21,10 @@ chronon-python-engine = { path = "../chronon-python-engine" }
 chronon-suspend = { path = "../chronon-suspend" }
 
 # Core dependencies
-libc = "0.2"
-tracing = "0.1"
+libc.workspace = true
+tracing.workspace = true
 bitflags = "2.4"
-rustc-hash = "2.1"
+rustc-hash.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"

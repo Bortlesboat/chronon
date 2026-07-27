@@ -11,18 +11,39 @@ members = [
 ]
 resolver = "2"
 
+[workspace.package]
+version = "0.9.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/hudson-trading/chronon"
+# Inherited readme paths resolve against the workspace root, not the member dir.
+readme = "README.md"
+categories = ["development-tools::profiling"]
+
 [workspace.dependencies]
+bytemuck = { version = "1.14", features = ["derive"] }
+goblin = "0.9"
+libc = "0.2"
+memchr = "2.7"
+memmap2 = "0.9"
+# nix and tracing feature sets differ per crate, so only the version is shared.
+nix = "0.29"
+object = { version = "0.37", default-features = false, features = ["std", "read_core", "elf", "macho", "unaligned"] }
+rustc-hash = "2.1"
+scroll = "0.12"
 thiserror = "2"
+tracing = "0.1"
 
 [package]
 name = "chronon"
-version = "0.9.1"
-edition = "2021"
 description = "High-performance out-of-process sampling profiler for Python (3.12+) and hybrid native stacks"
-license = "MIT"
-repository = "https://github.com/hudson-trading/chronon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
 keywords = ["profiler", "python", "sampling", "performance"]
-categories = ["development-tools::profiling"]
 
 [lints]
 workspace = true
@@ -46,17 +67,17 @@ chronon-unwind = { path = "chronon-unwind" }
 chronon-formats = { path = "chronon-formats", features = ["pyroscope"] }
 
 # Core dependencies
-libc = "0.2"
-nix = { version = "0.29", features = ["process", "fs", "signal", "socket"] }
+libc.workspace = true
+nix = { workspace = true, features = ["process", "fs", "signal", "socket"] }
 # NOTE: release_max_level_debug compiles debug!() into release builds. Avoid adding debug!() on hot paths.
-tracing = { version = "0.1", features = ["release_max_level_debug"] }
+tracing = { workspace = true, features = ["release_max_level_debug"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-error = "0.2"
 colored = "2.1"
 indicatif = "0.17"
 clap = { version = "4", features = ["derive", "wrap_help", "suggestions", "error-context"] }
 ctrlc = "3.4"
-rustc-hash = "2.1"
+rustc-hash.workspace = true
 miette = { version = "7", default-features = false, features = ["fancy-no-backtrace"] }
 syslog = "7"
 serde_json = "1.0"

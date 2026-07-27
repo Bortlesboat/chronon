@@ -1,13 +1,13 @@
 [package]
 name = "chronon-suspend"
-version = "0.9.1"
-edition = "2021"
 description = "Thread and process suspension for chronon profiler"
-license = "MIT"
-repository = "https://github.com/hudson-trading/chronon"
-readme = "../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
 keywords = ["profiler", "python", "thread", "suspension"]
-categories = ["development-tools::profiling"]
 
 [lints]
 workspace = true
@@ -15,9 +15,9 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 chronon-process = { path = "../chronon-process" }
-libc = "0.2"
-nix = { version = "0.29", features = ["process", "ptrace", "event"] }
-tracing = "0.1"
+libc.workspace = true
+nix = { workspace = true, features = ["process", "ptrace", "event"] }
+tracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
