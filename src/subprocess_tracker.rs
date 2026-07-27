@@ -37,17 +37,16 @@ pub(crate) const SUBPROCESS_EXIT_ATTACH_FAILED: i32 = 42;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SubprocessSummary {
     pub discovered: usize,
-    pub attached: usize,
     pub exited_before_attach: usize,
     pub never_became_python: usize,
     pub failed_to_attach: usize,
 }
 
 impl SubprocessSummary {
-    fn finalize_attached(&mut self) {
-        self.attached = self.discovered.saturating_sub(
+    fn attached(self) -> usize {
+        self.discovered.saturating_sub(
             self.exited_before_attach + self.never_became_python + self.failed_to_attach,
-        );
+        )
     }
 }
 
@@ -243,7 +242,7 @@ pub(crate) fn subprocess_tracking_enabled_message(config: &SubprocessConfig) -> 
 fn format_subprocess_summary(summary: SubprocessSummary) -> String {
     let mut segments = vec![
         format!("{} discovered", summary.discovered),
-        format!("{} attached", summary.attached),
+        format!("{} attached", summary.attached()),
         format!("{} exited before attach", summary.exited_before_attach),
     ];
     if summary.never_became_python > 0 {
@@ -263,7 +262,7 @@ fn log_subprocess_summary(root_pid: i32, summary: SubprocessSummary) {
         target: "chronon::subprocess",
         root_pid,
         discovered = summary.discovered,
-        attached = summary.attached,
+        attached = summary.attached(),
         exited_before_attach = summary.exited_before_attach,
         never_became_python = summary.never_became_python,
         failed_to_attach = summary.failed_to_attach,
@@ -917,7 +916,6 @@ pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
         ));
     }
 
-    run.summary.finalize_attached();
     log_subprocess_summary(root_pid, run.summary);
     write_summary_line(format_args!(
         "{} {}",
@@ -1122,7 +1120,6 @@ mod tests {
     fn subprocess_summary_omits_zero_optional_categories() {
         let summary = SubprocessSummary {
             discovered: 24,
-            attached: 21,
             exited_before_attach: 3,
             never_became_python: 0,
             failed_to_attach: 0,
