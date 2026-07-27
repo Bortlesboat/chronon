@@ -119,25 +119,66 @@ struct FormatCollectorParams<'a> {
     opcode_labels: Option<OpcodeLabels>,
 }
 
+/// Frame filters and opcode labels every non-binary collector takes the same
+/// way. The setters are inherent methods on each collector type, so the macro
+/// below implements this per type, like `frame_filter_builders!` generates the
+/// setters themselves. `with_full_filenames` stays out: Gecko takes that
+/// setting through `GeckoOptions`.
+trait SharedSetup: Sized {
+    fn shared(self, filters: FrameFilters, opcode_labels: Option<OpcodeLabels>) -> Self;
+}
+
+macro_rules! shared_setup {
+    ($($collector:ty),+ $(,)?) => {
+        $(
+            impl SharedSetup for $collector {
+                fn shared(
+                    self,
+                    filters: FrameFilters,
+                    opcode_labels: Option<OpcodeLabels>,
+                ) -> Self {
+                    let collector = self
+                        .with_filter_python_runtime(filters.python_runtime)
+                        .with_hide_importlib(filters.importlib);
+                    match opcode_labels {
+                        Some(labels) => collector.with_opcode_names(labels),
+                        None => collector,
+                    }
+                }
+            }
+        )+
+    };
+}
+
+shared_setup!(
+    FlamegraphCollector,
+    GeckoCollector,
+    SpeedscopeCollector,
+    ChrometraceCollector,
+    StackCollapseCollector,
+);
+
 /// Build any non-binary collector. The run and replay entry points resolve
 /// their flags from different option structs, then share this builder.
 fn build_format_collector(
     format: OutputFormat,
-    p: FormatCollectorParams,
+    mut p: FormatCollectorParams,
 ) -> io::Result<Box<dyn Collector>> {
+    let filters = FrameFilters {
+        python_runtime: p.filter_python_runtime,
+        importlib: p.hide_importlib,
+    };
+    // Labels are owned and only one arm runs, so take them once here.
+    let labels = p.opcode_labels.take();
+
     match format {
-        OutputFormat::Flamegraph => {
-            let mut c = FlamegraphCollector::new(p.pid)
-                .with_filter_python_runtime(p.filter_python_runtime)
-                .with_hide_importlib(p.hide_importlib)
-                .with_full_filenames(p.full_filenames);
-            if let Some(l) = p.opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Gecko => {
-            let mut c = GeckoCollector::with_options(
+        OutputFormat::Flamegraph => Ok(Box::new(
+            FlamegraphCollector::new(p.pid)
+                .shared(filters, labels)
+                .with_full_filenames(p.full_filenames),
+        )),
+        OutputFormat::Gecko => Ok(Box::new(
+            GeckoCollector::with_options(
                 p.output,
                 p.start_timestamp_us,
                 p.sample_interval_us,
@@ -147,47 +188,25 @@ fn build_format_collector(
                 },
             )
             .map_err(|error| collector_io_error("Gecko", error))?
-            .with_filter_python_runtime(p.filter_python_runtime)
-            .with_hide_importlib(p.hide_importlib);
-            if let Some(l) = p.opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Speedscope => {
-            let mut c =
-                SpeedscopeCollector::new(p.output, p.start_timestamp_us, p.sample_interval_us)
-                    .map_err(|error| collector_io_error("Speedscope", error))?
-                    .with_filter_python_runtime(p.filter_python_runtime)
-                    .with_hide_importlib(p.hide_importlib)
-                    .with_full_filenames(p.full_filenames);
-            if let Some(l) = p.opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Chrometrace => {
-            let mut c =
-                ChrometraceCollector::new(p.output, p.start_timestamp_us, p.sample_interval_us)
-                    .map_err(|error| collector_io_error("Chrome trace", error))?
-                    .with_filter_python_runtime(p.filter_python_runtime)
-                    .with_hide_importlib(p.hide_importlib)
-                    .with_full_filenames(p.full_filenames);
-            if let Some(l) = p.opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
-        OutputFormat::Stackcollapse => {
-            let mut c = StackCollapseCollector::new()
-                .with_filter_python_runtime(p.filter_python_runtime)
-                .with_hide_importlib(p.hide_importlib)
-                .with_full_filenames(p.full_filenames);
-            if let Some(l) = p.opcode_labels {
-                c = c.with_opcode_names(l);
-            }
-            Ok(Box::new(c))
-        }
+            .shared(filters, labels),
+        )),
+        OutputFormat::Speedscope => Ok(Box::new(
+            SpeedscopeCollector::new(p.output, p.start_timestamp_us, p.sample_interval_us)
+                .map_err(|error| collector_io_error("Speedscope", error))?
+                .shared(filters, labels)
+                .with_full_filenames(p.full_filenames),
+        )),
+        OutputFormat::Chrometrace => Ok(Box::new(
+            ChrometraceCollector::new(p.output, p.start_timestamp_us, p.sample_interval_us)
+                .map_err(|error| collector_io_error("Chrome trace", error))?
+                .shared(filters, labels)
+                .with_full_filenames(p.full_filenames),
+        )),
+        OutputFormat::Stackcollapse => Ok(Box::new(
+            StackCollapseCollector::new()
+                .shared(filters, labels)
+                .with_full_filenames(p.full_filenames),
+        )),
         OutputFormat::Pyroscope => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "pyroscope format is handled by the run collector builder",
