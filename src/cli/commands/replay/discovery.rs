@@ -155,6 +155,7 @@ pub(super) fn discover_merge_sources(
         }
         let start_timestamp = reader.start_timestamp();
         let sample_interval = reader.sample_interval();
+        let capture_metadata = reader.capture_metadata().cloned();
         drop(reader);
         let source = MergeSource {
             path: spec.path,
@@ -168,6 +169,7 @@ pub(super) fn discover_merge_sources(
             process_name: spec.display_name,
             pid_fallback: spec.pid_fallback,
             opcode_labels: opcode_plan.labels,
+            capture_metadata,
         };
 
         if has_records || source.sample_count > 0 {

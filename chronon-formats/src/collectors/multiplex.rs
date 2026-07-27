@@ -85,6 +85,12 @@ impl Collector for MultiplexCollector {
         }
     }
 
+    fn set_capture_metadata(&mut self, metadata: &super::capture::CaptureMetadata) {
+        for collector in &mut self.collectors {
+            collector.set_capture_metadata(metadata);
+        }
+    }
+
     fn sample_count(&self) -> u64 {
         self.collectors
             .iter()
@@ -106,6 +112,7 @@ mod tests {
         collected: u64,
         snapshots: u64,
         finished: u64,
+        capture_metadata: u64,
     }
 
     struct RecordingCollector {
@@ -129,6 +136,10 @@ mod tests {
         fn snapshot(&mut self, _output: &str) -> io::Result<()> {
             self.calls.borrow_mut().snapshots += 1;
             Ok(())
+        }
+
+        fn set_capture_metadata(&mut self, _metadata: &super::super::capture::CaptureMetadata) {
+            self.calls.borrow_mut().capture_metadata += 1;
         }
 
         fn supports_snapshot(&self) -> bool {
@@ -170,6 +181,7 @@ mod tests {
             )
             .unwrap();
         collector.snapshot("snapshot.svg").unwrap();
+        collector.set_capture_metadata(&super::super::capture::CaptureMetadata::default());
         assert_eq!(collector.sample_count(), 1);
         collector.finish("profile.svg").unwrap();
 
@@ -177,6 +189,8 @@ mod tests {
         assert_eq!(remote.borrow().collected, 1);
         assert_eq!(local.borrow().snapshots, 1);
         assert_eq!(remote.borrow().snapshots, 0);
+        assert_eq!(local.borrow().capture_metadata, 1);
+        assert_eq!(remote.borrow().capture_metadata, 1);
         assert_eq!(local.borrow().finished, 1);
         assert_eq!(remote.borrow().finished, 1);
     }

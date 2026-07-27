@@ -80,6 +80,10 @@ pub(super) fn run_single(
         ),
     };
 
+    if let Some(metadata) = reader.capture_metadata() {
+        collector.set_capture_metadata(metadata);
+    }
+
     let frame_table = build_frame_table(&reader).unwrap_or_else(|error| {
         fatal_with(
             CliDiagnostic::error("Chronon couldn't read the profile frame table.")
@@ -225,7 +229,29 @@ fn print_metadata(out: &mut impl Write, input: &str, reader: &ProfileReader) -> 
         || "unspecified".to_string(),
         |value| format!("{value} \u{03bc}s"),
     );
-    field("Sample interval:", &sample_interval)
+    field("Sample interval:", &sample_interval)?;
+
+    if let Some(metadata) = reader.capture_metadata() {
+        if let Some(version) = &metadata.profiler_version {
+            field("Profiler:", &format_args!("chronon {version}"))?;
+        }
+        for process in &metadata.processes {
+            field("Process:", &process.pid)?;
+            if let Some(host) = &process.host {
+                field("  Host:", host)?;
+            }
+            if let Some(user) = &process.user {
+                field("  User:", user)?;
+            }
+            if let Some(command_line) = &process.command_line {
+                field("  Command line:", command_line)?;
+            }
+            for (key, value) in &process.labels {
+                field(&format!("  Label {key}:"), value)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn finish_replay_output(
@@ -299,6 +325,14 @@ pub(super) mod tests {
         path: &std::path::Path,
         samples: &[(i32, u64, u64, ThreadStatus, &str)],
     ) -> io::Result<()> {
+        write_binary_spool_with_metadata(path, samples, None)
+    }
+
+    pub(in super::super) fn write_binary_spool_with_metadata(
+        path: &std::path::Path,
+        samples: &[(i32, u64, u64, ThreadStatus, &str)],
+        metadata: Option<&chronon_formats::collectors::CaptureMetadata>,
+    ) -> io::Result<()> {
         let output = path.to_string_lossy().into_owned();
         let mut collector = BinaryCollector::new(
             &output,
@@ -307,6 +341,9 @@ pub(super) mod tests {
             std::num::NonZeroU64::new(1_000),
             false,
         )?;
+        if let Some(metadata) = metadata {
+            collector.set_capture_metadata(metadata);
+        }
         for &(process_id, thread_id, timestamp_us, status, func_name) in samples {
             let frame_list = simple_frame_list(func_name);
             collector.collect(process_id, thread_id, timestamp_us, &frame_list, status)?;
@@ -347,6 +384,50 @@ pub(super) mod tests {
 
         let reader = ProfileReader::open(output).expect("open replay output");
         assert_eq!(reader.python_version(), (3, 14, 0));
+    }
+
+    #[test]
+    fn binary_replay_preserves_capture_metadata() {
+        use chronon_formats::collectors::{CaptureMetadata, ProcessCaptureInfo};
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let input = temp_dir.path().join("input.bin");
+        let output = temp_dir.path().join("output.bin");
+
+        let metadata = CaptureMetadata {
+            profiler_version: Some("9.9.9".to_string()),
+            processes: vec![ProcessCaptureInfo {
+                pid: 7,
+                host: Some("host-a".to_string()),
+                user: Some("alice".to_string()),
+                command_line: Some("python3 train.py".to_string()),
+                name: Some("python3".to_string()),
+                labels: vec![
+                    ("run".to_string(), "nightly".to_string()),
+                    ("rank".to_string(), "0".to_string()),
+                ],
+            }],
+        };
+        write_binary_spool_with_metadata(
+            &input,
+            &[(7, 7, 1_001_000, ThreadStatus::HAS_GIL, "target")],
+            Some(&metadata),
+        )
+        .expect("write input");
+
+        run_single(
+            &mut Vec::new(),
+            &input.to_string_lossy(),
+            Some(ReplayOutputFormat::Binary),
+            Some(output.to_string_lossy().into_owned()),
+            false,
+            false,
+            false,
+        )
+        .expect("replay binary");
+
+        let reader = ProfileReader::open(&output).expect("open replay output");
+        assert_eq!(reader.capture_metadata(), Some(&metadata));
     }
 
     #[test]

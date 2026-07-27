@@ -25,6 +25,11 @@ pub struct RunOptions {
     pub gecko_skip_idle: bool,
     /// Show full file paths instead of basenames in output.
     pub full_filenames: bool,
+    /// Invocation-level `KEY=VALUE` labels to stash in the profile.
+    pub labels: Vec<(String, String)>,
+    /// `(label name, target env var)` pairs resolved from the target's
+    /// environment at capture time and added as labels.
+    pub labels_from_env: Vec<(String, String)>,
     pub pyroscope: PyroscopeOptions,
 }
 
@@ -36,6 +41,8 @@ impl Default for RunOptions {
             binary_compression_explicit: false,
             gecko_skip_idle: false,
             full_filenames: false,
+            labels: Vec::new(),
+            labels_from_env: Vec::new(),
             pyroscope: PyroscopeOptions::default(),
         }
     }

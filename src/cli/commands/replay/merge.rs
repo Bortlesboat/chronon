@@ -7,7 +7,7 @@ use colored::Colorize;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use chronon_formats::collectors::binary_format::{ProfileProcessId, ReplayCursor};
-use chronon_formats::collectors::{Collector, OpcodeLabels};
+use chronon_formats::collectors::{CaptureMetadata, Collector, OpcodeLabels};
 
 use crate::cli::collector_factory;
 use crate::cli::merge_bundle::MergeBundle;
@@ -34,6 +34,7 @@ pub(super) struct MergeSource {
     pub(super) process_name: Option<String>,
     pub(super) pid_fallback: i32,
     pub(super) opcode_labels: Option<OpcodeLabels>,
+    pub(super) capture_metadata: Option<CaptureMetadata>,
 }
 
 #[derive(Debug)]
@@ -82,6 +83,19 @@ impl MergeIdentityNamespaces {
                 Ok(*entry.insert(synthetic_pid))
             }
         }
+    }
+
+    /// Resolve a captured pid to the pid it was emitted under in the output.
+    ///
+    /// When namespaces are disabled (single input) the raw pid passes through.
+    /// When enabled, the pid must already have been mapped during replay —
+    /// returns `None` for a process that emitted no samples, so its metadata is
+    /// dropped rather than attached to a phantom pid.
+    fn output_pid_for(&self, group: IdentityGroup, raw_pid: i32) -> Option<i32> {
+        if !self.enabled {
+            return Some(raw_pid);
+        }
+        self.mapped_pids.get(&(group, raw_pid)).map(|pid| **pid)
     }
 }
 
@@ -251,11 +265,13 @@ fn merge_replay_core(
             .cause(err.to_string())
             .fix("Check the requested format and output path, then retry.")
     })?;
+    let mut identity_namespaces = MergeIdentityNamespaces::new(sources);
     replay_merged_sources(
         sources,
         collector.as_mut(),
         options,
         summary.total_samples,
+        &mut identity_namespaces,
     )
     .map_err(|err| {
         CliDiagnostic::error(
@@ -264,7 +280,63 @@ fn merge_replay_core(
         .cause(err.to_string())
         .fix("The input profiles may be truncated, corrupted, or incompatible with the selected output format.")
     })?;
+
+    let merged_metadata = merge_capture_metadata(sources, &identity_namespaces);
+    if !merged_metadata.is_empty() {
+        collector.set_capture_metadata(&merged_metadata);
+    }
     Ok(collector)
+}
+
+/// Assemble one [`CaptureMetadata`] from every source, remapping each process's
+/// id through the identity namespaces used during replay.
+///
+/// Labels live on the processes, so a merge is just a concatenation: each
+/// process keeps its own labels and nothing has to be reconciled at the top
+/// level. Processes that emitted no samples (absent from the namespace map) are
+/// dropped rather than attached to a phantom pid.
+fn merge_capture_metadata(
+    sources: &[MergeSource],
+    identity_namespaces: &MergeIdentityNamespaces,
+) -> CaptureMetadata {
+    let mut processes = Vec::new();
+    let profiler_version = agreed_profiler_version(sources.iter().map(|source| {
+        source
+            .capture_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.profiler_version.as_deref())
+    }));
+
+    for source in sources {
+        let Some(metadata) = &source.capture_metadata else {
+            continue;
+        };
+        for process in &metadata.processes {
+            let raw_pid = i32::try_from(process.pid).unwrap_or(-1);
+            let Some(output_pid) =
+                identity_namespaces.output_pid_for(source.identity_group, raw_pid)
+            else {
+                continue;
+            };
+            let mut remapped = process.clone();
+            remapped.pid = u32::try_from(output_pid).unwrap_or(process.pid);
+            processes.push(remapped);
+        }
+    }
+
+    CaptureMetadata {
+        profiler_version,
+        processes,
+    }
+}
+
+fn agreed_profiler_version<'a>(
+    mut versions: impl Iterator<Item = Option<&'a str>>,
+) -> Option<String> {
+    let first = versions.next().flatten()?;
+    versions
+        .all(|version| version == Some(first))
+        .then(|| first.to_string())
 }
 
 pub(super) fn replay_merged_sources(
@@ -272,6 +344,7 @@ pub(super) fn replay_merged_sources(
     collector: &mut dyn Collector,
     options: &MergeReplayOptions,
     total_samples: u64,
+    identity_namespaces: &mut MergeIdentityNamespaces,
 ) -> Result<(), ReplayError> {
     debug_assert!(
         {
@@ -284,7 +357,6 @@ pub(super) fn replay_merged_sources(
          concat replay relies on each (pid, thread) being fed by a single spool",
     );
 
-    let mut identity_namespaces = MergeIdentityNamespaces::new(sources);
     let mut registered_named_pids = FxHashSet::<OutputPid>::default();
     let pb = new_replay_progress_bar(total_samples);
     let mut downsample_counters = FxHashMap::<OutputPid, usize>::default();
@@ -308,7 +380,7 @@ pub(super) fn replay_merged_sources(
             process_name: source.process_name.as_deref(),
             downsample_stride: options.downsample_stride,
             downsample_counters: &mut downsample_counters,
-            identity_namespaces: &mut identity_namespaces,
+            identity_namespaces: &mut *identity_namespaces,
             registered_named_pids: &mut registered_named_pids,
         };
         driver.run(&mut source.cursor, &source.frame_table, &mut policy)?;
@@ -494,16 +566,23 @@ mod tests {
     use std::path::Path;
 
     use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
-    use chronon_formats::collectors::{Collector, ReplaySampleInfo};
+    use chronon_formats::collectors::{
+        CaptureMetadata, Collector, ProcessCaptureInfo, ReplaySampleInfo,
+    };
     use chronon_unwind::python::stack::ThreadStatus;
     use chronon_unwind::types::FrameList;
     use tempfile::TempDir;
 
+    use super::super::discovery::{discover_merge_sources, MergeSourceInput};
     use super::super::frame_table::build_frame_table;
-    use super::super::single::{replay_with_collector_hidden, tests::write_binary_spool};
+    use super::super::single::{
+        finish_replay_output, replay_with_collector_hidden,
+        tests::{write_binary_spool, write_binary_spool_with_metadata},
+    };
     use super::super::types::{IdentityGroup, MergeReplayOptions};
     use super::{
-        replay_merged_sources, run_merge_from_bundle, summarize_merged_sources, MergeSource,
+        merge_capture_metadata, merge_replay_core, replay_merged_sources, run_merge_from_bundle,
+        summarize_merged_sources, MergeIdentityNamespaces, MergeSource,
     };
 
     #[test]
@@ -584,6 +663,7 @@ mod tests {
         let start_timestamp = reader.start_timestamp();
         let sample_interval = reader.sample_interval();
         let python_version = reader.python_version().into();
+        let capture_metadata = reader.capture_metadata().cloned();
         let cursor = reader.replay_records().expect("open replay stream");
         drop(reader);
         MergeSource {
@@ -598,6 +678,7 @@ mod tests {
             process_name: process_name.map(ToOwned::to_owned),
             pid_fallback,
             opcode_labels: None,
+            capture_metadata,
         }
     }
 
@@ -677,11 +758,13 @@ mod tests {
         ];
         let mut collector = MergeRecordingCollector::default();
 
+        let mut namespaces = MergeIdentityNamespaces::new(&sources);
         replay_merged_sources(
             &mut sources,
             &mut collector,
             &MergeReplayOptions::default(),
             4,
+            &mut namespaces,
         )
         .expect("merged replay");
 
@@ -738,8 +821,15 @@ mod tests {
 
         let mut sources = vec![merge_source_from_spool(&spool, 101, None)];
         let mut merged = MergeRecordingCollector::default();
-        replay_merged_sources(&mut sources, &mut merged, &MergeReplayOptions::default(), 3)
-            .expect("merged replay");
+        let mut namespaces = MergeIdentityNamespaces::new(&sources);
+        replay_merged_sources(
+            &mut sources,
+            &mut merged,
+            &MergeReplayOptions::default(),
+            3,
+            &mut namespaces,
+        )
+        .expect("merged replay");
 
         assert_eq!(single.prepare_calls, merged.prepare_calls);
         assert_eq!(
@@ -783,6 +873,7 @@ mod tests {
         ];
         let mut collector = MergeRecordingCollector::default();
 
+        let mut namespaces = MergeIdentityNamespaces::new(&sources);
         replay_merged_sources(
             &mut sources,
             &mut collector,
@@ -791,6 +882,7 @@ mod tests {
                 ..Default::default()
             },
             7,
+            &mut namespaces,
         )
         .expect("merged replay");
 
@@ -1045,5 +1137,138 @@ mod tests {
             error.to_string(),
             "Chronon can't merge profiles from different Python versions into a single `-f binary` output."
         );
+    }
+
+    fn metadata_with(pid: u32, labels: &[(&str, &str)]) -> CaptureMetadata {
+        CaptureMetadata {
+            profiler_version: Some("9.9.9".to_string()),
+            processes: vec![ProcessCaptureInfo {
+                pid,
+                host: Some("host".to_string()),
+                user: Some("user".to_string()),
+                command_line: Some(format!("python3 rank{pid}.py")),
+                name: Some("python3".to_string()),
+                labels: labels
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            }],
+        }
+    }
+
+    #[test]
+    fn merge_keeps_each_process_labels_on_remapped_pids() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let spool_a = temp_dir.path().join("a.bin");
+        let spool_b = temp_dir.path().join("b.bin");
+        write_binary_spool(&spool_a, &[(101, 101, 1_000, ThreadStatus::HAS_GIL, "a")])
+            .expect("write spool a");
+        write_binary_spool(&spool_b, &[(202, 202, 1_000, ThreadStatus::ON_CPU, "b")])
+            .expect("write spool b");
+
+        let mut source_a = merge_source_from_spool(&spool_a, 101, Some("a"));
+        source_a.identity_group = IdentityGroup(0);
+        source_a.capture_metadata = Some(metadata_with(101, &[("rank", "0")]));
+        let mut source_b = merge_source_from_spool(&spool_b, 202, Some("b"));
+        source_b.identity_group = IdentityGroup(1);
+        source_b.capture_metadata = Some(metadata_with(202, &[("rank", "1")]));
+        let sources = vec![source_a, source_b];
+
+        // Two identity groups → namespaces enabled; register both pids.
+        let mut namespaces = MergeIdentityNamespaces::new(&sources);
+        let out_a = namespaces.maybe_map_pid(IdentityGroup(0), 101).unwrap();
+        let out_b = namespaces.maybe_map_pid(IdentityGroup(1), 202).unwrap();
+
+        let merged = merge_capture_metadata(&sources, &namespaces);
+
+        // Distinct output pids, each keeping its own rank label.
+        assert_ne!(*out_a, *out_b);
+        let rank_for = |pid: i32| {
+            merged
+                .processes
+                .iter()
+                .find(|p| p.pid == pid as u32)
+                .and_then(|p| p.labels.iter().find(|(k, _)| k == "rank"))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(rank_for(*out_a).as_deref(), Some("0"));
+        assert_eq!(rank_for(*out_b).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn merged_profiler_version_is_omitted_when_a_source_has_no_metadata() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let spool_a = temp_dir.path().join("with_metadata.bin");
+        let spool_b = temp_dir.path().join("without_metadata.bin");
+        write_binary_spool(&spool_a, &[(101, 101, 1_000, ThreadStatus::HAS_GIL, "a")])
+            .expect("write spool a");
+        write_binary_spool(&spool_b, &[(202, 202, 1_000, ThreadStatus::ON_CPU, "b")])
+            .expect("write spool b");
+
+        let mut source_a = merge_source_from_spool(&spool_a, 101, None);
+        source_a.capture_metadata = Some(metadata_with(101, &[]));
+        let source_b = merge_source_from_spool(&spool_b, 202, None);
+        let sources = vec![source_a, source_b];
+        let mut namespaces = MergeIdentityNamespaces::new(&sources);
+
+        assert_eq!(
+            merge_capture_metadata(&sources, &mut namespaces).profiler_version,
+            None
+        );
+    }
+
+    #[test]
+    fn merged_binary_output_carries_capture_metadata() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let spool_a = temp_dir.path().join("rank0.bin");
+        let spool_b = temp_dir.path().join("rank1.bin");
+        write_binary_spool_with_metadata(
+            &spool_a,
+            &[(101, 101, 1_000, ThreadStatus::HAS_GIL, "a")],
+            Some(&metadata_with(101, &[("rank", "0")])),
+        )
+        .expect("write spool a");
+        write_binary_spool_with_metadata(
+            &spool_b,
+            &[(202, 202, 1_000, ThreadStatus::ON_CPU, "b")],
+            Some(&metadata_with(202, &[("rank", "1")])),
+        )
+        .expect("write spool b");
+
+        let output = temp_dir.path().join("merged.bin");
+        let inputs = vec![
+            spool_a.to_string_lossy().into_owned(),
+            spool_b.to_string_lossy().into_owned(),
+        ];
+        let mut sources = discover_merge_sources(
+            MergeSourceInput::Paths(&inputs),
+            OutputFormat::Binary,
+            false,
+        )
+        .expect("discover sources");
+        let options = MergeReplayOptions::default();
+        let collector = merge_replay_core(
+            &mut sources,
+            OutputFormat::Binary,
+            &output.to_string_lossy(),
+            &options,
+        )
+        .expect("merge replay");
+        finish_replay_output(collector, &output.to_string_lossy(), OutputFormat::Binary);
+
+        let reader = ProfileReader::open(&output).expect("open merged binary");
+        let metadata = reader.capture_metadata().expect("merged metadata present");
+        let ranks: Vec<_> = metadata
+            .processes
+            .iter()
+            .filter_map(|p| {
+                p.labels
+                    .iter()
+                    .find(|(k, _)| k == "rank")
+                    .map(|(_, v)| v.clone())
+            })
+            .collect();
+        assert!(ranks.contains(&"0".to_string()));
+        assert!(ranks.contains(&"1".to_string()));
     }
 }

@@ -204,10 +204,15 @@ The file consists of five sections, written in order:
 |   String Table   |  Variable size
 +------------------+  frame_table_offset
 |   Frame Table    |  Variable size
++------------------+  metadata_offset (optional; 0 = absent)
+|  Capture Meta    |  Variable size
 +------------------+  file_size - 32
 |     Footer       |  32 bytes (fixed)
 +------------------+  file_size
 ```
+
+The capture-metadata section is optional. When `metadata_offset` in the header
+is 0 it is absent and the frame table runs directly up to the footer.
 
 This layout is designed for streaming writes during profiling. The
 profiler cannot know in advance how many unique strings or frames it will
@@ -239,7 +244,7 @@ The header is always exactly 64 bytes, using little-endian byte order:
  Offset   Size   Type      Description
 +--------+------+---------+----------------------------------------+
 |    0   |  4   | uint32  | Magic number (0x54414348 = "TACH")     |
-|    4   |  4   | uint32  | Format version (currently 3)           |
+|    4   |  4   | uint32  | Format version (currently 4)           |
 |    8   |  4   | bytes   | Python version (major, minor, micro,   |
 |        |      |         | reserved)                              |
 |   12   |  8   | uint64  | Start timestamp (microseconds)         |
@@ -249,7 +254,7 @@ The header is always exactly 64 bytes, using little-endian byte order:
 |   36   |  8   | uint64  | String table offset                    |
 |   44   |  8   | uint64  | Frame table offset                     |
 |   52   |  4   | uint32  | Compression type (0=none, 1=zstd)      |
-|   56   |  8   | bytes   | Reserved (zero-filled)                 |
+|   56   |  8   | uint64  | Metadata offset (0 = no metadata)      |
 +--------+------+---------+----------------------------------------+
 ```
 
@@ -261,10 +266,16 @@ value appears as `0x48434154` instead of `0x54414348`, and the reader
 uses this to detect cross-endian files and automatically byte-swap all
 multi-byte integer fields during parsing.
 
-The **format version** is currently 3. Each frame carries a `kind` byte
-(Python vs native) and every sample record carries a `process_id` field so
-subprocess captures can be merged into a single file. The reader accepts
-only the current version.
+The **format version** is currently 4. Version 4 adds the optional
+capture-metadata section pointed to by `metadata_offset` (see
+[Capture Metadata](#capture-metadata)); version 3 (which reserved these eight
+header bytes as zeros) is still accepted and simply carries no metadata. Each
+frame carries a `kind` byte (Python vs native) and every sample record carries
+a `process_id` field so subprocess captures can be merged into a single file.
+The reader accepts versions 3 and 4.
+
+The **metadata offset** points at the optional capture-metadata section, or is
+0 when the profile carries no metadata (always the case for version-3 files).
 
 The **Python version** field records the major, minor, and micro version
 of the Python interpreter that was profiled (e.g., `[3, 13, 1, 0]` for
@@ -609,6 +620,44 @@ bytes.
 
 ---
 
+## Capture Metadata
+
+The optional capture-metadata section makes a profile self-describing: it
+records the who/where/when of the run (host, user, pid, command line, and
+arbitrary labels) so an archived profile no longer relies on its filename to be
+understood. It sits between the frame table and the footer, pointed to by the
+header's `metadata_offset`; a zero offset means the section is absent.
+
+The section is self-contained — its strings are length-prefixed UTF-8 encoded
+inline (using the same `varint`/`lpstr` conventions as the string table) rather
+than referencing the sample string table — so metadata can be parsed without
+touching the sample data. The first byte is a section version (currently 1)
+that lets the layout evolve independently of the file format version.
+
+```
+u8      section_version (= 1)
+optstr  profiler_version
+varint  process_count ; process_count × {
+    varint pid
+    optstr host ; optstr user ; optstr command_line ; optstr name
+    varint label_count ; label_count × { lpstr key ; lpstr value }
+}
+
+lpstr  := varint byte_len ; byte_len × UTF-8 bytes
+optstr := u8 present (0|1) ; if 1 { lpstr }
+```
+
+The `optstr` presence byte distinguishes an absent value (`None`) from an empty
+string. Labels are stored **per process** — invocation-level `--label`s are
+stamped onto every process the run captured — so merging captures from
+different ranks just concatenates the process lists and each rank keeps its own
+labels, with no top-level reconciliation. A label describing the whole run is
+simply one present on every process. `chronon replay` and `chronon replay
+--merge` round-trip this section; other output formats surface the fields where
+their schema allows and otherwise drop them.
+
+---
+
 ## Footer
 
 The footer is always exactly 32 bytes, located at the end of the file:
@@ -684,9 +733,10 @@ to know in advance how many samples, strings, or frames it will encounter:
    and finalize compression.
 5. Write the string table (length-prefixed strings in index order).
 6. Write the frame table (varint-encoded entries in index order).
-7. Write the footer with final counts and file size.
-8. Seek back to offset 0 and overwrite the placeholder with the real
-   header.
+7. Write the capture-metadata section, if any, and record its offset.
+8. Write the footer with final counts and file size.
+9. Seek back to offset 0 and overwrite the placeholder with the real
+   header (including `metadata_offset`).
 
 ### Reading
 

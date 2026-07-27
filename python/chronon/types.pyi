@@ -224,6 +224,35 @@ class Profile:
         Each sampling tick produces one record per captured thread, so this
         equals ``ticks * threads_per_tick`` (not the number of ticks).
         """
+        ...
+    @property
+    def profiler_version(self) -> str | None:
+        """Version of Chronon that captured the profile, if recorded."""
+        ...
+    @property
+    def labels(self) -> dict[str, str]:
+        """Labels of the first recorded process, empty when none were set.
+
+        Labels are stored per-process; for a merged profile with several
+        processes, read ``processes`` to see each one's labels.
+        """
+        ...
+    @property
+    def host(self) -> str | None:
+        """Capture host of the first recorded process, if available."""
+        ...
+    @property
+    def user(self) -> str | None:
+        """Capture user of the first recorded process, if available."""
+        ...
+    @property
+    def command_line(self) -> str | None:
+        """Command line of the first recorded process, if available."""
+        ...
+    @property
+    def processes(self) -> list[dict[str, object]]:
+        """Per-process capture context (pid, host, user, command_line, name, labels)."""
+        ...
     def __iter__(self) -> SampleIter: ...
     def _heatmap_data(
         self,

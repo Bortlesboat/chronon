@@ -13,8 +13,11 @@ use chronon_unwind::types::{FrameList, FrameRef};
 
 use std::path::Path;
 
+use super::capture::CaptureMetadata;
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
-use super::utils::{write_escaped_json, Separator, TemporaryFileGuard, ThreadKey};
+use super::utils::{
+    write_capture_metadata_json, write_escaped_json, Separator, TemporaryFileGuard, ThreadKey,
+};
 use super::FrameFilters;
 use super::{is_blocked_syscall_frame, Collector, OpcodeLabels};
 
@@ -384,6 +387,7 @@ pub struct ChrometraceCollector {
     opcode_labels: Option<Rc<OpcodeLabels>>,
     process_names: FxHashMap<i32, String>,
     guard: TemporaryFileGuard,
+    capture_metadata: CaptureMetadata,
 }
 
 impl ChrometraceCollector {
@@ -415,6 +419,7 @@ impl ChrometraceCollector {
             opcode_labels: None,
             process_names: FxHashMap::default(),
             guard,
+            capture_metadata: CaptureMetadata::default(),
         })
     }
 
@@ -435,11 +440,13 @@ impl ChrometraceCollector {
         self.thread_ids_scratch.sort_unstable();
     }
 
-    /// Write closing E events for all open stacks, then `]}`.
+    /// Write closing E events for all open stacks, then the trailing `]` plus
+    /// a top-level `otherData` metadata object (when non-empty) and final `}`.
     fn write_closing_events(
         threads: &FxHashMap<ThreadKey, ThreadState>,
         thread_ids: &[ThreadKey],
         sample_interval_us: u64,
+        capture_metadata: &CaptureMetadata,
         writer: &mut impl Write,
     ) -> io::Result<()> {
         for &thread_key in thread_ids {
@@ -458,7 +465,13 @@ impl ChrometraceCollector {
             }
         }
 
-        writer.write_all(b"]}")
+        writer.write_all(b"]")?;
+        if !capture_metadata.is_empty() {
+            writer.write_all(br#","otherData":{"chrononCapture":"#)?;
+            write_capture_metadata_json(writer, capture_metadata)?;
+            writer.write_all(b"}")?;
+        }
+        writer.write_all(b"}")
     }
 }
 
@@ -563,6 +576,7 @@ impl Collector for ChrometraceCollector {
             &self.threads,
             &self.thread_ids_scratch,
             self.sample_interval_us,
+            &self.capture_metadata,
             &mut snap_writer,
         )?;
         snap_writer.flush()?;
@@ -581,6 +595,7 @@ impl Collector for ChrometraceCollector {
             &self.threads,
             &self.thread_ids_scratch,
             self.sample_interval_us,
+            &self.capture_metadata,
             &mut self.trace.writer,
         )?;
         self.trace.writer.flush()?;
@@ -595,6 +610,10 @@ impl Collector for ChrometraceCollector {
         super::utils::insert_process_name(&mut self.process_names, process_id, process_name);
     }
 
+    fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        self.capture_metadata = metadata.clone();
+    }
+
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
         self.opcode_labels = opcode_labels.map(Rc::new);
     }
@@ -603,7 +622,6 @@ impl Collector for ChrometraceCollector {
         self.sample_count
     }
 }
-
 #[cfg(test)]
 mod tests {
     use chronon_unwind::{FrameInfo, FrameList};
@@ -634,4 +652,5 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(names, ["<module>", "<NO GIL>", "syscall: read(/tmp/input)"]);
     }
+
 }

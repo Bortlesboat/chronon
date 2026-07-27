@@ -489,6 +489,68 @@ pub fn write_escaped_json(writer: &mut impl IoWrite, s: &str) -> io::Result<()> 
     Ok(())
 }
 
+/// Write a `KEY=VALUE` label list as a JSON object: `{"k":"v",...}`.
+fn write_labels_json(writer: &mut impl IoWrite, labels: &[(String, String)]) -> io::Result<()> {
+    writer.write_all(b"{")?;
+    let mut separator = Separator::default();
+    for (key, value) in labels {
+        separator.next(writer)?;
+        writer.write_all(b"\"")?;
+        write_escaped_json(writer, key)?;
+        writer.write_all(b"\":\"")?;
+        write_escaped_json(writer, value)?;
+        writer.write_all(b"\"")?;
+    }
+    writer.write_all(b"}")
+}
+
+fn write_optional_string_field(
+    writer: &mut impl IoWrite,
+    name: &str,
+    value: Option<&str>,
+) -> io::Result<()> {
+    if let Some(value) = value {
+        write!(writer, r#","{name}":""#)?;
+        write_escaped_json(writer, value)?;
+        writer.write_all(b"\"")?;
+    }
+    Ok(())
+}
+
+/// Render [`CaptureMetadata`](crate::collectors::capture::CaptureMetadata)
+/// as a JSON object value (host, user, command line, labels, per-process info).
+///
+/// The caller writes the surrounding key; this writes just the `{...}` value so
+/// it can slot into any of the JSON output formats.
+pub fn write_capture_metadata_json(
+    writer: &mut impl IoWrite,
+    metadata: &crate::collectors::capture::CaptureMetadata,
+) -> io::Result<()> {
+    writer.write_all(b"{")?;
+    if let Some(version) = &metadata.profiler_version {
+        write!(writer, r#""profilerVersion":""#)?;
+        write_escaped_json(writer, version)?;
+        writer.write_all(br#"","#)?;
+    }
+
+    writer.write_all(br#""processes":["#)?;
+    let mut separator = Separator::default();
+    for process in &metadata.processes {
+        separator.next(writer)?;
+        write!(writer, r#"{{"pid":{}"#, process.pid)?;
+        write_optional_string_field(writer, "host", process.host.as_deref())?;
+        write_optional_string_field(writer, "user", process.user.as_deref())?;
+        write_optional_string_field(writer, "commandLine", process.command_line.as_deref())?;
+        write_optional_string_field(writer, "name", process.name.as_deref())?;
+        if !process.labels.is_empty() {
+            writer.write_all(br#","labels":"#)?;
+            write_labels_json(writer, &process.labels)?;
+        }
+        writer.write_all(b"}")?;
+    }
+    writer.write_all(b"]}")
+}
+
 #[inline]
 #[must_use]
 pub fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {

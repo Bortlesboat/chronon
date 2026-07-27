@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use crate::output::write_flamegraph_svg;
 
+use super::capture::CaptureMetadata;
 use super::stacks::{FrameFilters, StackCounts};
 use super::{Collector, OpcodeLabels};
 
@@ -14,6 +15,8 @@ pub struct FlamegraphCollector {
     pid: i32,
     filters: FrameFilters,
     opcode_labels: Option<Rc<OpcodeLabels>>,
+    /// Subtitle line derived from capture metadata (host/user/command line).
+    subtitle: Option<String>,
 }
 
 impl FlamegraphCollector {
@@ -26,6 +29,7 @@ impl FlamegraphCollector {
             pid,
             filters: FrameFilters::default(),
             opcode_labels: None,
+            subtitle: None,
         }
     }
 
@@ -39,6 +43,26 @@ impl FlamegraphCollector {
     }
 }
 
+/// Build a one-line SVG subtitle from capture metadata (host, user, command
+/// line of the first process). Returns `None` when nothing useful is present.
+fn flamegraph_subtitle(metadata: &CaptureMetadata) -> Option<String> {
+    let process = metadata.processes.first()?;
+    let mut parts = Vec::new();
+    if let Some(user) = &process.user {
+        if let Some(host) = &process.host {
+            parts.push(format!("{user}@{host}"));
+        } else {
+            parts.push(user.clone());
+        }
+    } else if let Some(host) = &process.host {
+        parts.push(host.clone());
+    }
+    if let Some(command_line) = &process.command_line {
+        parts.push(command_line.clone());
+    }
+    (!parts.is_empty()).then(|| parts.join("  "))
+}
+
 impl Collector for FlamegraphCollector {
     super::stack_count_collector!();
 
@@ -47,6 +71,16 @@ impl Collector for FlamegraphCollector {
             return Ok(());
         }
         let counts = self.stack_counts.to_collapsed_counts();
-        write_flamegraph_svg(&counts, output, self.pid, self.sample_count)
+        write_flamegraph_svg(
+            &counts,
+            output,
+            self.pid,
+            self.sample_count,
+            self.subtitle.as_deref(),
+        )
+    }
+
+    fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        self.subtitle = flamegraph_subtitle(metadata);
     }
 }

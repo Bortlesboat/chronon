@@ -9,6 +9,7 @@ use reqwest::Url;
 
 use super::error::{PyroscopeConfigError, Result as PyroscopeResult};
 use super::proto::LabelPair;
+use crate::collectors::capture_env::{current_host, current_user};
 
 const DEFAULT_URL: &str = "http://127.0.0.1:4040";
 const DEFAULT_UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
@@ -504,22 +505,6 @@ fn parse_tenant_id(value: &str) -> Result<HeaderValue, PyroscopeConfigError> {
         return Err(PyroscopeConfigError::EmptyTenantId);
     }
     HeaderValue::from_str(value).map_err(|source| PyroscopeConfigError::TenantId { source })
-}
-
-fn current_host() -> String {
-    hostname::get()
-        .ok()
-        .and_then(|name| name.into_string().ok())
-        .filter(|name| !name.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn current_user() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".to_string())
 }
 
 #[cfg(test)]

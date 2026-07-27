@@ -66,7 +66,7 @@ pub fn read_string_table(data: &[u8], count: u32) -> Result<Vec<String>> {
     Ok(strings)
 }
 
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
+pub(super) fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
     reader.read_exact(buf).map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             Error::UnexpectedEof
@@ -76,7 +76,7 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
     })
 }
 
-fn decode_u32_from_reader<R: Read>(reader: &mut R) -> Result<u32> {
+pub(super) fn decode_u32_from_reader<R: Read>(reader: &mut R) -> Result<u32> {
     let mut result: u64 = 0;
     let mut shift = 0;
     let mut one = [0u8; 1];
@@ -146,7 +146,7 @@ pub(crate) fn read_string_table_from_bounded_reader<R: Read>(
     Ok(strings)
 }
 
-fn read_string_from_reader<R: Read>(reader: &mut R, len: u32) -> Result<String> {
+pub(super) fn read_string_from_reader<R: Read>(reader: &mut R, len: u32) -> Result<String> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(
@@ -182,15 +182,32 @@ pub fn write_string_table<T: AsRef<str>>(strings: &[T], buf: &mut Vec<u8>) -> Re
     buf.try_reserve(additional)
         .map_err(|_| Error::ResourceLimit("string table size"))?;
 
-    for s in strings {
-        let s = s.as_ref();
-        let len =
-            u32::try_from(s.len()).map_err(|_| Error::IntegerOverflow("string byte length"))?;
-        varint::write_u32(buf, len);
-        buf.extend_from_slice(s.as_bytes());
+    for string in strings {
+        let string = string.as_ref();
+        let len = u32::try_from(string.len())
+            .map_err(|_| Error::IntegerOverflow("string byte length"))?;
+        append_length_prefixed_string(string, len, buf);
     }
 
     Ok(buf.len() - start)
+}
+
+pub(super) fn write_length_prefixed_string(value: &str, buf: &mut Vec<u8>) -> Result<()> {
+    let len =
+        u32::try_from(value.len()).map_err(|_| Error::IntegerOverflow("string byte length"))?;
+    let additional = encoded_u32_len(len)
+        .checked_add(value.len())
+        .ok_or(Error::IntegerOverflow("string byte length"))?;
+    buf.try_reserve(additional)
+        .map_err(|_| Error::ResourceLimit("string byte length"))?;
+    append_length_prefixed_string(value, len, buf);
+    Ok(())
+}
+
+#[inline]
+fn append_length_prefixed_string(value: &str, len: u32, buf: &mut Vec<u8>) {
+    varint::write_u32(buf, len);
+    buf.extend_from_slice(value.as_bytes());
 }
 
 use super::types::OPCODE_NONE;

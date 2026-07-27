@@ -16,9 +16,11 @@ use super::encoding::{self, ThreadEncoderState};
 use super::error::{Error, Result};
 use super::header::COMPRESSION_ZSTD;
 use super::header::{Footer, Header, COMPRESSION_NONE, FOOTER_SIZE, HEADER_SIZE};
+use super::metadata;
 use super::sample_sink::SampleSink;
 use super::tables;
 use super::types::{FrameKind, ProfileFrame, ProfileFramePosition, ProfileProcessId, StatusFlags};
+use crate::collectors::capture::CaptureMetadata;
 
 /// Buffer size for writing (512KB, same as C implementation).
 const WRITE_BUFFER_SIZE: usize = 512 * 1024;
@@ -32,6 +34,7 @@ struct FinalizeParts<'a> {
     header: Header,
     strings: &'a [Rc<str>],
     frames: &'a [ProfileFrame],
+    metadata: &'a CaptureMetadata,
     sample_sink: &'a mut SampleSink,
     table_scratch: &'a mut Vec<u8>,
     sample_count: u32,
@@ -45,6 +48,7 @@ fn write_finalized<W: Write + Seek>(out: &mut W, parts: FinalizeParts<'_>) -> Re
         mut header,
         strings,
         frames,
+        metadata,
         sample_sink,
         table_scratch,
         sample_count,
@@ -76,9 +80,27 @@ fn write_finalized<W: Write + Seek>(out: &mut W, parts: FinalizeParts<'_>) -> Re
 
     let frame_table_size = u64::try_from(table_scratch.len())
         .map_err(|_| Error::IntegerOverflow("frame table size"))?;
-    let footer_offset = frame_table_offset
+    let frame_table_end = frame_table_offset
         .checked_add(frame_table_size)
-        .ok_or(Error::IntegerOverflow("footer offset"))?;
+        .ok_or(Error::IntegerOverflow("frame table end"))?;
+
+    // The metadata section, when present, sits between the frame table and the
+    // footer. `metadata_offset` stays 0 when there is nothing worth persisting,
+    // keeping the file byte-identical to a version-3 profile.
+    let footer_offset = if metadata.is_empty() {
+        header.metadata_offset = 0;
+        frame_table_end
+    } else {
+        table_scratch.clear();
+        metadata::write_capture_metadata(metadata, table_scratch)?;
+        out.write_all(table_scratch)?;
+        header.metadata_offset = frame_table_end;
+        let metadata_size = u64::try_from(table_scratch.len())
+            .map_err(|_| Error::IntegerOverflow("metadata size"))?;
+        frame_table_end
+            .checked_add(metadata_size)
+            .ok_or(Error::IntegerOverflow("footer offset"))?
+    };
     let total_file_size = footer_offset
         .checked_add(u64::try_from(FOOTER_SIZE).map_err(|_| Error::IntegerOverflow("footer size"))?)
         .ok_or(Error::IntegerOverflow("file size"))?;
@@ -187,6 +209,8 @@ pub struct ProfileWriter<W: Write + Seek> {
     sample_count: u32,
     /// Last thread key written to (for RLE ordering).
     last_thread_key: Option<(NativeThreadId, ProfileProcessId)>,
+    /// Optional capture metadata written into the finalized file.
+    metadata: CaptureMetadata,
 }
 
 impl ProfileWriter<BufWriter<File>> {
@@ -238,6 +262,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
             thread_states: FxHashMap::default(),
             sample_count: 0,
             last_thread_key: None,
+            metadata: CaptureMetadata::default(),
         })
     }
 
@@ -263,6 +288,14 @@ impl<W: Write + Seek> ProfileWriter<W> {
     /// Set sample interval (microseconds).
     pub fn set_sample_interval(&mut self, interval: Option<std::num::NonZeroU64>) {
         self.header.sample_interval_us = interval.map_or(0, std::num::NonZeroU64::get);
+    }
+
+    /// Attach capture metadata written into the finalized file.
+    ///
+    /// Empty metadata is elided at finalize time, so the output stays
+    /// byte-identical to a profile written without any metadata.
+    pub fn set_capture_metadata(&mut self, metadata: CaptureMetadata) {
+        self.metadata = metadata;
     }
 
     /// Intern a string, returning its index.
@@ -556,6 +589,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
                 header: self.header,
                 strings: &self.strings,
                 frames: &self.frames,
+                metadata: &self.metadata,
                 sample_sink: &mut self.sample_sink,
                 table_scratch: &mut self.table_scratch,
                 sample_count: self.sample_count,
@@ -580,6 +614,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
             header,
             strings,
             frames,
+            metadata,
             mut sample_sink,
             mut table_scratch,
             thread_states,
@@ -594,6 +629,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
                 header,
                 strings: &strings,
                 frames: &frames,
+                metadata: &metadata,
                 sample_sink: &mut sample_sink,
                 table_scratch: &mut table_scratch,
                 sample_count,
@@ -1102,6 +1138,10 @@ mod tests {
             writer.set_python_version(3, 13, 0);
             writer.set_start_timestamp(1_000_000);
             writer.set_sample_interval(std::num::NonZeroU64::new(1000));
+            writer.set_capture_metadata(crate::collectors::capture::CaptureMetadata {
+                profiler_version: Some("9.9.9".to_string()),
+                ..crate::collectors::capture::CaptureMetadata::default()
+            });
             writer
                 .write_sample(
                     tid(1),
@@ -1126,6 +1166,33 @@ mod tests {
 
         assert_eq!(std::fs::read(&snapshot_path).unwrap(), output.into_inner());
         std::fs::remove_file(snapshot_path).ok();
+    }
+
+    #[test]
+    fn empty_metadata_is_byte_identical_to_none() {
+        use crate::collectors::capture::CaptureMetadata;
+
+        let write = |set_empty: bool| {
+            let mut buf = Cursor::new(Vec::new());
+            let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
+            writer.set_start_timestamp(1_000_000);
+            if set_empty {
+                writer.set_capture_metadata(CaptureMetadata::default());
+            }
+            writer
+                .write_sample(
+                    tid(1),
+                    pid(1),
+                    1_001_000,
+                    StatusFlags::HAS_GIL,
+                    &[("test.py", "main", 10)],
+                )
+                .expect("write profile sample");
+            writer.finish().unwrap();
+            buf.into_inner()
+        };
+
+        assert_eq!(write(false), write(true));
     }
 
     #[test]

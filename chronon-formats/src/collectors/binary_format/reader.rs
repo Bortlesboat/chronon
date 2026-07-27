@@ -15,12 +15,14 @@ use super::encoding::{
 };
 use super::error::{Error, Result};
 use super::header::{Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, FOOTER_SIZE, HEADER_SIZE};
+use super::metadata;
 use super::tables;
 use super::types::{
     ProfileFrame, RepeatRunRef, ReplayRecordRef, ResolvedFrame, SampleRef, StackEncoding,
     StatusFlags,
 };
 use super::varint::{self, ReadCursor};
+use crate::collectors::capture::CaptureMetadata;
 
 /// Buffer size for reading (512KB, same as C implementation).
 const READ_BUFFER_SIZE: usize = 512 * 1024;
@@ -38,6 +40,8 @@ pub struct ProfileReader {
     strings: Vec<String>,
     /// Frame table.
     frames: Vec<ProfileFrame>,
+    /// Optional capture metadata section.
+    metadata: Option<CaptureMetadata>,
     /// Sample section size in file bytes.
     sample_data_size: u64,
     /// Total file size (from footer, used in stats).
@@ -87,9 +91,26 @@ impl ProfileReader {
             return Err(Error::InvalidLayout("frame table overlaps footer"));
         }
 
+        // The optional metadata section sits between the frame table and the
+        // footer. A zero offset (always the case for version-3 files) means no
+        // section, so the frame table runs all the way to the footer.
+        let frame_table_end = if header.metadata_offset == 0 {
+            footer_start
+        } else {
+            if header.metadata_offset < header.frame_table_offset
+                || header.metadata_offset > footer_start
+            {
+                return Err(Error::InvalidLayout(
+                    "metadata offset outside frame/footer bounds",
+                ));
+            }
+            header.metadata_offset
+        };
+
         let sample_data_size = header.string_table_offset - header_size;
         let string_table_size = header.frame_table_offset - header.string_table_offset;
-        let frame_table_size = footer_start - header.frame_table_offset;
+        let frame_table_size = frame_table_end - header.frame_table_offset;
+        let metadata_size = footer_start - frame_table_end;
         if u64::from(footer.string_count) > string_table_size {
             return Err(Error::InvalidLayout(
                 "string count exceeds string table size",
@@ -122,12 +143,21 @@ impl ProfileReader {
             }
         }
 
+        let metadata = if header.metadata_offset != 0 && metadata_size > 0 {
+            reader.seek(SeekFrom::Start(header.metadata_offset))?;
+            let mut metadata_reader = reader.by_ref().take(metadata_size);
+            Some(metadata::read_capture_metadata(&mut metadata_reader)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             path: path.to_path_buf(),
             header,
             needs_swap,
             strings,
             frames,
+            metadata,
             sample_data_size,
             file_size,
         })
@@ -187,6 +217,16 @@ impl ProfileReader {
     #[must_use]
     pub fn frames(&self) -> &[ProfileFrame] {
         &self.frames
+    }
+
+    /// Get the capture metadata section, when present.
+    ///
+    /// Returns `None` for profiles written without metadata (including all
+    /// version-3 files).
+    #[inline]
+    #[must_use]
+    pub fn capture_metadata(&self) -> Option<&CaptureMetadata> {
+        self.metadata.as_ref()
     }
 
     /// Resolve a string index to its value.
@@ -930,6 +970,42 @@ mod tests {
     }
 
     #[test]
+    fn nonzero_metadata_offset_with_empty_section_is_rejected() {
+        let (reader, path) = create_test_profile("empty_metadata_section");
+        let file_size = reader.file_size;
+        drop(reader);
+
+        let mut data = std::fs::read(&path).unwrap();
+        let footer_start = file_size - FOOTER_SIZE as u64;
+        data[56..64].copy_from_slice(&footer_start.to_le_bytes());
+        std::fs::write(&path, &data).unwrap();
+
+        assert!(matches!(
+            ProfileReader::open(&path),
+            Err(Error::InvalidLayout("metadata section is empty"))
+        ));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn metadata_offset_past_footer_is_rejected() {
+        let (reader, path) = create_test_profile("metadata_past_footer");
+        drop(reader);
+
+        let mut data = std::fs::read(&path).unwrap();
+        data[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&path, data).unwrap();
+
+        assert!(matches!(
+            ProfileReader::open(&path),
+            Err(Error::InvalidLayout(
+                "metadata offset outside frame/footer bounds"
+            ))
+        ));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn test_reader_strings() {
         let (reader, path) = create_test_profile("strings");
 
@@ -950,6 +1026,7 @@ mod tests {
     fn test_reader_frames() {
         let (reader, path) = create_test_profile("frames");
 
+        assert!(reader.capture_metadata().is_none());
         let frames = reader.frames();
         // Should have 3 unique frames
         assert_eq!(frames.len(), 3);
@@ -1016,12 +1093,14 @@ mod tests {
     fn test_reader_compression_type_zstd() {
         use crate::collectors::binary_format::writer::WriteOptions;
 
+        let metadata = crate::collectors::capture::sample_capture_metadata();
         let mut buf = Cursor::new(Vec::new());
         {
             let mut writer = ProfileWriter::new(&mut buf, WriteOptions::zstd()).unwrap();
             writer.set_python_version(3, 12, 0);
             writer.set_start_timestamp(1_000_000);
             writer.set_sample_interval(std::num::NonZeroU64::new(1000));
+            writer.set_capture_metadata(metadata.clone());
             writer
                 .write_sample(
                     tid(1),
@@ -1041,6 +1120,7 @@ mod tests {
 
         let reader = ProfileReader::open(&temp_path).unwrap();
         assert_eq!(reader.compression_type(), "zstd");
+        assert_eq!(reader.capture_metadata(), Some(&metadata));
 
         std::fs::remove_file(&temp_path).ok();
     }

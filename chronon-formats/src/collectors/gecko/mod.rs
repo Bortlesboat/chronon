@@ -52,10 +52,12 @@ use chronon_unwind::native::NativeFrame;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
+use super::capture::CaptureMetadata;
 use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
 use super::utils::{
     read_i32, read_u64, read_u64_opt, remove_file_quiet, sidecar_path, stream_file,
-    unknown_pc_name, write_atomic, write_escaped_json, Separator, ThreadKey,
+    unknown_pc_name, write_atomic, write_capture_metadata_json, write_escaped_json, Separator,
+    ThreadKey,
 };
 use super::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo};
 
@@ -300,6 +302,7 @@ pub struct GeckoCollector {
     options: GeckoOptions,
     filters: FrameFilters,
     opcode_labels: Option<Rc<OpcodeLabels>>,
+    capture_metadata: CaptureMetadata,
 }
 
 impl GeckoCollector {
@@ -347,6 +350,7 @@ impl GeckoCollector {
             options,
             filters: FrameFilters::default(),
             opcode_labels: None,
+            capture_metadata: CaptureMetadata::default(),
         })
     }
 
@@ -851,6 +855,14 @@ impl GeckoCollector {
             writer,
             r#""extensions":{{"id":[],"name":[],"baseURL":[],"length":0}}"#
         )?;
+
+        // Non-standard key preserved so the profile stays self-describing; the
+        // Firefox Profiler ignores meta keys it doesn't recognize.
+        if !self.capture_metadata.is_empty() {
+            write!(writer, r#","chrononCapture":"#)?;
+            write_capture_metadata_json(writer, &self.capture_metadata)?;
+        }
+
         write!(writer, r"}},")?;
 
         Ok(())
@@ -1281,6 +1293,10 @@ impl Collector for GeckoCollector {
 
     fn set_process_name(&mut self, process_id: i32, process_name: &str) {
         super::utils::insert_process_name(&mut self.process_names, process_id, process_name);
+    }
+
+    fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        self.capture_metadata = metadata.clone();
     }
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {

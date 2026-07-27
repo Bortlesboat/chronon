@@ -15,8 +15,20 @@ pub const MAGIC: u32 = 0x5441_4348;
 /// Byte-swapped magic for endianness detection.
 pub const MAGIC_SWAPPED: u32 = 0x4843_4154;
 
-/// Current format version. The reader accepts only this exact version.
-pub const VERSION: u32 = 3;
+/// Current format version, written into every new file.
+///
+/// Version 4 adds the optional capture-metadata section pointed to by
+/// [`Header::metadata_offset`]. The reader also accepts older versions down to
+/// [`MIN_SUPPORTED_VERSION`]; a version-3 file simply has no metadata section
+/// (its `metadata_offset` reads back as 0).
+pub const VERSION: u32 = 4;
+
+/// Oldest format version the reader still accepts.
+///
+/// Version 3 files predate the capture-metadata section but are otherwise
+/// layout-compatible: bytes 56..64 were reserved zeros, which decode as a zero
+/// `metadata_offset` (no metadata).
+pub const MIN_SUPPORTED_VERSION: u32 = 3;
 
 /// Header size in bytes.
 pub const HEADER_SIZE: usize = 64;
@@ -43,7 +55,7 @@ pub const COMPRESSION_ZSTD: u32 = 1;
 /// - Offset 36: `string_table_offset` (8 bytes)
 /// - Offset 44: `frame_table_offset` (8 bytes)
 /// - Offset 52: compression (4 bytes)
-/// - Offset 56: reserved (8 bytes)
+/// - Offset 56: `metadata_offset` (8 bytes; 0 = no capture-metadata section)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub magic: u32,
@@ -56,6 +68,11 @@ pub struct Header {
     pub string_table_offset: u64,
     pub frame_table_offset: u64,
     pub compression: u32,
+    /// File offset of the capture-metadata section, or 0 when absent.
+    ///
+    /// When non-zero it points between the frame table and the footer. Version-3
+    /// files always read back 0 here (the bytes were reserved zeros).
+    pub metadata_offset: u64,
 }
 
 impl Header {
@@ -73,6 +90,7 @@ impl Header {
             string_table_offset: 0,
             frame_table_offset: 0,
             compression: COMPRESSION_NONE,
+            metadata_offset: 0,
         }
     }
 
@@ -117,7 +135,7 @@ impl Header {
 
         let header = Self::from_bytes(&buf, needs_swap)?;
 
-        if header.version != VERSION {
+        if header.version < MIN_SUPPORTED_VERSION || header.version > VERSION {
             return Err(Error::UnsupportedVersion {
                 version: header.version,
             });
@@ -142,6 +160,7 @@ impl Header {
             string_table_offset: fields.read_u64()?,
             frame_table_offset: fields.read_u64()?,
             compression: fields.read_u32()?,
+            metadata_offset: fields.read_u64()?,
         })
     }
 
@@ -164,7 +183,7 @@ impl Header {
         buf[36..44].copy_from_slice(&self.string_table_offset.to_le_bytes());
         buf[44..52].copy_from_slice(&self.frame_table_offset.to_le_bytes());
         buf[52..56].copy_from_slice(&self.compression.to_le_bytes());
-        // buf[56..64] is reserved (zeros)
+        buf[56..64].copy_from_slice(&self.metadata_offset.to_le_bytes());
 
         writer.write_all(&buf)?;
         Ok(())
@@ -278,6 +297,7 @@ mod tests {
         header.string_table_offset = 1000;
         header.frame_table_offset = 2000;
         header.compression = COMPRESSION_ZSTD;
+        header.metadata_offset = 3000;
 
         let mut buf = Vec::new();
         header.write(&mut buf).unwrap();
@@ -291,21 +311,23 @@ mod tests {
     }
 
     #[test]
-    fn accepts_current_profile_version() {
-        let mut header = Header::new();
-        header.version = VERSION;
-        let mut buf = Vec::new();
-        header.write(&mut buf).unwrap();
+    fn accepts_supported_profile_versions() {
+        for version in [MIN_SUPPORTED_VERSION, VERSION] {
+            let mut header = Header::new();
+            header.version = version;
+            let mut buf = Vec::new();
+            header.write(&mut buf).unwrap();
 
-        let (decoded, needs_swap) = Header::read(&mut Cursor::new(buf)).unwrap();
+            let (decoded, needs_swap) = Header::read(&mut Cursor::new(buf)).unwrap();
 
-        assert_eq!(decoded.version, VERSION);
-        assert!(!needs_swap);
+            assert_eq!(decoded.version, version);
+            assert!(!needs_swap);
+        }
     }
 
     #[test]
     fn rejects_unsupported_profile_versions() {
-        for version in [VERSION - 1, VERSION + 1] {
+        for version in [MIN_SUPPORTED_VERSION - 1, VERSION + 1] {
             let mut header = Header::new();
             header.version = version;
             let mut buf = Vec::new();
@@ -348,6 +370,7 @@ mod tests {
         header.string_table_offset = 0x4142_4344_4546_4748;
         header.frame_table_offset = 0x5152_5354_5556_5758;
         header.compression = COMPRESSION_ZSTD;
+        header.metadata_offset = 0x6162_6364_6566_6768;
 
         let mut header_bytes = Vec::new();
         header.write(&mut header_bytes).unwrap();
@@ -361,6 +384,7 @@ mod tests {
             36..44,
             44..52,
             52..56,
+            56..64,
         ] {
             header_bytes[range].reverse();
         }

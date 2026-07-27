@@ -176,7 +176,8 @@ mod gecko_collector {
         let frame_list = make_frame_list(&frames);
 
         // WHEN
-        collector.set_process_name(111, "python3.14");
+        let capture_metadata = capture_metadata_with_names(&[(111, "python3.14")]);
+        collector.set_capture_metadata(&capture_metadata);
         collector
             .collect(111, 111, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap();
@@ -189,6 +190,12 @@ mod gecko_collector {
 
         // THEN
         let json = read_json_file(&output_path);
+        assert_eq!(
+            json["meta"]["chrononCapture"],
+            serde_json::json!({
+                "processes": [{"pid": 111, "name": "python3.14"}]
+            })
+        );
         let threads = json["threads"].as_array().expect("threads array");
 
         let main_thread = threads

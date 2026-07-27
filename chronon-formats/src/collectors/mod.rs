@@ -1,6 +1,8 @@
 //! Sample collectors plus shared binary-format support.
 
 mod binary;
+pub mod capture;
+pub mod capture_env;
 mod chrometrace;
 mod flamegraph;
 mod frame_intern;
@@ -16,6 +18,7 @@ pub(crate) mod stacks;
 pub mod utils;
 
 pub use binary::BinaryCollector;
+pub use capture::{CaptureMetadata, ProcessCaptureInfo};
 pub use chrometrace::ChrometraceCollector;
 pub use flamegraph::FlamegraphCollector;
 pub use gecko::{GeckoCollector, GeckoOptions};
@@ -205,6 +208,13 @@ pub trait Collector {
     /// Collectors that distinguish processes from threads can use this to
     /// label merged subprocess output more clearly during replay/finalization.
     fn set_process_name(&mut self, _process_id: i32, _process_name: &str) {}
+
+    /// Attach self-describing capture metadata (host, user, command line,
+    /// per-process labels) to the profile.
+    ///
+    /// Called once after construction by both live capture and replay/merge.
+    /// Formats that can persist or display it override this; the rest ignore it.
+    fn set_capture_metadata(&mut self, _metadata: &capture::CaptureMetadata) {}
 
     /// Update opcode labels used to expand synthetic opcode frames.
     ///

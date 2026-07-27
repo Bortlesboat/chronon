@@ -15,6 +15,7 @@ use super::binary_format::{
     Error as BinaryError, ProfileFramePosition, ProfileProcessId, ProfileWriter,
     Result as BinaryResult, StatusFlags, WriteOptions,
 };
+use super::capture::CaptureMetadata;
 use super::stacks::{FrameFilters, ImportlibFrameCache};
 use super::utils::{unknown_pc_name, TemporaryFileGuard};
 
@@ -221,6 +222,10 @@ impl Collector for BinaryCollector {
 
     fn snapshot(&mut self, output: &str) -> std::io::Result<()> {
         self.snapshot_path(Path::new(output))
+    }
+
+    fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        self.writer.set_capture_metadata(metadata.clone());
     }
 
     fn finish(self: Box<Self>, _output: &str) -> std::io::Result<()> {

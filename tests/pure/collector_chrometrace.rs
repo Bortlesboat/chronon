@@ -759,8 +759,8 @@ mod chrometrace_collector {
         let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
 
         // WHEN — set process names and collect samples from two distinct pids
-        collector.set_process_name(100, "python3.14");
-        collector.set_process_name(200, "worker");
+        let capture_metadata = capture_metadata_with_names(&[(100, "python3.14"), (200, "worker")]);
+        collector.set_capture_metadata(&capture_metadata);
 
         collector
             .collect(100, 1, 1_000_000, &list_a, status)
@@ -780,6 +780,15 @@ mod chrometrace_collector {
 
         // THEN
         let json = read_json_file(&output_path);
+        assert_eq!(
+            json["otherData"]["chrononCapture"],
+            serde_json::json!({
+                "processes": [
+                    {"pid": 100, "name": "python3.14"},
+                    {"pid": 200, "name": "worker"}
+                ]
+            })
+        );
         let events = json["traceEvents"].as_array().expect("traceEvents array");
 
         // Verify distinct pid values appear in events.

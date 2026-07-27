@@ -25,6 +25,7 @@ pub fn write_flamegraph_svg<S: BuildHasher>(
     output: &str,
     pid: i32,
     sample_count: u64,
+    subtitle: Option<&str>,
 ) -> io::Result<()> {
     let mut collapsed_lines: Vec<String> = stack_counts
         .iter()
@@ -34,6 +35,9 @@ pub fn write_flamegraph_svg<S: BuildHasher>(
 
     let mut options = inferno::flamegraph::Options::default();
     options.title = format!("Python Flamegraph - PID {pid} ({sample_count} samples)");
+    if let Some(subtitle) = subtitle {
+        options.subtitle = Some(subtitle.to_string());
+    }
     options.count_name = "samples".to_string();
 
     let lines: Vec<&str> = collapsed_lines

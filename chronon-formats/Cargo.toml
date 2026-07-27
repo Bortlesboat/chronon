@@ -19,7 +19,7 @@ chronon-unwind = { path = "../chronon-unwind" }
 fastrand = { version = "2", optional = true }
 flate2 = { version = "1", optional = true }
 hashbrown = "0.15"
-hostname = { version = "0.4", optional = true }
+hostname = "0.4"
 httpdate = { version = "1", optional = true }
 inferno = "0.12"
 itoa = "1.0"
@@ -37,7 +37,6 @@ pyroscope = [
     "dep:bytes",
     "dep:fastrand",
     "dep:flate2",
-    "dep:hostname",
     "dep:httpdate",
     "dep:prost",
     "dep:reqwest",

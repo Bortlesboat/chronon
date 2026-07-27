@@ -12,7 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use colored::Colorize;
 
+use chronon_formats::collectors::capture_env::{current_host, current_user};
 use chronon_formats::collectors::Collector;
+use chronon_formats::collectors::{CaptureMetadata, ProcessCaptureInfo};
 
 use crate::cli::collector_factory;
 use crate::cli::commands::replay::{run_merge_from_bundle, MergeReplayOptions};
@@ -240,6 +242,8 @@ pub(super) fn run_profiling_loop(
         )
     });
 
+    collector.set_capture_metadata(&build_capture_metadata(session));
+
     write_process_bundle_metadata_if_needed(session, &collector_output)?;
 
     let timing = SampleTiming {
@@ -452,6 +456,69 @@ fn collector_finish_error_diagnostic(
     }
 }
 
+/// Read the target's command line, best-effort (never fatal).
+fn live_cmdline_for_pid(pid: i32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        chronon_process::process::linux::command_line(pid)
+            .ok()
+            .flatten()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        chronon_process::process::macos::command_line(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Assemble the self-describing capture metadata for this run.
+///
+/// Records the invocation-level labels plus one process entry (host, user,
+/// command line, display name) for the target. Subprocess children each build
+/// their own single-process metadata; the merge step folds them together.
+fn build_capture_metadata(session: &ProfilingSession<'_>) -> CaptureMetadata {
+    // Invocation-level `--label`s are stamped onto the process so they survive a
+    // merge without any top-level reconciliation. `--label-from-env` labels are
+    // resolved from the target's own environment and appended.
+    let mut labels = session.config.opts.labels.clone();
+    labels.extend(resolve_env_labels(
+        session.pid,
+        &session.config.opts.labels_from_env,
+    ));
+
+    let process = ProcessCaptureInfo {
+        pid: u32::try_from(session.pid).unwrap_or(0),
+        host: Some(current_host()),
+        user: Some(current_user()),
+        command_line: live_cmdline_for_pid(session.pid),
+        name: pid_program_name(session.pid),
+        labels,
+    };
+    CaptureMetadata {
+        profiler_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        processes: vec![process],
+    }
+}
+
+/// Read each `(label, env_var)` pair from the target process's environment,
+/// best-effort. Variables that are unset — or that can't be read — are skipped
+/// so capture metadata never fails a run.
+fn resolve_env_labels(pid: i32, selectors: &[(String, String)]) -> Vec<(String, String)> {
+    selectors
+        .iter()
+        .filter_map(|(label, variable)| {
+            let value = chronon_process::environment_variable(pid, variable)
+                .ok()
+                .flatten()?;
+            Some((label.clone(), value))
+        })
+        .collect()
+}
+
 fn write_process_bundle_metadata_if_needed(
     session: &ProfilingSession<'_>,
     collector_output: &str,
@@ -597,5 +664,35 @@ fn print_stats(
                 let _ = writeln!(std::io::stderr(), "{rendered}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_env_labels;
+
+    #[test]
+    fn resolve_env_labels_reads_present_and_skips_missing() {
+        // Read from our own process; `environment_variable` works on any
+        // readable pid via /proc/<pid>/environ. Skip on the rare host where
+        // even PATH is unset rather than asserting on a missing baseline.
+        let Ok(expected_path) = std::env::var("PATH") else {
+            return;
+        };
+        let pid = std::process::id() as i32;
+
+        let resolved = resolve_env_labels(
+            pid,
+            &[
+                ("search_path".to_string(), "PATH".to_string()),
+                (
+                    "missing".to_string(),
+                    "CHRONON_TEST_DEFINITELY_UNSET_VAR".to_string(),
+                ),
+            ],
+        );
+
+        // Present var becomes a label under its chosen name; missing is dropped.
+        assert_eq!(resolved, vec![("search_path".to_string(), expected_path)]);
     }
 }

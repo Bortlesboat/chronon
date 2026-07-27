@@ -8,11 +8,12 @@ use rustc_hash::FxHashMap;
 
 use chronon_unwind::types::{FrameList, FrameRef};
 
+use super::capture::CaptureMetadata;
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
 use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
 use super::utils::{
     insert_process_name, read_u32, read_u64_opt, remove_file_quiet, write_atomic,
-    write_escaped_json, Separator, ThreadKey,
+    write_capture_metadata_json, write_escaped_json, Separator, ThreadKey,
 };
 use super::FrameFilters;
 use super::{Collector, OpcodeLabels};
@@ -137,6 +138,7 @@ pub struct SpeedscopeCollector {
     opcode_labels: Option<Rc<OpcodeLabels>>,
     full_filenames: bool,
     process_names: FxHashMap<i32, String>,
+    capture_metadata: CaptureMetadata,
 }
 
 impl SpeedscopeCollector {
@@ -173,6 +175,7 @@ impl SpeedscopeCollector {
             opcode_labels: None,
             full_filenames: false,
             process_names: FxHashMap::default(),
+            capture_metadata: CaptureMetadata::default(),
         })
     }
 
@@ -334,6 +337,7 @@ impl SpeedscopeCollector {
         frames: &[SpeedscopeFrame],
         profiles: &FxHashMap<ThreadKey, ProfileData>,
         full_filenames: bool,
+        capture_metadata: &CaptureMetadata,
         writer: &mut impl Write,
     ) -> io::Result<()> {
         let mut thread_ids: Vec<ThreadKey> = profiles.keys().copied().collect();
@@ -349,6 +353,13 @@ impl SpeedscopeCollector {
             r#""$schema":"https://www.speedscope.app/file-format-schema.json","#
         )?;
         write!(writer, r#""name":"Python Profile","#)?;
+        // Non-schema key, ignored by the speedscope UI but preserved so the
+        // profile stays self-describing.
+        if !capture_metadata.is_empty() {
+            write!(writer, r#""chrononCapture":"#)?;
+            write_capture_metadata_json(writer, capture_metadata)?;
+            write!(writer, ",")?;
+        }
         if let Some(active_profile_index) = active_profile_index {
             write!(writer, r#""activeProfileIndex":{active_profile_index},"#)?;
         }
@@ -412,6 +423,7 @@ impl Collector for SpeedscopeCollector {
                 self.frames.frames(),
                 &self.profiles,
                 self.full_filenames,
+                &self.capture_metadata,
                 writer,
             )
         })
@@ -431,6 +443,7 @@ impl Collector for SpeedscopeCollector {
                 this.frames.frames(),
                 &this.profiles,
                 this.full_filenames,
+                &this.capture_metadata,
                 writer,
             )
         })?;
@@ -446,6 +459,10 @@ impl Collector for SpeedscopeCollector {
         insert_process_name(&mut self.process_names, process_id, process_name);
     }
 
+    fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        self.capture_metadata = metadata.clone();
+    }
+
     fn sample_count(&self) -> u64 {
         self.sample_count
     }
@@ -458,12 +475,52 @@ mod tests {
     #[test]
     fn empty_profile_set_has_no_active_profile_index() {
         let mut output = Vec::new();
-        SpeedscopeCollector::write_final_json(&[], &FxHashMap::default(), false, &mut output)
-            .expect("serialize empty profile set");
+        SpeedscopeCollector::write_final_json(
+            &[],
+            &FxHashMap::default(),
+            false,
+            &CaptureMetadata::default(),
+            &mut output,
+        )
+        .expect("serialize empty profile set");
 
         let json: serde_json::Value =
             serde_json::from_slice(&output).expect("parse speedscope output");
         assert!(json.get("activeProfileIndex").is_none());
         assert_eq!(json["profiles"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn capture_metadata_appears_in_output() {
+        use super::super::capture::{CaptureMetadata, ProcessCaptureInfo};
+
+        let metadata = CaptureMetadata {
+            profiler_version: Some("9.9.9".to_string()),
+            processes: vec![ProcessCaptureInfo {
+                pid: 42,
+                host: Some("host-a".to_string()),
+                user: Some("alice".to_string()),
+                command_line: Some("python3 train.py".to_string()),
+                name: Some("python3".to_string()),
+                labels: vec![("rank".to_string(), "0".to_string())],
+            }],
+        };
+        let mut output = Vec::new();
+        SpeedscopeCollector::write_final_json(
+            &[],
+            &FxHashMap::default(),
+            false,
+            &metadata,
+            &mut output,
+        )
+        .expect("serialize with metadata");
+
+        let json: serde_json::Value =
+            serde_json::from_slice(&output).expect("parse speedscope output");
+        let capture = &json["chrononCapture"];
+        assert_eq!(capture["processes"][0]["host"], "host-a");
+        assert_eq!(capture["processes"][0]["user"], "alice");
+        assert_eq!(capture["processes"][0]["commandLine"], "python3 train.py");
+        assert_eq!(capture["processes"][0]["labels"]["rank"], "0");
     }
 }

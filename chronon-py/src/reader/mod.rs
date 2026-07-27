@@ -35,6 +35,15 @@ pub struct Profile {
     shared: Arc<SharedProfileData>,
 }
 
+impl Profile {
+    fn first_process(&self) -> Option<&chronon_formats::collectors::ProcessCaptureInfo> {
+        self.shared
+            .capture_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.processes.first())
+    }
+}
+
 #[pymethods]
 impl Profile {
     #[getter]
@@ -57,6 +66,74 @@ impl Profile {
     #[getter]
     fn sample_count(&self) -> u64 {
         self.shared.sample_count
+    }
+
+    /// Version of Chronon that captured the profile, when recorded.
+    #[getter]
+    fn profiler_version(&self) -> Option<String> {
+        self.shared
+            .capture_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.profiler_version.clone())
+    }
+
+    /// Labels of the first recorded process as a dict, empty when none were set.
+    ///
+    /// Labels are stored per-process; for a merged profile with several
+    /// processes, read `processes` to see each one's labels.
+    #[getter]
+    fn labels(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyDict>> {
+        let dict = pyo3::types::PyDict::new(py);
+        if let Some(process) = self.first_process() {
+            for (key, value) in &process.labels {
+                dict.set_item(key, value)?;
+            }
+        }
+        Ok(dict.unbind())
+    }
+
+    /// The capture host of the first recorded process, when available.
+    #[getter]
+    fn host(&self) -> Option<String> {
+        self.first_process()
+            .and_then(|process| process.host.clone())
+    }
+
+    /// The capture user of the first recorded process, when available.
+    #[getter]
+    fn user(&self) -> Option<String> {
+        self.first_process()
+            .and_then(|process| process.user.clone())
+    }
+
+    /// The command line of the first recorded process, when available.
+    #[getter]
+    fn command_line(&self) -> Option<String> {
+        self.first_process()
+            .and_then(|process| process.command_line.clone())
+    }
+
+    /// Per-process capture context as a list of dicts.
+    #[getter]
+    fn processes(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyList>> {
+        let list = pyo3::types::PyList::empty(py);
+        if let Some(metadata) = &self.shared.capture_metadata {
+            for process in &metadata.processes {
+                let dict = pyo3::types::PyDict::new(py);
+                dict.set_item("pid", process.pid)?;
+                dict.set_item("host", process.host.clone())?;
+                dict.set_item("user", process.user.clone())?;
+                dict.set_item("command_line", process.command_line.clone())?;
+                dict.set_item("name", process.name.clone())?;
+                let labels = pyo3::types::PyDict::new(py);
+                for (key, value) in &process.labels {
+                    labels.set_item(key, value)?;
+                }
+                dict.set_item("labels", labels)?;
+                list.append(dict)?;
+            }
+        }
+        Ok(list.unbind())
     }
 
     fn __iter__(&self) -> Result<SampleIter, ProfileError> {
