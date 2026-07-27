@@ -17,24 +17,24 @@ pub enum SamplingMode {
     Exception = 3,
 }
 
-impl From<SamplingMode> for chronon::SamplingMode {
+impl From<SamplingMode> for chronon::ProfilingMode {
     fn from(mode: SamplingMode) -> Self {
         match mode {
-            SamplingMode::All => chronon::SamplingMode::All,
-            SamplingMode::CpuOnly => chronon::SamplingMode::CpuOnly,
-            SamplingMode::GilOnly => chronon::SamplingMode::GilOnly,
-            SamplingMode::Exception => chronon::SamplingMode::Exception,
+            SamplingMode::All => Self::Wall,
+            SamplingMode::CpuOnly => Self::Cpu,
+            SamplingMode::GilOnly => Self::Gil,
+            SamplingMode::Exception => Self::Exception,
         }
     }
 }
 
-impl From<chronon::SamplingMode> for SamplingMode {
-    fn from(mode: chronon::SamplingMode) -> Self {
+impl From<chronon::ProfilingMode> for SamplingMode {
+    fn from(mode: chronon::ProfilingMode) -> Self {
         match mode {
-            chronon::SamplingMode::All => Self::All,
-            chronon::SamplingMode::CpuOnly => Self::CpuOnly,
-            chronon::SamplingMode::GilOnly => Self::GilOnly,
-            chronon::SamplingMode::Exception => Self::Exception,
+            chronon::ProfilingMode::Cpu => Self::CpuOnly,
+            chronon::ProfilingMode::Gil => Self::GilOnly,
+            chronon::ProfilingMode::Exception => Self::Exception,
+            chronon::ProfilingMode::Wall | chronon::ProfilingMode::All => Self::All,
         }
     }
 }
@@ -155,5 +155,6 @@ mod tests {
         assert!(builder.native_enabled());
         assert!(builder.blocking_enabled());
         assert!(builder.opcodes_enabled());
+        assert_eq!(options.mode(), SamplingMode::CpuOnly);
     }
 }

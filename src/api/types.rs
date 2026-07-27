@@ -1,53 +1,12 @@
 //! Output types for the public sampling API.
 //!
-//! [`SamplingMode`] selects which threads are sampled; [`Frame`], [`Thread`],
-//! and [`StackTrace`] are the data the sampler returns. All strings are
-//! interned `Rc<str>` to keep repeated samples allocation-free.
+//! [`Frame`], [`Thread`], and [`StackTrace`] are the data the sampler returns.
+//! All strings are interned `Rc<str>` to keep repeated samples allocation-free.
 
 use std::fmt;
 use std::rc::Rc;
 
 use chronon_formats::collectors::binary_format::StatusFlags;
-
-use crate::ProfilingMode;
-
-/// Which threads to sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(u8)]
-pub enum SamplingMode {
-    /// Sample all threads (wall-clock profiling).
-    #[default]
-    All = 0,
-    /// Only sample threads currently on CPU.
-    CpuOnly = 1,
-    /// Only sample the thread holding the GIL.
-    GilOnly = 2,
-    /// Only sample threads with active exceptions.
-    Exception = 3,
-}
-
-impl From<SamplingMode> for ProfilingMode {
-    #[inline]
-    fn from(mode: SamplingMode) -> Self {
-        match mode {
-            SamplingMode::All => ProfilingMode::Wall,
-            SamplingMode::CpuOnly => ProfilingMode::Cpu,
-            SamplingMode::GilOnly => ProfilingMode::Gil,
-            SamplingMode::Exception => ProfilingMode::Exception,
-        }
-    }
-}
-
-impl From<ProfilingMode> for SamplingMode {
-    fn from(mode: ProfilingMode) -> Self {
-        match mode {
-            ProfilingMode::Cpu => Self::CpuOnly,
-            ProfilingMode::Gil => Self::GilOnly,
-            ProfilingMode::Exception => Self::Exception,
-            ProfilingMode::Wall | ProfilingMode::All => Self::All,
-        }
-    }
-}
 
 /// Thread execution status flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

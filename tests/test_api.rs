@@ -7,7 +7,7 @@ use std::path::Path;
 
 use chronon::ApiThreadStatus;
 use chronon::{is_prerelease_version, is_python_process};
-use chronon::{sample, Frame, ProfilingMode, Sampler, SamplerError, SamplingMode};
+use chronon::{sample, Frame, Sampler, SamplerError};
 
 use std::time::Duration;
 
@@ -316,25 +316,6 @@ mod recorder_api {
             .expect_err("Finalizing to /dev/full should fail");
 
         assert_eq!(error.raw_os_error(), Some(nix::errno::Errno::ENOSPC as i32));
-    }
-}
-
-mod sampling_mode {
-    use super::*;
-
-    #[test]
-    fn test_sampling_mode_to_profiling_mode() {
-        // WHEN
-        let all_mode = ProfilingMode::from(SamplingMode::All);
-        let cpu_mode = ProfilingMode::from(SamplingMode::CpuOnly);
-        let gil_mode = ProfilingMode::from(SamplingMode::GilOnly);
-        let exception_mode = ProfilingMode::from(SamplingMode::Exception);
-
-        // THEN
-        assert_eq!(all_mode, ProfilingMode::Wall);
-        assert_eq!(cpu_mode, ProfilingMode::Cpu);
-        assert_eq!(gil_mode, ProfilingMode::Gil);
-        assert_eq!(exception_mode, ProfilingMode::Exception);
     }
 }
 

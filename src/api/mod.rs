@@ -12,13 +12,13 @@ use std::rc::Rc;
 
 pub use error::{Error, Result, SampleFailureKind};
 pub use recorder::Recorder;
-pub use types::{Frame, SamplingMode, StackTrace, Thread, ThreadStatus};
+pub use types::{Frame, StackTrace, Thread, ThreadStatus};
 
 use error::{map_attach_error, map_sample_error};
 
 use crate::{
-    HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder, PythonUnwinder,
-    ThreadSelection, UnwinderConfig,
+    HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder, ProfilingMode,
+    PythonUnwinder, ThreadSelection, UnwinderConfig,
 };
 
 /// Builder for configuring a `Sampler`.
@@ -65,9 +65,10 @@ impl SamplerBuilder {
 
     /// Set sampling mode.
     #[must_use]
-    pub fn mode(mut self, mode: SamplingMode) -> Self {
-        self.config.profiling.mode = mode.into();
-        self.config.profiling.skip_non_matching_threads = !matches!(mode, SamplingMode::All);
+    pub fn mode(mut self, mode: ProfilingMode) -> Self {
+        self.config.profiling.mode = mode;
+        self.config.profiling.skip_non_matching_threads =
+            !matches!(mode, ProfilingMode::Wall | ProfilingMode::All);
         self
     }
 
@@ -146,10 +147,10 @@ impl SamplerBuilder {
         self.config.python.opcodes
     }
 
-    /// Return the configured public sampling mode.
+    /// Return the configured sampling mode.
     #[must_use]
-    pub fn sampling_mode(&self) -> SamplingMode {
-        self.config.profiling.mode.into()
+    pub fn sampling_mode(&self) -> ProfilingMode {
+        self.config.profiling.mode
     }
 
     /// Attach to a process.
@@ -361,7 +362,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ProfilingMode;
 
     #[test]
     fn sampler_builder_defaults_to_python_only_config() {
@@ -377,7 +377,7 @@ mod tests {
         let config = SamplerBuilder::default()
             .native()
             .include_native_threads()
-            .mode(SamplingMode::CpuOnly)
+            .mode(ProfilingMode::Cpu)
             .opcodes()
             .no_cache()
             .unwinder_config();
@@ -388,6 +388,30 @@ mod tests {
         assert_eq!(config.profiling.mode, ProfilingMode::Cpu);
         assert!(config.python.opcodes);
         assert!(!config.python.cache_frames);
+    }
+
+    #[test]
+    fn sampler_builder_mode_round_trips_and_keeps_every_thread_for_wall_and_all() {
+        for mode in [
+            ProfilingMode::Wall,
+            ProfilingMode::Cpu,
+            ProfilingMode::Gil,
+            ProfilingMode::All,
+            ProfilingMode::Exception,
+        ] {
+            let builder = SamplerBuilder::default().mode(mode);
+            assert_eq!(builder.sampling_mode(), mode, "{mode:?} must round-trip");
+
+            let config = builder.unwinder_config();
+            assert_eq!(config.profiling.mode, mode);
+            // Wall and All both keep every thread; the difference between them is
+            // the scheduler read, not the selection.
+            let keeps_every_thread = matches!(mode, ProfilingMode::Wall | ProfilingMode::All);
+            assert_eq!(
+                config.profiling.skip_non_matching_threads, !keeps_every_thread,
+                "{mode:?} thread selection"
+            );
+        }
     }
 
     #[test]

@@ -12,11 +12,11 @@
 //! takes a closure to configure the capture:
 //!
 //! ```rust,no_run
-//! use chronon::{sample, sample_with, SamplingMode};
+//! use chronon::{sample, sample_with, ProfilingMode};
 //!
 //! let pid = chronon_process::process_id_from_u32(std::process::id())?;
 //! let trace = sample(pid)?;
-//! let cpu = sample_with(pid, |b| b.mode(SamplingMode::CpuOnly))?;
+//! let cpu = sample_with(pid, |b| b.mode(ProfilingMode::Cpu))?;
 //!
 //! for thread in trace.threads() {
 //!     println!("Thread {} {}", thread.id(), thread.status());
@@ -38,10 +38,12 @@
 //! in a loop:
 //!
 //! ```rust,no_run
-//! use chronon::{Sampler, SamplingMode};
+//! use chronon::{ProfilingMode, Sampler};
 //!
+//! // `All` rather than `Wall` because the loop below prints the CPU bit.
+//! // `Cpu` and `All` pay for the scheduler read that sets it; `Wall` does not.
 //! let mut sampler = Sampler::builder()
-//!     .mode(SamplingMode::All)
+//!     .mode(ProfilingMode::All)
 //!     .blocking()
 //!     .attach(12345)?;
 //!
@@ -73,16 +75,19 @@
 //!
 //! # Sampling modes
 //!
-//! [`SamplingMode`] controls which threads appear in the result -- `All` for
-//! wall-clock profiling, `CpuOnly` to skip sleeping threads, `GilOnly` to
-//! focus on the GIL holder, or `Exception` to catch only threads with a
-//! live exception (Python 3.15 only).
+//! [`ProfilingMode`] controls which threads appear in the result -- `Wall` for
+//! wall-clock profiling, `Cpu` to skip sleeping threads, `Gil` to focus on the
+//! GIL holder, or `Exception` to catch only threads with a live exception
+//! (Python 3.15 only). `All` keeps every thread like `Wall` and additionally
+//! reads each one's scheduler state, so `ThreadStatus` carries the CPU bit.
+//! `Wall` skips that read, so the CPU bit is the one flag it never sets; the
+//! GIL, GIL-requested, exception and GC bits come back under every mode.
 //!
 //! ```rust,no_run
-//! use chronon::{Sampler, SamplingMode};
+//! use chronon::{ProfilingMode, Sampler};
 //!
 //! let mut sampler = Sampler::builder()
-//!     .mode(SamplingMode::GilOnly)
+//!     .mode(ProfilingMode::Gil)
 //!     .attach(12345)?;
 //! let trace = sampler.sample()?;
 //! if let Some(holder) = trace.threads().first() {
@@ -287,8 +292,8 @@ pub fn attach(pid: i32) -> chronon_unwind::Result<chronon_unwind::Process> {
 }
 
 pub use api::{
-    Error as SamplerError, Frame, Recorder, Sampler, SamplerBuilder, SamplingMode, StackTrace,
-    Thread, ThreadStatus as ApiThreadStatus,
+    Error as SamplerError, Frame, Recorder, Sampler, SamplerBuilder, StackTrace, Thread,
+    ThreadStatus as ApiThreadStatus,
 };
 
 pub use api::{sample, sample_with};
