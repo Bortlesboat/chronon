@@ -123,7 +123,11 @@ impl ImportlibFrameCache {
     }
 }
 
-#[derive(Clone)]
+/// One frame as stored in a stack slot. The derived `PartialEq` is the only
+/// definition of frame identity, so [`FrameData::hash_into`] must hash exactly
+/// the fields it compares. `Rc<str>` equality short-circuits on `Rc::ptr_eq`
+/// (because `str: Eq`), so frames that share an allocation skip the byte walk.
+#[derive(Clone, PartialEq)]
 pub(crate) enum FrameData {
     Python {
         func_name: Rc<str>,
@@ -144,55 +148,42 @@ pub(crate) enum FrameData {
 }
 
 impl FrameData {
-    fn matches_frame(&self, other: &FrameRef<'_>, full_filenames: bool) -> bool {
-        match (self, other) {
-            (
-                Self::Python {
-                    func_name,
-                    file_name,
-                    basename_start,
-                    lineno,
-                    is_synthetic,
-                },
-                FrameRef::Python(frame),
-            ) => {
-                (Rc::ptr_eq(func_name, &frame.func_name) || func_name == &frame.func_name)
-                    && (Rc::ptr_eq(file_name, &frame.file_name) || file_name == &frame.file_name)
-                    && *basename_start
-                        == if full_filenames {
-                            0
-                        } else {
-                            frame.basename_start
-                        }
-                    && *lineno == frame.location.lineno
-                    && *is_synthetic == frame.is_synthetic()
+    /// Mix this frame into `hasher`. Every field compared by the derived
+    /// `PartialEq` is hashed here, and nothing else.
+    #[inline]
+    fn hash_into(&self, hasher: &mut impl Hasher, string_hashes: &mut StringHashCache) {
+        match self {
+            Self::Python {
+                func_name,
+                file_name,
+                basename_start,
+                lineno,
+                is_synthetic,
+            } => {
+                hasher.write_u8(0);
+                hasher.write_u64(string_hashes.hash_str(func_name));
+                hasher.write_u64(string_hashes.hash_str(file_name));
+                hasher.write_usize(*basename_start);
+                hasher.write_i32(*lineno);
+                hasher.write_u8(u8::from(*is_synthetic));
             }
-            (
-                Self::Native {
-                    func_name,
-                    module,
-                    basename_start,
-                    line,
-                },
-                FrameRef::Native(NativeFrame {
-                    symbol: Some(symbol),
-                    ..
-                }),
-            ) => {
-                (Rc::ptr_eq(func_name, &symbol.name) || func_name == &symbol.name)
-                    && (Rc::ptr_eq(module, &symbol.module) || module == &symbol.module)
-                    && *basename_start
-                        == if full_filenames {
-                            0
-                        } else {
-                            symbol.module_basename_start
-                        }
-                    && *line == symbol.line.and_then(|line| i32::try_from(line).ok())
+            Self::Native {
+                func_name,
+                module,
+                basename_start,
+                line,
+            } => {
+                hasher.write_u8(1);
+                hasher.write_u64(string_hashes.hash_str(func_name));
+                hasher.write_u64(string_hashes.hash_str(module));
+                hasher.write_usize(*basename_start);
+                hasher.write_i32(line.unwrap_or(i32::MIN));
+                hasher.write_u8(u8::from(line.is_some()));
             }
-            (Self::Unsymbolized { pc }, FrameRef::Native(frame)) => {
-                frame.symbol.is_none() && *pc == frame.pc
+            Self::Unsymbolized { pc } => {
+                hasher.write_u8(2);
+                hasher.write_u64(*pc);
             }
-            _ => false,
         }
     }
 }
@@ -264,106 +255,62 @@ impl StackCounts {
         self.full_filenames = full_filenames;
     }
 
+    /// `--full-filenames` keeps the whole path, so the basename split collapses to 0.
     #[inline]
-    fn push_python_frame(&mut self, f: &FrameInfo) {
-        self.frame_buf.push(FrameData::Python {
+    fn basename_offset(&self, basename_start: usize) -> usize {
+        if self.full_filenames {
+            0
+        } else {
+            basename_start
+        }
+    }
+
+    #[inline]
+    fn python_frame(&self, f: &FrameInfo) -> FrameData {
+        FrameData::Python {
             func_name: f.func_name.clone(),
             file_name: f.file_name.clone(),
-            basename_start: if self.full_filenames {
-                0
-            } else {
-                f.basename_start
-            },
+            basename_start: self.basename_offset(f.basename_start),
             lineno: f.location.lineno,
             is_synthetic: f.is_synthetic(),
-        });
+        }
     }
 
     #[inline]
-    fn push_native_frame(&mut self, nf: &NativeFrame) {
-        if let Some(ref sym) = nf.symbol {
-            let basename_start = if self.full_filenames {
-                0
-            } else {
-                sym.module_basename_start
-            };
-            self.frame_buf.push(FrameData::Native {
+    fn native_frame(&self, nf: &NativeFrame) -> FrameData {
+        match nf.symbol {
+            Some(ref sym) => FrameData::Native {
                 func_name: sym.name.clone(),
                 module: sym.module.clone(),
-                basename_start,
+                basename_start: self.basename_offset(sym.module_basename_start),
                 line: sym.line.and_then(|line| i32::try_from(line).ok()),
-            });
-        } else {
-            self.frame_buf.push(FrameData::Unsymbolized { pc: nf.pc });
+            },
+            None => FrameData::Unsymbolized { pc: nf.pc },
         }
     }
 
+    /// Build the filtered frame list into `frame_buf` and hash it in the same
+    /// pass. Returns `None` when every frame was filtered out.
     #[inline]
-    fn collect_frames<'a>(
-        &mut self,
-        frames: impl Iterator<Item = FrameRef<'a>>,
-        filters: FrameFilters,
-    ) {
-        self.frame_buf.clear();
-        for frame_ref in frames {
-            if self.importlib_cache.skip_frame(filters, &frame_ref) {
-                continue;
-            }
-            match frame_ref {
-                FrameRef::Python(pf) => self.push_python_frame(pf),
-                FrameRef::Native(nf) => self.push_native_frame(nf),
-            }
-        }
-    }
-
-    #[inline]
-    fn frame_list_hash<'a>(
+    fn collect_frames_hashed<'a>(
         &mut self,
         frames: impl Iterator<Item = FrameRef<'a>>,
         filters: FrameFilters,
     ) -> Option<u64> {
+        self.frame_buf.clear();
         let mut hasher = FxBuildHasher.build_hasher();
-        let mut seen = false;
-        for frame in frames {
-            if self.importlib_cache.skip_frame(filters, &frame) {
+        for frame_ref in frames {
+            if self.importlib_cache.skip_frame(filters, &frame_ref) {
                 continue;
             }
-            seen = true;
-            match frame {
-                FrameRef::Python(frame) => {
-                    hasher.write_u8(0);
-                    hasher.write_u64(self.string_hashes.hash_str(&frame.func_name));
-                    hasher.write_u64(self.string_hashes.hash_str(&frame.file_name));
-                    hasher.write_usize(if self.full_filenames {
-                        0
-                    } else {
-                        frame.basename_start
-                    });
-                    hasher.write_i32(frame.location.lineno);
-                    hasher.write_u8(u8::from(frame.is_synthetic()));
-                }
-                FrameRef::Native(frame) => match &frame.symbol {
-                    Some(symbol) => {
-                        hasher.write_u8(1);
-                        hasher.write_u64(self.string_hashes.hash_str(&symbol.name));
-                        hasher.write_u64(self.string_hashes.hash_str(&symbol.module));
-                        hasher.write_usize(if self.full_filenames {
-                            0
-                        } else {
-                            symbol.module_basename_start
-                        });
-                        let line = symbol.line.and_then(|line| i32::try_from(line).ok());
-                        hasher.write_i32(line.unwrap_or(i32::MIN));
-                        hasher.write_u8(u8::from(line.is_some()));
-                    }
-                    None => {
-                        hasher.write_u8(2);
-                        hasher.write_u64(frame.pc);
-                    }
-                },
-            }
+            let frame = match frame_ref {
+                FrameRef::Python(pf) => self.python_frame(pf),
+                FrameRef::Native(nf) => self.native_frame(nf),
+            };
+            frame.hash_into(&mut hasher, &mut self.string_hashes);
+            self.frame_buf.push(frame);
         }
-        seen.then(|| hasher.finish())
+        (!self.frame_buf.is_empty()).then(|| hasher.finish())
     }
 
     /// Returns true if the sample was recorded (or aggregated into an
@@ -394,39 +341,22 @@ impl StackCounts {
         }
 
         let hash = if let Some(labels) = opcode_labels {
-            self.frame_list_hash(
+            self.collect_frames_hashed(
                 labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
                 filters,
             )
         } else {
-            self.frame_list_hash(frame_list.iter_all_flamegraph_order(), filters)
+            self.collect_frames_hashed(frame_list.iter_all_flamegraph_order(), filters)
         };
         let Some(hash) = hash else { return 0 };
-        let full_filenames = self.full_filenames;
+
+        let frame_buf = &self.frame_buf;
         let stacks = &mut self.stacks;
-        let importlib_cache = &mut self.importlib_cache;
-        if let Some(slot) = stacks.find_mut(hash, |slot| {
-            stack_matches_frame_list(
-                &slot.frames,
-                frame_list,
-                filters,
-                opcode_labels,
-                full_filenames,
-                importlib_cache,
-            )
-        }) {
+        if let Some(slot) = stacks.find_mut(hash, |slot| slot.frames == *frame_buf) {
             slot.count += count;
             return count;
         }
 
-        if let Some(labels) = opcode_labels {
-            self.collect_frames(
-                labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
-                filters,
-            );
-        } else {
-            self.collect_frames(frame_list.iter_all_flamegraph_order(), filters);
-        }
         let frames = std::mem::replace(&mut self.frame_buf, Vec::with_capacity(FRAME_BUF_CAPACITY));
         self.stacks.insert_unique(
             hash,
@@ -466,49 +396,6 @@ impl StackCounts {
     pub(crate) fn into_collapsed_counts(self) -> FxHashMap<String, u64> {
         self.to_collapsed_counts()
     }
-}
-
-fn stack_matches_frame_list(
-    stored: &[FrameData],
-    frame_list: &FrameList,
-    filters: FrameFilters,
-    opcode_labels: Option<&OpcodeLabels>,
-    full_filenames: bool,
-    importlib_cache: &mut ImportlibFrameCache,
-) -> bool {
-    let frames = frame_list.iter_all_flamegraph_order();
-    match opcode_labels {
-        Some(labels) => stack_matches_frames(
-            stored,
-            labels.expand_flamegraph(frames),
-            filters,
-            full_filenames,
-            importlib_cache,
-        ),
-        None => stack_matches_frames(stored, frames, filters, full_filenames, importlib_cache),
-    }
-}
-
-fn stack_matches_frames<'a>(
-    stored: &[FrameData],
-    frames: impl Iterator<Item = FrameRef<'a>>,
-    filters: FrameFilters,
-    full_filenames: bool,
-    importlib_cache: &mut ImportlibFrameCache,
-) -> bool {
-    let mut stored = stored.iter();
-    for frame in frames {
-        if importlib_cache.skip_frame(filters, &frame) {
-            continue;
-        }
-        if !stored
-            .next()
-            .is_some_and(|data| data.matches_frame(&frame, full_filenames))
-        {
-            return false;
-        }
-    }
-    stored.next().is_none()
 }
 
 #[cfg(test)]
