@@ -382,7 +382,13 @@ fn fmt_native_operation_failed(
     if let Some(target) = target {
         write!(f, " for target {target}")?;
     }
-    write!(f, " with status {code}")
+    // A zero code means the call reported failure without leaving one behind.
+    // Printing it would read as KERN_SUCCESS, which is what the other producers
+    // here pass on success. Every one of those guards against zero first.
+    if *code != 0 {
+        write!(f, " with status {code}")?;
+    }
+    Ok(())
 }
 
 /// Trailing span-trace block for `WithContext`. Writes nothing when no spans were captured.

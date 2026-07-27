@@ -200,16 +200,22 @@ fn format_procargs(bytes: &[u8]) -> Option<String> {
 
 fn procargs_bytes(pid: i32) -> Result<Vec<u8>> {
     if pid <= 0 {
-        return Err(Error::ProcessNotFound(format!("pid {pid}")));
+        return Err(Error::ProcessNotFound { pid });
     }
 
     // SAFETY: `sysconf(_SC_ARG_MAX)` has no pointer arguments and only queries
     // the process-local libc configuration.
     let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
     if arg_max <= 0 {
-        return Err(Error::OsError(
-            "sysconf(_SC_ARG_MAX) returned no usable process-argument limit".to_string(),
-        ));
+        // POSIX lets sysconf report an indeterminate limit by returning -1
+        // without touching errno, and 0 is a plain success, so the current
+        // errno may belong to some earlier call. Report no code rather than a
+        // borrowed one.
+        return Err(Error::NativeOperationFailed {
+            operation: "sysconf(_SC_ARG_MAX)",
+            target: None,
+            code: 0,
+        });
     }
 
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
@@ -230,8 +236,10 @@ fn procargs_bytes(pid: i32) -> Result<Vec<u8>> {
     if result != 0 {
         let err = std::io::Error::last_os_error();
         return Err(match err.raw_os_error() {
-            Some(libc::ESRCH) => Error::ProcessNotFound(format!("pid {pid}")),
-            Some(libc::EACCES) | Some(libc::EPERM) => Error::permission_denied(format!("pid {pid}")),
+            Some(libc::ESRCH) => Error::ProcessNotFound { pid },
+            Some(libc::EACCES) | Some(libc::EPERM) => {
+                Error::permission_denied(format!("pid {pid}"))
+            }
             _ => Error::Io(err),
         });
     }

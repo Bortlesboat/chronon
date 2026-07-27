@@ -474,11 +474,10 @@ fn live_cmdline_for_pid(pid: i32) -> Option<String> {
         .flatten()
 }
 
+// Unlike the Linux reader, the macOS one already returns Option.
 #[cfg(target_os = "macos")]
 fn live_cmdline_for_pid(pid: i32) -> Option<String> {
     chronon_process::process::macos::command_line(pid)
-        .ok()
-        .flatten()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
