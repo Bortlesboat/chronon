@@ -48,14 +48,11 @@ impl FlamegraphCollector {
 fn flamegraph_subtitle(metadata: &CaptureMetadata) -> Option<String> {
     let process = metadata.processes.first()?;
     let mut parts = Vec::new();
-    if let Some(user) = &process.user {
-        if let Some(host) = &process.host {
-            parts.push(format!("{user}@{host}"));
-        } else {
-            parts.push(user.clone());
-        }
-    } else if let Some(host) = &process.host {
-        parts.push(host.clone());
+    match (&process.user, &process.host) {
+        (Some(user), Some(host)) => parts.push(format!("{user}@{host}")),
+        (Some(user), None) => parts.push(user.clone()),
+        (None, Some(host)) => parts.push(host.clone()),
+        (None, None) => {}
     }
     if let Some(command_line) = &process.command_line {
         parts.push(command_line.clone());
