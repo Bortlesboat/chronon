@@ -111,6 +111,8 @@ For format-specific workflow details, see
 | `--binary-compression <BOOL>` | `true` | Enable/disable zstd compression for `binary` output |
 | `--gecko-skip-idle` | off | Skip idle threads in Gecko output |
 | `--full-filenames` | off | Show full file paths instead of basenames in output (useful when disambiguating identically-named files across packages) |
+| `--label <KEY=VALUE>` | none | Attach a label to the captured profile. Repeat for several. |
+| `--label-from-env <[LABEL=]ENV_VAR>` | none | Attach a label whose value is read from the target process's environment. `RANK` names the label after the variable; `rank=SLURM_PROCID` renames it. Unset variables are skipped. Repeat for several. |
 
 Pyroscope output uses `http://127.0.0.1:4040` by default. Configure it with
 `--pyroscope-base-url`, `--pyroscope-service-name`, repeatable
@@ -127,6 +129,29 @@ below so secrets do not appear in process listings.
     Start by picking the consumer workflow (`flamegraph`, Gecko, Speedscope, or binary capture).
     Then tune `--rate`, `--duration`, and mode for that workflow.
 
+
+### Capture metadata
+
+Every profile records the who/where/when of the run — capture timestamp, host,
+user, pid, and command line — so an archived profile describes itself instead of
+relying on its filename. `--label` and `--label-from-env` add arbitrary
+key/value labels on top of that.
+
+Labels are stored per process, so a merge of captures from different ranks keeps
+each one distinguishable:
+
+```bash
+chronon run --label rank=0 -f binary -o rank0.chronon -- python train.py
+chronon run --label rank=1 -f binary -o rank1.chronon -- python train.py
+chronon replay --merge rank0.chronon rank1.chronon -f binary -o merged.chronon
+```
+
+Metadata round-trips through `chronon replay` and `chronon replay --merge`, and
+`chronon replay` prints it in the profile header. The binary format persists it
+in full; other formats surface it where their schema allows (a flamegraph
+subtitle, Gecko `meta`, Speedscope/Chrome Trace metadata objects). The Python
+API exposes it via `Profile.host`, `.user`, `.command_line`, `.labels`,
+`.processes`, and `.profiler_version`.
 
 ### Subprocess options
 

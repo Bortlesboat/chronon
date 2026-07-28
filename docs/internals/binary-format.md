@@ -622,17 +622,18 @@ bytes.
 
 ## Capture Metadata
 
-The optional capture-metadata section makes a profile self-describing: it
-records the who/where/when of the run (host, user, pid, command line, and
-arbitrary labels) so an archived profile no longer relies on its filename to be
-understood. It sits between the frame table and the footer, pointed to by the
-header's `metadata_offset`; a zero offset means the section is absent.
+The optional capture-metadata section records the host, user, pid, command line,
+and arbitrary labels. It sits between the frame table and the footer, pointed to
+by the header's `metadata_offset`; a zero offset means the section is absent. A
+nonzero offset promises at least a version byte, so the reader rejects a file
+whose offset points at the footer (an empty section) as truncated rather than
+treating it as "no metadata".
 
-The section is self-contained — its strings are length-prefixed UTF-8 encoded
-inline (using the same `varint`/`lpstr` conventions as the string table) rather
-than referencing the sample string table — so metadata can be parsed without
-touching the sample data. The first byte is a section version (currently 1)
-that lets the layout evolve independently of the file format version.
+The section is self-contained. Its strings are length-prefixed UTF-8 encoded
+inline using the string table's `varint` and `lpstr` conventions. Metadata can
+therefore be parsed without touching the sample data. The first byte is a
+section version (currently 1) that lets the layout evolve independently of the
+file format version.
 
 ```
 u8      section_version (= 1)

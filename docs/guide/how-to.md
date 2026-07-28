@@ -491,6 +491,64 @@ only Python child processes are profiled.
 
 ---
 
+## How to label profiles and tell captures apart
+
+You are profiling the same program across several runs or ranks — for
+example one capture per worker in a distributed job — and want to tell the
+resulting profiles apart after the fact, especially once they are merged
+into one file.
+
+Every profile already records the capture host, user, pid, command line,
+and timestamp automatically. Add your own labels on top with `--label`:
+
+```bash
+chronon run --label rank=0 --label job=nightly \
+    -f binary -o rank0.chronon -- python train.py
+```
+
+To pull a label straight from the target process's environment — handy for
+scheduler-provided values like `SLURM_PROCID` — use `--label-from-env`. A
+bare name reuses the variable name as the label; `label=VAR` renames it.
+Variables that are not set on the target are skipped:
+
+```bash
+chronon run --label-from-env rank=SLURM_PROCID --label-from-env EXPERIMENT \
+    -f binary -o worker.chronon -- python train.py
+```
+
+Labels are stored **per process**, so merging captures from different ranks
+keeps each one distinguishable rather than collapsing them:
+
+```bash
+chronon replay --merge rank0.chronon rank1.chronon -f binary -o merged.chronon
+```
+
+Inspect what a profile recorded with `chronon replay`, which prints the
+metadata in its header:
+
+```bash
+chronon replay rank0.chronon -f binary -o /dev/null
+```
+
+```
+● Profile metadata
+  ...
+  Profiler: chronon 0.9.1
+  Process: 40264
+    Host: worker-07
+    User: alice
+    Command line: python train.py
+    Label rank: 0
+    Label job: nightly
+```
+
+The metadata round-trips through replay and merge, and the Python API
+exposes it via `Profile.host`, `.user`, `.command_line`, `.labels`, and
+`.processes`. See
+[CLI Reference: Capture metadata](cli-reference.md#capture-metadata).
+
+---
+
 ## How to analyze a core dump
 
 A Python process crashed and the operating system wrote a core dump. You

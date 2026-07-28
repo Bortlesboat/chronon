@@ -629,9 +629,28 @@ for sample in profile:
 | `start_timestamp_us` | `int` | Unix timestamp in microseconds when profiling started. |
 | `sample_interval_us` | `int \| None` | Configured interval between samples, in microseconds, or `None` when the profile does not specify one. Profiles recorded by `profile_process()` always specify an interval. |
 | `sample_count` | `int` | Total number of per-thread sample records. Each tick produces one record per captured thread, so this equals `ticks * threads_per_tick`. |
+| `profiler_version` | `str \| None` | Version of Chronon that captured the profile, or `None` if not recorded (e.g. an older profile). |
+| `host` | `str \| None` | Capture host of the first recorded process, when available. |
+| `user` | `str \| None` | Capture user of the first recorded process, when available. |
+| `command_line` | `str \| None` | Command line of the first recorded process, when available. |
+| `labels` | `dict[str, str]` | Labels of the first recorded process (from `--label` / `--label-from-env`), empty when none were set. |
+| `processes` | `list[dict[str, object]]` | Per-process capture context: each dict has `pid`, `host`, `user`, `command_line`, `name`, and `labels`. A merged profile lists one entry per source process. |
 
 `len(profile)` returns `sample_count`. `repr(profile)` returns a
 human-readable summary string.
+
+The capture-metadata properties describe *where and how* the profile was
+recorded. `host`/`user`/`command_line`/`labels` are conveniences for the first
+process; read `processes` to see every process in a merged profile.
+
+```python
+profile = chronon.read_profile("rank0.chronon")
+print(f"captured on {profile.host} as {profile.user}")
+print(f"command: {profile.command_line}")
+print(f"labels: {profile.labels}")            # e.g. {'rank': '0'}
+for proc in profile.processes:
+    print(proc["pid"], proc["name"], proc["labels"])
+```
 
 #### `Profile.__iter__` {#chronon.types.Profile.__iter__}
 
