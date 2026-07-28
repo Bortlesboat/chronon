@@ -795,21 +795,6 @@ pub fn read_and_validate_magic(
     }
 }
 
-/// Insert a process display name into the given map, trimming whitespace
-/// and skipping empty names.
-#[inline]
-pub fn insert_process_name<S: std::hash::BuildHasher>(
-    map: &mut std::collections::HashMap<i32, String, S>,
-    process_id: i32,
-    process_name: &str,
-) {
-    let trimmed = process_name.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    map.insert(process_id, trimmed.to_string());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1053,42 +1038,6 @@ mod tests {
         let key = ThreadKey::new(123, thread_id);
         assert_eq!(key.0 >> 64, 123);
         assert_eq!(key.tid(), thread_id);
-    }
-
-    #[test]
-    fn test_insert_process_name_normal() {
-        let mut map = std::collections::HashMap::new();
-        insert_process_name(&mut map, 1, "python3");
-        assert_eq!(map.get(&1).unwrap(), "python3");
-    }
-
-    #[test]
-    fn test_insert_process_name_trims_whitespace() {
-        let mut map = std::collections::HashMap::new();
-        insert_process_name(&mut map, 1, "  python3  \n");
-        assert_eq!(map.get(&1).unwrap(), "python3");
-    }
-
-    #[test]
-    fn test_insert_process_name_skips_empty() {
-        let mut map = std::collections::HashMap::new();
-        insert_process_name(&mut map, 1, "");
-        assert!(map.is_empty());
-    }
-
-    #[test]
-    fn test_insert_process_name_skips_whitespace_only() {
-        let mut map = std::collections::HashMap::new();
-        insert_process_name(&mut map, 1, "   \t\n  ");
-        assert!(map.is_empty());
-    }
-
-    #[test]
-    fn test_insert_process_name_overwrites() {
-        let mut map = std::collections::HashMap::new();
-        insert_process_name(&mut map, 1, "old");
-        insert_process_name(&mut map, 1, "new");
-        assert_eq!(map.get(&1).unwrap(), "new");
     }
 
     #[test]

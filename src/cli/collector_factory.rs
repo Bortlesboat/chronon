@@ -14,7 +14,6 @@ use chronon_formats::collectors::{
 
 use super::opcode_names;
 use crate::cli::commands::run::RunOptions;
-use crate::cli::output::pid_program_name;
 use crate::cli::{OutputFormat, ProfileMode, PythonVersion};
 use crate::pyroscope::{
     PyroscopeCollector, PyroscopeConfig, PyroscopeProfileKind, PyroscopeRuntime,
@@ -33,7 +32,7 @@ fn pyroscope_profile_kind(mode: ProfileMode) -> PyroscopeProfileKind {
 }
 
 pub(crate) fn pyroscope_fallback_service_name(pid: i32) -> String {
-    pid_program_name(pid).unwrap_or_else(|| format!("pid-{pid}"))
+    chronon::process_name(pid).unwrap_or_else(|| format!("pid-{pid}"))
 }
 
 fn resolve_pyroscope_environment_labels(

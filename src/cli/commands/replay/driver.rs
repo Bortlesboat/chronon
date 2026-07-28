@@ -27,7 +27,6 @@ pub(super) struct ReplayIdentity {
 pub(super) trait ReplayPolicy {
     fn map_identity(
         &mut self,
-        collector: &mut dyn Collector,
         process_id: ProfileProcessId,
         thread_id: NativeThreadId,
     ) -> Result<ReplayIdentity, ReplayError>;
@@ -42,7 +41,6 @@ pub(super) struct IdentityReplayPolicy;
 impl ReplayPolicy for IdentityReplayPolicy {
     fn map_identity(
         &mut self,
-        _collector: &mut dyn Collector,
         process_id: ProfileProcessId,
         thread_id: NativeThreadId,
     ) -> Result<ReplayIdentity, ReplayError> {
@@ -90,8 +88,7 @@ impl<'a, 'p> ReplayDriver<'a, 'p> {
             let record = result?;
             match record {
                 ReplayRecordRef::Sample(sample) => {
-                    let identity =
-                        policy.map_identity(self.collector, sample.process_id, sample.thread_id)?;
+                    let identity = policy.map_identity(sample.process_id, sample.thread_id)?;
                     if let Some(info) =
                         self.prepare_sample(policy, identity, sample.timestamp_us, sample.status)?
                     {
@@ -106,8 +103,7 @@ impl<'a, 'p> ReplayDriver<'a, 'p> {
                     self.progress.inc(1);
                 }
                 ReplayRecordRef::Repeat(run) => {
-                    let identity =
-                        policy.map_identity(self.collector, run.process_id, run.thread_id)?;
+                    let identity = policy.map_identity(run.process_id, run.thread_id)?;
                     self.prepared.clear();
                     for entry in run.entries {
                         if let Some(info) =

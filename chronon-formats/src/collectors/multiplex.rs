@@ -73,12 +73,6 @@ impl Collector for MultiplexCollector {
         first_error.map_or(Ok(()), Err)
     }
 
-    fn set_process_name(&mut self, process_id: i32, process_name: &str) {
-        for collector in &mut self.collectors {
-            collector.set_process_name(process_id, process_name);
-        }
-    }
-
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
         for collector in &mut self.collectors {
             collector.set_opcode_labels(opcode_labels.clone());

@@ -222,7 +222,7 @@ mod gecko_collector {
         let frame_list = make_frame_list(&frames);
 
         // WHEN: worker thread is observed before the true Linux main thread
-        collector.set_process_name(111, "python3.14");
+        collector.set_capture_metadata(&capture_metadata_with_names(&[(111, "python3.14")]));
         collector
             .collect(111, 222, 1_000_000, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap();

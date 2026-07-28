@@ -52,7 +52,7 @@ use chronon_unwind::native::NativeFrame;
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
 
-use super::capture::CaptureMetadata;
+use super::capture::{CaptureMetadata, ProcessNames};
 use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
 use super::utils::{
     read_i32, read_u64, read_u64_opt, remove_file_quiet, sidecar_path, stream_file,
@@ -284,7 +284,6 @@ pub struct GeckoCollector {
 
     threads: FxHashMap<ThreadKey, GeckoThread>,
     spool_dir: SpoolDir,
-    process_names: FxHashMap<i32, String>,
     /// Maps process_id -> thread_key of the main thread for that process.
     main_thread_keys: FxHashMap<i32, ThreadKey>,
     frame_data_buf: Vec<FrameData>,
@@ -303,6 +302,7 @@ pub struct GeckoCollector {
     filters: FrameFilters,
     opcode_labels: Option<Rc<OpcodeLabels>>,
     capture_metadata: CaptureMetadata,
+    process_names: ProcessNames,
 }
 
 impl GeckoCollector {
@@ -335,7 +335,6 @@ impl GeckoCollector {
             spool_dir,
             strings: InternalStringTable::new(),
             threads: FxHashMap::default(),
-            process_names: FxHashMap::default(),
             main_thread_keys: FxHashMap::default(),
             frame_data_buf: Vec::with_capacity(32),
             marker_buf: Vec::with_capacity(8),
@@ -351,6 +350,7 @@ impl GeckoCollector {
             filters: FrameFilters::default(),
             opcode_labels: None,
             capture_metadata: CaptureMetadata::default(),
+            process_names: ProcessNames::default(),
         })
     }
 
@@ -920,10 +920,7 @@ impl GeckoCollector {
         spool: Option<&ThreadSpool<SampleRecord>>,
         has_non_default_weight: bool,
     ) -> std::io::Result<()> {
-        let process_name = self
-            .process_names
-            .get(&thread.pid)
-            .map_or("Process", String::as_str);
+        let process_name = self.process_names.get(thread.pid).unwrap_or("Process");
         write!(writer, r#"{{"name":""#)?;
         if thread.is_main {
             Self::write_process_display_name(writer, process_name, thread.pid)?;
@@ -1291,11 +1288,8 @@ impl Collector for GeckoCollector {
         Ok(())
     }
 
-    fn set_process_name(&mut self, process_id: i32, process_name: &str) {
-        super::utils::insert_process_name(&mut self.process_names, process_id, process_name);
-    }
-
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        self.process_names = metadata.process_names();
         self.capture_metadata = metadata.clone();
     }
 

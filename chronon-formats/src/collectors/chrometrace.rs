@@ -13,7 +13,7 @@ use chronon_unwind::types::{FrameList, FrameRef};
 
 use std::path::Path;
 
-use super::capture::CaptureMetadata;
+use super::capture::{CaptureMetadata, ProcessNames};
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
 use super::utils::{
     write_capture_metadata_json, write_escaped_json, Separator, TemporaryFileGuard, ThreadKey,
@@ -160,14 +160,14 @@ impl TraceWriter {
     fn ensure_process_metadata(
         &mut self,
         process_id: i32,
-        process_names: &FxHashMap<i32, String>,
+        process_names: &ProcessNames,
     ) -> io::Result<()> {
         if !self.seen_processes.insert(process_id) {
             return Ok(());
         }
 
         self.begin_event()?;
-        if let Some(name) = process_names.get(&process_id) {
+        if let Some(name) = process_names.get(process_id) {
             write!(
                 self.writer,
                 r#"{{"name":"process_name","ph":"M","pid":{},"args":{{"name":""#,
@@ -385,9 +385,9 @@ pub struct ChrometraceCollector {
     thread_ids_scratch: Vec<ThreadKey>,
     filters: FrameFilters,
     opcode_labels: Option<Rc<OpcodeLabels>>,
-    process_names: FxHashMap<i32, String>,
     guard: TemporaryFileGuard,
     capture_metadata: CaptureMetadata,
+    process_names: ProcessNames,
 }
 
 impl ChrometraceCollector {
@@ -417,9 +417,9 @@ impl ChrometraceCollector {
             thread_ids_scratch: Vec::with_capacity(THREAD_IDS_SCRATCH_CAPACITY),
             filters: FrameFilters::default(),
             opcode_labels: None,
-            process_names: FxHashMap::default(),
             guard,
             capture_metadata: CaptureMetadata::default(),
+            process_names: ProcessNames::default(),
         })
     }
 
@@ -606,11 +606,8 @@ impl Collector for ChrometraceCollector {
         guard.persist()
     }
 
-    fn set_process_name(&mut self, process_id: i32, process_name: &str) {
-        super::utils::insert_process_name(&mut self.process_names, process_id, process_name);
-    }
-
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        self.process_names = metadata.process_names();
         self.capture_metadata = metadata.clone();
     }
 

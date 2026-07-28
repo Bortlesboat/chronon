@@ -7,7 +7,7 @@ use colored::Colorize;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use chronon_formats::collectors::binary_format::{ProfileProcessId, ReplayCursor};
-use chronon_formats::collectors::{CaptureMetadata, Collector, OpcodeLabels};
+use chronon_formats::collectors::{CaptureMetadata, Collector, OpcodeLabels, ProcessCaptureInfo};
 
 use crate::cli::collector_factory;
 use crate::cli::merge_bundle::MergeBundle;
@@ -85,18 +85,6 @@ impl MergeIdentityNamespaces {
         }
     }
 
-    /// Resolve a captured pid to the pid it was emitted under in the output.
-    ///
-    /// When namespaces are disabled (single input) the raw pid passes through.
-    /// When enabled, the pid must already have been mapped during replay —
-    /// returns `None` for a process that emitted no samples, so its metadata is
-    /// dropped rather than attached to a phantom pid.
-    fn output_pid_for(&self, group: IdentityGroup, raw_pid: i32) -> Option<i32> {
-        if !self.enabled {
-            return Some(raw_pid);
-        }
-        self.mapped_pids.get(&(group, raw_pid)).map(|pid| **pid)
-    }
 }
 
 pub(super) fn run_merged_cli(
@@ -265,7 +253,16 @@ fn merge_replay_core(
             .cause(err.to_string())
             .fix("Check the requested format and output path, then retry.")
     })?;
+    // Assign every source's output pid up front so the merged metadata — the
+    // sole source of process display names — can be seeded before replay. The
+    // streaming formats (chrometrace especially) emit a process's name lazily on
+    // its first sample, so the names must already be in place when replay starts.
     let mut identity_namespaces = MergeIdentityNamespaces::new(sources);
+    let merged_metadata = merge_capture_metadata(sources, &mut identity_namespaces);
+    if !merged_metadata.is_empty() {
+        collector.set_capture_metadata(&merged_metadata);
+    }
+
     replay_merged_sources(
         sources,
         collector.as_mut(),
@@ -281,23 +278,31 @@ fn merge_replay_core(
         .fix("The input profiles may be truncated, corrupted, or incompatible with the selected output format.")
     })?;
 
-    let merged_metadata = merge_capture_metadata(sources, &identity_namespaces);
-    if !merged_metadata.is_empty() {
-        collector.set_capture_metadata(&merged_metadata);
-    }
     Ok(collector)
 }
 
-/// Assemble one [`CaptureMetadata`] from every source, remapping each process's
-/// id through the identity namespaces used during replay.
+/// Assemble one [`CaptureMetadata`] from every source, assigning each process's
+/// output pid through the identity namespaces.
+///
+/// This runs before replay and populates `identity_namespaces` so replay reuses
+/// the same pid assignments — the merged metadata is the only source of process
+/// display names, and streaming formats need those names seeded before the first
+/// sample. Each source carries a single process whose metadata pid matches the
+/// pid in its samples, so pre-mapping here lines up exactly with replay.
 ///
 /// Labels live on the processes, so a merge is just a concatenation: each
 /// process keeps its own labels and nothing has to be reconciled at the top
-/// level. Processes that emitted no samples (absent from the namespace map) are
-/// dropped rather than attached to a phantom pid.
+/// level. Pre-metadata (version-3) profiles have no embedded metadata; a minimal
+/// process is synthesized from the source's display name so its name still
+/// survives the merge instead of degrading to `Process <pid>`.
+///
+/// The profiler version is kept only when every input reports the same version.
+/// A merge across different versions, or with an input that has no metadata,
+/// has no single version to report, so it is dropped rather than picked
+/// arbitrarily. Subprocess merges share the executable, so they always agree.
 fn merge_capture_metadata(
     sources: &[MergeSource],
-    identity_namespaces: &MergeIdentityNamespaces,
+    identity_namespaces: &mut MergeIdentityNamespaces,
 ) -> CaptureMetadata {
     let mut processes = Vec::new();
     let profiler_version = agreed_profiler_version(sources.iter().map(|source| {
@@ -308,19 +313,31 @@ fn merge_capture_metadata(
     }));
 
     for source in sources {
-        let Some(metadata) = &source.capture_metadata else {
-            continue;
-        };
-        for process in &metadata.processes {
-            let raw_pid = i32::try_from(process.pid).unwrap_or(-1);
-            let Some(output_pid) =
-                identity_namespaces.output_pid_for(source.identity_group, raw_pid)
-            else {
-                continue;
-            };
-            let mut remapped = process.clone();
-            remapped.pid = u32::try_from(output_pid).unwrap_or(process.pid);
-            processes.push(remapped);
+        match &source.capture_metadata {
+            Some(metadata) => {
+                for process in &metadata.processes {
+                    // A pid too large for i32 can't be mapped; skip it rather
+                    // than aliasing it onto the pid -1 sentinel.
+                    let Ok(raw_pid) = i32::try_from(process.pid) else {
+                        continue;
+                    };
+                    let mut remapped = process.clone();
+                    remapped.pid = mapped_output_pid(identity_namespaces, source, raw_pid);
+                    processes.push(remapped);
+                }
+            }
+            // Version-3 profile: no embedded metadata. Preserve the display name
+            // by synthesizing a minimal process for it.
+            None => {
+                let Some(name) = source.process_name.clone() else {
+                    continue;
+                };
+                processes.push(ProcessCaptureInfo {
+                    pid: mapped_output_pid(identity_namespaces, source, source.pid_fallback),
+                    name: Some(name),
+                    ..ProcessCaptureInfo::default()
+                });
+            }
         }
     }
 
@@ -337,6 +354,20 @@ fn agreed_profiler_version<'a>(
     versions
         .all(|version| version == Some(first))
         .then(|| first.to_string())
+}
+
+/// Map a source-local pid to its merged-output pid, panicking only if the result
+/// somehow doesn't fit in `u32` (output pids are either the raw pid or a
+/// descending synthetic pid, both well within range).
+fn mapped_output_pid(
+    identity_namespaces: &mut MergeIdentityNamespaces,
+    source: &MergeSource,
+    raw_pid: i32,
+) -> u32 {
+    let output_pid = identity_namespaces
+        .maybe_map_pid(source.identity_group, raw_pid)
+        .expect("merged metadata pid mapping cannot exhaust synthetic pids before replay");
+    u32::try_from(*output_pid).expect("output pid fits in u32")
 }
 
 pub(super) fn replay_merged_sources(
@@ -357,7 +388,6 @@ pub(super) fn replay_merged_sources(
          concat replay relies on each (pid, thread) being fed by a single spool",
     );
 
-    let mut registered_named_pids = FxHashSet::<OutputPid>::default();
     let pb = new_replay_progress_bar(total_samples);
     let mut downsample_counters = FxHashMap::<OutputPid, usize>::default();
     let mut driver = ReplayDriver::new(collector, Some(&pb), REPLAY_PREPARED_BATCH_LIMIT);
@@ -377,11 +407,9 @@ pub(super) fn replay_merged_sources(
             .set_opcode_labels(source.opcode_labels.clone());
         let mut policy = MergedReplayPolicy {
             identity_group: source.identity_group,
-            process_name: source.process_name.as_deref(),
             downsample_stride: options.downsample_stride,
             downsample_counters: &mut downsample_counters,
             identity_namespaces: &mut *identity_namespaces,
-            registered_named_pids: &mut registered_named_pids,
         };
         driver.run(&mut source.cursor, &source.frame_table, &mut policy)?;
     }
@@ -408,17 +436,14 @@ fn merged_replay_sample_interval(
 
 struct MergedReplayPolicy<'a> {
     identity_group: IdentityGroup,
-    process_name: Option<&'a str>,
     downsample_stride: Option<std::num::NonZeroUsize>,
     downsample_counters: &'a mut FxHashMap<OutputPid, usize>,
     identity_namespaces: &'a mut MergeIdentityNamespaces,
-    registered_named_pids: &'a mut FxHashSet<OutputPid>,
 }
 
 impl ReplayPolicy for MergedReplayPolicy<'_> {
     fn map_identity(
         &mut self,
-        collector: &mut dyn Collector,
         process_id: ProfileProcessId,
         thread_id: chronon::NativeThreadId,
     ) -> Result<ReplayIdentity, ReplayError> {
@@ -426,11 +451,6 @@ impl ReplayPolicy for MergedReplayPolicy<'_> {
         let output_pid = self
             .identity_namespaces
             .maybe_map_pid(self.identity_group, raw_pid)?;
-        if let Some(name) = self.process_name {
-            if self.registered_named_pids.insert(output_pid) {
-                collector.set_process_name(*output_pid, name);
-            }
-        }
         Ok(ReplayIdentity {
             process_id: *output_pid,
             thread_id: merged_effective_thread_id(raw_pid, thread_id.as_u64(), output_pid),
@@ -1174,12 +1194,12 @@ mod tests {
         source_b.capture_metadata = Some(metadata_with(202, &[("rank", "1")]));
         let sources = vec![source_a, source_b];
 
-        // Two identity groups → namespaces enabled; register both pids.
+        // Two identity groups → namespaces enabled; merge_capture_metadata
+        // assigns both output pids as it walks the sources.
         let mut namespaces = MergeIdentityNamespaces::new(&sources);
-        let out_a = namespaces.maybe_map_pid(IdentityGroup(0), 101).unwrap();
-        let out_b = namespaces.maybe_map_pid(IdentityGroup(1), 202).unwrap();
-
-        let merged = merge_capture_metadata(&sources, &namespaces);
+        let merged = merge_capture_metadata(&sources, &mut namespaces);
+        let out_a = *namespaces.maybe_map_pid(IdentityGroup(0), 101).unwrap();
+        let out_b = *namespaces.maybe_map_pid(IdentityGroup(1), 202).unwrap();
 
         // Distinct output pids, each keeping its own rank label.
         assert_ne!(*out_a, *out_b);
@@ -1193,6 +1213,22 @@ mod tests {
         };
         assert_eq!(rank_for(*out_a).as_deref(), Some("0"));
         assert_eq!(rank_for(*out_b).as_deref(), Some("1"));
+    }
+
+    fn agreed_version(versions: &[Option<&str>]) -> Option<String> {
+        super::agreed_profiler_version(versions.iter().copied())
+    }
+
+    #[test]
+    fn merged_profiler_version_kept_only_when_all_inputs_agree() {
+        assert_eq!(
+            agreed_version(&[Some("9.9.9"), Some("9.9.9")]).as_deref(),
+            Some("9.9.9")
+        );
+        assert_eq!(agreed_version(&[Some("9.9.9"), Some("8.8.8")]), None);
+        assert_eq!(agreed_version(&[Some("9.9.9"), None]), None);
+        assert_eq!(agreed_version(&[None, None]), None);
+        assert_eq!(agreed_version(&[]), None);
     }
 
     #[test]

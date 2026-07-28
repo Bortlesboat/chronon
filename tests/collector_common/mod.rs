@@ -7,7 +7,7 @@ use tempfile::{NamedTempFile, TempDir};
 
 use chronon::python::stack::ThreadStatus;
 use chronon::types::{FrameInfo, FrameList, LocationInfo};
-use chronon_formats::collectors::Collector;
+use chronon_formats::collectors::{CaptureMetadata, Collector, ProcessCaptureInfo};
 
 pub fn read_json_file(path: &str) -> serde_json::Value {
     let content = std::fs::read_to_string(path)
@@ -288,4 +288,18 @@ pub fn collect_n_samples<C: Collector>(
     status: ThreadStatus,
 ) {
     collect_n_samples_with_pid(collector, n, 1, thread_id, frame_list, status);
+}
+
+pub fn capture_metadata_with_names(names: &[(i32, &str)]) -> CaptureMetadata {
+    CaptureMetadata {
+        profiler_version: None,
+        processes: names
+            .iter()
+            .map(|(pid, name)| ProcessCaptureInfo {
+                pid: u32::try_from(*pid).expect("test pid is non-negative"),
+                name: Some((*name).to_string()),
+                ..ProcessCaptureInfo::default()
+            })
+            .collect(),
+    }
 }

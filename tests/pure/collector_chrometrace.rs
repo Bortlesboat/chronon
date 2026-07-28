@@ -892,7 +892,7 @@ mod chrometrace_collector {
         let process_name = "python\"worker\\test";
 
         // WHEN
-        collector.set_process_name(100, process_name);
+        collector.set_capture_metadata(&capture_metadata_with_names(&[(100, process_name)]));
         collector
             .collect(
                 100,

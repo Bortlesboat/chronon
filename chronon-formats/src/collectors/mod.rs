@@ -203,12 +203,6 @@ pub trait Collector {
     /// Returns an I/O error if writing the output fails.
     fn finish(self: Box<Self>, output: &str) -> std::io::Result<()>;
 
-    /// Record a human-friendly display name for a process id.
-    ///
-    /// Collectors that distinguish processes from threads can use this to
-    /// label merged subprocess output more clearly during replay/finalization.
-    fn set_process_name(&mut self, _process_id: i32, _process_name: &str) {}
-
     /// Attach self-describing capture metadata (host, user, command line,
     /// per-process labels) to the profile.
     ///

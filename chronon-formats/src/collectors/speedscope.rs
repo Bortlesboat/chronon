@@ -8,12 +8,12 @@ use rustc_hash::FxHashMap;
 
 use chronon_unwind::types::{FrameList, FrameRef};
 
-use super::capture::CaptureMetadata;
+use super::capture::{CaptureMetadata, ProcessNames};
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
 use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
 use super::utils::{
-    insert_process_name, read_u32, read_u64_opt, remove_file_quiet, write_atomic,
-    write_capture_metadata_json, write_escaped_json, Separator, ThreadKey,
+    read_u32, read_u64_opt, remove_file_quiet, write_atomic, write_capture_metadata_json,
+    write_escaped_json, Separator, ThreadKey,
 };
 use super::FrameFilters;
 use super::{Collector, OpcodeLabels};
@@ -137,8 +137,8 @@ pub struct SpeedscopeCollector {
     filters: FrameFilters,
     opcode_labels: Option<Rc<OpcodeLabels>>,
     full_filenames: bool,
-    process_names: FxHashMap<i32, String>,
     capture_metadata: CaptureMetadata,
+    process_names: ProcessNames,
 }
 
 impl SpeedscopeCollector {
@@ -174,8 +174,8 @@ impl SpeedscopeCollector {
             filters: FrameFilters::default(),
             opcode_labels: None,
             full_filenames: false,
-            process_names: FxHashMap::default(),
             capture_metadata: CaptureMetadata::default(),
+            process_names: ProcessNames::default(),
         })
     }
 
@@ -191,7 +191,7 @@ impl SpeedscopeCollector {
     fn get_or_create_profile<'a>(
         profiles: &'a mut FxHashMap<ThreadKey, ProfileData>,
         spool_dir: &SpoolDir,
-        process_names: &FxHashMap<i32, String>,
+        process_names: &ProcessNames,
         process_id: i32,
         thread_id: u64,
     ) -> io::Result<&'a mut ProfileData> {
@@ -200,7 +200,7 @@ impl SpeedscopeCollector {
             std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let mut profile = ProfileData::create(spool_dir, process_id, thread_id)?;
-                if let Some(name) = process_names.get(&process_id) {
+                if let Some(name) = process_names.get(process_id) {
                     profile.name = format!("{name} ({process_id}) / Thread-{thread_id}");
                 }
                 Ok(entry.insert(profile))
@@ -455,11 +455,8 @@ impl Collector for SpeedscopeCollector {
         self.opcode_labels = opcode_labels.map(Rc::new);
     }
 
-    fn set_process_name(&mut self, process_id: i32, process_name: &str) {
-        insert_process_name(&mut self.process_names, process_id, process_name);
-    }
-
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        self.process_names = metadata.process_names();
         self.capture_metadata = metadata.clone();
     }
 

@@ -672,7 +672,7 @@ pub fn pid_program_name(pid: i32) -> Option<String> {
 
 /// Build a summary line for a non-Python process, including the program name when known.
 pub fn non_python_summary(pid: i32) -> String {
-    match pid_program_name(pid) {
+    match chronon::process_name(pid) {
         Some(program) => format!("Process {pid} is running `{program}`, not Python."),
         None => format!("Process {pid} is not running Python."),
     }
@@ -752,7 +752,7 @@ pub fn target_pid_diagnostic(
             return message.into();
         }
 
-        if let Some(program) = pid_program_name(pid) {
+        if let Some(program) = chronon::process_name(pid) {
             return CliDiagnostic::error(format!("Process {pid} is running `{program}`, not Python."))
                 .cause("Chronon's default mode can only collect Python frames once a Python interpreter is running.")
                 .fix("Retry with `--native` to capture native stacks, or use `--native-only` to skip Python stack collection entirely.");
