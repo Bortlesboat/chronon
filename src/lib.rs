@@ -355,3 +355,4 @@ pub use chronon_unwind::stats;
 pub use chronon_unwind::types;
 
 pub use chronon_process::debug_log;
+pub use chronon_process::{command_line, process_owner};

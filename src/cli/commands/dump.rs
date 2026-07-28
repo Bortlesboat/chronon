@@ -493,22 +493,8 @@ fn print_dump_header(out: &mut impl Write, header: &DumpHeader) -> io::Result<()
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn live_cmdline_for_pid(pid: i32) -> Option<String> {
-    chronon_process::process::linux::command_line(pid)
-        .ok()
-        .flatten()
-}
-
-// Unlike the Linux reader, the macOS one already returns Option.
-#[cfg(target_os = "macos")]
-fn live_cmdline_for_pid(pid: i32) -> Option<String> {
-    chronon_process::process::macos::command_line(pid)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn live_cmdline_for_pid(_pid: i32) -> Option<String> {
-    None
+    chronon_process::command_line(pid)
 }
 
 #[cfg(target_os = "linux")]

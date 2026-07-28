@@ -306,6 +306,16 @@ pub fn command_line(pid: i32) -> Result<Option<String>> {
     Ok(format_nul_separated_cmdline(&bytes))
 }
 
+/// Resolve the owning uid of a live process from `/proc/<pid>`, or `None` if it
+/// is gone or `/proc` is unreadable.
+#[must_use]
+pub fn process_owner_uid(pid: i32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .map(|meta| meta.uid())
+}
+
 /// Read one environment variable from a live target process.
 ///
 /// # Errors

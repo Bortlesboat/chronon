@@ -460,9 +460,59 @@ pub fn environment_variable(_pid: i32, _name: &str) -> Result<Option<String>> {
     ))
 }
 
+/// Read the command line of a live process, or `None` if it is gone, has an
+/// empty command line, or the platform is unsupported.
+#[must_use]
+pub fn command_line(pid: i32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::command_line(pid).ok().flatten()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::command_line(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Resolve the user a live process runs as, as a name (falling back to the
+/// numeric uid), or `None` if the owner can't be determined.
+///
+/// This is the owner of the *target*, not the profiler's own user, so a
+/// cross-user attach records who was profiled rather than who ran the profiler.
+/// Only implemented on Linux; returns `None` elsewhere.
+#[must_use]
+pub fn process_owner(pid: i32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let uid = linux::process_owner_uid(pid)?;
+        let name = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+            .ok()
+            .flatten()
+            .map(|user| user.name)
+            .filter(|name| !name.is_empty());
+        Some(name.unwrap_or_else(|| uid.to_string()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_owner_is_none_for_absent_pid() {
+        assert_eq!(process_owner(i32::MAX), None);
+    }
 
     #[test]
     fn test_mock_process_basic() {

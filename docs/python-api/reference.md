@@ -631,7 +631,7 @@ for sample in profile:
 | `sample_count` | `int` | Total number of per-thread sample records. Each tick produces one record per captured thread, so this equals `ticks * threads_per_tick`. |
 | `profiler_version` | `str \| None` | Version of Chronon that captured the profile, or `None` if not recorded (e.g. an older profile). |
 | `host` | `str \| None` | Capture host of the first recorded process, when available. |
-| `user` | `str \| None` | Capture user of the first recorded process, when available. |
+| `user` | `str \| None` | Owner of the first recorded (target) process, when available. |
 | `command_line` | `str \| None` | Command line of the first recorded process, when available. |
 | `labels` | `dict[str, str]` | Labels of the first recorded process (from `--label` / `--label-from-env`), empty when none were set. |
 | `processes` | `list[dict[str, object]]` | Per-process capture context: each dict has `pid`, `host`, `user`, `command_line`, `name`, and `labels`. A merged profile lists one entry per source process. |

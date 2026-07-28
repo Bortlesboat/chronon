@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use colored::Colorize;
 
-use chronon_formats::collectors::capture_env::{current_host, current_user};
+use chronon_formats::collectors::capture_env::current_host;
 use chronon_formats::collectors::Collector;
 use chronon_formats::collectors::{CaptureMetadata, ProcessCaptureInfo};
 
@@ -456,25 +456,6 @@ fn collector_finish_error_diagnostic(
     }
 }
 
-/// Read the target's command line, best-effort (never fatal).
-fn live_cmdline_for_pid(pid: i32) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        chronon_process::process::linux::command_line(pid)
-            .ok()
-            .flatten()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        chronon_process::process::macos::command_line(pid)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
 /// Assemble the self-describing capture metadata for this run.
 ///
 /// Records the invocation-level labels plus one process entry (host, user,
@@ -491,10 +472,10 @@ fn build_capture_metadata(session: &ProfilingSession<'_>) -> CaptureMetadata {
     ));
 
     let process = ProcessCaptureInfo {
-        pid: u32::try_from(session.pid).unwrap_or(0),
+        pid: u32::try_from(session.pid).expect("session pid is non-negative"),
         host: Some(current_host()),
-        user: Some(current_user()),
-        command_line: live_cmdline_for_pid(session.pid),
+        user: chronon_process::process_owner(session.pid),
+        command_line: chronon_process::command_line(session.pid),
         name: pid_program_name(session.pid),
         labels,
     };
