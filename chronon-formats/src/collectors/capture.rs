@@ -43,3 +43,13 @@ impl CaptureMetadata {
         self.profiler_version.is_none() && self.processes.is_empty()
     }
 }
+
+/// Collapse duplicate label keys, keeping the last value for each key.
+#[must_use]
+pub fn normalize_labels(labels: Vec<(String, String)>) -> Vec<(String, String)> {
+    labels
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_iter()
+        .collect()
+}

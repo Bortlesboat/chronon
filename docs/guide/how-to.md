@@ -516,6 +516,9 @@ chronon run --label-from-env rank=SLURM_PROCID --label-from-env EXPERIMENT \
     -f binary -o worker.chronon -- python train.py
 ```
 
+Repeating a key keeps the last value (`--label rank=0 --label rank=1` records
+`rank=1`), so every output format agrees on what a label means.
+
 Labels are stored **per process**, so merging captures from different ranks
 keeps each one distinguishable rather than collapsing them:
 

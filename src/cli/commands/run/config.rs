@@ -10,7 +10,9 @@ use crate::cli::duration::{
     parse_scaled_decimal, split_suffix, ScaledDecimalError, NANOS_PER_SECOND,
 };
 use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
-use crate::cli::{CaptureOptions, OutputFormat, StartupMethod, StatsFormat};
+use crate::cli::{
+    CaptureOptions, LabelFromEnv, OutputFormat, ProfileLabel, StartupMethod, StatsFormat,
+};
 use crate::pyroscope::PyroscopeOptions;
 
 /// Options for run command.
@@ -26,10 +28,10 @@ pub struct RunOptions {
     /// Show full file paths instead of basenames in output.
     pub full_filenames: bool,
     /// Invocation-level `KEY=VALUE` labels to stash in the profile.
-    pub labels: Vec<(String, String)>,
+    pub labels: Vec<ProfileLabel>,
     /// `(label name, target env var)` pairs resolved from the target's
     /// environment at capture time and added as labels.
-    pub labels_from_env: Vec<(String, String)>,
+    pub labels_from_env: Vec<LabelFromEnv>,
     pub pyroscope: PyroscopeOptions,
 }
 

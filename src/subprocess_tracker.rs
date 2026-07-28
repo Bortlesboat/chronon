@@ -20,7 +20,9 @@ use crate::cli::output::{
     INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV, PYROSCOPE_BASIC_AUTH_ENV,
     PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
 };
-use crate::cli::{merge_bundle, CaptureOptions, OutputFormat, ProfileMode};
+use crate::cli::{
+    merge_bundle, CaptureOptions, LabelFromEnv, OutputFormat, ProfileLabel, ProfileMode,
+};
 use crate::pyroscope::{PyroscopeAuth, PyroscopeOptions};
 
 use chronon::children::{self, ChildProcessMonitor};
@@ -184,6 +186,10 @@ pub struct SubprocessConfig {
     pub quiet: bool,
     /// Show full file paths instead of basenames in output.
     pub full_filenames: bool,
+    /// Invocation-level `KEY=VALUE` labels.
+    pub labels: Vec<ProfileLabel>,
+    /// `(label name, target env var)` pairs.
+    pub labels_from_env: Vec<LabelFromEnv>,
     pub pyroscope: PyroscopeOptions,
     /// Polling interval for subprocess discovery.
     pub poll_interval: Duration,
@@ -528,6 +534,12 @@ fn build_profiler_command(
     }
     if config.full_filenames {
         cmd.arg("--full-filenames");
+    }
+    for label in &config.labels {
+        cmd.arg("--label").arg(label.to_string());
+    }
+    for selector in &config.labels_from_env {
+        cmd.arg("--label-from-env").arg(selector.to_string());
     }
     if child_formats.contains(&OutputFormat::Pyroscope) {
         append_pyroscope_run_flags(&config.pyroscope, &mut cmd);
@@ -1308,11 +1320,39 @@ mod tests {
 
         assert!(args
             .windows(2)
-            .any(|pair| { pair[0] == "--pyroscope-label-from-env" && pair[1] == "REGION" }));
-        assert!(args.windows(2).any(|pair| {
-            pair[0] == "--pyroscope-label-from-env"
-                && pair[1] == "deployment.environment=DEPLOYMENT"
-        }));
+            .filter(|pair| pair[0] == "--pyroscope-label-from-env")
+            .map(|pair| pair[1].as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(selectors, ["REGION", "deployment.environment=DEPLOYMENT"]);
+    }
+
+    #[test]
+    fn profiler_command_forwards_labels_to_children() {
+        let mut config = subprocess_config(OutputFormat::Binary);
+        config.labels = vec!["rank=0".parse().unwrap(), "run=nightly".parse().unwrap()];
+        config.labels_from_env = vec![
+            "SLURM_PROCID".parse().unwrap(),
+            "rank=SLURM_PROCID".parse().unwrap(),
+        ];
+
+        let cmd = build_profiler_command(Path::new("/tmp/chronon"), 4242, "ignored.bin", &config);
+        let args = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>();
+
+        let labels = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--label")
+            .map(|pair| pair[1].as_ref())
+            .collect::<Vec<_>>();
+        let env_labels = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--label-from-env")
+            .map(|pair| pair[1].as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["rank=0", "run=nightly"]);
+        assert_eq!(env_labels, ["SLURM_PROCID", "rank=SLURM_PROCID"]);
     }
 
     #[test]

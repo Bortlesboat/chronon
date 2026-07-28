@@ -650,9 +650,10 @@ optstr := u8 present (0|1) ; if 1 { lpstr }
 
 The `optstr` presence byte distinguishes an absent value (`None`) from an empty
 string. Labels are stored **per process** — invocation-level `--label`s are
-stamped onto every process the run captured — so merging captures from
-different ranks just concatenates the process lists and each rank keeps its own
-labels, with no top-level reconciliation. A label describing the whole run is
+stamped onto every process the run captured, with duplicate keys collapsed
+last-wins before they are written so every format reads one value per key — so
+merging captures from different ranks just concatenates the process lists and
+each rank keeps its own labels, with no top-level reconciliation. A label describing the whole run is
 simply one present on every process. `chronon replay` and `chronon replay
 --merge` round-trip this section; other output formats surface the fields where
 their schema allows and otherwise drop them.

@@ -10,6 +10,7 @@ mod config;
 pub(crate) mod duration;
 mod enums;
 pub mod formatter;
+mod labels;
 pub(crate) mod merge_bundle;
 pub mod native_unwinder;
 mod opcode_names;
@@ -26,6 +27,7 @@ pub use enums::{
     CoreLibMethod, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod, StatsFormat,
     ThreadMode,
 };
+pub(crate) use labels::{LabelFromEnv, ProfileLabel};
 
 use std::num::NonZeroUsize;
 

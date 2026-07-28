@@ -14,7 +14,7 @@ use colored::Colorize;
 
 use chronon_formats::collectors::capture_env::current_host;
 use chronon_formats::collectors::Collector;
-use chronon_formats::collectors::{CaptureMetadata, ProcessCaptureInfo};
+use chronon_formats::collectors::{normalize_labels, CaptureMetadata, ProcessCaptureInfo};
 
 use crate::cli::collector_factory;
 use crate::cli::commands::replay::{run_merge_from_bundle, MergeReplayOptions};
@@ -33,6 +33,7 @@ use crate::cli::stats_output::{
     FailedSampleSummary, ImpactMetrics, SamplingCounts, SamplingStatsSummary, UnwinderStatsSummary,
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
+use crate::cli::LabelFromEnv;
 use crate::cli::{OutputFormat, StatsFormat};
 use crate::control::{self, ControlCommand};
 
@@ -242,7 +243,8 @@ pub(super) fn run_profiling_loop(
         )
     });
 
-    collector.set_capture_metadata(&build_capture_metadata(session));
+    let capture_metadata = build_capture_metadata(session)?;
+    collector.set_capture_metadata(&capture_metadata);
 
     write_process_bundle_metadata_if_needed(session, &collector_output)?;
 
@@ -461,43 +463,55 @@ fn collector_finish_error_diagnostic(
 /// Records the invocation-level labels plus one process entry (host, user,
 /// command line, display name) for the target. Subprocess children each build
 /// their own single-process metadata; the merge step folds them together.
-fn build_capture_metadata(session: &ProfilingSession<'_>) -> CaptureMetadata {
-    // Invocation-level `--label`s are stamped onto the process so they survive a
-    // merge without any top-level reconciliation. `--label-from-env` labels are
-    // resolved from the target's own environment and appended.
-    let mut labels = session.config.opts.labels.clone();
-    labels.extend(resolve_env_labels(
-        session.pid,
-        &session.config.opts.labels_from_env,
-    ));
-
-    let process = ProcessCaptureInfo {
-        pid: u32::try_from(session.pid).expect("session pid is non-negative"),
-        host: Some(current_host()),
-        user: chronon_process::process_owner(session.pid),
-        command_line: chronon_process::command_line(session.pid),
-        name: pid_program_name(session.pid),
-        labels,
-    };
-    CaptureMetadata {
-        profiler_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        processes: vec![process],
-    }
+fn build_capture_metadata(
+    session: &ProfilingSession<'_>,
+) -> Result<CaptureMetadata, CliDiagnostic> {
+    let environment_labels = resolve_env_labels(session.pid, &session.config.opts.labels_from_env)?;
+    let labels = session
+        .config
+        .opts
+        .labels
+        .iter()
+        .chain(&environment_labels)
+        .cloned()
+        .map(crate::cli::ProfileLabel::into_parts)
+        .collect();
+    Ok(chronon::capture_metadata_for_process(session.pid, labels).unwrap_or_default())
 }
 
-/// Read each `(label, env_var)` pair from the target process's environment,
-/// best-effort. Variables that are unset — or that can't be read — are skipped
-/// so capture metadata never fails a run.
-fn resolve_env_labels(pid: i32, selectors: &[(String, String)]) -> Vec<(String, String)> {
-    selectors
+fn resolve_env_labels(
+    pid: i32,
+    selectors: &[LabelFromEnv],
+) -> Result<Vec<crate::cli::ProfileLabel>, CliDiagnostic> {
+    let variables = selectors
         .iter()
-        .filter_map(|(label, variable)| {
-            let value = chronon_process::environment_variable(pid, variable)
-                .ok()
-                .flatten()?;
-            Some((label.clone(), value))
-        })
-        .collect()
+        .map(LabelFromEnv::variable)
+        .collect::<Vec<_>>();
+    let values = chronon_process::environment_variables(pid, &variables).map_err(|err| {
+        CliDiagnostic::error("Chronon couldn't read labels from the target environment.")
+            .cause(format!(
+                "Failed to read the environment of process {pid}: {err}"
+            ))
+            .fix("Check target-process permissions or remove --label-from-env and retry.")
+    })?;
+    let mut labels = Vec::with_capacity(selectors.len());
+    for (selector, value) in selectors.iter().zip(values) {
+        match value {
+            Ok(Some(value)) => labels.push(selector.with_value(value)),
+            Ok(None) => {}
+            Err(err) => {
+                return Err(CliDiagnostic::error(
+                    "Chronon couldn't read a label from the target environment.",
+                )
+                .cause(format!(
+                    "Environment variable `{}` in process {pid}: {err}",
+                    selector.variable()
+                ))
+                .fix("Use a UTF-8 environment value or remove this --label-from-env selector."));
+            }
+        }
+    }
+    Ok(labels)
 }
 
 fn write_process_bundle_metadata_if_needed(
@@ -653,27 +667,16 @@ mod tests {
     use super::resolve_env_labels;
 
     #[test]
-    fn resolve_env_labels_reads_present_and_skips_missing() {
-        // Read from our own process; `environment_variable` works on any
-        // readable pid via /proc/<pid>/environ. Skip on the rare host where
-        // even PATH is unset rather than asserting on a missing baseline.
-        let Ok(expected_path) = std::env::var("PATH") else {
-            return;
-        };
-        let pid = std::process::id() as i32;
+    fn resolve_env_labels_reports_target_read_errors() {
+        let error = resolve_env_labels(i32::MAX, &["label=VALUE".parse().unwrap()])
+            .expect_err("an absent target must report its environment read error");
 
-        let resolved = resolve_env_labels(
-            pid,
-            &[
-                ("search_path".to_string(), "PATH".to_string()),
-                (
-                    "missing".to_string(),
-                    "CHRONON_TEST_DEFINITELY_UNSET_VAR".to_string(),
-                ),
-            ],
+        assert_eq!(
+            error.to_string(),
+            "Chronon couldn't read labels from the target environment."
         );
-
-        // Present var becomes a label under its chosen name; missing is dropped.
-        assert_eq!(resolved, vec![("search_path".to_string(), expected_path)]);
+        assert!(error
+            .render()
+            .contains("Failed to read the environment of process 2147483647"));
     }
 }

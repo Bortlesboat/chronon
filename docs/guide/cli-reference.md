@@ -137,7 +137,8 @@ user, pid, and command line — so an archived profile describes itself instead 
 relying on its filename. The recorded user is the owner of the *target* process,
 not whoever ran Chronon, so an elevated or cross-user attach still names who was
 profiled; it is left unset when the owner can't be resolved. `--label` and
-`--label-from-env` add arbitrary key/value labels on top of that.
+`--label-from-env` add arbitrary key/value labels on top of that; a repeated key
+keeps its last value.
 
 Labels are stored per process, so a merge of captures from different ranks keeps
 each one distinguishable:

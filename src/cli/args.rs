@@ -21,42 +21,14 @@ use super::{
     parse_dump_source_context, parse_nonzero_usize, parse_positive_usize, parse_stack_size,
     DEFAULT_BINARY_COMPRESSION, DEFAULT_DUMP_SOURCE_CONTEXT,
 };
+use super::{LabelFromEnv, ProfileLabel};
 use crate::pyroscope::{
     PyroscopeAuth, PyroscopeBasicAuth, PyroscopeBearerToken, PyroscopeHeader, PyroscopeOptions,
 };
 
-/// Parse a `KEY=VALUE` argument into an owned pair, shared by `--label` and the
-/// Pyroscope label/header options.
-fn parse_kv_label(value: &str) -> Result<(String, String), String> {
-    let (key, value) = value
-        .split_once('=')
-        .ok_or_else(|| "expected KEY=VALUE".to_string())?;
-    if key.is_empty() {
-        return Err("key must not be empty".to_string());
-    }
-    Ok((key.to_string(), value.to_string()))
-}
-
-/// Parse a `[LABEL=]ENV_VAR` argument into `(label_name, env_var_name)`, shared
-/// by `--label-from-env` and `--pyroscope-label-from-env`. A bare `ENV_VAR`
-/// names the label after the variable itself.
-fn parse_kv_label_from_env(value: &str) -> Result<(String, String), String> {
-    let (label, variable) = value.split_once('=').unwrap_or((value, value));
-    if label.is_empty() {
-        return Err("label name must not be empty".to_string());
-    }
-    if variable.is_empty() {
-        return Err("environment variable name must not be empty".to_string());
-    }
-    if variable.contains('=') || variable.contains('\0') {
-        return Err("environment variable name must not contain `=` or NUL".to_string());
-    }
-    Ok((label.to_string(), variable.to_string()))
-}
-
 fn parse_pyroscope_header(value: &str) -> Result<PyroscopeHeader, String> {
-    let (key, value) = parse_kv_label(value)?;
-    PyroscopeHeader::new(key, value).map_err(|err| err.to_string())
+    let (name, value) = value.parse::<ProfileLabel>()?.into_parts();
+    PyroscopeHeader::new(name, value).map_err(|err| err.to_string())
 }
 
 fn parse_basic_auth(value: &str) -> Result<PyroscopeBasicAuth, String> {
@@ -187,12 +159,20 @@ struct PyroscopeArgs {
     pyroscope_service_name: Option<String>,
 
     /// Extra Pyroscope label as KEY=VALUE (--format pyroscope)
-    #[arg(long = "pyroscope-label", value_parser = parse_kv_label, help_heading = "Pyroscope", value_name = "KEY=VALUE")]
-    pyroscope_labels: Vec<(String, String)>,
+    #[arg(
+        long = "pyroscope-label",
+        help_heading = "Pyroscope",
+        value_name = "KEY=VALUE"
+    )]
+    pyroscope_labels: Vec<ProfileLabel>,
 
     /// Label populated from the target process environment as ENV_VAR or LABEL=ENV_VAR
-    #[arg(long = "pyroscope-label-from-env", value_parser = parse_kv_label_from_env, help_heading = "Pyroscope", value_name = "[LABEL=]ENV_VAR")]
-    pyroscope_labels_from_env: Vec<(String, String)>,
+    #[arg(
+        long = "pyroscope-label-from-env",
+        help_heading = "Pyroscope",
+        value_name = "[LABEL=]ENV_VAR"
+    )]
+    pyroscope_labels_from_env: Vec<LabelFromEnv>,
 
     /// X-Scope-OrgID tenant header for multi-tenant Pyroscope
     #[arg(long, help_heading = "Pyroscope", value_name = "TENANT")]
@@ -304,8 +284,16 @@ impl PyroscopeArgs {
         PyroscopeOptions {
             url: self.pyroscope_base_url,
             service_name: self.pyroscope_service_name,
-            labels: self.pyroscope_labels,
-            labels_from_env: self.pyroscope_labels_from_env,
+            labels: self
+                .pyroscope_labels
+                .into_iter()
+                .map(ProfileLabel::into_parts)
+                .collect(),
+            labels_from_env: self
+                .pyroscope_labels_from_env
+                .into_iter()
+                .map(LabelFromEnv::into_parts)
+                .collect(),
             tenant_id: self.pyroscope_tenant_id,
             auth,
             headers: self.pyroscope_headers,
@@ -440,22 +428,17 @@ pub(crate) struct RunArgs {
     #[arg(long, help_heading = "Output")]
     full_filenames: bool,
 
-    /// Attach a KEY=VALUE label to the captured profile; repeat for several.
-    ///
-    /// Labels are stored per-process in the binary format and survive replay
-    /// and merge, so distinct captures (e.g. `--label rank=0` / `--label
-    /// rank=1`) stay distinguishable in a merged profile.
-    #[arg(long = "label", value_parser = parse_kv_label, help_heading = "Output", value_name = "KEY=VALUE")]
-    labels: Vec<(String, String)>,
+    /// Attach a KEY=VALUE label to the captured profile; repeat for several
+    #[arg(long = "label", help_heading = "Output", value_name = "KEY=VALUE")]
+    labels: Vec<ProfileLabel>,
 
-    /// Add a label read from the target process's environment, as ENV_VAR or
-    /// LABEL=ENV_VAR; repeat for several.
-    ///
-    /// The value is read from the profiled process's environment at capture
-    /// time (e.g. `--label-from-env rank=SLURM_PROCID`). Variables that are not
-    /// set on the target are skipped.
-    #[arg(long = "label-from-env", value_parser = parse_kv_label_from_env, help_heading = "Output", value_name = "[LABEL=]ENV_VAR")]
-    labels_from_env: Vec<(String, String)>,
+    /// Add a label from ENV_VAR or LABEL=ENV_VAR; repeat for several
+    #[arg(
+        long = "label-from-env",
+        help_heading = "Output",
+        value_name = "[LABEL=]ENV_VAR"
+    )]
+    labels_from_env: Vec<LabelFromEnv>,
 
     /// Control channel for runtime commands (enable/disable/snapshot/stop).
     ///
@@ -828,22 +811,26 @@ impl BenchmarkArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_kv_label_from_env;
+    use super::LabelFromEnv;
 
     #[test]
     fn parses_pyroscope_target_environment_label_selectors() {
+        let direct = "REGION".parse::<LabelFromEnv>().unwrap();
+        assert_eq!(direct.to_string(), "REGION");
+        assert_eq!(direct.variable(), "REGION");
+
+        let renamed = "deployment.environment=DEPLOYMENT"
+            .parse::<LabelFromEnv>()
+            .unwrap();
+        assert_eq!(renamed.to_string(), "deployment.environment=DEPLOYMENT");
+        assert_eq!(renamed.variable(), "DEPLOYMENT");
         assert_eq!(
-            parse_kv_label_from_env("REGION").unwrap(),
-            ("REGION".to_string(), "REGION".to_string())
+            "label=".parse::<LabelFromEnv>().unwrap_err(),
+            "environment variable name must not be empty"
         );
         assert_eq!(
-            parse_kv_label_from_env("deployment.environment=DEPLOYMENT").unwrap(),
-            (
-                "deployment.environment".to_string(),
-                "DEPLOYMENT".to_string()
-            )
+            "label=ENV=bad".parse::<LabelFromEnv>().unwrap_err(),
+            "environment variable name must not contain `=` or NUL"
         );
-        assert!(parse_kv_label_from_env("label=").is_err());
-        assert!(parse_kv_label_from_env("label=ENV=bad").is_err());
     }
 }
