@@ -158,9 +158,7 @@ fn build_writer(
 /// the CLI so `profile_process()` output carries the same fields.
 fn capture_metadata_for(pid: i32) -> CaptureMetadata {
     let command_line = chronon::command_line(pid);
-    let name = command_line
-        .as_deref()
-        .and_then(program_name_from_cmdline);
+    let name = command_line.as_deref().and_then(program_name_from_cmdline);
     let process = ProcessCaptureInfo {
         pid: u32::try_from(pid).unwrap_or_default(),
         host: Some(current_host()),

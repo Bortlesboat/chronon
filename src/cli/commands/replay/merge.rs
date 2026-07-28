@@ -84,7 +84,6 @@ impl MergeIdentityNamespaces {
             }
         }
     }
-
 }
 
 pub(super) fn run_merged_cli(

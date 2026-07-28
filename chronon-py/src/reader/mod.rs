@@ -95,7 +95,9 @@ impl Profile {
     /// processes, read `processes` to see each one's labels.
     #[getter]
     fn labels(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyDict>> {
-        let labels = self.first_process().map(|process| process.labels.as_slice());
+        let labels = self
+            .first_process()
+            .map(|process| process.labels.as_slice());
         Ok(labels_to_dict(py, labels.unwrap_or(&[]))?.unbind())
     }
 
