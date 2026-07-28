@@ -68,6 +68,8 @@ assert_surface run "
 --full-filenames
 --gecko-skip-idle
 --help
+--label
+--label-from-env
 --merge
 --merge-downsample
 --mode
