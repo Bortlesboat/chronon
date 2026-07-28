@@ -143,12 +143,16 @@ impl ProfileReader {
             }
         }
 
-        let metadata = if header.metadata_offset != 0 && metadata_size > 0 {
+        // The writer emits offset 0 for "no metadata", so a nonzero offset with
+        // an empty section means truncation, not absence: reject it.
+        let metadata = if header.metadata_offset == 0 {
+            None
+        } else if metadata_size == 0 {
+            return Err(Error::InvalidLayout("metadata section is empty"));
+        } else {
             reader.seek(SeekFrom::Start(header.metadata_offset))?;
             let mut metadata_reader = reader.by_ref().take(metadata_size);
             Some(metadata::read_capture_metadata(&mut metadata_reader)?)
-        } else {
-            None
         };
 
         Ok(Self {
