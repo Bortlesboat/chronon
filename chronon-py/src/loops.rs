@@ -3,6 +3,8 @@ use crate::error::{SamplingError, SnapshotError};
 use chronon_formats::collectors::binary_format::{
     ProfileFramePosition, ProfileProcessId, ProfileWriter, StatusFlags, WriteOptions,
 };
+use chronon_formats::collectors::capture_env::current_host;
+use chronon_formats::collectors::{CaptureMetadata, ProcessCaptureInfo};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,6 +126,7 @@ fn write_thread_sample<W: Write + Seek>(
 }
 
 fn build_writer(
+    pid: i32,
     sampler: &chronon::Sampler,
     output_path: &Path,
     config: CaptureConfig,
@@ -147,7 +150,37 @@ fn build_writer(
     let minor = version_component("minor", minor)?;
     let micro = version_component("micro", micro)?;
     writer.set_python_version(major, minor, micro);
+    writer.set_capture_metadata(capture_metadata_for(pid));
     Ok((writer, start_timestamp_us))
+}
+
+/// Build self-describing capture metadata for a Python-API profile, mirroring
+/// the CLI so `profile_process()` output carries the same fields.
+fn capture_metadata_for(pid: i32) -> CaptureMetadata {
+    let command_line = chronon::command_line(pid);
+    let name = command_line
+        .as_deref()
+        .and_then(program_name_from_cmdline);
+    let process = ProcessCaptureInfo {
+        pid: u32::try_from(pid).unwrap_or_default(),
+        host: Some(current_host()),
+        user: chronon::process_owner(pid),
+        command_line,
+        name,
+        labels: Vec::new(),
+    };
+    CaptureMetadata {
+        profiler_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        processes: vec![process],
+    }
+}
+
+/// Derive a display name from a command line: the basename of argv[0], or `None`
+/// when empty.
+fn program_name_from_cmdline(cmdline: &str) -> Option<String> {
+    let argv0 = cmdline.split_whitespace().next()?;
+    let base = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
+    (!base.is_empty()).then(|| base.to_string())
 }
 
 enum SamplingEvent<'a> {
@@ -218,7 +251,7 @@ impl AttachedSampler {
     ) -> Result<u64, SamplingError> {
         let process_id = ProfileProcessId::try_from(self.pid)?;
         let (mut writer, start_timestamp_us) =
-            build_writer(&self.sampler, output_path, config, compression)?;
+            build_writer(self.pid, &self.sampler, output_path, config, compression)?;
         let record_opcodes = config.record_opcodes();
         let mut sample_count = 0u64;
         let mut frame_indices = Vec::new();

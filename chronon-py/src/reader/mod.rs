@@ -18,6 +18,18 @@ pub use types::{
     Sample, SampleIter,
 };
 
+/// Render `(key, value)` label pairs into a Python dict.
+fn labels_to_dict<'py>(
+    py: Python<'py>,
+    labels: &[(String, String)],
+) -> PyResult<pyo3::Bound<'py, pyo3::types::PyDict>> {
+    use pyo3::types::IntoPyDict;
+    labels
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .into_py_dict(py)
+}
+
 fn make_sample_iter(shared: Arc<SharedProfileData>) -> Result<SampleIter, ProfileError> {
     Ok(SampleIter {
         stream: shared.reader.samples()?,
@@ -83,34 +95,29 @@ impl Profile {
     /// processes, read `processes` to see each one's labels.
     #[getter]
     fn labels(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyDict>> {
-        let dict = pyo3::types::PyDict::new(py);
-        if let Some(process) = self.first_process() {
-            for (key, value) in &process.labels {
-                dict.set_item(key, value)?;
-            }
-        }
-        Ok(dict.unbind())
+        let labels = self.first_process().map(|process| process.labels.as_slice());
+        Ok(labels_to_dict(py, labels.unwrap_or(&[]))?.unbind())
     }
 
     /// The capture host of the first recorded process, when available.
     #[getter]
-    fn host(&self) -> Option<String> {
+    fn host(&self) -> Option<&str> {
         self.first_process()
-            .and_then(|process| process.host.clone())
+            .and_then(|process| process.host.as_deref())
     }
 
     /// The capture user of the first recorded process, when available.
     #[getter]
-    fn user(&self) -> Option<String> {
+    fn user(&self) -> Option<&str> {
         self.first_process()
-            .and_then(|process| process.user.clone())
+            .and_then(|process| process.user.as_deref())
     }
 
     /// The command line of the first recorded process, when available.
     #[getter]
-    fn command_line(&self) -> Option<String> {
+    fn command_line(&self) -> Option<&str> {
         self.first_process()
-            .and_then(|process| process.command_line.clone())
+            .and_then(|process| process.command_line.as_deref())
     }
 
     /// Per-process capture context as a list of dicts.
@@ -121,15 +128,11 @@ impl Profile {
             for process in &metadata.processes {
                 let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("pid", process.pid)?;
-                dict.set_item("host", process.host.clone())?;
-                dict.set_item("user", process.user.clone())?;
-                dict.set_item("command_line", process.command_line.clone())?;
-                dict.set_item("name", process.name.clone())?;
-                let labels = pyo3::types::PyDict::new(py);
-                for (key, value) in &process.labels {
-                    labels.set_item(key, value)?;
-                }
-                dict.set_item("labels", labels)?;
+                dict.set_item("host", process.host.as_deref())?;
+                dict.set_item("user", process.user.as_deref())?;
+                dict.set_item("command_line", process.command_line.as_deref())?;
+                dict.set_item("name", process.name.as_deref())?;
+                dict.set_item("labels", labels_to_dict(py, &process.labels)?)?;
                 list.append(dict)?;
             }
         }
