@@ -147,6 +147,8 @@ pub(super) fn start_subprocess_tracker(
         gecko_skip_idle: config.opts.gecko_skip_idle,
         quiet: config.quiet,
         full_filenames: config.opts.full_filenames,
+        labels: config.opts.labels.clone(),
+        labels_from_env: config.opts.labels_from_env.clone(),
         pyroscope,
         poll_interval: config.poll_interval,
         startup_timeout: config.startup_timeout,

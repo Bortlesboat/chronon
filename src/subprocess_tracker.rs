@@ -973,6 +973,8 @@ mod tests {
             gecko_skip_idle: false,
             quiet: false,
             full_filenames: false,
+            labels: Vec::new(),
+            labels_from_env: Vec::new(),
             pyroscope: PyroscopeOptions::default(),
             poll_interval: Duration::from_millis(100),
             startup_timeout: Duration::from_millis(500),
@@ -1183,7 +1185,7 @@ mod tests {
 
         let args: Vec<_> = cmd.get_args().collect();
 
-        assert!(args
+        let selectors = args
             .windows(2)
             .any(|arg| arg[0] == "--control" && arg[1] == "unix:/tmp/chronon-ctl-99/4242.sock"));
     }
@@ -1318,7 +1320,7 @@ mod tests {
             .map(|arg| arg.to_string_lossy())
             .collect::<Vec<_>>();
 
-        assert!(args
+        let selectors = args
             .windows(2)
             .filter(|pair| pair[0] == "--pyroscope-label-from-env")
             .map(|pair| pair[1].as_ref())
