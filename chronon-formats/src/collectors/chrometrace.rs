@@ -32,6 +32,7 @@ struct FrameInterner {
     table: FrameInternTable<FrameKind>,
     has_gil_frame_idx: Option<u32>,
     waiting_gil_frame_idx: Option<u32>,
+    no_gil_frame_idx: Option<u32>,
     /// Reused scratch storage for each incoming sample's canonicalized stack.
     sample_buf: Vec<u32>,
 }
@@ -51,6 +52,7 @@ impl FrameInterner {
             ),
             has_gil_frame_idx: None,
             waiting_gil_frame_idx: None,
+            no_gil_frame_idx: None,
             sample_buf: Vec::with_capacity(64),
         }
     }
@@ -59,42 +61,32 @@ impl FrameInterner {
         self.table.frames()
     }
 
-    fn get_or_create_gil_state_frame(&mut self, has_gil: bool) -> io::Result<u32> {
-        if has_gil {
-            if let Some(idx) = self.has_gil_frame_idx {
-                return Ok(idx);
-            }
-            let idx = self.table.push_uncached(FrameMeta {
-                name: Rc::from("<HAS GIL>"),
-                file: None,
-                module: None,
-                file_basename_start: 0,
-                module_basename_start: 0,
-                line: None,
-                col: None,
-                offset: None,
-                kind: FrameKind::State,
-            })?;
-            self.has_gil_frame_idx = Some(idx);
-            Ok(idx)
+    fn get_or_create_gil_state_frame(&mut self, status: ThreadStatus) -> io::Result<u32> {
+        let (frame_idx, name) = if status.contains(ThreadStatus::HAS_GIL) {
+            (&mut self.has_gil_frame_idx, "<HAS GIL>")
+        } else if status.contains(ThreadStatus::GIL_REQUESTED) {
+            (&mut self.waiting_gil_frame_idx, "<WAITING FOR GIL>")
         } else {
-            if let Some(idx) = self.waiting_gil_frame_idx {
-                return Ok(idx);
-            }
-            let idx = self.table.push_uncached(FrameMeta {
-                name: Rc::from("<WAITING FOR GIL>"),
-                file: None,
-                module: None,
-                file_basename_start: 0,
-                module_basename_start: 0,
-                line: None,
-                col: None,
-                offset: None,
-                kind: FrameKind::State,
-            })?;
-            self.waiting_gil_frame_idx = Some(idx);
-            Ok(idx)
+            (&mut self.no_gil_frame_idx, "<NO GIL>")
+        };
+        if let Some(idx) = *frame_idx {
+            return Ok(idx);
         }
+
+        let idx = self.table.push_uncached(FrameMeta {
+            name: Rc::from(name),
+            file: None,
+            module: None,
+            file_basename_start: 0,
+            module_basename_start: 0,
+            line: None,
+            col: None,
+            offset: None,
+            kind: FrameKind::State,
+        })?;
+
+        *frame_idx = Some(idx);
+        Ok(idx)
     }
 
     fn process_frames<'a>(
@@ -118,8 +110,7 @@ impl FrameInterner {
         if self.sample_buf.is_empty() {
             return Ok(());
         }
-        let gil_state_idx =
-            self.get_or_create_gil_state_frame(status.contains(ThreadStatus::HAS_GIL))?;
+        let gil_state_idx = self.get_or_create_gil_state_frame(status)?;
         self.sample_buf.push(gil_state_idx);
         Ok(())
     }
@@ -292,8 +283,9 @@ impl TraceWriter {
         args.next(&mut self.writer)?;
         write!(
             self.writer,
-            r#""has_gil":{},"on_cpu":{},"has_exception":{}"#,
+            r#""has_gil":{},"gil_requested":{},"on_cpu":{},"has_exception":{}"#,
             u8::from(status.contains(ThreadStatus::HAS_GIL)),
+            u8::from(status.contains(ThreadStatus::GIL_REQUESTED)),
             u8::from(status.contains(ThreadStatus::ON_CPU)),
             u8::from(status.contains(ThreadStatus::HAS_EXCEPTION)),
         )?;

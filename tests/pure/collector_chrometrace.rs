@@ -64,6 +64,53 @@ mod chrometrace_collector {
     }
 
     #[test]
+    fn test_chrometrace_distinguishes_gil_states() {
+        // GIVEN
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let frames = vec![make_frame("test_func", "test.py", 42)];
+        let frame_list = make_frame_list(&frames);
+
+        // WHEN
+        for (timestamp, status) in [
+            (1_000_000, ThreadStatus::HAS_GIL),
+            (1_001_000, ThreadStatus::GIL_REQUESTED),
+            (1_002_000, ThreadStatus::empty()),
+        ] {
+            collector
+                .collect(0, 1, timestamp, &frame_list, status)
+                .unwrap();
+        }
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish");
+
+        // THEN
+        let json = read_json_file(&output_path);
+        let events = json["traceEvents"].as_array().expect("traceEvents array");
+        let gil_states: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["ph"].as_str() == Some("B") && event["cat"].as_str() == Some("thread_state")
+            })
+            .map(|event| event["name"].as_str().expect("thread state name"))
+            .collect();
+
+        assert_eq!(gil_states, ["<HAS GIL>", "<WAITING FOR GIL>", "<NO GIL>"]);
+
+        let gil_requested_at = |ts: u64| {
+            events.iter().any(|event| {
+                event["ph"].as_str() == Some("B")
+                    && event["ts"].as_u64() == Some(ts)
+                    && event["args"]["gil_requested"].as_u64() == Some(1)
+            })
+        };
+        assert!(gil_requested_at(1_001_000));
+        assert!(!gil_requested_at(1_000_000));
+        assert!(!gil_requested_at(1_002_000));
+    }
+
+    #[test]
     fn test_chrometrace_balanced_begin_end_per_thread() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
@@ -142,7 +189,7 @@ mod chrometrace_collector {
             .count();
 
         // Identical stack should open once and close once at finalize.
-        // With empty status we synthesize 1 state frame (<OFF CPU>)
+        // With empty status we synthesize 1 state frame (<NO GIL>)
         // plus the 2 Python frames.
         assert_eq!(b_count, 3);
         assert_eq!(e_count, 3);
