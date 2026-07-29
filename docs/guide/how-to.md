@@ -493,10 +493,8 @@ only Python child processes are profiled.
 
 ## How to label profiles and tell captures apart
 
-You are profiling the same program across several runs or ranks — for
-example one capture per worker in a distributed job — and want to tell the
-resulting profiles apart after the fact, especially once they are merged
-into one file.
+Use labels to distinguish repeated captures of the same program, including
+per-worker captures merged into one profile.
 
 Every profile already records the capture host, user, pid, command line,
 and timestamp automatically. Add your own labels on top with `--label`:
@@ -506,8 +504,8 @@ chronon run --label rank=0 --label job=nightly \
     -f binary -o rank0.chronon -- python train.py
 ```
 
-To pull a label straight from the target process's environment — handy for
-scheduler-provided values like `SLURM_PROCID` — use `--label-from-env`. A
+To pull a label from the target process's environment, use `--label-from-env`.
+This is useful for scheduler-provided values such as `SLURM_PROCID`. A
 bare name reuses the variable name as the label; `label=VAR` renames it.
 Variables that are not set on the target are skipped:
 
@@ -519,8 +517,7 @@ chronon run --label-from-env rank=SLURM_PROCID --label-from-env EXPERIMENT \
 Repeating a key keeps the last value (`--label rank=0 --label rank=1` records
 `rank=1`), so every output format agrees on what a label means.
 
-Labels are stored **per process**, so merging captures from different ranks
-keeps each one distinguishable rather than collapsing them:
+Labels are stored per process, so a merge preserves the labels from every rank:
 
 ```bash
 chronon replay --merge rank0.chronon rank1.chronon -f binary -o merged.chronon

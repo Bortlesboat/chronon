@@ -15,18 +15,11 @@ This file records the changes in each release.
   annotation. Descriptor arguments show the file or kernel resource they
   reference, and pathname arguments are decoded when target memory is readable.
 
-- **Profiles now describe themselves.** Every capture records the host, user,
-  pid, command line, and timestamp of the run, so an archived profile carries
-  its own context instead of relying on the filename. `chronon run --label
-  KEY=VALUE` attaches arbitrary labels, and `--label-from-env [LABEL=]ENV_VAR`
-  reads them from the target process's environment (e.g. `--label-from-env
-  rank=SLURM_PROCID`); both are repeatable. Labels are stored per-process, so
-  merging captures from different ranks keeps each one distinguishable. The
-  metadata round-trips through `chronon replay` and `chronon replay --merge`
-  (binary format version 4, with version-3 profiles still readable), `chronon
-  replay` prints it, viewers surface it where their formats allow, and the
-  Python API exposes it via `Profile.host` / `.user` / `.command_line` /
-  `.labels` / `.processes` / `.profiler_version`.
+- Profiles record the host, user, pid, command line, and capture timestamp.
+  `chronon run` also accepts repeatable `--label KEY=VALUE` and
+  `--label-from-env [LABEL=]ENV_VAR` options. This metadata survives replay and
+  merge, is available to supported viewers and the Python `Profile` API, and is
+  stored in binary format version 4. Version 3 profiles remain readable.
 
 ## [0.9.1] - 2026-07-24
 

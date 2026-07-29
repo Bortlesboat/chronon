@@ -143,8 +143,8 @@ pub mod types;
 pub use capture::{CapturedState, StackAccess, ThreadCapture};
 pub use nix::unistd::Pid;
 pub use process::{
-    attach, command_line, environment_variable, process_owner, MockProcess, Process, ProcessMemory,
-    RemoteRead,
+    attach, command_line, environment_variable, environment_variables, executable_path,
+    process_owner, MockProcess, Process, ProcessMemory, RemoteRead,
 };
 pub use state::{
     confirm_exit_immediate, CpuState, ProcessExitState, ProcessExitWatcher, ProcessImageIdentity,

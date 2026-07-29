@@ -84,9 +84,6 @@ fn write_finalized<W: Write + Seek>(out: &mut W, parts: FinalizeParts<'_>) -> Re
         .checked_add(frame_table_size)
         .ok_or(Error::IntegerOverflow("frame table end"))?;
 
-    // The metadata section, when present, sits between the frame table and the
-    // footer. `metadata_offset` stays 0 when there is nothing worth persisting,
-    // keeping the file byte-identical to a version-3 profile.
     let footer_offset = if metadata.is_empty() {
         header.metadata_offset = 0;
         frame_table_end
@@ -209,7 +206,6 @@ pub struct ProfileWriter<W: Write + Seek> {
     sample_count: u32,
     /// Last thread key written to (for RLE ordering).
     last_thread_key: Option<(NativeThreadId, ProfileProcessId)>,
-    /// Optional capture metadata written into the finalized file.
     metadata: CaptureMetadata,
 }
 
@@ -290,10 +286,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
         self.header.sample_interval_us = interval.map_or(0, std::num::NonZeroU64::get);
     }
 
-    /// Attach capture metadata written into the finalized file.
-    ///
-    /// Empty metadata is elided at finalize time, so the output stays
-    /// byte-identical to a profile written without any metadata.
+    /// Attach capture metadata to the finalized file.
     pub fn set_capture_metadata(&mut self, metadata: CaptureMetadata) {
         self.metadata = metadata;
     }

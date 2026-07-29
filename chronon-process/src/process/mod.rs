@@ -17,23 +17,42 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem;
 
-pub(crate) fn environment_variable_from_nul_separated(
+pub(crate) fn environment_variables_from_nul_separated(
     bytes: &[u8],
-    name: &str,
-) -> Result<Option<String>> {
-    let name = name.as_bytes();
-    let Some(value) = bytes.split(|byte| *byte == 0).find_map(|entry| {
-        let separator = entry.iter().position(|byte| *byte == b'=')?;
-        (entry[..separator] == *name).then_some(&entry[separator + 1..])
-    }) else {
-        return Ok(None);
-    };
-    String::from_utf8(value.to_vec()).map(Some).map_err(|_| {
-        Error::InvalidData(format!(
-            "target environment variable `{}` is not valid UTF-8",
-            String::from_utf8_lossy(name)
-        ))
-    })
+    names: &[&str],
+) -> Vec<Result<Option<String>>> {
+    let mut unresolved = HashMap::<&[u8], Vec<usize>>::new();
+    for (index, name) in names.iter().enumerate() {
+        unresolved.entry(name.as_bytes()).or_default().push(index);
+    }
+    let mut values = (0..names.len()).map(|_| Ok(None)).collect::<Vec<_>>();
+    for entry in bytes.split(|byte| *byte == 0) {
+        let Some(separator) = entry.iter().position(|byte| *byte == b'=') else {
+            continue;
+        };
+        let Some(indices) = unresolved.remove(&entry[..separator]) else {
+            continue;
+        };
+        match std::str::from_utf8(&entry[separator + 1..]) {
+            Ok(value) => {
+                for index in indices {
+                    values[index] = Ok(Some(value.to_owned()));
+                }
+            }
+            Err(_) => {
+                for index in indices {
+                    values[index] = Err(Error::InvalidData(format!(
+                        "target environment variable `{}` is not valid UTF-8",
+                        names[index]
+                    )));
+                }
+            }
+        }
+        if unresolved.is_empty() {
+            break;
+        }
+    }
+    values
 }
 
 /// Read each non-empty range with one [`ProcessMemory::read`] call apiece.
@@ -438,6 +457,18 @@ pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
     linux::environment_variable(pid, name)
 }
 
+#[cfg(target_os = "linux")]
+/// Read selected environment variables from a live process in `names` order.
+///
+/// The outer error reports a failure to read the target environment. Each
+/// inner error applies only to the corresponding selected value.
+///
+/// # Errors
+/// Returns an outer error if the target environment cannot be read.
+pub fn environment_variables(pid: i32, names: &[&str]) -> Result<Vec<Result<Option<String>>>> {
+    linux::environment_variables(pid, names)
+}
+
 /// Read one environment variable from a live target process.
 ///
 /// # Errors
@@ -448,6 +479,18 @@ pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
     macos::environment_variable(pid, name)
 }
 
+#[cfg(target_os = "macos")]
+/// Read selected environment variables from a live process in `names` order.
+///
+/// The outer error reports a failure to read the target environment. Each
+/// inner error applies only to the corresponding selected value.
+///
+/// # Errors
+/// Returns an outer error if the target environment cannot be read.
+pub fn environment_variables(pid: i32, names: &[&str]) -> Result<Vec<Result<Option<String>>>> {
+    macos::environment_variables(pid, names)
+}
+
 /// Read one environment variable from a live target process.
 ///
 /// # Errors
@@ -455,6 +498,16 @@ pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
 /// not valid UTF-8, or the current platform is unsupported.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn environment_variable(_pid: i32, _name: &str) -> Result<Option<String>> {
+    Err(Error::RuntimeError(
+        "reading target environment variables is unsupported on this platform".to_string(),
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn environment_variables(_pid: i32, names: &[&str]) -> Result<Vec<Result<Option<String>>>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
     Err(Error::RuntimeError(
         "reading target environment variables is unsupported on this platform".to_string(),
     ))
@@ -476,6 +529,26 @@ pub fn command_line(pid: i32) -> Option<String> {
     {
         let _ = pid;
         None
+    }
+}
+
+/// Resolve the executable path of a live process.
+///
+/// # Errors
+/// Returns an error if the platform cannot read the executable path.
+pub fn executable_path(pid: i32) -> Result<Option<std::path::PathBuf>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::executable_path(pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::executable_path(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        Ok(None)
     }
 }
 

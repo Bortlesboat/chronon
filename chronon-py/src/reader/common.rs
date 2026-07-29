@@ -1,6 +1,5 @@
 use crate::error::ProfileError;
 use chronon_formats::collectors::binary_format::ProfileReader;
-use chronon_formats::collectors::CaptureMetadata;
 use pyo3::exceptions::{PyIndexError, PyOverflowError};
 use pyo3::prelude::*;
 use std::num::NonZeroU64;
@@ -19,7 +18,6 @@ pub(super) struct SharedProfileData {
     pub(super) start_timestamp_us: u64,
     pub(super) sample_interval_us: Option<NonZeroU64>,
     pub(super) sample_count: u64,
-    pub(super) capture_metadata: Option<CaptureMetadata>,
     has_opcodes: AtomicU8,
 }
 
@@ -72,7 +70,6 @@ pub(super) fn open_shared_profile(path: PathBuf) -> Result<Arc<SharedProfileData
         start_timestamp_us: reader.start_timestamp(),
         sample_interval_us: reader.sample_interval(),
         sample_count: u64::from(reader.sample_count()),
-        capture_metadata: reader.capture_metadata().cloned(),
         has_opcodes: AtomicU8::new(OPCODE_UNKNOWN),
         reader,
     }))

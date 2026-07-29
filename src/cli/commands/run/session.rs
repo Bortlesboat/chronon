@@ -12,9 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use colored::Colorize;
 
-use chronon_formats::collectors::capture_env::current_host;
+use chronon_formats::collectors::CaptureMetadata;
 use chronon_formats::collectors::Collector;
-use chronon_formats::collectors::{normalize_labels, CaptureMetadata, ProcessCaptureInfo};
 
 use crate::cli::collector_factory;
 use crate::cli::commands::replay::{run_merge_from_bundle, MergeReplayOptions};
@@ -24,7 +23,7 @@ use crate::cli::merge_bundle::{
 };
 use crate::cli::output::{
     fatal_with, internal_subprocess_profiler_active, output_write_error_diagnostic,
-    pid_program_name, pyroscope_upload_error_diagnostic, symbols, warn_with, write_profile_summary,
+    pyroscope_upload_error_diagnostic, symbols, warn_with, write_profile_summary,
     write_status_line, write_summary_line, CliDiagnostic,
 };
 use crate::cli::stats_output::{
@@ -246,7 +245,7 @@ pub(super) fn run_profiling_loop(
     let capture_metadata = build_capture_metadata(session)?;
     collector.set_capture_metadata(&capture_metadata);
 
-    write_process_bundle_metadata_if_needed(session, &collector_output)?;
+    write_process_bundle_metadata_if_needed(session, &collector_output, &capture_metadata)?;
 
     let timing = SampleTiming {
         start_time,
@@ -458,11 +457,6 @@ fn collector_finish_error_diagnostic(
     }
 }
 
-/// Assemble the self-describing capture metadata for this run.
-///
-/// Records the invocation-level labels plus one process entry (host, user,
-/// command line, display name) for the target. Subprocess children each build
-/// their own single-process metadata; the merge step folds them together.
 fn build_capture_metadata(
     session: &ProfilingSession<'_>,
 ) -> Result<CaptureMetadata, CliDiagnostic> {
@@ -517,6 +511,7 @@ fn resolve_env_labels(
 fn write_process_bundle_metadata_if_needed(
     session: &ProfilingSession<'_>,
     collector_output: &str,
+    capture_metadata: &CaptureMetadata,
 ) -> Result<(), CliDiagnostic> {
     let Some(bundle_dir) = session.config.bundle.as_ref().map(BundleConfig::bundle_dir) else {
         return Ok(());
@@ -526,7 +521,10 @@ fn write_process_bundle_metadata_if_needed(
 
     let metadata = ProcessMetadata {
         pid: session.pid,
-        display_name: pid_program_name(session.pid),
+        display_name: capture_metadata
+            .processes
+            .first()
+            .and_then(|process| process.name.clone()),
     };
 
     write_process_metadata(std::path::Path::new(collector_output), &metadata).map_err(|err| {

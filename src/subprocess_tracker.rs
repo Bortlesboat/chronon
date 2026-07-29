@@ -409,6 +409,14 @@ fn finalize_pending_python(
 /// Forwards the Pyroscope options to a spawned child `chronon run`. Credentials go
 /// through the environment rather than argv, which is world-readable via
 /// `/proc/<pid>/cmdline`.
+fn label_selector(name: &str, variable: &str) -> String {
+    if name == variable {
+        variable.to_string()
+    } else {
+        format!("{name}={variable}")
+    }
+}
+
 fn append_pyroscope_run_flags(opts: &PyroscopeOptions, cmd: &mut Command) {
     cmd.arg("--pyroscope-base-url").arg(&opts.url);
     if let Some(service_name) = &opts.service_name {
@@ -418,12 +426,8 @@ fn append_pyroscope_run_flags(opts: &PyroscopeOptions, cmd: &mut Command) {
         cmd.arg("--pyroscope-label").arg(format!("{name}={value}"));
     }
     for (name, variable) in &opts.labels_from_env {
-        let selector = if name == variable {
-            variable.clone()
-        } else {
-            format!("{name}={variable}")
-        };
-        cmd.arg("--pyroscope-label-from-env").arg(selector);
+        cmd.arg("--pyroscope-label-from-env")
+            .arg(label_selector(name, variable));
     }
     if let Some(tenant_id) = &opts.tenant_id {
         cmd.arg("--pyroscope-tenant-id").arg(tenant_id);
@@ -1185,7 +1189,7 @@ mod tests {
 
         let args: Vec<_> = cmd.get_args().collect();
 
-        let selectors = args
+        assert!(args
             .windows(2)
             .any(|arg| arg[0] == "--control" && arg[1] == "unix:/tmp/chronon-ctl-99/4242.sock"));
     }

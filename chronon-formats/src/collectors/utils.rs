@@ -489,8 +489,10 @@ pub fn write_escaped_json(writer: &mut impl IoWrite, s: &str) -> io::Result<()> 
     Ok(())
 }
 
-/// Write a `KEY=VALUE` label list as a JSON object: `{"k":"v",...}`.
-fn write_labels_json(writer: &mut impl IoWrite, labels: &[(String, String)]) -> io::Result<()> {
+fn write_labels_json(
+    writer: &mut impl IoWrite,
+    labels: &std::collections::BTreeMap<String, String>,
+) -> io::Result<()> {
     writer.write_all(b"{")?;
     let mut separator = Separator::default();
     for (key, value) in labels {
@@ -517,11 +519,7 @@ fn write_optional_string_field(
     Ok(())
 }
 
-/// Render [`CaptureMetadata`](crate::collectors::capture::CaptureMetadata)
-/// as a JSON object value (host, user, command line, labels, per-process info).
-///
-/// The caller writes the surrounding key; this writes just the `{...}` value so
-/// it can slot into any of the JSON output formats.
+/// Write capture metadata as a JSON object value.
 pub fn write_capture_metadata_json(
     writer: &mut impl IoWrite,
     metadata: &crate::collectors::capture::CaptureMetadata,

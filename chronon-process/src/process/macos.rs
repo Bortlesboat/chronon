@@ -261,6 +261,16 @@ pub fn command_line(pid: i32) -> Option<String> {
 /// Returns an error when `KERN_PROCARGS2` cannot be read or the selected value
 /// is not valid UTF-8.
 pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
+    environment_variables(pid, &[name])?
+        .into_iter()
+        .next()
+        .unwrap_or(Ok(None))
+}
+
+pub fn environment_variables(pid: i32, names: &[&str]) -> Result<Vec<Result<Option<String>>>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
     let bytes = procargs_bytes(pid)?;
     let (argc, mut cursor) = procargs_argv_start(&bytes).ok_or_else(|| {
         Error::InvalidData(format!("could not parse process arguments for pid {pid}"))
@@ -274,7 +284,10 @@ pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
         })?;
         cursor += end + 1;
     }
-    super::environment_variable_from_nul_separated(&bytes[cursor..], name)
+    Ok(super::environment_variables_from_nul_separated(
+        &bytes[cursor..],
+        names,
+    ))
 }
 
 /// RAII wrapper for a Mach port send right.
@@ -654,12 +667,14 @@ mod tests {
             cursor += bytes[cursor..].iter().position(|byte| *byte == 0).unwrap() + 1;
         }
         assert_eq!(
-            crate::process::environment_variable_from_nul_separated(
+            crate::process::environment_variables_from_nul_separated(
                 &bytes[cursor..],
-                "DEPLOYMENT",
+                &["DEPLOYMENT"],
             )
-            .unwrap(),
-            Some("prod".to_string())
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>(),
+            [Some("prod".to_string())]
         );
     }
 

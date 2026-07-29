@@ -489,19 +489,7 @@ mod tests {
 
     #[test]
     fn capture_metadata_appears_in_output() {
-        use super::super::capture::{CaptureMetadata, ProcessCaptureInfo};
-
-        let metadata = CaptureMetadata {
-            profiler_version: Some("9.9.9".to_string()),
-            processes: vec![ProcessCaptureInfo {
-                pid: 42,
-                host: Some("host-a".to_string()),
-                user: Some("alice".to_string()),
-                command_line: Some("python3 train.py".to_string()),
-                name: Some("python3".to_string()),
-                labels: vec![("rank".to_string(), "0".to_string())],
-            }],
-        };
+        let metadata = super::super::capture::sample_capture_metadata();
         let mut output = Vec::new();
         SpeedscopeCollector::write_final_json(
             &[],
@@ -514,10 +502,9 @@ mod tests {
 
         let json: serde_json::Value =
             serde_json::from_slice(&output).expect("parse speedscope output");
-        let capture = &json["chrononCapture"];
-        assert_eq!(capture["processes"][0]["host"], "host-a");
-        assert_eq!(capture["processes"][0]["user"], "alice");
-        assert_eq!(capture["processes"][0]["commandLine"], "python3 train.py");
-        assert_eq!(capture["processes"][0]["labels"]["rank"], "0");
+        assert_eq!(
+            json["chrononCapture"],
+            crate::collectors::capture::sample_capture_metadata_json()
+        );
     }
 }

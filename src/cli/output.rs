@@ -1,10 +1,8 @@
 //! Output helpers for CLI commands.
 
-use chronon::error_messages::{
-    permission_guidance, program_display_name, summarize_permission_detail,
-};
+use chronon::error_messages::{permission_guidance, summarize_permission_detail};
 use chronon::{Error as ChrononError, NativeThreadId, ThreadStatus};
-use chronon_process::state::{process_image_identity, process_liveness, ProcessLiveness};
+use chronon_process::state::{process_liveness, ProcessLiveness};
 use chronon_process::Pid;
 use chronon_python_engine::runtime::{detect_live_python_version, DetectedPythonVersion};
 use colored::Colorize;
@@ -663,11 +661,6 @@ pub fn snapshot_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagno
         format!("Chronon couldn't finalize snapshot `{path}`: {err}"),
         "Check the snapshot output path and ensure Chronon can write there, then request another snapshot.",
     )
-}
-
-pub fn pid_program_name(pid: i32) -> Option<String> {
-    let identity = process_image_identity(Pid::from_raw(pid)).ok().flatten()?;
-    Some(program_display_name(identity.executable_path()))
 }
 
 /// Build a summary line for a non-Python process, including the program name when known.

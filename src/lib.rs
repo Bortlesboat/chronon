@@ -356,3 +356,33 @@ pub use chronon_unwind::types;
 
 pub use chronon_process::debug_log;
 pub use chronon_process::{command_line, process_owner};
+
+#[doc(hidden)]
+#[must_use]
+pub fn process_name(pid: i32) -> Option<String> {
+    let executable = chronon_process::executable_path(pid).ok().flatten()?;
+    let name = error_messages::program_display_name(&executable.to_string_lossy());
+    Some(name.strip_suffix(" (deleted)").unwrap_or(&name).to_owned())
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn capture_metadata_for_process(
+    pid: i32,
+    labels: std::collections::BTreeMap<String, String>,
+) -> Option<chronon_formats::collectors::CaptureMetadata> {
+    use chronon_formats::collectors::{capture_env::current_host, ProcessCaptureInfo};
+
+    let pid_value = u32::try_from(pid).ok()?;
+    Some(chronon_formats::collectors::CaptureMetadata {
+        profiler_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        processes: vec![ProcessCaptureInfo {
+            pid: pid_value,
+            host: Some(current_host()),
+            user: process_owner(pid),
+            command_line: command_line(pid),
+            name: process_name(pid),
+            labels,
+        }],
+    })
+}

@@ -252,10 +252,7 @@ fn merge_replay_core(
             .cause(err.to_string())
             .fix("Check the requested format and output path, then retry.")
     })?;
-    // Assign every source's output pid up front so the merged metadata — the
-    // sole source of process display names — can be seeded before replay. The
-    // streaming formats (chrometrace especially) emit a process's name lazily on
-    // its first sample, so the names must already be in place when replay starts.
+    // Streaming collectors need process names before their first sample.
     let mut identity_namespaces = MergeIdentityNamespaces::new(sources);
     let merged_metadata = merge_capture_metadata(sources, &mut identity_namespaces);
     if !merged_metadata.is_empty() {
@@ -280,25 +277,6 @@ fn merge_replay_core(
     Ok(collector)
 }
 
-/// Assemble one [`CaptureMetadata`] from every source, assigning each process's
-/// output pid through the identity namespaces.
-///
-/// This runs before replay and populates `identity_namespaces` so replay reuses
-/// the same pid assignments — the merged metadata is the only source of process
-/// display names, and streaming formats need those names seeded before the first
-/// sample. Each source carries a single process whose metadata pid matches the
-/// pid in its samples, so pre-mapping here lines up exactly with replay.
-///
-/// Labels live on the processes, so a merge is just a concatenation: each
-/// process keeps its own labels and nothing has to be reconciled at the top
-/// level. Pre-metadata (version-3) profiles have no embedded metadata; a minimal
-/// process is synthesized from the source's display name so its name still
-/// survives the merge instead of degrading to `Process <pid>`.
-///
-/// The profiler version is kept only when every input reports the same version.
-/// A merge across different versions, or with an input that has no metadata,
-/// has no single version to report, so it is dropped rather than picked
-/// arbitrarily. Subprocess merges share the executable, so they always agree.
 fn merge_capture_metadata(
     sources: &[MergeSource],
     identity_namespaces: &mut MergeIdentityNamespaces,
@@ -315,24 +293,29 @@ fn merge_capture_metadata(
         match &source.capture_metadata {
             Some(metadata) => {
                 for process in &metadata.processes {
-                    // A pid too large for i32 can't be mapped; skip it rather
-                    // than aliasing it onto the pid -1 sentinel.
                     let Ok(raw_pid) = i32::try_from(process.pid) else {
                         continue;
                     };
+                    let Some(output_pid) = mapped_output_pid(identity_namespaces, source, raw_pid)
+                    else {
+                        continue;
+                    };
                     let mut remapped = process.clone();
-                    remapped.pid = mapped_output_pid(identity_namespaces, source, raw_pid);
+                    remapped.pid = output_pid;
                     processes.push(remapped);
                 }
             }
-            // Version-3 profile: no embedded metadata. Preserve the display name
-            // by synthesizing a minimal process for it.
             None => {
                 let Some(name) = source.process_name.clone() else {
                     continue;
                 };
+                let Some(output_pid) =
+                    mapped_output_pid(identity_namespaces, source, source.pid_fallback)
+                else {
+                    continue;
+                };
                 processes.push(ProcessCaptureInfo {
-                    pid: mapped_output_pid(identity_namespaces, source, source.pid_fallback),
+                    pid: output_pid,
                     name: Some(name),
                     ..ProcessCaptureInfo::default()
                 });
@@ -355,18 +338,15 @@ fn agreed_profiler_version<'a>(
         .then(|| first.to_string())
 }
 
-/// Map a source-local pid to its merged-output pid, panicking only if the result
-/// somehow doesn't fit in `u32` (output pids are either the raw pid or a
-/// descending synthetic pid, both well within range).
 fn mapped_output_pid(
     identity_namespaces: &mut MergeIdentityNamespaces,
     source: &MergeSource,
     raw_pid: i32,
-) -> u32 {
+) -> Option<u32> {
     let output_pid = identity_namespaces
         .maybe_map_pid(source.identity_group, raw_pid)
-        .expect("merged metadata pid mapping cannot exhaust synthetic pids before replay");
-    u32::try_from(*output_pid).expect("output pid fits in u32")
+        .ok()?;
+    u32::try_from(*output_pid).ok()
 }
 
 pub(super) fn replay_merged_sources(
@@ -954,7 +934,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&output_path).expect("read output"))
                 .expect("parse output");
         let threads = json["threads"].as_array().expect("threads");
-        let identities = threads
+        let mut identities = threads
             .iter()
             .map(|thread| {
                 (
@@ -967,9 +947,14 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-
-        assert!(identities.contains(&("101".to_string(), "parent (101)".to_string(), true)));
-        assert!(identities.contains(&("202".to_string(), "child (202)".to_string(), true)));
+        identities.sort();
+        assert_eq!(
+            identities,
+            [
+                ("101".to_string(), "parent (101)".to_string(), true),
+                ("202".to_string(), "child (202)".to_string(), true),
+            ]
+        );
     }
 
     #[test]
@@ -1193,25 +1178,21 @@ mod tests {
         source_b.capture_metadata = Some(metadata_with(202, &[("rank", "1")]));
         let sources = vec![source_a, source_b];
 
-        // Two identity groups → namespaces enabled; merge_capture_metadata
-        // assigns both output pids as it walks the sources.
         let mut namespaces = MergeIdentityNamespaces::new(&sources);
         let merged = merge_capture_metadata(&sources, &mut namespaces);
         let out_a = *namespaces.maybe_map_pid(IdentityGroup(0), 101).unwrap();
         let out_b = *namespaces.maybe_map_pid(IdentityGroup(1), 202).unwrap();
 
-        // Distinct output pids, each keeping its own rank label.
-        assert_ne!(*out_a, *out_b);
-        let rank_for = |pid: i32| {
-            merged
-                .processes
-                .iter()
-                .find(|p| p.pid == pid as u32)
-                .and_then(|p| p.labels.iter().find(|(k, _)| k == "rank"))
-                .map(|(_, v)| v.clone())
-        };
-        assert_eq!(rank_for(*out_a).as_deref(), Some("0"));
-        assert_eq!(rank_for(*out_b).as_deref(), Some("1"));
+        assert_ne!(out_a, out_b);
+        let mut expected = metadata_with(101, &[("rank", "0")]);
+        expected.processes[0].pid = u32::try_from(out_a).unwrap();
+        let mut process_b = metadata_with(202, &[("rank", "1")])
+            .processes
+            .pop()
+            .unwrap();
+        process_b.pid = u32::try_from(out_b).unwrap();
+        expected.processes.push(process_b);
+        assert_eq!(merged, expected);
     }
 
     fn agreed_version(versions: &[Option<&str>]) -> Option<String> {
@@ -1296,14 +1277,8 @@ mod tests {
         let ranks: Vec<_> = metadata
             .processes
             .iter()
-            .filter_map(|p| {
-                p.labels
-                    .iter()
-                    .find(|(k, _)| k == "rank")
-                    .map(|(_, v)| v.clone())
-            })
+            .filter_map(|process| process.labels.get("rank").cloned())
             .collect();
-        assert!(ranks.contains(&"0".to_string()));
-        assert!(ranks.contains(&"1".to_string()));
+        assert_eq!(ranks, ["0", "1"]);
     }
 }

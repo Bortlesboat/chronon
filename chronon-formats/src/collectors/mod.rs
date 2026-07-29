@@ -18,7 +18,7 @@ pub(crate) mod stacks;
 pub mod utils;
 
 pub use binary::BinaryCollector;
-pub use capture::{normalize_labels, CaptureMetadata, ProcessCaptureInfo};
+pub use capture::{CaptureMetadata, ProcessCaptureInfo};
 pub use chrometrace::ChrometraceCollector;
 pub use flamegraph::FlamegraphCollector;
 pub use gecko::{GeckoCollector, GeckoOptions};

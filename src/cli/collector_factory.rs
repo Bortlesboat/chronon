@@ -39,11 +39,17 @@ fn resolve_pyroscope_environment_labels(
     mut options: crate::pyroscope::PyroscopeOptions,
     pid: i32,
 ) -> Result<crate::pyroscope::PyroscopeOptions, String> {
-    for (label, variable) in std::mem::take(&mut options.labels_from_env) {
-        let value = chronon_process::environment_variable(pid, &variable).map_err(|err| {
-            format!(
-                "Failed to read target environment variable `{variable}` from process {pid}: {err}"
-            )
+    let selectors = std::mem::take(&mut options.labels_from_env);
+    let variables = selectors
+        .iter()
+        .map(|(_, variable)| variable.as_str())
+        .collect::<Vec<_>>();
+    let values = chronon_process::environment_variables(pid, &variables).map_err(|err| {
+        format!("Failed to read target environment variables from process {pid}: {err}")
+    })?;
+    for ((label, variable), value) in selectors.into_iter().zip(values) {
+        let value = value.map_err(|err| {
+            format!("Failed to read environment variable `{variable}` from process {pid}: {err}")
         })?;
         let Some(value) = value else {
             return Err(format!(
@@ -441,9 +447,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(resolved.labels_from_env.is_empty());
-        assert!(resolved
-            .labels
-            .contains(&("target.path".to_string(), expected)));
+        assert_eq!(resolved.labels, vec![("target.path".to_string(), expected)]);
+        assert_eq!(resolved.labels_from_env, Vec::new());
     }
 }

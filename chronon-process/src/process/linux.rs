@@ -316,15 +316,42 @@ pub fn process_owner_uid(pid: i32) -> Option<u32> {
         .map(|meta| meta.uid())
 }
 
+/// Resolve the executable path for a process ID.
+///
+/// # Errors
+/// Returns an error when `/proc/<pid>/exe` cannot be read for a reason other
+/// than the process exiting.
+pub fn executable_path(pid: i32) -> Result<Option<std::path::PathBuf>> {
+    match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => Ok(None),
+        Err(error) => {
+            Err(Error::from(error).with_context(format!("failed to read executable for pid {pid}")))
+        }
+    }
+}
+
 /// Read one environment variable from a live target process.
 ///
 /// # Errors
 /// Returns an error when `/proc/<pid>/environ` cannot be read or the selected
 /// value is not valid UTF-8.
 pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
+    environment_variables(pid, &[name])?
+        .into_iter()
+        .next()
+        .unwrap_or(Ok(None))
+}
+
+pub fn environment_variables(pid: i32, names: &[&str]) -> Result<Vec<Result<Option<String>>>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
     let bytes = std::fs::read(format!("/proc/{pid}/environ"))
         .map_err(|err| map_proc_file_error(pid, err))?;
-    super::environment_variable_from_nul_separated(&bytes, name)
+    Ok(super::environment_variables_from_nul_separated(
+        &bytes, names,
+    ))
 }
 
 impl ProcessMemory for LinuxProcess {
@@ -535,20 +562,29 @@ mod tests {
     fn parses_selected_environment_variable() {
         let bytes = b"FIRST=one\0EMPTY=\0WITH_EQUALS=a=b\0";
         assert_eq!(
-            crate::process::environment_variable_from_nul_separated(bytes, "FIRST").unwrap(),
-            Some("one".to_string())
+            crate::process::environment_variables_from_nul_separated(
+                bytes,
+                &["FIRST", "EMPTY", "WITH_EQUALS", "MISSING"],
+            )
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>(),
+            [
+                Some("one".to_string()),
+                Some(String::new()),
+                Some("a=b".to_string()),
+                None,
+            ]
         );
-        assert_eq!(
-            crate::process::environment_variable_from_nul_separated(bytes, "EMPTY").unwrap(),
-            Some(String::new())
+    }
+
+    #[test]
+    fn invalid_environment_value_does_not_hide_other_values() {
+        let values = crate::process::environment_variables_from_nul_separated(
+            b"BAD=\xff\0GOOD=value\0",
+            &["BAD", "GOOD"],
         );
-        assert_eq!(
-            crate::process::environment_variable_from_nul_separated(bytes, "WITH_EQUALS").unwrap(),
-            Some("a=b".to_string())
-        );
-        assert_eq!(
-            crate::process::environment_variable_from_nul_separated(bytes, "MISSING").unwrap(),
-            None
-        );
+        assert!(matches!(values[0], Err(Error::InvalidData(_))));
+        assert_eq!(values[1].as_ref().unwrap().as_deref(), Some("value"));
     }
 }

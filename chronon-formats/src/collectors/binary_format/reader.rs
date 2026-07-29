@@ -40,7 +40,6 @@ pub struct ProfileReader {
     strings: Vec<String>,
     /// Frame table.
     frames: Vec<ProfileFrame>,
-    /// Optional capture metadata section.
     metadata: Option<CaptureMetadata>,
     /// Sample section size in file bytes.
     sample_data_size: u64,
@@ -223,10 +222,7 @@ impl ProfileReader {
         &self.frames
     }
 
-    /// Get the capture metadata section, when present.
-    ///
-    /// Returns `None` for profiles written without metadata (including all
-    /// version-3 files).
+    /// Get capture metadata when present.
     #[inline]
     #[must_use]
     pub fn capture_metadata(&self) -> Option<&CaptureMetadata> {

@@ -15,7 +15,6 @@ pub struct FlamegraphCollector {
     pid: i32,
     filters: FrameFilters,
     opcode_labels: Option<Rc<OpcodeLabels>>,
-    /// Subtitle line derived from capture metadata (host/user/command line).
     subtitle: Option<String>,
 }
 
@@ -43,8 +42,6 @@ impl FlamegraphCollector {
     }
 }
 
-/// Build a one-line SVG subtitle from capture metadata (host, user, command
-/// line of the first process). Returns `None` when nothing useful is present.
 fn flamegraph_subtitle(metadata: &CaptureMetadata) -> Option<String> {
     let process = metadata.processes.first()?;
     let mut parts = Vec::new();

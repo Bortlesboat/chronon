@@ -18,10 +18,9 @@ pub use types::{
     Sample, SampleIter,
 };
 
-/// Render `(key, value)` label pairs into a Python dict.
 fn labels_to_dict<'py>(
     py: Python<'py>,
-    labels: &[(String, String)],
+    labels: &std::collections::BTreeMap<String, String>,
 ) -> PyResult<pyo3::Bound<'py, pyo3::types::PyDict>> {
     use pyo3::types::IntoPyDict;
     labels
@@ -50,8 +49,8 @@ pub struct Profile {
 impl Profile {
     fn first_process(&self) -> Option<&chronon_formats::collectors::ProcessCaptureInfo> {
         self.shared
-            .capture_metadata
-            .as_ref()
+            .reader
+            .capture_metadata()
             .and_then(|metadata| metadata.processes.first())
     }
 }
@@ -84,8 +83,8 @@ impl Profile {
     #[getter]
     fn profiler_version(&self) -> Option<String> {
         self.shared
-            .capture_metadata
-            .as_ref()
+            .reader
+            .capture_metadata()
             .and_then(|metadata| metadata.profiler_version.clone())
     }
 
@@ -95,10 +94,11 @@ impl Profile {
     /// processes, read `processes` to see each one's labels.
     #[getter]
     fn labels(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyDict>> {
-        let labels = self
-            .first_process()
-            .map(|process| process.labels.as_slice());
-        Ok(labels_to_dict(py, labels.unwrap_or(&[]))?.unbind())
+        let labels = match self.first_process() {
+            Some(process) => labels_to_dict(py, &process.labels)?,
+            None => pyo3::types::PyDict::new(py),
+        };
+        Ok(labels.unbind())
     }
 
     /// The capture host of the first recorded process, when available.
@@ -126,7 +126,7 @@ impl Profile {
     #[getter]
     fn processes(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyList>> {
         let list = pyo3::types::PyList::empty(py);
-        if let Some(metadata) = &self.shared.capture_metadata {
+        if let Some(metadata) = self.shared.reader.capture_metadata() {
             for process in &metadata.processes {
                 let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("pid", process.pid)?;

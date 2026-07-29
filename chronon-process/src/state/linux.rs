@@ -182,15 +182,8 @@ pub(super) fn process_liveness(pid: i32) -> crate::Result<ProcessLiveness> {
 /// https://man7.org/linux/man-pages/man3/getauxval.3.html
 /// https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html
 pub(super) fn process_image_identity(pid: i32) -> crate::Result<Option<ProcessImageIdentity>> {
-    let executable = match std::fs::read_link(format!("/proc/{pid}/exe")) {
-        Ok(executable) => executable,
-        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
-            return Ok(None);
-        }
-        Err(error) => {
-            return Err(crate::Error::from(error))
-                .context(format!("failed to read executable for pid {pid}"));
-        }
+    let Some(executable) = crate::process::linux::executable_path(pid)? else {
+        return Ok(None);
     };
     let mut executable_path = executable.to_string_lossy().into_owned();
     // `readlink` on `/proc/<pid>/exe` appends " (deleted)" when the on-disk

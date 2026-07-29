@@ -440,8 +440,6 @@ impl ChrometraceCollector {
         self.thread_ids_scratch.sort_unstable();
     }
 
-    /// Write closing E events for all open stacks, then the trailing `]` plus
-    /// a top-level `otherData` metadata object (when non-empty) and final `}`.
     fn write_closing_events(
         threads: &FxHashMap<ThreadKey, ThreadState>,
         thread_ids: &[ThreadKey],
@@ -649,5 +647,4 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(names, ["<module>", "<NO GIL>", "syscall: read(/tmp/input)"]);
     }
-
 }

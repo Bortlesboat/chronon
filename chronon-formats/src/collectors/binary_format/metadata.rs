@@ -1,15 +1,4 @@
-//! Binary wire codec for the capture-metadata section.
-//!
-//! The [`CaptureMetadata`] data model itself is format-agnostic and lives in
-//! [`collectors::capture`](crate::collectors::capture); this module only
-//! serializes it into, and parses it out of, the binary profile's optional
-//! metadata section.
-//!
-//! The section is optional and lives between the frame table and the footer;
-//! the header's `metadata_offset` points at it (0 = absent). It is
-//! self-contained: strings are length-prefixed UTF-8 encoded inline (not
-//! referencing the sample string table), so metadata can be parsed without
-//! decoding samples.
+//! Binary codec for the optional capture-metadata section.
 //!
 //! # Wire layout
 //!
@@ -25,33 +14,24 @@
 //! optstr := u8 present (0|1) ; if 1 { lpstr }
 //! ```
 
+use std::collections::BTreeMap;
 use std::io::{Read, Take};
 
 use crate::collectors::capture::{CaptureMetadata, ProcessCaptureInfo};
 
 use super::error::{Error, Result};
-use super::tables::{decode_u32_from_reader, read_exact_or_eof, read_string_from_reader};
+use super::tables::{
+    decode_u32_from_reader, read_exact_or_eof, read_string_from_reader,
+    write_length_prefixed_string,
+};
 use super::varint;
 
-/// Current metadata section format version, stored as the first section byte.
-///
-/// Distinct from the file [`VERSION`](super::header::VERSION); this lets the
-/// section evolve independently within a single file version.
+/// Current metadata section format version.
 pub const SECTION_VERSION: u8 = 1;
 
-/// Smallest per-entry byte cost, used to bound counts before allocating.
-///
-/// A label costs at least two length-prefixed strings (2 bytes minimum), and a
-/// process costs at least its pid varint plus five presence/count bytes.
+// Bounds counts before allocation using the smallest valid encoded entries.
 const MIN_LABEL_BYTES: u64 = 2;
 const MIN_PROCESS_BYTES: u64 = 6;
-
-fn write_lpstr(buf: &mut Vec<u8>, value: &str) -> Result<()> {
-    let len = u32::try_from(value.len()).map_err(|_| Error::IntegerOverflow("metadata string"))?;
-    varint::write_u32(buf, len);
-    buf.extend_from_slice(value.as_bytes());
-    Ok(())
-}
 
 fn write_optstr(buf: &mut Vec<u8>, value: Option<&str>) -> Result<()> {
     match value {
@@ -66,7 +46,7 @@ fn write_optstr(buf: &mut Vec<u8>, value: Option<&str>) -> Result<()> {
     }
 }
 
-fn write_labels(buf: &mut Vec<u8>, labels: &[(String, String)]) -> Result<()> {
+fn write_labels(buf: &mut Vec<u8>, labels: &BTreeMap<String, String>) -> Result<()> {
     let count =
         u32::try_from(labels.len()).map_err(|_| Error::IntegerOverflow("metadata label count"))?;
     varint::write_u32(buf, count);
@@ -120,21 +100,18 @@ fn read_optstr<R: Read>(reader: &mut Take<R>) -> Result<Option<String>> {
     }
 }
 
-fn read_labels<R: Read>(reader: &mut Take<R>) -> Result<Vec<(String, String)>> {
+fn read_labels<R: Read>(reader: &mut Take<R>) -> Result<BTreeMap<String, String>> {
     let count = decode_u32_from_reader(reader)?;
     if u64::from(count) > reader.limit() / MIN_LABEL_BYTES {
         return Err(Error::InvalidLayout(
             "metadata label count exceeds section size",
         ));
     }
-    let mut labels = Vec::new();
-    labels
-        .try_reserve_exact(count as usize)
-        .map_err(|_| Error::ResourceLimit("metadata labels"))?;
+    let mut labels = BTreeMap::new();
     for _ in 0..count {
         let key = read_lpstr(reader)?;
         let value = read_lpstr(reader)?;
-        labels.push((key, value));
+        labels.insert(key, value);
     }
     Ok(labels)
 }
@@ -190,8 +167,6 @@ pub fn read_capture_metadata<R: Read>(reader: &mut Take<R>) -> Result<CaptureMet
 mod tests {
     use super::*;
 
-    /// Decode a full in-memory section, bounding the reader by its length the
-    /// same way `ProfileReader::open` bounds it by the on-disk section size.
     fn decode(buf: &[u8]) -> Result<CaptureMetadata> {
         read_capture_metadata(&mut buf.take(buf.len() as u64))
     }
@@ -267,12 +242,12 @@ mod tests {
         write_capture_metadata(&sample_metadata(), &mut buf).unwrap();
         buf.truncate(buf.len() - 1);
 
-        assert!(decode(&buf).is_err());
+        let error = decode(&buf).unwrap_err();
+        assert!(matches!(error, Error::InvalidVarint), "{error:?}");
     }
 
     #[test]
     fn rejects_oversized_process_count_before_allocation() {
-        // section_version + profiler_version(None) + huge process_count.
         let mut buf = vec![SECTION_VERSION, 0];
         varint::write_u32(&mut buf, u32::MAX);
 
@@ -286,13 +261,11 @@ mod tests {
 
     #[test]
     fn rejects_oversized_label_count_before_allocation() {
-        // section_version + profiler_version(None) + process_count(1) + one
-        // process (pid + four absent optstrs) + a huge per-process label count.
         let mut buf = vec![SECTION_VERSION, 0];
-        varint::write_u32(&mut buf, 1); // process_count
-        varint::write_u32(&mut buf, 7); // pid
-        buf.extend_from_slice(&[0, 0, 0, 0]); // host/user/command_line/name absent
-        varint::write_u32(&mut buf, u32::MAX); // label_count
+        varint::write_u32(&mut buf, 1);
+        varint::write_u32(&mut buf, 7);
+        buf.extend_from_slice(&[0, 0, 0, 0]);
+        varint::write_u32(&mut buf, u32::MAX);
 
         assert!(matches!(
             decode(&buf),

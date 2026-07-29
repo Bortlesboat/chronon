@@ -402,10 +402,10 @@ pub(super) mod tests {
                 user: Some("alice".to_string()),
                 command_line: Some("python3 train.py".to_string()),
                 name: Some("python3".to_string()),
-                labels: vec![
+                labels: std::collections::BTreeMap::from([
                     ("run".to_string(), "nightly".to_string()),
                     ("rank".to_string(), "0".to_string()),
-                ],
+                ]),
             }],
         };
         write_binary_spool_with_metadata(
