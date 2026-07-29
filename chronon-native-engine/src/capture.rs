@@ -29,13 +29,28 @@ mod linux_live {
     use chronon_process::CapturedRegs;
     use nix::sys::ptrace;
     use nix::unistd::Pid;
+    #[cfg(target_arch = "aarch64")]
+    use std::cell::OnceCell;
     use std::cell::RefCell;
     use std::io::IoSliceMut;
+
+    #[cfg(target_arch = "aarch64")]
+    const NT_ARM_PAC_MASK: usize = 0x406;
+
+    #[cfg(target_arch = "aarch64")]
+    #[repr(C)]
+    #[derive(Default)]
+    struct UserPacMask {
+        _data_mask: u64,
+        instruction_mask: u64,
+    }
 
     /// Live Linux process capture via ptrace.
     pub struct LinuxLiveCapture {
         stack_size: usize,
         stack_buffer: RefCell<Vec<u8>>,
+        #[cfg(target_arch = "aarch64")]
+        code_pointer_mask: OnceCell<u64>,
     }
 
     impl LinuxLiveCapture {
@@ -44,6 +59,8 @@ mod linux_live {
             Self {
                 stack_size: stack_size.get(),
                 stack_buffer: RefCell::new(Vec::new()),
+                #[cfg(target_arch = "aarch64")]
+                code_pointer_mask: OnceCell::new(),
             }
         }
 
@@ -66,13 +83,24 @@ mod linux_live {
                 }
             })?;
             let nix_tid = Pid::from_raw(raw_tid);
-            let regs = ptrace::getregs(nix_tid)
-                .map(|r| CapturedRegs::from_ptrace_regs(&r))
-                .map_err(|error| chronon_process::Error::NativeOperationFailed {
+            let raw_regs = ptrace::getregs(nix_tid).map_err(|error| {
+                chronon_process::Error::NativeOperationFailed {
                     operation: "read thread registers",
                     target: Some(tid.as_u64()),
                     code: error as i32,
-                })?;
+                }
+            })?;
+            let regs = CapturedRegs::from_ptrace_regs(&raw_regs);
+            #[cfg(target_arch = "aarch64")]
+            let regs = match regs {
+                CapturedRegs::Aarch64(aarch64_regs) => {
+                    let code_pointer_mask = *self
+                        .code_pointer_mask
+                        .get_or_init(|| read_code_pointer_mask(nix_tid).unwrap_or(u64::MAX));
+                    CapturedRegs::Aarch64(aarch64_regs.with_code_pointer_mask(code_pointer_mask))
+                }
+                regs => regs,
+            };
             let sp = regs.sp();
             let (stack_data, stack_len) = self.read_stack_memory(nix_tid, sp)?;
 
@@ -152,6 +180,44 @@ mod linux_live {
                 ))
             }
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn read_code_pointer_mask(tid: Pid) -> Option<u64> {
+        let mut pac_mask = UserPacMask::default();
+        let mut iov = nix::libc::iovec {
+            iov_base: (&raw mut pac_mask).cast(),
+            iov_len: std::mem::size_of::<UserPacMask>(),
+        };
+
+        // SAFETY: the traced thread is stopped, `iov` points to writable
+        // `UserPacMask` storage, and the kernel only writes up to `iov_len`.
+        let result = unsafe {
+            nix::libc::ptrace(
+                nix::libc::PTRACE_GETREGSET,
+                nix::libc::pid_t::from(tid),
+                NT_ARM_PAC_MASK as *mut nix::libc::c_void,
+                &raw mut iov,
+            )
+        };
+        if result == -1 {
+            tracing::trace!(
+                name: "ARM pointer authentication mask unavailable",
+                tid = tid.as_raw(),
+                error = %std::io::Error::last_os_error()
+            );
+            return None;
+        }
+        if iov.iov_len < std::mem::size_of::<UserPacMask>() {
+            tracing::debug!(
+                name: "ARM pointer authentication mask truncated",
+                tid = tid.as_raw(),
+                returned_bytes = iov.iov_len
+            );
+            return None;
+        }
+
+        Some(!pac_mask.instruction_mask)
     }
 
     impl ThreadCapture for LinuxLiveCapture {

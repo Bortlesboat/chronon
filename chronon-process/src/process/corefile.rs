@@ -50,6 +50,10 @@ const NT_FILE_ENTRY_SIZE: usize = 24;
 
 const DEFAULT_CORE_PAGE_SIZE: u64 = 0x1000;
 const MAX_CORE_PAGE_SIZE: u64 = 0x10000;
+#[cfg(target_arch = "aarch64")]
+const NT_ARM_PAC_MASK: u32 = 0x406;
+#[cfg(any(target_arch = "aarch64", test))]
+const ARM_PAC_MASK_SIZE: usize = 2 * std::mem::size_of::<u64>();
 
 /// `elf_siginfo` - signal info embedded in prstatus
 #[repr(C)]
@@ -1077,6 +1081,8 @@ impl CoreFileProcess {
     /// Returns an error if the ELF notes cannot be parsed.
     pub fn parse_thread_states(&self) -> Result<Vec<CoreThreadState>> {
         let mut thread_states = Vec::new();
+        #[cfg(target_arch = "aarch64")]
+        let mut code_pointer_mask = None;
 
         let elf = Elf::parse(&self.mmap).map_err(|source| Error::BinaryParse {
             format: BinaryFormat::ElfCore,
@@ -1089,6 +1095,19 @@ impl CoreFileProcess {
                 let note = note.map_err(|source| Error::CoreNoteParse { source })?;
                 if note.n_type == NT_PRSTATUS && note.name == "CORE" {
                     thread_states.push(Self::parse_prstatus(note.desc, self.ctx.le)?);
+                }
+                #[cfg(target_arch = "aarch64")]
+                if note.n_type == NT_ARM_PAC_MASK {
+                    code_pointer_mask = Some(parse_arm_code_pointer_mask(note.desc, self.ctx.le)?);
+                }
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if let Some(code_pointer_mask) = code_pointer_mask {
+            for thread_state in &mut thread_states {
+                if let CapturedRegs::Aarch64(regs) = &mut thread_state.regs {
+                    regs.code_pointer_mask = code_pointer_mask;
                 }
             }
         }
@@ -1172,6 +1191,24 @@ impl CoreFileProcess {
     }
 }
 
+#[cfg(any(target_arch = "aarch64", test))]
+fn parse_arm_code_pointer_mask(data: &[u8], endian: Endian) -> Result<u64> {
+    if data.len() < ARM_PAC_MASK_SIZE {
+        return Err(Error::InvalidData(format!(
+            "NT_ARM_PAC_MASK too small: {} bytes",
+            data.len()
+        )));
+    }
+
+    let instruction_mask = data
+        .pread_with::<u64>(std::mem::size_of::<u64>(), endian)
+        .map_err(|source| Error::CoreDataParse {
+            context: "NT_ARM_PAC_MASK".to_string(),
+            source: Box::new(source),
+        })?;
+    Ok(!instruction_mask)
+}
+
 impl ProcessMemory for CoreFileProcess {
     fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()> {
         self.read_impl(addr.as_usize() as u64, buf)
@@ -1226,6 +1263,26 @@ mod tests {
 
     fn push_u64(data: &mut Vec<u8>, value: u64) {
         data.extend_from_slice(&value.to_ne_bytes());
+    }
+
+    #[test]
+    fn arm_code_pointer_mask_inverts_kernel_instruction_mask() {
+        let instruction_mask = 0x007f_0000_0000_0000_u64;
+        let mut data = 0_u64.to_ne_bytes().to_vec();
+        data.extend_from_slice(&instruction_mask.to_ne_bytes());
+
+        assert_eq!(
+            parse_arm_code_pointer_mask(&data, NATIVE_ENDIAN).unwrap(),
+            !instruction_mask
+        );
+    }
+
+    #[test]
+    fn arm_code_pointer_mask_rejects_truncated_note() {
+        let error = parse_arm_code_pointer_mask(&[0; ARM_PAC_MASK_SIZE - 1], NATIVE_ENDIAN)
+            .expect_err("truncated PAC mask note must fail");
+
+        assert!(matches!(error, Error::InvalidData(_)));
     }
 
     #[test]

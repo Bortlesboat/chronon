@@ -30,13 +30,52 @@ pub struct Aarch64Regs {
     pub fp: u64,
     /// Link register (LR / x30) - contains return address
     pub lr: u64,
+    /// Bits that may contain code addresses after stripping pointer authentication.
+    ///
+    /// This uses framehop's keep-mask convention. Linux exposes the inverse
+    /// (the bits occupied by PAC signatures) through `NT_ARM_PAC_MASK`.
+    pub code_pointer_mask: u64,
 }
 
 impl Aarch64Regs {
     /// Create new aarch64 registers
     #[must_use]
     pub fn new(pc: u64, sp: u64, fp: u64, lr: u64) -> Self {
-        Self { pc, sp, fp, lr }
+        Self {
+            pc,
+            sp,
+            fp,
+            lr,
+            code_pointer_mask: u64::MAX,
+        }
+    }
+
+    /// Set the mask of bits that may contain code addresses.
+    #[must_use]
+    pub fn with_code_pointer_mask(mut self, code_pointer_mask: u64) -> Self {
+        self.code_pointer_mask = code_pointer_mask;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Aarch64Regs;
+
+    #[test]
+    fn aarch64_code_pointer_mask_defaults_to_all_bits() {
+        assert_eq!(Aarch64Regs::new(1, 2, 3, 4).code_pointer_mask, u64::MAX);
+    }
+
+    #[test]
+    fn aarch64_code_pointer_mask_can_be_set() {
+        let expected = !0x007f_0000_0000_0000;
+        assert_eq!(
+            Aarch64Regs::new(1, 2, 3, 4)
+                .with_code_pointer_mask(expected)
+                .code_pointer_mask,
+            expected
+        );
     }
 }
 

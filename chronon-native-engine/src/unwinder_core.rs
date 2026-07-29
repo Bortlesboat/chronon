@@ -403,7 +403,10 @@ impl NativeUnwinderCore {
     fn convert_regs(regs: &CapturedRegs) -> crate::Result<(u64, FramehopUnwindRegs)> {
         match regs {
             CapturedRegs::Aarch64(r) => {
+                #[cfg(target_os = "macos")]
                 let mask = ptr_auth_mask();
+                #[cfg(not(target_os = "macos"))]
+                let mask = PtrAuthMask(r.code_pointer_mask);
                 let unwind_regs = framehop::aarch64::UnwindRegsAarch64::new_with_ptr_auth_mask(
                     mask, r.lr, r.sp, r.fp,
                 );
@@ -499,11 +502,6 @@ fn ptr_auth_mask() -> PtrAuthMask {
         let mask_bits = 64 - addr_bits;
         PtrAuthMask(u64::MAX >> mask_bits)
     })
-}
-
-#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
-fn ptr_auth_mask() -> PtrAuthMask {
-    PtrAuthMask(u64::MAX)
 }
 
 fn framehop_cache_shard(addr: u64) -> usize {
