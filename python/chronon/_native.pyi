@@ -1,13 +1,11 @@
 """Type stubs for the chronon._native extension module."""
 
-from __future__ import annotations
-
 from os import PathLike
-from typing import Any, TypeAlias
+from typing import Any
 
 from chronon.types import ProcessRecordStream, Profile, ProfileProcessJob, SamplingMode
 
-PathLikeStr: TypeAlias = str | PathLike[str]
+type PathLikeStr = str | PathLike[str]
 types: Any
 
 def profile_process(

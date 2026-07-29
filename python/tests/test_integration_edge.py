@@ -13,12 +13,12 @@ from chronon.types import Profiler
 from .helpers import (
     ScriptFactory,
     ServerSocketFixture,
-    managed_subprocess,
     _wait_for_signal,
-    retry_sample,
-    find_thread_with_function,
-    count_threads_at,
     assert_frame_matches,
+    count_threads_at,
+    find_thread_with_function,
+    managed_subprocess,
+    retry_sample,
 )
 
 

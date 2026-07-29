@@ -10,15 +10,16 @@ import html
 import json
 import opcode as opcode_module
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, TYPE_CHECKING, Iterable, TypeAlias, TypedDict, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 if TYPE_CHECKING:
     from chronon.types import CollapsedStack, Profile
 
-OpcodeNames: TypeAlias = dict[int, str]
-OpcodeDeopt: TypeAlias = dict[int, int]
-OpcodeMapping: TypeAlias = dict[str, OpcodeNames | OpcodeDeopt]
+type OpcodeNames = dict[int, str]
+type OpcodeDeopt = dict[int, int]
+type OpcodeMapping = dict[str, OpcodeNames | OpcodeDeopt]
 
 
 class OpcodeRow(TypedDict):
@@ -26,10 +27,10 @@ class OpcodeRow(TypedDict):
     positions: dict[str, int]
 
 
-LineTimeByLine: TypeAlias = dict[int, int]
-LineOpcodeRows: TypeAlias = dict[int, dict[int, OpcodeRow]]
-FlamegraphNode: TypeAlias = dict[str, Any]
-FlamegraphChildren: TypeAlias = dict[str, FlamegraphNode]
+type LineTimeByLine = dict[int, int]
+type LineOpcodeRows = dict[int, dict[int, OpcodeRow]]
+type FlamegraphNode = dict[str, Any]
+type FlamegraphChildren = dict[str, FlamegraphNode]
 
 # Cache for static assets
 _STATIC_CACHE: dict[str, str] = {}
@@ -296,21 +297,21 @@ def render_heatmap_html(
     bytecode_btn = ""
     spec_btn = ""
     if has_opcodes:
-        bytecode_btn = """
-            <button class="bytecode-expand-all" id="toggle-all-bytecode" onclick="chrononToggleAllBytecode('{}')">
+        bytecode_btn = f"""
+            <button class="bytecode-expand-all" id="toggle-all-bytecode" onclick="chrononToggleAllBytecode('{widget_id}')">
                 <span class="expand-icon">▶</span> Bytecode
             </button>
-        """.format(widget_id)
+        """
         spec_btn = f'<button class="toggle-btn" data-mode="spec" onclick="chrononToggle(\'{widget_id}\', \'spec\')">Specialization</button>'
 
     # Build runtime stats HTML with progress bars
     def stat_bar(label: str, pct: float, color_class: str, title: str) -> str:
         width = min(100, max(0, pct))
-        return f'''<div class="stat-bar {color_class}" title="{title}">
+        return f"""<div class="stat-bar {color_class}" title="{title}">
             <span class="stat-bar-label">{label}</span>
             <div class="stat-bar-track"><div class="stat-bar-fill" style="width: {width}%;"></div></div>
             <span class="stat-bar-value">{pct:.1f}%</span>
-        </div>'''
+        </div>"""
 
     runtime_stats_html = '<div class="runtime-stats">'
     # GIL Held - always show
@@ -505,7 +506,7 @@ def render_heatmap_html(
 
     # Flamegraph tab content
     flamegraph_container_id = f"{widget_id}-flamegraph"
-    html_parts.append(f'''
+    html_parts.append(f"""
     <div class="tab-content" data-tab="flamegraph">
         <div class="flamegraph-toolbar">
             <button onclick="chrononResetFlamegraph('{widget_id}')">Reset Zoom</button>
@@ -518,7 +519,7 @@ def render_heatmap_html(
         </div>
         <div class="flamegraph-container" id="{flamegraph_container_id}"></div>
     </div>
-    ''')
+    """)
 
     html_parts.append("</div>")  # chronon-profile
 

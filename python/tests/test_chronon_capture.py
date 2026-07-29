@@ -5,13 +5,13 @@ import os
 import time
 from pathlib import Path
 
-import chronon
 import pytest
 
+import chronon
 from chronon import (
     profile_process,
-    read_profile,
     profile_self,
+    read_profile,
     stream_process,
 )
 from chronon.types import FrameSnapshot, JobState
@@ -118,7 +118,7 @@ class TestProcessCaptureAPI:
 
         try:
             job.wait(timeout=1.0)
-        except Exception:
+        except Exception:  # noqa: S110, BLE001
             pass
 
     def test_profile_process_rejects_overflow_duration(self, tmp_path: Path) -> None:

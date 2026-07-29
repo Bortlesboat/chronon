@@ -5,19 +5,18 @@ Uses socket-based synchronization for deterministic sampling.
 
 import sys
 
-
 from chronon.types import Profiler
 
 from .helpers import (
     ScriptFactory,
     ServerSocketFixture,
-    managed_subprocess,
     _wait_for_signal,
-    retry_sample,
+    assert_frame_matches,
+    count_threads_at,
     find_frame,
     get_function_names,
-    count_threads_at,
-    assert_frame_matches,
+    managed_subprocess,
+    retry_sample,
 )
 
 

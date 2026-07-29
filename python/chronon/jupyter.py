@@ -5,20 +5,21 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Any, Callable, TypeAlias, cast
+from collections.abc import Callable
+from typing import Any, cast
 
 from . import profile_self
 from ._native import read_profile
 from .types import SamplingMode
 from .visualization import render_heatmap_html
 
-MagicCallable: TypeAlias = Callable[..., Any]
-MagicDecorator: TypeAlias = Callable[[MagicCallable], MagicCallable]
+type MagicCallable = Callable[..., Any]
+type MagicDecorator = Callable[[MagicCallable], MagicCallable]
 
 try:
-    from IPython.core.magic import Magics, magics_class, cell_magic
+    from IPython.core.magic import Magics, cell_magic, magics_class
     from IPython.core.magic_arguments import argument, magic_arguments, parse_argstring
-    from IPython.display import display, HTML
+    from IPython.display import HTML, display
 
     HAS_IPYTHON = True
 except ImportError:
@@ -112,7 +113,7 @@ if HAS_IPYTHON:
             # Ensure profiler worker has started before running target code.
             time.sleep(self._EXEC_START_DELAY_SECS)
             code_obj = compile(cell, code_path, "exec")
-            exec(code_obj, self.shell.user_ns, self.shell.user_ns)
+            exec(code_obj, self.shell.user_ns, self.shell.user_ns)  # noqa: S102
 
         def _copy_output_if_requested(
             self, profile_path: str, output: str | None
@@ -218,8 +219,6 @@ else:
     class ProfileMagic:
         """Stub ProfileMagic when IPython is not available."""
 
-        pass
-
 
 def load_ipython_extension(ipython: Any) -> None:
     """Load the extension."""
@@ -233,4 +232,3 @@ def load_ipython_extension(ipython: Any) -> None:
 
 def unload_ipython_extension(ipython: Any) -> None:
     """Unload the extension."""
-    pass

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from importlib.metadata import PackageNotFoundError, version
 import os
 import warnings
+from importlib.metadata import PackageNotFoundError, version
 from os import PathLike
 from typing import Any
 
-from ._native import is_python_process, profile_process, read_profile, stream_process
 from . import types
+from ._native import is_python_process, profile_process, read_profile, stream_process
 
 _PROFILE_SELF_WAIT_TIMEOUT_SECS = 10.0
 _PROFILE_SELF_DURATION_GRACE_SECS = 5.0
@@ -58,7 +58,12 @@ class _ProfileSelfContext:
         )
         return self._job
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: types._ExcType,  # noqa: PYI036
+        exc: types._ExcVal,  # noqa: PYI036
+        tb: types._ExcTb,  # noqa: PYI036
+    ) -> None:
         if self._job is None:
             return
         wait_timeout = (
@@ -134,14 +139,14 @@ def stream_self(
 
 
 __all__ = [
-    "types",
+    "is_python_process",
+    "open",
     "profile_process",
     "profile_self",
+    "read_profile",
     "stream_process",
     "stream_self",
-    "is_python_process",
-    "read_profile",
-    "open",
+    "types",
 ]
 
 try:

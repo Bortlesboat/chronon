@@ -2,7 +2,6 @@
 
 from pathlib import Path
 
-
 from chronon import read_profile
 from chronon.types import Frame
 

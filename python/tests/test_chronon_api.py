@@ -72,7 +72,7 @@ class TestImports:
             "__package__": "sentinel.package",
             "__doc__": "sentinel doc",
         }
-        exec("from chronon.types import *", namespace)
+        exec("from chronon.types import *", namespace)  # noqa: S102
         assert namespace["__package__"] == "sentinel.package"
         assert namespace["__doc__"] == "sentinel doc"
 

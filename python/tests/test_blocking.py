@@ -12,7 +12,6 @@ from chronon import read_profile
 
 from .helpers import profile_process_blocking, spawn_test_subprocess
 
-
 PROFILING_DURATION_SEC = 1.0
 
 
@@ -44,7 +43,7 @@ class TestBlockingModeStackAccuracy:
 
     # Line numbers where fibonacci_generator should NOT be in the stack
     # Socket injection adds 5 lines offset
-    ARITHMETIC_LINES = {15, 16, 17, 18}
+    ARITHMETIC_LINES = {15, 16, 17, 18}  # noqa: RUF012
 
     def test_generator_not_under_consumer_arithmetic(self, tmp_path: Path) -> None:
         """Test that fibonacci_generator doesn't appear when consume_generator does arithmetic."""

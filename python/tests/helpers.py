@@ -10,17 +10,14 @@ import sys
 import sysconfig
 import textwrap
 import time
+from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 from typing import (
     Any,
-    Callable,
-    Generator,
-    Iterator,
     Literal,
     NamedTuple,
     NewType,
     Protocol,
-    TypeAlias,
 )
 
 import pytest
@@ -32,15 +29,15 @@ SHORT_TIMEOUT = 10.0
 FIFO_TIMEOUT = SHORT_TIMEOUT
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ThreadId = NewType("ThreadId", int)
-ThreadSample: TypeAlias = list[ThreadSnapshot]
-FramePredicate: TypeAlias = Callable[[FrameSnapshot], bool]
-SamplePredicate: TypeAlias = Callable[[ThreadSample], bool]
-ScriptFactory: TypeAlias = Callable[[str], Path]
-ServerSocketFixture: TypeAlias = tuple[socket.socket, int]
-AnyPopen: TypeAlias = subprocess.Popen[Any]
-TextPopen: TypeAlias = subprocess.Popen[str]
-BinaryPopen: TypeAlias = subprocess.Popen[bytes]
-PopenArgs: TypeAlias = list[str]
+type ThreadSample = list[ThreadSnapshot]
+type FramePredicate = Callable[[FrameSnapshot], bool]
+type SamplePredicate = Callable[[ThreadSample], bool]
+type ScriptFactory = Callable[[str], Path]
+type ServerSocketFixture = tuple[socket.socket, int]
+type AnyPopen = subprocess.Popen[Any]
+type TextPopen = subprocess.Popen[str]
+type BinaryPopen = subprocess.Popen[bytes]
+type PopenArgs = list[str]
 
 
 class SupportsSample(Protocol):
@@ -415,7 +412,7 @@ def _wait_for_signal(
                     f"Expected: {expected!r}, Got: {buffer[-200:]!r}"
                 )
             buffer += chunk
-        except socket.timeout:
+        except TimeoutError:
             raise RuntimeError(
                 f"Timeout waiting for signal. "
                 f"Expected: {expected!r}, Got: {buffer[-200:]!r}"
@@ -457,7 +454,7 @@ def _wait_for_signals(
                     f"Expected: {expected_signals!r}, Got: {buffer[-200:]!r}"
                 )
             buffer += chunk
-        except socket.timeout:
+        except TimeoutError:
             raise RuntimeError(
                 f"Timeout waiting for signals. "
                 f"Expected: {expected_signals!r}, Got: {buffer[-200:]!r}"
@@ -546,7 +543,7 @@ def spawn_child_process(
             try:
                 with open(fifo, "r") as fifo_file:
                     response_holder[0] = fifo_file.read()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 error_holder[0] = e
 
         read_thread = threading.Thread(target=read_fifo, daemon=True)
@@ -806,7 +803,7 @@ def retry_sample(
             last_sample = sample
             if predicate(sample):
                 return sample
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             last_error = e
 
     msg = f"Predicate not satisfied after {timeout}s"

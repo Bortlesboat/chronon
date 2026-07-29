@@ -12,17 +12,17 @@ from chronon import read_profile
 from chronon.types import FrameSnapshot, Profiler, ThreadSnapshot
 
 from .helpers import (
-    ScriptFactory,
     RustHybridFixturePaths,
+    ScriptFactory,
     ServerSocketFixture,
-    build_rust_hybrid_fixture,
-    managed_subprocess,
     _wait_for_signal,
     _wait_for_signals,
-    retry_sample,
     assert_frame_matches,
+    build_rust_hybrid_fixture,
+    managed_subprocess,
     profile_process_blocking,
     require_native_attach_permissions,
+    retry_sample,
 )
 
 RUST_HYBRID_SOURCE_SUFFIX = "tests/fixtures/rust_hybrid_ctypes/lib.rs"
@@ -270,7 +270,9 @@ class TestProfileRecording:
                     if all(name in row.stack for name in ("outer", "middle", "leaf"))
                 )
                 names = [frame.split(" (", 1)[0] for frame in matching_stack.split(";")]
-                assert names.index("outer") < names.index("middle") < names.index("leaf")
+                assert (
+                    names.index("outer") < names.index("middle") < names.index("leaf")
+                )
                 assert payload.self_line_times.get(9, 0) > 0
                 assert 15 not in payload.self_line_times
 
