@@ -202,16 +202,14 @@ mod tests {
         let temp_dir = TempDir::new().expect("tempdir");
         let output = temp_dir.path().join("loop");
         symlink(&output, &output).expect("create symlink loop");
-        let expected_error = output
-            .metadata()
-            .expect_err("symlink loop must fail")
-            .to_string();
+        let expected_error = output.metadata().expect_err("symlink loop must fail");
 
         let error = validate_replay_output_path(&output, std::iter::empty())
             .expect_err("identity errors must not be treated as absent paths");
         assert_eq!(error.to_string(), "Chronon couldn't inspect a replay path.");
-        let rendered = error.render();
-        assert!(rendered.contains(&output.display().to_string()));
-        assert!(rendered.contains(&expected_error));
+        let expected_cause = format!("{}: {expected_error}", output.display());
+        assert!(miette::Diagnostic::related(&error)
+            .expect("identity error must be retained as a related diagnostic")
+            .any(|related| related.to_string() == expected_cause));
     }
 }

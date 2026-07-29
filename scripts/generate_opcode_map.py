@@ -11,7 +11,6 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
-
 QUERY = (
     "import json, opcode, sys; "
     "print(json.dumps({'version': list(sys.version_info[:3]), 'opname': list(opcode.opname)}))"
@@ -41,13 +40,19 @@ def resolve_python(arg: str) -> tuple[Path, dict[str, str]]:
 def load_table(arg: str) -> tuple[tuple[int, int], list[str]]:
     python, env = resolve_python(arg)
     result = subprocess.run(
-        [str(python), "-c", QUERY], env=env, capture_output=True, text=True, check=True,
+        [str(python), "-c", QUERY],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     payload = json.loads(result.stdout)
     major, minor, *_ = payload["version"]
     names = payload["opname"]
     if len(names) < 256:
-        raise SystemExit(f"{python}: expected at least 256 opcode names, got {len(names)}")
+        raise SystemExit(
+            f"{python}: expected at least 256 opcode names, got {len(names)}"
+        )
     return (major, minor), names[:256]
 
 
@@ -103,7 +108,9 @@ def main() -> None:
     for arg in args.pythons:
         version, names = load_table(arg)
         if version in tables and tables[version] != names:
-            raise SystemExit(f"duplicate version {version} produced different opcode tables")
+            raise SystemExit(
+                f"duplicate version {version} produced different opcode tables"
+            )
         tables[version] = names
 
     sys.stdout.write(emit_module(tables))

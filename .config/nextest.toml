@@ -1,5 +1,7 @@
 [profile.default]
 fail-fast = false
+global-timeout = "45m"
+slow-timeout = { period = "30s", terminate-after = 4, grace-period = "10s" }
 
 # Test binaries that spawn chronon, ptrace-attach to Python, or otherwise race
 # scheduler timing get bounded retries. The pure harness and workspace lib tests
@@ -12,6 +14,8 @@ filter = """
     | binary(test_thread_events)
     | binary(test_control_cli)
     | binary(integration)
+    | test(observes_root_exec_after_initial_trace_release)
+    | test(macos_releases_trace_before_wrapper_forks)
 """
 retries = { count = 3, backoff = "exponential", delay = "1s", jitter = true }
 

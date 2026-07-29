@@ -3156,8 +3156,16 @@ mod run_spawn_process {
         let (listener, port) = create_server_socket_ephemeral();
         let (wrapper_path, temp_dir) = build_forking_wrapper(1);
         let script_path = temp_dir.path().join("test_script.py");
-        std::fs::write(&script_path, socket_ready_profiled_sleep_script(port, 30))
-            .expect("Failed to write wrapped Python script");
+        let sleep_secs = if is_binary_run_args(extra_args) {
+            BINARY_CONTROL_TARGET_SLEEP_SECS
+        } else {
+            30
+        };
+        std::fs::write(
+            &script_path,
+            socket_ready_profiled_sleep_script(port, sleep_secs),
+        )
+        .expect("Failed to write wrapped Python script");
 
         run_spawn_test(
             extra_args,

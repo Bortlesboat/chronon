@@ -88,7 +88,9 @@ def main() -> None:
     stop_at = time.monotonic() + args.seconds
     ready = threading.Barrier(args.threads + 1)
     threads = [
-        threading.Thread(target=WORKERS[idx], args=(ready, stop_at), name=f"worker-{idx:02d}")
+        threading.Thread(
+            target=WORKERS[idx], args=(ready, stop_at), name=f"worker-{idx:02d}"
+        )
         for idx in range(args.threads)
     ]
 

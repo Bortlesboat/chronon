@@ -63,6 +63,7 @@ pub(super) struct SampleLoopContext<'a> {
     pub(super) timing: &'a SampleTiming,
     pub(super) running: &'a AtomicBool,
     pub(super) show_stats: bool,
+    #[cfg(target_os = "linux")]
     pub(super) syscalls: bool,
     pub(super) control: Option<&'a mut ControlChannel>,
     pub(super) snapshot: SnapshotSink<'a>,

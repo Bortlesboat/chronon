@@ -182,9 +182,11 @@ impl ProcessController {
         });
 
         for thread_port in current_threads {
-            if !self.threads.contains_key(&thread_port) {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.threads.entry(thread_port)
+            {
                 debug!(target: "chronon::mach::thread", thread_port, "new thread discovered");
-                self.threads.insert(thread_port, ThreadState::Running);
+                entry.insert(ThreadState::Running);
             } else {
                 // Already tracked, release the duplicate send right
                 unsafe { mach_port_deallocate(mach_task_self(), thread_port) };

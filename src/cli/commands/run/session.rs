@@ -300,6 +300,7 @@ fn run_profiling_loop(
             timing: &timing,
             running: &session.running,
             show_stats: session.config.stats_format.is_some(),
+            #[cfg(target_os = "linux")]
             syscalls: session.config.opts.capture.syscalls(),
             control: control_channel.as_mut(),
             snapshot: snapshot_sink,

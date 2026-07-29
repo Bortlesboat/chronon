@@ -480,11 +480,10 @@ pub(super) fn attached_pid_startup_diagnostic(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     fn classification_error(code: i32) -> StartupError {
         StartupError::Classification {
             pid: 123,
@@ -495,7 +494,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn startup_errors_preserve_typed_permission_category() {
         assert!(classification_error(libc::EACCES).is_permission_denied());

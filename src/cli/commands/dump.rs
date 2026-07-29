@@ -249,6 +249,7 @@ struct RenderedDump {
 
 trait CollectedDump {
     fn has_frames(&self) -> bool;
+    #[cfg(target_os = "linux")]
     fn thread_states(&self) -> impl Iterator<Item = (NativeThreadId, ThreadStatus)> + '_;
 }
 
@@ -262,6 +263,7 @@ impl CollectedDump for Vec<chronon::InterpreterResult> {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn thread_states(&self) -> impl Iterator<Item = (NativeThreadId, ThreadStatus)> + '_ {
         self.iter()
             .flat_map(|interpreter| &interpreter.threads)
@@ -277,6 +279,7 @@ impl CollectedDump for RenderedDump {
             .any(|thread| !thread.frames.is_empty())
     }
 
+    #[cfg(target_os = "linux")]
     fn thread_states(&self) -> impl Iterator<Item = (NativeThreadId, ThreadStatus)> + '_ {
         self.interpreters
             .iter()
@@ -461,6 +464,7 @@ struct DumpHeader {
 }
 
 impl DumpHeader {
+    #[cfg(target_os = "linux")]
     fn new(source_desc: String, command_line: Option<String>) -> Self {
         Self {
             source_desc,

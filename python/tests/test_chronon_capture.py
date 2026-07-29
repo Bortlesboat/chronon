@@ -2,6 +2,7 @@
 
 import inspect
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -71,7 +72,9 @@ class TestProcessCaptureAPI:
 
         assert int.from_bytes(output_path.read_bytes()[52:56], "little") == 0
 
-    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="requires non-UTF-8 filesystem paths"
+    )
     def test_profile_process_preserves_non_utf8_output_path(
         self, tmp_path: Path
     ) -> None:

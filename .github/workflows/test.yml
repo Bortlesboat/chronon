@@ -10,52 +10,29 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
+  CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
   RUST_LOG: "debug"
   DEBUGINFOD_URLS: ""
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  linux-image:
-    runs-on: ubuntu-24.04
-    name: Prepare Linux CI image
-
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Build CI image
-        run: |
-          registry=localhost:5000
-          image="$registry/chronon-ci-github:latest"
-
-          if ! docker inspect chronon-ci-registry >/dev/null 2>&1; then
-            docker run -d \
-              --restart unless-stopped \
-              -p 127.0.0.1:5000:5000 \
-              --name chronon-ci-registry \
-              registry:2
-          fi
-          docker start chronon-ci-registry >/dev/null 2>&1 || true
-
-          docker build -t "$image" -f Dockerfile.ci .
-          docker push "$image"
-
   fmt:
     runs-on: ubuntu-24.04
-    needs: linux-image
-    container:
-      image: localhost:5000/chronon-ci-github:latest
 
     name: Format
+    timeout-minutes: 10
 
     steps:
-      - name: Remember workspace owner
-        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
-
       - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
@@ -63,38 +40,67 @@ jobs:
         with:
           components: rustfmt
 
-      - name: Cache cargo registry
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-fmt-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-fmt-
-
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Restore workspace ownership
-        if: always()
-        run: |
-          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
-          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
+      - name: Verify lockfile
+        run: cargo metadata --locked --format-version 1 --no-deps >/dev/null
 
   clippy:
     runs-on: ubuntu-24.04
-    needs: linux-image
-    container:
-      image: localhost:5000/chronon-ci-github:latest
 
     name: Clippy
+    timeout-minutes: 30
 
     steps:
-      - name: Remember workspace owner
-        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
+      - uses: actions/checkout@v6
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
+
+      - name: Run clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  clippy-macos:
+    runs-on: macos-15
+
+    name: Clippy (macOS)
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
+
+      - name: Run clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  clippy-linux-arm:
+    runs-on: ubuntu-24.04-arm
+
+    name: Clippy (Linux ARM64)
+    timeout-minutes: 30
+
+    steps:
       - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
@@ -102,245 +108,281 @@ jobs:
         with:
           components: clippy
 
-      - name: Cache cargo registry
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-clippy-
+      - name: Configure Linux ARM64 host
+        run: |
+          test "$(uname -m)" = aarch64
+          curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+            sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y python3.13 python3.13-dev
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Restore workspace ownership
-        if: always()
-        run: |
-          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
-          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
-
-  compile:
-    runs-on: ubuntu-24.04
-    needs: [fmt, clippy]
-    container:
-      image: localhost:5000/chronon-ci-github:latest
-
-    name: Compile
-
-    steps:
-      - name: Remember workspace owner
-        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
-
-      - uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-compile-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-compile-
-
-      - name: Build workspace
-        run: cargo build --workspace
-
-      - name: Restore workspace ownership
-        if: always()
-        run: |
-          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
-          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
+        env:
+          PYO3_PYTHON: /usr/bin/python3.13
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   doc:
     runs-on: ubuntu-24.04
-    needs: [fmt, clippy]
-    container:
-      image: localhost:5000/chronon-ci-github:latest
 
     name: Documentation
+    timeout-minutes: 30
 
     steps:
-      - name: Remember workspace owner
-        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
-
       - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo registry
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-doc-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-doc-
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
 
       - name: Build docs
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+
+      - name: Run doctests
+        run: cargo test --locked --workspace --doc
 
       - name: Install uv
-        run: curl -LsSf https://astral.sh/uv/0.11.26/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.26"
+          enable-cache: true
 
       - name: Build documentation site
         run: uv run --isolated --no-project --with zensical python -m zensical build
 
-      - name: Restore workspace ownership
-        if: always()
-        run: |
-          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
-          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
+  python-quality:
+    runs-on: ubuntu-latest
+    name: Python quality
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.26"
+          enable-cache: true
+
+      - name: Check Python formatting
+        run: uvx --from ruff==0.16.1 ruff format --check python scripts
+
+      - name: Lint Python
+        run: uvx --from ruff==0.16.1 ruff check python scripts
+
+      - name: Type-check Python
+        run: >-
+          uvx --from ty==0.0.65
+          --with pytest==9.1.1
+          --with ipython==9.16.0
+          ty check python
 
   test:
     runs-on: ubuntu-24.04
-    needs: [compile, doc]
-    container:
-      image: localhost:5000/chronon-ci-github:latest
-      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         python-version:
           - name: "3.13"
             executable: "/usr/bin/python3.13"
+            packages: "python3.13 python3.13-dev python3.13-dbg"
           - name: "3.14"
             executable: "/usr/bin/python3.14"
+            packages: "python3.14 python3.14-dev python3.14-dbg"
           - name: "3.14t"
             executable: "/usr/bin/python3.14t"
+            packages: "python3.14 python3.14-dev python3.14-dbg python3.14-nogil libpython3.14-nogil"
           - name: "3.15"
             executable: "/usr/bin/python3.15"
+            packages: "python3.15 python3.15-dev python3.15-dbg"
           - name: "3.15t"
             executable: "/usr/bin/python3.15t"
+            packages: "python3.15 python3.15-dev python3.15-dbg python3.15-nogil libpython3.15-nogil"
 
     name: Test (Python ${{ matrix.python-version.name }})
 
     steps:
-      - name: Remember workspace owner
-        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
-
       - uses: actions/checkout@v6
-
-      - name: Verify Python
-        run: ${{ matrix.python-version.executable }} --version
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Verify pre-installed nextest
-        run: cargo nextest --version
-
-      - name: Cache cargo registry
-        uses: actions/cache@v5
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ matrix.python-version.name }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-${{ matrix.python-version.name }}-
+          tool: cargo-nextest@0.9.140
 
-      - name: Build
-        run: cargo build --verbose
-        env:
-          PYO3_PYTHON: ${{ matrix.python-version.executable }}
-          PYTHON_SYS_EXECUTABLE: ${{ matrix.python-version.executable }}
+      - name: Configure Linux test host
+        run: |
+          curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+            sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y gdb libc6-dbg ${{ matrix.python-version.packages }}
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+
+      - name: Verify Python
+        run: ${{ matrix.python-version.executable }} --version
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
 
       - name: Run tests
-        run: cargo nextest run --workspace
+        id: tests
+        run: cargo nextest run --locked --workspace
         env:
           CHRONON_TEST_PYTHON: ${{ matrix.python-version.executable }}
           PYO3_PYTHON: ${{ matrix.python-version.executable }}
           PYTHON_SYS_EXECUTABLE: ${{ matrix.python-version.executable }}
 
-      - name: Upload JUnit report
+      - name: Summarize JUnit report
         if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: nextest-linux-${{ matrix.python-version.name }}
-          path: target/nextest/default/junit.xml
-          if-no-files-found: ignore
+        env:
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+        run: >-
+          python3 scripts/ci_junit_summary.py
+          target/nextest/default/junit.xml
+          "Linux / Python ${{ matrix.python-version.name }}"
 
-      - name: Restore workspace ownership
-        if: always()
+  test-linux-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - name: "3.13"
+            test-executable: "/usr/bin/python3.13-dbg"
+            wheel-executable: "/usr/bin/python3.13"
+            packages: "python3.13 python3.13-dev python3.13-dbg"
+            debug: true
+          - name: "3.14"
+            test-executable: "/usr/bin/python3.14-dbg"
+            wheel-executable: "/usr/bin/python3.14"
+            packages: "python3.14 python3.14-dev python3.14-dbg"
+            debug: true
+          - name: "3.14t"
+            test-executable: "/usr/bin/python3.14t"
+            wheel-executable: "/usr/bin/python3.14t"
+            packages: "python3.14 python3.14-dev python3.14-dbg python3.14-nogil libpython3.14-nogil"
+          - name: "3.15"
+            test-executable: "/usr/bin/python3.15-dbg"
+            wheel-executable: "/usr/bin/python3.15"
+            packages: "python3.15 python3.15-dev python3.15-dbg"
+            debug: true
+          - name: "3.15t"
+            test-executable: "/usr/bin/python3.15t"
+            wheel-executable: "/usr/bin/python3.15t"
+            packages: "python3.15 python3.15-dev python3.15-dbg python3.15-nogil libpython3.15-nogil"
+
+    name: Test Linux ARM64 (Python ${{ matrix.python-version.name }})
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.140
+
+      - name: Configure Linux ARM64 test host
         run: |
-          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
-          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
+          test "$(uname -m)" = aarch64
+          curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+            sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y gdb libc6-dbg ${{ matrix.python-version.packages }}
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+
+      - name: Verify Python interpreters
+        run: |
+          test -x ${{ matrix.python-version.test-executable }}
+          test -x ${{ matrix.python-version.wheel-executable }}
+          ${{ matrix.python-version.test-executable }} --version
+          ${{ matrix.python-version.wheel-executable }} --version
+          if [[ "${{ matrix.python-version.debug || false }}" == "true" ]]; then
+            ${{ matrix.python-version.test-executable }} -c \
+              'import sysconfig; assert sysconfig.get_config_var("Py_DEBUG") == 1'
+          fi
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
+
+      - name: Verify ARM64 native unwinding
+        run: >-
+          cargo nextest run --locked --workspace
+          -E 'test(native::test_native_unwinding_single_thread)'
+        env:
+          CHRONON_TEST_PYTHON: ${{ matrix.python-version.test-executable }}
+          PYO3_PYTHON: ${{ matrix.python-version.test-executable }}
+          PYTHON_SYS_EXECUTABLE: ${{ matrix.python-version.test-executable }}
+
+      - name: Run tests
+        id: tests
+        run: cargo nextest run --locked --workspace
+        env:
+          CHRONON_TEST_PYTHON: ${{ matrix.python-version.test-executable }}
+          PYO3_PYTHON: ${{ matrix.python-version.test-executable }}
+          PYTHON_SYS_EXECUTABLE: ${{ matrix.python-version.test-executable }}
+
+      - name: Summarize JUnit report
+        if: always()
+        env:
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+        run: >-
+          python3 scripts/ci_junit_summary.py
+          target/nextest/default/junit.xml
+          "Linux ARM64 / Python ${{ matrix.python-version.name }}"
 
   test-macos:
-    runs-on: macos-15
-    needs: [compile, doc]
-    timeout-minutes: 90
+    runs-on: ${{ matrix.python-version.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         python-version:
           - name: "3.13"
             version: "3.13"
+            runner: macos-15
           - name: "3.14"
             version: "3.14"
+            runner: macos-15
           - name: "3.14t"
             version: "3.14t"
+            runner: macos-15
           - name: "3.15"
             version: "3.15-dev"
+            runner: macos-15
           - name: "3.15t"
             version: "3.15-dev"
             freethreaded: true
+            runner: macos-15
 
     name: Test macOS (Python ${{ matrix.python-version.name }})
 
     env:
-      CARGO_TARGET_DIR: ../chronon-target
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
 
     steps:
-      - name: Clean runner workspace
-        run: |
-          workspace_parent="$(dirname "$GITHUB_WORKSPACE")"
-          cd "$RUNNER_TEMP"
-          # A cancelled sudo nextest run can leave root-owned compiler or test
-          # processes behind on this dedicated runner.
-          sudo -n pkill -9 -x cargo 2>/dev/null || true
-          sudo -n pkill -9 -x cargo-nextest 2>/dev/null || true
-          sudo -n pkill -9 -x rustc 2>/dev/null || true
-          sudo -n pkill -9 -f "$workspace_parent/chronon-target" 2>/dev/null || true
-          stale_fixture_pids="$(
-            ps -axww -o user=,pid=,command= | awk '
-              # Include the unprefixed native names used by older revisions.
-              $1 == "root" &&
-              ($0 ~ /\/var\/folders\/.*\/chronon-test-[[:alnum:]_-]+( |$)/ ||
-               $0 ~ /\/var\/folders\/.*\/(program|sleeper|fixture|fixture_cpp|fixture_rust)( |$)/ ||
-               $0 ~ /\/var\/folders\/.*\/spawn_(fixture|no_flag|native)( |$)/ ||
-               $0 ~ /\/var\/folders\/.*\/(test_script|rust_hybrid_fixture|deleted_runtime_script)\.py( |$)/ ||
-               $0 ~ /\/var\/folders\/.*\/(child|root_script|child_script)\.py( |$)/) {
-                print $2
-              }
-            '
-          )"
-          if [ -n "$stale_fixture_pids" ]; then
-            echo "Killing stale root-owned fixture processes: $stale_fixture_pids"
-            sudo -n kill -9 $stale_fixture_pids || true
-          fi
-          sudo -n rm -rf "$GITHUB_WORKSPACE" "$workspace_parent"/chronon-target
-          mkdir -p "$GITHUB_WORKSPACE"
-          sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
-
       - uses: actions/checkout@v6
-
-      - name: Add cargo to PATH
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Set up Python ${{ matrix.python-version.name }}
         uses: actions/setup-python@v6
@@ -348,6 +390,17 @@ jobs:
           python-version: ${{ matrix.python-version.version }}
           allow-prereleases: true
           freethreaded: ${{ matrix.python-version.freethreaded || false }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.140
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
 
       - name: Show host toolchain
         run: |
@@ -359,50 +412,23 @@ jobs:
           cargo nextest --version
 
       - name: Allow debugging the test Python
-        run: |
-          real="$(python -c 'import os, sys; print(os.path.realpath(sys.executable))')"
-          bindir="$(dirname "$real")"
-          plist="$RUNNER_TEMP/get_task_allow.plist"
-          cat > "$plist" <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-              <key>com.apple.security.get-task-allow</key>
-              <true/>
-          </dict>
-          </plist>
-          EOF
-          signed=0
-          for bin in \
-            "$bindir"/python* \
-            "$bindir"/../Resources/Python*.app/Contents/MacOS/Python*
-          do
-            if [ -f "$bin" ] && file "$bin" | grep -q "Mach-O"; then
-              echo "Re-signing $bin with get-task-allow"
-              sudo -n codesign --force --sign - --entitlements "$plist" "$bin"
-              codesign -d --entitlements :- "$bin" 2>/dev/null | \
-                /usr/bin/python3 -c 'import plistlib, sys; assert plistlib.loads(sys.stdin.buffer.read()).get("com.apple.security.get-task-allow") is True'
-              signed=$((signed + 1))
-            fi
-          done
-          test "$signed" -gt 0
+        run: scripts/codesign_macos_python.sh "$(command -v python)"
 
       - name: Build tests
         timeout-minutes: 20
-        run: cargo nextest run --workspace --no-run
+        run: cargo nextest run --locked --workspace --no-run
 
       - name: Run tests
+        id: tests
         run: |
           # Root can inspect a get-task-allow target without re-signing every
           # Cargo executable with a restricted debugger entitlement.
           sudo -n -E env \
             PATH="$PATH" \
             CHRONON_TEST_PYTHON="$(command -v python)" \
-            CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
             bash -c '
               set -m
-              cargo nextest run --workspace &
+              cargo nextest run --locked --workspace &
               nextest_pid=$!
 
               collect_descendants() {
@@ -444,62 +470,218 @@ jobs:
               exit "$status"
             '
 
-      - name: Clean Cargo target
+      - name: Summarize JUnit report
         if: always()
-        run: sudo -n rm -rf "$CARGO_TARGET_DIR"
+        env:
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+        run: >-
+          python3 scripts/ci_junit_summary.py
+          target/nextest/default/junit.xml
+          "macOS / Python ${{ matrix.python-version.name }}"
 
-  integration:
+  wheel-linux:
     runs-on: ubuntu-24.04
-    name: Integration
-    needs: [compile, doc]
-    container:
-      image: localhost:5000/chronon-ci-github:latest
-      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - name: "3.13"
+            executable: "/usr/bin/python3.13"
+            packages: "python3.13 python3.13-dev"
+          - name: "3.14"
+            executable: "/usr/bin/python3.14"
+            packages: "python3.14 python3.14-dev"
+          - name: "3.14t"
+            executable: "/usr/bin/python3.14t"
+            packages: "python3.14 python3.14-dev python3.14-nogil libpython3.14-nogil"
+          - name: "3.15"
+            executable: "/usr/bin/python3.15"
+            packages: "python3.15 python3.15-dev"
+          - name: "3.15t"
+            executable: "/usr/bin/python3.15t"
+            packages: "python3.15 python3.15-dev python3.15-nogil libpython3.15-nogil"
+
+    name: Wheel Linux (Python ${{ matrix.python-version.name }})
 
     steps:
-      - name: Remember workspace owner
-        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
-
       - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo registry
-        uses: actions/cache@v5
+      - name: Configure Linux wheel host
+        run: |
+          curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+            sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.python-version.packages }}
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-integration-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-integration-
+          version: "0.11.26"
+          enable-cache: true
+
+      - name: Build and smoke-test wheel
+        run: scripts/ci_wheel_smoke.sh ${{ matrix.python-version.executable }}
+
+  wheel-linux-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - name: "3.13"
+            executable: "/usr/bin/python3.13"
+            packages: "python3.13 python3.13-dev"
+          - name: "3.14"
+            executable: "/usr/bin/python3.14"
+            packages: "python3.14 python3.14-dev"
+          - name: "3.14t"
+            executable: "/usr/bin/python3.14t"
+            packages: "python3.14 python3.14-dev python3.14-nogil libpython3.14-nogil"
+          - name: "3.15"
+            executable: "/usr/bin/python3.15"
+            packages: "python3.15 python3.15-dev"
+          - name: "3.15t"
+            executable: "/usr/bin/python3.15t"
+            packages: "python3.15 python3.15-dev python3.15-nogil libpython3.15-nogil"
+
+    name: Wheel Linux ARM64 (Python ${{ matrix.python-version.name }})
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure Linux ARM64 wheel host
+        run: |
+          test "$(uname -m)" = aarch64
+          curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+            sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.python-version.packages }}
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.26"
+          enable-cache: true
+
+      - name: Build and smoke-test wheel
+        run: scripts/ci_wheel_smoke.sh ${{ matrix.python-version.executable }}
+
+  wheel-macos:
+    runs-on: ${{ matrix.python-version.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - name: "3.13"
+            version: "3.13"
+            runner: macos-15
+          - name: "3.14"
+            version: "3.14"
+            runner: macos-15
+          - name: "3.14t"
+            version: "3.14t"
+            runner: macos-15
+          - name: "3.15"
+            version: "3.15-dev"
+            runner: macos-15
+          - name: "3.15t"
+            version: "3.15-dev"
+            freethreaded: true
+            runner: macos-15
+
+    name: Wheel macOS (Python ${{ matrix.python-version.name }})
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Python ${{ matrix.python-version.name }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version.version }}
+          allow-prereleases: true
+          freethreaded: ${{ matrix.python-version.freethreaded || false }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Allow debugging the wheel Python
+        run: scripts/codesign_macos_python.sh "$(command -v python)"
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.26"
+          enable-cache: true
+
+      - name: Build and smoke-test wheel
+        run: scripts/ci_wheel_smoke.sh "$(command -v python)"
+
+  integration:
+    runs-on: ubuntu-24.04
+    name: Integration
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure Linux integration host
+        run: |
+          curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+            sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y \
+            gdb libc6-dbg \
+            python3.13 python3.13-dev python3.13-dbg \
+            python3.15 python3.15-dev python3.15-dbg
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
 
       - name: Build chronon
-        run: cargo build --verbose
+        run: cargo build --locked --verbose
+        env:
+          PYO3_PYTHON: /usr/bin/python3.13
+          PYTHON_SYS_EXECUTABLE: /usr/bin/python3.13
 
       - name: Run CLI option surface matrix
         run: bash scripts/ci_cli_smoke.sh direct /usr/bin/python3.13 /usr/bin/python3.15
 
-      - name: Restore workspace ownership
-        if: always()
-        run: |
-          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
-          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
-
   coverage:
     runs-on: ubuntu-24.04
     name: Coverage
-    needs: [compile, doc]
-    container:
-      image: localhost:5000/chronon-ci-github:latest
-      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    timeout-minutes: 60
 
     steps:
-      - name: Remember workspace owner
-        run: stat -c '%u:%g' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/workspace-owner"
-
       - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
@@ -512,33 +694,35 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.8.6
 
-      - name: Cache cargo registry
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-coverage-
+      - name: Configure Linux coverage host
+        run: |
+          curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+            sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y \
+            gdb libc6-dbg \
+            python3.13 python3.13-dev python3.13-dbg \
+            python3.15 python3.15-dev python3.15-dbg
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
 
       - name: Run coverage tests
-        run: |
-          set -euo pipefail
-          for py in /usr/bin/python3.13 /usr/bin/python3.14 /usr/bin/python3.14t /usr/bin/python3.15 /usr/bin/python3.15t; do
-            if [ -x "$py" ]; then
-              echo "Running tests with $py"
-              "$py" --version
-              PYO3_PYTHON="$py" PYTHON_SYS_EXECUTABLE="$py" CHRONON_TEST_PYTHON="$py" \
-                cargo llvm-cov --workspace --no-report -- --nocapture
-            fi
-          done
+        run: >-
+          cargo llvm-cov --locked --workspace --exclude chronon-py
+          --no-report -- --nocapture
+        env:
+          PYO3_PYTHON: /usr/bin/python3.13
+          PYTHON_SYS_EXECUTABLE: /usr/bin/python3.13
+          CHRONON_TEST_PYTHON: /usr/bin/python3.13
 
       - name: Verify gdb
         run: |
           command -v gdb >/dev/null || {
-            echo "::error::Install gdb on the self-hosted Linux runner before running CI."
+            echo "::error::gdb installation failed."
             exit 1
           }
 
@@ -547,45 +731,122 @@ jobs:
           PYO3_PYTHON: /usr/bin/python3.13
           PYTHON_SYS_EXECUTABLE: /usr/bin/python3.13
           CHRONON_TEST_PYTHON: /usr/bin/python3.13
-        run: bash scripts/ci_cli_smoke.sh coverage /usr/bin/python3.13 /usr/bin/python3.15
+          PYTHON315: /usr/bin/python3.15
+        run: bash scripts/ci_cli_smoke.sh coverage "$PYO3_PYTHON" "$PYTHON315"
 
       - name: Generate coverage report
         env:
           PYO3_PYTHON: /usr/bin/python3.13
           PYTHON_SYS_EXECUTABLE: /usr/bin/python3.13
         run: |
-          cargo llvm-cov report --lcov --output-path lcov.info \
-            -p chronon -p chronon-formats -p chronon-native-engine \
-            -p chronon-py -p chronon-python-engine -p chronon-process \
-            -p chronon-suspend -p chronon-unwind
-          cargo llvm-cov report --cobertura --output-path coverage.xml \
-            -p chronon -p chronon-formats -p chronon-native-engine \
-            -p chronon-py -p chronon-python-engine -p chronon-process \
-            -p chronon-suspend -p chronon-unwind
-          cargo llvm-cov report --summary-only \
-            -p chronon -p chronon-formats -p chronon-native-engine \
-            -p chronon-py -p chronon-python-engine -p chronon-process \
-            -p chronon-suspend -p chronon-unwind
+          packages=(
+            -p chronon
+            -p chronon-formats
+            -p chronon-native-engine
+            -p chronon-python-engine
+            -p chronon-process
+            -p chronon-suspend
+            -p chronon-unwind
+          )
+          cargo llvm-cov report --locked "${packages[@]}" \
+            --lcov --output-path lcov.info
+          cargo llvm-cov report --locked "${packages[@]}" \
+            --cobertura --output-path coverage.xml
+          cargo llvm-cov report --locked "${packages[@]}" \
+            --json --summary-only --output-path coverage-summary.json
+          cargo llvm-cov report --locked "${packages[@]}" \
+            --html --output-dir coverage-html
+
+      - name: Enforce 85% line coverage
+        id: coverage-threshold
+        env:
+          PYO3_PYTHON: /usr/bin/python3.13
+          PYTHON_SYS_EXECUTABLE: /usr/bin/python3.13
+        run: |
+          packages=(
+            -p chronon
+            -p chronon-formats
+            -p chronon-native-engine
+            -p chronon-python-engine
+            -p chronon-process
+            -p chronon-suspend
+            -p chronon-unwind
+          )
+          cargo llvm-cov report --locked "${packages[@]}" \
+            --json --summary-only --output-path /dev/null \
+            --fail-under-lines 85
+
+      - name: Summarize coverage
+        if: always()
+        env:
+          COVERAGE_OUTCOME: ${{ steps.coverage-threshold.outcome }}
+        run: python3 scripts/ci_coverage_summary.py coverage-summary.json 85
 
       - name: Upload coverage reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: coverage-reports
+          retention-days: 14
           path: |
             lcov.info
             coverage.xml
+            coverage-summary.json
+            coverage-html/
           if-no-files-found: ignore
 
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          files: lcov.info
-          fail_ci_if_error: false
+  ci-success:
+    name: CI success
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - fmt
+      - clippy
+      - clippy-macos
+      - clippy-linux-arm
+      - doc
+      - python-quality
+      - test
+      - test-linux-arm
+      - test-macos
+      - wheel-linux
+      - wheel-linux-arm
+      - wheel-macos
+      - integration
+      - coverage
 
-      - name: Restore workspace ownership
-        if: always()
+    steps:
+      - name: Verify required jobs
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          owner="$(cat "$RUNNER_TEMP/workspace-owner" 2>/dev/null || echo 1000:1004)"
-          chown -R "$owner" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$HOME" || true
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          jobs = json.loads(os.environ["NEEDS_JSON"])
+          failed = {
+              name: details["result"]
+              for name, details in jobs.items()
+              if details["result"] != "success"
+          }
+
+          summary = os.environ["GITHUB_STEP_SUMMARY"]
+          with open(summary, "a", encoding="utf-8") as output:
+              output.write("## CI result\n\n")
+              if failed:
+                  output.write("| Job | Result |\n| --- | --- |\n")
+                  for name, result in sorted(failed.items()):
+                      output.write(f"| `{name}` | **{result}** |\n")
+              else:
+                  output.write(f"All {len(jobs)} required job groups passed.\n")
+
+          if failed:
+              failures = ", ".join(
+                  f"{name}={result}" for name, result in sorted(failed.items())
+              )
+              print(f"::error title=Required CI jobs failed::{failures}")
+              sys.exit(1)
+          PY

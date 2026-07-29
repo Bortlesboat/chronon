@@ -113,8 +113,10 @@ pub enum Error {
 /// Needed where an error is logged through `Display` alone. Several variants
 /// here and in `chronon_process` name only their own context and leave the
 /// operating system cause to `source`, so `%error` on its own drops the errno.
+#[cfg(target_os = "linux")]
 pub(crate) struct ErrorChain<'a>(pub &'a (dyn std::error::Error + 'static));
 
+#[cfg(target_os = "linux")]
 impl std::fmt::Display for ErrorChain<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut rendered = self.0.to_string();

@@ -12,7 +12,7 @@ case "$MODE" in
     chronon() { "$CHRONON_BIN" "$@"; }
     ;;
   coverage)
-    chronon() { cargo llvm-cov run --no-report --bin chronon -- "$@"; }
+    chronon() { cargo llvm-cov run --locked --no-report --bin chronon -- "$@"; }
     ;;
   *)
     echo "unknown smoke mode: $MODE" >&2
