@@ -133,6 +133,10 @@ impl<'a> StartupProbeContext<'a> {
         self.forked_child_policy
     }
 
+    pub(super) fn attach_options(self) -> chronon_process::ProcessAttachOptions {
+        self.unwinder_config.attach
+    }
+
     pub(super) fn initial_attach_timeout(self) -> Duration {
         self.startup_timeout().max(MIN_INITIAL_ATTACH_TIMEOUT)
     }

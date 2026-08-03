@@ -374,7 +374,7 @@ fn finalize_pending_python(
         Instant::now(),
         grace_timeout,
         |pid| chronon_process::state::process_liveness(Pid::from_raw(pid)),
-        chronon::is_python_process,
+        |pid| chronon::is_python_process_with_options(pid, config.capture.attach_options()),
     );
     let ready = record_pre_attach_outcome(run, drained, grace_timeout, config.capture);
     let ready_on_shutdown = ready.len();
@@ -704,7 +704,12 @@ pub(crate) fn spawn_tracker(
                     now,
                     subprocess_startup_timeout,
                     |pid| chronon_process::state::process_liveness(Pid::from_raw(pid)),
-                    chronon::is_python_process,
+                    |pid| {
+                        chronon::is_python_process_with_options(
+                            pid,
+                            config.capture.attach_options(),
+                        )
+                    },
                 );
                 record_python_poll_outcome(&mut run, outcome, &config, subprocess_startup_timeout);
 

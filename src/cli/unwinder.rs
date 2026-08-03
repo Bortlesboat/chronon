@@ -1,6 +1,5 @@
 //! Unified unwinder abstraction for CLI commands.
 
-use chronon::ProfilingMode;
 use chronon::{
     HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder, InterpreterResult,
     PythonUnwinder, Result, ThreadSample, ThreadSelection, UnwinderConfig, UnwinderStats,
@@ -61,6 +60,13 @@ impl InitializedAnyUnwinder {
         matches!(self, InitializedAnyUnwinder::NativeOnly(_))
     }
 
+    pub(super) fn handle_exec_transition(&mut self) -> Result<()> {
+        if let InitializedAnyUnwinder::NativeOnly(unwinder) = self {
+            unwinder.handle_exec_transition()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn detach_and_take_root_process_exit(
         &mut self,
     ) -> Result<Option<chronon_suspend::ProcessExit>> {
@@ -117,17 +123,9 @@ impl AnyUnwinder {
     ///
     /// # Errors
     /// Returns an error if attaching or creating the native unwinder fails.
-    pub(super) fn create_native_only(
-        pid: i32,
-        mode: ProfilingMode,
-        native_config: chronon::NativeUnwindConfig,
-        collect_stats: bool,
-    ) -> Result<Self> {
+    pub(super) fn create_native_only(pid: i32, config: UnwinderConfig) -> Result<Self> {
         Ok(AnyUnwinder::NativeOnly(Box::new(NativeOnlyUnwinder::new(
-            pid,
-            mode,
-            native_config,
-            collect_stats,
+            pid, config,
         )?)))
     }
 

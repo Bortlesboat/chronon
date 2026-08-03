@@ -26,7 +26,6 @@ use crate::subprocess_tracker::{
     log_subprocess_warning, subprocess_mode_tag, SUBPROCESS_EXIT_ATTACH_FAILED,
     SUBPROCESS_EXIT_TARGET_GONE,
 };
-use chronon::ProfilingMode;
 
 use super::config::ensure_native_only_mode_valid;
 use super::lifecycle::ensure_exception_detection_supported;
@@ -241,9 +240,7 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
 
         let mut unwinder = attach_native_unwinder(
             pid,
-            mode,
-            unwinder_config.native,
-            unwinder_config.collect_stats,
+            unwinder_config,
             "native-only mode",
             "Successfully attached (native-only mode)!",
         );
@@ -348,9 +345,7 @@ fn run_attached_session(
 
 fn attach_native_unwinder(
     pid: i32,
-    mode: ProfilingMode,
-    native_config: chronon::NativeUnwindConfig,
-    collect_stats: bool,
+    config: chronon::UnwinderConfig,
     attach_mode: &str,
     success_message: &str,
 ) -> InitializedAnyUnwinder {
@@ -363,7 +358,7 @@ fn attach_native_unwinder(
         ));
     }
 
-    let unwinder = match AnyUnwinder::create_native_only(pid, mode, native_config, collect_stats) {
+    let unwinder = match AnyUnwinder::create_native_only(pid, config) {
         Ok(unwinder) => unwinder,
         Err(err) => {
             if internal_subprocess {

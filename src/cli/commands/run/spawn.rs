@@ -244,12 +244,7 @@ fn bootstrap_spawn_target(
             "creating native-only unwinder for spawned process"
         );
 
-        let unwinder = match AnyUnwinder::create_native_only(
-            pid,
-            mode,
-            unwinder_config.native,
-            unwinder_config.collect_stats,
-        ) {
+        let unwinder = match AnyUnwinder::create_native_only(pid, unwinder_config) {
             Ok(unwinder) => unwinder,
             Err(err) => {
                 kill_child(&mut child);

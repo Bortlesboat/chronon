@@ -312,6 +312,7 @@ fn run_profiling_loop(
             control: control_channel.as_mut(),
             snapshot: snapshot_sink,
             child_control_dir: child_control_dir.as_deref(),
+            attach: session.config.opts.capture.attach_options(),
         },
     )?;
     let sample_count = collector.sample_count();

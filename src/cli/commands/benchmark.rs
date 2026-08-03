@@ -93,7 +93,6 @@ fn run_inner(
             "disabled"
         }
     )?;
-
     writeln!(out, "\n{}", "Initializing unwinder...".blue())?;
 
     let config = capture.to_unwinder_config(chronon::ProfilingMode::Wall);
@@ -115,6 +114,23 @@ fn run_inner(
             pid,
         ))
     });
+
+    #[cfg(target_os = "linux")]
+    {
+        let chosen = capture.memory_reader();
+        let effective = chronon::resolve_reader(chosen);
+        let note = if effective == chosen {
+            String::new()
+        } else {
+            format!(" (this kernel has no {})", chosen.description())
+        };
+        writeln!(
+            out,
+            "{} {}{note}",
+            "Memory reader:".cyan(),
+            effective.description()
+        )?;
+    }
 
     writeln!(out, "{}", "Unwinder initialized successfully".green())?;
 

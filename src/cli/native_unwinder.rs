@@ -7,8 +7,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use chronon::{
-    HybridFrame, NativeThreadId, NativeUnwindConfig, NativeUnwinder, NativeUnwinderStats,
-    ProfilingMode, Result, UnwinderStats,
+    HybridFrame, NativeThreadId, NativeUnwinder, NativeUnwinderStats, ProfilingMode, Result,
+    UnwinderConfig, UnwinderStats,
 };
 #[cfg(target_os = "linux")]
 use chronon_process::capture::CapturedState;
@@ -18,7 +18,7 @@ use chronon_process::Pid;
 use chronon_unwind::{FrameList, ThreadStatus, ThreadStopState};
 
 #[cfg(target_os = "linux")]
-use chronon::LibDiscoveryMethod;
+use chronon::{LibDiscoveryMethod, NativeUnwindConfig};
 #[cfg(target_os = "linux")]
 use chronon_process::CoreFileProcess;
 #[cfg(target_os = "linux")]
@@ -95,6 +95,7 @@ pub(super) struct NativeOnlyUnwinder {
     controller: ProcessController,
     exit_watcher: Option<chronon_process::state::ProcessExitWatcher>,
     collect_stats: bool,
+    process: chronon_process::LinuxProcess,
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     r_debug_reader:
@@ -151,7 +152,7 @@ impl NativeOnlyUnwinder {
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        self.setup_module_change_reader();
+        self.setup_r_debug_reader();
 
         #[cfg(all(
             target_os = "linux",
@@ -211,31 +212,42 @@ impl NativeOnlyUnwinder {
             self.pid,
         )
     }
+
+    pub(super) fn handle_exec_transition(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.process.invalidate_memory_handles();
+            self.native_unwinder.reset_after_exec()?;
+            self.setup_r_debug_reader();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl NativeOnlyUnwinder {
-    pub(super) fn new(
-        pid: i32,
-        mode: ProfilingMode,
-        native_config: NativeUnwindConfig,
-        collect_stats: bool,
-    ) -> Result<Self> {
-        let config = native_config.into();
-        let native_unwinder = NativeUnwinder::new(pid, config)?;
-        let capture = LinuxLiveCapture::new(pid, native_config.stack_size.get());
-        let controller = ProcessController::new(pid);
-        let exit_watcher = process_exit_watcher(pid);
+    pub(super) fn new(pid: i32, config: UnwinderConfig) -> Result<Self> {
+        let UnwinderConfig {
+            profiling,
+            native,
+            attach,
+            collect_stats,
+            ..
+        } = config;
+        let process = chronon_process::LinuxProcess::with_options(pid, attach)?;
+        let native_unwinder = NativeUnwinder::with_process(process.clone(), native.into())?;
+        let capture = LinuxLiveCapture::with_process(process.clone(), native.stack_size.get());
 
         Ok(Self {
             pid,
             native_unwinder,
             stats: UnwinderStats::default(),
-            mode,
+            mode: profiling.mode,
             capture,
-            controller,
-            exit_watcher,
+            controller: ProcessController::new(pid),
+            exit_watcher: process_exit_watcher(pid),
             collect_stats,
+            process,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             r_debug_reader: None,
         })
@@ -248,11 +260,11 @@ impl NativeOnlyUnwinder {
         Ok(())
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn setup_module_change_reader(&mut self) {
-        match chronon_process::process::linux::LinuxProcess::new(self.pid) {
-            Ok(process) => {
-                self.r_debug_reader = match chronon_unwind::RDebugReader::new(self.pid, process) {
+    fn setup_r_debug_reader(&mut self) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            self.r_debug_reader =
+                match chronon_unwind::RDebugReader::new(self.pid, self.process.clone()) {
                     Ok(reader) => Some(reader),
                     Err(error) => {
                         tracing::debug!(
@@ -263,16 +275,7 @@ impl NativeOnlyUnwinder {
                         );
                         None
                     }
-                };
-            }
-            Err(error) => {
-                tracing::debug!(
-                    target: "chronon::unwinder::native",
-                    pid = self.pid,
-                    error = %error,
-                    "r_debug polling unavailable: failed to open process handle"
-                );
-            }
+                }
         }
     }
 
@@ -568,30 +571,27 @@ impl CoreNativeOnlyUnwinder {
 
 #[cfg(target_os = "macos")]
 impl NativeOnlyUnwinder {
-    pub(super) fn new(
-        pid: i32,
-        mode: ProfilingMode,
-        native_config: NativeUnwindConfig,
-        collect_stats: bool,
-    ) -> Result<Self> {
+    pub(super) fn new(pid: i32, config: UnwinderConfig) -> Result<Self> {
+        let UnwinderConfig {
+            profiling,
+            native,
+            collect_stats,
+            ..
+        } = config;
         let process = chronon_process::attach(Pid::from_raw(pid))?;
         let task_port = process.task_port().clone();
         let task = task_port.raw();
-        let config = native_config.into();
-        let native_unwinder = NativeUnwinder::new(pid, task, config)?;
-        let capture = MacOSLiveCapture::new(task, native_config.stack_size.get());
-        let controller = ProcessController::new(pid, task);
-        let exit_watcher = process_exit_watcher(pid);
+        let native_unwinder = NativeUnwinder::new(pid, task, native.into())?;
 
         Ok(Self {
             pid,
             native_unwinder,
             stats: UnwinderStats::default(),
             sample_count: 0,
-            mode,
-            capture,
-            controller,
-            exit_watcher,
+            mode: profiling.mode,
+            capture: MacOSLiveCapture::new(task, native.stack_size.get()),
+            controller: ProcessController::new(pid, task),
+            exit_watcher: process_exit_watcher(pid),
             collect_stats,
             _task_port: task_port,
         })

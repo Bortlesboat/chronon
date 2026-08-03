@@ -43,24 +43,21 @@ const DUMP_MAX_ITERATIONS: u32 = 1024;
 fn dump_native_only_live(
     out: &mut impl Write,
     pid: i32,
-    native_config: chronon::NativeUnwindConfig,
+    config: chronon::UnwinderConfig,
     opts: &DumpOptions,
     role: TargetRole,
 ) -> io::Result<LiveDumpOutcome> {
-    let unwinder =
-        match AnyUnwinder::create_native_only(pid, ProfilingMode::All, native_config, false) {
-            Ok(unwinder) => unwinder,
-            Err(err) => {
-                return Ok(warn_or_fatal(role, pid, opts.capture, &err, || {
-                    target_error_diagnostic(
-                        format!(
-                            "Chronon couldn't attach to process {pid} for native-only dumping."
-                        ),
-                        &err,
-                    )
-                }))
-            }
-        };
+    let unwinder = match AnyUnwinder::create_native_only(pid, config) {
+        Ok(unwinder) => unwinder,
+        Err(err) => {
+            return Ok(warn_or_fatal(role, pid, opts.capture, &err, || {
+                target_error_diagnostic(
+                    format!("Chronon couldn't attach to process {pid} for native-only dumping."),
+                    &err,
+                )
+            }))
+        }
+    };
     let mut unwinder = match unwinder.init(ThreadSelection::AllThreads) {
         Ok(unwinder) => unwinder,
         Err(err) => {
@@ -691,11 +688,11 @@ fn dump_live_pid(
     );
 
     if opts.capture.native_only() {
-        return dump_native_only_live(out, p, config.native, opts, role);
+        return dump_native_only_live(out, p, *config, opts, role);
     }
 
     tracing::debug!(target: "chronon::dump", pid = p, "probing for Python runtime");
-    match chronon::is_python_process(p) {
+    match chronon::is_python_process_with_options(p, config.attach) {
         Ok(true) => {
             tracing::debug!(
                 target: "chronon::dump",
@@ -705,7 +702,7 @@ fn dump_live_pid(
         }
         Ok(false) => {
             if opts.capture.native() {
-                return dump_native_only_live(out, p, config.native, opts, role);
+                return dump_native_only_live(out, p, *config, opts, role);
             }
             if matches!(role, TargetRole::Primary) && opts.subprocesses {
                 warn_with(

@@ -41,13 +41,16 @@ const FAILED_SPAWN_CLEANUP_MAX_RETRIES: usize = 5;
 #[cfg(target_os = "macos")]
 const FAILED_SPAWN_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
-pub(super) fn python_child_pids(root_pid: i32) -> StartupResult<Vec<i32>> {
+pub(super) fn python_child_pids(
+    root_pid: i32,
+    attach: chronon_process::ProcessAttachOptions,
+) -> StartupResult<Vec<i32>> {
     let mut python_children = Vec::new();
     for child in discover_children(Pid::from_raw(root_pid))
         .map_err(|source| StartupError::ChildDiscovery { root_pid, source })?
     {
         let pid = child.as_raw();
-        match direct_child_looks_like_python(pid) {
+        match direct_child_looks_like_python(pid, attach) {
             Ok(true) => python_children.push(pid),
             Ok(false) => {}
             Err(error) => {
@@ -81,7 +84,10 @@ fn should_skip_child_snapshot(error: &StartupError, liveness: Option<ProcessLive
         )
 }
 
-fn direct_child_looks_like_python(pid: i32) -> StartupResult<bool> {
+pub(super) fn direct_child_looks_like_python(
+    pid: i32,
+    attach: chronon_process::ProcessAttachOptions,
+) -> StartupResult<bool> {
     let kind = classify_process_executable(pid)
         .map_err(|source| StartupError::Classification { pid, source })?;
     if kind.is_python_binary() {
@@ -97,7 +103,7 @@ fn direct_child_looks_like_python(pid: i32) -> StartupResult<bool> {
     // runtime is fully initialised and profileable. Use the same
     // authoritative PyRuntime probe as `chronon::is_python_process` so
     // wrapper child discovery does not discard those processes.
-    chronon::is_python_process(pid)
+    chronon::is_python_process_with_options(pid, attach)
         .map_err(|source| StartupError::operation("Python runtime classification", source))
 }
 

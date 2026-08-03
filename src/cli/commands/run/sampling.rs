@@ -77,6 +77,7 @@ pub(super) struct SampleLoopContext<'a> {
     pub(super) control: Option<&'a mut ControlChannel>,
     pub(super) snapshot: SnapshotSink<'a>,
     pub(super) child_control_dir: Option<&'a std::path::Path>,
+    pub(super) attach: chronon_process::ProcessAttachOptions,
 }
 
 /// Where a `snapshot` control command writes its output.
@@ -772,7 +773,11 @@ pub(super) fn sample_loop(
     let mut collection_enabled = true;
     let mut stop_via_control = false;
     let interactive = std::io::stderr().is_terminal() && progress_ui_enabled();
-    let mut process_watch = ProcessWatch::new(unwinder.pid(), unwinder.allows_exec_transitions());
+    let mut process_watch = ProcessWatch::with_options(
+        unwinder.pid(),
+        unwinder.allows_exec_transitions(),
+        ctx.attach,
+    );
     #[cfg(target_os = "linux")]
     let syscall_inspector = if ctx.syscalls {
         crate::cli::syscall::Inspector::for_sampling(unwinder.pid())
@@ -877,7 +882,15 @@ pub(super) fn sample_loop(
                 }
             }
 
-            process_watch.check_exec_transition()?;
+            if process_watch.check_exec_transition()? {
+                unwinder.handle_exec_transition().map_err(|error| {
+                    CliDiagnostic::error(
+                        "Chronon couldn't reset native state after the target exec'd.",
+                    )
+                    .cause(error.to_string())
+                    .fix("Restart the profiling session for the replacement process image.")
+                })?;
+            }
 
             if !collection_enabled {
                 #[cfg(target_os = "linux")]

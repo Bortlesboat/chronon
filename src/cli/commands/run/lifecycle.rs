@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chronon_process::state::{
-    confirm_exit_immediate, kill_process, process_image_changed, process_image_identity,
-    process_liveness, ProcessExitState, ProcessExitWatcher, ProcessImageIdentity, ProcessLiveness,
+    confirm_exit_immediate, kill_process, process_image_changed,
+    process_image_identity_with_options, process_liveness, ProcessExitState, ProcessExitWatcher,
+    ProcessImageIdentity, ProcessLiveness,
 };
 use chronon_process::Error as ProcessError;
 use chronon_process::Pid;
@@ -480,11 +481,25 @@ pub(super) struct ProcessWatch {
     last_exec_probe: Option<Instant>,
     initial_process_image: Option<ProcessImageIdentity>,
     logged_process_image_unavailable: bool,
+    attach: chronon_process::ProcessAttachOptions,
 }
 
 impl ProcessWatch {
     /// Create a new watcher, capturing the process's current image identity.
+    #[cfg(test)]
     pub(super) fn new(pid: i32, allow_exec_transitions: bool) -> Self {
+        Self::with_options(
+            pid,
+            allow_exec_transitions,
+            chronon_process::ProcessAttachOptions::default(),
+        )
+    }
+
+    pub(super) fn with_options(
+        pid: i32,
+        allow_exec_transitions: bool,
+        attach: chronon_process::ProcessAttachOptions,
+    ) -> Self {
         let exit_watcher = match ProcessExitWatcher::try_new(Pid::from_raw(pid)) {
             Ok(watcher) => Some(watcher),
             Err(error) => {
@@ -499,7 +514,10 @@ impl ProcessWatch {
             exit_watcher,
             last_exit_probe: None,
             last_exec_probe: None,
-            initial_process_image: match process_image_identity(Pid::from_raw(pid)) {
+            initial_process_image: match process_image_identity_with_options(
+                Pid::from_raw(pid),
+                attach,
+            ) {
                 Ok(identity) => identity,
                 Err(error) => {
                     tracing::debug!(pid, %error, "initial process image unavailable");
@@ -507,6 +525,7 @@ impl ProcessWatch {
                 }
             },
             logged_process_image_unavailable: false,
+            attach,
         }
     }
 
@@ -532,21 +551,22 @@ impl ProcessWatch {
     ///
     /// Returns a diagnostic describing the image change if an exec transition
     /// is detected.
-    pub(super) fn check_exec_transition(&mut self) -> Result<(), CliDiagnostic> {
+    pub(super) fn check_exec_transition(&mut self) -> Result<bool, CliDiagnostic> {
         if !should_run_periodic_probe(&mut self.last_exec_probe, EXEC_TRANSITION_PROBE_INTERVAL) {
-            return Ok(());
+            return Ok(false);
         }
 
-        let current = match process_image_identity(Pid::from_raw(self.pid)) {
-            Ok(current) => current,
-            Err(error) => {
-                if !self.logged_process_image_unavailable {
-                    tracing::debug!(pid = self.pid, %error, "process image unavailable");
-                    self.logged_process_image_unavailable = true;
+        let current =
+            match process_image_identity_with_options(Pid::from_raw(self.pid), self.attach) {
+                Ok(current) => current,
+                Err(error) => {
+                    if !self.logged_process_image_unavailable {
+                        tracing::debug!(pid = self.pid, %error, "process image unavailable");
+                        self.logged_process_image_unavailable = true;
+                    }
+                    return Ok(false);
                 }
-                return Ok(());
-            }
-        };
+            };
         if let Some(current) = current {
             if let Some(initial) = self.initial_process_image.as_ref() {
                 if process_image_changed(initial, &current) {
@@ -559,7 +579,7 @@ impl ProcessWatch {
                             "continuing after exec transition in native-only profiling session"
                         );
                         self.initial_process_image = Some(current);
-                        return Ok(());
+                        return Ok(true);
                     }
                     return Err(CliDiagnostic::error(format!(
                         "Target process {} changed process image during profiling.",
@@ -578,7 +598,7 @@ impl ProcessWatch {
                 self.initial_process_image = Some(current);
             }
 
-            return Ok(());
+            return Ok(false);
         }
 
         if !self.logged_process_image_unavailable {
@@ -590,7 +610,7 @@ impl ProcessWatch {
             self.logged_process_image_unavailable = true;
         }
 
-        Ok(())
+        Ok(false)
     }
 
     /// Decide whether the sampling loop should exit after a sample attempt.

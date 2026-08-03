@@ -386,7 +386,7 @@ pub(super) fn probe_startup(
                 && last_child_probe.is_none_or(|t| now.duration_since(t) >= CHILD_PROBE_INTERVAL);
             if should_probe_children {
                 last_child_probe = Some(now);
-                let candidates = python_child_pids(pid)?;
+                let candidates = python_child_pids(pid, context.attach_options())?;
                 // Log only on transitions so the debug stream tells the
                 // story (saw nothing → saw [123] → promoted) without
                 // re-firing every CHILD_PROBE_INTERVAL on a steady state.
@@ -457,10 +457,12 @@ pub(super) fn finish_startup_probe(
             // child that timed out. Prefer the discovered Python child if
             // there is exactly one.
             let diagnostic_pid = match context.forked_child_policy() {
-                ForkedChildPolicy::Follow => match python_child_pids(pid)?.as_slice() {
-                    &[child_pid] => child_pid,
-                    _ => pid,
-                },
+                ForkedChildPolicy::Follow => {
+                    match python_child_pids(pid, context.attach_options())?.as_slice() {
+                        &[child_pid] => child_pid,
+                        _ => pid,
+                    }
+                }
                 ForkedChildPolicy::Ignore => pid,
             };
             let libpython_loaded =
