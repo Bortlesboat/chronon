@@ -327,6 +327,7 @@ dependencies = [
  "httpdate",
  "inferno",
  "itoa",
+ "lru",
  "prost",
  "reqwest",
  "rustc-hash",

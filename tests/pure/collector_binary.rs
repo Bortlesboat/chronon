@@ -557,6 +557,57 @@ mod binary_collector {
     }
 
     #[test]
+    fn test_binary_repeated_stack_cache_tracks_interleaved_threads() {
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let a = make_frame_list(&[make_frame("same", "a.py", 10)]);
+        let new_line = make_frame_list(&[make_frame("same", "a.py", 20)]);
+        let new_file = make_frame_list(&[make_frame("same", "b.py", 20)]);
+        let new_func = make_frame_list(&[make_frame("changed", "b.py", 20)]);
+        let samples = [
+            (1, &a),
+            (2, &a),
+            (1, &a),
+            (2, &a),
+            (1, &new_line),
+            (2, &new_file),
+            (1, &new_func),
+        ];
+
+        for (i, (thread_id, stack)) in samples.into_iter().enumerate() {
+            collector
+                .collect(
+                    1,
+                    thread_id,
+                    1_000_000 + i as u64 * 1000,
+                    stack,
+                    ThreadStatus::empty(),
+                )
+                .unwrap();
+        }
+        Box::new(collector).finish(&output_path).unwrap();
+
+        let reader = ProfileReader::open(&output_path).unwrap();
+        let mut cursor = reader.samples().unwrap();
+        for (file, func, line) in [
+            ("a.py", "same", 10),
+            ("a.py", "same", 10),
+            ("a.py", "same", 10),
+            ("a.py", "same", 10),
+            ("a.py", "same", 20),
+            ("b.py", "same", 20),
+            ("b.py", "changed", 20),
+        ] {
+            let sample = cursor.next().unwrap().unwrap();
+            let frame = reader.resolve(sample.frames[0]).unwrap();
+            assert_eq!(frame.file_name, file);
+            assert_eq!(frame.func_name, func);
+            assert_eq!(frame.line, line);
+        }
+        assert!(cursor.next().is_none());
+    }
+
+    #[test]
     fn test_binary_unicode_content() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();

@@ -7,9 +7,12 @@
 
 use std::fs::File;
 use std::io::BufWriter;
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::rc::Rc;
 
 use chronon_unwind::{FrameList, FrameRef};
+use lru::LruCache;
 
 use super::binary_format::{
     Error as BinaryError, ProfileFramePosition, ProfileProcessId, ProfileWriter,
@@ -17,9 +20,158 @@ use super::binary_format::{
 };
 use super::capture::CaptureMetadata;
 use super::stacks::{FrameFilters, ImportlibFrameCache};
-use super::utils::{unknown_pc_name, TemporaryFileGuard};
+use super::utils::{TemporaryFileGuard, ThreadKey};
 
 use super::{Collector, SampleInterval, SampleRun};
+
+const STACK_CACHE_CAPACITY: usize = 4096;
+// Bound retained stack storage independently of the number of cached threads.
+const STACK_CACHE_MAX_FRAME_SLOTS: usize = 65_536;
+
+enum CachedFrameKey {
+    Python { func: Rc<str>, file: Rc<str> },
+    NativeSymbol { name: Rc<str>, file: Rc<str> },
+    NativeAddress(u64),
+}
+
+impl CachedFrameKey {
+    fn from_frame(frame: &FrameRef<'_>) -> Self {
+        match frame {
+            FrameRef::Python(frame) => Self::Python {
+                func: Rc::clone(&frame.func_name),
+                file: Rc::clone(&frame.file_name),
+            },
+            FrameRef::Native(frame) => match frame.symbol.as_ref() {
+                Some(symbol) => Self::NativeSymbol {
+                    name: Rc::clone(&symbol.name),
+                    file: Rc::clone(symbol.file.as_ref().unwrap_or(&symbol.module)),
+                },
+                None => Self::NativeAddress(frame.pc),
+            },
+        }
+    }
+
+    fn matches(&self, frame: &FrameRef<'_>) -> bool {
+        match (self, frame) {
+            (Self::Python { func, file }, FrameRef::Python(frame)) => {
+                func == &frame.func_name && file == &frame.file_name
+            }
+            (Self::NativeSymbol { name, file }, FrameRef::Native(frame)) => {
+                frame.symbol.as_ref().is_some_and(|symbol| {
+                    name == &symbol.name && file == symbol.file.as_ref().unwrap_or(&symbol.module)
+                })
+            }
+            (Self::NativeAddress(pc), FrameRef::Native(frame)) => {
+                frame.symbol.is_none() && *pc == frame.pc
+            }
+            _ => false,
+        }
+    }
+}
+
+struct CachedFrame {
+    key: CachedFrameKey,
+    position: ProfileFramePosition,
+    index: u32,
+}
+
+fn frame_position(frame: &FrameRef<'_>) -> BinaryResult<ProfileFramePosition> {
+    match frame {
+        FrameRef::Python(frame) => Ok(ProfileFramePosition {
+            opcode: frame.opcode,
+            ..ProfileFramePosition::line_only(frame.location.lineno)
+        }),
+        FrameRef::Native(frame) => match frame.symbol.as_ref() {
+            Some(symbol) => Ok(ProfileFramePosition {
+                column: symbol
+                    .column
+                    .map(i32::try_from)
+                    .transpose()
+                    .map_err(|_| BinaryError::IntegerOverflow("frame column"))?
+                    .unwrap_or(-1),
+                ..ProfileFramePosition::line_only(
+                    symbol
+                        .line
+                        .map(i32::try_from)
+                        .transpose()
+                        .map_err(|_| BinaryError::IntegerOverflow("frame line"))?
+                        .unwrap_or(-1),
+                )
+            }),
+            None => Ok(ProfileFramePosition::line_only(-1)),
+        },
+    }
+}
+
+impl CachedFrame {
+    #[inline]
+    fn matches(&self, frame: &FrameRef<'_>) -> BinaryResult<bool> {
+        if !self.key.matches(frame) {
+            return Ok(false);
+        }
+        Ok(self.position == frame_position(frame)?)
+    }
+}
+
+#[derive(Default)]
+struct CachedStack {
+    filters: FrameFilters,
+    frames: Vec<CachedFrame>,
+}
+
+struct StackCache {
+    entries: LruCache<ThreadKey, CachedStack>,
+    retained_frame_slots: usize,
+    max_frame_slots: usize,
+}
+
+impl StackCache {
+    fn new() -> Self {
+        Self::with_limits(
+            NonZeroUsize::new(STACK_CACHE_CAPACITY).unwrap_or(NonZeroUsize::MIN),
+            STACK_CACHE_MAX_FRAME_SLOTS,
+        )
+    }
+
+    fn with_limits(entry_capacity: NonZeroUsize, max_frame_slots: usize) -> Self {
+        Self {
+            entries: LruCache::new(entry_capacity),
+            retained_frame_slots: 0,
+            max_frame_slots,
+        }
+    }
+
+    fn pop(&mut self, owner: &ThreadKey) -> Option<CachedStack> {
+        let stack = self.entries.pop(owner)?;
+        self.release(&stack);
+        Some(stack)
+    }
+
+    fn release(&mut self, stack: &CachedStack) {
+        debug_assert!(self.retained_frame_slots >= stack.frames.capacity());
+        self.retained_frame_slots -= stack.frames.capacity();
+    }
+
+    fn insert(&mut self, owner: ThreadKey, stack: CachedStack) {
+        let frame_slots = stack.frames.capacity();
+        if stack.frames.is_empty() || frame_slots > self.max_frame_slots {
+            return;
+        }
+
+        while self.retained_frame_slots > self.max_frame_slots - frame_slots {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                self.retained_frame_slots = 0;
+                return;
+            };
+            self.release(&evicted);
+        }
+
+        self.retained_frame_slots += frame_slots;
+        if let Some((_, evicted)) = self.entries.push(owner, stack) {
+            self.release(&evicted);
+        }
+    }
+}
 
 /// Binary collector that writes stack samples to the binary format.
 ///
@@ -32,6 +184,7 @@ pub struct BinaryCollector {
     frame_indices: Vec<u32>,
     filters: FrameFilters,
     importlib_cache: ImportlibFrameCache,
+    stack_cache: StackCache,
     guard: TemporaryFileGuard,
 }
 
@@ -65,6 +218,7 @@ impl BinaryCollector {
             frame_indices: Vec::with_capacity(128),
             filters: FrameFilters::default(),
             importlib_cache: ImportlibFrameCache::default(),
+            stack_cache: StackCache::new(),
             guard,
         })
     }
@@ -83,58 +237,19 @@ impl BinaryCollector {
     ) -> BinaryResult<()> {
         self.frame_indices.clear();
 
-        for frame_ref in frame_list.iter_all_flamegraph_order() {
-            if self.importlib_cache.skip_frame(self.filters, &frame_ref) {
-                continue;
-            }
-            let frame_idx = match frame_ref {
-                FrameRef::Python(pf) => self.writer.intern_frame_with_opcode(
-                    pf.file_name.as_ref(),
-                    pf.func_name.as_ref(),
-                    pf.location.lineno,
-                    pf.opcode,
-                )?,
-                FrameRef::Native(nf) => {
-                    if let Some(ref sym) = nf.symbol {
-                        self.writer.intern_native_frame_with_position(
-                            sym.file.as_deref().unwrap_or(sym.module.as_ref()),
-                            sym.name.as_ref(),
-                            ProfileFramePosition {
-                                column: sym
-                                    .column
-                                    .map(i32::try_from)
-                                    .transpose()
-                                    .map_err(|_| BinaryError::IntegerOverflow("frame column"))?
-                                    .unwrap_or(-1),
-                                ..ProfileFramePosition::line_only(
-                                    sym.line
-                                        .map(i32::try_from)
-                                        .transpose()
-                                        .map_err(|_| BinaryError::IntegerOverflow("frame line"))?
-                                        .unwrap_or(-1),
-                                )
-                            },
-                        )?
-                    } else {
-                        let unknown_pc = unknown_pc_name(nf.pc);
-                        self.writer.intern_native_frame_with_position(
-                            "<unknown>",
-                            &unknown_pc,
-                            ProfileFramePosition::line_only(-1),
-                        )?
-                    }
-                }
-            };
-            self.frame_indices.push(frame_idx);
-        }
+        let thread_id = chronon_unwind::NativeThreadId::try_from(thread_id)
+            .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;
+        let process_id = ProfileProcessId::try_from(process_id)?;
+        let owner = ThreadKey::from_profile_ids(thread_id, process_id);
+        let mut cached_stack = self.stack_cache.pop(&owner).unwrap_or_default();
+        self.update_cached_stack(&mut cached_stack, frame_list)?;
 
         if self.frame_indices.is_empty() {
             return Ok(());
         }
 
-        let thread_id = chronon_unwind::NativeThreadId::try_from(thread_id)
-            .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;
-        let process_id = ProfileProcessId::try_from(process_id)?;
+        self.stack_cache.insert(owner, cached_stack);
+
         self.writer.write_sample_raw(
             thread_id,
             process_id,
@@ -143,6 +258,76 @@ impl BinaryCollector {
             &self.frame_indices,
         )?;
         Ok(())
+    }
+
+    #[inline]
+    fn update_cached_stack(
+        &mut self,
+        cached_stack: &mut CachedStack,
+        frame_list: &FrameList,
+    ) -> BinaryResult<()> {
+        let mut rebuilding = cached_stack.filters.python_runtime != self.filters.python_runtime
+            || cached_stack.filters.importlib != self.filters.importlib;
+        if rebuilding {
+            cached_stack.frames.clear();
+        }
+
+        let mut frame_index = 0;
+        for frame in frame_list.iter_all_flamegraph_order() {
+            if self.importlib_cache.skip_frame(self.filters, &frame) {
+                continue;
+            }
+
+            if !rebuilding {
+                if let Some(cached) = cached_stack.frames.get(frame_index) {
+                    if cached.matches(&frame)? {
+                        self.frame_indices.push(cached.index);
+                        frame_index += 1;
+                        continue;
+                    }
+                }
+                cached_stack.frames.truncate(frame_index);
+                rebuilding = true;
+            }
+
+            let (position, index) = self.intern_frame(&frame)?;
+            cached_stack.frames.push(CachedFrame {
+                key: CachedFrameKey::from_frame(&frame),
+                position,
+                index,
+            });
+            self.frame_indices.push(index);
+            frame_index += 1;
+        }
+
+        cached_stack.frames.truncate(frame_index);
+        cached_stack.filters = self.filters;
+        Ok(())
+    }
+
+    #[inline]
+    fn intern_frame(&mut self, frame: &FrameRef<'_>) -> BinaryResult<(ProfileFramePosition, u32)> {
+        let position = frame_position(frame)?;
+        let index = match frame {
+            FrameRef::Python(frame) => self.writer.intern_frame_with_opcode(
+                frame.file_name.as_ref(),
+                frame.func_name.as_ref(),
+                frame.location.lineno,
+                frame.opcode,
+            )?,
+            FrameRef::Native(frame) => {
+                let file_name = frame.symbol.as_ref().map_or("<unknown>", |symbol| {
+                    symbol.file.as_deref().unwrap_or(symbol.module.as_ref())
+                });
+                let display_name = FrameRef::Native(frame).display_name();
+                self.writer.intern_native_frame_with_position(
+                    file_name,
+                    display_name.as_ref(),
+                    position,
+                )?
+            }
+        };
+        Ok((position, index))
     }
 }
 
@@ -218,5 +403,48 @@ impl Collector for BinaryCollector {
 
     fn sample_count(&self) -> u64 {
         u64::from(self.writer.sample_count())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stack_with_capacity(frame_slots: usize) -> CachedStack {
+        let mut frames = Vec::with_capacity(frame_slots);
+        frames.push(CachedFrame {
+            key: CachedFrameKey::NativeAddress(1),
+            position: ProfileFramePosition::line_only(-1),
+            index: 0,
+        });
+        CachedStack {
+            frames,
+            ..CachedStack::default()
+        }
+    }
+
+    #[test]
+    fn stack_cache_enforces_limits_and_accounting() {
+        let entry_capacity = NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN);
+        let mut cache = StackCache::with_limits(entry_capacity, 4);
+        let first = ThreadKey::new(1, 1);
+        let second = ThreadKey::new(1, 2);
+
+        cache.insert(first, stack_with_capacity(3));
+        cache.insert(second, stack_with_capacity(3));
+
+        assert!(cache.pop(&first).is_none());
+        assert!(cache.pop(&second).is_some());
+        assert_eq!(cache.retained_frame_slots, 0);
+
+        cache.insert(first, stack_with_capacity(5));
+        assert!(cache.pop(&first).is_none());
+
+        let mut entry_limited = StackCache::with_limits(NonZeroUsize::MIN, 8);
+        entry_limited.insert(first, stack_with_capacity(3));
+        entry_limited.insert(second, stack_with_capacity(3));
+        assert!(entry_limited.pop(&first).is_none());
+        assert!(entry_limited.pop(&second).is_some());
+        assert_eq!(entry_limited.retained_frame_slots, 0);
     }
 }
