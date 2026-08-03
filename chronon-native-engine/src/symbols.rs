@@ -29,8 +29,9 @@ use wholesym::{
 use rustc_hash::FxHashMap as HashMap;
 #[cfg(target_os = "macos")]
 use rustc_hash::FxHashSet as HashSet;
+use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 #[cfg(target_os = "macos")]
 use std::ops::Bound;
 use std::ops::Range;
@@ -456,6 +457,8 @@ struct ImageState {
     debug_redirect: Option<(PathBuf, PathBuf)>,
     #[cfg(target_os = "linux")]
     mem_dynsym: LoadState<MemSymTable>,
+    #[cfg(target_os = "linux")]
+    memory_symbol_map_attempted: bool,
     #[cfg(target_os = "macos")]
     symbol_table: Option<SymbolTable>,
 }
@@ -873,18 +876,7 @@ impl SymbolizationBackend for PlatformBackend {
             }
         }
 
-        let loaded = symbolizer
-            .image_states
-            .get(&image.path)
-            .is_some_and(|state| state.symbol_table.is_some());
-        if !loaded {
-            let symbol_table = symbolizer.load_symbol_table_for_module(&image.path);
-            symbolizer
-                .image_states
-                .entry(image.path.clone())
-                .or_default()
-                .symbol_table = Some(symbol_table);
-        }
+        symbolizer.ensure_symbol_table_loaded(&image.path);
 
         let mut symbols = Vec::new();
         let name = symbolizer
@@ -1032,6 +1024,62 @@ impl SymbolizerWrapper {
         self.rebuild_module_address_index();
     }
 
+    fn symbol_map_attempted(&self, path: &Path) -> bool {
+        self.image_states
+            .get(path)
+            .is_some_and(|state| state.symbol_map.is_attempted())
+    }
+
+    fn executable_images(&self) -> BTreeMap<PathBuf, Option<ModuleImageBase>> {
+        let mut images = BTreeMap::<PathBuf, Option<ModuleImageBase>>::new();
+        for module in self.modules.iter().filter(|module| module.is_executable) {
+            let image_base = images.entry(module.path.clone()).or_default();
+            if image_base.is_none() {
+                *image_base = module.image_base;
+            }
+        }
+        images
+    }
+
+    /// Load symbol data for every mapped executable image. Address lookup stays
+    /// lazy; only the expensive per-image parsing is done up front.
+    pub fn prepare(&mut self) {
+        let images = self.executable_images();
+
+        #[cfg(target_os = "linux")]
+        {
+            let (file_images, memory_images): (Vec<_>, Vec<_>) =
+                images.into_iter().partition(|(path, _)| path.exists());
+            let unloaded_file_paths: Vec<PathBuf> = file_images
+                .into_iter()
+                .map(|(path, _)| path)
+                .filter(|path| !self.symbol_map_attempted(path))
+                .collect();
+
+            self.prefetch_linux_debug_redirects(&unloaded_file_paths);
+            for path in unloaded_file_paths {
+                self.ensure_symbol_map_loaded_after_prefetch(&path);
+            }
+
+            for (path, image_base) in memory_images {
+                let Some(image_base) = image_base else {
+                    continue;
+                };
+                self.ensure_memory_symbol_map_loaded(&path, image_base);
+                self.ensure_mem_dynsym_loaded_from_memory(&path, image_base);
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        for (path, _) in images {
+            if is_macos_system_library(&path) {
+                self.ensure_symbol_table_loaded(&path);
+            } else {
+                self.ensure_symbol_map_loaded_after_prefetch(&path);
+            }
+        }
+    }
+
     pub(crate) fn update_modules_for_path(&mut self, path: &Path, modules: Box<[SymModule]>) {
         let unchanged = self
             .modules
@@ -1098,48 +1146,7 @@ impl SymbolizerWrapper {
         image_base: ModuleImageBase,
         svma: u64,
     ) -> Option<Rc<str>> {
-        let loaded = self
-            .image_states
-            .get(path)
-            .is_some_and(|state| state.mem_dynsym.is_attempted());
-        if !loaded {
-            let table = if path.exists() {
-                None
-            } else {
-                let table = match crate::linux::elf_loader::load_dynamic_symbols_from_memory(
-                    self.pid as i32,
-                    recovery_header_avma(image_base),
-                ) {
-                    Ok(symbols) => MemSymTable::build(symbols),
-                    Err(error) => {
-                        tracing::debug!(
-                            target: "chronon::native::symbols",
-                            module = %path.display(),
-                            error = %error,
-                            "failed to recover dynamic symbols from mapped memory"
-                        );
-                        None
-                    }
-                };
-                if table.is_some() {
-                    tracing::debug!(
-                        target: "chronon::native::symbols",
-                        module = %path.display(),
-                        "recovered exported symbols from mapped .dynsym for deleted module"
-                    );
-                }
-                table
-            };
-            let state = &mut self
-                .image_states
-                .entry(path.to_path_buf())
-                .or_default()
-                .mem_dynsym;
-            match table {
-                Some(table) => state.store(table),
-                None => state.store_failure(),
-            }
-        }
+        self.ensure_mem_dynsym_loaded(path, image_base);
         self.image_states
             .get(path)?
             .mem_dynsym
@@ -1148,18 +1155,92 @@ impl SymbolizerWrapper {
             .map(Rc::clone)
     }
 
+    #[cfg(target_os = "linux")]
+    fn mem_dynsym_attempted(&self, path: &Path) -> bool {
+        self.image_states
+            .get(path)
+            .is_some_and(|state| state.mem_dynsym.is_attempted())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_mem_dynsym_loaded(&mut self, path: &Path, image_base: ModuleImageBase) {
+        if self.mem_dynsym_attempted(path) {
+            return;
+        }
+
+        if path.exists() {
+            self.image_states
+                .entry(path.to_path_buf())
+                .or_default()
+                .mem_dynsym
+                .store_failure();
+            return;
+        }
+        self.ensure_mem_dynsym_loaded_from_memory(path, image_base);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_mem_dynsym_loaded_from_memory(&mut self, path: &Path, image_base: ModuleImageBase) {
+        if self.mem_dynsym_attempted(path) {
+            return;
+        }
+
+        let table = match crate::linux::elf_loader::load_dynamic_symbols_from_memory(
+            self.pid as i32,
+            recovery_header_avma(image_base),
+        ) {
+            Ok(symbols) => MemSymTable::build(symbols),
+            Err(error) => {
+                tracing::debug!(
+                    target: "chronon::native::symbols",
+                    module = %path.display(),
+                    error = %error,
+                    "failed to recover dynamic symbols from mapped memory"
+                );
+                None
+            }
+        };
+        if table.is_some() {
+            tracing::debug!(
+                target: "chronon::native::symbols",
+                module = %path.display(),
+                "recovered exported symbols from mapped .dynsym for deleted module"
+            );
+        }
+        let state = &mut self
+            .image_states
+            .entry(path.to_path_buf())
+            .or_default()
+            .mem_dynsym;
+        match table {
+            Some(table) => state.store(table),
+            None => state.store_failure(),
+        }
+    }
+
     /// For a deleted module, recover its build ID from memory and load the
     /// matching debug file into the wholesym map cache. Caches None outcomes
     /// too so we don't retry every sample.
     #[cfg(target_os = "linux")]
     fn ensure_memory_symbol_map(&mut self, path: &Path, image_base: ModuleImageBase) {
-        let loaded = self
-            .image_states
-            .get(path)
-            .is_some_and(|state| state.symbol_map.is_attempted());
-        if loaded || path.exists() {
+        if path.exists() {
             return;
         }
+        self.ensure_memory_symbol_map_loaded(path, image_base);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_memory_symbol_map_loaded(&mut self, path: &Path, image_base: ModuleImageBase) {
+        let should_attempt = self.image_states.get(path).is_none_or(|state| {
+            state.symbol_map.get().is_none() && !state.memory_symbol_map_attempted
+        });
+        if !should_attempt {
+            return;
+        }
+        self.image_states
+            .entry(path.to_path_buf())
+            .or_default()
+            .memory_symbol_map_attempted = true;
         match self.recover_symbol_map_from_memory(path, recovery_header_avma(image_base)) {
             Ok(Some(map)) => {
                 tracing::debug!(
@@ -1328,43 +1409,45 @@ impl SymbolizerWrapper {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn ensure_symbol_map_loaded(&mut self, path: &Path) {
-        let loaded = self
-            .image_states
-            .get(path)
-            .is_some_and(|state| state.symbol_map.is_attempted());
-        if !loaded {
-            #[cfg(target_os = "linux")]
-            self.prefetch_linux_debug_redirects([path]);
+        if self.symbol_map_attempted(path) {
+            return;
+        }
 
-            #[cfg(target_os = "macos")]
-            let disambiguator = Some(MultiArchDisambiguator::BestMatchForNative);
-            #[cfg(target_os = "linux")]
-            let disambiguator = None;
-            let loaded = self.runtime.block_on(
-                self.symbol_manager
-                    .load_symbol_map_for_binary_at_path(path, disambiguator),
+        #[cfg(target_os = "linux")]
+        self.prefetch_linux_debug_redirects([path]);
+
+        self.ensure_symbol_map_loaded_after_prefetch(path);
+    }
+
+    fn ensure_symbol_map_loaded_after_prefetch(&mut self, path: &Path) {
+        if self.symbol_map_attempted(path) {
+            return;
+        }
+
+        #[cfg(target_os = "macos")]
+        let disambiguator = Some(MultiArchDisambiguator::BestMatchForNative);
+        #[cfg(target_os = "linux")]
+        let disambiguator = None;
+        let loaded = self.runtime.block_on(
+            self.symbol_manager
+                .load_symbol_map_for_binary_at_path(path, disambiguator),
+        );
+        if let Err(err) = &loaded {
+            tracing::debug!(
+                name: "wholesym load failed",
+                module = %path.display(),
+                error = %err,
+                "wholesym failed to load symbols for module"
             );
-            if let Err(err) = &loaded {
-                tracing::debug!(
-                    name: "wholesym load failed",
-                    module = %path.display(),
-                    error = %err,
-                    "wholesym failed to load symbols for module"
-                );
-            }
-            if let Ok(symbol_map) = loaded {
-                self.image_states
-                    .entry(path.to_path_buf())
-                    .or_default()
-                    .symbol_map
-                    .store(symbol_map);
-            } else {
-                self.image_states
-                    .entry(path.to_path_buf())
-                    .or_default()
-                    .symbol_map
-                    .store_failure();
-            }
+        }
+        let state = &mut self
+            .image_states
+            .entry(path.to_path_buf())
+            .or_default()
+            .symbol_map;
+        match loaded {
+            Ok(symbol_map) => state.store(symbol_map),
+            Err(_) => state.store_failure(),
         }
     }
 
@@ -1409,6 +1492,22 @@ impl SymbolizerWrapper {
                 .into_boxed_slice()
         });
         &caches[..]
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_symbol_table_loaded(&mut self, path: &Path) {
+        let loaded = self
+            .image_states
+            .get(path)
+            .is_some_and(|state| state.symbol_table.is_some());
+        if loaded {
+            return;
+        }
+        let symbol_table = self.load_symbol_table_for_module(path);
+        self.image_states
+            .entry(path.to_path_buf())
+            .or_default()
+            .symbol_table = Some(symbol_table);
     }
 
     #[cfg(target_os = "macos")]
@@ -1757,6 +1856,28 @@ mod tests {
             recovery_header_avma(ModuleImageBase::new(0x400000, 0x400000)),
             0x400000,
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prepare_caches_memory_backed_source_attempts() -> crate::Result<()> {
+        let path = PathBuf::from("/chronon-test/deleted-native-image.so");
+        assert!(!path.exists());
+        let mut symbolizer = SymbolizerWrapper::new(0)?;
+        symbolizer.set_modules(vec![SymModule {
+            path: path.clone(),
+            avma_range: 0x1000..0x2000,
+            image_base: Some(ModuleImageBase::new(0x1000, 0)),
+            is_executable: true,
+            is_python_runtime: false,
+        }]);
+
+        symbolizer.prepare();
+
+        let state = symbolizer.image_states.get(&path).expect("prepared image");
+        assert!(state.symbol_map.is_attempted());
+        assert!(state.mem_dynsym.is_attempted());
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

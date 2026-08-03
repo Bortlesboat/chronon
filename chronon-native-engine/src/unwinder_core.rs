@@ -172,6 +172,13 @@ impl NativeUnwinderCore {
         }
     }
 
+    /// Eagerly load symbol data for the current module map.
+    pub fn prepare_symbolization(&mut self) {
+        if let Some(ref mut symbolizer) = self.symbolizer {
+            symbolizer.prepare();
+        }
+    }
+
     pub fn update_symbol_modules_for_path(&mut self, path: &Path, sym_modules: Box<[SymModule]>) {
         if let Some(ref mut sym) = self.symbolizer {
             sym.update_modules_for_path(path, sym_modules);

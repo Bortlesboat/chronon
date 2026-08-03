@@ -14,6 +14,7 @@ use chronon_process::proc_maps::parse_proc_maps_line;
 use chronon_process::proc_maps::{proc_maps_entries, ProcMapEntry};
 use chronon_process::ProcessMemory;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -410,6 +411,33 @@ impl ModuleManager {
         }
     }
 
+    fn ensure_section_info_loaded(&mut self) {
+        let paths: BTreeSet<PathBuf> = self
+            .modules
+            .iter()
+            .filter(|module| module.is_executable && module.section_info.is_none())
+            .map(|module| module.path.clone())
+            .collect();
+
+        let section_info_by_path: BTreeMap<_, _> = paths
+            .into_iter()
+            .filter_map(|path| {
+                self.load_elf_sections(&path)
+                    .ok()
+                    .map(|section_info| (path, section_info))
+            })
+            .collect();
+        for module in self.modules.iter_metadata_mut() {
+            if let Some(section_info) = section_info_by_path.get(module.path) {
+                if module.section_info.is_none() {
+                    *module.section_info = Some(Arc::clone(section_info));
+                }
+            }
+        }
+
+        self.compute_mapping_bases();
+    }
+
     /// Returns true if any matching module's `section_info` or `image_base` was updated.
     fn apply_section_info_to_path(
         &mut self,
@@ -537,6 +565,40 @@ impl ModuleManager {
             path_modules,
             metadata_path,
         }
+    }
+    /// Eagerly build framehop metadata for every loaded executable image, so the
+    /// first sample does not pay the one-time ELF parsing cost the lazy unwind
+    /// path would otherwise incur.
+    ///
+    /// Each path is attempted once; failures are not retried.
+    pub fn prepare_unwind_modules(
+        &mut self,
+    ) -> Vec<(PathBuf, Box<[framehop::Module<FramehopSectionData>]>)> {
+        self.ensure_section_info_loaded();
+
+        let mut images = BTreeMap::<PathBuf, Vec<_>>::new();
+        for module in self.modules.iter().filter(|module| {
+            module.is_executable
+                && !self
+                    .framehop_attempted_paths
+                    .contains(module.path.as_path())
+        }) {
+            let framehop_module = module.section_info.as_ref().and_then(|section_info| {
+                super::elf_loader::module_to_framehop_with_section_info(module, section_info)
+            });
+            images
+                .entry(module.path.clone())
+                .or_default()
+                .extend(framehop_module);
+        }
+
+        self.framehop_attempted_paths.extend(images.keys().cloned());
+        images
+            .into_iter()
+            .filter_map(|(path, modules)| {
+                (!modules.is_empty()).then(|| (path, modules.into_boxed_slice()))
+            })
+            .collect()
     }
 }
 
@@ -991,6 +1053,57 @@ mod tests {
         assert!(result.path_modules.is_none());
         assert!(result.metadata_path.is_none());
         assert!(!mgr.framehop_attempted_paths.contains(&path));
+    }
+
+    #[test]
+    fn prepare_unwind_modules_loads_each_executable_image_once() {
+        let executable = PathBuf::from("/lib/libprepared.so");
+        let data_only = PathBuf::from("/lib/libdata.so");
+        let modules = vec![
+            ModuleInfo {
+                name: "libprepared.so".into(),
+                path: executable.clone(),
+                avma_range: 0x1000..0x2000,
+                image_base: None,
+                file_off_start: 0,
+                is_python: false,
+                is_executable: true,
+                section_info: None,
+            },
+            ModuleInfo {
+                name: "libprepared.so".into(),
+                path: executable.clone(),
+                avma_range: 0x2000..0x3000,
+                image_base: None,
+                file_off_start: 0x1000,
+                is_python: false,
+                is_executable: true,
+                section_info: None,
+            },
+            ModuleInfo {
+                name: "libdata.so".into(),
+                path: data_only.clone(),
+                avma_range: 0x4000..0x5000,
+                image_base: None,
+                file_off_start: 0,
+                is_python: false,
+                is_executable: false,
+                section_info: None,
+            },
+        ];
+        let mut manager = ModuleManager::with_modules(modules).unwrap();
+        manager
+            .elf_cache
+            .insert(executable.clone(), fake_exec_section_info());
+
+        let prepared = manager.prepare_unwind_modules();
+
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].0, executable);
+        assert_eq!(prepared[0].1.len(), 2);
+        assert!(manager.framehop_attempted_paths.contains(&prepared[0].0));
+        assert!(!manager.framehop_attempted_paths.contains(&data_only));
+        assert!(manager.prepare_unwind_modules().is_empty());
     }
 
     #[test]
