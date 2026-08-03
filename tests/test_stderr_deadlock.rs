@@ -15,9 +15,11 @@ fn parent_owned_stderr_pipe_does_not_deadlock() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("profile.json");
     let script = r#"
-import fcntl, json, os, signal, subprocess, sys
+import fcntl, json, os, signal, subprocess, sys, time
 chronon, output = sys.argv[1:]
 control = output + ".ctl"
+stem, suffix = os.path.splitext(output)
+snapshot = f"{stem}.001{suffix}"
 r, w = os.pipe()
 capacity = fcntl.fcntl(w, fcntl.F_SETPIPE_SZ, 4096)
 
@@ -33,6 +35,14 @@ if filler == 0:
             break
         except FileNotFoundError:
             pass
+
+    deadline = time.monotonic() + 5
+    while not os.path.exists(snapshot):
+        os.write(control_fd, b"snapshot\n")
+        if time.monotonic() >= deadline:
+            os.write(control_fd, b"stop\n")
+            os._exit(2)
+        time.sleep(0.01)
 
     flags = fcntl.fcntl(w, fcntl.F_GETFL)
     fcntl.fcntl(w, fcntl.F_SETFL, flags | os.O_NONBLOCK)
