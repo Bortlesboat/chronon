@@ -562,6 +562,14 @@ pub(crate) struct DumpArgs {
     #[arg(long, conflicts_with = "native_only", help_heading = "Display")]
     pub(crate) opcodes: bool,
 
+    /// Show the Linux syscall each thread is blocked in, resolving resources and paths
+    #[cfg_attr(
+        target_os = "linux",
+        arg(long, conflicts_with = "core", help_heading = "Display")
+    )]
+    #[cfg_attr(not(target_os = "linux"), arg(skip))]
+    pub(crate) syscalls: bool,
+
     #[command(flatten)]
     pub(crate) base: BaseProfileArgs,
 
@@ -742,6 +750,7 @@ impl DumpArgs {
                 source_context: self.source_context,
                 locals: self.locals.is_some(),
                 opcodes: self.opcodes,
+                syscalls: self.syscalls,
             },
             capture: CaptureOptions::for_dump(
                 self.base,

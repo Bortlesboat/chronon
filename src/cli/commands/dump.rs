@@ -31,6 +31,9 @@ use crate::cli::PythonVersion;
 use crate::subprocess_tracker::log_subprocess_warning;
 use chronon_process::state::{process_liveness, ProcessLiveness};
 use chronon_process::Pid;
+use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::io::{self, Write};
 
@@ -70,8 +73,7 @@ fn dump_native_only_live(
             }))
         }
     };
-    let source_desc = format!("PID {pid}");
-    let header = DumpHeader::new(source_desc, live_cmdline_for_pid(pid));
+    let header = DumpHeader::for_live_pid(pid);
     run_dump_native_only(out, &mut unwinder, &header, opts, role)
 }
 
@@ -149,6 +151,8 @@ pub struct DumpDisplayOptions {
     pub locals: bool,
     /// Show bytecode opcodes for Python frames.
     pub opcodes: bool,
+    /// Show the syscall each live Linux thread is blocked in.
+    pub syscalls: bool,
 }
 
 pub struct DumpOptions {
@@ -228,6 +232,7 @@ fn warn_or_fatal(
 struct RenderedThread {
     thread_id: NativeThreadId,
     status: ThreadStatus,
+    syscall: Option<String>,
     frames: Vec<String>,
     incomplete_reason: Option<chronon::IncompleteFrameWalkReason>,
 }
@@ -243,6 +248,7 @@ struct RenderedDump {
 
 trait CollectedDump {
     fn has_frames(&self) -> bool;
+    fn thread_states(&self) -> impl Iterator<Item = (NativeThreadId, ThreadStatus)> + '_;
 }
 
 impl CollectedDump for Vec<chronon::InterpreterResult> {
@@ -254,6 +260,12 @@ impl CollectedDump for Vec<chronon::InterpreterResult> {
                 .any(|thread| !thread.stack.is_empty())
         })
     }
+
+    fn thread_states(&self) -> impl Iterator<Item = (NativeThreadId, ThreadStatus)> + '_ {
+        self.iter()
+            .flat_map(|interpreter| &interpreter.threads)
+            .map(|thread| (thread.thread_id, thread.status))
+    }
 }
 
 impl CollectedDump for RenderedDump {
@@ -262,6 +274,13 @@ impl CollectedDump for RenderedDump {
             .iter()
             .flat_map(|interpreter| &interpreter.threads)
             .any(|thread| !thread.frames.is_empty())
+    }
+
+    fn thread_states(&self) -> impl Iterator<Item = (NativeThreadId, ThreadStatus)> + '_ {
+        self.interpreters
+            .iter()
+            .flat_map(|interpreter| &interpreter.threads)
+            .map(|thread| (thread.thread_id, thread.status))
     }
 }
 
@@ -450,6 +469,13 @@ impl DumpHeader {
         Self {
             source_desc,
             command_line,
+        }
+    }
+
+    fn for_live_pid(pid: i32) -> Self {
+        Self {
+            source_desc: format!("PID {pid}"),
+            command_line: live_cmdline_for_pid(pid),
         }
     }
 }
@@ -768,8 +794,7 @@ fn dump_live_pid(
             }));
         }
     };
-    let source_desc = format!("PID {p}");
-    let header = DumpHeader::new(source_desc, live_cmdline_for_pid(p));
+    let header = DumpHeader::for_live_pid(p);
     run_dump(out, &mut unwinder, &header, opts, role)
 }
 
@@ -942,7 +967,14 @@ where
                 ))
             }
         };
-    let rendered = render(result);
+    let syscalls = opts
+        .display
+        .syscalls
+        .then(|| capture_syscalls(unwinder.pid(), &result));
+    let mut rendered = render(result);
+    if let Some(syscalls) = syscalls.as_ref() {
+        attach_syscalls(&mut rendered, syscalls);
+    }
     let (thread_count, frame_count) = rendered.counts();
     tracing::debug!(
         target: "chronon::dump",
@@ -962,6 +994,39 @@ where
     Ok(LiveDumpOutcome::Dumped)
 }
 
+#[cfg(target_os = "linux")]
+fn capture_syscalls(pid: i32, result: &impl CollectedDump) -> HashMap<NativeThreadId, String> {
+    let Some(inspector) = crate::cli::syscall::Inspector::for_snapshot(pid) else {
+        return HashMap::new();
+    };
+
+    let mut syscalls = HashMap::new();
+    let mut seen = HashSet::new();
+    for (thread_id, status) in result.thread_states() {
+        if seen.insert(thread_id) {
+            if let Some(syscall) = inspector.describe_blocked_or_warn(thread_id, status) {
+                syscalls.insert(thread_id, syscall);
+            }
+        }
+    }
+    syscalls
+}
+
+#[cfg(not(target_os = "linux"))]
+fn capture_syscalls(_pid: i32, _result: &impl CollectedDump) -> HashMap<NativeThreadId, String> {
+    HashMap::new()
+}
+
+fn attach_syscalls(rendered: &mut RenderedDump, syscalls: &HashMap<NativeThreadId, String>) {
+    for thread in rendered
+        .interpreters
+        .iter_mut()
+        .flat_map(|interpreter| &mut interpreter.threads)
+    {
+        thread.syscall = syscalls.get(&thread.thread_id).cloned();
+    }
+}
+
 fn collect_native_only_threads<U: InitUnwinder>(
     unwinder: &mut U,
     opts: &DumpOptions,
@@ -975,6 +1040,7 @@ fn collect_native_only_threads<U: InitUnwinder>(
         threads.push(RenderedThread {
             thread_id: sample.thread_id,
             status: sample.status,
+            syscall: None,
             frames: render_native_only_stack(&mut formatter, sample.frames, filters),
             incomplete_reason: sample.incomplete_reason.copied(),
         });
@@ -1032,6 +1098,7 @@ fn render_python_results(
                     RenderedThread {
                         thread_id: thread.thread_id,
                         status: thread.status,
+                        syscall: None,
                         frames,
                         incomplete_reason: thread.incomplete_reason,
                     }
@@ -1123,6 +1190,15 @@ fn print_results(
         for thread in threads {
             print_thread_header(out, thread.thread_id, thread.status)?;
 
+            if let Some(syscall) = thread.syscall.as_deref() {
+                writeln!(
+                    out,
+                    "      {} {}",
+                    "Syscall:".bright_black(),
+                    syscall.cyan()
+                )?;
+            }
+
             if thread.frames.is_empty() {
                 print_no_frames(out)?;
             } else {
@@ -1174,8 +1250,9 @@ fn primary_thread_id_for_pid(_target_pid: i32) -> Option<NativeThreadId> {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_filters, dump_thread_sort_key, format_non_python_dump_diagnostic,
-        should_filter_runtime, DumpDisplayOptions, DumpOptions,
+        attach_syscalls, display_filters, dump_thread_sort_key, format_non_python_dump_diagnostic,
+        should_filter_runtime, DumpDisplayOptions, DumpOptions, RenderedDump, RenderedInterpreter,
+        RenderedThread,
     };
     use crate::cli::args::{BaseProfileArgs, NativeTuningArgs, PythonAwareArgs};
     use crate::cli::output::unsupported_python_runtime_message;
@@ -1227,7 +1304,7 @@ mod tests {
     fn dump_header_includes_cmdline_when_available() {
         let mut out = Vec::new();
         let pid = std::process::id() as i32;
-        let header = super::DumpHeader::new(format!("PID {pid}"), super::live_cmdline_for_pid(pid));
+        let header = super::DumpHeader::for_live_pid(pid);
 
         super::print_dump_header(&mut out, &header).unwrap();
 
@@ -1318,6 +1395,48 @@ mod tests {
         });
 
         assert_eq!(threads[0].0, native_tid(34304));
+    }
+
+    #[test]
+    fn syscall_is_attached_to_duplicate_native_thread_ids() {
+        // GIVEN
+        let thread_id = native_tid(32468);
+        let thread = || RenderedThread {
+            thread_id,
+            status: ThreadStatus::empty(),
+            syscall: None,
+            frames: Vec::new(),
+            incomplete_reason: None,
+        };
+        let mut rendered = RenderedDump {
+            interpreters: vec![
+                RenderedInterpreter {
+                    interpreter_id: Some(1),
+                    threads: vec![thread()],
+                },
+                RenderedInterpreter {
+                    interpreter_id: Some(2),
+                    threads: vec![thread()],
+                },
+            ],
+        };
+        let syscalls = [(thread_id, "read(/tmp/input)".to_string())]
+            .into_iter()
+            .collect();
+
+        // WHEN
+        attach_syscalls(&mut rendered, &syscalls);
+
+        // THEN
+        let attached = rendered
+            .interpreters
+            .iter()
+            .map(|interpreter| interpreter.threads[0].syscall.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            attached,
+            [Some("read(/tmp/input)"), Some("read(/tmp/input)")]
+        );
     }
 
     #[test]
