@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use colored::Colorize;
 
+#[cfg(target_os = "linux")]
+use chronon_formats::collectors::blocked_syscall_frame;
 use chronon_formats::collectors::Collector;
 
 use crate::cli::commands::replay::{try_merge_bundle_dir, MergeReplayOptions};
@@ -61,6 +63,7 @@ pub(super) struct SampleLoopContext<'a> {
     pub(super) timing: &'a SampleTiming,
     pub(super) running: &'a AtomicBool,
     pub(super) show_stats: bool,
+    pub(super) syscalls: bool,
     pub(super) control: Option<&'a mut ControlChannel>,
     pub(super) snapshot: SnapshotSink<'a>,
     pub(super) child_control_dir: Option<&'a std::path::Path>,
@@ -484,16 +487,33 @@ fn collect_sample_iteration(
     unwinder: &mut InitializedAnyUnwinder,
     collector: &mut dyn Collector,
     current_timestamp_us: u64,
+    #[cfg(target_os = "linux")] syscall_inspector: Option<&crate::cli::syscall::Inspector>,
 ) -> (Result<(), chronon_process::Error>, u32) {
     let process_id = unwinder.pid();
     let mut thread_count: u32 = 0;
     let result = unwinder.for_each_thread_sample(|sample| {
         thread_count += 1;
+
+        #[cfg(target_os = "linux")]
+        let extended_frames = syscall_inspector
+            .and_then(|inspector| {
+                inspector.describe_blocked_or_warn(sample.thread_id, sample.status)
+            })
+            .map(|description| {
+                sample
+                    .frames
+                    .with_leaf_frame(blocked_syscall_frame(&description))
+            });
+        #[cfg(target_os = "linux")]
+        let frame_list = extended_frames.as_ref().unwrap_or(sample.frames);
+        #[cfg(not(target_os = "linux"))]
+        let frame_list = sample.frames;
+
         collector.collect(
             process_id,
             sample.thread_id.as_u64(),
             current_timestamp_us,
-            sample.frames,
+            frame_list,
             sample.status,
         )?;
         Ok(())
@@ -567,6 +587,12 @@ pub(super) fn sample_loop(
     let mut stop_via_control = false;
     let interactive = std::io::stderr().is_terminal() && progress_ui_enabled();
     let mut process_watch = ProcessWatch::new(unwinder.pid(), unwinder.allows_exec_transitions());
+    #[cfg(target_os = "linux")]
+    let syscall_inspector = if ctx.syscalls {
+        crate::cli::syscall::Inspector::for_sampling(unwinder.pid())
+    } else {
+        None
+    };
     // Deadlines are absolute, not "sleep after work" delays. Sampling work
     // eats into the next sleep, which keeps the achieved cadence close to the
     // requested rate whenever the profiler can keep up. First deadline =
@@ -673,8 +699,13 @@ pub(super) fn sample_loop(
             })?;
 
         let work_start = Instant::now();
-        let (result, thread_count) =
-            collect_sample_iteration(unwinder, collector, current_timestamp_us);
+        let (result, thread_count) = collect_sample_iteration(
+            unwinder,
+            collector,
+            current_timestamp_us,
+            #[cfg(target_os = "linux")]
+            syscall_inspector.as_ref(),
+        );
         total_work_time_secs += work_start.elapsed().as_secs_f64();
         total_attempts += 1;
         if result.is_ok() {

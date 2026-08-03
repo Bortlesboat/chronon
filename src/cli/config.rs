@@ -16,6 +16,15 @@ pub(crate) struct NativeOnlyModeError {
     mode: ProfileMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "`--mode {}` retains only on-CPU threads, but syscall inspection describes blocked off-CPU threads",
+    mode.name()
+)]
+pub(crate) struct SyscallModeError {
+    mode: ProfileMode,
+}
+
 /// Python version with named fields for clarity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PythonVersion {
@@ -79,6 +88,7 @@ pub struct CaptureOptions {
     native_only: bool,
     native_stack_size: Option<chronon::NativeStackSize>,
     native_max_frames: Option<std::num::NonZeroUsize>,
+    syscalls: bool,
     unwinder: chronon::UnwinderConfig,
 }
 
@@ -94,6 +104,7 @@ impl Default for CaptureOptions {
             native_only: false,
             native_stack_size: None,
             native_max_frames: None,
+            syscalls: false,
             unwinder,
         }
     }
@@ -196,6 +207,16 @@ impl CaptureOptions {
     }
 
     #[must_use]
+    pub(crate) fn syscalls(self) -> bool {
+        self.syscalls
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn enable_syscalls(&mut self) {
+        self.syscalls = true;
+    }
+
+    #[must_use]
     pub(crate) fn cache_frames(self) -> bool {
         self.unwinder.python.cache_frames
     }
@@ -240,6 +261,7 @@ impl CaptureOptions {
             native_only: args.python.native_only,
             native_stack_size: args.tuning.native_stack_size,
             native_max_frames: args.tuning.native_max_frames,
+            syscalls: args.syscalls,
             unwinder: chronon::UnwinderConfig {
                 profiling: chronon::ProfilingConfig {
                     mode: mode.to_profiling_mode(),
@@ -280,6 +302,7 @@ impl CaptureOptions {
                 tuning,
                 native_all_threads,
                 opcodes,
+                syscalls: false,
             },
             false,
         );
@@ -347,6 +370,13 @@ impl CaptureOptions {
         Ok(())
     }
 
+    pub(crate) fn validate_syscall_mode(self) -> Result<(), SyscallModeError> {
+        if self.syscalls() && matches!(self.mode(), ProfileMode::Cpu) {
+            return Err(SyscallModeError { mode: self.mode() });
+        }
+        Ok(())
+    }
+
     pub(crate) fn append_run_flags(self, cmd: &mut std::process::Command) {
         cmd.arg("--mode").arg(self.mode().name());
 
@@ -380,6 +410,10 @@ impl CaptureOptions {
         }
         if self.opcodes() {
             cmd.arg("--opcodes");
+        }
+        #[cfg(target_os = "linux")]
+        if self.syscalls() {
+            cmd.arg("--syscalls");
         }
         // Tracking and hiding move together on the run/dump side; one
         // --show-importlib flag opts out of both for a raw bootstrap view.

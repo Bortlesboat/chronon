@@ -56,6 +56,9 @@ pub fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
                 .fix("Remove the option or select the output format it configures."),
         );
     }
+    if let Some(diagnostic) = syscall_mode_diagnostic(config.opts.capture) {
+        fatal_with(diagnostic);
+    }
 
     if config
         .bundle
@@ -222,6 +225,15 @@ fn pyroscope_rate_diagnostic(pyroscope_enabled: bool, rate: SampleRate) -> Optio
             .fix(format!(
                 "Use `--rate {MAX_PYROSCOPE_RATE_HZ}` or lower, or choose a local output format for maximum-rate sampling."
             )),
+    )
+}
+
+fn syscall_mode_diagnostic(capture: crate::cli::CaptureOptions) -> Option<CliDiagnostic> {
+    let error = capture.validate_syscall_mode().err()?;
+    Some(
+        CliDiagnostic::error("`--syscalls` is incompatible with `--mode cpu`.")
+            .cause(error.to_string())
+            .fix("Use `--mode wall` or `--mode all` with `--syscalls`."),
     )
 }
 

@@ -156,6 +156,14 @@ pub(crate) struct RunCaptureArgs {
     /// Insert synthetic per-frame opcode frames into the collected stack output
     #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]
     pub opcodes: bool,
+
+    /// Insert the current Linux syscall as a synthetic leaf frame
+    #[cfg_attr(
+        target_os = "linux",
+        arg(long, conflicts_with = "gecko_skip_idle", help_heading = "Sampling")
+    )]
+    #[cfg_attr(not(target_os = "linux"), arg(skip))]
+    pub syscalls: bool,
 }
 
 #[derive(Args)]

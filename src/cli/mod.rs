@@ -872,6 +872,53 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dump_cli_rejects_syscalls_for_core_file() {
+        // GIVEN
+        let argv = ["chronon", "dump", "--core", "core.1234", "--syscalls"];
+
+        // WHEN
+        let err = match Cli::try_parse_from(argv) {
+            Ok(_) => panic!("--syscalls should require a live process"),
+            Err(err) => err,
+        };
+
+        // THEN
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("error: the argument '--core <CORE>' cannot be used with '--syscalls'")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_cli_rejects_syscalls_with_gecko_idle_filter() {
+        // GIVEN
+        let argv = [
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--syscalls",
+            "--gecko-skip-idle",
+        ];
+
+        // WHEN
+        let err = match Cli::try_parse_from(argv) {
+            Ok(_) => panic!("idle filtering would discard blocked syscall samples"),
+            Err(err) => err,
+        };
+
+        // THEN
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        assert_eq!(
+            err.to_string().lines().next(),
+            Some("error: the argument '--syscalls' cannot be used with '--gecko-skip-idle'")
+        );
+    }
+
     #[test]
     fn run_cli_rejects_zero_native_stack_size() {
         let err = match Cli::try_parse_from([

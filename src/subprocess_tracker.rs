@@ -1143,6 +1143,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn profiler_command_inherits_syscall_leaf_frames() {
+        // GIVEN
+        let mut config = subprocess_config(OutputFormat::Gecko);
+        config.capture.enable_syscalls();
+
+        // WHEN
+        let cmd = build_profiler_command(
+            Path::new("/tmp/chronon"),
+            4242,
+            "profile.4242.gecko.json",
+            &config,
+        );
+
+        // THEN
+        assert!(cmd.get_args().any(|arg| arg == "--syscalls"));
+    }
+
+    #[test]
     fn profiler_command_forwards_per_child_control_socket() {
         let mut config = subprocess_config(OutputFormat::Flamegraph);
         config.control_dir = Some("/tmp/chronon-ctl-99".into());

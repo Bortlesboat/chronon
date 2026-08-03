@@ -302,6 +302,7 @@ pub(super) fn run_profiling_loop(
             timing: &timing,
             running: &session.running,
             show_stats: session.config.stats_format.is_some(),
+            syscalls: session.config.opts.capture.syscalls(),
             control: control_channel.as_mut(),
             snapshot: snapshot_sink,
             child_control_dir: child_control_dir.as_deref(),
