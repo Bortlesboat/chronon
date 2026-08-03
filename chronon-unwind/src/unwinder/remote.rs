@@ -194,6 +194,14 @@ impl<P: ProcessMemory, C: ThreadCapture> UnwinderCore<P, C> {
             self.stats.error_stats.record(kind);
         }
     }
+
+    #[inline]
+    pub(crate) fn record_memory_reads(&mut self, reads: u64, bytes: u64) {
+        if self.debug_config.collect_stats {
+            self.stats.memory_reads += reads;
+            self.stats.memory_bytes_read += bytes;
+        }
+    }
 }
 
 /// Remote process unwinder, generic over memory access and thread capture.

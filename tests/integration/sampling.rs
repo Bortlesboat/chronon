@@ -24,7 +24,6 @@ sock.recv(16)
     let config = UnwinderConfig {
         debug: chronon::DebugConfig {
             collect_stats: true,
-            ..Default::default()
         },
         ..Default::default()
     };

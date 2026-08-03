@@ -606,9 +606,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 self.core.handle.read_vectored(&mut reads).is_ok()
             };
             if read_succeeded {
-                self.core.stats.memory_reads += 3;
-                self.core.stats.memory_bytes_read +=
-                    (read_size + thread_read_len + SIZEOF_INTERP_FRAME) as u64;
+                self.core.record_memory_reads(
+                    3,
+                    (read_size + thread_read_len + SIZEOF_INTERP_FRAME) as u64,
+                );
                 let thread_snapshot = ThreadStateSnapshot::from_buffers(
                     predicted_tstate,
                     thread_buffer,
@@ -644,8 +645,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             return Ok(None);
         }
 
-        self.core.stats.memory_reads += 2;
-        self.core.stats.memory_bytes_read += (read_size + thread_read_len) as u64;
+        self.core
+            .record_memory_reads(2, (read_size + thread_read_len) as u64);
         let thread_snapshot = ThreadStateSnapshot::from_buffers(
             predicted_tstate,
             thread_buffer,
@@ -671,8 +672,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                     state.address,
                     &self.core.debug_offsets,
                 )?;
-                self.core.stats.memory_reads += 1;
-                self.core.stats.memory_bytes_read += std::mem::size_of::<u64>() as u64;
+                self.core
+                    .record_memory_reads(1, std::mem::size_of::<u64>() as u64);
                 Some(generation)
             } else {
                 state.code_object_generation

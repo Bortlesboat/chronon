@@ -146,11 +146,9 @@ pub struct PythonUnwindConfig {
     pub track_imports: bool,
 }
 
-/// Debug and statistics options.
+/// Statistics collection options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DebugConfig {
-    /// Enable debug output.
-    pub debug: bool,
     /// Collect detailed statistics during sampling.
     pub collect_stats: bool,
 }
@@ -161,7 +159,7 @@ pub struct DebugConfig {
 /// - `profiling`: Sampling mode and thread selection
 /// - `native`: Native stack unwinding settings
 /// - `python`: Python-specific options
-/// - `debug`: Debug and statistics settings
+/// - `debug`: Statistics collection settings
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UnwinderConfig {
     /// Profiling behavior settings.
@@ -170,7 +168,7 @@ pub struct UnwinderConfig {
     pub native: NativeUnwindConfig,
     /// Python-specific settings.
     pub python: PythonUnwindConfig,
-    /// Debug and statistics settings.
+    /// Statistics collection settings.
     pub debug: DebugConfig,
 }
 
@@ -257,11 +255,6 @@ macro_rules! stats_do {
 pub struct UnwinderStats {
     /// Total number of sampling attempts.
     pub total_samples: u64,
-    /// Samples that successfully produced at least one frame.
-    pub successful_samples: u64,
-    /// Samples that failed to produce any frames.
-    pub failed_samples: u64,
-    pub frames_read_from_memory: u64,
     pub memory_reads: u64,
     pub memory_bytes_read: u64,
     /// Cumulative time target threads spent stopped during sampling.

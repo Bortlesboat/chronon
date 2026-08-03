@@ -258,10 +258,7 @@ impl CaptureOptions {
                     track_imports: !args.python.show_importlib,
                     ..Default::default()
                 },
-                debug: chronon::DebugConfig {
-                    collect_stats,
-                    ..Default::default()
-                },
+                debug: chronon::DebugConfig { collect_stats },
             },
         }
     }

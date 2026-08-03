@@ -56,7 +56,6 @@ mod tests {
             },
             debug: DebugConfig {
                 collect_stats: true,
-                ..Default::default()
             },
             ..Default::default()
         };
@@ -85,7 +84,6 @@ mod tests {
                 track_imports: false,
             },
             debug: DebugConfig {
-                debug: false,
                 collect_stats: true,
             },
         };

@@ -513,8 +513,9 @@ fn read_thread_state_for_sample<
         };
 
         if read_result.is_ok() {
-            unwinder.core.stats.memory_reads += 2;
-            unwinder.core.stats.memory_bytes_read += (read_len + SIZEOF_INTERP_FRAME) as u64;
+            unwinder
+                .core
+                .record_memory_reads(2, (read_len + SIZEOF_INTERP_FRAME) as u64);
 
             let snapshot = ThreadStateSnapshot::from_buffers(
                 current_tstate,
@@ -540,8 +541,7 @@ fn read_thread_state_for_sample<
                 .record_sample_error(SampleErrorKind::ThreadStateReadFailure);
         })?;
 
-    unwinder.core.stats.memory_reads += 1;
-    unwinder.core.stats.memory_bytes_read += read_len as u64;
+    unwinder.core.record_memory_reads(1, read_len as u64);
 
     Ok(ThreadStateRead {
         state,

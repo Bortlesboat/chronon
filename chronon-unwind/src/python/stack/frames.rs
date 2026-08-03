@@ -469,8 +469,9 @@ pub fn parse_frame_object<
     let frame =
         RemoteInterpreterFrame::read(&unwinder.core.handle, address, &unwinder.core.debug_offsets)?;
 
-    unwinder.core.stats.memory_reads += 1;
-    unwinder.core.stats.memory_bytes_read += RemoteInterpreterFrame::buffer_size() as u64;
+    unwinder
+        .core
+        .record_memory_reads(1, RemoteInterpreterFrame::buffer_size() as u64);
 
     process_interpreter_frame(unwinder, &frame, is_entry)
 }
@@ -1064,8 +1065,9 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             sequence_offset,
         ) {
             Ok((anchor, reads)) => {
-                self.unwinder.core.stats.memory_reads += reads;
-                self.unwinder.core.stats.memory_bytes_read += (2 * word_size) as u64;
+                self.unwinder
+                    .core
+                    .record_memory_reads(reads, (2 * word_size) as u64);
                 anchor == expected
             }
             Err(error) => {
@@ -1106,7 +1108,6 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             cache.record_full_hit(cached_rc.len());
         }
 
-        self.unwinder.core.stats.frames_read_from_memory += 1;
         let result = if let Ok(current_frame) = parsed.frame_result {
             if cached_rc.len() > 1 {
                 FrameList::chain(vec![current_frame], cached_rc, 1)
@@ -1160,7 +1161,6 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             return Ok(true);
         }
 
-        let frames_before_walk = self.frame_info.len();
         self.ctx = FrameWalkContext {
             initial_frame: walk_resume_addr,
             frame_cache_anchor: None,
@@ -1181,8 +1181,6 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             return Ok(false);
         }
 
-        self.unwinder.core.stats.frames_read_from_memory +=
-            (self.frame_info.len() - frames_before_walk) as u64;
         Ok(true)
     }
 
@@ -1257,8 +1255,6 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         } else {
             None
         };
-        self.unwinder.core.stats.frames_read_from_memory += self.frame_info.len() as u64;
-
         if let Some(walk_resume_addr) = walk_resume_addr {
             if !self.extend_from_cache_or_walk(walk_resume_addr)? {
                 return Ok(FrameList::new());
