@@ -30,7 +30,8 @@ const DEFAULT_LOCATION_CACHE_CAPACITY: usize = 1024;
 
 /// Cached metadata for a Python code object.
 ///
-/// The reference-counted fields make cache-hit clones inexpensive.
+/// Emitted frames share the `Rc<str>` fields, while line-table parsing borrows
+/// the cached `Rc<[u8]>` in place.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CachedCodeMetadata {
     pub(crate) func_name: Rc<str>,
@@ -118,6 +119,11 @@ impl CodeObjectCache {
                 None
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn peek_metadata(&self, address: CodeObjectAddr) -> Option<&CachedCodeMetadata> {
+        self.entries.get(&address)
     }
 
     pub(crate) fn insert(&mut self, address: CodeObjectAddr, metadata: CachedCodeMetadata) {

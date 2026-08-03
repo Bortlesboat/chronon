@@ -122,19 +122,13 @@ fn nul_tainted_field(qualname: &str, filename: &str) -> Option<&'static str> {
     }
 }
 
-/// Read code object metadata from memory and cache it.
-///
-/// This helper function handles the cache lookup and population for code object
-/// metadata (function name, filename, linetable, etc.). If the metadata is
-/// already cached, it returns the cached version. Otherwise, it reads from
-/// remote memory, caches the result, and returns it.
-fn get_or_read_code_metadata<P: ProcessMemory, C: ThreadCapture, S>(
+fn get_or_read_adaptive_code_address<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     cache_key: CodeObjectAddr,
     real_address: CodeObjectAddr,
-) -> Result<CachedCodeMetadata> {
-    if let Some(cached) = unwinder.code_object_cache_mut().get(cache_key).cloned() {
-        return Ok(cached);
+) -> Result<RemoteAddress> {
+    if let Some(cached) = unwinder.code_object_cache_mut().get(cache_key) {
+        return Ok(cached.addr_code_adaptive);
     }
 
     let code_object = RemoteCodeObject::read(
@@ -219,11 +213,24 @@ fn get_or_read_code_metadata<P: ProcessMemory, C: ThreadCapture, S>(
         addr_code_adaptive,
     };
 
-    unwinder
-        .code_object_cache_mut()
-        .insert(cache_key, new_meta.clone());
+    unwinder.code_object_cache_mut().insert(cache_key, new_meta);
 
-    Ok(new_meta)
+    Ok(addr_code_adaptive)
+}
+
+fn cached_code_metadata<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &RemoteUnwinder<P, C, S>,
+    address: CodeObjectAddr,
+) -> Result<&CachedCodeMetadata> {
+    unwinder
+        .code_object_cache()
+        .peek_metadata(address)
+        .ok_or_else(|| {
+            Error::InvalidData(format!(
+                "code metadata missing from cache for 0x{:x}",
+                address.as_usize()
+            ))
+        })
 }
 
 /// Calculate the bytecode address offset for line table lookup.
@@ -283,11 +290,12 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
     // In free-threaded builds, code object addresses have low bit set as immortal flag
     let real_address = unwinder.core.runtime.normalize_code_addr(address);
 
-    let meta = get_or_read_code_metadata(unwinder, address, real_address).inspect_err(|_| {
-        unwinder
-            .core
-            .record_sample_error(SampleErrorKind::CodeObjectReadFailure);
-    })?;
+    let addr_code_adaptive = get_or_read_adaptive_code_address(unwinder, address, real_address)
+        .inspect_err(|_| {
+            unwinder
+                .core
+                .record_sample_error(SampleErrorKind::CodeObjectReadFailure);
+        })?;
 
     // Calculate bytecode offset for line table lookup (division by 2 converts byte offset
     // to instruction offset since Python 3.11+ uses 16-bit instruction words)
@@ -296,7 +304,7 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
         real_address,
         instruction_pointer,
         tlbc_index,
-        meta.addr_code_adaptive,
+        addr_code_adaptive,
     )?;
 
     debug_log!(
@@ -304,7 +312,7 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
         "parse_code_object: addrq={} (ip={:#x}, addr_code_adaptive={:#x})",
         addrq,
         instruction_pointer,
-        meta.addr_code_adaptive
+        addr_code_adaptive
     );
 
     // addrq is a bytecode offset (instruction_pointer - code_base) which is non-negative
@@ -312,13 +320,16 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
     let addrq_usize = addrq as usize;
 
     let location = if let Some(cached_info) = unwinder
-        .code_object_cache_mut()
+        .code_object_cache()
         .get_location(address, addrq_usize)
     {
         *cached_info
     } else {
         let mut info = LocationInfo::default();
-        let ok = parse_linetable(addrq_usize, &meta.linetable, meta.first_lineno, &mut info);
+        let ok = {
+            let meta = cached_code_metadata(unwinder, address)?;
+            parse_linetable(addrq_usize, &meta.linetable, meta.first_lineno, &mut info)
+        };
         debug_log!(
             "Line table parse result",
             "parse_code_object: parse_linetable {}",
@@ -332,13 +343,11 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
             info.end_column = -1;
         }
 
-        let location = info;
-
         unwinder
             .code_object_cache_mut()
-            .insert_location(address, addrq_usize, location);
+            .insert_location(address, addrq_usize, info);
 
-        location
+        info
     };
 
     let opcode_obj = if unwinder.core.python_config.opcodes {
@@ -354,6 +363,7 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
         None
     };
 
+    let meta = cached_code_metadata(unwinder, address)?;
     let tuple = FrameInfo {
         file_name: meta.file_name.clone(),
         location,

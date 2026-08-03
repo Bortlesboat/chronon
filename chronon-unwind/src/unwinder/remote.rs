@@ -839,6 +839,10 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         self.core.caches.code_objects_mut()
     }
 
+    pub(crate) fn code_object_cache(&self) -> &CodeObjectCache {
+        self.core.caches.code_objects()
+    }
+
     pub fn tlbc_cache_stats(&self) -> Option<&TLBCCacheStats> {
         self.core.caches.tlbc().map(TLBCCache::stats)
     }
