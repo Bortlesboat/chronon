@@ -374,16 +374,6 @@ pub enum FrameSkipReason {
     GarbageOwner(u8),
 }
 
-impl FrameSkipReason {
-    fn initial_error_kind(self) -> Option<SampleErrorKind> {
-        match self {
-            Self::NullCodeObject | Self::InterpreterOwned => None,
-            Self::FrameObjectOwned => Some(SampleErrorKind::FrameInitialFrameObjectOwned),
-            Self::GarbageOwner(_) => Some(SampleErrorKind::FrameInitialGarbageOwner),
-        }
-    }
-}
-
 /// Result of parsing a single frame from memory.
 /// Provides named fields instead of an error-prone 3-tuple.
 #[derive(Debug, PartialEq, Eq)]
@@ -840,8 +830,10 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
                 // while our stale current_frame pointer still references it.
                 // InterpreterOwned frames similarly carry no user code. In both
                 // cases, the `previous` pointer leads to older, stable frames.
-                if let Some(error_kind) = (*skip_reason).initial_error_kind() {
-                    self.unwinder.core.stats.error_stats.record(error_kind);
+                if *skip_reason == FrameSkipReason::FrameObjectOwned {
+                    self.unwinder
+                        .core
+                        .record_sample_error(SampleErrorKind::FrameInitialFrameObjectOwned);
                     return Err(invalid_frame_structure(
                         FrameStructureError::InvalidInitialFrame {
                             address: frame_addr.as_usize(),

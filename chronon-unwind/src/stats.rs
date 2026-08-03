@@ -63,14 +63,8 @@ sample_error_kinds! {
     "Frame Parsing" {
         /// Unknown frame owner type
         FrameUnknownOwner = 10 => "Unknown frame owner",
-        /// Failed to parse the initial frame in a chain (generic fallback)
-        FrameParseFailure = 11 => "Initial frame parse failed",
-        /// Initial frame had null code object address
-        FrameInitialNullCode = 12 => "Initial frame: null code object",
         /// Initial frame was owned by a frame object (e.g. sys._getframe() keeping it alive)
         FrameInitialFrameObjectOwned = 13 => "Initial frame: held by frame object (sys._getframe)",
-        /// Initial frame had an invalid owner value (likely memory corruption)
-        FrameInitialGarbageOwner = 14 => "Initial frame: invalid owner (memory corruption)",
     }
 
     "Frame Chain" {
@@ -235,10 +229,6 @@ mod tests {
         assert_eq!(
             SampleErrorKind::FrameChainTooMany.category(),
             SampleErrorKind::FrameChainIncomplete.category()
-        );
-        assert_eq!(
-            SampleErrorKind::FrameUnknownOwner.category(),
-            SampleErrorKind::FrameParseFailure.category()
         );
         assert_eq!(
             SampleErrorKind::NativeRegisterCapture.category(),
