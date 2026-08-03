@@ -214,6 +214,8 @@ pub struct RemoteUnwinder<P: ProcessMemory, C: ThreadCapture, S = Uninitialized>
 struct UnwinderBuilder {
     handle: Process,
     runtime_start_address: RemoteAddress,
+    #[cfg(target_os = "macos")]
+    runtime_image_base: RemoteAddress,
     debug_offsets: PyDebugOffsets,
     interpreter_addr: InterpreterStateAddr,
     runtime: PythonRuntime,
@@ -267,18 +269,25 @@ impl UnwinderBuilder {
     }
 
     pub(crate) fn from_pid(pid: libc::pid_t) -> Result<Self> {
+        #[cfg(target_os = "linux")]
         use chronon_python_engine::runtime::get_py_runtime_address;
+        #[cfg(target_os = "macos")]
+        use chronon_python_engine::runtime::locate_py_runtime;
 
         // Trace, not debug: callers retry from_pid() in a tight loop while
         // waiting for Python readiness; higher layers own debug-level cadence.
-        let runtime_start_address_raw = get_py_runtime_address(pid)?;
+        #[cfg(target_os = "linux")]
+        let runtime_start_address = RemoteAddress::new(get_py_runtime_address(pid)?);
+        #[cfg(target_os = "macos")]
+        let runtime_location = locate_py_runtime(pid)?;
+        #[cfg(target_os = "macos")]
+        let runtime_start_address = runtime_location.address();
         tracing::trace!(
             target: "chronon::unwinder::attach",
             pid = pid,
-            runtime_addr = %format!("0x{:x}", runtime_start_address_raw),
+            runtime_addr = %runtime_start_address,
             "PyRuntime address found"
         );
-        let runtime_start_address = RemoteAddress::new(runtime_start_address_raw);
 
         let process = chronon_process::attach(chronon_process::Pid::from_raw(pid))?;
         tracing::trace!(
@@ -314,6 +323,8 @@ impl UnwinderBuilder {
         Ok(UnwinderBuilder {
             handle: process,
             runtime_start_address,
+            #[cfg(target_os = "macos")]
+            runtime_image_base: runtime_location.image_base(),
             debug_offsets,
             interpreter_addr,
             runtime,
@@ -580,11 +591,19 @@ impl HybridUnwinder {
         );
 
         #[cfg(target_os = "linux")]
-        let mut native_unwinder = NativeUnwinder::new(pid, config.native.into())?;
+        let mut native_unwinder = NativeUnwinder::new_for_python(
+            pid,
+            builder.runtime_start_address.as_usize() as u64,
+            config.native.into(),
+        )?;
 
         #[cfg(target_os = "macos")]
-        let mut native_unwinder =
-            NativeUnwinder::new(pid, builder.handle.task(), config.native.into())?;
+        let mut native_unwinder = NativeUnwinder::new_for_python(
+            pid,
+            builder.handle.task(),
+            builder.runtime_image_base.as_usize() as u64,
+            config.native.into(),
+        )?;
 
         native_unwinder.refresh_modules()?;
         builder.build_with_native(capture, native_unwinder, config)

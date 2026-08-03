@@ -811,11 +811,11 @@ else:
     }
 
     #[test]
-    fn attaches_past_duplicate_uninitialised_pyruntime() {
+    fn native_attach_uses_initialized_duplicate_libpython_image() {
         use std::io::Read;
         use std::time::Duration;
 
-        // GIVEN a process with a real runtime plus an uninitialised duplicate.
+        // GIVEN
         let (listener, port) = create_server_socket_ephemeral();
         let fixture = PythonFixture::spawn_script(&duplicate_libpython_script(port));
         let mut stream = accept_with_timeout(&listener).expect("Accept failed");
@@ -823,7 +823,6 @@ else:
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("set read timeout");
 
-        // The fixture sends exactly one line: `ready` or `no-shared-libpython`.
         let mut buf = [0u8; 64];
         let n = stream.read(&mut buf).expect("read fixture signal");
         let signal = String::from_utf8_lossy(&buf[..n]);
@@ -833,17 +832,19 @@ else:
         }
         assert_eq!(signal.trim(), "ready", "unexpected fixture signal");
 
-        // WHEN / THEN attach must pick the live runtime, not the duplicate.
+        // WHEN
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
             SamplerBuilder::default()
+                .native()
                 .attach(fixture.pid())
                 .map_err(|e| e.to_string())
         })
-        .expect("attach should skip the uninitialised duplicate and find the live runtime");
+        .expect("native attach should bind the initialized libpython load instance");
 
+        // THEN
         let trace = sampler
             .sample()
-            .expect("sampling the live runtime should succeed");
+            .expect("hybrid sampling should use the same initialized runtime image");
         assert!(!trace.threads().is_empty(), "expected at least one thread");
     }
 }

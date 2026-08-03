@@ -13,7 +13,7 @@ use super::remote_memory::{SectionBytes, VmSubData};
 use super::{check_kern_return, map_file_readonly};
 use crate::error::{Error, Result};
 use crate::FramehopSectionData;
-use crate::{is_python_module, path_to_name, ModuleInfoRecord, ModuleSource};
+use crate::{path_to_name, ModuleInfoRecord, ModuleSource};
 use goblin::mach::MachO;
 use mach2::message::mach_msg_type_number_t;
 use mach2::port::mach_port_t;
@@ -242,6 +242,9 @@ pub struct DyldModuleManager {
     /// Target process ID
     pid: i32,
 
+    /// Exact load instance containing the validated Python runtime.
+    python_runtime_image: Option<u64>,
+
     /// Loaded modules
     modules: Vec<ModuleInfo>,
 
@@ -259,9 +262,20 @@ impl DyldModuleManager {
     /// Create a new module manager for the given task.
     #[must_use]
     pub fn new(task: mach_port_t, pid: i32) -> Self {
+        Self::with_python_runtime(task, pid, None)
+    }
+
+    /// Create a module manager bound to one validated Python runtime image.
+    #[must_use]
+    pub fn new_for_python(task: mach_port_t, pid: i32, image_base: u64) -> Self {
+        Self::with_python_runtime(task, pid, Some(image_base))
+    }
+
+    fn with_python_runtime(task: mach_port_t, pid: i32, python_runtime_image: Option<u64>) -> Self {
         Self {
             task,
             pid,
+            python_runtime_image,
             modules: Vec::new(),
             macho_cache: HashMap::new(),
             all_image_info_addr: None,
@@ -455,7 +469,7 @@ impl DyldModuleManager {
             if let Some(path_buf) = path_buf {
                 let name = path_to_name(&path_buf);
 
-                let is_python = is_python_module(&name);
+                let is_python = self.python_runtime_image == Some(image_info.load_address);
 
                 tracing::trace!(
                     name: "Mach-O module parsed",

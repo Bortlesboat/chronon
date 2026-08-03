@@ -64,7 +64,7 @@ impl From<&LinuxModuleInfo> for SymModule {
             avma_range: module.avma_range.clone(),
             image_base: module.image_base,
             is_executable: module.is_executable,
-            is_python_runtime: false,
+            is_python_runtime: module.is_python,
         }
     }
 }
@@ -77,7 +77,7 @@ impl From<&MacOSModuleInfo> for SymModule {
             avma_range: module.avma_range.clone(),
             image_base: Some(ModuleImageBase::new(module.base_avma, module.base_svma())),
             is_executable: true,
-            is_python_runtime: false,
+            is_python_runtime: module.is_python,
         }
     }
 }
@@ -190,29 +190,6 @@ fn is_eval_frame(func_name: &str) -> bool {
     // frames: a tail-call handler occupies the native slot corresponding to a
     // Python frame group.
     func_name.starts_with("_TAIL_CALL_") || func_name.starts_with("TAIL_CALL_")
-}
-
-/// Check if a module path is the Python runtime itself (the `python` binary or
-/// `libpythonX.Y.so`), as opposed to extension modules and third-party libs.
-#[inline]
-fn is_python_runtime_module(module_path: impl AsRef<Path>) -> bool {
-    let module_path = module_path.as_ref();
-    #[cfg(target_os = "macos")]
-    if chronon_process::startup::macos::is_python_runtime_path(module_path) {
-        return true;
-    }
-
-    module_path
-        .file_name()
-        .unwrap_or(module_path.as_os_str())
-        .to_str()
-        .is_some_and(chronon_process::startup::is_python_module)
-}
-
-fn mark_python_runtime_modules(modules: &mut [SymModule]) {
-    for module in modules {
-        module.is_python_runtime = is_python_runtime_module(module.path.as_path());
-    }
 }
 
 /// Standard system debug directory on Linux.
@@ -1047,8 +1024,7 @@ impl SymbolizerWrapper {
     /// Diffs old vs new module paths to avoid re-loading symbol maps for
     /// modules that haven't changed. Linux debug-file redirects are discovered
     /// lazily during symbol loading.
-    pub(crate) fn set_modules(&mut self, mut modules: Vec<SymModule>) {
-        mark_python_runtime_modules(&mut modules);
+    pub(crate) fn set_modules(&mut self, modules: Vec<SymModule>) {
         let stale_images = stale_image_paths(&self.modules, &modules);
         self.evict_path_states(stale_images.iter().map(PathBuf::as_path));
 
@@ -1056,8 +1032,7 @@ impl SymbolizerWrapper {
         self.rebuild_module_address_index();
     }
 
-    pub(crate) fn update_modules_for_path(&mut self, path: &Path, mut modules: Box<[SymModule]>) {
-        mark_python_runtime_modules(modules.as_mut());
+    pub(crate) fn update_modules_for_path(&mut self, path: &Path, modules: Box<[SymModule]>) {
         let unchanged = self
             .modules
             .iter()
@@ -2158,96 +2133,22 @@ mod tests {
         Ok(())
     }
 
-    // ── is_python_runtime_module tests ──────────────────────────────────
-
     #[test]
-    fn test_python_runtime_libpython_shared_lib() {
-        assert!(is_python_runtime_module("/usr/lib/libpython3.13.so.1.0"));
-        assert!(is_python_runtime_module("/usr/lib/libpython3.so"));
-        assert!(is_python_runtime_module("/usr/lib/libpython3.13.so"));
-        assert!(is_python_runtime_module("libpython3.13.so.1.0"));
-        assert!(is_python_runtime_module(
-            "/opt/python/3.15/lib/libpython3.15.so.1.0"
-        ));
-    }
+    fn set_modules_preserves_supplied_runtime_identity() -> crate::error::Result<()> {
+        let mut symbolizer = SymbolizerWrapper::new(0)?;
+        let mut runtime =
+            test_sym_module_with_range("/tmp/arbitrarily-renamed-runtime", 0x1000..0x2000);
+        runtime.is_python_runtime = true;
+        let pythonish_name = test_sym_module_with_range("/tmp/libpython3.15.so", 0x3000..0x4000);
 
-    #[test]
-    fn test_python_runtime_python_binary() {
-        assert!(is_python_runtime_module("/usr/bin/python3"));
-        assert!(is_python_runtime_module("/usr/bin/python3.13"));
-        assert!(is_python_runtime_module("/usr/bin/python"));
-        assert!(is_python_runtime_module("python3"));
-        assert!(is_python_runtime_module("python3.15"));
-        assert!(is_python_runtime_module("python"));
-    }
+        symbolizer.set_modules(vec![runtime, pythonish_name]);
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn test_python_runtime_frameworks() {
-        assert!(is_python_runtime_module(
-            "/Library/Frameworks/Python.framework/Versions/3.15/Python"
-        ));
-        assert!(is_python_runtime_module(
-            "/Library/Frameworks/PythonT.framework/Versions/3.15/PythonT"
-        ));
-        assert!(!is_python_runtime_module(
-            "/Library/Frameworks/Other.framework/Versions/1/Other"
-        ));
-    }
-
-    #[test]
-    fn test_cpython_extensions_not_hidden() {
-        // C extensions use the .cpython-XXX convention — these must NOT be hidden
-        assert!(!is_python_runtime_module(
-            "/usr/lib/python3.13/lib-dynload/_ctypes.cpython-313-aarch64-linux-gnu.so"
-        ));
-        assert!(!is_python_runtime_module(
-            "_multiarray_umath.cpython-315-x86_64-linux-gnu.so"
-        ));
-        assert!(!is_python_runtime_module(
-            "/home/user/.venv/lib/python3.13/site-packages/numpy/core/_multiarray_umath.cpython-313-x86_64-linux-gnu.so"
-        ));
-        assert!(!is_python_runtime_module(
-            "_ssl.cpython-313-x86_64-linux-gnu.so"
-        ));
-        assert!(!is_python_runtime_module(
-            "/usr/lib/python3.13/lib-dynload/_hashlib.cpython-313-aarch64-linux-gnu.so"
-        ));
-        assert!(!is_python_runtime_module(
-            "_blake2.cpython-313-aarch64-linux-gnu.so"
-        ));
-    }
-
-    #[test]
-    fn test_non_python_libraries_not_hidden() {
-        assert!(!is_python_runtime_module("/usr/lib/libc.so.6"));
-        assert!(!is_python_runtime_module("/usr/lib/libstdc++.so.6"));
-        assert!(!is_python_runtime_module("/usr/lib/libm.so.6"));
-        assert!(!is_python_runtime_module("/usr/lib/libz.so.1"));
-        assert!(!is_python_runtime_module("libc.so.6"));
-        assert!(!is_python_runtime_module("/usr/lib/libssl.so.3"));
-        assert!(!is_python_runtime_module("/usr/lib/libffi.so.8.2.0"));
-        assert!(!is_python_runtime_module("/usr/lib/libpython_embedder.so"));
-        assert!(!is_python_runtime_module("/usr/lib/libpython_plugin.so.1"));
-    }
-
-    #[test]
-    fn test_edge_cases() {
-        // Bare module name (no path)
-        assert!(is_python_runtime_module("libpython3.13.so"));
-        assert!(is_python_runtime_module("python3"));
-
-        // Should not match things that just happen to end with "python"
-        assert!(!is_python_runtime_module("/usr/bin/bpython"));
-        assert!(!is_python_runtime_module("/usr/bin/ipython"));
-        assert!(!is_python_runtime_module("/usr/bin/python3-config"));
-        assert!(!is_python_runtime_module("/usr/bin/pythonw"));
-        assert!(!is_python_runtime_module("/usr/bin/python311d"));
-        assert!(!is_python_runtime_module("python3.13m"));
-        assert!(!is_python_runtime_module("python.3"));
-
-        // Empty / weird
-        assert!(!is_python_runtime_module(""));
-        assert!(!is_python_runtime_module("/"));
+        let runtime_images: Vec<_> = symbolizer
+            .modules
+            .iter()
+            .map(|module| module.is_python_runtime)
+            .collect();
+        assert_eq!(runtime_images, [true, false]);
+        Ok(())
     }
 }

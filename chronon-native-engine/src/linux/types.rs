@@ -114,6 +114,7 @@ pub(crate) struct ModuleMetadataMut<'a> {
     pub(crate) avma_range: &'a Range<u64>,
     pub(crate) file_off_start: u64,
     pub(crate) image_base: &'a mut Option<ModuleImageBase>,
+    pub(crate) is_python: &'a mut bool,
     pub(crate) section_info: &'a mut Option<Arc<ElfSectionInfo>>,
 }
 
@@ -134,6 +135,7 @@ impl ModuleInfo {
             avma_range: &self.avma_range,
             file_off_start: self.file_off_start,
             image_base: &mut self.image_base,
+            is_python: &mut self.is_python,
             section_info: &mut self.section_info,
         }
     }

@@ -5,10 +5,10 @@
 
 use super::types::{ElfSectionInfo, ModuleInfo};
 use super::RDebugReader;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::module_traits::SortedModules;
 use crate::FramehopSectionData;
-use crate::{is_python_module, path_to_name, ModuleImageBase, ModuleSource};
+use crate::{path_to_name, ModuleImageBase, ModuleSource};
 #[cfg(test)]
 use chronon_process::proc_maps::parse_proc_maps_line;
 use chronon_process::proc_maps::{proc_maps_entries, ProcMapEntry};
@@ -31,6 +31,7 @@ const FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP: usize = 8;
 /// monitors the tail of the `link_map` chain for new library loads.
 pub struct ModuleManager {
     pid: i32,
+    python_runtime_address: Option<u64>,
     modules: SortedModules<ModuleInfo>,
     generation: u64,
     elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
@@ -74,8 +75,19 @@ impl ModuleManager {
     /// Create a new module manager for the given process.
     #[must_use]
     pub fn new(pid: i32) -> Self {
+        Self::with_python_runtime(pid, None)
+    }
+
+    /// Create a module manager bound to one validated Python runtime.
+    #[must_use]
+    pub fn new_for_python(pid: i32, runtime_address: u64) -> Self {
+        Self::with_python_runtime(pid, Some(runtime_address))
+    }
+
+    fn with_python_runtime(pid: i32, python_runtime_address: Option<u64>) -> Self {
         Self {
             pid,
+            python_runtime_address,
             modules: SortedModules::default(),
             generation: 0,
             elf_cache: HashMap::default(),
@@ -92,6 +104,7 @@ impl ModuleManager {
     fn with_modules(modules: Vec<ModuleInfo>) -> Result<Self> {
         Ok(Self {
             pid: -1,
+            python_runtime_address: None,
             modules: SortedModules::new(modules)?,
             generation: 1,
             elf_cache: HashMap::default(),
@@ -228,6 +241,7 @@ impl ModuleManager {
             let new_modules = SortedModules::new(new_modules)?;
             self.retain_elf_cache_for_modules(&new_modules);
             self.modules = new_modules;
+            self.identify_python_runtime()?;
             self.generation += 1;
             self.framehop_attempted_paths
                 .retain(|path| !stale_paths.contains(path));
@@ -236,6 +250,40 @@ impl ModuleManager {
         }
 
         Ok(stale_paths)
+    }
+
+    fn identify_python_runtime(&mut self) -> Result<()> {
+        let Some(runtime_address) = self.python_runtime_address else {
+            return Ok(());
+        };
+        let path = self
+            .module_for_address(runtime_address)
+            .map(|module| module.path.clone())
+            .ok_or_else(|| Error::ModuleState {
+                operation: "Python runtime binding",
+                detail: format!("no mapping contains _PyRuntime at 0x{runtime_address:x}"),
+            })?;
+
+        let section_info = self.load_elf_sections(&path)?;
+        self.apply_section_info_to_path(&path, &section_info);
+        let image_base = self
+            .module_for_address(runtime_address)
+            .and_then(|module| module.image_base)
+            .ok_or_else(|| Error::ModuleState {
+                operation: "Python runtime binding",
+                detail: format!(
+                    "could not resolve the loaded image containing _PyRuntime at 0x{runtime_address:x}"
+                ),
+            })?;
+        self.mark_python_runtime_image(image_base);
+        Ok(())
+    }
+
+    fn mark_python_runtime_image(&mut self, image_base: ModuleImageBase) {
+        for module in self.modules.iter_metadata_mut() {
+            *module.is_python = *module.image_base == Some(image_base);
+        }
+        debug_assert!(self.modules.iter().any(|module| module.is_python));
     }
 
     fn compute_stale_paths(old: &[ModuleInfo], new: &[ModuleInfo]) -> HashSet<PathBuf> {
@@ -287,7 +335,6 @@ impl ModuleManager {
         let file_off_start = entry.file_offset;
         let path = entry.into_path()?;
         let name = path_to_name(&path);
-        let is_python = is_python_module(&name);
 
         Some(ModuleInfo {
             name,
@@ -295,7 +342,7 @@ impl ModuleManager {
             avma_range,
             image_base: None,
             file_off_start,
-            is_python,
+            is_python: false,
             is_executable,
             section_info: None,
         })
@@ -395,6 +442,10 @@ impl ModuleManager {
                 }
                 changed || added || rebased
             })
+    }
+
+    fn module_for_address(&self, addr: u64) -> Option<&ModuleInfo> {
+        self.modules.find(addr)
     }
 
     fn has_attempted_framehop_for_address(&self, addr: u64) -> bool {
@@ -542,7 +593,6 @@ mod tests {
         };
         assert_eq!(module, expected);
 
-        // Test Python module
         let line =
             "7f5678900000-7f5678a00000 r-xp 00000000 08:01 12345 /usr/lib/libpython3.12.so.1.0";
         let module = ModuleManager::parse_maps_line(line).unwrap();
@@ -552,7 +602,7 @@ mod tests {
             avma_range: 0x7f56_7890_0000..0x7f56_78a0_0000,
             image_base: None,
             file_off_start: 0,
-            is_python: true,
+            is_python: false,
             is_executable: true,
             section_info: None,
         };
@@ -618,6 +668,39 @@ mod tests {
         for module in &modules {
             assert_eq!(module.path, path);
         }
+    }
+
+    #[test]
+    fn runtime_image_base_selects_one_of_two_loads_of_the_same_image() {
+        let path = PathBuf::from("/tmp/arbitrarily-renamed-runtime.so");
+        let first_image = ModuleImageBase::new(0x1000, 0);
+        let second_image = ModuleImageBase::new(0x5000, 0);
+        let module = |range, image_base| ModuleInfo {
+            name: "arbitrarily-renamed-runtime.so".into(),
+            path: path.clone(),
+            avma_range: range,
+            image_base: Some(image_base),
+            file_off_start: 0,
+            is_python: false,
+            is_executable: true,
+            section_info: None,
+        };
+        let mut manager = ModuleManager::with_modules(vec![
+            module(0x1000..0x2000, first_image),
+            module(0x2000..0x3000, first_image),
+            module(0x5000..0x6000, second_image),
+            module(0x6000..0x7000, second_image),
+        ])
+        .unwrap();
+
+        manager.mark_python_runtime_image(second_image);
+
+        let python_images: Vec<_> = manager
+            .modules()
+            .iter()
+            .map(|module| module.is_python)
+            .collect();
+        assert_eq!(python_images, [false, false, true, true]);
     }
 
     #[test]

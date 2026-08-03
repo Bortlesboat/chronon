@@ -8,9 +8,40 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 use chronon_process::proc_maps::{proc_maps_entries, ProcMapEntry};
+#[cfg(target_os = "macos")]
+use chronon_process::RemoteAddress;
 use chronon_process::{BinaryFormat, Error, Result};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use memmap2::Mmap;
+
+/// A Python runtime candidate and the loaded image that owns it.
+#[cfg(target_os = "macos")]
+pub struct PyRuntimeLocation {
+    address: RemoteAddress,
+    image_base: RemoteAddress,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PY_RUNTIME_SECTION: &str = "PyRuntime";
+
+// Candidate ordering only. Runtime state determines image identity.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn python_runtime_name_hint(name: &str) -> bool {
+    name.starts_with("python") || name.starts_with("Python") || name.starts_with("libpython")
+}
+
+#[cfg(target_os = "macos")]
+impl PyRuntimeLocation {
+    #[must_use]
+    pub const fn address(&self) -> RemoteAddress {
+        self.address
+    }
+
+    #[must_use]
+    pub const fn image_base(&self) -> RemoteAddress {
+        self.image_base
+    }
+}
 
 /// Dump a comprehensive snapshot of `pid`'s state to debug logs under target
 /// `chronon::runtime::search`: process identity, /proc/PID/status, /proc/PID/maps,
@@ -200,44 +231,19 @@ fn map_file_readonly(path: &Path, file_kind: &str) -> Result<Mmap> {
 /// # Errors
 /// Returns an error if the Python runtime section cannot be located in the process.
 pub fn get_py_runtime_address(pid: i32) -> Result<usize> {
-    tracing::trace!(
-        target: "chronon::runtime::search",
-        pid,
-        "searching for PyRuntime section"
-    );
-
     #[cfg(target_os = "linux")]
     {
-        search_process_maps(pid, "PyRuntime", "python")
+        tracing::trace!(
+            target: "chronon::runtime::search",
+            pid,
+            "searching for PyRuntime section"
+        );
+        search_process_maps(pid)
     }
 
     #[cfg(target_os = "macos")]
     {
-        let task = pid_to_task(pid)?;
-        let candidates = ["libpython", "python", "Python"];
-
-        for candidate in &candidates {
-            tracing::trace!(
-                target: "chronon::runtime::search",
-                pid,
-                candidate,
-                "trying macOS runtime search candidate"
-            );
-            if let Some(address) = search_process_maps_macos(pid, &task, "PyRuntime", candidate)? {
-                tracing::trace!(
-                    target: "chronon::runtime::search",
-                    pid,
-                    runtime_addr = %format!("0x{address:x}"),
-                    candidate,
-                    "found PyRuntime section"
-                );
-                return Ok(address);
-            }
-        }
-
-        Err(Error::NotPython(format!(
-            "Failed to find the PyRuntime section in process {pid}"
-        )))
+        locate_py_runtime(pid).map(|location| location.address().as_usize())
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -245,6 +251,40 @@ pub fn get_py_runtime_address(pid: i32) -> Result<usize> {
         let _ = pid;
         Err(Error::RuntimeSearchUnsupported)
     }
+}
+
+/// Find a Python runtime and its exact loaded image.
+///
+/// # Errors
+/// Returns an error if the Python runtime section cannot be located in the process.
+#[cfg(target_os = "macos")]
+pub fn locate_py_runtime(pid: i32) -> Result<PyRuntimeLocation> {
+    tracing::trace!(
+        target: "chronon::runtime::search",
+        pid,
+        "searching for PyRuntime section"
+    );
+
+    let process = chronon_process::attach(chronon_process::Pid::from_raw(pid)).map_err(
+        |error| match error {
+            Error::ProcessNotFound { .. } => error,
+            _ => macos_permission_denied(format!("Cannot get task port for PID {pid}")),
+        },
+    )?;
+    if let Some(location) = search_process_maps_macos(pid, &process)? {
+        tracing::info!(
+            target: "chronon::runtime::search",
+            pid,
+            runtime_addr = %location.address(),
+            image_base = %location.image_base(),
+            "selected initialized Python runtime image"
+        );
+        return Ok(location);
+    }
+
+    Err(Error::NotPython(format!(
+        "Failed to find the PyRuntime section in process {pid}"
+    )))
 }
 
 /// Find `PyRuntime` address in a core file.
@@ -340,9 +380,8 @@ fn map_proc_maps_read_error(pid: i32, maps_file_path: &str, err: std::io::Error)
 }
 
 #[cfg(target_os = "linux")]
-fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
+fn search_process_maps(pid: i32) -> Result<usize> {
     use crate::offsets::{probe_debug_offsets, DebugOffsetsError};
-    use chronon_process::ProcessMemory;
     use chronon_process::RemoteAddress;
 
     let maps_file_path = format!("/proc/{pid}/maps");
@@ -359,30 +398,32 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
     //     inspect it; those windows live at non-zero file offsets and don't
     //     correspond to a live runtime at all.
     // Iterate every plausible candidate and read 8 bytes at the would-be
-    // `_PyRuntime` address; only the live load contains the b"xdebugpy"
-    // cookie that CPython writes during runtime initialisation. Skip the
-    // others and keep scanning. Mirrors the upstream CPython fix.
+    // `_PyRuntime` address. The b"xdebugpy" cookie identifies a plausible
+    // CPython runtime; a non-null `interpreters_head` selects the initialized
+    // load. Skip the others and keep scanning. Mirrors the upstream CPython fix.
     let process = chronon_process::LinuxProcess::new(pid)?;
-
-    // Same .so often shows up many times in /proc/PID/maps; cache the
-    // section's load-relative offset so we ELF-parse each unique file once.
-    let mut section_offset_by_path: std::collections::HashMap<std::path::PathBuf, Option<usize>> =
-        std::collections::HashMap::new();
 
     let mut total_entries = 0usize;
     let mut candidates_examined = 0usize;
     let mut unusable_candidates = 0usize;
     let mut uninitialized_candidates = 0usize;
-    let mut first_candidate_error = None;
     // A cookie-valid candidate whose CPython version we don't support. Returned
     // only if no live runtime is found, so the attach reports the real version
     // instead of a generic "not Python".
-    let mut unsupported_fallback: Option<usize> = None;
+    let mut unsupported_fallback = None;
 
-    for entry in proc_maps_entries(&maps_content)
-        .map_err(|source| Error::ProcMapsParse { source })?
-        .into_iter()
-    {
+    let mut entries =
+        proc_maps_entries(&maps_content).map_err(|source| Error::ProcMapsParse { source })?;
+    entries.sort_unstable_by_key(|entry| {
+        entry
+            .path()
+            .and_then(|path| path.file_name()?.to_str())
+            .is_none_or(|name| !python_runtime_name_hint(name))
+    });
+    let mut section_offset_by_path: std::collections::HashMap<&Path, Option<usize>> =
+        std::collections::HashMap::new();
+
+    for entry in &entries {
         total_entries += 1;
         if entry.is_special() {
             continue;
@@ -390,52 +431,40 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
         let Some(path) = entry.path() else {
             continue;
         };
-        let filename = path
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or_default();
-        if !filename.contains(substr) {
-            continue;
-        }
         candidates_examined += 1;
 
         let candidate = match section_offset_by_path.get(path) {
             Some(Some(offset)) => entry.address_range.start + offset,
             Some(None) => continue,
-            None => match elf_section_load_offset(secname, path) {
+            None => match elf_section_load_offset(PY_RUNTIME_SECTION, path) {
                 Ok(computed) => {
-                    section_offset_by_path.insert(path.to_path_buf(), computed);
+                    section_offset_by_path.insert(path, computed);
                     match computed {
                         Some(offset) => entry.address_range.start + offset,
                         None => continue,
                     }
                 }
-                // Deleted .so: section headers aren't mapped, so scan for the
-                // `b"xdebugpy"` cookie in `_PyRuntime` instead. Only meaningful
-                // for the PyRuntime search; other lookups just bubble the error.
-                Err(_) if secname == "PyRuntime" && (entry.is_deleted() || !path.exists()) => {
-                    match scan_mapping_for_pyruntime_cookie(&process, &entry) {
-                        Some(base) => base,
+                // Deleted image: section headers are unavailable, so scan the
+                // writable mapping for the runtime cookie.
+                Err(_) if entry.is_deleted() || !path.exists() => {
+                    match scan_mapping_for_pyruntime_cookie(&process, entry) {
+                        Some(address) => address,
                         None => continue,
                     }
                 }
                 Err(e) => {
-                    section_offset_by_path.insert(path.to_path_buf(), None);
+                    section_offset_by_path.insert(path, None);
                     unusable_candidates += 1;
                     tracing::debug!(
                         target: "chronon::runtime::search",
-                        pid, section = secname,
+                        pid, section = PY_RUNTIME_SECTION,
                         path = %path.display(),
                         "candidate image is unreadable ({e}); continuing scan"
                     );
-                    if first_candidate_error.is_none() {
-                        first_candidate_error = Some(e);
-                    }
                     continue;
                 }
             },
         };
-
         let addr = RemoteAddress::new(candidate);
         let offsets = match probe_debug_offsets(&process, addr) {
             Ok((offsets, _variant)) => offsets,
@@ -452,7 +481,7 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
                 unusable_candidates += 1;
                 tracing::debug!(
                     target: "chronon::runtime::search",
-                    pid, section = secname,
+                    pid, section = PY_RUNTIME_SECTION,
                     runtime_addr = %format!("0x{candidate:x}"),
                     path = %path.display(),
                     "candidate has no usable PyRuntime ({e:?}); continuing scan"
@@ -462,19 +491,14 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
         };
 
         // Only the copy `Py_Initialize` ran for has a non-null `interpreters_head`.
-        let Some(interpreters_head_address) =
-            addr.checked_add(offsets.runtime_state.interpreters_head.as_usize())
-        else {
-            continue;
-        };
-        match process.read_ptr(interpreters_head_address) {
+        match crate::read_interpreters_head(&process, addr, &offsets) {
             Ok(head) if !head.is_null() => {
-                tracing::debug!(
+                tracing::info!(
                     target: "chronon::runtime::search",
-                    pid, section = secname,
+                    pid, section = PY_RUNTIME_SECTION,
                     runtime_addr = %format!("0x{candidate:x}"),
                     path = %path.display(),
-                    "found live runtime section in mapped image"
+                    "selected initialized Python runtime image"
                 );
                 return Ok(candidate);
             }
@@ -482,7 +506,7 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
                 uninitialized_candidates += 1;
                 tracing::debug!(
                     target: "chronon::runtime::search",
-                    pid, section = secname,
+                    pid, section = PY_RUNTIME_SECTION,
                     runtime_addr = %format!("0x{candidate:x}"),
                     path = %path.display(),
                     "candidate cookie matched but has no live interpreter \
@@ -495,7 +519,7 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
                 unusable_candidates += 1;
                 tracing::debug!(
                     target: "chronon::runtime::search",
-                    pid, section = secname,
+                    pid, section = PY_RUNTIME_SECTION,
                     runtime_addr = %format!("0x{candidate:x}"),
                     path = %path.display(),
                     "candidate `interpreters_head` unreadable ({e:?}); continuing scan"
@@ -508,15 +532,11 @@ fn search_process_maps(pid: i32, secname: &str, substr: &str) -> Result<usize> {
     // No live runtime. Prefer surfacing a real "unsupported version" over a
     // generic "not Python": return the cookie-valid candidate so the attach
     // path reports the precise version.
-    if let Some(addr) = unsupported_fallback {
-        return Ok(addr);
+    if let Some(address) = unsupported_fallback {
+        return Ok(address);
     }
-    if let Some(error) = first_candidate_error {
-        return Err(error);
-    }
-
     Err(Error::NotPython(format!(
-        "Failed to find {secname} section in process {pid} (scanned {total_entries} maps entries, {candidates_examined} matched filename hint '{substr}', {unusable_candidates} had no usable PyRuntime, {uninitialized_candidates} had a valid cookie but no live interpreter)"
+        "Failed to find {PY_RUNTIME_SECTION} section in process {pid} (scanned {total_entries} maps entries, inspected {candidates_examined} file-backed mappings, {unusable_candidates} had no usable PyRuntime, {uninitialized_candidates} had a valid cookie but no live interpreter)"
     )))
 }
 
@@ -671,42 +691,35 @@ fn macos_permission_denied(detail: impl std::fmt::Display) -> Error {
 }
 
 #[cfg(target_os = "macos")]
-fn pid_to_task(pid: i32) -> Result<chronon_process::process::macos::OwnedMachPort> {
-    chronon_process::process::macos::get_task_for_pid(pid).map_err(|e| match e {
-        Error::ProcessNotFound { .. } => e,
-        _ => macos_permission_denied(format!("Cannot get task port for PID {pid}")),
-    })
-}
-
-#[cfg(target_os = "macos")]
 fn search_process_maps_macos(
     pid: i32,
-    task: &chronon_process::process::macos::OwnedMachPort,
-    secname: &str,
-    substr: &str,
-) -> Result<Option<usize>> {
+    process: &chronon_process::Process,
+) -> Result<Option<PyRuntimeLocation>> {
+    use crate::offsets::{probe_debug_offsets, DebugOffsetsError};
     use mach2::kern_return::KERN_SUCCESS;
     use mach2::vm::mach_vm_read_overwrite;
     use mach2::vm_types::mach_vm_size_t;
     use std::ops::ControlFlow;
 
-    // Count any non-success read (KERN_PROTECTION_FAILURE / KERN_INVALID_TASK /
-    // KERN_FAILURE depending on macOS version) as a denial. If we walk off
-    // the end without finding the section but saw at least one denial,
-    // surface a permission failure instead of "not Python". Any-denial
-    // matters here because the arm64 stub pages noted below can read as
-    // garbage and would have defeated a strict all-denied gate.
+    let task = process.task_port();
+    let mut candidates = Vec::new();
+    let _ = chronon_process::process::macos::for_each_mapped_region(pid, task, |region| {
+        if region.is_readable() && region.is_executable() {
+            candidates.push((
+                !python_runtime_name_hint(region.filename()),
+                region.address,
+                region.path.to_owned(),
+            ));
+        }
+        ControlFlow::<()>::Continue(())
+    })?;
+    candidates.sort_unstable_by_key(|(fallback, ..)| *fallback);
+
     let mut header_reads_denied = 0usize;
+    let mut header_reads_succeeded = 0usize;
+    let mut unsupported_fallback = None;
 
-    let result = chronon_process::process::macos::for_each_mapped_region(pid, task, |region| {
-        if !region.is_readable() || !region.is_executable() {
-            return ControlFlow::Continue(());
-        }
-
-        if !region.filename().starts_with(substr) {
-            return ControlFlow::Continue(());
-        }
-
+    for (_, image_base, path) in candidates {
         // Validate this region is the actual Mach-O __TEXT base by checking
         // for the MH_MAGIC_64 header. On macOS arm64, dyld may create small
         // branch island/stub pages associated with a library that are NOT the
@@ -717,7 +730,7 @@ fn search_process_maps_macos(
         let kr = unsafe {
             mach_vm_read_overwrite(
                 task.raw(),
-                region.address,
+                image_base,
                 4,
                 magic_bytes.as_mut_ptr() as u64,
                 &raw mut read_size,
@@ -725,33 +738,78 @@ fn search_process_maps_macos(
         };
         if kr != KERN_SUCCESS {
             header_reads_denied += 1;
-            return ControlFlow::Continue(());
+            continue;
         }
+        header_reads_succeeded += 1;
         let magic = u32::from_le_bytes(magic_bytes);
         let is_macho_header = read_size == 4
             && (magic == goblin::mach::header::MH_MAGIC_64
                 || magic == goblin::mach::header::MH_MAGIC);
         if !is_macho_header {
-            return ControlFlow::Continue(());
+            continue;
         }
 
-        match search_macho_file(secname, Path::new(region.path), region.address as usize) {
-            Ok(Some(result)) => ControlFlow::Break(Ok(Some(result))),
-            Ok(None) => ControlFlow::Continue(()),
-            Err(e) => ControlFlow::Break(Err(e)),
+        match search_macho_file(PY_RUNTIME_SECTION, Path::new(&path), image_base as usize) {
+            Ok(Some(candidate)) => {
+                let location = PyRuntimeLocation {
+                    address: RemoteAddress::new(candidate),
+                    image_base: RemoteAddress::new(image_base as usize),
+                };
+                let offsets = match probe_debug_offsets(process, location.address()) {
+                    Ok((offsets, _variant)) => offsets,
+                    Err(DebugOffsetsError::UnsupportedVersion { .. }) => {
+                        unsupported_fallback.get_or_insert(location);
+                        continue;
+                    }
+                    Err(DebugOffsetsError::Read(error)) if error.is_permission_denied() => {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "chronon::runtime::search",
+                            pid,
+                            runtime_addr = %location.address(),
+                            path = %path,
+                            "candidate has no usable PyRuntime ({error:?}); continuing scan"
+                        );
+                        continue;
+                    }
+                };
+                match crate::read_interpreters_head(process, location.address(), &offsets) {
+                    Ok(head) if !head.is_null() => return Ok(Some(location)),
+                    Ok(_) => {
+                        tracing::debug!(
+                            target: "chronon::runtime::search",
+                            pid,
+                            runtime_addr = %location.address(),
+                            path = %path,
+                            "candidate has no live interpreter (uninitialised duplicate); continuing scan"
+                        );
+                    }
+                    Err(error) if error.is_permission_denied() => return Err(error),
+                    Err(_) => {}
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::trace!(
+                    target: "chronon::runtime::search",
+                    pid,
+                    path = %path,
+                    %error,
+                    "mapped image could not be inspected; continuing scan"
+                );
+            }
         }
-    })?;
-
-    match result {
-        ControlFlow::Break(r) => r,
-        ControlFlow::Continue(()) if header_reads_denied > 0 => {
-            Err(macos_permission_denied(format!(
-                "Cannot read memory from PID {pid} via mach_vm_read_overwrite \
-                 ({header_reads_denied} candidate {substr} region read(s) denied by the kernel)"
-            )))
-        }
-        ControlFlow::Continue(()) => Ok(None),
     }
+
+    if header_reads_denied > 0 && header_reads_succeeded == 0 {
+        return Err(macos_permission_denied(format!(
+            "Cannot read memory from PID {pid} via mach_vm_read_overwrite \
+             ({header_reads_denied} image header read(s) denied by the kernel)"
+        )));
+    }
+    Ok(unsupported_fallback)
 }
 
 #[cfg(target_os = "macos")]

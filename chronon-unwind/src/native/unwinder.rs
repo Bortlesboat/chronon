@@ -60,8 +60,26 @@ impl NativeUnwinder {
     /// # Errors
     /// Returns an error if initialization fails.
     pub fn new(pid: i32, config: NativeConfig) -> Result<Self> {
+        Self::new_linux(ModuleManager::new(pid), pid, config)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new_for_python(
+        pid: i32,
+        runtime_address: u64,
+        config: NativeConfig,
+    ) -> Result<Self> {
+        Self::new_linux(
+            ModuleManager::new_for_python(pid, runtime_address),
+            pid,
+            config,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn new_linux(module_manager: ModuleManager, pid: i32, config: NativeConfig) -> Result<Self> {
         Ok(Self {
-            module_manager: ModuleManager::new(pid),
+            module_manager,
             core_module_loader: None,
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
@@ -75,8 +93,31 @@ impl NativeUnwinder {
     /// # Errors
     /// Returns an error if initialization fails.
     pub fn new(pid: i32, task: mach_port_t, config: NativeConfig) -> Result<Self> {
+        Self::new_macos(DyldModuleManager::new(task, pid), pid, config)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new_for_python(
+        pid: i32,
+        task: mach_port_t,
+        runtime_image_base: u64,
+        config: NativeConfig,
+    ) -> Result<Self> {
+        Self::new_macos(
+            DyldModuleManager::new_for_python(task, pid, runtime_image_base),
+            pid,
+            config,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn new_macos(
+        module_manager: DyldModuleManager,
+        pid: i32,
+        config: NativeConfig,
+    ) -> Result<Self> {
         Ok(Self {
-            module_manager: DyldModuleManager::new(task, pid),
+            module_manager,
             core: NativeUnwinderCore::new(pid, config).map_err(map_native_error)?,
         })
     }
