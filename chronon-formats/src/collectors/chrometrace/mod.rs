@@ -145,16 +145,20 @@ impl ChrometraceCollector {
     ) -> io::Result<Self> {
         let (guard, file) = TemporaryFileGuard::create_file(&output.into(), "chrometrace.tmp")?;
         let trace = TraceWriter::new(file, start_timestamp_us)?;
+        let thread_capacity = NonZeroUsize::new(MAX_TRACKED_THREADS)
+            .ok_or_else(|| io::Error::other("thread cache capacity must be nonzero"))?;
+        let process_name_capacity = NonZeroUsize::new(MAX_PROCESS_NAMES)
+            .ok_or_else(|| io::Error::other("process name cache capacity must be nonzero"))?;
 
         Ok(Self {
             sample_interval_us: super::effective_sample_interval_us(sample_interval_us),
             sample_count: 0,
             stacks: StackInterner::new(),
             trace,
-            threads: LruCache::new(NonZeroUsize::new(MAX_TRACKED_THREADS).unwrap()),
+            threads: LruCache::new(thread_capacity),
             filters: FrameFilters::default(),
             opcode_labels: None,
-            process_names: LruCache::new(NonZeroUsize::new(MAX_PROCESS_NAMES).unwrap()),
+            process_names: LruCache::new(process_name_capacity),
             capture_metadata: CaptureMetadata::default(),
             capture_metadata_written: false,
             guard,
@@ -255,10 +259,9 @@ impl Collector for ChrometraceCollector {
         }
 
         if self.threads.len() == MAX_TRACKED_THREADS {
-            let (_, track) = self
-                .threads
-                .pop_lru()
-                .expect("full thread cache is not empty");
+            let Some((_, track)) = self.threads.pop_lru() else {
+                return Err(io::Error::other("full thread cache is empty"));
+            };
             self.trace.close_track(&track, self.sample_interval_us)?;
         }
         let mut track = self.trace.describe_thread(

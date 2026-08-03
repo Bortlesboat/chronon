@@ -145,13 +145,15 @@ pub(super) struct TraceWriter {
 
 impl TraceWriter {
     pub(super) fn new(file: File, start_timestamp_us: u64) -> io::Result<Self> {
+        let process_capacity = NonZeroUsize::new(MAX_DESCRIBED_PROCESSES)
+            .ok_or_else(|| io::Error::other("described process cache capacity must be nonzero"))?;
         let mut writer = Self {
             stream: TraceStream::new(file),
             start_timestamp_us,
             next_track_uuid: 1,
             frame_iid_base: 0,
             interned_frame_count: 0,
-            described_processes: LruCache::new(NonZeroUsize::new(MAX_DESCRIBED_PROCESSES).unwrap()),
+            described_processes: LruCache::new(process_capacity),
             full_filenames: false,
         };
         writer
@@ -406,7 +408,9 @@ impl TraceWriter {
             let Some(value) = value else {
                 continue;
             };
-            let iid = argument.frame_string_iid(global_frame_index);
+            let iid = argument
+                .frame_string_iid(global_frame_index)
+                .ok_or_else(|| io::Error::other("non-string frame argument"))?;
             if let Some(data) = interned.as_mut() {
                 data.debug_annotation_string_values.push(InternedString {
                     iid: Some(iid),
@@ -511,13 +515,13 @@ impl ArgumentValue {
 }
 
 impl Argument {
-    fn frame_string_iid(self, frame_index: u64) -> u64 {
+    fn frame_string_iid(self, frame_index: u64) -> Option<u64> {
         let slot = match self {
             Self::File => 1,
             Self::Module => 2,
-            _ => unreachable!("only file and module arguments contain interned strings"),
+            _ => return None,
         };
-        frame_index * 2 + slot
+        Some(frame_index * 2 + slot)
     }
 }
 

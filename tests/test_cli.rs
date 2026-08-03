@@ -14,7 +14,6 @@ mod common;
 #[cfg(target_os = "linux")]
 #[path = "common/core_file.rs"]
 mod core_file;
-
 use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
 use chronon_formats::collectors::{BinaryCollector, Collector};
 use chronon_unwind::ThreadStatus;
@@ -793,16 +792,7 @@ target()
 
         // THEN
         assert_chronon_success(&output, "Chrometrace profiling");
-        let json = read_json_file(&output_path);
-        let events = json
-            .get("traceEvents")
-            .and_then(|v| v.as_array())
-            .expect("Chrometrace JSON should have traceEvents array");
-        assert!(!events.is_empty(), "Chrometrace should have events");
-        assert!(
-            events.iter().any(|e| e["ph"].as_str() == Some("B")),
-            "Chrometrace should include begin slice events"
-        );
+        common::chrometrace::assert_chrometrace_trace(&output_path);
     }
 
     #[test]
@@ -889,14 +879,9 @@ mod replay_command {
         ]);
 
         // THEN
-        assert_chronon_success(&replay_output, "Replay to chrometrace");
+        assert_chronon_success(&replay_output, "Replay to Chrometrace");
 
-        let json = read_json_file(&trace_path);
-        let events = json
-            .get("traceEvents")
-            .and_then(|v| v.as_array())
-            .expect("Chrometrace replay JSON should have traceEvents array");
-        assert!(!events.is_empty(), "Chrometrace replay should have events");
+        common::chrometrace::assert_chrometrace_trace(&trace_path);
     }
 
     #[test]

@@ -1,21 +1,11 @@
-use std::path::Path;
-
 use perfetto_protos::chrome_trace_event::chrome_metadata;
 use perfetto_protos::debug_annotation::{debug_annotation, DebugAnnotation};
 use perfetto_protos::trace::Trace;
 use perfetto_protos::trace_packet::{trace_packet, TracePacket};
 use perfetto_protos::track_descriptor::TrackDescriptor;
-use perfetto_protos::track_event::TrackEvent;
-use protobuf::Message;
+use perfetto_protos::track_event::{track_event::Type, TrackEvent};
 
-pub(crate) fn read_chrometrace_trace(path: impl AsRef<Path>) -> Trace {
-    let path = path.as_ref();
-    let mut file = std::fs::File::open(path)
-        .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
-    Trace::parse_from_reader(&mut file).unwrap_or_else(|error| {
-        panic!("decode {} as Chrometrace protobuf: {error}", path.display())
-    })
-}
+pub(crate) use crate::common::chrometrace::read_chrometrace_trace;
 
 pub(crate) fn process_descriptor(trace: &Trace, pid: i32) -> Option<&TrackDescriptor> {
     track_descriptors(trace).find(|descriptor| {
@@ -42,6 +32,12 @@ pub(crate) fn thread_events(
 ) -> impl Iterator<Item = (&TracePacket, &TrackEvent)> {
     let track_uuid = thread_descriptor(trace, pid, tid).and_then(|descriptor| descriptor.uuid);
     track_events(trace).filter(move |(_, event)| event.track_uuid == track_uuid)
+}
+
+pub(crate) fn thread_event_count(trace: &Trace, pid: i32, tid: i32, kind: Type) -> usize {
+    thread_events(trace, pid, tid)
+        .filter(|(_, event)| event.type_() == kind)
+        .count()
 }
 
 pub(crate) fn event_name<'a>(trace: &'a Trace, event: &TrackEvent) -> Option<&'a str> {

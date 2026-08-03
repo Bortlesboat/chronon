@@ -6,7 +6,8 @@ use perfetto_protos::track_event::track_event::Type;
 
 use crate::chrometrace_trace::{
     bool_annotation, event_category, event_name, int_annotation, metadata_json, process_descriptor,
-    read_chrometrace_trace, string_annotation, thread_descriptor, thread_events, uint_annotation,
+    read_chrometrace_trace, string_annotation, thread_descriptor, thread_event_count,
+    thread_events, uint_annotation,
 };
 use crate::collector_common::*;
 
@@ -17,6 +18,7 @@ fn new_chrometrace_collector(output_path: &str) -> ChrometraceCollector {
 
 #[test]
 fn test_chrometrace_identical_samples_do_not_reopen_stack() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path);
     let frame_list = make_frame_list(&[
@@ -24,6 +26,7 @@ fn test_chrometrace_identical_samples_do_not_reopen_stack() {
         make_frame("leaf", "test.py", 2),
     ]);
 
+    // WHEN
     for timestamp in [1_000_000, 1_001_000, 1_002_000] {
         collector
             .collect(0, 10, timestamp, &frame_list, ThreadStatus::empty())
@@ -31,13 +34,10 @@ fn test_chrometrace_identical_samples_do_not_reopen_stack() {
     }
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let trace = read_chrometrace_trace(&output_path);
-    let begin_count = thread_events(&trace, 0, 10)
-        .filter(|(_, event)| event.type_() == Type::TYPE_SLICE_BEGIN)
-        .count();
-    let end_count = thread_events(&trace, 0, 10)
-        .filter(|(_, event)| event.type_() == Type::TYPE_SLICE_END)
-        .count();
+    let begin_count = thread_event_count(&trace, 0, 10, Type::TYPE_SLICE_BEGIN);
+    let end_count = thread_event_count(&trace, 0, 10, Type::TYPE_SLICE_END);
 
     // One state frame plus two Python frames opens once and closes at finish.
     assert_eq!(begin_count, 3);
@@ -50,18 +50,22 @@ fn test_chrometrace_identical_samples_do_not_reopen_stack() {
 
 #[test]
 fn test_chrometrace_long_identical_run_stays_compact() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path);
     let frame_list = make_frame_list(&[make_frame("steady", "test.py", 1)]);
 
+    // WHEN
     for timestamp in 1_000_000..1_010_000 {
         collector
             .collect(0, 1, timestamp, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap();
     }
-    assert_eq!(collector.sample_count(), 10_000);
+    let sample_count = collector.sample_count();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
+    assert_eq!(sample_count, 10_000);
     let trace = read_chrometrace_trace(&output_path);
     assert!(
         trace.packet.len() < 16,
@@ -113,11 +117,14 @@ fn test_chrometrace_distinguishes_gil_states() {
 
 #[test]
 fn test_chrometrace_empty_no_output() {
+    // GIVEN a destination that does not yet exist
     let (_dir, output_path) = absent_output_path();
     let collector = new_chrometrace_collector(&output_path);
 
+    // WHEN
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     assert!(
         !std::path::Path::new(&output_path).exists(),
         "Empty collector must not create the output file"
@@ -149,32 +156,37 @@ fn test_chrometrace_empty_preserves_existing_output() {
 
 #[test]
 fn test_chrometrace_snapshot_closes_copy_and_collection_continues() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
-    let snapshot = tempfile::NamedTempFile::new().expect("snapshot file");
-    let snapshot_path = snapshot.path().to_string_lossy().into_owned();
+    let snapshot_dir = tempfile::tempdir().expect("snapshot directory");
+    let snapshot_path = snapshot_dir
+        .path()
+        .join("snapshot.pftrace")
+        .to_string_lossy()
+        .into_owned();
     let mut collector = new_chrometrace_collector(&output_path);
     let list = make_frame_list(&[make_frame("func", "test.py", 1)]);
     let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
 
+    // WHEN
     collector.collect(0, 1, 1_000_000, &list, status).unwrap();
     collector.snapshot(&snapshot_path).unwrap();
 
+    // THEN
     let snapshot_trace = read_chrometrace_trace(&snapshot_path);
-    let snapshot_begins = thread_events(&snapshot_trace, 0, 1)
-        .filter(|(_, event)| event.type_() == Type::TYPE_SLICE_BEGIN)
-        .count();
-    let snapshot_ends = thread_events(&snapshot_trace, 0, 1)
-        .filter(|(_, event)| event.type_() == Type::TYPE_SLICE_END)
-        .count();
+    let snapshot_begins = thread_event_count(&snapshot_trace, 0, 1, Type::TYPE_SLICE_BEGIN);
+    let snapshot_ends = thread_event_count(&snapshot_trace, 0, 1, Type::TYPE_SLICE_END);
     assert_eq!(snapshot_begins, snapshot_ends);
     assert!(snapshot_begins > 0);
 
+    // WHEN
     let continued = make_frame_list(&[make_frame("after_snapshot", "test.py", 2)]);
     collector
         .collect(0, 1, 1_001_000, &continued, status)
         .unwrap();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let final_trace = read_chrometrace_trace(&output_path);
     assert!(
         thread_events(&final_trace, 0, 1).any(|(_, event)| {
@@ -187,10 +199,12 @@ fn test_chrometrace_snapshot_closes_copy_and_collection_continues() {
 
 #[test]
 fn test_chrometrace_multiple_threads_have_descriptors() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path);
     let list = make_frame_list(&[make_frame("func", "test.py", 1)]);
 
+    // WHEN
     collector
         .collect(0, 100, 1_000_000, &list, ThreadStatus::HAS_GIL)
         .unwrap();
@@ -199,6 +213,7 @@ fn test_chrometrace_multiple_threads_have_descriptors() {
         .unwrap();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let trace = read_chrometrace_trace(&output_path);
     assert!(thread_descriptor(&trace, 0, 100).is_some());
     assert!(thread_descriptor(&trace, 0, 200).is_some());
@@ -206,10 +221,12 @@ fn test_chrometrace_multiple_threads_have_descriptors() {
 
 #[test]
 fn test_chrometrace_prefers_tid_equal_pid_for_thread_sort_index() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path);
     let list = make_frame_list(&[make_frame("func", "test.py", 1)]);
 
+    // WHEN
     collector
         .collect(111, 22, 1_000_000, &list, ThreadStatus::HAS_GIL)
         .unwrap();
@@ -218,6 +235,7 @@ fn test_chrometrace_prefers_tid_equal_pid_for_thread_sort_index() {
         .unwrap();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let trace = read_chrometrace_trace(&output_path);
     let main = thread_descriptor(&trace, 111, 111).expect("main thread descriptor");
     assert_eq!(
@@ -230,6 +248,7 @@ fn test_chrometrace_prefers_tid_equal_pid_for_thread_sort_index() {
 
 #[test]
 fn test_chrometrace_partial_stack_transition() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path);
 
@@ -244,6 +263,7 @@ fn test_chrometrace_partial_stack_transition() {
     let frames_abd = vec![make_frame("D", "test.py", 4), frame_b, frame_a];
     let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
 
+    // WHEN
     collector
         .collect(0, 1, 1_000_000, &make_frame_list(&frames_abc), status)
         .unwrap();
@@ -252,6 +272,7 @@ fn test_chrometrace_partial_stack_transition() {
         .unwrap();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let trace = read_chrometrace_trace(&output_path);
     let slices: Vec<_> = thread_events(&trace, 0, 1)
         .filter(|(_, event)| matches!(event.type_(), Type::TYPE_SLICE_BEGIN | Type::TYPE_SLICE_END))
@@ -299,11 +320,13 @@ fn test_chrometrace_partial_stack_transition() {
 
 #[test]
 fn test_chrometrace_empty_frame_list_is_skipped() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path);
     let frame_list = make_frame_list(&[make_frame("func", "test.py", 1)]);
     let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
 
+    // WHEN
     collector
         .collect(0, 1, 1_000_000, &frame_list, status)
         .unwrap();
@@ -315,23 +338,22 @@ fn test_chrometrace_empty_frame_list_is_skipped() {
         .unwrap();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let trace = read_chrometrace_trace(&output_path);
-    let begin_count = thread_events(&trace, 0, 1)
-        .filter(|(_, event)| event.type_() == Type::TYPE_SLICE_BEGIN)
-        .count();
-    let end_count = thread_events(&trace, 0, 1)
-        .filter(|(_, event)| event.type_() == Type::TYPE_SLICE_END)
-        .count();
+    let begin_count = thread_event_count(&trace, 0, 1, Type::TYPE_SLICE_BEGIN);
+    let end_count = thread_event_count(&trace, 0, 1, Type::TYPE_SLICE_END);
     assert_eq!(begin_count, end_count);
     assert_eq!(begin_count, 2, "State and frame should each open once");
 }
 
 #[test]
 fn test_chrometrace_single_sample_thread() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path);
     let list = make_frame_list(&[make_frame("short_lived", "worker.py", 1)]);
 
+    // WHEN
     collector
         .collect(
             0,
@@ -343,6 +365,7 @@ fn test_chrometrace_single_sample_thread() {
         .unwrap();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let trace = read_chrometrace_trace(&output_path);
     let events: Vec<_> = thread_events(&trace, 0, 99).collect();
     let begin_count = events
@@ -374,6 +397,7 @@ fn test_chrometrace_single_sample_thread() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_chrometrace_filter_python_runtime() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path).with_filter_python_runtime(true);
     let frame_list = FrameList::from_hybrid(vec![
@@ -387,6 +411,7 @@ fn test_chrometrace_filter_python_runtime() {
         ),
     ]);
 
+    // WHEN
     collector
         .collect(
             0,
@@ -398,6 +423,7 @@ fn test_chrometrace_filter_python_runtime() {
         .unwrap();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let trace = read_chrometrace_trace(&output_path);
     let names: Vec<_> = thread_events(&trace, 0, 1)
         .filter(|(_, event)| event.type_() == Type::TYPE_SLICE_BEGIN)
@@ -409,6 +435,7 @@ fn test_chrometrace_filter_python_runtime() {
 
 #[test]
 fn test_chrometrace_filtered_gap_does_not_extend_prior_stack() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path).with_hide_importlib(true);
     let user_a = make_frame_list(&[make_frame("user_a", "app.py", 10)]);
@@ -416,6 +443,7 @@ fn test_chrometrace_filtered_gap_does_not_extend_prior_stack() {
     let user_b = make_frame_list(&[make_frame("user_b", "app.py", 20)]);
     let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
 
+    // WHEN
     collector.collect(0, 1, 1_000_000, &user_a, status).unwrap();
     collector
         .collect(0, 1, 1_001_000, &filtered, status)
@@ -423,6 +451,7 @@ fn test_chrometrace_filtered_gap_does_not_extend_prior_stack() {
     collector.collect(0, 1, 1_002_000, &user_b, status).unwrap();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let trace = read_chrometrace_trace(&output_path);
     let first_close = thread_events(&trace, 0, 1)
         .filter(|(_, event)| event.type_() == Type::TYPE_SLICE_END)
@@ -434,9 +463,11 @@ fn test_chrometrace_filtered_gap_does_not_extend_prior_stack() {
 
 #[test]
 fn test_chrometrace_all_importlib_filtered_emits_no_events() {
+    // GIVEN a destination that does not yet exist
     let (_dir, output_path) = absent_output_path();
     let mut collector = new_chrometrace_collector(&output_path).with_hide_importlib(true);
 
+    // WHEN
     collector
         .collect(
             0,
@@ -446,9 +477,11 @@ fn test_chrometrace_all_importlib_filtered_emits_no_events() {
             ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU,
         )
         .unwrap();
-    assert_eq!(collector.sample_count(), 0);
+    let sample_count = collector.sample_count();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
+    assert_eq!(sample_count, 0);
     assert!(
         !std::path::Path::new(&output_path).exists(),
         "output file must not be created when no samples were recorded"
@@ -458,9 +491,11 @@ fn test_chrometrace_all_importlib_filtered_emits_no_events() {
 
 #[test]
 fn test_chrometrace_hide_importlib_drops_importlib_frames() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path).with_hide_importlib(true);
 
+    // WHEN
     collector
         .collect(
             0,
@@ -472,6 +507,7 @@ fn test_chrometrace_hide_importlib_drops_importlib_frames() {
         .unwrap();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let trace = read_chrometrace_trace(&output_path);
     let names: Vec<_> = thread_events(&trace, 0, 1)
         .filter(|(_, event)| event.type_() == Type::TYPE_SLICE_BEGIN)
@@ -485,12 +521,14 @@ fn test_chrometrace_hide_importlib_drops_importlib_frames() {
 
 #[test]
 fn test_chrometrace_multi_process_names_and_isolation() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path);
     let list_a = make_frame_list(&[make_frame("main_func", "app.py", 10)]);
     let list_b = make_frame_list(&[make_frame("worker_func", "worker.py", 20)]);
     let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
 
+    // WHEN
     collector.set_capture_metadata(&capture_metadata_with_names(&[
         (100, "python\"worker\\test"),
         (200, "worker"),
@@ -505,6 +543,7 @@ fn test_chrometrace_multi_process_names_and_isolation() {
     }
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let trace = read_chrometrace_trace(&output_path);
     let capture_metadata: serde_json::Value =
         serde_json::from_str(metadata_json(&trace, "chrononCapture").unwrap()).unwrap();
@@ -562,6 +601,7 @@ fn test_chrometrace_multi_process_names_and_isolation() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_chrometrace_native_metadata_includes_source_column_module_and_offset() {
+    // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path);
     let frame_list = FrameList::from_hybrid(vec![make_hybrid_native_frame_with_details(
@@ -578,11 +618,13 @@ fn test_chrometrace_native_metadata_includes_source_column_module_and_offset() {
         },
     )]);
 
+    // WHEN
     collector
         .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::ON_CPU)
         .unwrap();
     Box::new(collector).finish(&output_path).unwrap();
 
+    // THEN
     let trace = read_chrometrace_trace(&output_path);
     let event = thread_events(&trace, 0, 1)
         .map(|(_, event)| event)
@@ -607,9 +649,11 @@ fn test_chrometrace_native_metadata_includes_source_column_module_and_offset() {
 #[test]
 fn test_chrometrace_python_path_rendering() {
     for (full_filenames, expected) in [(false, "app.py"), (true, "/work/src/app.py")] {
+        // GIVEN
         let (_temp, output_path) = temp_output_path();
         let mut collector =
             new_chrometrace_collector(&output_path).with_full_filenames(full_filenames);
+        // WHEN
         collector
             .collect(
                 0,
@@ -621,6 +665,7 @@ fn test_chrometrace_python_path_rendering() {
             .unwrap();
         Box::new(collector).finish(&output_path).unwrap();
 
+        // THEN
         let trace = read_chrometrace_trace(&output_path);
         let event = thread_events(&trace, 0, 1)
             .map(|(_, event)| event)

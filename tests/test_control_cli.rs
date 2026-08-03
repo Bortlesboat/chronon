@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 mod common;
-
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -271,11 +270,7 @@ fn validate_format(format: &str, path: &Path) {
             );
         }
         "chrometrace" => {
-            let json = read_json(format, path);
-            assert!(
-                json.get("traceEvents").and_then(|v| v.as_array()).is_some(),
-                "[{format}] missing or invalid 'traceEvents' array"
-            );
+            common::chrometrace::assert_chrometrace_trace(path);
         }
         "binary" => {
             let bytes =

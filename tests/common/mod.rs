@@ -8,6 +8,7 @@ use std::time::Duration;
 
 mod chronon_binary_path;
 pub(crate) use chronon_binary_path::chronon_binary_path;
+pub(crate) mod chrometrace;
 
 const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
