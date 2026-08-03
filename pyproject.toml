@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "chronon"
 dynamic = ["version"]
-description = "High-performance Python profiler with Jupyter integration"
+description = "The endgame performance profiler"
 requires-python = ">=3.12"
 license = {text = "MIT"}
 classifiers = [
