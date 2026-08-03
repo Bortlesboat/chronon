@@ -440,7 +440,9 @@ The primary mechanism is `process_vm_readv(2)`, the same syscall used for
 Python-only profiling. It copies the requested region in a single kernel
 call. Even though the thread is already stopped by ptrace, using
 `process_vm_readv` is faster than reading via `/proc/<pid>/mem` because
-it avoids file-descriptor overhead.
+it avoids the procfs memory-access path.
+`CHRONON_MEMORY_READER=proc-mem` selects the procfs path for native stack
+capture as well as Python and metadata reads.
 
 If the read fails partway through (for example, the stack region spans a
 page boundary and the next page is unmapped), Chronon falls back to

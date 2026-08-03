@@ -564,8 +564,26 @@ chronon replay profile.bin --format stackcollapse --opcodes -o profile.folded
 | `DEBUGINFOD_URLS` | Space-separated list of debuginfod server URLs for symbol resolution |
 | `CHRONON_DEBUG_DIRS` | Colon-separated list of directories to search for `.build-id` debug files |
 | `CHRONON_DEBUGINFOD_CACHE_DIR` | Directory for caching downloaded debuginfod files |
+| `CHRONON_MEMORY_READER` | Linux process-memory reader: `process-vm-readv` (default) or `proc-mem`. See [below](#memory-reader) |
 | `CHRONON_PYROSCOPE_BASIC_AUTH` | Pyroscope credentials as `USER:PASSWORD` |
 | `CHRONON_PYROSCOPE_BEARER_TOKEN` | Pyroscope bearer token |
+
+### Memory reader
+
+Chronon reads the target's memory with `process_vm_readv`, which batches many
+scattered reads into one syscall. On a machine that has nearly run out of
+hugepages, that syscall can make the kernel take a shared page away from a
+forked child of the target instead of splitting it, killing the child. Reading
+through `/proc/<pid>/mem` avoids this.
+
+Set `CHRONON_MEMORY_READER=proc-mem` if you hit that crash or are profiling
+under hugepage pressure. It is not the default because the procfs path issues
+one read per region rather than batching, which is likely slower and has not
+been measured.
+
+If the kernel has no `process_vm_readv` at all, Chronon falls back to
+`proc-mem` on its own. `chronon benchmark` prints the reader actually in use
+and notes when the fallback applied.
 
 ## See also
 

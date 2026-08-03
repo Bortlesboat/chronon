@@ -363,14 +363,16 @@ the target. The target continues running while the read happens.
 
 On Linux, the primary mechanism is the `process_vm_readv(2)` syscall, a
 single kernel call that copies a region of memory from the target into a
-local buffer. This is the fastest option: one syscall, no context switch
-into the target, no signals sent. If this syscall is unavailable
+local buffer. This is the fastest option: it uses a dedicated
+cross-process copy path, with no context switch into the target and no
+signals sent. If this syscall is unavailable
 (`ENOSYS`, typically older kernels), Chronon falls back to reading
 from `/proc/<pid>/mem`, a pseudo-file that exposes the target's address
 space as a seekable byte stream. The fallback works identically from
-Chronon's perspective (seek to an address, read bytes) but is slightly
-slower due to the file I/O overhead. This fallback is automatic and
-permanent for the session once triggered.
+Chronon's perspective but is slower due to the procfs access path. Chronon
+uses positional reads so each request remains one syscall. This fallback
+is automatic and permanent for the session once triggered. Set
+`CHRONON_MEMORY_READER=proc-mem` to select `/proc/<pid>/mem` explicitly.
 
 On macOS, the equivalent is `mach_vm_read_overwrite()`, a Mach kernel call
 that reads from another task's address space. macOS uses the Mach
