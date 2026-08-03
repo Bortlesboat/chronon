@@ -126,12 +126,55 @@ pub struct NativeUnwinderCore {
 }
 
 impl NativeUnwinderCore {
+    #[cfg(target_os = "linux")]
+    fn try_make_symbolizer(
+        process: &chronon_process::LinuxProcess,
+        include_inlines: bool,
+    ) -> crate::Result<SymbolizerWrapper> {
+        let mut symbolizer = SymbolizerWrapper::with_process(process.clone())?;
+        symbolizer.set_include_inlines(include_inlines);
+        Ok(symbolizer)
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn try_make_symbolizer(pid: i32, include_inlines: bool) -> crate::Result<SymbolizerWrapper> {
         let mut sym = SymbolizerWrapper::new(pid as u32)?;
         sym.set_include_inlines(include_inlines);
         Ok(sym)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn new(pid: i32, config: NativeConfig) -> crate::Result<Self> {
+        Self::with_process(
+            chronon_process::LinuxProcess::without_liveness_check(pid),
+            config,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_process(
+        process: chronon_process::LinuxProcess,
+        config: NativeConfig,
+    ) -> crate::Result<Self> {
+        let symbolizer = if config.symbolize {
+            Some(Self::try_make_symbolizer(&process, config.inline_frames)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            symbolizer,
+            unwinder: FramehopUnwinder::new(),
+            caches: make_framehop_caches(),
+            config,
+            stats: NativeUnwinderStats::default(),
+            tracked_modules: Vec::new(),
+            addr_buf: Vec::new(),
+            symbols_buf: Vec::new(),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn new(pid: i32, config: NativeConfig) -> crate::Result<Self> {
         let symbolizer = if config.symbolize {
             Some(Self::try_make_symbolizer(pid, config.inline_frames)?)

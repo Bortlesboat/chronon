@@ -293,9 +293,13 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
         #[cfg(target_os = "linux")]
         if needs_controller && !self.is_core_file() && self.process_controller_mut().is_none() {
             let pid = self.core.handle.pid();
+            let process = match &self.core.handle {
+                Process::Linux(process) => Some(process.clone()),
+                _ => None,
+            };
             self.init_process_exit_watcher(pid.as_raw());
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            self.init_r_debug_reader(pid.as_raw());
+            self.init_r_debug_reader(pid.as_raw(), process);
         }
 
         #[cfg(target_os = "macos")]

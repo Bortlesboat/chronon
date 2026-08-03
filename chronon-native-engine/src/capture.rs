@@ -26,13 +26,12 @@ mod linux_live {
         CapturedState, CapturedThreadIdentity, CapturedThreadState, NativeThreadId, NonZeroUsize,
         StackAccess, ThreadCapture,
     };
-    use chronon_process::CapturedRegs;
+    use chronon_process::{CapturedRegs, LinuxProcess, ProcessMemory, RemoteAddress};
     use nix::sys::ptrace;
     use nix::unistd::Pid;
     #[cfg(target_arch = "aarch64")]
     use std::cell::OnceCell;
     use std::cell::RefCell;
-    use std::io::IoSliceMut;
 
     #[cfg(target_arch = "aarch64")]
     const NT_ARM_PAC_MASK: usize = 0x406;
@@ -51,16 +50,23 @@ mod linux_live {
         stack_buffer: RefCell<Vec<u8>>,
         #[cfg(target_arch = "aarch64")]
         code_pointer_mask: OnceCell<u64>,
+        process: LinuxProcess,
     }
 
     impl LinuxLiveCapture {
         #[must_use]
-        pub fn new(stack_size: NonZeroUsize) -> Self {
+        pub fn new(pid: i32, stack_size: NonZeroUsize) -> Self {
+            Self::with_process(LinuxProcess::without_liveness_check(pid), stack_size)
+        }
+
+        #[must_use]
+        pub fn with_process(process: LinuxProcess, stack_size: NonZeroUsize) -> Self {
             Self {
                 stack_size: stack_size.get(),
                 stack_buffer: RefCell::new(Vec::new()),
                 #[cfg(target_arch = "aarch64")]
                 code_pointer_mask: OnceCell::new(),
+                process,
             }
         }
 
@@ -102,7 +108,7 @@ mod linux_live {
                 regs => regs,
             };
             let sp = regs.sp();
-            let (stack_data, stack_len) = self.read_stack_memory(nix_tid, sp)?;
+            let (stack_data, stack_len) = self.read_stack_memory(raw_tid, sp)?;
 
             Ok(CapturedThreadState {
                 regs,
@@ -114,70 +120,19 @@ mod linux_live {
 
         fn read_stack_memory(
             &self,
-            tid: Pid,
+            tid: i32,
             sp: u64,
         ) -> chronon_process::Result<(Vec<u8>, usize)> {
             let mut buffer = self.take_stack_buffer();
-            let mut local_iov = [IoSliceMut::new(&mut buffer)];
-            let remote_iov = [nix::sys::uio::RemoteIoVec {
-                base: sp as usize,
-                len: self.stack_size,
-            }];
-
-            match nix::sys::uio::process_vm_readv(tid, &mut local_iov, &remote_iov) {
-                Ok(bytes_read) if bytes_read > 0 => {
-                    let valid_len = bytes_read.min(buffer.len());
-                    Ok((buffer, valid_len))
-                }
-                Err(_) => self.read_stack_memory_fallback(tid, sp, buffer),
-                _ => Err(chronon_process::Error::memory_read(
-                    sp as usize,
-                    self.stack_size,
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!("no stack bytes were read for thread {tid}"),
-                    ),
-                )),
-            }
-        }
-
-        fn read_stack_memory_fallback(
-            &self,
-            tid: Pid,
-            sp: u64,
-            mut buffer: Vec<u8>,
-        ) -> chronon_process::Result<(Vec<u8>, usize)> {
-            let page_size = 4096usize;
-            let mut valid_len = 0usize;
-            while valid_len < self.stack_size {
-                let chunk_size = std::cmp::min(page_size, self.stack_size - valid_len);
-                let start = valid_len;
-
-                let mut local_iov = [IoSliceMut::new(&mut buffer[start..start + chunk_size])];
-                let remote_iov = [nix::sys::uio::RemoteIoVec {
-                    base: (sp as usize) + valid_len,
-                    len: chunk_size,
-                }];
-
-                match nix::sys::uio::process_vm_readv(tid, &mut local_iov, &remote_iov) {
-                    Ok(bytes_read) if bytes_read > 0 => {
-                        valid_len += bytes_read.min(chunk_size);
-                    }
-                    _ => break,
-                }
-            }
-
-            if valid_len > 0 {
-                Ok((buffer, valid_len))
-            } else {
-                Err(chronon_process::Error::memory_read(
-                    sp as usize,
-                    self.stack_size,
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!("no stack bytes were read for thread {tid}"),
-                    ),
-                ))
+            match self
+                .process
+                .read_partial(RemoteAddress::new(sp as usize), &mut buffer)
+            {
+                Ok(bytes) if bytes > 0 => Ok((buffer, bytes.min(self.stack_size))),
+                Ok(_) => unreachable!("nonempty partial reads never return zero bytes"),
+                Err(source) => Err(source.with_context(format!(
+                    "failed to read the stack of thread {tid} at 0x{sp:x}"
+                ))),
             }
         }
     }

@@ -279,7 +279,6 @@ pub(super) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo>
 /// reachable via `PT_LOAD`/`PT_DYNAMIC`/`PT_NOTE`/`PT_GNU_EH_FRAME` is available.
 #[cfg(target_os = "linux")]
 struct MappedImage {
-    pid: i32,
     process: chronon_process::LinuxProcess,
     elf: Elf<'static>,
     ctx: Ctx,
@@ -290,12 +289,10 @@ struct MappedImage {
 
 #[cfg(target_os = "linux")]
 impl MappedImage {
-    fn map(pid: i32, header_avma: u64) -> Result<Self> {
-        use chronon_process::{LinuxProcess, ProcessMemory, RemoteAddress};
+    fn map(process: &chronon_process::LinuxProcess, header_avma: u64) -> Result<Self> {
+        use chronon_process::{ProcessMemory, RemoteAddress};
+        let pid = process.pid().as_raw();
         let oops = |detail: String| elf_recovery(pid, "ELF", detail);
-        let process = LinuxProcess::new(pid).map_err(|source| {
-            elf_recovery_with_source(pid, "ELF", "failed to open process memory", source)
-        })?;
         let read = |avma: u64, len: u64| -> Result<Vec<u8>> {
             let len = usize::try_from(len).map_err(|_| oops("length overflow".into()))?;
             process
@@ -349,8 +346,7 @@ impl MappedImage {
         let base_svma = calculate_base_svma(&elf);
         let load_bias = header_avma.wrapping_sub(base_svma);
         Ok(Self {
-            pid,
-            process,
+            process: process.clone(),
             elf,
             ctx,
             load_bias,
@@ -365,7 +361,7 @@ impl MappedImage {
             .read_memory(RemoteAddress::new(avma as usize), len)
             .map_err(|source| {
                 elf_recovery_with_source(
-                    self.pid,
+                    self.process.pid().as_raw(),
                     "ELF",
                     format!("failed to read {len} bytes at 0x{avma:x}"),
                     source,
@@ -382,13 +378,18 @@ impl MappedImage {
 /// gone. `.text`/`.got` are unrecoverable (section headers aren't mapped) so
 /// mapping resolution falls back to the recovered `PT_LOAD` segments.
 #[cfg(target_os = "linux")]
-pub(super) fn load_elf_sections_from_memory(pid: i32, header_avma: u64) -> Result<ElfSectionInfo> {
+pub(super) fn load_elf_sections_from_memory(
+    process: &chronon_process::LinuxProcess,
+    header_avma: u64,
+) -> Result<ElfSectionInfo> {
+    use chronon_process::ProcessMemory;
     use goblin::elf::program_header::PT_GNU_EH_FRAME;
 
     const MAX_SECTION: u64 = 64 * 1024 * 1024;
 
+    let pid = process.pid().as_raw();
     let oops = |detail: String| elf_recovery(pid, "ELF", detail);
-    let img = MappedImage::map(pid, header_avma)?;
+    let img = MappedImage::map(process, header_avma)?;
     let elf = &img.elf;
 
     let load_segments = collect_load_segments(elf);
@@ -462,9 +463,10 @@ pub(crate) struct MemFuncSym {
 /// gone with the file; this is the best we can do for naming native frames.
 #[cfg(target_os = "linux")]
 pub(crate) fn load_dynamic_symbols_from_memory(
-    pid: i32,
+    process: &chronon_process::LinuxProcess,
     header_avma: u64,
 ) -> Result<Vec<MemFuncSym>> {
+    use chronon_process::ProcessMemory;
     use goblin::elf::dynamic::{
         Dyn, DT_GNU_HASH, DT_HASH, DT_NULL, DT_STRSZ, DT_STRTAB, DT_SYMTAB,
     };
@@ -476,8 +478,9 @@ pub(crate) fn load_dynamic_symbols_from_memory(
     const MAX_DYNSTR: u64 = 16 * 1024 * 1024;
     const MAX_SYMS: usize = 2_000_000;
 
+    let pid = process.pid().as_raw();
     let oops = |detail: String| elf_recovery(pid, "dynamic symbol", detail);
-    let img = MappedImage::map(pid, header_avma)?;
+    let img = MappedImage::map(process, header_avma)?;
     let ctx = img.ctx;
 
     // A d_ptr is either a link-time SVMA (small, file-relative) or an AVMA the
@@ -606,15 +609,20 @@ pub(crate) struct RecoveredBuildId {
 /// it in hand wholesym fetches the matching debug file (local `.build-id` tree
 /// or debuginfod) exactly as for a present file.
 #[cfg(target_os = "linux")]
-pub(crate) fn load_build_id_from_memory(pid: i32, header_avma: u64) -> Result<RecoveredBuildId> {
+pub(crate) fn load_build_id_from_memory(
+    process: &chronon_process::LinuxProcess,
+    header_avma: u64,
+) -> Result<RecoveredBuildId> {
+    use chronon_process::ProcessMemory;
     use goblin::elf::note::Note;
     use goblin::elf::program_header::PT_NOTE;
     use scroll::Pread;
 
     const NT_GNU_BUILD_ID: u32 = 3;
 
+    let pid = process.pid().as_raw();
     let oops = |detail: String| elf_recovery(pid, "build ID", detail);
-    let img = MappedImage::map(pid, header_avma)?;
+    let img = MappedImage::map(process, header_avma)?;
     let little_endian = img.elf.little_endian;
     let ctx = img.ctx;
 

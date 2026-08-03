@@ -415,9 +415,9 @@ pub(crate) struct SymbolizerWrapper {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     runtime: TokioRuntime,
 
-    /// PID of the profiled process, for memory recovery of deleted modules.
+    /// Profiled process, for memory recovery of deleted modules.
     #[cfg(target_os = "linux")]
-    pid: u32,
+    process: chronon_process::LinuxProcess,
 }
 
 #[derive(Default)]
@@ -899,9 +899,15 @@ impl SymbolizationBackend for PlatformBackend {
 }
 
 impl SymbolizerWrapper {
-    /// Create a new symbolizer for the given process.
+    #[cfg(all(target_os = "linux", test))]
+    fn new(pid: u32) -> crate::Result<Self> {
+        Self::with_process(chronon_process::LinuxProcess::without_liveness_check(
+            pid as i32,
+        ))
+    }
+
     #[cfg(target_os = "linux")]
-    pub(crate) fn new(pid: u32) -> crate::Result<Self> {
+    pub(crate) fn with_process(process: chronon_process::LinuxProcess) -> crate::Result<Self> {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()?;
@@ -919,7 +925,7 @@ impl SymbolizerWrapper {
             local_debug_dirs,
             symbol_manager,
             runtime,
-            pid,
+            process,
         })
     }
 
@@ -1196,7 +1202,7 @@ impl SymbolizerWrapper {
         }
 
         let table = match crate::linux::elf_loader::load_dynamic_symbols_from_memory(
-            self.pid as i32,
+            &self.process,
             recovery_header_avma(image_base),
         ) {
             Ok(symbols) => MemSymTable::build(symbols),
@@ -1299,7 +1305,7 @@ impl SymbolizerWrapper {
         use wholesym::{debugid::DebugId, CodeId, ElfBuildId, LibraryInfo};
 
         let build_id =
-            crate::linux::elf_loader::load_build_id_from_memory(self.pid as i32, header_avma)?;
+            crate::linux::elf_loader::load_build_id_from_memory(&self.process, header_avma)?;
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             return Ok(None);
         };

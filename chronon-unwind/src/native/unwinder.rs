@@ -61,30 +61,50 @@ impl NativeUnwinder {
     /// # Errors
     /// Returns an error if initialization fails.
     pub fn new(pid: i32, config: NativeConfig) -> Result<Self> {
-        Self::new_linux(ModuleManager::new(pid), pid, config)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn new_for_python(
-        pid: i32,
-        runtime_address: u64,
-        config: NativeConfig,
-    ) -> Result<Self> {
-        Self::new_linux(
-            ModuleManager::new_for_python(pid, runtime_address),
-            pid,
+        Self::with_process(
+            chronon_process::LinuxProcess::without_liveness_check(pid),
             config,
         )
     }
 
     #[cfg(target_os = "linux")]
-    fn new_linux(module_manager: ModuleManager, pid: i32, config: NativeConfig) -> Result<Self> {
+    /// Create a native unwinder that reuses a configured process reader.
+    ///
+    /// # Errors
+    /// Returns an error if initialization fails.
+    pub fn with_process(
+        process: chronon_process::LinuxProcess,
+        config: NativeConfig,
+    ) -> Result<Self> {
+        Self::with_process_and_python_runtime(process, None, config)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_process_for_python(
+        process: chronon_process::LinuxProcess,
+        runtime_address: u64,
+        config: NativeConfig,
+    ) -> Result<Self> {
+        Self::with_process_and_python_runtime(process, Some(runtime_address), config)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_process_and_python_runtime(
+        process: chronon_process::LinuxProcess,
+        runtime_address: Option<u64>,
+        config: NativeConfig,
+    ) -> Result<Self> {
         Ok(Self {
-            module_manager,
+            module_manager: match runtime_address {
+                Some(runtime_address) => {
+                    ModuleManager::with_process_for_python(process.clone(), runtime_address)
+                }
+                None => ModuleManager::with_process(process.clone()),
+            },
             core_module_loader: None,
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
-            core: NativeUnwinderCore::new(pid, config).map_err(map_native_error)?,
+            core: NativeUnwinderCore::with_process(process, config).map_err(map_native_error)?,
         })
     }
 
@@ -396,6 +416,20 @@ impl NativeUnwinder {
         #[cfg(target_os = "macos")]
         self.sync_macos_module_snapshot();
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    /// Clear all native metadata tied to the pre-exec image and load the replacement image.
+    ///
+    /// # Errors
+    /// Returns an error if the replacement process mappings cannot be loaded.
+    pub fn reset_after_exec(&mut self) -> Result<()> {
+        self.module_manager.reset_after_exec();
+        self.core.replace_framehop_modules(Vec::new());
+        self.core.set_symbol_modules(Vec::new());
+        self.python_ranges = Box::default();
+        self.lazy_metadata_paths.clear();
+        self.refresh_modules()
     }
 
     /// Unwind native frames using the platform's captured stack access.

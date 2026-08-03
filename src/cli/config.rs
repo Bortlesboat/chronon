@@ -6,6 +6,45 @@
 
 use super::args::{BaseProfileArgs, NativeTuningArgs, PythonAwareArgs, RunCaptureArgs};
 use super::enums::{OutputFormat, ProfileMode};
+#[cfg(target_os = "linux")]
+use super::output::{fatal_with, CliDiagnostic};
+
+#[cfg(target_os = "linux")]
+pub(crate) const MEMORY_READER_ENV: &str = "CHRONON_MEMORY_READER";
+
+#[cfg(target_os = "linux")]
+fn memory_reader_from_env() -> chronon::LinuxMemoryReader {
+    let invalid = |cause: String| {
+        fatal_with(
+            CliDiagnostic::error(format!("{MEMORY_READER_ENV} has an invalid value."))
+                .cause(cause)
+                .fix(format!(
+                    "Unset {MEMORY_READER_ENV} or pick a listed reader."
+                )),
+        )
+    };
+    match std::env::var(MEMORY_READER_ENV) {
+        Ok(value) => value
+            .parse()
+            .unwrap_or_else(|error: chronon::UnknownMemoryReader| invalid(error.to_string())),
+        Err(std::env::VarError::NotPresent) => chronon::LinuxMemoryReader::default(),
+        Err(std::env::VarError::NotUnicode(_)) => invalid("The value is not valid UTF-8.".into()),
+    }
+}
+
+fn attach_options_from_env() -> chronon_process::ProcessAttachOptions {
+    let options = chronon_process::ProcessAttachOptions::default();
+    #[cfg(target_os = "linux")]
+    let options = options.with_memory_reader(memory_reader_from_env());
+    options
+}
+
+fn unwinder_config_from_env() -> chronon::UnwinderConfig {
+    chronon::UnwinderConfig {
+        attach: attach_options_from_env(),
+        ..Default::default()
+    }
+}
 
 const fn skip_non_matching_threads(mode: chronon::ProfilingMode) -> bool {
     !matches!(
@@ -106,7 +145,7 @@ struct ExplicitNativeTuning {
 
 impl Default for CaptureOptions {
     fn default() -> Self {
-        let mut unwinder = chronon::UnwinderConfig::default();
+        let mut unwinder = unwinder_config_from_env();
         unwinder.python.gc = true;
         unwinder.python.frame_cache = Some(chronon::FrameCacheConfig::default());
         unwinder.python.track_imports = true;
@@ -211,6 +250,17 @@ impl CaptureOptions {
         self.unwinder.profiling.blocking
     }
 
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn memory_reader(self) -> chronon::LinuxMemoryReader {
+        self.unwinder.attach.memory_reader()
+    }
+
+    #[must_use]
+    pub(crate) fn attach_options(self) -> chronon_process::ProcessAttachOptions {
+        self.unwinder.attach
+    }
+
     #[must_use]
     pub(super) fn native_all_threads(self) -> bool {
         self.unwinder.native.include_native_threads
@@ -298,6 +348,7 @@ impl CaptureOptions {
                     track_imports: !args.python.show_importlib,
                     ..Default::default()
                 },
+                attach: attach_options_from_env(),
                 collect_stats: false,
             },
         }
@@ -426,5 +477,28 @@ impl CaptureOptions {
         if !self.hide_importlib() {
             cmd.arg("--show-importlib");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use chronon::LinuxMemoryReader;
+
+    #[test]
+    fn every_reader_parses_from_its_own_name() {
+        for reader in LinuxMemoryReader::ALL {
+            assert_eq!(reader.name().parse(), Ok(reader));
+        }
+    }
+
+    #[test]
+    fn unknown_reader_names_are_rejected() {
+        let error = "pread".parse::<LinuxMemoryReader>().unwrap_err();
+
+        assert_eq!(error.value, "pread");
+        assert_eq!(
+            error.to_string(),
+            "unknown memory reader `pread`, expected one of: process-vm-readv, proc-mem"
+        );
     }
 }

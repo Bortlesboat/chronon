@@ -32,7 +32,7 @@ const FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP: usize = 8;
 /// Supports polling-based change detection via `check_for_changes()` which
 /// monitors the tail of the `link_map` chain for new library loads.
 pub struct ModuleManager {
-    pid: i32,
+    process: chronon_process::LinuxProcess,
     python_runtime_address: Option<u64>,
     modules: SortedModules<ModuleInfo>,
     generation: u64,
@@ -77,18 +77,37 @@ impl ModuleManager {
     /// Create a new module manager for the given process.
     #[must_use]
     pub fn new(pid: i32) -> Self {
-        Self::with_python_runtime(pid, None)
+        Self::with_process(chronon_process::LinuxProcess::without_liveness_check(pid))
     }
 
     /// Create a module manager bound to one validated Python runtime.
     #[must_use]
     pub fn new_for_python(pid: i32, runtime_address: u64) -> Self {
-        Self::with_python_runtime(pid, Some(runtime_address))
+        Self::with_process_for_python(
+            chronon_process::LinuxProcess::without_liveness_check(pid),
+            runtime_address,
+        )
     }
 
-    fn with_python_runtime(pid: i32, python_runtime_address: Option<u64>) -> Self {
+    #[must_use]
+    pub fn with_process(process: chronon_process::LinuxProcess) -> Self {
+        Self::with_process_and_python_runtime(process, None)
+    }
+
+    #[must_use]
+    pub fn with_process_for_python(
+        process: chronon_process::LinuxProcess,
+        runtime_address: u64,
+    ) -> Self {
+        Self::with_process_and_python_runtime(process, Some(runtime_address))
+    }
+
+    fn with_process_and_python_runtime(
+        process: chronon_process::LinuxProcess,
+        python_runtime_address: Option<u64>,
+    ) -> Self {
         Self {
-            pid,
+            process,
             python_runtime_address,
             modules: SortedModules::default(),
             generation: 0,
@@ -104,18 +123,22 @@ impl ModuleManager {
     /// Create a module manager with pre-populated modules (for testing).
     #[cfg(test)]
     fn with_modules(modules: Vec<ModuleInfo>) -> Result<Self> {
-        Ok(Self {
-            pid: -1,
-            python_runtime_address: None,
-            modules: SortedModules::new(modules)?,
-            generation: 1,
-            elf_cache: HashMap::default(),
-            framehop_attempted_paths: HashSet::default(),
-            framehop_attempted_ranges: std::array::from_fn(|_| None),
-            framehop_attempted_range_len: 0,
-            last_link_map_tail: 0,
-            refresh_pending: false,
-        })
+        let mut manager = Self::new(-1);
+        manager.modules = SortedModules::new(modules)?;
+        manager.generation = 1;
+        Ok(manager)
+    }
+
+    /// Clear all state tied to the current process image before an exec refresh.
+    pub fn reset_after_exec(&mut self) {
+        self.modules = SortedModules::default();
+        self.generation = self.generation.saturating_add(1);
+        self.elf_cache.clear();
+        self.framehop_attempted_paths.clear();
+        self.framehop_attempted_ranges.fill(None);
+        self.framehop_attempted_range_len = 0;
+        self.last_link_map_tail = 0;
+        self.refresh_pending = false;
     }
 
     /// Check if libraries may have changed by checking the tail of the `link_map` chain.
@@ -232,7 +255,9 @@ impl ModuleManager {
     /// Returns an error if reading `/proc/<pid>/maps` fails or its module
     /// address ranges are invalid or overlap.
     pub fn refresh(&mut self) -> Result<HashSet<PathBuf>> {
-        let maps_path = format!("/proc/{}/maps", self.pid);
+        use chronon_process::ProcessMemory;
+
+        let maps_path = format!("/proc/{}/maps", self.process.pid());
         let content = std::fs::read_to_string(&maps_path)?;
 
         let mut new_modules = Self::parse_maps(&content)?;
@@ -361,10 +386,14 @@ impl ModuleManager {
             Ok(info) => info,
             Err(file_err) => self
                 .header_avma_for(path)
-                .filter(|_| self.pid > 0)
+                .filter(|_| {
+                    use chronon_process::ProcessMemory;
+                    self.process.pid().as_raw() > 0
+                })
                 .ok_or(())
                 .and_then(|avma| {
-                    super::elf_loader::load_elf_sections_from_memory(self.pid, avma).map_err(|_| ())
+                    super::elf_loader::load_elf_sections_from_memory(&self.process, avma)
+                        .map_err(|_| ())
                 })
                 .map_err(|()| file_err)
                 .inspect(|_| {

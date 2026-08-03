@@ -206,6 +206,8 @@ pub struct PythonUnwindConfig {
 /// - `python`: Python-specific options
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct UnwinderConfig {
+    /// Platform-specific attach knobs, opaque to this layer.
+    pub attach: chronon_process::ProcessAttachOptions,
     /// Profiling behavior settings.
     pub profiling: ProfilingConfig,
     /// Native stack unwinding settings.

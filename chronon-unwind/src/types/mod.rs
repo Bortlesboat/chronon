@@ -25,6 +25,7 @@ mod tests {
         };
 
         let expected = UnwinderConfig {
+            attach: chronon_process::ProcessAttachOptions::default(),
             profiling: ProfilingConfig {
                 mode: ProfilingMode::Wall,
                 blocking: false,

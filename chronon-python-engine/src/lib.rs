@@ -140,7 +140,35 @@ pub use types::tlbc::TLBCIndex;
 /// # Errors
 /// Returns an error when the process cannot be inspected.
 pub fn is_python_process(pid: libc::pid_t) -> chronon_process::Result<bool> {
-    match runtime::get_py_runtime_address(pid) {
+    classify_python_runtime(runtime::get_py_runtime_address(pid))
+}
+
+/// Check for `PyRuntime` using the selected process-attach options.
+///
+/// # Errors
+/// Returns an error when the process cannot be inspected.
+pub fn is_python_process_with_options(
+    pid: libc::pid_t,
+    options: chronon_process::ProcessAttachOptions,
+) -> chronon_process::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let process =
+            chronon_process::LinuxProcess::without_liveness_check_with_options(pid, options);
+        classify_python_runtime(runtime::get_py_runtime_address_with_process(&process))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = options;
+        is_python_process(pid)
+    }
+}
+
+fn classify_python_runtime(
+    result: chronon_process::Result<usize>,
+) -> chronon_process::Result<bool> {
+    match result {
         Ok(_) => Ok(true),
         Err(error) if error.is_not_python() => Ok(false),
         Err(error) => Err(error),

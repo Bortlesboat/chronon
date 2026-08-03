@@ -325,7 +325,9 @@ pub use native::{CoreFileCapture, LinuxLiveCapture};
 pub use native::MacOSLiveCapture;
 
 #[cfg(target_os = "linux")]
-pub use chronon_process::LibDiscoveryMethod;
+pub use chronon_process::{
+    resolve_reader, LibDiscoveryMethod, LinuxMemoryReader, LinuxProcess, UnknownMemoryReader,
+};
 
 /// Result of unwinding all threads in an interpreter.
 #[derive(Debug)]

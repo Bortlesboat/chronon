@@ -233,12 +233,8 @@ fn map_file_readonly(path: &Path, file_kind: &str) -> Result<Mmap> {
 pub fn get_py_runtime_address(pid: i32) -> Result<usize> {
     #[cfg(target_os = "linux")]
     {
-        tracing::trace!(
-            target: "chronon::runtime::search",
-            pid,
-            "searching for PyRuntime section"
-        );
-        search_process_maps(pid)
+        let process = chronon_process::LinuxProcess::without_liveness_check(pid);
+        get_py_runtime_address_with_process(&process)
     }
 
     #[cfg(target_os = "macos")]
@@ -285,6 +281,25 @@ pub fn locate_py_runtime(pid: i32) -> Result<PyRuntimeLocation> {
     Err(Error::NotPython(format!(
         "Failed to find the PyRuntime section in process {pid}"
     )))
+}
+
+/// Find `PyRuntime` using an existing live Linux process handle.
+///
+/// # Errors
+/// Returns an error if the Python runtime section cannot be located in the process.
+#[cfg(target_os = "linux")]
+pub fn get_py_runtime_address_with_process(
+    process: &chronon_process::LinuxProcess,
+) -> Result<usize> {
+    use chronon_process::ProcessMemory;
+
+    let pid = process.pid().as_raw();
+    tracing::trace!(
+        target: "chronon::runtime::search",
+        pid,
+        "searching for PyRuntime section"
+    );
+    search_process_maps(pid, process)
 }
 
 /// Find `PyRuntime` address in a core file.
@@ -380,7 +395,7 @@ fn map_proc_maps_read_error(pid: i32, maps_file_path: &str, err: std::io::Error)
 }
 
 #[cfg(target_os = "linux")]
-fn search_process_maps(pid: i32) -> Result<usize> {
+fn search_process_maps(pid: i32, process: &chronon_process::LinuxProcess) -> Result<usize> {
     use crate::offsets::{probe_debug_offsets, DebugOffsetsError};
     use chronon_process::RemoteAddress;
 
@@ -401,7 +416,6 @@ fn search_process_maps(pid: i32) -> Result<usize> {
     // `_PyRuntime` address. The b"xdebugpy" cookie identifies a plausible
     // CPython runtime; a non-null `interpreters_head` selects the initialized
     // load. Skip the others and keep scanning. Mirrors the upstream CPython fix.
-    let process = chronon_process::LinuxProcess::new(pid)?;
 
     let mut total_entries = 0usize;
     let mut candidates_examined = 0usize;
@@ -447,7 +461,7 @@ fn search_process_maps(pid: i32) -> Result<usize> {
                 // Deleted image: section headers are unavailable, so scan the
                 // writable mapping for the runtime cookie.
                 Err(_) if entry.is_deleted() || !path.exists() => {
-                    match scan_mapping_for_pyruntime_cookie(&process, entry) {
+                    match scan_mapping_for_pyruntime_cookie(process, entry) {
                         Some(address) => address,
                         None => continue,
                     }
@@ -466,7 +480,7 @@ fn search_process_maps(pid: i32) -> Result<usize> {
             },
         };
         let addr = RemoteAddress::new(candidate);
-        let offsets = match probe_debug_offsets(&process, addr) {
+        let offsets = match probe_debug_offsets(process, addr) {
             Ok((offsets, _variant)) => offsets,
             // Cookie present but a version we can't lay out: remember it so the
             // final error can name the real version instead of "not Python".
@@ -491,7 +505,7 @@ fn search_process_maps(pid: i32) -> Result<usize> {
         };
 
         // Only the copy `Py_Initialize` ran for has a non-null `interpreters_head`.
-        match crate::read_interpreters_head(&process, addr, &offsets) {
+        match crate::read_interpreters_head(process, addr, &offsets) {
             Ok(head) if !head.is_null() => {
                 tracing::info!(
                     target: "chronon::runtime::search",

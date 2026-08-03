@@ -280,7 +280,7 @@ pub mod error_messages;
 pub mod value_render;
 
 pub use api::{Error as SamplerError, Frame, Sampler, SamplerBuilder, StackTrace, Thread};
-pub use chronon_python_engine::is_python_process;
+pub use chronon_python_engine::{is_python_process, is_python_process_with_options};
 
 pub use chronon_unwind::{
     CodeObjectCacheStats, Error, FrameCacheConfig, FrameCacheStats, FrameInfo, FrameList, FrameRef,
@@ -296,9 +296,13 @@ pub use chronon_unwind::{
     CoreFileUnwinder, HybridUnwinder, InitializedHybridUnwinder, LibDiscoveryMethod,
 };
 
+#[cfg(target_os = "linux")]
+pub use chronon_unwind::{resolve_reader, LinuxMemoryReader, UnknownMemoryReader};
+
 #[cfg(target_os = "macos")]
 pub use chronon_unwind::{HybridUnwinder, InitializedHybridUnwinder};
 
+pub use chronon_process::ProcessAttachOptions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use chronon_unwind::{
     HybridFrame, NativeFrame, NativeStack, NativeUnwinder, NativeUnwinderStats,

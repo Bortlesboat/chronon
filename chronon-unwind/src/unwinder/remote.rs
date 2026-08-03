@@ -226,6 +226,36 @@ struct UnwinderBuilder {
 #[cfg(target_os = "macos")]
 pub const MACOS_EAGER_MODULE_REFRESH_SAMPLES: u64 = 8;
 
+/// Attach to `pid` and locate its `PyRuntime`, returning both.
+///
+/// Linux attaches first so the runtime search can reuse the same handle, and
+/// with it the configured memory reader.
+#[cfg(target_os = "linux")]
+fn attach_and_locate_runtime(
+    pid: libc::pid_t,
+    config: &UnwinderConfig,
+) -> Result<(Process, usize)> {
+    use chronon_python_engine::runtime::get_py_runtime_address_with_process;
+
+    let process =
+        chronon_process::LinuxProcess::without_liveness_check_with_options(pid, config.attach);
+    let runtime_address = get_py_runtime_address_with_process(&process)?;
+    Ok((Process::Linux(process), runtime_address))
+}
+
+/// Attach to `pid` and locate its `PyRuntime`, returning both.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn attach_and_locate_runtime(
+    pid: libc::pid_t,
+    _config: &UnwinderConfig,
+) -> Result<(Process, usize)> {
+    use crate::python::runtime::search::get_py_runtime_address;
+
+    let runtime_address = get_py_runtime_address(pid)?;
+    let process = chronon_process::attach(chronon_process::Pid::from_raw(pid))?;
+    Ok((process, runtime_address))
+}
+
 impl UnwinderBuilder {
     fn build(
         self,
@@ -268,20 +298,27 @@ impl UnwinderBuilder {
         })
     }
 
-    pub(crate) fn from_pid(pid: libc::pid_t) -> Result<Self> {
-        #[cfg(target_os = "linux")]
-        use chronon_python_engine::runtime::get_py_runtime_address;
+    fn from_pid_with_config(pid: libc::pid_t, config: &UnwinderConfig) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = config;
         #[cfg(target_os = "macos")]
         use chronon_python_engine::runtime::locate_py_runtime;
-
         // Trace, not debug: callers retry from_pid() in a tight loop while
         // waiting for Python readiness; higher layers own debug-level cadence.
         #[cfg(target_os = "linux")]
-        let runtime_start_address = RemoteAddress::new(get_py_runtime_address(pid)?);
+        let (process, runtime_start_address_raw) = attach_and_locate_runtime(pid, config)?;
+        #[cfg(target_os = "linux")]
+        let runtime_start_address = RemoteAddress::new(runtime_start_address_raw);
         #[cfg(target_os = "macos")]
         let runtime_location = locate_py_runtime(pid)?;
         #[cfg(target_os = "macos")]
         let runtime_start_address = runtime_location.address();
+        #[cfg(target_os = "macos")]
+        let process = chronon_process::attach(chronon_process::Pid::from_raw(pid))?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let (process, runtime_start_address_raw) = attach_and_locate_runtime(pid, config)?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let runtime_start_address = RemoteAddress::new(runtime_start_address_raw);
         tracing::trace!(
             target: "chronon::unwinder::attach",
             pid = pid,
@@ -289,7 +326,6 @@ impl UnwinderBuilder {
             "PyRuntime address found"
         );
 
-        let process = chronon_process::attach(chronon_process::Pid::from_raw(pid))?;
         tracing::trace!(
             target: "chronon::unwinder::attach",
             pid = pid,
@@ -471,7 +507,8 @@ impl RemoteUnwinder<Process, NoNativeCapture, Uninitialized> {
         if config.native.enabled {
             return Err(Error::NativeUnwinderUnavailable);
         }
-        UnwinderBuilder::from_pid(pid)?.build(config)
+        let builder = UnwinderBuilder::from_pid_with_config(pid, &config)?;
+        builder.build(config)
     }
 
     /// Create an unwinder from a core file with Python-only configuration.
@@ -579,10 +616,19 @@ impl HybridUnwinder {
             return Err(Error::NativeCaptureDisabled);
         }
 
-        let builder = UnwinderBuilder::from_pid(pid)?;
+        let builder = UnwinderBuilder::from_pid_with_config(pid, &config)?;
 
         #[cfg(target_os = "linux")]
-        let capture = crate::native::LinuxLiveCapture::new(config.native.stack_size.get());
+        let process = match &builder.handle {
+            Process::Linux(process) => process.clone(),
+            _ => unreachable!("live Linux attach returned a non-Linux process"),
+        };
+
+        #[cfg(target_os = "linux")]
+        let capture = crate::native::LinuxLiveCapture::with_process(
+            process.clone(),
+            config.native.stack_size.get(),
+        );
 
         #[cfg(target_os = "macos")]
         let capture = crate::native::MacOSLiveCapture::new(
@@ -591,8 +637,8 @@ impl HybridUnwinder {
         );
 
         #[cfg(target_os = "linux")]
-        let mut native_unwinder = NativeUnwinder::new_for_python(
-            pid,
+        let mut native_unwinder = NativeUnwinder::with_process_for_python(
+            process,
             builder.runtime_start_address.as_usize() as u64,
             config.native.into(),
         )?;
@@ -695,11 +741,15 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    pub(super) fn init_r_debug_reader(&mut self, pid: i32) {
+    pub(super) fn init_r_debug_reader(
+        &mut self,
+        pid: i32,
+        process: Option<chronon_process::LinuxProcess>,
+    ) {
         if !self.native_enabled() || self.core.r_debug_reader.is_some() {
             return;
         }
-        let Ok(process) = chronon_process::process::linux::LinuxProcess::new(pid) else {
+        let Some(process) = process else {
             return;
         };
         self.core.r_debug_reader = match crate::native::RDebugReader::new(pid, process) {

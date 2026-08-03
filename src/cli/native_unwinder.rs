@@ -223,7 +223,7 @@ impl NativeOnlyUnwinder {
     ) -> Result<Self> {
         let config = native_config.into();
         let native_unwinder = NativeUnwinder::new(pid, config)?;
-        let capture = LinuxLiveCapture::new(native_config.stack_size.get());
+        let capture = LinuxLiveCapture::new(pid, native_config.stack_size.get());
         let controller = ProcessController::new(pid);
         let exit_watcher = process_exit_watcher(pid);
 
