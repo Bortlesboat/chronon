@@ -28,7 +28,7 @@ fn map_proc_file_error(pid: i32, e: std::io::Error) -> Error {
 pub struct LinuxProcess {
     /// Target process ID.
     pid: i32,
-    mem_file: Arc<ProcMemFile>,
+    memory: Arc<MemoryAccessState>,
     /// What the caller asked for. The reader actually used is this narrowed by
     /// kernel support, see [`LinuxProcess::effective_reader`].
     chosen_reader: LinuxMemoryReader,
@@ -38,16 +38,16 @@ pub struct LinuxProcess {
 ///
 /// `/proc/<pid>/mem` reads and writes get separate lazy handles. The live
 /// thread ID is also shared by clones for `process_vm_readv`.
-struct ProcMemFile {
+struct MemoryAccessState {
     // Memory is process-wide, but Linux memory APIs require a live thread ID.
-    // On ESRCH, this is replaced with a surviving thread ID; successful reads
-    // add no lookup syscalls.
+    // If the current target disappears, this is replaced with a surviving
+    // thread ID; successful reads add no lookup syscalls.
     memory_tid: AtomicI32,
     reader: RwLock<Option<File>>,
     writer: RwLock<Option<File>>,
 }
 
-impl ProcMemFile {
+impl MemoryAccessState {
     #[must_use]
     fn new(pid: i32) -> Self {
         Self {
@@ -313,7 +313,7 @@ impl LinuxProcess {
     pub fn without_liveness_check_with_reader(pid: i32, memory_reader: LinuxMemoryReader) -> Self {
         Self {
             pid,
-            mem_file: Arc::new(ProcMemFile::new(pid)),
+            memory: Arc::new(MemoryAccessState::new(pid)),
             chosen_reader: memory_reader,
         }
     }
@@ -331,20 +331,22 @@ impl LinuxProcess {
         resolve_reader(self.chosen_reader)
     }
 
-    /// Drop cached proc-mem descriptors so the next access reopens the current process image.
+    /// Drop cached proc-mem descriptors and reset process-memory access to the
+    /// process leader.
     pub fn invalidate_memory_handles(&self) {
-        self.mem_file.memory_tid.store(self.pid, Ordering::Relaxed);
-        self.mem_file.invalidate();
+        self.memory.memory_tid.store(self.pid, Ordering::Relaxed);
+        self.memory.invalidate();
     }
 
     fn memory_tid(&self) -> i32 {
-        self.mem_file.memory_tid.load(Ordering::Relaxed)
+        self.memory.memory_tid.load(Ordering::Relaxed)
     }
 
     fn with_read_retry<T>(&self, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
         match operation() {
             Err(error) if error.is_process_gone() => {
-                // Stay off this path during normal reads: scan procfs only after ESRCH.
+                // Stay off this path during normal reads: scan procfs only if
+                // the current target disappears.
                 let stale = self.memory_tid();
                 let replacement = std::fs::read_dir(format!("/proc/{}/task", self.pid))
                     .map_err(|source| map_proc_file_error(self.pid, source))?
@@ -352,9 +354,7 @@ impl LinuxProcess {
                     .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
                     .find(|tid| *tid != stale && *tid != self.pid)
                     .ok_or(Error::ProcessNotFound { pid: self.pid })?;
-                self.mem_file
-                    .memory_tid
-                    .store(replacement, Ordering::Relaxed);
+                self.memory.memory_tid.store(replacement, Ordering::Relaxed);
                 operation()
             }
             result => result,
@@ -457,15 +457,15 @@ impl LinuxProcess {
 
     /// Read using `/proc/<pid>/mem` (fallback method).
     fn read_via_proc_mem(&self, addr: usize, buf: &mut [u8]) -> Result<()> {
-        self.mem_file.read_exact_at(addr, buf)
+        self.memory.read_exact_at(addr, buf)
     }
 
     fn read_vectored_via_proc_mem(&self, reads: &mut [RemoteRead<'_>]) -> Result<()> {
-        self.mem_file.read_each(reads)
+        self.memory.read_each(reads)
     }
 
     fn read_partial_via_proc_mem(&self, addr: usize, buf: &mut [u8]) -> Result<usize> {
-        let bytes = self.mem_file.read_at(addr, buf)?;
+        let bytes = self.memory.read_at(addr, buf)?;
         if bytes == 0 && !buf.is_empty() {
             return Err(Error::memory_unmapped(
                 MemoryOperation::Read,
@@ -565,7 +565,7 @@ impl LinuxProcess {
 
     /// Write using `/proc/<pid>/mem` (fallback method).
     fn write_via_proc_mem(&self, addr: usize, data: &[u8]) -> Result<()> {
-        self.mem_file.write_all_at(addr, data)
+        self.memory.write_all_at(addr, data)
     }
 
     fn read_partial_once(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<usize> {
@@ -602,7 +602,7 @@ impl LinuxProcess {
         let current = self.memory_tid();
         match self.read_partial_once(addr, buf) {
             Err(error) if current != live_tid && error.is_process_gone() => {
-                self.mem_file.memory_tid.store(live_tid, Ordering::Relaxed);
+                self.memory.memory_tid.store(live_tid, Ordering::Relaxed);
                 self.read_partial_once(addr, buf)
             }
             result => result,
@@ -920,17 +920,17 @@ mod tests {
         let clone = process.clone();
         let value = 42_u64;
 
-        assert!(Arc::ptr_eq(&process.mem_file, &clone.mem_file));
+        assert!(Arc::ptr_eq(&process.memory, &clone.memory));
         assert_eq!(
             process
                 .read_u64(RemoteAddress::new((&raw const value) as usize))
                 .unwrap(),
             value
         );
-        assert!(process.mem_file.reader.read().unwrap().is_some());
+        assert!(process.memory.reader.read().unwrap().is_some());
 
         clone.invalidate_memory_handles();
-        assert!(process.mem_file.reader.read().unwrap().is_none());
+        assert!(process.memory.reader.read().unwrap().is_none());
     }
 
     #[test]
