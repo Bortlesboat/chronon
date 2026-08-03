@@ -56,6 +56,7 @@ assert_surface dump "
 --show-python-runtime
 --source-context
 --subprocesses
+--syscalls
 --version"
 
 assert_surface run "
@@ -102,6 +103,7 @@ assert_surface run "
 --startup-timeout
 --stats-format
 --subprocesses
+--syscalls
 --version"
 
 assert_surface replay "

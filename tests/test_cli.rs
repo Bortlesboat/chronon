@@ -23,6 +23,8 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -62,6 +64,124 @@ fn run_chronon(args: &[&str]) -> Output {
         .stderr(Stdio::piped())
         .output()
         .expect("Failed to execute chronon")
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_linux_syscall(pid: i32, expected: &str) {
+    wait_for_linux_syscalls(pid, &[expected]);
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_linux_syscalls(pid: i32, expected: &[&str]) {
+    use std::num::NonZeroU64;
+
+    let inspector = chronon_process::syscall::Inspector::new(pid)
+        .expect("open test process for syscall inspection");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut consecutive_matches = 0;
+    let mut last_observed = Vec::new();
+
+    while std::time::Instant::now() < deadline {
+        last_observed = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .expect("list test process threads")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u64>().ok())
+            .filter_map(NonZeroU64::new)
+            .map(chronon_process::NativeThreadId::new)
+            .filter_map(|thread_id| inspector.inspect(thread_id).ok())
+            .filter_map(|inspection| inspection.description)
+            .collect();
+        if expected.iter().all(|name| {
+            last_observed
+                .iter()
+                .any(|observed| observed == name || observed.starts_with(&format!("{name}(")))
+        }) {
+            consecutive_matches += 1;
+            if consecutive_matches == 2 {
+                return;
+            }
+        } else {
+            consecutive_matches = 0;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    panic!(
+        "PID {pid} did not keep syscalls {expected:?} blocked together; last observed: {last_observed:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_blocked_fifo_reader() -> (TempDir, PythonFixture, String) {
+    let temp_dir = TempDir::new().expect("create syscall test directory");
+    let fifo = temp_dir.path().join("blocked.fifo");
+    nix::unistd::mkfifo(
+        &fifo,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .expect("create syscall test FIFO");
+    let fifo_display = fifo.to_string_lossy().into_owned();
+    let script = format!(
+        r#"
+import os
+
+fd = os.open({fifo:?}, os.O_RDWR)
+os.read(fd, 1)
+"#,
+        fifo = fifo_display,
+    );
+    let fixture = PythonFixture::spawn_script(&script);
+    wait_for_linux_syscall(fixture.pid(), "read");
+    (temp_dir, fixture, fifo_display)
+}
+
+#[cfg(target_os = "linux")]
+fn gecko_leaf_frames(profile: &serde_json::Value) -> Vec<(&str, Option<&str>)> {
+    let strings = profile["shared"]["stringArray"]
+        .as_array()
+        .expect("Gecko shared string array");
+    let mut names = Vec::new();
+
+    for thread in profile["threads"].as_array().expect("Gecko threads array") {
+        let stacks = &thread["stackTable"];
+        let frames = stacks["frame"].as_array().expect("stack frame indices");
+        let prefixes = stacks["prefix"].as_array().expect("stack prefix indices");
+        let frame_funcs = thread["frameTable"]["func"]
+            .as_array()
+            .expect("frame function indices");
+        let func_names = thread["funcTable"]["name"]
+            .as_array()
+            .expect("function name indices");
+
+        for sample in thread["samples"]["stack"]
+            .as_array()
+            .expect("sample stack indices")
+        {
+            let Some(stack_index) = sample.as_u64().map(|value| value as usize) else {
+                continue;
+            };
+            let frame_index = frames[stack_index].as_u64().expect("frame index") as usize;
+            let func_index = frame_funcs[frame_index].as_u64().expect("function index") as usize;
+            let name_index = func_names[func_index].as_u64().expect("name index") as usize;
+            let name = strings[name_index].as_str().expect("function name");
+            let parent = prefixes[stack_index].as_u64().map(|parent_index| {
+                let parent_frame = frames[parent_index as usize]
+                    .as_u64()
+                    .expect("parent frame index") as usize;
+                let parent_func = frame_funcs[parent_frame]
+                    .as_u64()
+                    .expect("parent function index") as usize;
+                let parent_name = func_names[parent_func]
+                    .as_u64()
+                    .expect("parent function name index")
+                    as usize;
+                strings[parent_name].as_str().expect("parent function name")
+            });
+            names.push((name, parent));
+        }
+    }
+
+    names
 }
 
 /// Run chronon profiling on a PID with the specified format and duration.
@@ -1061,6 +1181,24 @@ mod run_error_cases {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_syscalls_and_cpu_mode_incompatible() {
+        // GIVEN
+        let args = ["run", "--pid", "1", "--syscalls", "--mode", "cpu"];
+
+        // WHEN
+        let output = run_chronon(&args);
+
+        // THEN
+        assert!(!output.status.success());
+        assert_output_contains_any(
+            &output,
+            &["--syscalls", "--mode cpu", "incompatible"],
+            "Syscall CPU mode incompatibility error",
+        );
+    }
+
     #[test]
     fn test_run_spawn_propagates_child_exit_code() {
         let python = common::python_path();
@@ -1238,6 +1376,297 @@ outer_function()
 
         assert_chronon_success(&output, "Dump command");
         assert_dump_header_reports_test_script_cmdline(&output, "Dump header");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_dump_syscalls_resolves_blocked_fifo() {
+        // GIVEN
+        let (_temp_dir, fixture, fifo_display) = spawn_blocked_fifo_reader();
+
+        // WHEN
+        let output = run_chronon(&[
+            "dump",
+            "--pid",
+            &fixture.pid().to_string(),
+            "--syscalls",
+            "--no-source",
+        ]);
+
+        // THEN
+        assert_chronon_success(&output, "Dump with --syscalls");
+        let combined = combined_output(&output);
+        let syscall_line = combined
+            .lines()
+            .find(|line| line.contains("Syscall:"))
+            .unwrap_or_else(|| panic!("Dump should include a syscall line.\nGot: {combined}"));
+        assert!(
+            syscall_line.contains("Syscall: read("),
+            "Dump should decode the blocked read.\nGot: {syscall_line}"
+        );
+        assert!(
+            syscall_line.ends_with(&format!("{fifo_display})")),
+            "Dump should show the resolved FIFO path without descriptor noise.\nGot: {syscall_line}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_dump_syscalls_preserves_non_utf8_fd_target() {
+        // GIVEN
+        let temp_dir = TempDir::new().expect("create syscall test directory");
+        let mut fifo_bytes = temp_dir.path().as_os_str().as_bytes().to_vec();
+        fifo_bytes.extend_from_slice(b"/bad-\xff\n-fifo");
+        let fifo = PathBuf::from(std::ffi::OsString::from_vec(fifo_bytes));
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("create non-UTF-8 FIFO");
+        let python_path =
+            fifo.as_os_str()
+                .as_bytes()
+                .iter()
+                .fold(String::new(), |mut path, byte| {
+                    write!(path, "\\x{byte:02x}").expect("write byte literal");
+                    path
+                });
+        let fixture = PythonFixture::spawn_script(&format!(
+            "import os\nfd = os.open(b\"{python_path}\", os.O_RDWR)\nos.read(fd, 1)\n"
+        ));
+        wait_for_linux_syscall(fixture.pid(), "read");
+
+        // WHEN
+        let output = run_chronon(&[
+            "dump",
+            "--pid",
+            &fixture.pid().to_string(),
+            "--syscalls",
+            "--no-source",
+        ]);
+
+        // THEN
+        assert_chronon_success(&output, "Dump with non-UTF-8 syscall fd target");
+        let combined = combined_output(&output);
+        let expected = format!("{}/bad-\\xff\\n-fifo)", temp_dir.path().to_string_lossy());
+        assert!(
+            combined.contains(&expected),
+            "Dump should preserve and escape the raw fd target bytes.\nExpected: {expected}\nGot: {combined}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_dump_syscalls_uses_thread_private_fd_table_and_cwd() {
+        // GIVEN
+        let temp_dir = TempDir::new().expect("create task-scoped syscall test directory");
+        let private_cwd = temp_dir.path().join("worker-cwd");
+        std::fs::create_dir(&private_cwd).expect("create worker cwd");
+        let fd_fifo = temp_dir.path().join("worker-fd.fifo");
+        let cwd_fifo = private_cwd.join("blocked");
+        let fifo_mode = nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR;
+        nix::unistd::mkfifo(&fd_fifo, fifo_mode).expect("create fd-table FIFO");
+        nix::unistd::mkfifo(&cwd_fifo, fifo_mode).expect("create cwd FIFO");
+        let script = format!(
+            r#"
+import ctypes
+import os
+import threading
+import time
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+def unshare(flag):
+    if libc.unshare(flag) != 0:
+        raise OSError(ctypes.get_errno(), "unshare")
+
+def private_files():
+    unshare({clone_files})
+    fd = os.open({fd_fifo:?}, os.O_RDWR)
+    os.read(fd, 1)
+
+def private_cwd():
+    unshare({clone_fs})
+    os.chdir({private_cwd:?})
+    os.open("blocked", os.O_RDONLY)
+
+threading.Thread(target=private_files).start()
+threading.Thread(target=private_cwd).start()
+while True:
+    time.sleep(1)
+"#,
+            fd_fifo = fd_fifo.to_string_lossy(),
+            private_cwd = private_cwd.to_string_lossy(),
+            clone_files = nix::libc::CLONE_FILES,
+            clone_fs = nix::libc::CLONE_FS,
+        );
+        let fixture = PythonFixture::spawn_script(&script);
+        wait_for_linux_syscalls(fixture.pid(), &["read", "openat"]);
+
+        // WHEN
+        let output = run_chronon(&[
+            "dump",
+            "--pid",
+            &fixture.pid().to_string(),
+            "--syscalls",
+            "--no-source",
+        ]);
+
+        // THEN
+        assert_chronon_success(&output, "Dump with task-private fd table and cwd");
+        let combined = combined_output(&output);
+        assert!(
+            combined.contains(&format!("read({})", fd_fifo.to_string_lossy())),
+            "Dump should resolve the worker's private fd table.\nGot: {combined}"
+        );
+        assert!(
+            combined.contains(&format!(
+                "openat(cwd={}, path=\"blocked\")",
+                private_cwd.to_string_lossy()
+            )),
+            "Dump should resolve the worker's private cwd.\nGot: {combined}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_run_syscalls_adds_gecko_leaf_frame_for_blocked_fifo() {
+        // GIVEN
+        let (_temp_dir, fixture, fifo_display) = spawn_blocked_fifo_reader();
+        let output = NamedTempFile::new().expect("create Gecko profile output");
+        let output_path = output.path().to_string_lossy().into_owned();
+
+        // WHEN
+        let result = run_chronon(&[
+            "run",
+            "--pid",
+            &fixture.pid().to_string(),
+            "--syscalls",
+            "--format",
+            "gecko",
+            "--output",
+            &output_path,
+            "--duration",
+            "500ms",
+            "--rate",
+            "50",
+        ]);
+
+        // THEN
+        assert_chronon_success(&result, "Gecko profiling with --syscalls");
+        let profile = read_json_file(&output_path);
+        let leaves = gecko_leaf_frames(&profile);
+        assert!(
+            leaves.iter().any(|(leaf, parent)| {
+                leaf.starts_with("syscall: read(")
+                    && leaf.ends_with(&format!("{fifo_display})"))
+                    && parent.is_some_and(|parent| !parent.starts_with("syscall: "))
+            }),
+            "expected the blocked FIFO read as the last Gecko call-tree frame; leaves={leaves:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_run_syscalls_ignores_threads_that_exit_during_snapshot_open() {
+        // GIVEN
+        let python = common::python_path();
+        let output = NamedTempFile::new().expect("create thread-churn profile output");
+        let output_path = output.path().to_string_lossy().into_owned();
+        let script = r#"
+import threading
+import time
+
+end = time.monotonic() + 0.8
+while time.monotonic() < end:
+    thread = threading.Thread(target=time.sleep, args=(0.0003,))
+    thread.start()
+    thread.join()
+"#;
+
+        // WHEN
+        let result = run_chronon(&[
+            "run",
+            "--syscalls",
+            "--native-only",
+            "--format",
+            "stackcollapse",
+            "--output",
+            &output_path,
+            "--duration",
+            "500ms",
+            "--",
+            &python,
+            "-c",
+            script,
+        ]);
+
+        // THEN
+        assert_chronon_success(&result, "Syscall profiling during thread churn");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        for warning in [
+            "Syscall details are unavailable",
+            "could not inspect blocked syscalls",
+            "could not read syscall state",
+            "could not decode the syscall snapshot",
+            "internal procfs error while reading syscall state",
+        ] {
+            assert!(
+                !stderr.contains(warning),
+                "A disappearing thread should not produce `{warning}`.\nGot: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_syscall_leaf_frame_survives_binary_replay() {
+        // GIVEN
+        let (_temp_dir, fixture, fifo_display) = spawn_blocked_fifo_reader();
+        let outputs = TempDir::new().expect("create binary replay outputs");
+        let binary = outputs.path().join("syscalls.bin");
+        let collapsed = outputs.path().join("syscalls.folded");
+
+        // WHEN
+        let profile = run_chronon(&[
+            "run",
+            "--pid",
+            &fixture.pid().to_string(),
+            "--syscalls",
+            "--format",
+            "binary",
+            "--output",
+            binary.to_str().expect("UTF-8 binary path"),
+            "--duration",
+            "500ms",
+            "--rate",
+            "50",
+        ]);
+
+        // THEN
+        assert_chronon_success(&profile, "binary profiling with --syscalls");
+
+        // WHEN
+        let replay = run_chronon(&[
+            "replay",
+            binary.to_str().expect("UTF-8 binary path"),
+            "--format",
+            "stackcollapse",
+            "--output",
+            collapsed.to_str().expect("UTF-8 collapsed path"),
+        ]);
+
+        // THEN
+        assert_chronon_success(&replay, "replay of syscall-extended binary profile");
+
+        let content = std::fs::read_to_string(collapsed).expect("read replayed stacks");
+        assert!(
+            content.lines().any(|line| {
+                let stack = line.rsplit_once(' ').map_or(line, |(stack, _)| stack);
+                stack.contains(";syscall: read(") && stack.ends_with(&format!("{fifo_display})"))
+            }),
+            "expected replayed stacks to end at the syscall leaf; output={content}"
+        );
     }
 
     #[test]
