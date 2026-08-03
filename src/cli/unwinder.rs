@@ -7,10 +7,12 @@ use chronon::{
 };
 use chronon_process::{Process, ThreadCapture};
 use chronon_unwind::{Initialized, RemoteUnwinder};
+use colored::Colorize;
 
 #[cfg(target_os = "linux")]
 use super::native_unwinder::CoreNativeOnlyUnwinder;
 use super::native_unwinder::NativeOnlyUnwinder;
+use super::output::{internal_subprocess_profiler_active, symbols, write_status_line};
 
 /// Trait for initialized unwinders that can perform stack trace collection.
 pub(super) trait InitUnwinder {
@@ -130,6 +132,13 @@ impl AnyUnwinder {
     }
 
     pub(super) fn init(self, selection: ThreadSelection) -> Result<InitializedAnyUnwinder> {
+        let has_native = matches!(&self, AnyUnwinder::Hybrid(_) | AnyUnwinder::NativeOnly(_));
+        if has_native && !internal_subprocess_profiler_active() {
+            write_status_line(format_args!(
+                "{} Initializing native profiling and warming metadata...",
+                symbols::BULLET.cyan()
+            ));
+        }
         match self {
             AnyUnwinder::Python(u) => {
                 Ok(InitializedAnyUnwinder::Python(Box::new(u.init(selection)?)))
