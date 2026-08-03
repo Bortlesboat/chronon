@@ -52,11 +52,25 @@ For practical guidance on choosing `wall`, `cpu`, `gil`, `all`, and
 | `--duration <DURATION>`, `-d <DURATION>` | `0` | Profiling duration. Accepts unit suffixes: `30`, `30s`, `1.5m`, `250ms`, `2h`. Bare numbers are seconds. `0` means until exit or Ctrl+C |
 | `--mode <MODE>` | `wall` | Sampling mode: `wall`, `cpu`, `gil`, `all`, `exception` |
 | `--blocking` | off | Suspend threads during each sample for consistent snapshots |
+| `--syscalls` | off | On Linux, add the current blocked syscall as a synthetic leaf frame, resolving resources and paths when possible |
 
 !!! warning "High rate with `--blocking` can slow the target"
 
     Blocking mode pauses threads each sample. At very high rates, pause time
     can dominate runtime. Start with `--rate 1k` and adjust upward only if needed.
+
+`--syscalls` takes a best-effort snapshot from `/proc/<pid>/task/<tid>/syscall`
+immediately after each stack capture. File descriptors are resolved through
+the sampled task's `/proc/<tid>/fd`, and pathname pointers are read from
+`/proc/<pid>/mem` when permitted. These lookups are not atomic with the syscall
+snapshot, so a target that concurrently replaces a descriptor or pathname may
+race the displayed resource.
+If arguments cannot be decoded, the syscall name still becomes the deepest leaf
+beneath the captured stack. It appears there in Firefox Profiler and as the top
+band in a conventional root-at-bottom flamegraph.
+This assumes the target and Chronon use the same Linux syscall ABI. The flag
+conflicts with `--gecko-skip-idle`, which would discard the blocked samples the
+feature is intended to expose.
 
 
 ### Stack options
@@ -182,6 +196,12 @@ errors. Pass `-o` so you already know the output path.
     chronon run --pid 12345 --mode wall --duration 60 --format gecko -o latency.gecko.json
     ```
 
+=== "Blocked syscall investigation"
+
+    ```bash
+    chronon run --pid 12345 --syscalls --duration 30 --format gecko -o blocked.gecko.json
+    ```
+
 === "CPU hotspot investigation"
 
     ```bash
@@ -272,8 +292,18 @@ One of these is required:
 | `--no-source` | off | Don't display source code context alongside frames |
 | `--source-context <LINES>` | `0` | Source lines to show before and after the active line (`0` = active line only) |
 | `--opcodes` | off | Show bytecode opcodes for Python frames |
+| `--syscalls` | off | Show the Linux syscall each thread is blocked in, resolving resources and paths when possible. Live processes only. |
 | `--show-importlib` | off | Show the raw `_find_and_load_unlocked` bootstrap tower instead of the default `<import foo.bar>` synthetic frames. |
 | `--blocking` | off | Suspend threads during the dump for consistent snapshots |
+
+`--syscalls` reads the live thread snapshots under `/proc`. Descriptor targets
+come from `/proc/<tid>/fd`, while pathname arguments require access to
+`/proc/<pid>/mem`. Decoding is best-effort: if an argument cannot be read,
+Chronon still prints the syscall name and any arguments it could resolve. These
+lookups are not atomic with the syscall snapshot, so a target that concurrently
+replaces a descriptor or pathname may race the displayed resource. The
+syscall snapshot is taken immediately after stack collection and assumes the
+target uses the same Linux syscall ABI as the Chronon binary.
 
 
 ### Subprocess options
@@ -315,6 +345,7 @@ The dump command prints to stdout. For each thread, it shows:
 - Blank-line separation between frame blocks
 - Function locals/arguments and top-level module globals (with `--locals`)
 - Bytecode opcodes for Python frames (with `--opcodes`)
+- Blocking syscalls and resolved resources (with `--syscalls`, Linux only)
 
 
 ### Examples
@@ -343,6 +374,9 @@ chronon dump --pid 12345 --source-context 4
 
 # Show bytecode opcodes in frame headers
 chronon dump --pid 12345 --opcodes
+
+# Show where threads are blocked in the kernel
+chronon dump --pid 12345 --syscalls
 
 # Dump the process and all its descendants (Python children only)
 chronon dump --pid 12345 --subprocesses

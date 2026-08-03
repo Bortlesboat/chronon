@@ -8,6 +8,13 @@ This file records the changes in each release.
 
 ## [Unreleased]
 
+### Added
+
+- Linux `--syscalls` support for `run` and `dump`. Profiles receive a synthetic
+  syscall leaf frame for blocked threads, while dumps show a separate syscall
+  annotation. Descriptor arguments show the file or kernel resource they
+  reference, and pathname arguments are decoded when target memory is readable.
+
 ## [0.9.1] - 2026-07-24
 
 ### Fixed

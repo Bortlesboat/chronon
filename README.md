@@ -172,6 +172,7 @@ Options:
       --native-max-frames <FRAMES>    Maximum native frames to unwind before truncating
       --show-python-runtime   Show Python runtime frames (libpython internals) in native mode
       --opcodes               Insert synthetic per-frame opcode frames into the captured stacks
+      --syscalls              Add blocked Linux syscalls as synthetic leaf frames
       --no-gc                 Exclude garbage collection frames
       --blocking              Suspend threads during sampling
       --full-filenames        Show full file paths instead of basenames in output
@@ -197,6 +198,7 @@ chronon run -- python3 -m mymodule arg1 arg2          # Run a Python module
 chronon run --native -- python3 script.py --arg       # Hybrid Python + native traces
 chronon run --native-only -- /usr/bin/myapp            # Profile a native binary
 chronon run --pid 1234 -f gecko -o out.gecko.json     # Firefox Profiler format
+chronon run --pid 1234 --syscalls -f gecko -o blocked.gecko.json
 ```
 
 Runtime control examples:
@@ -233,6 +235,7 @@ Options:
       --native-stack-size <BYTES>     Maximum native stack capture size in bytes
       --native-max-frames <FRAMES>    Maximum native frames to unwind before truncating
       --locals                Show local variables and arguments for each frame
+      --syscalls              Show blocking Linux syscalls and resolved resources
       --show-python-runtime   Show Python runtime frames in native mode
       --no-gc                 Exclude garbage collection frames
       --no-source             Don't display source code context
