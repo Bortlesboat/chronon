@@ -136,6 +136,8 @@ pub mod proc_maps;
 pub mod process;
 pub mod startup;
 pub mod state;
+#[cfg(target_os = "linux")]
+pub mod syscall;
 pub mod types;
 
 pub use capture::{CapturedState, StackAccess, ThreadCapture};

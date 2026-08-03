@@ -16,6 +16,8 @@ mod opcode_names;
 pub mod output;
 pub mod source;
 pub(crate) mod stats_output;
+#[cfg(target_os = "linux")]
+mod syscall;
 pub mod unwinder;
 
 pub(crate) use args::{DumpArgs, ReplayArgs, RunArgs};
