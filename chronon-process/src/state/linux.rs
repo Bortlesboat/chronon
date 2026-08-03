@@ -179,7 +179,10 @@ pub(super) fn process_liveness(pid: i32) -> crate::Result<ProcessLiveness> {
 /// <https://man7.org/linux/man-pages/man5/proc_pid_auxv.5.html>
 /// <https://man7.org/linux/man-pages/man3/getauxval.3.html>
 /// <https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html>
-pub(super) fn process_image_identity(pid: i32) -> crate::Result<Option<ProcessImageIdentity>> {
+pub(super) fn process_image_identity(
+    pid: i32,
+    options: crate::ProcessAttachOptions,
+) -> crate::Result<Option<ProcessImageIdentity>> {
     let Some(executable) = crate::process::linux::executable_path(pid)? else {
         return Ok(None);
     };
@@ -189,7 +192,7 @@ pub(super) fn process_image_identity(pid: i32) -> crate::Result<Option<ProcessIm
     if let Some(stripped) = executable_path.strip_suffix(" (deleted)") {
         executable_path = stripped.to_owned();
     }
-    let marker = process_image_marker(pid, &executable_path);
+    let marker = process_image_marker(pid, &executable_path, options);
     Ok(Some(ProcessImageIdentity::new(executable_path, marker)))
 }
 
@@ -251,11 +254,15 @@ fn parse_thread_cpu_state(bytes: &[u8]) -> CpuState {
     }
 }
 
-fn process_image_marker(pid: i32, executable_path: &str) -> Option<u64> {
+fn process_image_marker(
+    pid: i32,
+    executable_path: &str,
+    options: crate::ProcessAttachOptions,
+) -> Option<u64> {
     // Prefer the `AT_RANDOM` cookie because it changes across `exec` without
     // depending on ASLR-stable mapping addresses; see `proc_pid_auxv(5)`.
     let random_cookie = current_process_auxv_entry(pid, libc::AT_RANDOM).and_then(|random_addr| {
-        let process = LinuxProcess::new(pid).ok()?;
+        let process = LinuxProcess::without_liveness_check_with_options(pid, options);
         ProcessMemory::read_u64(&process, RemoteAddress::new(random_addr as usize)).ok()
     });
     random_cookie.or_else(|| current_process_executable_base(pid, executable_path))

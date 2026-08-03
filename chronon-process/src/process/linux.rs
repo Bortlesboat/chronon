@@ -2,12 +2,14 @@
 
 use crate::process::{read_each, ProcessMemory, RemoteRead};
 use crate::types::address::RemoteAddress;
-use crate::types::error::{Error, Result};
+use crate::types::error::{Error, MemoryOperation, Result};
 use nix::sys::uio::{process_vm_readv, process_vm_writev, RemoteIoVec};
 use smallvec::SmallVec;
-use std::cell::{RefCell, RefMut};
 use std::fs::{File, OpenOptions};
-use std::io::{IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
+use std::io::{IoSlice, IoSliceMut};
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// Map I/O errors from /proc file operations to appropriate Error types.
 #[inline]
@@ -22,23 +24,229 @@ fn map_proc_file_error(pid: i32, e: std::io::Error) -> Error {
 }
 
 /// A handle to a Linux process for memory reading.
+#[derive(Clone)]
 pub struct LinuxProcess {
     /// Target process ID.
     pid: i32,
-    /// File handle for `/proc/<pid>/mem` (fallback method).
-    mem_file: RefCell<Option<(File, bool)>>,
-    /// Whether to use the fallback method.
-    use_fallback: RefCell<bool>,
+    mem_file: Arc<ProcMemFile>,
+    /// What the caller asked for. The reader actually used is this narrowed by
+    /// kernel support, see [`LinuxProcess::effective_reader`].
+    chosen_reader: LinuxMemoryReader,
 }
 
-impl Clone for LinuxProcess {
-    fn clone(&self) -> Self {
+/// Lazily opened `/proc/<pid>/mem` handle using positional I/O.
+///
+/// Reads and writes get their own handle so the read path never has to care
+/// that the write path exists. Each is opened at most once.
+struct ProcMemFile {
+    pid: i32,
+    reader: RwLock<Option<File>>,
+    writer: RwLock<Option<File>>,
+}
+
+impl ProcMemFile {
+    #[must_use]
+    fn new(pid: i32) -> Self {
         Self {
-            pid: self.pid,
-            // Reset file handles on clone - they will be lazily re-opened if needed
-            mem_file: RefCell::new(None),
-            use_fallback: RefCell::new(*self.use_fallback.borrow()),
+            pid,
+            reader: RwLock::new(None),
+            writer: RwLock::new(None),
         }
+    }
+
+    fn with_file<T>(
+        &self,
+        cell: &RwLock<Option<File>>,
+        write: bool,
+        operation: impl FnOnce(&File) -> Result<T>,
+    ) -> Result<T> {
+        let cached = cell
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(file) = cached.as_ref() {
+            return operation(file);
+        }
+        drop(cached);
+
+        let mut slot = cell
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(write)
+                .open(format!("/proc/{}/mem", self.pid))
+                .map_err(|error| map_proc_file_error(self.pid, error))?;
+            *slot = Some(file);
+        }
+        operation(slot.as_ref().expect("proc-mem file was initialized"))
+    }
+
+    fn invalidate(&self) {
+        *self
+            .reader
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .writer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Read at `address`, returning how many bytes were read.
+    ///
+    /// A short read is reported as-is; use [`Self::read_exact_at`] when the
+    /// whole buffer must be filled.
+    ///
+    /// # Errors
+    /// Returns an error if the procfs memory file cannot be opened or read.
+    fn read_at(&self, address: usize, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.with_file(&self.reader, false, |file| read_at(file, address, buf))
+    }
+
+    fn read_exact_at(&self, address: usize, buf: &mut [u8]) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        self.with_file(&self.reader, false, |file| {
+            read_exact_at(file, address, buf)
+        })
+    }
+
+    /// Fill each read in turn, reusing one open handle.
+    fn read_each(&self, reads: &mut [RemoteRead<'_>]) -> Result<()> {
+        if reads.iter().all(|read| read.buf.is_empty()) {
+            return Ok(());
+        }
+        self.with_file(&self.reader, false, |file| {
+            for read in reads.iter_mut().filter(|read| !read.buf.is_empty()) {
+                read_exact_at(file, read.addr.as_usize(), read.buf)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write_all_at(&self, address: usize, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.with_file(&self.writer, true, |file| {
+            file.write_all_at(data, address as u64)
+                .map_err(|source| Error::memory_write(address, data.len(), source))
+        })
+    }
+}
+
+fn read_at(file: &File, address: usize, buf: &mut [u8]) -> Result<usize> {
+    file.read_at(buf, address as u64)
+        .map_err(|source| Error::memory_read(address, buf.len(), source))
+}
+
+fn read_exact_at(file: &File, address: usize, buf: &mut [u8]) -> Result<()> {
+    file.read_exact_at(buf, address as u64)
+        .map_err(|source| Error::memory_read(address, buf.len(), source))
+}
+
+/// Linux remote-process memory access method.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinuxMemoryReader {
+    /// Use `process_vm_readv`, falling back to `/proc/<pid>/mem` on `ENOSYS`.
+    #[default]
+    ProcessVmReadv,
+    /// Read through `/proc/<pid>/mem`.
+    ProcMem,
+}
+
+/// Whether this kernel lacks `process_vm_readv`.
+///
+/// Global because `ENOSYS` describes the kernel, not the target: a process we
+/// cannot read fails with `EPERM`/`EFAULT` instead. Only ever set.
+static VM_READV_MISSING: AtomicBool = AtomicBool::new(false);
+
+/// Resolve the reader to use. Call once when building a reader, not per read.
+#[must_use]
+pub fn resolve_reader(chosen: LinuxMemoryReader) -> LinuxMemoryReader {
+    match chosen {
+        LinuxMemoryReader::ProcMem => LinuxMemoryReader::ProcMem,
+        LinuxMemoryReader::ProcessVmReadv => {
+            chosen.on_kernel(!VM_READV_MISSING.load(Ordering::Relaxed))
+        }
+    }
+}
+
+/// Record that `process_vm_readv` is unavailable, so later readers skip it.
+fn note_vm_readv_missing() {
+    VM_READV_MISSING.store(true, Ordering::Relaxed);
+}
+
+/// Whether this error means the kernel has no `process_vm_readv`.
+fn is_vm_readv_missing(error: &Error) -> bool {
+    match error {
+        Error::MemoryRead { source, .. } | Error::MemoryWrite { source, .. } => {
+            source.raw_os_error() == Some(libc::ENOSYS)
+        }
+        _ => false,
+    }
+}
+
+impl LinuxMemoryReader {
+    /// Every reader, in the order they should be offered to users.
+    pub const ALL: [Self; 2] = [Self::ProcessVmReadv, Self::ProcMem];
+
+    /// The name this reader is selected by.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ProcessVmReadv => "process-vm-readv",
+            Self::ProcMem => "proc-mem",
+        }
+    }
+
+    /// The syscall or file this reader goes through, for display.
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ProcessVmReadv => "process_vm_readv",
+            Self::ProcMem => "/proc/<pid>/mem",
+        }
+    }
+
+    /// This reader as usable on a kernel that may lack `process_vm_readv`.
+    #[must_use]
+    pub fn on_kernel(self, has_vm_readv: bool) -> Self {
+        match self {
+            Self::ProcessVmReadv if !has_vm_readv => Self::ProcMem,
+            reader => reader,
+        }
+    }
+}
+
+/// No memory reader goes by the given name.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown memory reader `{value}`, expected one of: {}", accepted())]
+pub struct UnknownMemoryReader {
+    pub value: String,
+}
+
+fn accepted() -> String {
+    LinuxMemoryReader::ALL
+        .map(LinuxMemoryReader::name)
+        .join(", ")
+}
+
+impl std::str::FromStr for LinuxMemoryReader {
+    type Err = UnknownMemoryReader;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|reader| reader.name() == value)
+            .ok_or_else(|| UnknownMemoryReader {
+                value: value.to_owned(),
+            })
     }
 }
 
@@ -52,35 +260,80 @@ impl LinuxProcess {
     /// # Errors
     /// Returns an error if the process does not exist.
     pub fn new(pid: i32) -> Result<Self> {
+        Self::with_memory_reader(pid, LinuxMemoryReader::default())
+    }
+
+    /// Attach to a process by PID using the selected memory reader.
+    ///
+    /// # Errors
+    /// Returns an error if the process does not exist.
+    pub fn with_memory_reader(pid: i32, memory_reader: LinuxMemoryReader) -> Result<Self> {
         let proc_path = format!("/proc/{pid}");
         if !std::path::Path::new(&proc_path).exists() {
             return Err(Error::ProcessNotFound { pid });
         }
 
-        Ok(Self {
-            pid,
-            mem_file: RefCell::new(None),
-            use_fallback: RefCell::new(false),
-        })
+        Ok(Self::without_liveness_check_with_reader(pid, memory_reader))
     }
 
-    fn mem_file(&self, need_write: bool) -> Result<RefMut<'_, (File, bool)>> {
-        let mut mem_file = self.mem_file.borrow_mut();
-        let should_open = match mem_file.as_ref() {
-            Some((_, writable)) => need_write && !writable,
-            None => true,
-        };
-        if should_open {
-            let path = format!("/proc/{}/mem", self.pid);
-            let file = OpenOptions::new()
-                .read(true)
-                .write(need_write)
-                .open(&path)
-                .map_err(|e| map_proc_file_error(self.pid, e))?;
-            *mem_file = Some((file, need_write));
+    /// Attach to a process by PID with the given options.
+    ///
+    /// # Errors
+    /// Returns an error if the process does not exist.
+    pub fn with_options(pid: i32, options: crate::process::ProcessAttachOptions) -> Result<Self> {
+        Self::with_memory_reader(pid, options.memory_reader())
+    }
+
+    /// Build a handle with the selected attach options and no liveness precheck.
+    #[must_use]
+    pub fn without_liveness_check_with_options(
+        pid: i32,
+        options: crate::process::ProcessAttachOptions,
+    ) -> Self {
+        Self::without_liveness_check_with_reader(pid, options.memory_reader())
+    }
+
+    /// Build a handle without the `/proc/<pid>` liveness precheck.
+    ///
+    /// The precheck only converts a later read failure into an earlier
+    /// [`Error::ProcessNotFound`]; it guarantees nothing, since the target can
+    /// exit immediately after it passes. Callers that already hold the target
+    /// stopped skip it as redundant. Reads still fail if the process is gone.
+    #[must_use]
+    pub fn without_liveness_check(pid: i32) -> Self {
+        Self::without_liveness_check_with_reader(pid, LinuxMemoryReader::default())
+    }
+
+    /// Build a handle with the selected reader and no `/proc/<pid>` liveness precheck.
+    #[must_use]
+    pub fn without_liveness_check_with_reader(pid: i32, memory_reader: LinuxMemoryReader) -> Self {
+        Self {
+            pid,
+            mem_file: Arc::new(ProcMemFile::new(pid)),
+            chosen_reader: memory_reader,
         }
-        RefMut::filter_map(mem_file, Option::as_mut)
-            .map_err(|_| Error::ProcessMemoryFileUnavailable)
+    }
+
+    /// The reader the caller asked for, before any kernel fallback.
+    #[must_use]
+    pub fn chosen_reader(&self) -> LinuxMemoryReader {
+        self.chosen_reader
+    }
+
+    /// The reader actually in use: the caller's choice narrowed by whether this
+    /// kernel has `process_vm_readv`.
+    #[must_use]
+    pub fn effective_reader(&self) -> LinuxMemoryReader {
+        resolve_reader(self.chosen_reader)
+    }
+
+    /// Drop cached proc-mem descriptors so the next access reopens the current process image.
+    pub fn invalidate_memory_handles(&self) {
+        self.mem_file.invalidate();
+    }
+
+    fn uses_proc_mem(&self) -> bool {
+        self.effective_reader() == LinuxMemoryReader::ProcMem
     }
 
     fn with_enosys_fallback<T>(
@@ -89,10 +342,8 @@ impl LinuxProcess {
         fallback: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         match primary {
-            Err(Error::MemoryRead { ref source, .. } | Error::MemoryWrite { ref source, .. })
-                if source.raw_os_error() == Some(libc::ENOSYS) =>
-            {
-                *self.use_fallback.borrow_mut() = true;
+            Err(ref error) if is_vm_readv_missing(error) => {
+                note_vm_readv_missing();
                 fallback()
             }
             result => result,
@@ -102,39 +353,20 @@ impl LinuxProcess {
     /// Read using `process_vm_readv` (primary method).
     fn read_via_process_vm_readv(&self, addr: usize, buf: &mut [u8]) -> Result<()> {
         let buf_len = buf.len();
-        let nix_pid = nix::unistd::Pid::from_raw(self.pid);
-
         let mut total_read = 0usize;
 
         while total_read < buf_len {
-            let remaining = buf_len - total_read;
             let current_addr = addr + total_read;
-
-            let mut local_iov = [IoSliceMut::new(&mut buf[total_read..])];
-            let remote_iov = [RemoteIoVec {
-                base: current_addr,
-                len: remaining,
-            }];
-
             let bytes_read =
-                process_vm_readv(nix_pid, &mut local_iov, &remote_iov).map_err(|e| {
-                    Error::MemoryRead {
-                        address: current_addr,
-                        size: remaining,
-                        source: std::io::Error::from(e),
-                    }
-                })?;
+                self.read_partial_via_process_vm_readv(current_addr, &mut buf[total_read..])?;
 
             if bytes_read == 0 {
-                // Zero bytes read but no error means we hit an unmapped region
-                return Err(Error::MemoryRead {
-                    address: current_addr,
-                    size: remaining,
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "read returned 0 bytes (unmapped memory)",
-                    ),
-                });
+                return Err(Error::memory_unmapped(
+                    MemoryOperation::Read,
+                    addr,
+                    buf_len,
+                    total_read,
+                ));
             }
 
             total_read += bytes_read;
@@ -181,11 +413,7 @@ impl LinuxProcess {
                 local_iov.push(IoSliceMut::new(read.buf));
             }
             process_vm_readv(nix_pid, local_iov.as_mut_slice(), remote_iov.as_slice()).map_err(
-                |e| Error::MemoryRead {
-                    address: first_addr,
-                    size: total_len,
-                    source: std::io::Error::from(e),
-                },
+                |error| Error::memory_read(first_addr, total_len, std::io::Error::from(error)),
             )?
         };
 
@@ -200,23 +428,73 @@ impl LinuxProcess {
 
     /// Read using `/proc/<pid>/mem` (fallback method).
     fn read_via_proc_mem(&self, addr: usize, buf: &mut [u8]) -> Result<()> {
-        let mut mem_file = self.mem_file(false)?;
-        let file = &mut mem_file.0;
+        self.mem_file.read_exact_at(addr, buf)
+    }
 
-        file.seek(SeekFrom::Start(addr as u64))
-            .map_err(|e| Error::MemoryRead {
-                address: addr,
-                size: buf.len(),
-                source: e,
-            })?;
+    fn read_vectored_via_proc_mem(&self, reads: &mut [RemoteRead<'_>]) -> Result<()> {
+        self.mem_file.read_each(reads)
+    }
 
-        file.read_exact(buf).map_err(|e| Error::MemoryRead {
-            address: addr,
-            size: buf.len(),
-            source: e,
-        })?;
+    fn read_partial_via_proc_mem(&self, addr: usize, buf: &mut [u8]) -> Result<usize> {
+        let bytes = self.mem_file.read_at(addr, buf)?;
+        if bytes == 0 && !buf.is_empty() {
+            return Err(Error::memory_unmapped(
+                MemoryOperation::Read,
+                addr,
+                buf.len(),
+                0,
+            ));
+        }
+        Ok(bytes)
+    }
 
-        Ok(())
+    fn read_partial_via_process_vm_readv(&self, addr: usize, buf: &mut [u8]) -> Result<usize> {
+        let nix_pid = nix::unistd::Pid::from_raw(self.pid);
+        let mut local_iov = [IoSliceMut::new(buf)];
+        let remote_iov = [RemoteIoVec {
+            base: addr,
+            len: local_iov[0].len(),
+        }];
+        process_vm_readv(nix_pid, &mut local_iov, &remote_iov).map_err(|error| {
+            Error::memory_read(addr, remote_iov[0].len, std::io::Error::from(error))
+        })
+    }
+
+    /// Read page by page, keeping whatever prefix is mapped.
+    ///
+    /// `process_vm_readv` rejects the whole request when any part of the range
+    /// is unmapped, which is common at the far end of a stack. Walking in pages
+    /// recovers the readable prefix.
+    fn read_partial_by_page(&self, addr: usize, buf: &mut [u8]) -> Result<usize> {
+        let page_size = crate::elf::system_page_size() as usize;
+        let mut filled = 0;
+        while filled < buf.len() {
+            let current_addr = addr + filled;
+            let to_page_boundary = page_size - current_addr % page_size;
+            let chunk = to_page_boundary.min(buf.len() - filled);
+            match self.read_partial_via_process_vm_readv(current_addr, &mut buf[filled..][..chunk])
+            {
+                Ok(0) => break,
+                Ok(bytes) => {
+                    let bytes = bytes.min(chunk);
+                    filled += bytes;
+                    if bytes < chunk {
+                        break;
+                    }
+                }
+                Err(error) if filled == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        if filled == 0 && !buf.is_empty() {
+            return Err(Error::memory_unmapped(
+                MemoryOperation::Read,
+                addr,
+                buf.len(),
+                0,
+            ));
+        }
+        Ok(filled)
     }
 
     /// Write using `process_vm_writev` (primary method).
@@ -237,24 +515,17 @@ impl LinuxProcess {
             }];
 
             let bytes_written =
-                process_vm_writev(nix_pid, &local_iov, &remote_iov).map_err(|e| {
-                    Error::MemoryWrite {
-                        address: current_addr,
-                        size: remaining,
-                        source: std::io::Error::from(e),
-                    }
+                process_vm_writev(nix_pid, &local_iov, &remote_iov).map_err(|error| {
+                    Error::memory_write(current_addr, remaining, std::io::Error::from(error))
                 })?;
 
             if bytes_written == 0 {
-                // Zero bytes written but no error means we hit an unmapped region
-                return Err(Error::MemoryWrite {
-                    address: current_addr,
-                    size: remaining,
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "write returned 0 bytes (unmapped memory)",
-                    ),
-                });
+                return Err(Error::memory_unmapped(
+                    MemoryOperation::Write,
+                    addr,
+                    data_len,
+                    total_written,
+                ));
             }
 
             total_written += bytes_written;
@@ -265,23 +536,7 @@ impl LinuxProcess {
 
     /// Write using `/proc/<pid>/mem` (fallback method).
     fn write_via_proc_mem(&self, addr: usize, data: &[u8]) -> Result<()> {
-        let mut mem_file = self.mem_file(true)?;
-        let file = &mut mem_file.0;
-
-        file.seek(SeekFrom::Start(addr as u64))
-            .map_err(|e| Error::MemoryWrite {
-                address: addr,
-                size: data.len(),
-                source: e,
-            })?;
-
-        file.write_all(data).map_err(|e| Error::MemoryWrite {
-            address: addr,
-            size: data.len(),
-            source: e,
-        })?;
-
-        Ok(())
+        self.mem_file.write_all_at(addr, data)
     }
 }
 
@@ -348,7 +603,7 @@ pub(super) fn environment_variables(
 impl ProcessMemory for LinuxProcess {
     fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()> {
         let addr = addr.as_usize();
-        if *self.use_fallback.borrow() {
+        if self.uses_proc_mem() {
             return self.read_via_proc_mem(addr, buf);
         }
 
@@ -357,22 +612,48 @@ impl ProcessMemory for LinuxProcess {
     }
 
     fn read_vectored(&self, reads: &mut [RemoteRead<'_>]) -> Result<()> {
-        if *self.use_fallback.borrow() {
-            return read_each(self, reads);
+        if self.uses_proc_mem() {
+            return self.read_vectored_via_proc_mem(reads);
         }
 
         let result = self.read_vectored_via_process_vm_readv(reads);
-        self.with_enosys_fallback(result, || read_each(self, reads))
+        self.with_enosys_fallback(result, || self.read_vectored_via_proc_mem(reads))
+    }
+
+    fn read_partial(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let addr = addr.as_usize();
+        if self.uses_proc_mem() {
+            return self.read_partial_via_proc_mem(addr, buf);
+        }
+
+        let result = self.read_partial_via_process_vm_readv(addr, buf);
+        match self.with_enosys_fallback(result, || self.read_partial_via_proc_mem(addr, buf)) {
+            Ok(bytes) if bytes > 0 => Ok(bytes),
+            Ok(_) => self.read_partial_by_page(addr, buf),
+            Err(Error::MemoryRead { ref source, .. })
+                if source.raw_os_error() == Some(libc::EFAULT) =>
+            {
+                self.read_partial_by_page(addr, buf)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn write(&self, addr: RemoteAddress, data: &[u8]) -> Result<()> {
         let addr = addr.as_usize();
-        if *self.use_fallback.borrow() {
+        if self.uses_proc_mem() {
             return self.write_via_proc_mem(addr, data);
         }
 
         let result = self.write_via_process_vm_writev(addr, data);
         self.with_enosys_fallback(result, || self.write_via_proc_mem(addr, data))
+    }
+
+    fn attach_options(&self) -> Option<crate::process::ProcessAttachOptions> {
+        Some(crate::process::ProcessAttachOptions::default().with_memory_reader(self.chosen_reader))
     }
 
     fn pid(&self) -> nix::unistd::Pid {
@@ -470,67 +751,132 @@ mod tests {
 
         process.read_via_proc_mem(addr, &mut readback).unwrap();
         assert_eq!(readback, *value);
-        assert!(!process.mem_file.borrow().as_ref().unwrap().1);
 
         let replacement = 0xfedc_ba98_7654_3210_u64.to_ne_bytes();
         process.write_via_proc_mem(addr, &replacement).unwrap();
-        assert!(process.mem_file.borrow().as_ref().unwrap().1);
 
         process.read_via_proc_mem(addr, &mut readback).unwrap();
         assert_eq!(readback, replacement);
     }
 
     #[test]
-    fn read_and_write_enosys_errors_use_fallback() {
-        let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
-        let process = LinuxProcess::new(pid).unwrap();
-        let errors = [
-            Error::MemoryRead {
-                address: 0x1234,
-                size: 8,
-                source: std::io::Error::from_raw_os_error(libc::ENOSYS),
-            },
-            Error::MemoryWrite {
-                address: 0x5678,
-                size: 4,
-                source: std::io::Error::from_raw_os_error(libc::ENOSYS),
-            },
-        ];
+    fn a_kernel_without_vm_readv_forces_proc_mem() {
+        use LinuxMemoryReader::{ProcMem, ProcessVmReadv};
 
-        for error in errors {
-            *process.use_fallback.borrow_mut() = false;
-            let result = process.with_enosys_fallback::<u8>(Err(error), || Ok(42));
-            assert_eq!(result.unwrap(), 42);
-            assert!(*process.use_fallback.borrow());
+        assert_eq!(ProcessVmReadv.on_kernel(true), ProcessVmReadv);
+        assert_eq!(ProcessVmReadv.on_kernel(false), ProcMem);
+        assert_eq!(ProcMem.on_kernel(true), ProcMem);
+        assert_eq!(ProcMem.on_kernel(false), ProcMem);
+    }
+
+    /// Only `ENOSYS` on a memory transfer means the syscall is absent.
+    ///
+    /// This is what `with_enosys_fallback` branches on. Testing the predicate
+    /// keeps the check honest without latching the process-wide flag, which
+    /// nothing can reset and which would leak into every later test.
+    #[test]
+    fn only_enosys_transfers_mean_the_syscall_is_missing() {
+        let with_errno = |errno| std::io::Error::from_raw_os_error(errno);
+
+        assert!(is_vm_readv_missing(&Error::MemoryRead {
+            address: 0x1234,
+            size: 8,
+            source: with_errno(libc::ENOSYS),
+        }));
+        assert!(is_vm_readv_missing(&Error::MemoryWrite {
+            address: 0x5678,
+            size: 4,
+            source: with_errno(libc::ENOSYS),
+        }));
+        assert!(!is_vm_readv_missing(&Error::MemoryWrite {
+            address: 0x5678,
+            size: 4,
+            source: with_errno(libc::EFAULT),
+        }));
+        assert!(!is_vm_readv_missing(&Error::ProcessNotFound { pid: 1 }));
+    }
+
+    /// Both readers fill the whole buffer when the range is mapped.
+    ///
+    /// The short-read-at-a-hole case is deliberately not tested here: a hole in
+    /// our own address space can be claimed by a sibling test's allocation
+    /// mid-read, and `PROT_NONE` is not a stand-in because procfs reads through
+    /// it. Any such test would be a race. The stack-capture path covers it.
+    #[test]
+    fn read_partial_fills_a_mapped_range() {
+        let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
+        let source = vec![0xABu8; 4096];
+
+        for reader in LinuxMemoryReader::ALL {
+            let process = LinuxProcess::with_memory_reader(pid, reader).unwrap();
+            let mut buf = vec![0u8; source.len()];
+            let bytes = process
+                .read_partial(RemoteAddress::new(source.as_ptr() as usize), &mut buf)
+                .unwrap_or_else(|error| panic!("{} returned an error: {error}", reader.name()));
+
+            assert_eq!(bytes, source.len(), "{} short-read", reader.name());
+            assert_eq!(buf, source, "{} returned the wrong bytes", reader.name());
         }
     }
 
     #[test]
-    fn non_enosys_memory_error_is_preserved() {
+    fn forced_proc_mem_reads_and_writes_self() {
         let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
-        let process = LinuxProcess::new(pid).unwrap();
-        let result = process.with_enosys_fallback::<()>(
-            Err(Error::MemoryWrite {
-                address: 0x5678,
-                size: 4,
-                source: std::io::Error::from_raw_os_error(libc::EFAULT),
-            }),
-            || panic!("fallback must not run"),
-        );
+        let process = LinuxProcess::with_memory_reader(pid, LinuxMemoryReader::ProcMem).unwrap();
+        let mut value = 0x1234_5678_9abc_def0_u64;
+        let addr = RemoteAddress::new((&raw mut value) as usize);
 
-        match result {
-            Err(Error::MemoryWrite {
-                address,
-                size,
-                source,
-            }) => {
-                assert_eq!(address, 0x5678);
-                assert_eq!(size, 4);
-                assert_eq!(source.raw_os_error(), Some(libc::EFAULT));
-            }
-            _ => panic!("memory write error was not preserved"),
-        }
-        assert!(!*process.use_fallback.borrow());
+        assert_eq!(process.read_u64(addr).unwrap(), value);
+        process
+            .write(addr, &0xfedc_ba98_7654_3210_u64.to_ne_bytes())
+            .unwrap();
+        assert_eq!(value, 0xfedc_ba98_7654_3210_u64);
+    }
+
+    #[test]
+    fn forced_proc_mem_reads_vectored_ranges() {
+        let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
+        let process = LinuxProcess::with_memory_reader(pid, LinuxMemoryReader::ProcMem).unwrap();
+        let values = [0x1234_5678_u32, 0x9abc_def0_u32];
+        let mut first = [0u8; std::mem::size_of::<u32>()];
+        let mut second = [0u8; std::mem::size_of::<u32>()];
+        let mut reads = [
+            RemoteRead::new(
+                RemoteAddress::new((&raw const values[0]) as usize),
+                &mut first,
+            ),
+            RemoteRead::new(
+                RemoteAddress::new((&raw const values[1]) as usize),
+                &mut second,
+            ),
+        ];
+
+        process.read_vectored(&mut reads).unwrap();
+
+        assert_eq!(
+            [u32::from_ne_bytes(first), u32::from_ne_bytes(second)],
+            values
+        );
+    }
+
+    #[test]
+    fn clones_share_and_invalidate_proc_mem_handles() {
+        let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
+        let process = LinuxProcess::with_memory_reader(pid, LinuxMemoryReader::ProcMem).unwrap();
+        let clone = process.clone();
+        let value = 42_u64;
+
+        assert!(Arc::ptr_eq(&process.mem_file, &clone.mem_file));
+        assert_eq!(
+            process
+                .read_u64(RemoteAddress::new((&raw const value) as usize))
+                .unwrap(),
+            value
+        );
+        assert!(process.mem_file.reader.read().unwrap().is_some());
+
+        clone.invalidate_memory_handles();
+        assert!(process.mem_file.reader.read().unwrap().is_none());
     }
 
     #[test]

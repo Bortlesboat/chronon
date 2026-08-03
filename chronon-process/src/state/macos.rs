@@ -94,7 +94,10 @@ pub(super) fn process_liveness(pid: i32) -> crate::Result<ProcessLiveness> {
 
 /// Build a [`ProcessImageIdentity`] using the executable path and the base
 /// address of its first executable mapping as the exec marker.
-pub(super) fn process_image_identity(pid: i32) -> crate::Result<Option<ProcessImageIdentity>> {
+pub(super) fn process_image_identity(
+    pid: i32,
+    _options: crate::ProcessAttachOptions,
+) -> crate::Result<Option<ProcessImageIdentity>> {
     let Some(executable_path) = crate::process::macos::executable_path(pid)? else {
         return Ok(None);
     };

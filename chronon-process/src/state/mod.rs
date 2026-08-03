@@ -158,7 +158,15 @@ pub fn process_liveness(pid: Pid) -> Result<ProcessLiveness> {
 ///
 /// Returns `None` if the process does not exist.
 pub fn process_image_identity(pid: Pid) -> Result<Option<ProcessImageIdentity>> {
-    platform::process_image_identity(pid.as_raw())
+    process_image_identity_with_options(pid, crate::ProcessAttachOptions::default())
+}
+
+/// Read the current executable path and exec marker with the selected attach options.
+pub fn process_image_identity_with_options(
+    pid: Pid,
+    options: crate::ProcessAttachOptions,
+) -> Result<Option<ProcessImageIdentity>> {
+    platform::process_image_identity(pid.as_raw(), options)
 }
 
 /// Return `true` if the two identities indicate an `exec` transition.

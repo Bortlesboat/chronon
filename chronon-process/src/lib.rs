@@ -129,14 +129,15 @@ pub use capture::ThreadCapture;
 pub use nix::unistd::Pid;
 pub use process::{
     attach, command_line, environment_variables, executable_path, process_owner, Process,
-    ProcessMemory, RemoteRead,
+    ProcessAttachOptions, ProcessMemory, RemoteRead,
 };
 #[cfg(target_os = "macos")]
 pub use types::address::LibprocThreadHandle;
 pub use types::address::{NativeThreadId, RemoteAddress, StructOffset};
 pub use types::error::{
-    BinaryFormat, Error, ErrorContext, MergeAlignmentCause, NativeFramehopErrorKind,
-    PermissionDeniedCause, PyLongOverflowCause, RemoteObjectErrorCause, RemoteObjectKind, Result,
+    BinaryFormat, Error, ErrorContext, MemoryOperation, MergeAlignmentCause,
+    NativeFramehopErrorKind, PermissionDeniedCause, PyLongOverflowCause, RemoteObjectErrorCause,
+    RemoteObjectKind, Result,
 };
 pub use types::registers::{Aarch64Regs, CapturedRegs, X86_64Regs};
 
@@ -158,7 +159,7 @@ pub fn process_id_from_u32(pid: u32) -> Result<i32> {
 }
 
 #[cfg(target_os = "linux")]
-pub use process::linux::LinuxProcess;
+pub use process::linux::{resolve_reader, LinuxMemoryReader, LinuxProcess, UnknownMemoryReader};
 
 #[cfg(target_os = "linux")]
 pub use process::corefile::{CoreFileProcess, LibDiscoveryMethod};

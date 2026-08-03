@@ -99,6 +99,22 @@ pub enum NativeFramehopErrorKind {
     ReturnAddressIsNull,
 }
 
+/// Which direction a remote memory transfer was going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryOperation {
+    Read,
+    Write,
+}
+
+impl fmt::Display for MemoryOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read => f.write_str("read"),
+            Self::Write => f.write_str("write"),
+        }
+    }
+}
+
 /// Why the operating system refused Chronon access to the target process.
 #[derive(Debug, thiserror::Error)]
 pub enum PermissionDeniedCause {
@@ -198,9 +214,6 @@ pub enum Error {
 
     #[error("ELF cache entry is missing for {}", path.display())]
     ElfCacheEntryMissing { path: PathBuf },
-
-    #[error("process memory file is unavailable after initialization")]
-    ProcessMemoryFileUnavailable,
 
     #[error("process watcher descriptor {descriptor} returned invalid events {events:#x}")]
     ProcessWatcherInvalidEvents { descriptor: i32, events: i16 },
@@ -323,6 +336,20 @@ pub enum Error {
         address: usize,
         size: usize,
         source: io::Error,
+    },
+
+    /// A read or write stopped early because the range is not fully mapped.
+    ///
+    /// The kernel reports success with a short count rather than an errno, so
+    /// this carries no `io::Error` source.
+    #[error(
+        "{operation} stopped after {transferred} of {size} bytes at address 0x{address:x} (unmapped memory)"
+    )]
+    MemoryUnmapped {
+        operation: MemoryOperation,
+        address: usize,
+        size: usize,
+        transferred: usize,
     },
 
     /// Buffer bounds check failed when reading a member at an offset.
@@ -450,12 +477,27 @@ impl Error {
 
     /// Create a memory write error.
     #[must_use]
-    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn memory_write(address: usize, size: usize, source: io::Error) -> Self {
         Error::MemoryWrite {
             address,
             size,
             source,
+        }
+    }
+
+    /// Create an error for a remote transfer that stopped at unmapped memory.
+    #[must_use]
+    pub fn memory_unmapped(
+        operation: MemoryOperation,
+        address: usize,
+        size: usize,
+        transferred: usize,
+    ) -> Self {
+        Error::MemoryUnmapped {
+            operation,
+            address,
+            size,
+            transferred,
         }
     }
 
@@ -836,6 +878,21 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("0x12345678"));
         assert!(msg.contains("64 bytes"));
+    }
+
+    #[test]
+    fn unmapped_memory_error_names_the_short_count() {
+        let err = Error::MemoryUnmapped {
+            operation: MemoryOperation::Read,
+            address: 0x7fff_0000,
+            size: 4096,
+            transferred: 512,
+        };
+
+        assert_eq!(
+            err.to_string(),
+            "read stopped after 512 of 4096 bytes at address 0x7fff0000 (unmapped memory)"
+        );
     }
 
     #[test]

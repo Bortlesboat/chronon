@@ -1,5 +1,8 @@
 //! Process memory abstraction for reading from remote processes.
 
+mod attach;
+pub use attach::ProcessAttachOptions;
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 
@@ -101,6 +104,22 @@ pub trait ProcessMemory {
         read_each(self, reads)
     }
 
+    /// Read as much as is mapped at `addr`, returning how many bytes landed.
+    ///
+    /// Unlike [`Self::read`], a short read is success. Callers that walk a
+    /// stack rely on this: they ask for the whole stack knowing the tail may
+    /// be unmapped, and take whatever comes back. Backends that cannot report
+    /// a partial length treat a successful read as the full buffer.
+    ///
+    /// # Errors
+    /// Returns an error only if nothing could be read at all.
+    fn read_partial(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.read(addr, buf).map(|()| buf.len())
+    }
+
     /// Write bytes to the target process at the given address.
     ///
     /// # Errors
@@ -109,6 +128,11 @@ pub trait ProcessMemory {
 
     /// Get the process ID.
     fn pid(&self) -> Pid;
+
+    /// Construction-time attach options for a live process, if applicable.
+    fn attach_options(&self) -> Option<ProcessAttachOptions> {
+        None
+    }
 
     /// Read a value of type T from the target process.
     ///
@@ -182,6 +206,17 @@ impl ProcessMemory for Process {
         }
     }
 
+    fn attach_options(&self) -> Option<ProcessAttachOptions> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Process::Linux(p) => p.attach_options(),
+            #[cfg(target_os = "linux")]
+            Process::CoreFile(p) => p.attach_options(),
+            #[cfg(target_os = "macos")]
+            Process::MacOS(p) => p.attach_options(),
+        }
+    }
+
     fn read_vectored(&self, reads: &mut [RemoteRead<'_>]) -> Result<()> {
         match self {
             #[cfg(target_os = "linux")]
@@ -190,6 +225,17 @@ impl ProcessMemory for Process {
             Process::CoreFile(p) => p.read_vectored(reads),
             #[cfg(target_os = "macos")]
             Process::MacOS(p) => p.read_vectored(reads),
+        }
+    }
+
+    fn read_partial(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<usize> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Process::Linux(p) => p.read_partial(addr, buf),
+            #[cfg(target_os = "linux")]
+            Process::CoreFile(p) => p.read_partial(addr, buf),
+            #[cfg(target_os = "macos")]
+            Process::MacOS(p) => p.read_partial(addr, buf),
         }
     }
 

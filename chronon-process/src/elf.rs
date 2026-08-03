@@ -268,7 +268,7 @@ pub fn compute_vma_bias_for_mapping_strict_pagesz(
 
 const DEFAULT_PAGE_SIZE: u64 = 0x1000;
 
-fn system_page_size() -> u64 {
+pub(crate) fn system_page_size() -> u64 {
     static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
