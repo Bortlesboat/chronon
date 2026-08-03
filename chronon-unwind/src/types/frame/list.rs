@@ -14,6 +14,10 @@ fn add_size_hints(a: (usize, Option<usize>), b: (usize, Option<usize>)) -> (usiz
     (lo, hi)
 }
 
+fn prepend<T: Clone>(head: T, tail: &[T]) -> Vec<T> {
+    std::iter::once(head).chain(tail.iter().cloned()).collect()
+}
+
 /// Private inner representation of a frame list.
 ///
 /// This enum is not exposed to users - they interact only through the
@@ -61,7 +65,7 @@ pub enum FrameRef<'a> {
     Native(&'a NativeFrame),
 }
 
-impl FrameRef<'_> {
+impl<'a> FrameRef<'a> {
     /// Check if this is a Python frame.
     #[inline]
     #[must_use]
@@ -78,7 +82,7 @@ impl FrameRef<'_> {
 
     /// Get the function name for this frame.
     #[must_use]
-    pub fn func_name(&self) -> &str {
+    pub fn func_name(&self) -> &'a str {
         match self {
             FrameRef::Python(f) => f.func_name.as_ref(),
             FrameRef::Native(f) => f.symbol.as_ref().map_or("<unknown>", |s| s.name.as_ref()),
@@ -90,7 +94,7 @@ impl FrameRef<'_> {
     /// Unsymbolized native frames use their program counter so callers do not
     /// collapse distinct frames into a shared unknown label.
     #[must_use]
-    pub fn display_name(&self) -> Cow<'_, str> {
+    pub fn display_name(&self) -> Cow<'a, str> {
         match self {
             FrameRef::Python(f) => Cow::Borrowed(f.func_name.as_ref()),
             FrameRef::Native(f) => f.symbol.as_ref().map_or_else(
@@ -103,7 +107,7 @@ impl FrameRef<'_> {
     /// Get the source file, falling back to the native module and then
     /// `<unknown>` when no source information is available.
     #[must_use]
-    pub fn file_name(&self) -> &str {
+    pub fn file_name(&self) -> &'a str {
         match self {
             FrameRef::Python(f) => f.file_name.as_ref(),
             FrameRef::Native(f) => match &f.symbol {
@@ -115,7 +119,7 @@ impl FrameRef<'_> {
 
     /// Get the native module, or `<unknown>` for unsymbolized and Python frames.
     #[must_use]
-    pub fn module_or_unknown(&self) -> &str {
+    pub fn module_or_unknown(&self) -> &'a str {
         match self {
             FrameRef::Python(_) => "<unknown>",
             FrameRef::Native(f) => f.symbol.as_ref().map_or("<unknown>", |s| s.module.as_ref()),
@@ -133,7 +137,7 @@ impl FrameRef<'_> {
 
     /// Get the Python frame if this is a Python frame.
     #[must_use]
-    pub fn as_python(&self) -> Option<&FrameInfo> {
+    pub fn as_python(&self) -> Option<&'a FrameInfo> {
         match self {
             FrameRef::Python(f) => Some(f),
             FrameRef::Native(_) => None,
@@ -142,7 +146,7 @@ impl FrameRef<'_> {
 
     /// Get the native frame if this is a native frame.
     #[must_use]
-    pub fn as_native(&self) -> Option<&NativeFrame> {
+    pub fn as_native(&self) -> Option<&'a NativeFrame> {
         match self {
             FrameRef::Python(_) => None,
             FrameRef::Native(f) => Some(f),
@@ -225,6 +229,31 @@ impl FrameList {
         FrameList {
             inner: FrameListInner::Hybrid(hybrid),
         }
+    }
+
+    /// Return a copy with a synthetic Python frame at the leaf of the stack.
+    ///
+    /// Stack-order iterators yield this frame first; flamegraph-order iterators
+    /// yield it last. The original list and any shared frame-cache tail remain
+    /// unchanged.
+    #[must_use]
+    pub fn with_leaf_frame(&self, frame: FrameInfo) -> Self {
+        let inner = match &self.inner {
+            FrameListInner::Owned(frames) => FrameListInner::Owned(prepend(frame, frames)),
+            FrameListInner::Cached {
+                fresh,
+                tail,
+                start_idx,
+            } => FrameListInner::Cached {
+                fresh: prepend(frame, fresh),
+                tail: Rc::clone(tail),
+                start_idx: *start_idx,
+            },
+            FrameListInner::Hybrid(stack) => FrameListInner::Hybrid(HybridStack::with_frames(
+                prepend(HybridFrame::Python(frame), &stack.frames),
+            )),
+        };
+        Self { inner }
     }
 
     /// Get the number of frames in the list.
@@ -845,6 +874,101 @@ mod tests {
         // Check names in flamegraph order
         assert_eq!(refs[0].func_name(), "bottom");
         assert_eq!(refs[1].func_name(), "top");
+    }
+
+    #[test]
+    fn leaf_frame_extends_owned_stack_without_changing_original() {
+        // GIVEN
+        let list = FrameList::owned(vec![
+            make_frame("top", "test.py", 1),
+            make_frame("bottom", "test.py", 2),
+        ]);
+
+        // WHEN
+        let extended = list.with_leaf_frame(FrameInfo::synthetic("syscall: read(/tmp/input)"));
+
+        // THEN
+        assert_eq!(
+            list.iter_all()
+                .map(|frame| frame.func_name())
+                .collect::<Vec<_>>(),
+            ["top", "bottom"]
+        );
+        assert_eq!(
+            extended
+                .iter_all()
+                .map(|frame| frame.func_name())
+                .collect::<Vec<_>>(),
+            ["syscall: read(/tmp/input)", "top", "bottom"]
+        );
+        assert_eq!(
+            extended
+                .iter_all_flamegraph_order()
+                .map(|frame| frame.func_name())
+                .collect::<Vec<_>>(),
+            ["bottom", "top", "syscall: read(/tmp/input)"]
+        );
+    }
+
+    #[test]
+    fn leaf_frame_does_not_copy_or_pollute_shared_cache_tail() {
+        // GIVEN
+        let cached = Rc::new(vec![make_frame("cached", "test.py", 1)]);
+        let list = FrameList::chain(Vec::new(), Rc::clone(&cached), 0);
+
+        // WHEN
+        let extended = list.with_leaf_frame(FrameInfo::synthetic("syscall:futex"));
+
+        // THEN
+        assert!(Rc::ptr_eq(
+            &cached,
+            match &extended.inner {
+                FrameListInner::Cached { tail, .. } => tail,
+                _ => panic!("expected cached frame list"),
+            }
+        ));
+        assert_eq!(cached.len(), 1);
+        assert_eq!(list.len(), 1);
+        assert_eq!(extended.len(), 2);
+        assert_eq!(
+            extended
+                .iter_all_flamegraph_order()
+                .map(|frame| frame.func_name())
+                .collect::<Vec<_>>(),
+            ["cached", "syscall:futex"]
+        );
+    }
+
+    #[test]
+    fn leaf_frame_preserves_hybrid_native_frames() {
+        // GIVEN
+        let native = NativeFrame {
+            pc: 0x1234,
+            sp: 0x5678,
+            symbol: None,
+            is_python_runtime: false,
+        };
+        let list = FrameList::from_hybrid(HybridStack::with_frames(vec![
+            HybridFrame::Python(make_frame("python", "test.py", 1)),
+            HybridFrame::Native(native),
+        ]));
+
+        // WHEN
+        let extended = list.with_leaf_frame(FrameInfo::synthetic("syscall: read(/tmp/input)"));
+        let frames: Vec<_> = extended.iter_all().collect();
+
+        // THEN
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].func_name(), "syscall: read(/tmp/input)");
+        assert!(frames[1].is_python());
+        assert!(frames[2].is_native());
+        assert_eq!(
+            extended
+                .iter_all_flamegraph_order()
+                .last()
+                .map(|frame| frame.func_name()),
+            Some("syscall: read(/tmp/input)")
+        );
     }
 
     #[test]
