@@ -17,6 +17,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Capacity of the recently-attempted framehop range ring. Native stacks bounce
 /// among a few modules, so a handful of remembered ranges absorbs the repeated
@@ -427,15 +428,31 @@ impl ModuleManager {
             .filter(|module| module.is_executable && module.section_info.is_none())
             .map(|module| module.path.clone())
             .collect();
-
+        let image_count = paths.len();
+        let started_at = Instant::now();
         let section_info_by_path: BTreeMap<_, _> = paths
             .into_iter()
             .filter_map(|path| {
-                self.load_elf_sections(&path)
-                    .ok()
-                    .map(|section_info| (path, section_info))
+                let started_at = Instant::now();
+                let result = self.load_elf_sections(&path);
+                tracing::debug!(
+                    target: "chronon::native::modules",
+                    module = %path.display(),
+                    elapsed_ms = started_at.elapsed().as_millis(),
+                    loaded = result.is_ok(),
+                    "ELF unwind metadata load completed"
+                );
+                result.ok().map(|section_info| (path, section_info))
             })
             .collect();
+        tracing::debug!(
+            target: "chronon::native::modules",
+            image_count,
+            loaded_image_count = section_info_by_path.len(),
+            failed_image_count = image_count - section_info_by_path.len(),
+            elapsed_ms = started_at.elapsed().as_millis(),
+            "ELF unwind metadata loading phase completed"
+        );
         for module in self.modules.iter_metadata_mut() {
             if let Some(section_info) = section_info_by_path.get(module.path) {
                 if module.section_info.is_none() {

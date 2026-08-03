@@ -37,6 +37,7 @@ use std::ops::Bound;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::Instant;
 
 /// Module information for symbolization.
 ///
@@ -1045,6 +1046,8 @@ impl SymbolizerWrapper {
     /// lazy; only the expensive per-image parsing is done up front.
     pub(crate) fn prepare(&mut self) {
         let images = self.executable_images();
+        let started_at = Instant::now();
+        let image_count = images.len();
 
         #[cfg(target_os = "linux")]
         {
@@ -1078,6 +1081,13 @@ impl SymbolizerWrapper {
                 self.ensure_symbol_map_loaded_after_prefetch(&path);
             }
         }
+
+        tracing::debug!(
+            target: "chronon::native::symbols",
+            image_count,
+            elapsed_ms = started_at.elapsed().as_millis(),
+            "native symbol metadata warmup completed"
+        );
     }
 
     pub(crate) fn update_modules_for_path(&mut self, path: &Path, modules: Box<[SymModule]>) {
@@ -1424,6 +1434,7 @@ impl SymbolizerWrapper {
             return;
         }
 
+        let started_at = Instant::now();
         #[cfg(target_os = "macos")]
         let disambiguator = Some(MultiArchDisambiguator::BestMatchForNative);
         #[cfg(target_os = "linux")]
@@ -1445,10 +1456,18 @@ impl SymbolizerWrapper {
             .entry(path.to_path_buf())
             .or_default()
             .symbol_map;
+        let succeeded = loaded.is_ok();
         match loaded {
             Ok(symbol_map) => state.store(symbol_map),
             Err(_) => state.store_failure(),
         }
+        tracing::debug!(
+            target: "chronon::native::symbols",
+            module = %path.display(),
+            elapsed_ms = started_at.elapsed().as_millis(),
+            loaded = succeeded,
+            "native symbol map load completed"
+        );
     }
 
     /// Discover and cache debug-file redirects for `paths` (skipping ones
@@ -1458,7 +1477,9 @@ impl SymbolizerWrapper {
     where
         P: AsRef<Path>,
     {
-        let mut discovered = false;
+        let started_at = Instant::now();
+        let mut attempted = 0usize;
+        let mut discovered = 0usize;
         for path in paths {
             let path = path.as_ref();
             if self
@@ -1468,19 +1489,35 @@ impl SymbolizerWrapper {
             {
                 continue;
             }
-            if let Some(redirect) =
-                discover_linux_debug_file_redirect(&self.runtime, path, &self.local_debug_dirs)
-            {
+            attempted += 1;
+            let module_started_at = Instant::now();
+            let redirect =
+                discover_linux_debug_file_redirect(&self.runtime, path, &self.local_debug_dirs);
+            tracing::debug!(
+                target: "chronon::native::symbols",
+                module = %path.display(),
+                elapsed_ms = module_started_at.elapsed().as_millis(),
+                found = redirect.is_some(),
+                "debug-file redirect discovery completed"
+            );
+            if let Some(redirect) = redirect {
                 self.image_states
                     .entry(path.to_path_buf())
                     .or_default()
                     .debug_redirect = Some(redirect);
-                discovered = true;
+                discovered += 1;
             }
         }
-        if discovered {
+        if discovered != 0 {
             self.rebuild_symbol_manager();
         }
+        tracing::debug!(
+            target: "chronon::native::symbols",
+            attempted,
+            discovered,
+            elapsed_ms = started_at.elapsed().as_millis(),
+            "debug-file redirect discovery phase completed"
+        );
     }
 
     #[cfg(target_os = "macos")]

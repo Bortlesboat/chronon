@@ -29,10 +29,10 @@ gimli = "0.32"
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
 libc.workspace = true
-flate2 = "1"
 object.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+flate2 = { version = "1", features = ["zlib-rs"] }
 framehop = { git = "https://github.com/pablogsal/framehop", rev = "127c1322bc8e07acb065e6a0bd341d118b6f1e9d" }
 tokio = { version = "1.38", features = ["rt", "io-util", "sync", "time", "net"] }
 wholesym = { version = "0.8.1", features = ["api"] }

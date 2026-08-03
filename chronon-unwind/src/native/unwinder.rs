@@ -40,9 +40,6 @@ pub struct NativeUnwinder {
     #[cfg(target_os = "macos")]
     module_manager: DyldModuleManager,
 
-    #[cfg(target_os = "macos")]
-    synced_module_generation: Option<u64>,
-
     #[cfg(target_os = "linux")]
     core_module_loader: Option<CoreModuleLoader>,
 
@@ -122,7 +119,6 @@ impl NativeUnwinder {
     ) -> Result<Self> {
         Ok(Self {
             module_manager,
-            synced_module_generation: None,
             core: NativeUnwinderCore::new(pid, config).map_err(map_native_error)?,
         })
     }
@@ -173,14 +169,9 @@ impl NativeUnwinder {
 
     #[cfg(target_os = "macos")]
     fn sync_macos_module_snapshot(&mut self) {
-        let generation = self.module_manager.generation();
-        if self.synced_module_generation == Some(generation) {
-            return;
-        }
         self.core
             .replace_framehop_modules(self.module_manager.build_framehop_modules());
         self.sync_symbol_modules();
-        self.synced_module_generation = Some(generation);
     }
 
     #[cfg(target_os = "linux")]
