@@ -34,8 +34,6 @@ pub trait InitUnwinder {
         F: FnMut(ThreadSample<'_>) -> Result<()>;
     fn frame_cache(&self) -> Option<&FrameCache>;
     fn get_stats(&self) -> Result<&UnwinderStats>;
-    /// Sample-error counters, always available (independent of `collect_stats`).
-    fn error_stats(&self) -> &chronon::SampleErrorStats;
     fn python_version(&self) -> Result<super::PythonVersion>;
     fn supports_exception_detection(&self) -> bool;
     /// Get the target process ID.
@@ -182,10 +180,6 @@ impl InitUnwinder for InitializedAnyUnwinder {
         dispatch!(self, |u| u.get_stats())
     }
 
-    fn error_stats(&self) -> &chronon::SampleErrorStats {
-        dispatch!(self, |u| InitUnwinder::error_stats(u.as_ref()))
-    }
-
     fn python_version(&self) -> Result<super::PythonVersion> {
         dispatch!(self, |u| InitUnwinder::python_version(u.as_ref()))
     }
@@ -233,10 +227,6 @@ impl<C: ThreadCapture, N: NativeState> InitUnwinder for RemoteUnwinder<Process, 
         RemoteUnwinder::get_stats(self)
     }
 
-    fn error_stats(&self) -> &chronon::SampleErrorStats {
-        RemoteUnwinder::error_stats(self)
-    }
-
     fn python_version(&self) -> Result<super::PythonVersion> {
         super::PythonVersion::try_from(RemoteUnwinder::python_version(self))
     }
@@ -278,10 +268,6 @@ macro_rules! impl_native_only_init_unwinder {
 
             fn get_stats(&self) -> Result<&UnwinderStats> {
                 <$unwinder>::get_stats(self)
-            }
-
-            fn error_stats(&self) -> &chronon::SampleErrorStats {
-                &self.stats.error_stats
             }
 
             fn python_version(&self) -> Result<super::PythonVersion> {

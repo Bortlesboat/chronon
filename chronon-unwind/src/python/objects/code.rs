@@ -62,31 +62,21 @@ fn get_tlbc_bytecode_addr<
             if unwinder.core.debug_config.collect_stats {
                 unwinder.core.stats.tlbc_lookup_failures += 1;
             }
-            let code_addr_raw = code_addr.as_usize();
             match e {
                 TlbcError::Array(TlbcArrayError::Unavailable) => {
-                    unwinder.core.stats.error_stats.record_with_log(
-                        SampleErrorKind::CodeObjectTlbcNull,
-                        || format!("TLBC array pointer is NULL for code object 0x{code_addr_raw:x} (tlbc_idx={tlbc_idx_usize})"),
-                    );
+                    unwinder
+                        .core
+                        .record_sample_error(SampleErrorKind::CodeObjectTlbcNull);
                 }
                 TlbcError::Array(TlbcArrayError::InvalidSize) => {
                     unwinder
                         .core
-                        .stats
-                        .error_stats
-                        .record_with_log(SampleErrorKind::CodeObjectTlbcInvalidSize, || {
-                            format!("TLBC array size invalid for code object 0x{code_addr_raw:x}")
-                        });
+                        .record_sample_error(SampleErrorKind::CodeObjectTlbcInvalidSize);
                 }
                 TlbcError::CodeObjectRead(_) | TlbcError::Array(TlbcArrayError::Read(_)) => {
                     unwinder
                         .core
-                        .stats
-                        .error_stats
-                        .record_with_log(SampleErrorKind::CodeObjectReadFailure, || {
-                            format!("TLBC lookup failed for code object 0x{code_addr_raw:x}: {e:?}")
-                        });
+                        .record_sample_error(SampleErrorKind::CodeObjectReadFailure);
                 }
             }
             return None;
@@ -309,16 +299,10 @@ pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
     // In free-threaded builds, code object addresses have low bit set as immortal flag
     let real_address = unwinder.core.runtime.normalize_code_addr(address);
 
-    let meta = get_or_read_code_metadata(unwinder, address, real_address).inspect_err(|e| {
-        let raw = address.as_usize();
-        let real = real_address;
+    let meta = get_or_read_code_metadata(unwinder, address, real_address).inspect_err(|_| {
         unwinder
             .core
-            .stats
-            .error_stats
-            .record_with_log(SampleErrorKind::CodeObjectReadFailure, || {
-                format!("code object read failed for 0x{raw:x} (normalized 0x{real:x}): {e}")
-            });
+            .record_sample_error(SampleErrorKind::CodeObjectReadFailure);
     })?;
 
     // Calculate bytecode offset for line table lookup (division by 2 converts byte offset

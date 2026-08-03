@@ -276,7 +276,7 @@ pub use chronon_process::{NativeThreadId, RemoteAddress, StructOffset};
 
 // Re-export types that remain in chronon-unwind
 pub use python::stack::{ActivityRank, ThreadInfo, ThreadStatus};
-pub use stats::{SampleErrorKind, SampleErrorSnapshot, SampleErrorStats};
+pub use stats::{SampleErrorKind, SampleErrorStats};
 pub use types::frame::{
     FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter, FrameListIter,
     FrameRef,

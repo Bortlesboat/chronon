@@ -167,17 +167,10 @@ fn process_single_stack_chunk<
         .core
         .handle
         .read_memory(chunk_addr, current_size)
-        .inspect_err(|e| {
-            unwinder.core.stats.error_stats.record_with_log(
-                SampleErrorKind::StackChunkReadFailure,
-                || {
-                    format!(
-                        "read_memory failed for stack chunk at 0x{:x} ({} bytes): {e}",
-                        chunk_addr.as_usize(),
-                        current_size,
-                    )
-                },
-            );
+        .inspect_err(|_| {
+            unwinder
+                .core
+                .record_sample_error(SampleErrorKind::StackChunkReadFailure);
         })
         .with_context(|| {
             format!(
@@ -199,15 +192,9 @@ fn process_single_stack_chunk<
 
     // Sanity check: reject obviously invalid sizes to prevent OOM
     if actual_size == 0 || actual_size > MAX_STACK_CHUNK_SIZE {
-        unwinder.core.stats.error_stats.record_with_log(
-            SampleErrorKind::StackChunkInvalidSize,
-            || {
-                format!(
-                    "stack chunk at 0x{:x} reports size {actual_size} (0x{actual_size:x}); allowed [1, {MAX_STACK_CHUNK_SIZE}]",
-                    chunk_addr.as_usize(),
-                )
-            },
-        );
+        unwinder
+            .core
+            .record_sample_error(SampleErrorKind::StackChunkInvalidSize);
         return Err(invalid_frame_structure(
             FrameStructureError::InvalidChunkSize {
                 address: chunk_addr.as_usize(),
@@ -220,18 +207,13 @@ fn process_single_stack_chunk<
     // Chunks can vary in size; re-read with correct size if our initial guess was wrong
     if actual_size != current_size {
         this_chunk = unwinder
-            .core.handle
+            .core
+            .handle
             .read_memory(chunk_addr, actual_size)
-            .inspect_err(|e| {
-                unwinder.core.stats.error_stats.record_with_log(
-                    SampleErrorKind::StackChunkReadFailure,
-                    || {
-                        format!(
-                            "re-read of stack chunk at 0x{:x} ({actual_size} bytes after size discovery) failed: {e}",
-                            chunk_addr.as_usize(),
-                        )
-                    },
-                );
+            .inspect_err(|_| {
+                unwinder
+                    .core
+                    .record_sample_error(SampleErrorKind::StackChunkReadFailure);
             })
             .with_context(|| {
                 format!(
@@ -312,32 +294,18 @@ pub fn copy_stack_chunks<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
         chunks.push(chunk_info);
 
         if chunk_addr == prev_addr {
-            unwinder.core.stats.error_stats.record_with_log(
-                SampleErrorKind::StackChunkCycle,
-                || {
-                    format!(
-                        "stack chunk at 0x{:x} self-references (chunks already walked: {})",
-                        prev_addr.as_usize(),
-                        chunks.len(),
-                    )
-                },
-            );
+            unwinder
+                .core
+                .record_sample_error(SampleErrorKind::StackChunkCycle);
             return Err(invalid_frame_structure(FrameStructureError::ChunkCycle {
                 address: prev_addr.as_usize(),
             }));
         }
 
         if chunks.len() > MAX_STACK_CHUNKS {
-            let count = chunks.len();
-            unwinder.core.stats.error_stats.record_with_log(
-                SampleErrorKind::StackChunkTooMany,
-                || {
-                    format!(
-                        "stack chunk list exceeded MAX_STACK_CHUNKS={MAX_STACK_CHUNKS} (observed {count}) starting from tstate 0x{:x}",
-                        tstate_addr.as_usize(),
-                    )
-                },
-            );
+            unwinder
+                .core
+                .record_sample_error(SampleErrorKind::StackChunkTooMany);
             return Err(invalid_frame_structure(
                 FrameStructureError::TooManyChunks {
                     maximum: MAX_STACK_CHUNKS,
@@ -584,15 +552,9 @@ fn process_interpreter_frame<
 
     if let Err(reason) = validate_frame_result(code_object, owner) {
         if matches!(reason, FrameSkipReason::GarbageOwner(_)) {
-            unwinder.core.stats.error_stats.record_with_log(
-                SampleErrorKind::FrameUnknownOwner,
-                || {
-                    format!(
-                        "interpreter frame with code_object=0x{:x} has invalid owner value {owner}",
-                        code_object.as_usize(),
-                    )
-                },
-            );
+            unwinder
+                .core
+                .record_sample_error(SampleErrorKind::FrameUnknownOwner);
             return Err(invalid_frame_structure(
                 FrameStructureError::InvalidFrameOwner { owner },
             ));
@@ -825,16 +787,9 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         self.last_frame_addr = frame_addr;
         self.frame_count += 1;
         if self.frame_count > MAX_WALK_FRAMES {
-            self.unwinder.core.stats.error_stats.record_with_log(
-                SampleErrorKind::FrameChainTooMany,
-                || {
-                    format!(
-                        "frame chain exceeded MAX_FRAMES={MAX_WALK_FRAMES} starting from 0x{:x}, last frame 0x{:x}",
-                        self.ctx.initial_frame.as_usize(),
-                        frame_addr.as_usize(),
-                    )
-                },
-            );
+            self.unwinder
+                .core
+                .record_sample_error(SampleErrorKind::FrameChainTooMany);
             return Err(invalid_frame_structure(
                 FrameStructureError::TooManyFrames {
                     maximum: MAX_WALK_FRAMES,
@@ -886,16 +841,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
                 // InterpreterOwned frames similarly carry no user code. In both
                 // cases, the `previous` pointer leads to older, stable frames.
                 if let Some(error_kind) = (*skip_reason).initial_error_kind() {
-                    self.unwinder
-                        .core
-                        .stats
-                        .error_stats
-                        .record_with_log(error_kind, || {
-                            format!(
-                                "initial frame at 0x{:x} unparseable ({skip_reason:?})",
-                                frame_addr.as_usize(),
-                            )
-                        });
+                    self.unwinder.core.stats.error_stats.record(error_kind);
                     return Err(invalid_frame_structure(
                         FrameStructureError::InvalidInitialFrame {
                             address: frame_addr.as_usize(),
@@ -949,16 +895,9 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
 
     fn record_frame(&mut self, frame: FrameInfo, frame_addr: FrameAddr) -> Result<()> {
         if !self.prev_frame_addr.is_null() && frame_addr != self.prev_frame_addr {
-            self.unwinder.core.stats.error_stats.record_with_log(
-                SampleErrorKind::FrameChainBroken,
-                || {
-                    format!(
-                        "frame chain broken: expected frame at 0x{:x}, got 0x{:x}",
-                        self.prev_frame_addr.as_usize(),
-                        frame_addr.as_usize(),
-                    )
-                },
-            );
+            self.unwinder
+                .core
+                .record_sample_error(SampleErrorKind::FrameChainBroken);
             return Err(invalid_frame_structure(
                 FrameStructureError::BrokenFrameChain {
                     expected: self.prev_frame_addr.as_usize(),
@@ -1049,16 +988,9 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
             && !self.ctx.base_frame.is_null()
             && self.last_frame_addr != self.ctx.base_frame
         {
-            self.unwinder.core.stats.error_stats.record_with_log(
-                SampleErrorKind::FrameChainIncomplete,
-                || {
-                    format!(
-                        "frame walk did not reach base: expected 0x{:x}, got 0x{:x}",
-                        self.ctx.base_frame.as_usize(),
-                        self.last_frame_addr.as_usize(),
-                    )
-                },
-            );
+            self.unwinder
+                .core
+                .record_sample_error(SampleErrorKind::FrameChainIncomplete);
             return FrameChainTermination::IncompleteWalk {
                 expected_base: self.ctx.base_frame,
                 got: self.last_frame_addr,

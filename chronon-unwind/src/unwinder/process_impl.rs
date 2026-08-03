@@ -898,13 +898,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         match result {
             Ok(state) => Some(state),
-            Err(error) => {
+            Err(_) => {
                 self.core
-                    .stats
-                    .error_stats
-                    .record_with_log(SampleErrorKind::NativeRegisterCapture, || {
-                        format!("native register capture failed for tid {tid}: {error}")
-                    });
+                    .record_sample_error(SampleErrorKind::NativeRegisterCapture);
                 None
             }
         }
@@ -1077,26 +1073,15 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         unwind_result: NativeUnwindResult,
     ) -> ProcessedNativeUnwind {
         match unwind_result {
-            Err(e) => {
+            Err(_) => {
                 self.core
-                    .stats
-                    .error_stats
-                    .record_with_log(SampleErrorKind::NativeStackRead, || {
-                        format!("native stack read failed: {e}")
-                    });
+                    .record_sample_error(SampleErrorKind::NativeStackRead);
                 ProcessedNativeUnwind::ReadError
             }
             Ok(native_stack) => {
                 if let Some(kind) = native_stack.framehop_error_kind() {
-                    let truncated = is_fatal_native_truncation(Some(kind));
-                    self.core.stats.error_stats.record_with_log(
-                        sample_error_for_framehop(kind),
-                        || {
-                            format!(
-                                "framehop error during native unwind: {kind:?} (fatal_truncation={truncated})"
-                            )
-                        },
-                    );
+                    self.core
+                        .record_sample_error(sample_error_for_framehop(kind));
                 }
                 if is_fatal_native_truncation(native_stack.framehop_error_kind()) {
                     ProcessedNativeUnwind::FatalTruncation
@@ -1148,15 +1133,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                         self.core.hybrid_buf = hybrid_buf;
                         // Record merge error only when no framehop error explains the failure
                         if framehop_error_kind.is_none() {
-                            let (py_groups, eval_frames) = err.counts();
-                            self.core
-                                .stats
-                                .error_stats
-                                .record_with_log(err.error_kind(), || {
-                                    format!(
-                                        "stack merge alignment failed: python_groups={py_groups}, native_eval_frames={eval_frames}"
-                                    )
-                                });
+                            self.core.record_sample_error(err.error_kind());
                         }
                         NativeMergeResult::MergeFailed(
                             python_frames,
@@ -1199,21 +1176,12 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         Ok(&self.core.stats)
     }
 
-    /// Sample-error counters, available regardless of `collect_stats` since they are
-    /// recorded on every error path and used for rate-limited debug logging.
-    pub fn error_stats(&self) -> &crate::stats::SampleErrorStats {
-        &self.core.stats.error_stats
-    }
-
     fn thread_list_error(&mut self, error: LinkedListWalkError) -> Error {
         let kind = match error {
             LinkedListWalkError::Cycle { .. } => SampleErrorKind::ThreadListCycle,
             LinkedListWalkError::LimitExceeded { .. } => SampleErrorKind::ThreadListTooMany,
         };
-        self.core
-            .stats
-            .error_stats
-            .record_with_log(kind, || format!("invalid Python thread list: {error}"));
+        self.core.record_sample_error(kind);
         Error::InvalidPythonStructure {
             structure: "Python thread list",
             source: Box::new(error),

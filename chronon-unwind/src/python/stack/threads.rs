@@ -537,9 +537,7 @@ fn read_thread_state_for_sample<
         .inspect_err(|_| {
             unwinder
                 .core
-                .stats
-                .error_stats
-                .record(SampleErrorKind::ThreadStateReadFailure);
+                .record_sample_error(SampleErrorKind::ThreadStateReadFailure);
         })?;
 
     unwinder.core.stats.memory_reads += 1;

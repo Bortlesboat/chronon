@@ -1,6 +1,7 @@
 //! Remote process unwinder implementation.
 
 use crate::cache::{CodeObjectCache, FrameCache, FrameCacheConfig, PythonCaches, TLBCCache};
+use crate::stats::SampleErrorKind;
 use crate::{Process, ProcessMemory};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
@@ -185,6 +186,13 @@ impl<P: ProcessMemory, C: ThreadCapture> UnwinderCore<P, C> {
             ))]
             r_debug_reader: None,
         })
+    }
+
+    #[inline]
+    pub(crate) fn record_sample_error(&self, kind: SampleErrorKind) {
+        if self.debug_config.collect_stats {
+            self.stats.error_stats.record(kind);
+        }
     }
 }
 

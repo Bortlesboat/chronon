@@ -37,20 +37,6 @@ pub enum MergeError {
 }
 
 impl MergeError {
-    /// The `(python_groups, eval_frames)` pair that failed to line up.
-    pub(crate) fn counts(&self) -> (usize, usize) {
-        match self {
-            Self::TooManyPythonFrames {
-                python_groups,
-                eval_frames,
-            }
-            | Self::TooFewPythonFrames {
-                python_groups,
-                eval_frames,
-            } => (*python_groups, *eval_frames),
-        }
-    }
-
     pub(crate) fn error_kind(&self) -> SampleErrorKind {
         match self {
             Self::TooManyPythonFrames { .. } => SampleErrorKind::MergeTooManyPythonFrames,

@@ -315,9 +315,9 @@ pub use chronon_unwind::{
     LocationInfo, MockProcess, NativeStackSize, NativeStackSizeError, NativeThreadId,
     NativeUnwindConfig, NoNativeCapture, PhaseTimingStats, Pid, Process, ProcessMemory,
     ProfilingConfig, ProfilingMode, PythonRuntime, PythonUnwindConfig, PythonUnwinder,
-    RemoteAddress, RemoteRead, RemoteUnwinder, Result, SampleErrorKind, SampleErrorSnapshot,
-    SampleErrorStats, StructOffset, TLBCCacheStats, ThreadInfo, ThreadSample, ThreadSelection,
-    ThreadStatus, UnwinderConfig, UnwinderStats, DEFAULT_NATIVE_STACK_SIZE, FRAME_CACHE_MAX_FRAMES,
+    RemoteAddress, RemoteRead, RemoteUnwinder, Result, SampleErrorKind, SampleErrorStats,
+    StructOffset, TLBCCacheStats, ThreadInfo, ThreadSample, ThreadSelection, ThreadStatus,
+    UnwinderConfig, UnwinderStats, DEFAULT_NATIVE_STACK_SIZE, FRAME_CACHE_MAX_FRAMES,
     INTERP_STATE_BUFFER_SIZE, MAX_NATIVE_STACK_SIZE, MAX_PYLONG_DIGITS, SYNTHETIC_FILENAME,
 };
 

@@ -104,16 +104,10 @@ pub fn collect_thread_frame_locals<
                 // frame's locals onto its caller, and contextvars.Context.run
                 // alone is enough to trigger that. A garbage owner still earns
                 // the counter the sampling walk would have given it.
-                if let Ok(Err(FrameSkipReason::GarbageOwner(owner))) = skipped {
-                    unwinder.core.stats.error_stats.record_with_log(
-                        SampleErrorKind::FrameUnknownOwner,
-                        || {
-                            format!(
-                                "interpreter frame with code_object=0x{:x} has invalid owner value {owner}",
-                                code_addr.as_usize(),
-                            )
-                        },
-                    );
+                if let Ok(Err(FrameSkipReason::GarbageOwner(_))) = skipped {
+                    unwinder
+                        .core
+                        .record_sample_error(SampleErrorKind::FrameUnknownOwner);
                 }
             }
         }
