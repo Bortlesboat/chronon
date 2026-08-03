@@ -304,18 +304,40 @@ mod recorder_api {
         assert!(final_count > snapshot_count);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn recorder_propagates_finalize_errors() {
+        // The collector streams to a temporary sidecar and renames it onto the
+        // destination at finish. A pre-existing directory at the destination
+        // makes that rename fail, so finalization errors without leaving a
+        // partial file or orphaned sidecar behind.
         let (_fixture, _stream, sampler) = attached_sampler();
-        let collector = binary_collector(&sampler, Path::new("/dev/full"));
+        let temp = tempfile::tempdir().expect("Failed to create temp directory");
+        let output = temp.path().join("profile.bin");
+        std::fs::create_dir(&output).expect("Failed to create blocking directory");
+
+        let collector = binary_collector(&sampler, &output);
         let recorder = Recorder::new(sampler, collector);
 
         let error = recorder
             .finish()
-            .expect_err("Finalizing to /dev/full should fail");
+            .expect_err("Finalizing onto a directory should fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::IsADirectory);
 
-        assert_eq!(error.raw_os_error(), Some(nix::errno::Errno::ENOSPC as i32));
+        // The blocking directory survives and no temporary sidecar is left in
+        // its parent.
+        assert!(output.is_dir());
+        let leftover: Vec<_> = temp
+            .path()
+            .read_dir()
+            .expect("read temp dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "profile.bin")
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "no sidecar should remain, found: {leftover:?}"
+        );
     }
 }
 

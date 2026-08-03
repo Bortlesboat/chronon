@@ -305,6 +305,13 @@ mod flamegraph_collector {
         assert!(content.contains("[Idle]"), "Should contain synthetic frame");
     }
 
+    #[test]
+    fn test_flamegraph_finish_rename_failure_preserves_dir_and_cleans_up() {
+        assert_finish_onto_directory_is_clean(|_output_path| {
+            Box::new(FlamegraphCollector::new(1234))
+        });
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod hybrid_tests {
         use super::*;

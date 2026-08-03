@@ -196,9 +196,19 @@ impl ProfileWriter<BufWriter<File>> {
     ///
     /// Returns an error if the file cannot be created or the header write fails.
     pub fn create<P: AsRef<Path>>(path: P, options: WriteOptions) -> Result<Self> {
-        let file = File::create(path)?;
-        let writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
-        Self::new(writer, options)
+        Self::from_file(File::create(path)?, options)
+    }
+
+    /// Create a profile writer over an already-open file.
+    ///
+    /// Lets callers that must open the destination themselves (e.g. to reserve a
+    /// collision-free temporary name) hand the file over without reopening it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the placeholder header write fails.
+    pub(crate) fn from_file(file: File, options: WriteOptions) -> Result<Self> {
+        Self::new(BufWriter::with_capacity(WRITE_BUFFER_SIZE, file), options)
     }
 }
 
@@ -523,8 +533,19 @@ impl<W: Write + Seek> ProfileWriter<W> {
     ///
     /// Returns an error if writing the snapshot file fails.
     pub fn snapshot<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
+        self.snapshot_to_file(File::create(path)?)
+    }
+
+    /// Write a self-contained snapshot to an already-open file.
+    ///
+    /// Like [`snapshot`](Self::snapshot) but for callers holding their own file
+    /// (e.g. one opened to reserve a temporary name), avoiding a reopen.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the snapshot fails.
+    pub(crate) fn snapshot_to_file(&mut self, file: File) -> Result<()> {
         self.flush_pending_samples()?;
-        let file = File::create(path)?;
         let mut out = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
         Header::write_placeholder(&mut out)?;
         write_finalized(

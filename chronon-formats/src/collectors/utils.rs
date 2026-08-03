@@ -517,42 +517,82 @@ pub(super) fn create_unique_sidecar<T>(
     }
 }
 
+/// Reserve a fresh, uniquely-named file in `parent`. The name is `.{suffix}.{pid}.{id}`.
+fn reserve_unique_file(parent: &Path, suffix: &str) -> io::Result<(PathBuf, File)> {
+    loop {
+        let id = NEXT_TEMPORARY_ID.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".{suffix}.{}.{id}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) fn write_atomic(
     destination: &Path,
     temporary_suffix: &str,
     capacity: usize,
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> io::Result<()> {
-    let (temporary, file) = create_unique_sidecar(destination, temporary_suffix, |path| {
-        OpenOptions::new().write(true).create_new(true).open(path)
-    })?;
-    let mut cleanup = TemporaryFileGuard::new(temporary);
+    let (cleanup, file) = TemporaryFileGuard::create_file(destination, temporary_suffix)?;
     let mut writer = BufWriter::with_capacity(capacity, file);
     write(&mut writer)?;
     writer.flush()?;
     drop(writer);
 
-    std::fs::rename(cleanup.path(), destination)?;
-    cleanup.disarm();
-    Ok(())
+    cleanup.persist()
 }
 
-struct TemporaryFileGuard {
+/// A file staged at a temporary path that will eventually replace `destination`.
+///
+/// Deletes the temporary file on drop unless it has been persisted. Streaming
+/// collectors write into [`Self::path`] for the whole run and call
+/// [`Self::persist`] to promote it onto `destination` once the output is
+/// complete. Any early return — an I/O error, a panic, dropping the collector
+/// without finishing — unlinks the temporary instead of leaving a partial file
+/// at the destination name.
+pub(super) struct TemporaryFileGuard {
     path: PathBuf,
+    destination: PathBuf,
     armed: bool,
 }
 
 impl TemporaryFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+    pub(super) fn new(path: PathBuf, destination: PathBuf) -> Self {
+        Self {
+            path,
+            destination,
+            armed: true,
+        }
     }
 
-    fn path(&self) -> &Path {
+    /// Reserve a temporary file beside `destination` and wrap it in a guard.
+    pub(super) fn create_file(destination: &Path, suffix: &str) -> io::Result<(Self, File)> {
+        let destination = std::path::absolute(destination)?;
+        let parent: &Path = destination.parent().unwrap_or_else(|| Path::new("."));
+        let (path, file) = reserve_unique_file(parent, suffix)?;
+        Ok((Self::new(path, destination), file))
+    }
+
+    pub(super) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn disarm(&mut self) {
+    /// Rename the temporary file onto its destination, consuming the guard.
+    ///
+    /// The guard is disarmed only after a successful rename, so a rename failure
+    /// drops the still-armed guard: [`Drop`] removes the temporary and any
+    /// pre-existing file at the destination survives untouched. Taking `self` by
+    /// value makes a double-persist or post-persist use a compile error.
+    pub(super) fn persist(mut self) -> io::Result<()> {
+        if let Ok(existing) = std::fs::metadata(&self.destination) {
+            std::fs::set_permissions(&self.path, existing.permissions())?;
+        }
+        std::fs::rename(&self.path, &self.destination)?;
         self.armed = false;
+        Ok(())
     }
 }
 
@@ -712,11 +752,10 @@ pub fn insert_process_name<S: std::hash::BuildHasher>(
 mod tests {
     use super::*;
 
-    fn temporary_files(parent: &Path, destination: &Path, suffix: &str) -> Vec<PathBuf> {
-        let prefix = format!(
-            "{destination}.{suffix}.",
-            destination = destination.file_name().unwrap().to_string_lossy()
-        );
+    fn temporary_files(parent: &Path, suffix: &str) -> Vec<PathBuf> {
+        // Reserved temp names are `.{suffix}.{pid}.{id}`, independent of the
+        // destination basename.
+        let prefix = format!(".{suffix}.");
         parent
             .read_dir()
             .unwrap()
@@ -740,7 +779,7 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.to_string(), "injected write failure");
-        assert!(temporary_files(parent.path(), &destination, "final.tmp").is_empty());
+        assert!(temporary_files(parent.path(), "final.tmp").is_empty());
         assert!(!destination.exists());
     }
 
@@ -755,7 +794,7 @@ mod tests {
         })
         .unwrap_err();
 
-        assert!(temporary_files(parent.path(), &destination, "final.tmp").is_empty());
+        assert!(temporary_files(parent.path(), "final.tmp").is_empty());
         assert!(destination.is_dir());
     }
 
@@ -770,7 +809,106 @@ mod tests {
         .unwrap();
 
         assert_eq!(std::fs::read(&destination).unwrap(), b"complete");
-        assert!(temporary_files(parent.path(), &destination, "final.tmp").is_empty());
+        assert!(temporary_files(parent.path(), "final.tmp").is_empty());
+    }
+
+    #[test]
+    fn temporary_file_guard_persist_renames_and_disarms() {
+        let parent = tempfile::tempdir().unwrap();
+        let temporary = parent.path().join("scratch.tmp");
+        let destination = parent.path().join("final");
+        std::fs::write(&temporary, b"payload").unwrap();
+
+        let guard = TemporaryFileGuard::new(temporary.clone(), destination.clone());
+        guard.persist().unwrap();
+
+        assert!(!temporary.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn temporary_file_guard_removes_temporary_on_drop() {
+        let parent = tempfile::tempdir().unwrap();
+        let temporary = parent.path().join("scratch.tmp");
+        let destination = parent.path().join("final");
+        std::fs::write(&temporary, b"payload").unwrap();
+
+        drop(TemporaryFileGuard::new(temporary.clone(), destination));
+
+        assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn temporary_file_guard_failed_persist_keeps_temporary_armed() {
+        let parent = tempfile::tempdir().unwrap();
+        let temporary = parent.path().join("scratch.tmp");
+        std::fs::write(&temporary, b"payload").unwrap();
+        // A pre-existing directory at the destination makes the rename fail.
+        let destination = parent.path().join("final");
+        std::fs::create_dir(&destination).unwrap();
+
+        let guard = TemporaryFileGuard::new(temporary.clone(), destination.clone());
+        // `persist` consumes the guard; on the failed rename it drops still
+        // armed, removing the temporary and leaving the destination untouched.
+        assert!(guard.persist().is_err());
+
+        assert!(!temporary.exists());
+        assert!(destination.is_dir());
+    }
+
+    #[test]
+    fn create_file_reserves_a_temporary_beside_the_destination() {
+        let parent = tempfile::tempdir().unwrap();
+        let destination = parent.path().join("profile.json");
+
+        let (guard, _file) = TemporaryFileGuard::create_file(&destination, "final.tmp").unwrap();
+
+        // Reserved in the destination's own directory, under a short name that
+        // does not embed the destination basename.
+        assert_eq!(guard.path().parent(), Some(parent.path()));
+        let name = guard.path().file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(".final.tmp."), "{name}");
+        assert!(!name.contains("profile.json"), "{name}");
+        assert!(guard.path().exists());
+    }
+
+    #[test]
+    fn create_file_tolerates_a_destination_basename_near_name_max() {
+        let parent = tempfile::tempdir().unwrap();
+        // A valid destination basename right up against NAME_MAX (255 on Linux).
+        // Appending the temp suffix onto this basename would overflow it; the
+        // parent-anchored short name must not.
+        let destination = parent.path().join("z".repeat(255));
+
+        let (guard, _file) =
+            TemporaryFileGuard::create_file(&destination, "chronon.tmp").expect("reserve temp");
+        assert!(guard.path().exists());
+        guard.persist().unwrap();
+        assert!(destination.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_carries_the_previous_destination_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let destination = parent.path().join("profile.bin");
+        // A pre-existing 0600 file at the destination.
+        std::fs::write(&destination, b"old").unwrap();
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (guard, mut file) = TemporaryFileGuard::create_file(&destination, "final.tmp").unwrap();
+        file.write_all(b"new").unwrap();
+        drop(file);
+        guard.persist().unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new");
+        let mode = std::fs::metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "existing mode must be carried over");
     }
 
     #[test]
@@ -803,7 +941,7 @@ mod tests {
             std::fs::read(&destination).unwrap().as_slice(),
             b"first" | b"second"
         ));
-        assert!(temporary_files(parent.path(), &destination, "final.tmp").is_empty());
+        assert!(temporary_files(parent.path(), "final.tmp").is_empty());
     }
 
     #[test]

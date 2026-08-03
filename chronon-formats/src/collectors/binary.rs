@@ -9,17 +9,23 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
+use chronon_unwind::{FrameList, FrameRef};
+
 use super::binary_format::{
     Error as BinaryError, ProfileFramePosition, ProfileProcessId, ProfileWriter,
     Result as BinaryResult, StatusFlags, WriteOptions,
 };
 use super::stacks::{FrameFilters, ImportlibFrameCache};
-use super::utils::unknown_pc_name;
-use chronon_unwind::types::{FrameList, FrameRef};
+use super::utils::{unknown_pc_name, TemporaryFileGuard};
 
 use super::{Collector, SampleInterval};
 
 /// Binary collector that writes stack samples to the binary format.
+///
+/// Samples stream to a temporary sidecar for the whole run; `finish` finalizes
+/// that sidecar and renames it onto the destination, so a failed or dropped run
+/// never leaves a file with an unpatched placeholder header at the destination
+/// name.
 pub struct BinaryCollector {
     writer: ProfileWriter<BufWriter<File>>,
     frame_indices: Vec<u32>,
@@ -27,6 +33,7 @@ pub struct BinaryCollector {
     filters: FrameFilters,
     positions: bool,
     importlib_cache: ImportlibFrameCache,
+    guard: TemporaryFileGuard,
 }
 
 impl BinaryCollector {
@@ -47,7 +54,8 @@ impl BinaryCollector {
             WriteOptions::no_compression()
         };
 
-        let mut writer = ProfileWriter::create(output, write_options)?;
+        let (guard, file) = TemporaryFileGuard::create_file(output.as_ref(), "chronon.tmp")?;
+        let mut writer = ProfileWriter::from_file(file, write_options)?;
 
         writer.set_python_version(python_version.0, python_version.1, python_version.2);
         writer.set_start_timestamp(start_timestamp_us);
@@ -60,6 +68,7 @@ impl BinaryCollector {
             filters: FrameFilters::default(),
             positions: false,
             importlib_cache: ImportlibFrameCache::default(),
+            guard,
         })
     }
 
@@ -73,9 +82,13 @@ impl BinaryCollector {
     }
 
     /// Write a snapshot to a filesystem path while keeping the collector open.
+    ///
+    /// The snapshot is finalized in a sidecar and renamed into place, so a
+    /// failed snapshot never leaves a partial file at `output`.
     pub fn snapshot_path(&mut self, output: &Path) -> std::io::Result<()> {
-        self.writer.snapshot(output)?;
-        Ok(())
+        let (snap_guard, file) = TemporaryFileGuard::create_file(output, "chronon.snap.tmp")?;
+        self.writer.snapshot_to_file(file)?;
+        snap_guard.persist()
     }
 
     /// Record one sample, dropping empty or fully filtered stacks.
@@ -211,8 +224,9 @@ impl Collector for BinaryCollector {
     }
 
     fn finish(self: Box<Self>, _output: &str) -> std::io::Result<()> {
-        self.writer.finish()?;
-        Ok(())
+        let Self { writer, guard, .. } = *self;
+        writer.finish()?;
+        guard.persist()
     }
 
     fn sample_count(&self) -> u64 {

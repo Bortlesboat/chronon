@@ -197,8 +197,8 @@ mod chrometrace_collector {
 
     #[test]
     fn test_chrometrace_empty_no_output() {
-        // GIVEN
-        let (_temp, output_path) = temp_output_path();
+        // GIVEN a destination that does not yet exist
+        let (_dir, output_path) = absent_output_path();
         let collector = new_chrometrace_collector(&output_path);
 
         // WHEN
@@ -206,11 +206,39 @@ mod chrometrace_collector {
             .finish(&output_path)
             .expect("Failed to finish empty collector");
 
-        // THEN
+        // THEN the destination is never created, and no sidecar is left behind
         assert!(
             !std::path::Path::new(&output_path).exists(),
-            "Empty collector should remove output file"
+            "Empty collector must not create the output file"
         );
+        assert!(
+            leftover_temp_sidecars(&output_path).is_empty(),
+            "Empty collector must not leave a temporary sidecar"
+        );
+    }
+
+    #[test]
+    fn test_chrometrace_empty_preserves_existing_output() {
+        // GIVEN a pre-existing file at the destination, in an isolated directory
+        // so the sidecar check can't observe other tests' temporaries (reserved
+        // names are destination-independent).
+        let dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let output_path = dir.path().join("profile.out").to_string_lossy().to_string();
+        std::fs::write(&output_path, b"previous profile").unwrap();
+        let collector = new_chrometrace_collector(&output_path);
+
+        // WHEN an empty run finishes
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("Failed to finish empty collector");
+
+        // THEN the prior file is left untouched (not clobbered or deleted)
+        assert_eq!(
+            std::fs::read(&output_path).unwrap(),
+            b"previous profile",
+            "Empty run must not overwrite an existing file"
+        );
+        assert!(leftover_temp_sidecars(&output_path).is_empty());
     }
 
     #[test]
@@ -663,8 +691,8 @@ mod chrometrace_collector {
 
     #[test]
     fn test_chrometrace_all_importlib_filtered_emits_no_events() {
-        // GIVEN
-        let (_temp, output_path) = temp_output_path();
+        // GIVEN a destination that does not yet exist
+        let (_dir, output_path) = absent_output_path();
         let mut collector = new_chrometrace_collector(&output_path).with_hide_importlib(true);
         let frames = importlib_only_frames();
         let status = ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU;
@@ -676,12 +704,13 @@ mod chrometrace_collector {
         assert_eq!(collector.sample_count(), 0);
         Box::new(collector).finish(&output_path).unwrap();
 
-        // THEN — finish() must delete the output when sample_count is 0, so
+        // THEN — finish() must not create the output when sample_count is 0, so
         // Perfetto isn't handed a phantom-event trace.
         assert!(
             !std::path::Path::new(&output_path).exists(),
-            "output file must be removed when no samples were recorded"
+            "output file must not be created when no samples were recorded"
         );
+        assert!(leftover_temp_sidecars(&output_path).is_empty());
     }
 
     #[test]
@@ -926,5 +955,42 @@ mod chrometrace_collector {
         assert_eq!(event["args"]["col"].as_i64(), Some(7));
         assert_eq!(event["args"]["module"].as_str(), Some("libnative.so"));
         assert_eq!(event["args"]["offset"].as_u64(), Some(0x123));
+    }
+
+    #[test]
+    fn test_chrometrace_drop_without_finish_leaves_no_files() {
+        // GIVEN a collector with recorded samples that is never finished
+        let (_dir, output_path) = absent_output_path();
+        let mut collector = new_chrometrace_collector(&output_path);
+        let frames = vec![make_frame("worker", "app.py", 10)];
+        collector
+            .collect(
+                0,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::ON_CPU,
+            )
+            .unwrap();
+
+        // WHEN it is dropped without calling finish
+        drop(collector);
+
+        // THEN neither the destination nor any sidecar remains
+        assert!(
+            !std::path::Path::new(&output_path).exists(),
+            "dropping without finish must not leave a file at the destination"
+        );
+        assert!(
+            leftover_temp_sidecars(&output_path).is_empty(),
+            "dropping without finish must remove the streaming sidecar"
+        );
+    }
+
+    #[test]
+    fn test_chrometrace_finish_rename_failure_preserves_dir_and_cleans_up() {
+        assert_finish_onto_directory_is_clean(|output_path| {
+            Box::new(new_chrometrace_collector(output_path))
+        });
     }
 }

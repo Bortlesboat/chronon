@@ -1223,4 +1223,41 @@ mod binary_collector {
             assert_eq!(sample.frames.len(), 100);
         }
     }
+
+    #[test]
+    fn test_binary_drop_without_finish_leaves_no_files() {
+        // GIVEN a collector with recorded samples that is never finished
+        let (_dir, output_path) = absent_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        let frames = vec![make_frame("worker", "app.py", 10)];
+        collector
+            .collect(
+                1,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .unwrap();
+
+        // WHEN it is dropped without calling finish
+        drop(collector);
+
+        // THEN neither the destination nor any sidecar remains
+        assert!(
+            !std::path::Path::new(&output_path).exists(),
+            "dropping without finish must not leave a file at the destination"
+        );
+        assert!(
+            leftover_temp_sidecars(&output_path).is_empty(),
+            "dropping without finish must remove the streaming sidecar"
+        );
+    }
+
+    #[test]
+    fn test_binary_finish_rename_failure_preserves_dir_and_cleans_up() {
+        assert_finish_onto_directory_is_clean(|output_path| {
+            Box::new(new_binary_collector(output_path))
+        });
+    }
 }

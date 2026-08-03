@@ -137,8 +137,14 @@ pub struct ReplaySampleInfo {
 /// In particular, the JSON collectors that can grow with sample count should
 /// not assemble the complete output file in memory before writing it. Gecko
 /// and Speedscope keep sample history on disk and serialize from spool files
-/// during snapshot/finalize, while Chrometrace writes directly to the final
-/// file as events are observed.
+/// during snapshot/finalize, while Chrometrace streams events to a temporary
+/// sidecar as they are observed and renames it onto the destination at finish.
+///
+/// Collectors that write a local file must leave the destination path holding
+/// only a complete file: a failed or dropped run must leave the previous file
+/// (or nothing) rather than a partial output at the destination name. The
+/// shared `utils::write_atomic` helper and `utils::TemporaryFileGuard` provide
+/// the temp-then-rename machinery every local-file collector uses.
 pub trait Collector {
     /// Process a single profiling sample.
     ///
@@ -167,6 +173,10 @@ pub trait Collector {
     }
 
     /// Finalize and write output, consuming the collector.
+    ///
+    /// Streaming collectors (e.g. binary, chrometrace) bind their destination
+    /// at construction and ignore `output` here. Non-streaming collectors write
+    /// to `output`.
     ///
     /// # Errors
     /// Returns an I/O error if writing the output fails.

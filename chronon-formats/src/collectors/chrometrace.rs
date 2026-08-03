@@ -11,8 +11,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use chronon_unwind::python::stack::ThreadStatus;
 use chronon_unwind::types::{FrameList, FrameRef};
 
+use std::path::Path;
+
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
-use super::utils::{remove_file_quiet, write_escaped_json, Separator, ThreadKey};
+use super::utils::{write_escaped_json, Separator, TemporaryFileGuard, ThreadKey};
 use super::FrameFilters;
 use super::{Collector, OpcodeLabels};
 
@@ -353,10 +355,12 @@ impl ThreadState {
 
 /// Collector that streams stack samples to Chrome Trace Event JSON.
 ///
-/// Invariant: this collector writes directly to the destination file and must
-/// never assemble the full trace JSON in memory.
+/// Invariant: this collector must never assemble the full trace JSON in memory.
+/// It streams events to a temporary sidecar for the whole run and renames that
+/// sidecar onto the destination only once [`finish`](Collector::finish)
+/// completes, so a failed or dropped run never leaves a truncated file at the
+/// destination name.
 pub struct ChrometraceCollector {
-    output_path: PathBuf,
     sample_interval_us: u64,
     sample_count: u64,
 
@@ -367,6 +371,7 @@ pub struct ChrometraceCollector {
     filters: FrameFilters,
     opcode_labels: Option<Rc<OpcodeLabels>>,
     process_names: FxHashMap<i32, String>,
+    guard: TemporaryFileGuard,
 }
 
 impl ChrometraceCollector {
@@ -379,16 +384,15 @@ impl ChrometraceCollector {
         _start_timestamp_us: u64,
         sample_interval_us: super::SampleInterval,
     ) -> io::Result<Self> {
-        let output_path = output.into();
-        let file = File::create(&output_path)?;
-        // Stream directly to the final output file; no in-memory trace assembly.
+        // Stream to a temporary sidecar; `finish` renames it onto the
+        // destination. No in-memory trace assembly.
+        let (guard, file) = TemporaryFileGuard::create_file(&output.into(), "chrometrace.tmp")?;
         let mut writer = BufWriter::with_capacity(OUTPUT_BUF_CAPACITY, file);
         writer.write_all(br#"{"traceEvents":["#)?;
 
         let trace = TraceWriter::new(writer);
 
         Ok(Self {
-            output_path,
             sample_interval_us: super::effective_sample_interval_us(sample_interval_us),
             sample_count: 0,
             interner: FrameInterner::new(),
@@ -398,6 +402,7 @@ impl ChrometraceCollector {
             filters: FrameFilters::default(),
             opcode_labels: None,
             process_names: FxHashMap::default(),
+            guard,
         })
     }
 
@@ -530,22 +535,32 @@ impl Collector for ChrometraceCollector {
         }
 
         self.trace.writer.flush()?;
-        std::fs::copy(&self.output_path, output)?;
 
-        let mut file = std::fs::OpenOptions::new().append(true).open(output)?;
+        // Build the snapshot in its own sidecar and rename it into place, so a
+        // failed snapshot never leaves a partial file at `output`.
+        let (snap_guard, mut file) =
+            TemporaryFileGuard::create_file(Path::new(output), "chrometrace.snap.tmp")?;
+
+        let mut source = File::open(self.guard.path())?;
+        io::copy(&mut source, &mut file)?;
+
+        // Append the closing events to complete the snapshot.
+        let mut snap_writer = BufWriter::with_capacity(OUTPUT_BUF_CAPACITY, file);
         self.collect_sorted_thread_ids();
         Self::write_closing_events(
             &self.threads,
             &self.thread_ids_scratch,
             self.sample_interval_us,
-            &mut file,
+            &mut snap_writer,
         )?;
-        file.flush()
+        snap_writer.flush()?;
+        drop(snap_writer);
+
+        snap_guard.persist()
     }
 
     fn finish(mut self: Box<Self>, _output: &str) -> io::Result<()> {
         if self.sample_count == 0 {
-            remove_file_quiet(&self.output_path);
             return Ok(());
         }
 
@@ -558,7 +573,10 @@ impl Collector for ChrometraceCollector {
         )?;
         self.trace.writer.flush()?;
 
-        Ok(())
+        // Move the guard out so `persist` can consume it; the rest of `self`
+        // drops here.
+        let Self { guard, .. } = *self;
+        guard.persist()
     }
 
     fn set_process_name(&mut self, process_id: i32, process_name: &str) {

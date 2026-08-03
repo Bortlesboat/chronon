@@ -7,10 +7,14 @@ pub mod formatting;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs::File;
 use std::hash::BuildHasher;
 use std::io;
 use std::path::Path;
+
+use crate::collectors::utils::write_atomic;
+
+/// Buffer size for the atomic SVG write.
+const FLAMEGRAPH_IO_CAPACITY: usize = 256 * 1024;
 
 /// Write collapsed stack format to the output file and generate SVG.
 ///
@@ -32,16 +36,19 @@ pub fn write_flamegraph_svg<S: BuildHasher>(
     options.title = format!("Python Flamegraph - PID {pid} ({sample_count} samples)");
     options.count_name = "samples".to_string();
 
-    let mut output_file = File::create(output)?;
-
     let lines: Vec<&str> = collapsed_lines
         .iter()
         .map(std::string::String::as_str)
         .collect();
-    inferno::flamegraph::from_lines(&mut options, lines, &mut output_file)
-        .map_err(io::Error::other)?;
 
-    Ok(())
+    write_atomic(
+        Path::new(output),
+        "flamegraph.tmp",
+        FLAMEGRAPH_IO_CAPACITY,
+        |writer| {
+            inferno::flamegraph::from_lines(&mut options, lines, writer).map_err(io::Error::other)
+        },
+    )
 }
 
 /// Generate a sequenced snapshot filename from a base output path.

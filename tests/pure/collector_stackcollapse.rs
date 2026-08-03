@@ -530,4 +530,11 @@ mod stackcollapse_collector {
             "Should contain full path: {content}"
         );
     }
+
+    #[test]
+    fn test_stackcollapse_finish_rename_failure_preserves_dir_and_cleans_up() {
+        assert_finish_onto_directory_is_clean(|_output_path| {
+            Box::new(StackCollapseCollector::new())
+        });
+    }
 }

@@ -11,12 +11,17 @@
 //! This is the standard input format for Brendan Gregg's FlameGraph tools
 //! and many other profiling visualization tools.
 
-use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::rc::Rc;
 
 use super::stacks::{FrameFilters, StackCounts};
 use super::{Collector, OpcodeLabels};
+use std::path::Path;
+
+use super::utils::write_atomic;
+
+/// Buffer size for the atomic collapsed-stack write.
+const IO_BUF_CAPACITY: usize = 256 * 1024;
 
 /// Collector that writes collapsed/folded stack traces as plain text.
 pub struct StackCollapseCollector {
@@ -68,18 +73,21 @@ impl StackCollapseCollector {
             .collect();
         lines.sort_unstable_by_key(|(stack, _)| *stack);
 
-        let file = File::create(output)?;
-        let mut writer = BufWriter::new(file);
-        let mut itoa_buf = itoa::Buffer::new();
-
-        for (stack, count) in lines {
-            writer.write_all(stack.as_bytes())?;
-            writer.write_all(b" ")?;
-            writer.write_all(itoa_buf.format(count).as_bytes())?;
-            writer.write_all(b"\n")?;
-        }
-
-        writer.flush()
+        write_atomic(
+            Path::new(output),
+            "collapse.tmp",
+            IO_BUF_CAPACITY,
+            |writer| {
+                let mut itoa_buf = itoa::Buffer::new();
+                for (stack, count) in lines {
+                    writer.write_all(stack.as_bytes())?;
+                    writer.write_all(b" ")?;
+                    writer.write_all(itoa_buf.format(count).as_bytes())?;
+                    writer.write_all(b"\n")?;
+                }
+                Ok(())
+            },
+        )
     }
 }
 

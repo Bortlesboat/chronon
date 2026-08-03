@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
+use std::path::Path;
 use std::rc::Rc;
 
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 
 use chronon::python::stack::ThreadStatus;
 use chronon::types::{FrameInfo, FrameList, LocationInfo};
@@ -93,6 +94,72 @@ pub fn temp_output_path() -> (NamedTempFile, String) {
     let temp_file = NamedTempFile::new().expect("Failed to create temp file");
     let path = temp_file.path().to_string_lossy().to_string();
     (temp_file, path)
+}
+
+/// A destination path inside a fresh temp directory that does **not** yet exist.
+///
+/// Unlike [`temp_output_path`], nothing is created at the returned path, so a
+/// collector that never renames its sidecar leaves the destination absent.
+pub fn absent_output_path() -> (TempDir, String) {
+    let dir = tempfile::tempdir().expect("Failed to create temp dir");
+    let path = dir.path().join("profile.out").to_string_lossy().to_string();
+    (dir, path)
+}
+
+/// Count files in `path`'s parent directory whose name marks them a collector
+/// temporary sidecar (`.<suffix>.tmp.<pid>.<id>`, including `.snap.tmp.`
+/// variants). The reserved name is short and destination-independent, so this
+/// matches any dot-prefixed `.tmp.` file in the directory. Used to assert a
+/// failed or dropped run leaves no orphan.
+pub fn leftover_temp_sidecars(path: &str) -> Vec<String> {
+    let dest = Path::new(path);
+    let Some(parent) = dest.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = parent.read_dir() else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with('.') && name.contains(".tmp."))
+        .collect()
+}
+
+/// Assert that finalizing a collector onto a path already occupied by a
+/// directory fails cleanly: the rename reports `IsADirectory`, the directory
+/// survives, and no temporary sidecar is orphaned. `build` constructs the
+/// collector for the (directory) destination path — collectors bind their
+/// output either at construction or at `finish`, so the path is handed in here.
+pub fn assert_finish_onto_directory_is_clean<F>(build: F)
+where
+    F: FnOnce(&str) -> Box<dyn Collector>,
+{
+    // GIVEN a destination that is a pre-existing directory, so the finalize
+    // rename cannot succeed.
+    let dir = TempDir::new().expect("Failed to create temp dir");
+    let output_path = dir.path().join("profile.out");
+    std::fs::create_dir(&output_path).expect("Failed to create blocking directory");
+    let output_path = output_path.to_string_lossy().to_string();
+
+    let mut collector = build(&output_path);
+    let frames = vec![make_frame("worker", "app.py", 10)];
+    collector
+        .collect(
+            1,
+            1,
+            1_000_000,
+            &make_frame_list(&frames),
+            ThreadStatus::ON_CPU,
+        )
+        .unwrap();
+
+    // WHEN finish fails to rename onto the directory THEN the directory survives
+    // and no sidecar leaks.
+    let err = collector.finish(&output_path).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
+    assert!(std::path::Path::new(&output_path).is_dir());
+    assert!(leftover_temp_sidecars(&output_path).is_empty());
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
