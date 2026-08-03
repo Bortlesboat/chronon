@@ -191,7 +191,7 @@ impl SampleRun {
 /// In particular, the JSON collectors that can grow with sample count should
 /// not assemble the complete output file in memory before writing it. Gecko
 /// and Speedscope keep sample history on disk and serialize from spool files
-/// during snapshot/finalize, while Chrometrace streams events to a temporary
+/// during snapshot/finalize, while Chrometrace streams packets to a temporary
 /// sidecar as they are observed and renames it onto the destination at finish.
 ///
 /// Collectors that write a local file must leave the destination path holding

@@ -1,4 +1,4 @@
-//! Shared frame metadata and interning for structured JSON collectors.
+//! Shared frame metadata and interning for structured collectors.
 //!
 //! This layer owns only sampled Python/native metadata and its content-based
 //! interner. Collector-specific frame kinds, synthetic-file policy, and path

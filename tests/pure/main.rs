@@ -1,5 +1,6 @@
 //! Pure integration tests that require no spawned or attached processes.
 
+mod chrometrace_trace;
 #[path = "../collector_common/mod.rs"]
 mod collector_common;
 #[path = "../fixtures/mod.rs"]

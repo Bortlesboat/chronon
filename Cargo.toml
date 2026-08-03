@@ -30,6 +30,8 @@ memmap2 = "0.9"
 # nix and tracing feature sets differ per crate, so only the version is shared.
 nix = "0.29"
 object = { version = "0.37", default-features = false, features = ["std", "read_core", "elf", "macho", "unaligned"] }
+perfetto_protos = "0.51.1"
+protobuf = "3.7.2"
 rustc-hash = "2.1"
 scroll = "0.12"
 thiserror = "2"
@@ -87,6 +89,8 @@ thiserror.workspace = true
 [dev-dependencies]
 chronon-test-support = { path = "chronon-test-support" }
 divan = "0.1"
+perfetto_protos.workspace = true
+protobuf.workspace = true
 scopeguard = "1.2.0"
 tempfile = "3.10"
 serde = { version = "1.0", features = ["derive"] }

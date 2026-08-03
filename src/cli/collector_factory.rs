@@ -200,7 +200,7 @@ fn build_format_collector(
                 .with_full_filenames(p.full_filenames),
         )),
         OutputFormat::Chrometrace => Ok(Box::new(
-            ChrometraceCollector::new(p.output, p.sample_interval_us)
+            ChrometraceCollector::new(p.output, p.start_timestamp_us, p.sample_interval_us)
                 .map_err(|error| collector_io_error("Chrome trace", error))?
                 .shared(p.filters, labels)
                 .with_full_filenames(p.full_filenames),
