@@ -411,6 +411,15 @@ impl ModuleManager {
         }
     }
 
+    fn compute_mapping_bases(&mut self) {
+        for metadata in self.modules.iter_metadata_mut() {
+            if let Some(info) = metadata.section_info.as_ref() {
+                *metadata.image_base =
+                    resolve_module_image_base(metadata.file_off_start, metadata.avma_range, info);
+            }
+        }
+    }
+
     fn ensure_section_info_loaded(&mut self) {
         let paths: BTreeSet<PathBuf> = self
             .modules

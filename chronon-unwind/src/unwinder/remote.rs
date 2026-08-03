@@ -659,10 +659,67 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         Ok(())
     }
 
+    pub(super) fn prepare_native_unwinder(&mut self) -> Result<()> {
+        let Some(native_unwinder) = self.native_unwinder.as_mut() else {
+            return Ok(());
+        };
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        native_unwinder.prepare_for_sampling(self.core.r_debug_reader.as_ref())?;
+
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        native_unwinder.prepare_for_sampling()?;
+
+        Ok(())
+    }
+
     pub(super) fn process_controller_mut(
         &mut self,
     ) -> Option<&mut chronon_suspend::ProcessController> {
         self.core.process_controller.as_mut()
+    }
+
+    pub(super) fn init_process_exit_watcher(&mut self, pid: i32) {
+        if self.core.process_exit_watcher.is_none() {
+            self.core.process_exit_watcher = process_exit_watcher(pid);
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn init_r_debug_reader(&mut self, pid: i32) {
+        if !self.native_enabled() || self.core.r_debug_reader.is_some() {
+            return;
+        }
+        let Ok(process) = chronon_process::process::linux::LinuxProcess::new(pid) else {
+            return;
+        };
+        self.core.r_debug_reader = match crate::native::RDebugReader::new(pid, process) {
+            Ok(reader) => Some(reader),
+            Err(error) => {
+                tracing::debug!(
+                    target: "chronon::unwinder::native",
+                    pid,
+                    error = %error,
+                    "r_debug polling unavailable"
+                );
+                None
+            }
+        };
+        if self.core.r_debug_reader.is_some() {
+            tracing::debug!(
+                target: "chronon::unwinder::native",
+                "r_debug reader initialized for library change detection"
+            );
+        }
     }
 
     /// Initialize process controller (Linux only).
@@ -682,35 +739,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
 
         controller.seize_all_threads()?;
 
-        // Create r_debug reader for polling-based library change detection
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            if self.native_enabled() {
-                if let Ok(process) = chronon_process::process::linux::LinuxProcess::new(pid) {
-                    self.core.r_debug_reader = match crate::native::RDebugReader::new(pid, process)
-                    {
-                        Ok(reader) => Some(reader),
-                        Err(error) => {
-                            tracing::debug!(
-                                target: "chronon::unwinder::native",
-                                pid,
-                                error = %error,
-                                "r_debug polling unavailable"
-                            );
-                            None
-                        }
-                    };
-                    if self.core.r_debug_reader.is_some() {
-                        tracing::debug!(
-                            target: "chronon::unwinder::native",
-                            "r_debug reader initialized for library change detection"
-                        );
-                    }
-                }
-            }
-        }
-
-        self.core.process_exit_watcher = process_exit_watcher(pid);
+        self.init_process_exit_watcher(pid);
 
         self.core.process_controller = Some(controller);
         tracing::debug!(

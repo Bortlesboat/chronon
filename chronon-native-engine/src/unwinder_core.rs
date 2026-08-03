@@ -244,7 +244,7 @@ impl NativeUnwinderCore {
         }
     }
 
-    fn add_framehop_modules_for_path(
+    pub fn add_framehop_modules_for_path(
         &mut self,
         path: PathBuf,
         modules: Box<[framehop::Module<FramehopSectionData>]>,

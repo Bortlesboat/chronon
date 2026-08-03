@@ -229,6 +229,24 @@ impl<C: ThreadCapture, S> RemoteUnwinder<Process, C, S> {
 }
 
 impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
+    fn confirm_exit_during_init(&mut self) -> bool {
+        let pid = self.core.handle.pid().as_raw();
+        match chronon_process::state::confirm_exit_immediate(
+            &mut self.core.process_exit_watcher,
+            chronon_process::Pid::from_raw(pid),
+        ) {
+            Ok(Some(source)) => {
+                tracing::debug!(pid, source, "target exit confirmed during initialization");
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::debug!(pid, error = %error, "process exit confirmation failed");
+                false
+            }
+        }
+    }
+
     /// Initialize the unwinder with the given thread selection.
     ///
     /// Consumes self and returns an initialized unwinder that can perform
@@ -271,6 +289,33 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
         // Initialize process controller for blocking mode or native unwinding.
         // Core files never use a live controller.
         let needs_controller = self.core.profiling_config.blocking || self.native_enabled();
+
+        #[cfg(target_os = "linux")]
+        if needs_controller && !self.is_core_file() && self.process_controller_mut().is_none() {
+            let pid = self.core.handle.pid();
+            self.init_process_exit_watcher(pid.as_raw());
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            self.init_r_debug_reader(pid.as_raw());
+        }
+
+        #[cfg(target_os = "macos")]
+        if needs_controller && self.process_controller_mut().is_none() {
+            let pid = self.core.handle.pid();
+            self.init_process_exit_watcher(pid.as_raw());
+        }
+
+        if let Err(error) = self.prepare_native_unwinder() {
+            if self.confirm_exit_during_init() {
+                let pid = self.core.handle.pid().as_raw();
+                tracing::debug!(
+                    pid,
+                    error = %error,
+                    "target exited during native metadata preparation"
+                );
+                return Err(Error::ProcessNotFound { pid });
+            }
+            return Err(error);
+        }
 
         #[cfg(target_os = "linux")]
         if needs_controller && !self.is_core_file() && self.process_controller_mut().is_none() {

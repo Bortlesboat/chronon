@@ -1043,7 +1043,7 @@ impl SymbolizerWrapper {
 
     /// Load symbol data for every mapped executable image. Address lookup stays
     /// lazy; only the expensive per-image parsing is done up front.
-    pub fn prepare(&mut self) {
+    pub(crate) fn prepare(&mut self) {
         let images = self.executable_images();
 
         #[cfg(target_os = "linux")]

@@ -146,8 +146,62 @@ impl NativeOnlyUnwinder {
 
     pub(super) fn init(&mut self) -> Result<()> {
         self.native_unwinder.refresh_modules()?;
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        self.setup_module_change_reader();
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let preparation = self
+            .native_unwinder
+            .prepare_for_sampling(self.r_debug_reader.as_ref());
+
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let preparation = self.native_unwinder.prepare_for_sampling();
+
+        if let Err(error) = preparation {
+            if self.target_exited() {
+                tracing::debug!(
+                    pid = self.pid,
+                    error = %error,
+                    "target exited during native metadata preparation"
+                );
+                return Err(chronon::Error::ProcessNotFound { pid: self.pid });
+            }
+            return Err(error);
+        }
+
         self.setup_process_controller()?;
         Ok(())
+    }
+
+    fn target_exited(&mut self) -> bool {
+        match chronon_process::state::confirm_exit_immediate(
+            &mut self.exit_watcher,
+            Pid::from_raw(self.pid),
+        ) {
+            Ok(Some(source)) => {
+                tracing::debug!(
+                    pid = self.pid,
+                    source,
+                    "target exit confirmed during initialization"
+                );
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::debug!(pid = self.pid, error = %error, "process exit confirmation failed");
+                false
+            }
+        }
     }
 
     fn drain_events(&mut self) -> bool {
@@ -191,37 +245,35 @@ impl NativeOnlyUnwinder {
         // Seize all threads
         self.controller.seize_all_threads()?;
 
-        // Create r_debug reader for polling-based library change detection
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            match chronon_process::process::linux::LinuxProcess::new(self.pid) {
-                Ok(process) => {
-                    self.r_debug_reader = match chronon_unwind::RDebugReader::new(self.pid, process)
-                    {
-                        Ok(reader) => Some(reader),
-                        Err(error) => {
-                            tracing::debug!(
-                                target: "chronon::unwinder::native",
-                                pid = self.pid,
-                                error = %error,
-                                "r_debug polling unavailable"
-                            );
-                            None
-                        }
-                    };
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        target: "chronon::unwinder::native",
-                        pid = self.pid,
-                        error = %e,
-                        "r_debug polling unavailable: failed to open process handle"
-                    );
-                }
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn setup_module_change_reader(&mut self) {
+        match chronon_process::process::linux::LinuxProcess::new(self.pid) {
+            Ok(process) => {
+                self.r_debug_reader = match chronon_unwind::RDebugReader::new(self.pid, process) {
+                    Ok(reader) => Some(reader),
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "chronon::unwinder::native",
+                            pid = self.pid,
+                            error = %error,
+                            "r_debug polling unavailable"
+                        );
+                        None
+                    }
+                };
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: "chronon::unwinder::native",
+                    pid = self.pid,
+                    error = %error,
+                    "r_debug polling unavailable: failed to open process handle"
+                );
             }
         }
-
-        Ok(())
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -429,8 +481,9 @@ impl CoreNativeOnlyUnwinder {
             return Err(chronon::Error::CoreFileHasNoThreadStates);
         }
 
-        let native_unwinder =
+        let mut native_unwinder =
             NativeUnwinder::for_core_file(core.shared_libs(), native_config.into())?;
+        native_unwinder.prepare_core_file()?;
         let capture = CoreFileCapture::new(thread_states, core);
 
         Ok(Self {

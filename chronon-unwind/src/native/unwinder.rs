@@ -19,6 +19,7 @@ use chronon_process::process::corefile::SharedLibrary;
 use rustc_hash::FxHashSet as HashSet;
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[cfg(target_os = "macos")]
 use chronon_native_engine::DyldModuleManager;
@@ -38,6 +39,9 @@ pub struct NativeUnwinder {
 
     #[cfg(target_os = "macos")]
     module_manager: DyldModuleManager,
+
+    #[cfg(target_os = "macos")]
+    synced_module_generation: Option<u64>,
 
     #[cfg(target_os = "linux")]
     core_module_loader: Option<CoreModuleLoader>,
@@ -118,6 +122,7 @@ impl NativeUnwinder {
     ) -> Result<Self> {
         Ok(Self {
             module_manager,
+            synced_module_generation: None,
             core: NativeUnwinderCore::new(pid, config).map_err(map_native_error)?,
         })
     }
@@ -149,6 +154,155 @@ impl NativeUnwinder {
     #[must_use]
     pub fn stats(&self) -> &NativeUnwinderStats {
         self.core.stats()
+    }
+
+    fn prepare_current_modules(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.core_module_loader.is_none() {
+            for (path, modules) in self.module_manager.prepare_unwind_modules() {
+                self.core.add_framehop_modules_for_path(path, modules);
+            }
+            self.sync_symbol_modules();
+        }
+
+        #[cfg(target_os = "macos")]
+        self.sync_macos_module_snapshot();
+
+        self.core.prepare_symbolization();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_macos_module_snapshot(&mut self) {
+        let generation = self.module_manager.generation();
+        if self.synced_module_generation == Some(generation) {
+            return;
+        }
+        self.core
+            .replace_framehop_modules(self.module_manager.build_framehop_modules());
+        self.sync_symbol_modules();
+        self.synced_module_generation = Some(generation);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_linux_snapshot(&mut self) -> Result<()> {
+        if self.module_manager.generation() == 0 {
+            self.refresh_modules()?;
+        }
+
+        let prepared_generation = self.module_manager.generation();
+        self.prepare_current_modules();
+        self.refresh_modules()?;
+        let current_generation = self.module_manager.generation();
+        if current_generation != prepared_generation {
+            tracing::info!(
+                target: "chronon::unwinder::native",
+                prepared_generation,
+                current_generation,
+                "native module map changed during metadata preparation; preparing latest snapshot"
+            );
+            self.prepare_current_modules();
+        }
+        Ok(())
+    }
+
+    fn timed_preparation(
+        &mut self,
+        source: &'static str,
+        prepare: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let symbolize = self.core.config().symbolize;
+        tracing::info!(
+            target: "chronon::unwinder::native",
+            symbolize,
+            source,
+            "preparing native unwind metadata"
+        );
+        let started_at = Instant::now();
+        let result = prepare(self);
+        let elapsed_ms = started_at.elapsed().as_millis();
+        match &result {
+            Ok(()) => tracing::info!(
+                target: "chronon::unwinder::native",
+                symbolize,
+                source,
+                elapsed_ms,
+                "native unwind metadata prepared"
+            ),
+            Err(error) => tracing::warn!(
+                target: "chronon::unwinder::native",
+                symbolize,
+                source,
+                elapsed_ms,
+                error = %error,
+                "native unwind metadata preparation failed"
+            ),
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    /// Prepare symbol data for an unwinder created by [`Self::for_core_file`].
+    ///
+    /// # Errors
+    /// Returns an error if native metadata preparation fails.
+    pub fn prepare_core_file(&mut self) -> Result<()> {
+        debug_assert!(self.core_module_loader.is_some());
+        self.timed_preparation("core_file", |this| {
+            this.prepare_current_modules();
+            Ok(())
+        })
+    }
+
+    /// Load native unwind and symbol metadata for the current module snapshot.
+    ///
+    /// Does not inspect thread state or produce a sample. Module-map changes
+    /// after preparation are picked up by normal sampling-time polling.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn prepare_for_sampling<P: crate::ProcessMemory>(
+        &mut self,
+        r_debug_reader: Option<&super::RDebugReader<P>>,
+    ) -> Result<()> {
+        if self.core_module_loader.is_some() {
+            return self.prepare_core_file();
+        }
+
+        self.timed_preparation("live_process", |this| {
+            // Establish a baseline so normal sampling-time polling observes any
+            // library change after the prepared module snapshot.
+            this.check_and_refresh_modules(r_debug_reader)?;
+            this.prepare_linux_snapshot()
+        })
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub fn prepare_for_sampling(&mut self) -> Result<()> {
+        if self.core_module_loader.is_some() {
+            return self.prepare_core_file();
+        }
+
+        self.timed_preparation("live_process", Self::prepare_linux_snapshot)
+    }
+
+    /// Load native unwind and symbol metadata for the current module snapshot.
+    ///
+    /// Does not inspect thread state or produce a sample. Module-map changes
+    /// after preparation are picked up by normal sampling-time polling.
+    #[cfg(target_os = "macos")]
+    pub fn prepare_for_sampling(&mut self) -> Result<()> {
+        self.timed_preparation("live_process", |this| {
+            this.refresh_modules()?;
+            this.prepare_current_modules();
+            if this.check_and_refresh_modules()? {
+                this.prepare_current_modules();
+            }
+            Ok(())
+        })
     }
 
     fn sync_symbol_modules(&mut self) {
@@ -239,15 +393,17 @@ impl NativeUnwinder {
             if !refreshed {
                 return Ok(());
             }
-
-            self.core
-                .replace_framehop_modules(self.module_manager.build_framehop_modules());
         }
 
         // Reached only when an actual refresh occurred (both platforms early-return
         // above when nothing changed), so this counts real module-map refreshes.
         self.core.record_module_refresh();
+
+        #[cfg(target_os = "linux")]
         self.sync_symbol_modules();
+
+        #[cfg(target_os = "macos")]
+        self.sync_macos_module_snapshot();
         Ok(())
     }
 
