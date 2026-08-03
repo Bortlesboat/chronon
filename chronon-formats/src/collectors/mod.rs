@@ -25,6 +25,24 @@ pub use speedscope::SpeedscopeCollector;
 pub use stackcollapse::StackCollapseCollector;
 pub use stacks::{is_importlib_frame, FrameFilters};
 
+const SYSCALL_FRAME_PREFIX: &str = "syscall: ";
+const MAX_SYSCALL_LABEL_BYTES: usize = 1024;
+
+#[must_use]
+pub fn blocked_syscall_frame(description: &str) -> chronon_unwind::FrameInfo {
+    let mut label = format!("{SYSCALL_FRAME_PREFIX}{description}");
+    if label.len() > MAX_SYSCALL_LABEL_BYTES {
+        let end = label.floor_char_boundary(MAX_SYSCALL_LABEL_BYTES - '…'.len_utf8());
+        label.truncate(end);
+        label.push('…');
+    }
+    chronon_unwind::FrameInfo::synthetic(&label)
+}
+
+fn is_blocked_syscall_frame(name: &str, file: Option<&str>) -> bool {
+    file == Some(chronon_unwind::SYNTHETIC_FILENAME) && name.starts_with(SYSCALL_FRAME_PREFIX)
+}
+
 macro_rules! frame_filter_builders {
     () => {
         /// Drop native frames marked as Python runtime internals.
@@ -244,7 +262,10 @@ pub mod binary_format;
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_sample_interval_us, DEFAULT_SAMPLE_INTERVAL_US};
+    use super::{
+        blocked_syscall_frame, effective_sample_interval_us, is_blocked_syscall_frame,
+        DEFAULT_SAMPLE_INTERVAL_US,
+    };
 
     #[test]
     fn unspecified_sample_interval_uses_rendering_default() {
@@ -256,5 +277,29 @@ mod tests {
             effective_sample_interval_us(std::num::NonZeroU64::new(250)),
             250
         );
+    }
+
+    #[test]
+    fn blocked_syscall_frame_is_synthetic_and_bounded() {
+        // GIVEN
+        let description = "é".repeat(1024);
+        let description_bytes =
+            super::MAX_SYSCALL_LABEL_BYTES - super::SYSCALL_FRAME_PREFIX.len() - '…'.len_utf8();
+
+        // WHEN
+        let frame = blocked_syscall_frame(&description);
+        let expected = format!(
+            "{}{}…",
+            super::SYSCALL_FRAME_PREFIX,
+            "é".repeat(description_bytes / 'é'.len_utf8())
+        );
+
+        // THEN
+        assert_eq!(frame.func_name.as_ref(), expected.as_str());
+        assert_eq!(frame.file_name.as_ref(), chronon_unwind::SYNTHETIC_FILENAME);
+        assert!(is_blocked_syscall_frame(
+            &frame.func_name,
+            Some(frame.file_name.as_ref())
+        ));
     }
 }

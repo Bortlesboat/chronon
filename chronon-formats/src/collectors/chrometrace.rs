@@ -16,7 +16,7 @@ use std::path::Path;
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
 use super::utils::{write_escaped_json, Separator, TemporaryFileGuard, ThreadKey};
 use super::FrameFilters;
-use super::{Collector, OpcodeLabels};
+use super::{is_blocked_syscall_frame, Collector, OpcodeLabels};
 
 const OUTPUT_BUF_CAPACITY: usize = 256 * 1024;
 const THREAD_IDS_SCRATCH_CAPACITY: usize = 64;
@@ -112,8 +112,20 @@ impl FrameInterner {
         if self.sample_buf.is_empty() {
             return Ok(());
         }
+        let last_is_syscall = self.sample_buf.last().is_some_and(|index| {
+            let frame = &self.table.frames()[*index as usize];
+            is_blocked_syscall_frame(&frame.name, frame.file.as_deref())
+        });
+        let syscall_leaf = if last_is_syscall {
+            self.sample_buf.pop()
+        } else {
+            None
+        };
         let gil_state_idx = self.get_or_create_gil_state_frame(status)?;
         self.sample_buf.push(gil_state_idx);
+        if let Some(syscall_leaf) = syscall_leaf {
+            self.sample_buf.push(syscall_leaf);
+        }
         Ok(())
     }
 }
@@ -589,5 +601,37 @@ impl Collector for ChrometraceCollector {
 
     fn sample_count(&self) -> u64 {
         self.sample_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chronon_unwind::{FrameInfo, FrameList};
+
+    use super::{FrameFilters, FrameInterner, ThreadStatus};
+
+    #[test]
+    fn syscall_frame_remains_the_leaf_after_gil_state() {
+        // GIVEN
+        let stack = FrameList::owned(vec![FrameInfo::synthetic("<module>")])
+            .with_leaf_frame(FrameInfo::synthetic("syscall: read(/tmp/input)"));
+        let mut interner = FrameInterner::new();
+
+        // WHEN
+        interner
+            .process_frames(
+                stack.iter_all_flamegraph_order(),
+                ThreadStatus::empty(),
+                FrameFilters::default(),
+            )
+            .expect("intern stack");
+
+        // THEN
+        let names = interner
+            .sample_buf
+            .iter()
+            .map(|index| interner.frames()[*index as usize].name.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["<module>", "<NO GIL>", "syscall: read(/tmp/input)"]);
     }
 }
