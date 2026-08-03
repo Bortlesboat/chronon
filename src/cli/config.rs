@@ -32,7 +32,7 @@ fn memory_reader_from_env() -> chronon::LinuxMemoryReader {
     }
 }
 
-fn attach_options_from_env() -> chronon_process::ProcessAttachOptions {
+pub(crate) fn attach_options_from_env() -> chronon_process::ProcessAttachOptions {
     let options = chronon_process::ProcessAttachOptions::default();
     #[cfg(target_os = "linux")]
     let options = options.with_memory_reader(memory_reader_from_env());

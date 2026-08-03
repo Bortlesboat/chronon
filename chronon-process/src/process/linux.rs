@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 use std::fs::{File, OpenOptions};
 use std::io::{IoSlice, IoSliceMut};
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Map I/O errors from /proc file operations to appropriate Error types.
@@ -34,12 +34,15 @@ pub struct LinuxProcess {
     chosen_reader: LinuxMemoryReader,
 }
 
-/// Lazily opened `/proc/<pid>/mem` handle using positional I/O.
+/// Shared state for Linux process-memory access.
 ///
-/// Reads and writes get their own handle so the read path never has to care
-/// that the write path exists. Each is opened at most once.
+/// `/proc/<pid>/mem` reads and writes get separate lazy handles. The live
+/// thread ID is also shared by clones for `process_vm_readv`.
 struct ProcMemFile {
-    pid: i32,
+    // Memory is process-wide, but Linux memory APIs require a live thread ID.
+    // On ESRCH, this is replaced with a surviving thread ID; successful reads
+    // add no lookup syscalls.
+    memory_tid: AtomicI32,
     reader: RwLock<Option<File>>,
     writer: RwLock<Option<File>>,
 }
@@ -48,7 +51,7 @@ impl ProcMemFile {
     #[must_use]
     fn new(pid: i32) -> Self {
         Self {
-            pid,
+            memory_tid: AtomicI32::new(pid),
             reader: RwLock::new(None),
             writer: RwLock::new(None),
         }
@@ -72,11 +75,12 @@ impl ProcMemFile {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot.is_none() {
+            let pid = self.memory_tid.load(Ordering::Relaxed);
             let file = OpenOptions::new()
                 .read(true)
                 .write(write)
-                .open(format!("/proc/{}/mem", self.pid))
-                .map_err(|error| map_proc_file_error(self.pid, error))?;
+                .open(format!("/proc/{pid}/mem"))
+                .map_err(|error| map_proc_file_error(pid, error))?;
             *slot = Some(file);
         }
         operation(slot.as_ref().expect("proc-mem file was initialized"))
@@ -329,7 +333,32 @@ impl LinuxProcess {
 
     /// Drop cached proc-mem descriptors so the next access reopens the current process image.
     pub fn invalidate_memory_handles(&self) {
+        self.mem_file.memory_tid.store(self.pid, Ordering::Relaxed);
         self.mem_file.invalidate();
+    }
+
+    fn memory_tid(&self) -> i32 {
+        self.mem_file.memory_tid.load(Ordering::Relaxed)
+    }
+
+    fn with_read_retry<T>(&self, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+        match operation() {
+            Err(error) if error.is_process_gone() => {
+                // Stay off this path during normal reads: scan procfs only after ESRCH.
+                let stale = self.memory_tid();
+                let replacement = std::fs::read_dir(format!("/proc/{}/task", self.pid))
+                    .map_err(|source| map_proc_file_error(self.pid, source))?
+                    .filter_map(std::result::Result::ok)
+                    .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+                    .find(|tid| *tid != stale && *tid != self.pid)
+                    .ok_or(Error::ProcessNotFound { pid: self.pid })?;
+                self.mem_file
+                    .memory_tid
+                    .store(replacement, Ordering::Relaxed);
+                operation()
+            }
+            result => result,
+        }
     }
 
     fn uses_proc_mem(&self) -> bool {
@@ -401,7 +430,7 @@ impl LinuxProcess {
             return read_each(self, reads);
         }
 
-        let nix_pid = nix::unistd::Pid::from_raw(self.pid);
+        let nix_pid = nix::unistd::Pid::from_raw(self.memory_tid());
         let bytes_read = {
             let mut local_iov: SmallVec<[IoSliceMut<'_>; 4]> = SmallVec::new();
             let mut remote_iov: SmallVec<[RemoteIoVec; 4]> = SmallVec::new();
@@ -449,7 +478,7 @@ impl LinuxProcess {
     }
 
     fn read_partial_via_process_vm_readv(&self, addr: usize, buf: &mut [u8]) -> Result<usize> {
-        let nix_pid = nix::unistd::Pid::from_raw(self.pid);
+        let nix_pid = nix::unistd::Pid::from_raw(self.memory_tid());
         let mut local_iov = [IoSliceMut::new(buf)];
         let remote_iov = [RemoteIoVec {
             base: addr,
@@ -538,6 +567,47 @@ impl LinuxProcess {
     fn write_via_proc_mem(&self, addr: usize, data: &[u8]) -> Result<()> {
         self.mem_file.write_all_at(addr, data)
     }
+
+    fn read_partial_once(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let addr = addr.as_usize();
+        if self.uses_proc_mem() {
+            return self.read_partial_via_proc_mem(addr, buf);
+        }
+
+        let result = self.read_partial_via_process_vm_readv(addr, buf);
+        match self.with_enosys_fallback(result, || self.read_partial_via_proc_mem(addr, buf)) {
+            Ok(bytes) if bytes > 0 => Ok(bytes),
+            Ok(_) => self.read_partial_by_page(addr, buf),
+            Err(Error::MemoryRead { ref source, .. })
+                if source.raw_os_error() == Some(libc::EFAULT) =>
+            {
+                self.read_partial_by_page(addr, buf)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Read a partial range, failing over to a thread known to be live.
+    ///
+    /// The address space is process-wide; only the syscall's thread ID changes.
+    pub fn read_partial_with_live_tid(
+        &self,
+        live_tid: i32,
+        addr: RemoteAddress,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        let current = self.memory_tid();
+        match self.read_partial_once(addr, buf) {
+            Err(error) if current != live_tid && error.is_process_gone() => {
+                self.mem_file.memory_tid.store(live_tid, Ordering::Relaxed);
+                self.read_partial_once(addr, buf)
+            }
+            result => result,
+        }
+    }
 }
 
 fn format_nul_separated_cmdline(bytes: &[u8]) -> Option<String> {
@@ -602,44 +672,28 @@ pub(super) fn environment_variables(
 
 impl ProcessMemory for LinuxProcess {
     fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<()> {
-        let addr = addr.as_usize();
-        if self.uses_proc_mem() {
-            return self.read_via_proc_mem(addr, buf);
-        }
-
-        let result = self.read_via_process_vm_readv(addr, buf);
-        self.with_enosys_fallback(result, || self.read_via_proc_mem(addr, buf))
+        self.with_read_retry(|| {
+            let addr = addr.as_usize();
+            if self.uses_proc_mem() {
+                return self.read_via_proc_mem(addr, buf);
+            }
+            let result = self.read_via_process_vm_readv(addr, buf);
+            self.with_enosys_fallback(result, || self.read_via_proc_mem(addr, buf))
+        })
     }
 
     fn read_vectored(&self, reads: &mut [RemoteRead<'_>]) -> Result<()> {
-        if self.uses_proc_mem() {
-            return self.read_vectored_via_proc_mem(reads);
-        }
-
-        let result = self.read_vectored_via_process_vm_readv(reads);
-        self.with_enosys_fallback(result, || self.read_vectored_via_proc_mem(reads))
+        self.with_read_retry(|| {
+            if self.uses_proc_mem() {
+                return self.read_vectored_via_proc_mem(reads);
+            }
+            let result = self.read_vectored_via_process_vm_readv(reads);
+            self.with_enosys_fallback(result, || self.read_vectored_via_proc_mem(reads))
+        })
     }
 
     fn read_partial(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let addr = addr.as_usize();
-        if self.uses_proc_mem() {
-            return self.read_partial_via_proc_mem(addr, buf);
-        }
-
-        let result = self.read_partial_via_process_vm_readv(addr, buf);
-        match self.with_enosys_fallback(result, || self.read_partial_via_proc_mem(addr, buf)) {
-            Ok(bytes) if bytes > 0 => Ok(bytes),
-            Ok(_) => self.read_partial_by_page(addr, buf),
-            Err(Error::MemoryRead { ref source, .. })
-                if source.raw_os_error() == Some(libc::EFAULT) =>
-            {
-                self.read_partial_by_page(addr, buf)
-            }
-            Err(error) => Err(error),
-        }
+        self.with_read_retry(|| self.read_partial_once(addr, buf))
     }
 
     fn write(&self, addr: RemoteAddress, data: &[u8]) -> Result<()> {

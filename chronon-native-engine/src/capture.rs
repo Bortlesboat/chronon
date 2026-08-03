@@ -26,7 +26,7 @@ mod linux_live {
         CapturedState, CapturedThreadIdentity, CapturedThreadState, NativeThreadId, NonZeroUsize,
         StackAccess, ThreadCapture,
     };
-    use chronon_process::{CapturedRegs, LinuxProcess, ProcessMemory, RemoteAddress};
+    use chronon_process::{CapturedRegs, LinuxProcess, RemoteAddress};
     use nix::sys::ptrace;
     use nix::unistd::Pid;
     #[cfg(target_arch = "aarch64")]
@@ -124,10 +124,11 @@ mod linux_live {
             sp: u64,
         ) -> chronon_process::Result<(Vec<u8>, usize)> {
             let mut buffer = self.take_stack_buffer();
-            match self
-                .process
-                .read_partial(RemoteAddress::new(sp as usize), &mut buffer)
-            {
+            match self.process.read_partial_with_live_tid(
+                tid,
+                RemoteAddress::new(sp as usize),
+                &mut buffer,
+            ) {
                 Ok(bytes) if bytes > 0 => Ok((buffer, bytes.min(self.stack_size))),
                 Ok(_) => unreachable!("nonempty partial reads never return zero bytes"),
                 Err(source) => Err(source.with_context(format!(

@@ -187,7 +187,10 @@ fn transition_for_event(event: StartupEvent) -> StartupLoopAction {
 
 fn log_startup_exec_observation(pid: i32, attempt: usize) {
     let detected_kind = super::discovery::classify_process_executable(pid);
-    match chronon_process::state::process_image_identity(Pid::from_raw(pid)) {
+    match chronon_process::state::process_image_identity_with_options(
+        Pid::from_raw(pid),
+        crate::cli::config::attach_options_from_env(),
+    ) {
         Ok(Some(image)) => tracing::debug!(
             target: "chronon::startup::probe",
             pid,

@@ -13,7 +13,9 @@ pub(super) use chronon_process::startup::linux::{
 pub(super) use chronon_process::startup::macos::{
     classify_process_executable, process_has_loaded_libpython,
 };
-use chronon_process::state::{process_image_identity, process_liveness, ProcessLiveness};
+use chronon_process::state::{
+    process_image_identity_with_options, process_liveness, ProcessLiveness,
+};
 use chronon_process::Pid;
 use chronon_suspend::ProcessExit;
 
@@ -167,11 +169,14 @@ pub(super) fn try_create_direct_child_target(
 }
 
 pub(in crate::cli::commands::run) fn attached_pid_executable(pid: i32) -> String {
-    process_image_identity(Pid::from_raw(pid))
-        .ok()
-        .flatten()
-        .map(|identity| identity.executable_path().to_owned())
-        .unwrap_or_else(|| format!("pid {pid}"))
+    process_image_identity_with_options(
+        Pid::from_raw(pid),
+        crate::cli::config::attach_options_from_env(),
+    )
+    .ok()
+    .flatten()
+    .map(|identity| identity.executable_path().to_owned())
+    .unwrap_or_else(|| format!("pid {pid}"))
 }
 
 pub(in crate::cli::commands::run) fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {

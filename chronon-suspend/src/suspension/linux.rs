@@ -75,6 +75,22 @@ fn detach_timeout_for_thread_count(thread_count: usize) -> Duration {
         .min(DETACH_TOTAL_TIMEOUT_CAP)
 }
 
+fn thread_stat_is_terminal(stat: &[u8]) -> bool {
+    let Some(close_paren) = stat.iter().rposition(|byte| *byte == b')') else {
+        return false;
+    };
+    matches!(stat.get(close_paren + 2), Some(b'Z' | b'X' | b'x'))
+}
+
+// A zombie leader remains visible in procfs but cannot acknowledge another
+// ptrace stop. Treat it as gone so the live threads can still be detached.
+fn thread_is_terminal(pid: i32, tid: i32) -> bool {
+    match std::fs::read(format!("/proc/{pid}/task/{tid}/stat")) {
+        Ok(stat) => thread_stat_is_terminal(&stat),
+        Err(error) => matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+    }
+}
+
 fn map_proc_task_read_error(pid: i32, path: &str, err: std::io::Error) -> Error {
     match err.kind() {
         std::io::ErrorKind::NotFound => Error::ProcessNotFound { pid },
@@ -878,7 +894,7 @@ impl ProcessController {
                 true
             }
             Err(nix::errno::Errno::ESRCH) => {
-                if self.reap_detach_race(tid) {
+                if self.reap_detach_race(tid) || thread_is_terminal(self.pid, tid) {
                     self.threads.remove(&tid);
                     true
                 } else {
@@ -1078,6 +1094,12 @@ impl ProcessController {
                             return Err(Error::OperationTimedOut {
                                 operation: "wait for PTRACE_INTERRUPT",
                                 target: format!("thread {target}"),
+                            });
+                        }
+                        if thread_is_terminal(self.pid, target) {
+                            self.threads.remove(&target);
+                            return Err(Error::ThreadNotFound {
+                                tid: NativeThreadId::try_from(target)?,
                             });
                         }
                         if chronon_process::state::process_liveness(nix::unistd::Pid::from_raw(
