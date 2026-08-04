@@ -1,16 +1,12 @@
-use std::rc::Rc;
-
 use indicatif::ProgressBar;
 
 use chronon_formats::collectors::binary_format::{
     LendingIterator, ProfileProcessId, ReplayCursor, ReplayRecordRef, StatusFlags,
 };
 use chronon_formats::collectors::{Collector, ReplaySampleInfo};
-use chronon_unwind::native::{
-    HybridFrame, HybridStack, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation,
-};
-use chronon_unwind::types::{FrameInfo, FrameList};
 use chronon_unwind::NativeThreadId;
+use chronon_unwind::{FrameInfo, FrameList};
+use chronon_unwind::{HybridFrame, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation};
 
 use super::types::{
     statusflags_to_threadstatus, ReplayError, ReplayFrame, ReplayNativeFrame, ReplayProgress,
@@ -18,7 +14,7 @@ use super::types::{
 
 pub(super) const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) struct ReplayIdentity {
     pub(super) process_id: i32,
     pub(super) thread_id: u64,
@@ -231,8 +227,8 @@ pub(super) fn materialize_frame_list(
     }
 
     match hybrid_frames {
-        Some(frames) => FrameList::from_hybrid(HybridStack::with_frames(frames)),
-        None => FrameList::from_cache(Rc::new(python_frames)),
+        Some(frames) => FrameList::from_hybrid(frames),
+        None => FrameList::owned(python_frames),
     }
 }
 

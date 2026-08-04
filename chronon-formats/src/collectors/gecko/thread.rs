@@ -16,14 +16,11 @@ pub(super) struct GeckoFrameArgs {
     pub(super) is_python: bool,
 }
 
-#[derive(Clone)]
-pub(super) enum MarkerData {
-    StateTransition {
-        marker_type: &'static str,
-        duration: f64,
-        /// Raw thread ID (not the composite key) for JSON output.
-        tid: u64,
-    },
+pub(super) struct MarkerData {
+    pub(super) marker_type: &'static str,
+    pub(super) duration: f64,
+    /// Raw thread ID (not the composite key) for JSON output.
+    pub(super) tid: u64,
 }
 
 macro_rules! soa_table {

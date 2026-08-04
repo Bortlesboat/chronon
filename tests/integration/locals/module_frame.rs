@@ -100,16 +100,16 @@ fn assert_class_body_locals(threads: LocalFrameDataByThread) {
     );
 }
 
-fn binding_value(frame: &chronon::python::FrameLocals, name: &str) -> Option<String> {
+fn binding_value(frame: &chronon_unwind::FrameLocals, name: &str) -> Option<String> {
     frame
         .bindings
         .iter()
         .find(|binding| binding.name.as_str() == name)
         .map(|binding| {
-            chronon::value_render::render_plain(&binding.value, super::support::TEST_RENDER_WIDTH)
+            super::support::render_plain(&binding.value, super::support::TEST_RENDER_WIDTH)
         })
 }
 
-fn local_value(frame: &chronon::python::FrameLocals, name: &str) -> String {
+fn local_value(frame: &chronon_unwind::FrameLocals, name: &str) -> String {
     binding_value(frame, name).unwrap_or_else(|| panic!("{name} missing"))
 }

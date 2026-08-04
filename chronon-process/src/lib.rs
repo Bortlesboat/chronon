@@ -4,7 +4,7 @@
 //!
 //! - **[`ProcessMemory`]** -- Trait for reading/writing another process's
 //!   memory, with platform backends (ptrace on Linux, Mach VM on macOS,
-//!   Linux core files, and mocks for testing).
+//!   and Linux core files).
 //!
 //! - **Address types** -- [`RemoteAddress`], [`StructOffset`], and
 //!   [`NativeThreadId`] prevent accidentally mixing target-process
@@ -39,28 +39,6 @@
 //! let buf = handle.read_memory(base, 256)?;
 //! println!("first 16 bytes: {:?}", &buf[..16]);
 //! # Ok::<(), chronon_process::Error>(())
-//! ```
-//!
-//! # Testing with a mock process
-//!
-//! ```rust
-//! use chronon_process::{Error, MockProcess, ProcessMemory, RemoteAddress, StructOffset};
-//!
-//! let mock = MockProcess::new(42);
-//!
-//! let base: usize = 0x1000;
-//! mock.set_value(base, 0xDEAD_BEEF_u64);
-//! mock.set_value(base + 8, 0xCAFE_u32);
-//!
-//! let addr = RemoteAddress::new(base);
-//! let ptr = mock.read_u64(addr)?;
-//! assert_eq!(ptr, 0xDEAD_BEEF);
-//!
-//! let tag_addr = addr.checked_offset(StructOffset::new(8))
-//!     .ok_or_else(|| Error::InvalidData("tag address overflow".into()))?;
-//! let tag = mock.read_u32(tag_addr)?;
-//! assert_eq!(tag, 0xCAFE);
-//! # Ok::<(), Error>(())
 //! ```
 //!
 //! # Reading memory from a Linux core file
@@ -99,8 +77,10 @@
 //! + stack memory) for DWARF-based native unwinding:
 //!
 //! ```rust,no_run
-//! use chronon_process::capture::{CapturedState, StackAccess, ThreadCapture};
-//! use chronon_process::{CapturedRegs, NativeThreadId, X86_64Regs};
+//! use chronon_process::capture::{
+//!     CapturedState, CapturedThreadIdentity, StackAccess, ThreadCapture,
+//! };
+//! use chronon_process::{CapturedRegs, X86_64Regs};
 //!
 //! struct ReplayCapture {
 //!     stack_snapshot: Vec<u8>,
@@ -109,19 +89,24 @@
 //! }
 //!
 //! impl ThreadCapture for ReplayCapture {
-//!     fn capture_inner(&self, tid: NativeThreadId) -> chronon_process::Result<CapturedState> {
-//!         let regs = X86_64Regs::new(
-//!             self.instruction_pointer,
-//!             self.stack_base,
-//!             self.stack_base + self.stack_snapshot.len() as u64,
-//!         );
+//!     fn capture_inner(
+//!         &self,
+//!         identity: CapturedThreadIdentity,
+//!     ) -> chronon_process::Result<CapturedState> {
+//!         let stack = self.stack_snapshot.clone();
+//!         let stack_base = self.stack_base;
+//!         let regs = X86_64Regs {
+//!             rip: self.instruction_pointer,
+//!             rsp: self.stack_base,
+//!             rbp: self.stack_base + self.stack_snapshot.len() as u64,
+//!         };
 //!         Ok(CapturedState {
-//!             thread_identity: tid.into(),
 //!             regs: CapturedRegs::X86_64(regs),
-//!             stack: StackAccess::Buffer {
-//!                 data: self.stack_snapshot.clone(),
-//!                 base: self.stack_base,
-//!             },
+//!             stack: StackAccess::Reader(Box::new(move |address| {
+//!                 let offset = usize::try_from(address.checked_sub(stack_base)?).ok()?;
+//!                 let bytes: [u8; 8] = stack.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+//!                 Some(u64::from_ne_bytes(bytes))
+//!             })),
 //!         })
 //!     }
 //! }
@@ -138,20 +123,17 @@ pub mod startup;
 pub mod state;
 #[cfg(target_os = "linux")]
 pub mod syscall;
-pub mod types;
+mod types;
 
-pub use capture::{CapturedState, StackAccess, ThreadCapture};
+pub use capture::ThreadCapture;
 pub use nix::unistd::Pid;
 pub use process::{
-    attach, command_line, environment_variable, environment_variables, executable_path,
-    process_owner, MockProcess, Process, ProcessMemory, RemoteRead,
-};
-pub use state::{
-    confirm_exit_immediate, CpuState, ProcessExitState, ProcessExitWatcher, ProcessImageIdentity,
+    attach, command_line, environment_variables, executable_path, process_owner, Process,
+    ProcessMemory, RemoteRead,
 };
 #[cfg(target_os = "macos")]
 pub use types::address::LibprocThreadHandle;
-pub use types::address::{AddressDiff, NativeThreadId, RemoteAddress, StructOffset};
+pub use types::address::{NativeThreadId, RemoteAddress, StructOffset};
 pub use types::error::{
     BinaryFormat, Error, ErrorContext, MergeAlignmentCause, NativeFramehopErrorKind,
     PermissionDeniedCause, PyLongOverflowCause, RemoteObjectErrorCause, RemoteObjectKind, Result,
@@ -179,10 +161,7 @@ pub fn process_id_from_u32(pid: u32) -> Result<i32> {
 pub use process::linux::LinuxProcess;
 
 #[cfg(target_os = "linux")]
-pub use process::corefile::{CoreFileProcess, CoreThreadState, LibDiscoveryMethod, SharedLibrary};
-
-#[cfg(target_os = "macos")]
-pub use process::macos::MacOSProcess;
+pub use process::corefile::{CoreFileProcess, LibDiscoveryMethod};
 
 #[macro_export]
 macro_rules! debug_log {

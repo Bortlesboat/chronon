@@ -4,26 +4,26 @@
 //! arguments, output-format parsing, and help styling.
 
 mod args;
-pub mod collector_factory;
-pub mod commands;
+mod collector_factory;
+pub(crate) mod commands;
 mod config;
 pub(crate) mod duration;
 mod enums;
-pub mod formatter;
+pub(crate) mod formatter;
 mod labels;
 pub(crate) mod merge_bundle;
-pub mod native_unwinder;
+mod native_unwinder;
 mod opcode_names;
-pub mod output;
-pub mod source;
+pub(crate) mod output;
+pub(crate) mod source;
 pub(crate) mod stats_output;
 #[cfg(target_os = "linux")]
 mod syscall;
-pub mod unwinder;
+pub(crate) mod unwinder;
 
 pub(crate) use args::{DumpArgs, ReplayArgs, RunArgs};
-pub use config::{CaptureOptions, PythonVersion};
-pub use enums::{
+pub(crate) use config::{CaptureOptions, PythonVersion};
+pub(crate) use enums::{
     CoreLibMethod, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod, StatsFormat,
     ThreadMode,
 };
@@ -35,8 +35,6 @@ use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Parser, Subcommand};
 
 use args::BenchmarkArgs;
-
-const DEFAULT_BINARY_COMPRESSION: bool = true;
 
 #[derive(Debug, thiserror::Error)]
 enum IntegerArgumentError {
@@ -128,13 +126,13 @@ Examples:
   chronon run --native-only -- ./my_app   Native-only profiling
   chronon dump --pid 1234               One-shot stack dump with source
   chronon dump --core core.1234         Analyze a Linux core file")]
-pub struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
-    pub command: Commands,
+    pub(crate) command: Commands,
 }
 
 #[derive(Subcommand)]
-pub enum Commands {
+pub(crate) enum Commands {
     /// Profile a process and generate one of Chronon's output formats
     ///
     /// Either attach to a running process with --pid, or run a new process:
@@ -251,27 +249,19 @@ mod tests {
     }
 
     #[test]
-    fn gil_mode_uses_only_active_thread_selection() {
-        assert_eq!(
-            ProfileMode::Gil.thread_selection(),
-            ThreadSelection::OnlyActive
-        );
-        assert_eq!(
-            ProfileMode::Wall.thread_selection(),
-            ThreadSelection::AllThreads
-        );
-        assert_eq!(
-            ProfileMode::Cpu.thread_selection(),
-            ThreadSelection::AllThreads
-        );
-        assert_eq!(
-            ProfileMode::All.thread_selection(),
-            ThreadSelection::AllThreads
-        );
-        assert_eq!(
-            ProfileMode::Exception.thread_selection(),
-            ThreadSelection::AllThreads
-        );
+    fn capture_mode_selects_threads() {
+        let cases = [
+            (ProfileMode::Gil, ThreadSelection::OnlyActive),
+            (ProfileMode::Wall, ThreadSelection::AllThreads),
+            (ProfileMode::Cpu, ThreadSelection::AllThreads),
+            (ProfileMode::All, ThreadSelection::AllThreads),
+            (ProfileMode::Exception, ThreadSelection::AllThreads),
+        ];
+        let mut capture = CaptureOptions::default();
+        for (mode, expected) in cases {
+            capture.set_mode(mode);
+            assert_eq!(capture.thread_selection(), expected);
+        }
     }
 
     #[test]
@@ -300,7 +290,7 @@ mod tests {
     #[test]
     fn append_run_flags_propagates_no_cache() {
         let mut capture = CaptureOptions::default();
-        capture.unwinder_mut().python.cache_frames = false;
+        capture.unwinder_mut().python.frame_cache = None;
         let mut cmd = std::process::Command::new("chronon");
 
         capture.append_run_flags(&mut cmd);
@@ -365,7 +355,29 @@ mod tests {
 
         assert!(config.quiet);
         assert!(config.stats_format.is_none());
-        assert!(!config.opts.capture.collect_stats());
+        assert!(
+            !config
+                .unwinder_config(chronon::ProfilingMode::Wall)
+                .collect_stats
+        );
+    }
+
+    #[test]
+    fn run_cli_show_stats_enables_collection() {
+        let cli = Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--show-stats"])
+            .expect("run CLI should accept --show-stats");
+
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        let config = args.resolve().config;
+
+        assert!(config.stats_format.is_some());
+        assert!(
+            config
+                .unwinder_config(chronon::ProfilingMode::Wall)
+                .collect_stats
+        );
     }
 
     #[test]
@@ -413,14 +425,13 @@ mod tests {
         let config = args.resolve().config;
 
         assert!(!config.opts.capture.cache_frames());
-        assert!(
-            !config
-                .opts
-                .capture
-                .to_unwinder_config(chronon::ProfilingMode::Wall)
-                .python
-                .cache_frames
-        );
+        assert!(!config
+            .opts
+            .capture
+            .to_unwinder_config(chronon::ProfilingMode::Wall)
+            .python
+            .frame_cache
+            .is_some());
     }
 
     #[test]
@@ -681,13 +692,12 @@ mod tests {
         let opts = args.resolve().options;
 
         assert!(!opts.capture.cache_frames());
-        assert!(
-            !opts
-                .capture
-                .to_unwinder_config(chronon::ProfilingMode::All)
-                .python
-                .cache_frames
-        );
+        assert!(!opts
+            .capture
+            .to_unwinder_config(chronon::ProfilingMode::All)
+            .python
+            .frame_cache
+            .is_some());
     }
 
     #[test]
@@ -721,7 +731,7 @@ mod tests {
             assert_eq!(args.locals, Some(expected_cli_mode));
 
             let opts = args.resolve().options;
-            assert!(opts.display.locals);
+            assert!(opts.capture.locals_mode().is_some());
             assert_eq!(opts.capture.locals_mode(), Some(expected_render_mode));
             assert_eq!(
                 opts.capture
@@ -757,8 +767,6 @@ mod tests {
         assert_eq!(args.locals, None);
 
         let opts = args.resolve().options;
-        assert!(!opts.display.locals);
-        assert_eq!(opts.capture.locals_mode(), None);
         let unwinder_config = opts.capture.to_unwinder_config(chronon::ProfilingMode::All);
         assert_eq!(unwinder_config.python.locals, None);
     }

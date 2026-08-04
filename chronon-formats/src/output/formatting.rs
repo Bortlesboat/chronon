@@ -34,17 +34,15 @@ fn write_collapsed_component(component: &str, buf: &mut String) {
 ///
 /// Format: "`func_name` (filename:line)" or just "`func_name`" for synthetic frames.
 #[inline]
-pub fn write_python_frame_collapsed(
+pub(crate) fn write_python_frame_collapsed(
     func_name: &str,
     basename: &str,
     lineno: i32,
     is_synthetic: bool,
     buf: &mut String,
 ) {
-    if is_synthetic || basename.is_empty() {
-        write_collapsed_component(func_name, buf);
-    } else {
-        write_collapsed_component(func_name, buf);
+    write_collapsed_component(func_name, buf);
+    if !is_synthetic && !basename.is_empty() {
         buf.push_str(" (");
         write_collapsed_component(basename, buf);
         buf.push(':');
@@ -57,7 +55,7 @@ pub fn write_python_frame_collapsed(
 ///
 /// Format: `func_name [module]` or `func_name [module:line]` if line is provided.
 #[inline]
-pub fn write_native_frame_collapsed(
+pub(crate) fn write_native_frame_collapsed(
     func_name: &str,
     module_basename: &str,
     line: Option<i32>,
@@ -101,22 +99,10 @@ pub fn write_resolved_frame_collapsed_with_labels(
     }
 }
 
-/// Write a resolved stored frame using its function name and file basename.
-#[inline]
-pub fn write_resolved_frame_collapsed(frame: &ResolvedFrame<'_>, buf: &mut String) {
-    write_resolved_frame_collapsed_with_labels(
-        frame,
-        frame.func_name,
-        extract_basename(frame.file_name),
-        buf,
-    );
-}
-
 /// Fold one root-to-leaf resolved stack into collapsed-stack sample counts.
 ///
 /// `write_frame` retains presentation policy while this function owns separator
-/// placement, empty-stack handling, and aggregation. Call
-/// [`write_resolved_frame_collapsed`] for the canonical stored-profile labels.
+/// placement, empty-stack handling, and aggregation.
 pub fn fold_collapsed<'a, S, I, F>(
     counts: &mut HashMap<String, u64, S>,
     frames: I,
@@ -138,15 +124,6 @@ pub fn fold_collapsed<'a, S, I, F>(
     if emitted_any {
         *counts.entry(stack).or_insert(0) += 1;
     }
-}
-
-/// Extract basename from a path (everything after the last '/').
-///
-/// Uses memchr for fast byte scanning.
-#[inline]
-#[must_use]
-pub fn extract_basename(path: &str) -> &str {
-    memchr::memrchr(b'/', path.as_bytes()).map_or(path, |i| &path[i + 1..])
 }
 
 #[cfg(test)]
@@ -236,41 +213,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_basename_unix_path() {
-        assert_eq!(extract_basename("/home/user/project/main.py"), "main.py");
-    }
-
-    #[test]
-    fn test_extract_basename_no_slash() {
-        assert_eq!(extract_basename("script.py"), "script.py");
-    }
-
-    #[test]
-    fn test_extract_basename_trailing_slash() {
-        assert_eq!(extract_basename("/path/to/dir/"), "");
-    }
-
-    #[test]
-    fn test_extract_basename_empty() {
-        assert_eq!(extract_basename(""), "");
-    }
-
-    #[test]
-    fn test_extract_basename_just_slash() {
-        assert_eq!(extract_basename("/"), "");
-    }
-
-    #[test]
-    fn test_extract_basename_double_slash() {
-        assert_eq!(extract_basename("//file"), "file");
-    }
-
-    #[test]
-    fn test_extract_basename_unicode() {
-        assert_eq!(extract_basename("/путь/到/файл.py"), "файл.py");
-    }
-
-    #[test]
     fn test_multiple_frames_accumulate() {
         let mut buf = String::new();
         write_python_frame_collapsed("func1", "a.py", 1, false, &mut buf);
@@ -296,8 +238,20 @@ mod tests {
         ];
         let mut counts = HashMap::new();
 
-        fold_collapsed(&mut counts, frames, write_resolved_frame_collapsed);
-        fold_collapsed(&mut counts, frames, write_resolved_frame_collapsed);
+        let write_frame = |frame: &ResolvedFrame<'_>, buf: &mut String| {
+            write_resolved_frame_collapsed_with_labels(
+                frame,
+                frame.func_name,
+                frame
+                    .file_name
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(frame.file_name),
+                buf,
+            );
+        };
+        fold_collapsed(&mut counts, frames, write_frame);
+        fold_collapsed(&mut counts, frames, write_frame);
 
         assert_eq!(
             counts.get("main%3Bloop (main.py:10);poll%0Await [libc.so:42]"),
@@ -310,7 +264,14 @@ mod tests {
         let frames = [resolved_frame(FrameKind::Python, "", "", 0)];
         let mut counts = HashMap::new();
 
-        fold_collapsed(&mut counts, frames, write_resolved_frame_collapsed);
+        fold_collapsed(&mut counts, frames, |frame, buf| {
+            write_resolved_frame_collapsed_with_labels(
+                frame,
+                frame.func_name,
+                frame.file_name,
+                buf,
+            );
+        });
 
         assert_eq!(counts.get(""), Some(&1));
     }

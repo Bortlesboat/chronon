@@ -11,7 +11,7 @@ use crate::cli::stats_output::{
     success_rate_color, FailedSampleSummary, ImpactMetrics, SamplingCounts, SamplingStatsSummary,
     UnwinderStatsSummary,
 };
-use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder, UninitUnwinder};
+use crate::cli::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder};
 use crate::cli::ThreadMode;
 
 const BENCHMARK_PROGRESS_INTERVAL: u64 = 10000;
@@ -25,18 +25,13 @@ struct BenchmarkResults {
     impact: ImpactMetrics,
 }
 
-pub struct BenchmarkOptions {
-    pub capture: super::super::CaptureOptions,
-    pub show_stats: bool,
-}
-
-pub fn run(
+pub(crate) fn run(
     pid: i32,
     duration: Duration,
     threads: ThreadMode,
-    opts: &BenchmarkOptions,
+    capture: super::super::CaptureOptions,
 ) -> io::Result<()> {
-    with_buffered_stdout(|out| run_inner(out, pid, duration, threads, opts))
+    with_buffered_stdout(|out| run_inner(out, pid, duration, threads, capture))
 }
 
 fn run_inner(
@@ -44,7 +39,7 @@ fn run_inner(
     pid: i32,
     duration: Duration,
     threads: ThreadMode,
-    opts: &BenchmarkOptions,
+    capture: super::super::CaptureOptions,
 ) -> io::Result<()> {
     writeln!(out, "{}", "Chronon Benchmark Tool".magenta().bold())?;
     writeln!(out, "{}", "=".repeat(22).magenta().bold())?;
@@ -72,7 +67,7 @@ fn run_inner(
         out,
         "{} {}",
         "Frame caching:".cyan(),
-        if opts.capture.cache_frames() {
+        if capture.cache_frames() {
             "enabled"
         } else {
             "disabled"
@@ -82,7 +77,7 @@ fn run_inner(
         out,
         "{} {}",
         "Native unwinding:".cyan(),
-        if opts.capture.native() {
+        if capture.native() {
             "enabled"
         } else {
             "disabled"
@@ -92,7 +87,7 @@ fn run_inner(
         out,
         "{} {}",
         "Blocking mode:".cyan(),
-        if opts.capture.blocking() {
+        if capture.blocking() {
             "enabled"
         } else {
             "disabled"
@@ -101,9 +96,7 @@ fn run_inner(
 
     writeln!(out, "\n{}", "Initializing unwinder...".blue())?;
 
-    let config = opts
-        .capture
-        .to_unwinder_config(chronon::ProfilingMode::Wall);
+    let config = capture.to_unwinder_config(chronon::ProfilingMode::Wall);
     let thread_selection = threads.thread_selection();
 
     let unwinder = AnyUnwinder::create(pid, config).unwrap_or_else(|err| {
@@ -125,12 +118,13 @@ fn run_inner(
 
     writeln!(out, "{}", "Unwinder initialized successfully".green())?;
 
-    let results = run_benchmark(out, &mut unwinder, duration, opts.show_stats)?;
+    let show_stats = capture.collect_stats();
+    let results = run_benchmark(out, &mut unwinder, duration, show_stats)?;
     let sample_count = results.sample_count;
     // Stats summaries go to stderr via the `statusln!` macro, so they don't
     // need (and can't share) the stdout writer threaded through here.
     print_benchmark_results(results);
-    print_unwinder_stats(&unwinder, opts.show_stats, sample_count);
+    print_unwinder_stats(&unwinder, show_stats, sample_count);
     Ok(())
 }
 fn run_benchmark(

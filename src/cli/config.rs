@@ -7,16 +7,23 @@
 use super::args::{BaseProfileArgs, NativeTuningArgs, PythonAwareArgs, RunCaptureArgs};
 use super::enums::{OutputFormat, ProfileMode};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+const fn skip_non_matching_threads(mode: chronon::ProfilingMode) -> bool {
+    !matches!(
+        mode,
+        chronon::ProfilingMode::Wall | chronon::ProfilingMode::All
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
 #[error(
     "--native-only cannot be used with --mode {}. GIL and exception modes require a Python process.",
     .mode.name()
 )]
-pub(crate) struct NativeOnlyModeError {
+pub(super) struct NativeOnlyModeError {
     mode: ProfileMode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 #[error(
     "`--mode {}` retains only on-CPU threads, but syscall inspection describes blocked off-CPU threads",
     mode.name()
@@ -27,14 +34,14 @@ pub(crate) struct SyscallModeError {
 
 /// Python version with named fields for clarity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct PythonVersion {
-    pub major: u8,
-    pub minor: u8,
-    pub micro: u8,
+pub(crate) struct PythonVersion {
+    pub(super) major: u8,
+    pub(super) minor: u8,
+    pub(super) micro: u8,
 }
 
 impl PythonVersion {
-    pub fn as_tuple(self) -> (u8, u8, u8) {
+    pub(super) fn as_tuple(self) -> (u8, u8, u8) {
         (self.major, self.minor, self.micro)
     }
 }
@@ -83,27 +90,29 @@ impl std::fmt::Display for PythonVersion {
 }
 
 /// Shared capture options reused across CLI commands and subprocess replay.
-#[derive(Debug, Clone, Copy)]
-pub struct CaptureOptions {
+#[derive(Clone, Copy)]
+pub(crate) struct CaptureOptions {
     native_only: bool,
-    native_stack_size: Option<chronon::NativeStackSize>,
-    native_max_frames: Option<std::num::NonZeroUsize>,
+    explicit_native_tuning: ExplicitNativeTuning,
     syscalls: bool,
     unwinder: chronon::UnwinderConfig,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ExplicitNativeTuning {
+    stack_size: bool,
+    max_frames: bool,
 }
 
 impl Default for CaptureOptions {
     fn default() -> Self {
         let mut unwinder = chronon::UnwinderConfig::default();
-        unwinder.profiling.mode = chronon::ProfilingMode::Wall;
-        unwinder.profiling.skip_non_matching_threads = true;
         unwinder.python.gc = true;
-        unwinder.python.cache_frames = true;
+        unwinder.python.frame_cache = Some(chronon::FrameCacheConfig::default());
         unwinder.python.track_imports = true;
         Self {
             native_only: false,
-            native_stack_size: None,
-            native_max_frames: None,
+            explicit_native_tuning: ExplicitNativeTuning::default(),
             syscalls: false,
             unwinder,
         }
@@ -112,7 +121,7 @@ impl Default for CaptureOptions {
 
 impl CaptureOptions {
     #[must_use]
-    pub(crate) fn native_enabled(self) -> bool {
+    pub(super) fn native_enabled(self) -> bool {
         self.unwinder.native.enabled
     }
 
@@ -127,14 +136,14 @@ impl CaptureOptions {
     }
 
     #[cfg(test)]
-    pub(crate) fn enable_native(&mut self) {
+    pub(super) fn enable_native(&mut self) {
         self.native_only = false;
         self.unwinder.native.enabled = true;
         self.unwinder.native.hide_python_runtime = true;
     }
 
     #[cfg(test)]
-    pub(crate) fn unwinder_mut(&mut self) -> &mut chronon::UnwinderConfig {
+    pub(super) fn unwinder_mut(&mut self) -> &mut chronon::UnwinderConfig {
         &mut self.unwinder
     }
 
@@ -143,7 +152,8 @@ impl CaptureOptions {
         let Ok(value) = chronon::NativeStackSize::try_from(value) else {
             panic!("test native stack size must be valid");
         };
-        self.native_stack_size = Some(value);
+        self.unwinder.native.stack_size = value;
+        self.explicit_native_tuning.stack_size = true;
     }
 
     #[cfg(test)]
@@ -151,7 +161,8 @@ impl CaptureOptions {
         let Some(value) = std::num::NonZeroUsize::new(value) else {
             panic!("test native max frames must be nonzero");
         };
-        self.native_max_frames = Some(value);
+        self.unwinder.native.max_frames = value;
+        self.explicit_native_tuning.max_frames = true;
     }
 
     pub(crate) fn enable_native_only(&mut self) {
@@ -168,41 +179,45 @@ impl CaptureOptions {
     pub(crate) fn set_mode(&mut self, mode: ProfileMode) {
         self.unwinder.profiling.mode = mode.to_profiling_mode();
         self.unwinder.profiling.skip_non_matching_threads =
-            !matches!(self.unwinder.profiling.mode, chronon::ProfilingMode::All);
+            skip_non_matching_threads(self.unwinder.profiling.mode);
     }
 
     #[must_use]
     pub(crate) fn native_stack_size(self) -> Option<chronon::NativeStackSize> {
-        self.native_stack_size
+        self.explicit_native_tuning
+            .stack_size
+            .then_some(self.unwinder.native.stack_size)
     }
 
     #[must_use]
     pub(crate) fn native_max_frames(self) -> Option<std::num::NonZeroUsize> {
-        self.native_max_frames
+        self.explicit_native_tuning
+            .max_frames
+            .then_some(self.unwinder.native.max_frames)
     }
 
     #[must_use]
-    pub(crate) fn show_python_runtime(self) -> bool {
+    pub(super) fn show_python_runtime(self) -> bool {
         self.native() && !self.unwinder.native.hide_python_runtime
     }
 
     #[must_use]
-    pub(crate) fn no_gc(self) -> bool {
+    pub(super) fn no_gc(self) -> bool {
         !self.unwinder.python.gc
     }
 
     #[must_use]
-    pub(crate) fn blocking(self) -> bool {
+    pub(super) fn blocking(self) -> bool {
         self.unwinder.profiling.blocking
     }
 
     #[must_use]
-    pub(crate) fn native_all_threads(self) -> bool {
+    pub(super) fn native_all_threads(self) -> bool {
         self.unwinder.native.include_native_threads
     }
 
     #[must_use]
-    pub(crate) fn opcodes(self) -> bool {
+    pub(super) fn opcodes(self) -> bool {
         self.unwinder.python.opcodes
     }
 
@@ -218,7 +233,7 @@ impl CaptureOptions {
 
     #[must_use]
     pub(crate) fn cache_frames(self) -> bool {
-        self.unwinder.python.cache_frames
+        self.unwinder.python.frame_cache.is_some()
     }
 
     #[must_use]
@@ -226,67 +241,70 @@ impl CaptureOptions {
         self.unwinder.python.locals
     }
 
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn collect_stats(self) -> bool {
-        self.unwinder.debug.collect_stats
+    pub(super) fn collect_stats(self) -> bool {
+        self.unwinder.collect_stats
     }
 
     #[must_use]
-    pub(crate) fn track_imports(self) -> bool {
+    pub(super) fn hide_importlib(self) -> bool {
         self.unwinder.python.track_imports
     }
 
     #[must_use]
-    pub(crate) fn hide_importlib(self) -> bool {
-        self.unwinder.python.track_imports
-    }
-
-    #[must_use]
-    pub(crate) fn filters_python_runtime(self) -> bool {
+    pub(super) fn filters_python_runtime(self) -> bool {
         self.unwinder.native.hide_python_runtime
     }
 
     #[must_use]
-    pub(crate) fn for_run(mode: ProfileMode, args: RunCaptureArgs, collect_stats: bool) -> Self {
+    pub(super) fn for_run(mode: ProfileMode, args: RunCaptureArgs) -> Self {
+        let profiling_mode = mode.to_profiling_mode();
         let native_enabled = args.base.native || args.python.native_only;
-        let native = chronon::NativeUnwindConfig {
+        let mut native = chronon::NativeUnwindConfig {
             enabled: native_enabled,
             hide_python_runtime: args.base.native && !args.python.show_python_runtime,
             include_native_threads: args.native_all_threads,
             ..Default::default()
         };
+        let explicit_native_tuning = ExplicitNativeTuning {
+            stack_size: args.tuning.native_stack_size.is_some(),
+            max_frames: args.tuning.native_max_frames.is_some(),
+        };
+        if let Some(stack_size) = args.tuning.native_stack_size {
+            native.stack_size = stack_size;
+        }
+        if let Some(max_frames) = args.tuning.native_max_frames {
+            native.max_frames = max_frames;
+        }
 
         Self {
             native_only: args.python.native_only,
-            native_stack_size: args.tuning.native_stack_size,
-            native_max_frames: args.tuning.native_max_frames,
+            explicit_native_tuning,
             syscalls: args.syscalls,
             unwinder: chronon::UnwinderConfig {
                 profiling: chronon::ProfilingConfig {
-                    mode: mode.to_profiling_mode(),
+                    mode: profiling_mode,
                     blocking: args.base.blocking,
-                    skip_non_matching_threads: !matches!(mode, ProfileMode::All),
-                    ..Default::default()
+                    skip_non_matching_threads: skip_non_matching_threads(profiling_mode),
                 },
                 native,
                 python: chronon::PythonUnwindConfig {
                     gc: !args.python.no_gc,
                     opcodes: args.opcodes,
-                    cache_frames: !args.python.no_cache,
+                    frame_cache: (!args.python.no_cache).then(chronon::FrameCacheConfig::default),
                     // Tracking and hiding move together: synthetics replace the
                     // bootstrap tower (rather than sit on top of it), and
                     // --show-importlib opts out of both at once for a raw view.
                     track_imports: !args.python.show_importlib,
                     ..Default::default()
                 },
-                debug: chronon::DebugConfig { collect_stats },
+                collect_stats: false,
             },
         }
     }
 
     #[must_use]
-    pub(crate) fn for_dump(
+    pub(super) fn for_dump(
         base: BaseProfileArgs,
         python: PythonAwareArgs,
         tuning: NativeTuningArgs,
@@ -304,14 +322,13 @@ impl CaptureOptions {
                 opcodes,
                 syscalls: false,
             },
-            false,
         );
         capture.unwinder.python.locals = locals_mode;
         capture
     }
 
     #[must_use]
-    pub(crate) fn for_benchmark(
+    pub(super) fn for_benchmark(
         base: BaseProfileArgs,
         cache_frames: bool,
         collect_stats: bool,
@@ -320,50 +337,39 @@ impl CaptureOptions {
         capture.unwinder.native.enabled = base.native;
         capture.unwinder.native.hide_python_runtime = base.native;
         capture.unwinder.profiling.blocking = base.blocking;
-        capture.unwinder.python.cache_frames = cache_frames;
+        capture.unwinder.python.frame_cache = cache_frames.then(chronon::FrameCacheConfig::default);
         // Benchmark measures raw sampling throughput, so skip import tracking
         // even though run and dump enable it by default.
         capture.unwinder.python.track_imports = false;
-        capture.unwinder.debug.collect_stats = collect_stats;
+        capture.unwinder.collect_stats = collect_stats;
         capture
     }
 
     #[must_use]
-    pub(crate) fn to_profiling_mode(self) -> chronon::ProfilingMode {
-        self.unwinder.profiling.mode
+    pub(super) fn thread_selection(self) -> chronon::ThreadSelection {
+        self.unwinder.profiling.mode.into()
     }
 
     #[must_use]
-    pub(crate) fn thread_selection(self) -> chronon::ThreadSelection {
-        self.mode().thread_selection()
-    }
-
-    #[must_use]
-    pub(crate) fn profiling_mode_for_output(self, format: OutputFormat) -> chronon::ProfilingMode {
+    pub(super) fn profiling_mode_for_output(self, format: OutputFormat) -> chronon::ProfilingMode {
         match format {
             OutputFormat::Gecko => chronon::ProfilingMode::All,
-            _ => self.to_profiling_mode(),
+            _ => self.unwinder.profiling.mode,
         }
     }
 
     #[must_use]
-    pub(crate) fn to_unwinder_config(
+    pub(super) fn to_unwinder_config(
         self,
         mode: chronon::ProfilingMode,
     ) -> chronon::UnwinderConfig {
         let mut unwinder = self.unwinder;
         unwinder.profiling.mode = mode;
-        unwinder.profiling.skip_non_matching_threads = !matches!(mode, chronon::ProfilingMode::All);
-        if let Some(stack_size) = self.native_stack_size {
-            unwinder.native.stack_size = stack_size;
-        }
-        if let Some(max_frames) = self.native_max_frames {
-            unwinder.native.max_frames = max_frames;
-        }
+        unwinder.profiling.skip_non_matching_threads = skip_non_matching_threads(mode);
         unwinder
     }
 
-    pub(crate) fn validate_native_only(self) -> Result<(), NativeOnlyModeError> {
+    pub(super) fn validate_native_only(self) -> Result<(), NativeOnlyModeError> {
         if self.native_only() && self.mode().requires_python() {
             return Err(NativeOnlyModeError { mode: self.mode() });
         }
@@ -417,7 +423,7 @@ impl CaptureOptions {
         }
         // Tracking and hiding move together on the run/dump side; one
         // --show-importlib flag opts out of both for a raw bootstrap view.
-        if !self.track_imports() {
+        if !self.hide_importlib() {
             cmd.arg("--show-importlib");
         }
     }

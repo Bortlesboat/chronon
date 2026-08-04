@@ -3,9 +3,6 @@
 /// Errors that can occur during sampling.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The requested sampler configuration is invalid.
-    #[error("invalid sampler configuration: {0}")]
-    InvalidConfiguration(&'static str),
     /// Failed to attach to the process.
     #[error("failed to attach to target process: {source}")]
     Attach { source: chronon_unwind::Error },
@@ -21,9 +18,6 @@ pub enum Error {
     /// Internal error (wraps the detailed error).
     #[error(transparent)]
     Internal(chronon_unwind::Error),
-    /// Binary profile writing failed.
-    #[error("failed to write profile: {0}")]
-    Profile(#[source] chronon_formats::collectors::binary_format::Error),
 }
 
 impl Error {
@@ -33,32 +27,14 @@ impl Error {
         matches!(self, Error::PermissionDenied { .. })
     }
 
-    /// Return the structured sample failure kind, if this was a sample error.
-    #[must_use]
-    pub fn sample_failure_kind(&self) -> Option<SampleFailureKind> {
-        match self {
-            Error::Sample { source } if source.is_native_python_merge_alignment_failed() => {
-                Some(SampleFailureKind::NativePythonMergeAlignment)
-            }
-            _ => None,
-        }
-    }
-
     /// Check if this sample failure is transient enough to retry immediately.
     #[must_use]
     pub fn is_retryable_live_sample_failure(&self) -> bool {
         matches!(
-            self.sample_failure_kind(),
-            Some(SampleFailureKind::NativePythonMergeAlignment)
+            self,
+            Error::Sample { source } if source.is_native_python_merge_alignment_failed()
         )
     }
-}
-
-/// Structured sample failure kinds preserved across the public API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SampleFailureKind {
-    /// Native and Python stacks could not be aligned for a single sample.
-    NativePythonMergeAlignment,
 }
 
 impl From<chronon_unwind::Error> for Error {
@@ -92,4 +68,4 @@ pub(super) fn map_sample_error(err: chronon_unwind::Error) -> Error {
 }
 
 /// Result type for sampling operations.
-pub type Result<T> = std::result::Result<T, Error>;
+pub(crate) type Result<T> = std::result::Result<T, Error>;

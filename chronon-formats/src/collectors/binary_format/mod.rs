@@ -1,34 +1,51 @@
 //! Binary profile format for profiling data.
 
-pub mod encoding;
-pub mod error;
+mod encoding;
+mod error;
 mod fields;
-pub mod header;
-pub mod metadata;
-pub mod reader;
+mod header;
+mod metadata;
+mod reader;
 mod sample_sink;
-pub mod tables;
-pub mod types;
-pub mod varint;
-pub mod writer;
+mod tables;
+mod types;
+mod varint;
+mod writer;
 
-pub use chronon_unwind::NativeThreadId;
+#[cfg(test)]
+use chronon_unwind::NativeThreadId;
+pub use encoding::DecodedSample;
 pub use error::{Error, Result};
-pub use header::{Footer, Header, COMPRESSION_NONE, COMPRESSION_ZSTD, MAGIC, VERSION};
-pub use metadata::{read_capture_metadata, write_capture_metadata};
 pub use reader::{LendingIterator, ProfileReader, ReaderStats, ReplayCursor, SampleCursor};
 pub use types::{
-    FrameKind, ProfileFrame, ProfileFramePosition, ProfileFramePosition as FramePosition,
-    ProfileProcessId, ProfileSample, RepeatRunRef, ReplayRecordRef, ResolvedFrame, SampleRef,
-    StackEncoding, StatusCounts, StatusFlags,
+    FrameKind, ProfileFrame, ProfileFramePosition, ProfileProcessId, ProfileSample, RepeatRunRef,
+    ReplayRecordRef, ResolvedFrame, SampleRef, StatusCounts, StatusFlags,
 };
-pub use writer::{Compression, ProfileWriter, WriteOptions};
+pub use writer::{ProfileWriter, WriteOptions};
 
-pub(crate) fn copy_string(value: &str) -> Result<String> {
+fn copy_string(value: &str) -> Result<String> {
     let mut owned = String::new();
     owned
         .try_reserve_exact(value.len())
         .map_err(|_| Error::ResourceLimit("string byte length"))?;
     owned.push_str(value);
     Ok(owned)
+}
+
+#[cfg(test)]
+fn write_test_sample<W: std::io::Write + std::io::Seek>(
+    writer: &mut ProfileWriter<W>,
+    thread_id: NativeThreadId,
+    process_id: ProfileProcessId,
+    timestamp_us: u64,
+    status: StatusFlags,
+    frames: &[(&str, &str, i32)],
+) -> Result<()> {
+    let frame_indices = frames
+        .iter()
+        .map(|(file, func, line)| {
+            writer.intern_frame_with_position(file, func, ProfileFramePosition::line_only(*line))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    writer.write_sample_raw(thread_id, process_id, timestamp_us, status, &frame_indices)
 }

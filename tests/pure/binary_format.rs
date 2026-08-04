@@ -6,13 +6,14 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::io::{Seek, Write};
 use tempfile::NamedTempFile;
 
 use chronon_formats::collectors::binary_format::{
-    FrameKind, LendingIterator, NativeThreadId, ProfileFramePosition, ProfileProcessId,
-    ProfileReader, ProfileWriter, StatusFlags, WriteOptions,
+    FrameKind, LendingIterator, ProfileFramePosition, ProfileProcessId, ProfileReader,
+    ProfileWriter, StatusFlags, WriteOptions,
 };
+use chronon_unwind::NativeThreadId;
 
 const TEST_PROCESS_ID: u32 = 1;
 
@@ -22,6 +23,36 @@ fn native_thread_id(value: u64) -> NativeThreadId {
 
 fn profile_process_id(value: u32) -> ProfileProcessId {
     ProfileProcessId::try_from(value).expect("test process ID must be nonzero and fit in i32")
+}
+
+trait TestWriterExt {
+    fn write_test_sample(
+        &mut self,
+        thread_id: NativeThreadId,
+        process_id: ProfileProcessId,
+        timestamp_us: u64,
+        status: StatusFlags,
+        frames: &[(&str, &str, i32)],
+    ) -> chronon_formats::collectors::binary_format::Result<()>;
+}
+
+impl<W: Write + Seek> TestWriterExt for ProfileWriter<W> {
+    fn write_test_sample(
+        &mut self,
+        thread_id: NativeThreadId,
+        process_id: ProfileProcessId,
+        timestamp_us: u64,
+        status: StatusFlags,
+        frames: &[(&str, &str, i32)],
+    ) -> chronon_formats::collectors::binary_format::Result<()> {
+        let frame_indices = frames
+            .iter()
+            .map(|(file, func, line)| {
+                self.intern_frame_with_position(file, func, ProfileFramePosition::line_only(*line))
+            })
+            .collect::<chronon_formats::collectors::binary_format::Result<Vec<_>>>()?;
+        self.write_sample_raw(thread_id, process_id, timestamp_us, status, &frame_indices)
+    }
 }
 
 /// Standard test filenames for parameterized tests.
@@ -95,7 +126,7 @@ fn roundtrip(
     let path = temp_file.path().to_string_lossy().to_string();
 
     let options = if compression {
-        WriteOptions::zstd()
+        WriteOptions::default()
     } else {
         WriteOptions::no_compression()
     };
@@ -112,7 +143,7 @@ fn roundtrip(
             .map(|(f, func, l)| (f.as_str(), func.as_str(), *l))
             .collect();
         writer
-            .write_sample(
+            .write_test_sample(
                 native_thread_id(sample.thread_id),
                 profile_process_id(sample.process_id),
                 timestamp,
@@ -133,17 +164,11 @@ fn roundtrip(
             .frames
             .iter()
             .map(|&fidx| {
-                let frame = reader.get_frame(fidx).expect("Invalid frame index");
-                let filename = reader
-                    .get_string(frame.file_name_idx)
-                    .expect("Invalid string");
-                let funcname = reader
-                    .get_string(frame.func_name_idx)
-                    .expect("Invalid string");
+                let resolved = reader.resolve(fidx).expect("Invalid frame index");
                 (
-                    filename.to_string(),
-                    funcname.to_string(),
-                    frame.position.lineno,
+                    resolved.file_name.to_string(),
+                    resolved.func_name.to_string(),
+                    resolved.line,
                 )
             })
             .collect();
@@ -617,7 +642,7 @@ fn test_sample_interval_preserved() {
         writer.set_start_timestamp(1_000_000);
         writer.set_sample_interval(std::num::NonZeroU64::new(interval));
         writer
-            .write_sample(
+            .write_test_sample(
                 native_thread_id(samples[0].thread_id),
                 profile_process_id(samples[0].process_id),
                 1_000_000,
@@ -1229,39 +1254,79 @@ fn test_multi_thread_stress() {
 }
 
 #[test]
-fn test_read_real_profile_file() {
-    // GIVEN
-    // Test reading the actual profile.bin from Python repo
-    let path = "/home/pablogsal/github/python/main/profile.bin";
-    if !Path::new(path).exists() {
-        eprintln!("Skipping test: {path} not found");
-        return;
-    }
-
-    // WHEN
-    let reader = ProfileReader::open(path).expect("Failed to open profile.bin");
-
-    // THEN
-    // Verify basic metadata
-    let (major, minor, _micro) = reader.python_version();
-    assert!(major >= 3, "Python major version should be >= 3");
-    assert!(minor >= 10, "Python minor version should be >= 10");
-
-    // Verify we can iterate all samples
-    let mut count = 0;
-    let mut cursor = reader.samples().expect("open sample stream");
-    while let Some(Ok(_sample)) = cursor.next() {
-        count += 1;
-    }
-
-    assert!(count > 0, "Should have at least some samples");
-    assert_eq!(
-        count,
-        reader.sample_count() as usize,
-        "Iterator count should match header"
+fn test_read_v3_profile_from_release_base() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/profile-v3-base.bin"
     );
+    let bytes = std::fs::read(path).expect("read checked-in profile fixture");
+    assert_release_base_header(&bytes);
 
-    println!("Successfully read {count} samples from profile.bin");
+    let reader = ProfileReader::open(path).expect("read release-base profile");
+    assert_release_base_metadata(&reader);
+    assert_release_base_samples(&reader);
+    assert_release_base_frames(&reader);
+}
+
+fn assert_release_base_header(bytes: &[u8]) {
+    assert_eq!(bytes.len(), 200);
+    assert_eq!(
+        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+        0x5441_4348
+    );
+    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 3);
+}
+
+fn assert_release_base_metadata(reader: &ProfileReader) {
+    assert_eq!(reader.python_version(), (3, 14, 7));
+    assert_eq!(reader.start_timestamp(), 1_700_000_000_000_000);
+    assert_eq!(
+        reader.sample_interval().map(std::num::NonZeroU64::get),
+        Some(1_000)
+    );
+    assert_eq!(reader.sample_count(), 2);
+    assert_eq!(reader.stats().compression, "none");
+}
+
+fn assert_release_base_samples(reader: &ProfileReader) {
+    let mut samples = Vec::new();
+    let mut cursor = reader.samples().expect("open release-base samples");
+    while let Some(sample) = cursor.next() {
+        samples.push(sample.expect("decode release-base sample").to_owned());
+    }
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0].thread_id, native_thread_id(101));
+    assert_eq!(samples[0].process_id, profile_process_id(77));
+    assert_eq!(samples[0].timestamp_us, 1_700_000_000_001_000);
+    assert_eq!(
+        samples[0].status,
+        StatusFlags::HAS_GIL | StatusFlags::ON_CPU
+    );
+    assert_eq!(&*samples[0].frames, &[0, 1]);
+    assert_eq!(samples[1].timestamp_us, 1_700_000_000_002_000);
+    assert_eq!(
+        samples[1].status,
+        StatusFlags::HAS_EXCEPTION | StatusFlags::IN_GC
+    );
+    assert_eq!(&*samples[1].frames, &[0, 1]);
+}
+
+fn assert_release_base_frames(reader: &ProfileReader) {
+    let python = reader.resolve(0).expect("resolve Python frame");
+    assert_eq!(python.kind, FrameKind::Python);
+    assert_eq!(python.file_name, "/srv/app.py");
+    assert_eq!(python.func_name, "work");
+    assert_eq!(python.line, 42);
+    assert_eq!(python.end_line, Some(44));
+    assert_eq!(python.column, Some(4));
+    assert_eq!(python.end_column, Some(19));
+    assert_eq!(python.opcode, Some(7));
+
+    let native = reader.resolve(1).expect("resolve native frame");
+    assert_eq!(native.kind, FrameKind::Native);
+    assert_eq!(native.file_name, "/usr/lib/libexample.so");
+    assert_eq!(native.func_name, "native_leaf");
+    assert_eq!(native.line, 9);
 }
 
 #[test]
@@ -1286,7 +1351,7 @@ fn test_read_uncompressed_profile() {
 
     // Verify compression type
     let reader = ProfileReader::open(temp.path()).expect("Failed to open");
-    assert_eq!(reader.compression_type(), "none");
+    assert_eq!(reader.stats().compression, "none");
 }
 
 #[test]
@@ -1311,7 +1376,7 @@ fn test_read_compressed_profile() {
 
     // Verify compression type
     let reader = ProfileReader::open(temp.path()).expect("Failed to open");
-    assert_eq!(reader.compression_type(), "zstd");
+    assert_eq!(reader.stats().compression, "zstd");
 }
 
 #[test]
@@ -1331,7 +1396,7 @@ fn test_timestamp_preservation() {
 
     for ts in &timestamps {
         writer
-            .write_sample(
+            .write_test_sample(
                 native_thread_id(1),
                 profile_process_id(TEST_PROCESS_ID),
                 *ts,
@@ -1373,7 +1438,7 @@ fn test_timestamp_preservation_with_rle() {
         let ts = 1_000_000u64 + i * 100;
         expected_timestamps.push(ts);
         writer
-            .write_sample(
+            .write_test_sample(
                 native_thread_id(1),
                 profile_process_id(TEST_PROCESS_ID),
                 ts,
@@ -1396,26 +1461,6 @@ fn test_timestamp_preservation_with_rle() {
 }
 
 #[test]
-fn test_reader_header_accessor() {
-    // GIVEN
-    let samples = vec![TestSample::new(
-        1,
-        TEST_PROCESS_ID,
-        StatusFlags::empty(),
-        vec![make_frame("test.py", "func", 1)],
-    )];
-    let (_read_samples, temp) = roundtrip(&samples, 1000, false);
-
-    // WHEN
-    let reader = ProfileReader::open(temp.path()).expect("Failed to open");
-    let header = reader.header();
-
-    // THEN
-    assert_eq!(header.sample_count, 1);
-    assert_eq!(header.sample_interval_us, 1000);
-}
-
-#[test]
 fn test_reader_start_timestamp_accessor() {
     // GIVEN A profile file with specific start timestamp
     let temp_file = NamedTempFile::new().expect("Failed to create temp file");
@@ -1427,7 +1472,7 @@ fn test_reader_start_timestamp_accessor() {
     writer.set_start_timestamp(5_000_000);
     writer.set_sample_interval(std::num::NonZeroU64::new(500));
     writer
-        .write_sample(
+        .write_test_sample(
             native_thread_id(1),
             profile_process_id(TEST_PROCESS_ID),
             5_000_000,
@@ -1456,7 +1501,7 @@ fn test_reader_sample_interval_accessor() {
     writer.set_start_timestamp(1_000_000);
     writer.set_sample_interval(std::num::NonZeroU64::new(2500));
     writer
-        .write_sample(
+        .write_test_sample(
             native_thread_id(1),
             profile_process_id(TEST_PROCESS_ID),
             1_000_000,
@@ -1483,38 +1528,6 @@ fn reader_reports_missing_sample_interval() {
 
     let reader = ProfileReader::open(&path).expect("Failed to open");
     assert_eq!(reader.sample_interval(), None);
-}
-
-#[test]
-fn test_reader_thread_count_accessor() {
-    // GIVEN
-    let samples = vec![
-        TestSample::new(
-            1,
-            TEST_PROCESS_ID,
-            StatusFlags::empty(),
-            vec![make_frame("t.py", "f1", 1)],
-        ),
-        TestSample::new(
-            2,
-            TEST_PROCESS_ID,
-            StatusFlags::empty(),
-            vec![make_frame("t.py", "f2", 2)],
-        ),
-        TestSample::new(
-            3,
-            TEST_PROCESS_ID,
-            StatusFlags::empty(),
-            vec![make_frame("t.py", "f3", 3)],
-        ),
-    ];
-    let (_read_samples, temp) = roundtrip(&samples, 1000, false);
-
-    // WHEN
-    let reader = ProfileReader::open(temp.path()).expect("Failed to open");
-
-    // THEN
-    assert_eq!(reader.thread_count(), 3);
 }
 
 #[test]
@@ -1692,7 +1705,7 @@ fn test_error_truncated_file() {
             // Small test index fits in i32
             let lineno = i as i32;
             writer
-                .write_sample(
+                .write_test_sample(
                     native_thread_id(1),
                     profile_process_id(TEST_PROCESS_ID),
                     1_000_000 + i * 1000,
@@ -1735,7 +1748,7 @@ fn test_boundary_empty_profile() {
 
     // THEN: It should be valid but empty
     assert_eq!(reader.sample_count(), 0);
-    assert_eq!(reader.thread_count(), 0);
+    assert_eq!(reader.stats().thread_count, 0);
     let mut cursor = reader.samples().expect("open sample stream");
     assert!(cursor.next().is_none());
 }
@@ -1915,14 +1928,20 @@ fn test_native_frame_kind_roundtrips_correctly() {
     let sample = cursor.next().expect("sample record").expect("read sample");
 
     // THEN: Frame kinds are preserved
-    let python_frame = reader.get_frame(sample.frames[0]).expect("python frame");
+    let python_frame = reader
+        .frames()
+        .get(sample.frames[0] as usize)
+        .expect("python frame");
     assert_eq!(
         python_frame.kind,
         FrameKind::Python,
         "First frame should be Python"
     );
 
-    let native_frame = reader.get_frame(sample.frames[1]).expect("native frame");
+    let native_frame = reader
+        .frames()
+        .get(sample.frames[1] as usize)
+        .expect("native frame");
     assert_eq!(
         native_frame.kind,
         FrameKind::Native,
@@ -1980,8 +1999,14 @@ fn test_same_name_different_kind_interned_separately() {
     let mut cursor = reader.samples().expect("open sample stream");
     let sample = cursor.next().expect("sample record").expect("read sample");
 
-    let f0 = reader.get_frame(sample.frames[0]).expect("frame 0");
-    let f1 = reader.get_frame(sample.frames[1]).expect("frame 1");
+    let f0 = reader
+        .frames()
+        .get(sample.frames[0] as usize)
+        .expect("frame 0");
+    let f1 = reader
+        .frames()
+        .get(sample.frames[1] as usize)
+        .expect("frame 1");
     assert_eq!(f0.kind, FrameKind::Python);
     assert_eq!(f1.kind, FrameKind::Native);
 }

@@ -9,8 +9,8 @@ use clap::ValueEnum;
 /// User-facing startup-probe technique for spawned targets.
 ///
 /// `--native-only` overrides this and skips startup probing entirely.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum StartupMethod {
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+pub(crate) enum StartupMethod {
     /// Trace exec transitions to attach at the earliest Python-ready point.
     TraceExec,
     /// Poll the target for Python readiness without intercepting exec.
@@ -18,7 +18,7 @@ pub enum StartupMethod {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-pub enum ThreadMode {
+pub(crate) enum ThreadMode {
     /// Profile all threads
     All,
     /// Profile only the main thread
@@ -29,7 +29,7 @@ pub enum ThreadMode {
 
 impl ThreadMode {
     #[must_use]
-    pub fn thread_selection(self) -> chronon::ThreadSelection {
+    pub(super) fn thread_selection(self) -> chronon::ThreadSelection {
         match self {
             ThreadMode::All => chronon::ThreadSelection::AllThreads,
             ThreadMode::Main => chronon::ThreadSelection::MainThread,
@@ -38,8 +38,8 @@ impl ThreadMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum ProfileMode {
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+pub(crate) enum ProfileMode {
     /// All threads, no CPU status check (fastest)
     Wall,
     /// Only threads on CPU
@@ -53,7 +53,7 @@ pub enum ProfileMode {
 }
 
 impl ProfileMode {
-    pub fn to_profiling_mode(self) -> chronon::ProfilingMode {
+    pub(super) fn to_profiling_mode(self) -> chronon::ProfilingMode {
         match self {
             ProfileMode::Wall => chronon::ProfilingMode::Wall,
             ProfileMode::Cpu => chronon::ProfilingMode::Cpu,
@@ -63,13 +63,8 @@ impl ProfileMode {
         }
     }
 
-    #[must_use]
-    pub fn thread_selection(self) -> chronon::ThreadSelection {
-        self.to_profiling_mode().into()
-    }
-
     /// Returns true if this mode requires Python 3.15 for exception detection.
-    pub fn requires_exception_detection(&self) -> bool {
+    pub(super) fn requires_exception_detection(self) -> bool {
         matches!(self, ProfileMode::Exception)
     }
 
@@ -77,13 +72,13 @@ impl ProfileMode {
     ///
     /// GIL and Exception modes are Python-specific concepts that have no
     /// meaning for native-only profiling.
-    pub fn requires_python(&self) -> bool {
+    pub(super) fn requires_python(self) -> bool {
         matches!(self, ProfileMode::Gil | ProfileMode::Exception)
     }
 
     /// Returns the CLI name of this mode for use in error messages.
     #[inline]
-    pub fn name(&self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             ProfileMode::Wall => "wall",
             ProfileMode::Cpu => "cpu",
@@ -106,8 +101,8 @@ impl From<chronon::ProfilingMode> for ProfileMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum LocalsDisplayMode {
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+pub(crate) enum LocalsDisplayMode {
     /// Show user-facing local values and hide interpreter bookkeeping.
     Normal,
     /// Include interpreter bookkeeping attributes, still bounded by traversal limits.
@@ -116,7 +111,7 @@ pub enum LocalsDisplayMode {
 
 impl LocalsDisplayMode {
     #[must_use]
-    pub fn render_mode(self) -> chronon::LocalRenderMode {
+    pub(super) fn render_mode(self) -> chronon::LocalRenderMode {
         match self {
             Self::Normal => chronon::LocalRenderMode::Normal,
             Self::Verbose => chronon::LocalRenderMode::Verbose,
@@ -124,7 +119,7 @@ impl LocalsDisplayMode {
     }
 
     #[must_use]
-    pub fn cli_name(self) -> &'static str {
+    pub(crate) fn cli_name(self) -> &'static str {
         match self {
             Self::Normal => "normal",
             Self::Verbose => "verbose",
@@ -132,10 +127,9 @@ impl LocalsDisplayMode {
     }
 }
 
-#[derive(Clone, ValueEnum, Default)]
-pub enum CoreLibMethod {
+#[derive(Clone, ValueEnum)]
+pub(crate) enum CoreLibMethod {
     /// Try rendezvous first, fall back to `NT_FILE`
-    #[default]
     Auto,
     /// Use rendezvous structure (`r_debug` via `DT_DEBUG`)
     Rendezvous,
@@ -143,17 +137,16 @@ pub enum CoreLibMethod {
     NtFile,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, ValueEnum)]
-pub enum StatsFormat {
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+pub(crate) enum StatsFormat {
     /// Human-readable text format
-    #[default]
     Text,
     /// JSON
     Json,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Default)]
-pub enum OutputFormat {
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum, Default)]
+pub(crate) enum OutputFormat {
     /// Flamegraph SVG output
     #[default]
     Flamegraph,
@@ -236,34 +229,34 @@ impl OutputFormat {
     }
 
     /// Returns the default output filename for this format.
-    pub fn default_filename(self) -> &'static str {
+    pub(crate) fn default_filename(self) -> &'static str {
         self.meta().default_filename
     }
 
     /// Returns the CLI value name used with `--format`.
-    pub fn cli_name(self) -> &'static str {
+    pub(crate) fn cli_name(self) -> &'static str {
         self.meta().cli_name
     }
 
     /// Returns a human-readable description of the format.
-    pub fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         self.meta().label
     }
 
     /// Returns the URL of an interactive viewer for this format, if any.
     #[must_use]
-    pub fn viewer_url(self) -> Option<&'static str> {
+    pub(super) fn viewer_url(self) -> Option<&'static str> {
         self.meta().viewer_url
     }
 
     /// Whether this format can be produced by replaying a merged bundle.
     #[must_use]
-    pub fn supports_merge(self) -> bool {
+    pub(super) fn supports_merge(self) -> bool {
         self.meta().supports_merge
     }
 
     #[must_use]
-    pub fn writes_local_file(self) -> bool {
+    pub(super) fn writes_local_file(self) -> bool {
         !matches!(self, Self::Pyroscope)
     }
 
@@ -272,7 +265,7 @@ impl OutputFormat {
     ///
     /// Panics if `formats` is empty; callers always pass a non-empty list.
     #[must_use]
-    pub fn primary(formats: &[OutputFormat]) -> OutputFormat {
+    pub(super) fn primary(formats: &[OutputFormat]) -> OutputFormat {
         formats
             .iter()
             .copied()
@@ -281,10 +274,9 @@ impl OutputFormat {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum, Default)]
-pub enum ReplayOutputFormat {
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum ReplayOutputFormat {
     /// Flamegraph SVG output
-    #[default]
     Flamegraph,
     /// Binary profile format (for post-processing)
     Binary,
@@ -300,7 +292,7 @@ pub enum ReplayOutputFormat {
 
 impl ReplayOutputFormat {
     #[must_use]
-    pub fn as_output_format(self) -> OutputFormat {
+    pub(crate) fn as_output_format(self) -> OutputFormat {
         match self {
             Self::Flamegraph => OutputFormat::Flamegraph,
             Self::Binary => OutputFormat::Binary,
@@ -309,10 +301,5 @@ impl ReplayOutputFormat {
             Self::Chrometrace => OutputFormat::Chrometrace,
             Self::Stackcollapse => OutputFormat::Stackcollapse,
         }
-    }
-
-    #[must_use]
-    pub fn supports_merge(self) -> bool {
-        self.as_output_format().supports_merge()
     }
 }

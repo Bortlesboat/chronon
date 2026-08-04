@@ -8,6 +8,7 @@
 //!
 //! This module is only available on Linux.
 
+use chronon_process::elf::{LinkMap, RDebug};
 use chronon_process::proc_maps::proc_maps_entries;
 use chronon_process::{Error, ProcessMemory, RemoteAddress, Result};
 use goblin::container::Ctx;
@@ -18,10 +19,12 @@ use goblin::elf::Elf;
 use rustc_hash::FxHashSet;
 use scroll::Pread;
 
+use super::modules::LinkMapReader;
+
 /// Linker state from `r_debug.r_state`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 #[repr(i32)]
-pub enum LinkerState {
+enum LinkerState {
     /// `RT_CONSISTENT` - safe to read `link_map`
     Consistent = 0,
     /// `RT_ADD` - library being added (dlopen in progress)
@@ -38,57 +41,6 @@ impl From<i32> for LinkerState {
             _ => LinkerState::Consistent,
         }
     }
-}
-
-/// struct `r_debug` - the legacy rendezvous structure used by the run-time
-/// dynamic linker to communicate details of shared object loading to the debugger.
-/// Source: glibc elf/link.h
-#[cfg(target_pointer_width = "64")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct RDebug {
-    pub r_version: i32, // Version number for this protocol (should be > 0)
-    _pad: i32,          // Padding for 64-bit alignment
-    pub r_map: u64,     // Head of the chain of loaded objects (struct link_map *)
-    pub r_brk: u64,     // Address of function called when linker maps/unmaps libraries
-    pub r_state: i32,   // RT_CONSISTENT=0, RT_ADD=1, RT_DELETE=2
-    _pad2: i32,         // Padding for 64-bit alignment
-    pub r_ldbase: u64,  // Base address the linker is loaded at
-}
-
-#[cfg(target_pointer_width = "32")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct RDebug {
-    pub r_version: i32, // Version number for this protocol (should be > 0)
-    pub r_map: u32,     // Head of the chain of loaded objects (struct link_map *)
-    pub r_brk: u32,     // Address of function called when linker maps/unmaps libraries
-    pub r_state: i32,   // RT_CONSISTENT=0, RT_ADD=1, RT_DELETE=2
-    pub r_ldbase: u32,  // Base address the linker is loaded at
-}
-
-/// struct `link_map` - structure describing a loaded shared object.
-/// Source: glibc elf/link.h
-#[cfg(target_pointer_width = "64")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct LinkMap {
-    pub l_addr: u64, // Difference between address in ELF file and addresses in memory
-    pub l_name: u64, // Absolute file name object was found in (char *)
-    pub l_ld: u64,   // Dynamic section of the shared object (ElfW(Dyn) *)
-    pub l_next: u64, // Chain of loaded objects (struct link_map *)
-    pub l_prev: u64, // Chain of loaded objects (struct link_map *)
-}
-
-#[cfg(target_pointer_width = "32")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct LinkMap {
-    pub l_addr: u32, // Difference between address in ELF file and addresses in memory
-    pub l_name: u32, // Absolute file name object was found in (char *)
-    pub l_ld: u32,   // Dynamic section of the shared object (ElfW(Dyn) *)
-    pub l_next: u32, // Chain of loaded objects (struct link_map *)
-    pub l_prev: u32, // Chain of loaded objects (struct link_map *)
 }
 
 fn invalid_elf(error: goblin::error::Error) -> Error {
@@ -135,10 +87,6 @@ impl<P: ProcessMemory> RDebugReader<P> {
         self.process.read_value(Self::remote_address(addr)?)
     }
 
-    fn read_link_map(&self, addr: u64) -> Result<LinkMap> {
-        self.read_struct(addr)
-    }
-
     /// Create a new reader, finding `r_debug` via `DT_DEBUG`.
     ///
     /// # Errors
@@ -161,46 +109,16 @@ impl<P: ProcessMemory> RDebugReader<P> {
     ///
     /// # Errors
     /// Returns an error if reading the `r_debug` structure fails.
-    pub fn linker_state(&self) -> Result<LinkerState> {
+    fn linker_state(&self) -> Result<LinkerState> {
         let r_debug = self.read_r_debug()?;
         Ok(LinkerState::from(r_debug.r_state))
-    }
-
-    /// Get the `r_map` pointer (head of `link_map` chain).
-    ///
-    /// This can be used for change detection: if the pointer changes,
-    /// libraries may have been loaded or unloaded.
-    ///
-    /// # Errors
-    /// Returns an error if reading the `r_debug` structure fails.
-    pub fn link_map_head(&self) -> Result<u64> {
-        let r_debug = self.read_r_debug()?;
-        #[cfg(target_pointer_width = "64")]
-        {
-            Ok(r_debug.r_map)
-        }
-        #[cfg(target_pointer_width = "32")]
-        {
-            Ok(r_debug.r_map as u64)
-        }
-    }
-
-    /// Check if the linker is in a consistent state (safe to enumerate libraries).
-    ///
-    /// Returns whether the linker state is `RT_CONSISTENT`.
-    ///
-    /// # Errors
-    /// Returns an error when the linker state cannot be read.
-    pub fn is_consistent(&self) -> Result<bool> {
-        self.linker_state()
-            .map(|state| state == LinkerState::Consistent)
     }
 
     /// Read the full `r_debug` structure.
     ///
     /// # Errors
     /// Returns an error if the rendezvous address was not found or reading memory fails.
-    pub fn read_r_debug(&self) -> Result<RDebug> {
+    fn read_r_debug(&self) -> Result<RDebug> {
         if self.rendezvous_addr == 0 {
             return Err(Error::InvalidData("r_debug address not found".to_string()));
         }
@@ -208,23 +126,14 @@ impl<P: ProcessMemory> RDebugReader<P> {
         self.read_struct(self.rendezvous_addr)
     }
 
-    /// Read the `l_next` pointer from a `link_map` entry at `addr`.
-    pub fn read_link_map_next(&self, addr: u64) -> Result<u64> {
-        let link_map = self.read_link_map(addr)?;
-        #[cfg(target_pointer_width = "64")]
-        {
-            Ok(link_map.l_next)
-        }
-        #[cfg(target_pointer_width = "32")]
-        {
-            Ok(link_map.l_next as u64)
-        }
+    fn read_link_map_next_inner(&self, addr: u64) -> Result<u64> {
+        let link_map: LinkMap = self.read_struct(addr)?;
+        Ok(link_map.l_next)
     }
 
-    /// Walk the `link_map` chain and return the address of the tail entry
-    /// (the one whose `l_next` is NULL).
-    pub fn link_map_tail(&self) -> Result<u64> {
-        let r_map = self.link_map_head()?;
+    fn link_map_tail_inner(&self) -> Result<u64> {
+        let r_debug = self.read_r_debug()?;
+        let r_map = r_debug.r_map;
 
         if r_map == 0 {
             return Err(Error::InvalidData("r_map is NULL".to_string()));
@@ -238,7 +147,7 @@ impl<P: ProcessMemory> RDebugReader<P> {
             if !visited.insert(current) {
                 return Err(Error::InvalidData("link_map cycle detected".into()));
             }
-            let next = self.read_link_map_next(current)?;
+            let next = self.read_link_map_next_inner(current)?;
             if next == 0 {
                 return Ok(current);
             }
@@ -246,83 +155,6 @@ impl<P: ProcessMemory> RDebugReader<P> {
         }
 
         Ok(current)
-    }
-
-    /// Enumerate all loaded libraries from the `link_map` chain.
-    ///
-    /// Returns a vector of (`base_address`, path) for each loaded library.
-    /// The first entry is typically the main executable (with empty path).
-    /// # Errors
-    /// Returns an error if reading the `r_debug` or `link_map` structures fails.
-    pub fn enumerate_libraries(&self) -> Result<Vec<(u64, String)>> {
-        let r_map = self.link_map_head()?;
-
-        if r_map == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut libraries = Vec::new();
-        let mut current = r_map;
-        let max_entries = 1000; // Safety limit
-        let mut visited = FxHashSet::default();
-
-        for _ in 0..max_entries {
-            if current == 0 {
-                return Ok(libraries);
-            }
-            if !visited.insert(current) {
-                return Err(Error::InvalidData("link_map cycle detected".into()));
-            }
-
-            let link_map = self.read_link_map(current)?;
-
-            #[cfg(target_pointer_width = "64")]
-            let (l_addr, l_name, l_next) = (link_map.l_addr, link_map.l_name, link_map.l_next);
-            #[cfg(target_pointer_width = "32")]
-            let (l_addr, l_name, l_next) = (
-                link_map.l_addr as u64,
-                link_map.l_name as u64,
-                link_map.l_next as u64,
-            );
-
-            let path = if l_name != 0 {
-                self.read_c_string(l_name)?
-            } else {
-                String::new()
-            };
-
-            libraries.push((l_addr, path));
-            current = l_next;
-        }
-
-        Ok(libraries)
-    }
-
-    /// Read a null-terminated C string from process memory.
-    fn read_c_string(&self, addr: u64) -> Result<String> {
-        let mut bytes = Vec::with_capacity(256);
-        let mut offset = 0u64;
-        let max_len = 4096; // Safety limit
-
-        loop {
-            if offset >= max_len {
-                break;
-            }
-
-            let mut byte = [0u8; 1];
-            self.process.read(
-                Self::remote_address(Self::add_address(addr, offset)?)?,
-                &mut byte,
-            )?;
-
-            if byte[0] == 0 {
-                break;
-            }
-            bytes.push(byte[0]);
-            offset += 1;
-        }
-
-        Ok(String::from_utf8_lossy(&bytes).to_string())
     }
 
     /// Find the `r_debug` address via `DT_DEBUG`.
@@ -349,12 +181,6 @@ impl<P: ProcessMemory> RDebugReader<P> {
         if !ctx.is_big() {
             return Err(Error::InvalidData(
                 "Cannot read a 32-bit linker rendezvous from a 64-bit build".to_string(),
-            ));
-        }
-        #[cfg(target_pointer_width = "32")]
-        if ctx.is_big() {
-            return Err(Error::InvalidData(
-                "Cannot read a 64-bit linker rendezvous from a 32-bit build".to_string(),
             ));
         }
 
@@ -427,7 +253,7 @@ impl<P: ProcessMemory> RDebugReader<P> {
         Ok(())
     }
 
-    /// Find the main executable base address from /proc/[pid]/maps.
+    /// Find the main executable base address from `/proc/<pid>/maps`.
     fn find_main_executable_base(&self) -> Result<u64> {
         let maps_path = format!("/proc/{}/maps", self.pid);
         let maps_content = std::fs::read_to_string(&maps_path).map_err(Error::Io)?;
@@ -499,24 +325,26 @@ impl<P: ProcessMemory> RDebugReader<P> {
     }
 }
 
-impl<P: ProcessMemory> crate::linux::LinkMapReader for RDebugReader<P> {
-    fn is_consistent(&self) -> crate::error::Result<bool> {
-        Ok(RDebugReader::is_consistent(self)?)
+impl<P: ProcessMemory> LinkMapReader for RDebugReader<P> {
+    fn is_consistent(&self) -> crate::Result<bool> {
+        self.linker_state()
+            .map(|state| state == LinkerState::Consistent)
+            .map_err(crate::Error::from)
     }
 
-    fn read_link_map_next(&self, addr: u64) -> crate::error::Result<u64> {
-        Ok(RDebugReader::read_link_map_next(self, addr)?)
+    fn read_link_map_next(&self, addr: u64) -> crate::Result<u64> {
+        self.read_link_map_next_inner(addr)
+            .map_err(crate::Error::from)
     }
 
-    fn link_map_tail(&self) -> crate::error::Result<u64> {
-        Ok(RDebugReader::link_map_tail(self)?)
+    fn link_map_tail(&self) -> crate::Result<u64> {
+        self.link_map_tail_inner().map_err(crate::Error::from)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon_process::MockProcess;
 
     #[test]
     fn test_linker_state_from_i32() {
@@ -540,46 +368,5 @@ mod tests {
         let size = std::mem::size_of::<LinkMap>();
         // link_map: 5 * u64 = 40 bytes
         assert_eq!(size, 40);
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn library_name_read_failure_is_reported() {
-        let process = MockProcess::new(42);
-        process.set_value(
-            0x1000,
-            RDebug {
-                r_version: 1,
-                _pad: 0,
-                r_map: 0x2000,
-                r_brk: 0,
-                r_state: 0,
-                _pad2: 0,
-                r_ldbase: 0,
-            },
-        );
-        process.set_value(
-            0x2000,
-            LinkMap {
-                l_addr: 0x3000,
-                l_name: 0x4000,
-                l_ld: 0,
-                l_next: 0,
-                l_prev: 0,
-            },
-        );
-        let reader = RDebugReader {
-            pid: 42,
-            process,
-            rendezvous_addr: 0x1000,
-        };
-
-        assert!(matches!(
-            reader.enumerate_libraries(),
-            Err(Error::MemoryRead {
-                address: 0x4000,
-                ..
-            })
-        ));
     }
 }

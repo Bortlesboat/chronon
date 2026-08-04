@@ -27,7 +27,7 @@ use super::tables::{
 use super::varint;
 
 /// Current metadata section format version.
-pub const SECTION_VERSION: u8 = 1;
+const SECTION_VERSION: u8 = 1;
 
 // Bounds counts before allocation using the smallest valid encoded entries.
 const MIN_LABEL_BYTES: u64 = 2;
@@ -61,7 +61,10 @@ fn write_labels(buf: &mut Vec<u8>, labels: &BTreeMap<String, String>) -> Result<
 ///
 /// # Errors
 /// Returns an error if a string length overflows the on-disk representation.
-pub fn write_capture_metadata(metadata: &CaptureMetadata, buf: &mut Vec<u8>) -> Result<usize> {
+pub(super) fn write_capture_metadata(
+    metadata: &CaptureMetadata,
+    buf: &mut Vec<u8>,
+) -> Result<usize> {
     let start = buf.len();
 
     buf.push(SECTION_VERSION);
@@ -121,7 +124,7 @@ fn read_labels<R: Read>(reader: &mut Take<R>) -> Result<BTreeMap<String, String>
 /// # Errors
 /// Returns an error if the section version is unsupported, a count exceeds the
 /// section bounds, a string is not valid UTF-8, or the data is truncated.
-pub fn read_capture_metadata<R: Read>(reader: &mut Take<R>) -> Result<CaptureMetadata> {
+pub(super) fn read_capture_metadata<R: Read>(reader: &mut Take<R>) -> Result<CaptureMetadata> {
     let mut section_version = [0u8; 1];
     read_exact_or_eof(reader, &mut section_version)?;
     if section_version[0] != SECTION_VERSION {

@@ -32,8 +32,8 @@ const RESPONSE_FIXED_OVERHEAD: usize = 32;
 const FIFO_MODE_BITS: libc::mode_t = 0o644;
 
 /// A command received over the control channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControlCommand {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ControlCommand {
     /// Resume sample collection.
     Enable,
     /// Pause sample collection (keep profiling, discard samples).
@@ -45,7 +45,6 @@ pub enum ControlCommand {
 }
 
 /// Transport type for the control channel.
-#[derive(Debug)]
 enum Transport {
     /// Unix domain socket (e.g., `unix:/tmp/chronon-ctl.sock`)
     UnixSocket(PathBuf),
@@ -63,7 +62,7 @@ enum Transport {
 /// # Errors
 ///
 /// Returns an I/O error when the endpoint cannot be created or configured.
-pub fn parse_control_spec(spec: &str) -> io::Result<ControlChannel> {
+pub(crate) fn parse_control_spec(spec: &str) -> io::Result<ControlChannel> {
     let (transport, path) = if let Some(rest) = spec.strip_prefix("unix:") {
         (Transport::UnixSocket(PathBuf::from(rest)), rest)
     } else if let Some(rest) = spec.strip_prefix("fifo:") {
@@ -84,7 +83,7 @@ pub fn parse_control_spec(spec: &str) -> io::Result<ControlChannel> {
 
 /// A control channel that receives commands from an external process.
 #[must_use]
-pub struct ControlChannel {
+pub(crate) struct ControlChannel {
     inner: ControlChannelInner,
     /// Path to clean up on drop.
     cleanup_path: PathBuf,
@@ -165,7 +164,7 @@ impl ControlChannel {
     /// # Errors
     ///
     /// Returns an I/O error when accepting or reading from a client fails.
-    pub fn try_recv(&mut self) -> io::Result<Option<ControlCommand>> {
+    pub(crate) fn try_recv(&mut self) -> io::Result<Option<ControlCommand>> {
         match &mut self.inner {
             ControlChannelInner::UnixSocket {
                 listener,
@@ -243,14 +242,14 @@ impl ControlChannel {
     }
 
     /// Send an `ok` response for the most recently received command (Unix only).
-    pub fn respond_ok(&mut self, command: ControlCommand, detail: Option<&str>) {
+    pub(crate) fn respond_ok(&mut self, command: ControlCommand, detail: Option<&str>) {
         self.response_buf.clear();
         format_ok_response_into(command, detail, &mut self.response_buf);
         self.respond_unix();
     }
 
     /// Send an `err` response for the most recently received command (Unix only).
-    pub fn respond_err(&mut self, command: ControlCommand, message: &str) {
+    pub(crate) fn respond_err(&mut self, command: ControlCommand, message: &str) {
         self.response_buf.clear();
         format_err_response_into(command, message, &mut self.response_buf);
         self.respond_unix();
@@ -267,7 +266,7 @@ impl ControlChannel {
     }
 
     /// Return the path of the control channel endpoint.
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.cleanup_path
     }
 }
@@ -323,7 +322,7 @@ fn write_invalid_err_into(line: &str, out: &mut String) {
     let command_name = trimmed
         .split_whitespace()
         .next()
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "unknown".into());
 
     out.push_str("err ");
@@ -381,7 +380,7 @@ fn write_response(stream: &mut std::os::unix::net::UnixStream, response: &str) -
 }
 
 impl ControlCommand {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Enable => "enable",
             Self::Disable => "disable",
@@ -410,9 +409,9 @@ impl FromStr for ControlCommand {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 #[error("invalid control command")]
-pub struct ParseControlCommandError;
+pub(crate) struct ParseControlCommandError;
 
 /// Create a FIFO at the given path.
 fn create_fifo(path: &Path) -> io::Result<()> {
@@ -441,7 +440,7 @@ fn create_fifo(path: &Path) -> io::Result<()> {
 /// 2. Reads return `WouldBlock` instead of EOF when no writer is connected.
 ///
 /// FIFO open semantics are documented in `fifo(7)`:
-/// https://man7.org/linux/man-pages/man7/fifo.7.html
+/// <https://man7.org/linux/man-pages/man7/fifo.7.html>
 fn open_fifo_nonblocking(path: &Path) -> io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .read(true)
@@ -472,25 +471,25 @@ struct ContextualIoError {
     source: io::Error,
 }
 
-pub use chronon_formats::output::snapshot_filename;
+pub(crate) use chronon_formats::output::snapshot_filename;
 
 /// Per-socket fan-out timeout; a child replies only after its subtree finishes.
 const BROADCAST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Outcome of broadcasting `snapshot` to a tree of subprocess control sockets.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SnapshotBroadcast {
+#[derive(Default)]
+pub(crate) struct SnapshotBroadcast {
     /// Sockets that acknowledged with `ok`.
-    pub acked: usize,
+    pub(crate) acked: usize,
     /// Sockets that were unreachable or replied with `err`.
-    pub failed: usize,
+    pub(crate) failed: usize,
 }
 
 /// Send `snapshot` to child control sockets, counting stale sockets as failures.
 ///
 /// Requests run concurrently because each child may block on its own subtree.
 #[must_use]
-pub fn broadcast_snapshot(dir: &Path) -> SnapshotBroadcast {
+pub(crate) fn broadcast_snapshot(dir: &Path) -> SnapshotBroadcast {
     let mut summary = SnapshotBroadcast::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return summary;

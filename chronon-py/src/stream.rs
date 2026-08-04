@@ -17,11 +17,11 @@ const STREAM_CHANNEL_CAPACITY: usize = 128;
 #[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// One streamed sample containing per-thread snapshots.
-pub struct SampleRecord {
+pub(crate) struct SampleRecord {
     #[pyo3(get)]
-    pub(crate) timestamp_us: u64,
+    timestamp_us: u64,
     #[pyo3(get)]
-    pub(crate) threads: Vec<ThreadSnapshot>,
+    threads: Vec<ThreadSnapshot>,
 }
 
 #[pymethods]
@@ -37,7 +37,7 @@ impl SampleRecord {
 
 #[pyclass(module = "chronon.types", unsendable)]
 /// Iterator/context manager that yields live `SampleRecord` values.
-pub struct ProcessRecordStream {
+pub(crate) struct ProcessRecordStream {
     cancel: Arc<AtomicBool>,
     receiver: Option<Receiver<Result<SampleRecord, SamplingError>>>,
     handle: Option<JoinHandle<()>>,
@@ -152,7 +152,7 @@ impl Drop for ProcessRecordStream {
 ///
 /// Returns:
 ///     A `ProcessRecordStream` iterator/context manager.
-pub fn stream_process(
+pub(crate) fn stream_process(
     pid: i32,
     sample_interval_us: u64,
     mode: SamplingMode,

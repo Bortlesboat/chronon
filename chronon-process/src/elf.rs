@@ -1,15 +1,42 @@
 //! Shared ELF segment types and helpers.
 //!
-//! This module provides [`LoadSegment`] and [`find_load_segment_for_file_offset`],
-//! used by both the native engine (module loading, framehop base computation)
-//! and the Python engine (PyRuntime address resolution from core files).
+//! This module provides [`LoadSegment`] and helpers used by both the native
+//! engine and Python runtime address resolution from core files.
 
 use goblin::elf::program_header::PT_LOAD;
 use goblin::elf::Elf;
 use std::sync::OnceLock;
 
+/// Native-layout `r_debug` rendezvous structure shared by live and core-file
+/// ELF module discovery.
+#[cfg(target_pointer_width = "64")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RDebug {
+    r_version: i32,
+    _pad: i32,
+    pub r_map: u64,
+    r_brk: u64,
+    pub r_state: i32,
+    _pad2: i32,
+    r_ldbase: u64,
+}
+
+/// Native-layout `link_map` entry shared by live and core-file ELF module
+/// discovery.
+#[cfg(target_pointer_width = "64")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct LinkMap {
+    pub l_addr: u64,
+    pub l_name: u64,
+    l_ld: u64,
+    pub l_next: u64,
+    l_prev: u64,
+}
+
 /// A PT_LOAD segment from an ELF binary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct LoadSegment {
     /// File offset of this segment
     pub p_offset: u64,
@@ -26,14 +53,6 @@ pub struct LoadSegment {
 impl LoadSegment {
     fn file_range(&self) -> FileRange {
         FileRange::new(self.p_offset, self.p_filesz)
-    }
-
-    fn memory_file_range(&self) -> FileRange {
-        FileRange::new(self.p_offset, self.p_memsz)
-    }
-
-    fn page_rounded_memory_file_range(&self, page_size: PageSize) -> FileRange {
-        self.memory_file_range().page_rounded(page_size)
     }
 
     fn correlates_with_mapping(
@@ -99,7 +118,7 @@ impl LoadSegment {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct FileRange {
     start: u64,
     size: u64,
@@ -108,13 +127,6 @@ struct FileRange {
 impl FileRange {
     fn new(start: u64, size: u64) -> Self {
         Self { start, size }
-    }
-
-    fn from_start_end(start: u64, end: u64) -> Self {
-        Self {
-            start,
-            size: end.saturating_sub(start),
-        }
     }
 
     fn end(self) -> u64 {
@@ -139,13 +151,6 @@ impl FileRange {
             && self.size.is_multiple_of(page_size.value())
     }
 
-    fn page_rounded(self, page_size: PageSize) -> Self {
-        Self::from_start_end(
-            page_size.align_down(self.start),
-            page_size.align_up(self.end()),
-        )
-    }
-
     fn page_floor_start(self, page_size: PageSize) -> u64 {
         page_size.align_down(self.start)
     }
@@ -155,7 +160,7 @@ impl FileRange {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct PageSize(u64);
 
 impl PageSize {
@@ -199,32 +204,6 @@ pub fn collect_load_segments(elf: &Elf) -> Vec<LoadSegment> {
     segments
 }
 
-/// Find the PT_LOAD segment that backs a memory mapping at the given file offset.
-///
-/// The Linux kernel page-aligns segment boundaries when creating memory mappings,
-/// so a mapping's `file_off_start` may be *before* the segment's raw `p_offset`.
-/// For example, with segments at offsets 0x0 (size 0x13c04) and 0x13c10, the kernel
-/// creates the code mapping at page-aligned offset 0x13000 — which falls inside
-/// the first segment's raw range but actually belongs to the second segment.
-///
-/// # Matching invariant
-///
-/// A mapping at `file_off` is backed by segment `S` when:
-///   `page_floor(S.p_offset) <= file_off < page_ceil(S.p_offset + S.p_memsz)`
-///
-/// When two segments share a page boundary (their page-aligned ranges overlap),
-/// the segment with the larger `page_floor(p_offset)` wins. Since segments are
-/// sorted by `p_offset`, reverse iteration returns the most-specific match.
-///
-/// Uses the current host's runtime page size when evaluating page-aligned
-/// segment ranges.
-pub fn find_load_segment_for_file_offset(
-    segments: &[LoadSegment],
-    file_off: u64,
-) -> Option<&LoadSegment> {
-    find_load_segment_for_file_offset_pagesz(segments, file_off, system_page_size())
-}
-
 /// Find the PT_LOAD segment whose file contribution should be used as the
 /// reference for computing an image-wide AVMA bias for a mapping.
 ///
@@ -266,28 +245,7 @@ pub fn find_load_contribution_for_file_range_pagesz(
     })
 }
 
-/// Compute the SVMA-to-AVMA bias for a mapping using the matching PT_LOAD
-/// contribution from the ELF image.
-///
-/// The returned bias is image-wide: adding it to the ELF image's base SVMA
-/// yields the actual image base AVMA in the target process.
-pub fn compute_vma_bias_for_mapping_strict(
-    segments: &[LoadSegment],
-    mapping_start_file_offset: u64,
-    mapping_start_avma: u64,
-    mapping_span: u64,
-) -> Option<u64> {
-    compute_vma_bias_for_mapping_strict_pagesz(
-        segments,
-        mapping_start_file_offset,
-        mapping_start_avma,
-        mapping_span,
-        system_page_size(),
-    )
-}
-
-/// Variant of [`compute_vma_bias_for_mapping_strict`] with an explicit page
-/// size for off-host inputs such as core files.
+/// Compute the strict mapping bias with an explicit target page size.
 pub fn compute_vma_bias_for_mapping_strict_pagesz(
     segments: &[LoadSegment],
     mapping_start_file_offset: u64,
@@ -360,23 +318,6 @@ fn compute_vma_bias_for_load_segment(
     )
 }
 
-/// Inner implementation with explicit page size (for testing with non-4K pages).
-fn find_load_segment_for_file_offset_pagesz(
-    segments: &[LoadSegment],
-    file_off: u64,
-    page_size: u64,
-) -> Option<&LoadSegment> {
-    let page_size = PageSize::new(page_size)?;
-
-    // Segments are sorted by p_offset ascending. Walk backwards so that
-    // when two segments share a page boundary, the later segment (more
-    // specific match) wins.
-    segments.iter().rev().find(|seg| {
-        seg.page_rounded_memory_file_range(page_size)
-            .contains_value(file_off)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,157 +343,6 @@ mod tests {
         ]
     }
 
-    /// Real C PIE layout (from `cc -g -O0`).
-    /// Key property: uniform bias for R/RE/R segments (p_vaddr == p_offset).
-    fn c_pie_segments() -> Vec<LoadSegment> {
-        vec![
-            seg(0x000, 0x5a8, 0x5a8, 0x000),   // R
-            seg(0x1000, 0x2c2, 0x2c2, 0x1000), // R E
-            seg(0x2000, 0x1a0, 0x1a0, 0x2000), // R
-            seg(0x2e00, 0x224, 0x240, 0x3e00), // RW (non-uniform bias here)
-        ]
-    }
-
-    #[test]
-    fn test_rust_pie_code_mapping_at_page_boundary() {
-        let segs = rust_pie_segments();
-        let matched = find_load_segment_for_file_offset(&segs, 0x13000).unwrap();
-        assert_eq!(
-            matched.p_offset, 0x13c10,
-            "must match the code segment, not the read-only one"
-        );
-        assert_eq!(
-            matched.p_vaddr - matched.p_offset,
-            0x1000,
-            "code segment bias must be 0x1000"
-        );
-    }
-
-    #[test]
-    fn test_rust_pie_readonly_mapping() {
-        let segs = rust_pie_segments();
-        let matched = find_load_segment_for_file_offset(&segs, 0x0).unwrap();
-        assert_eq!(matched.p_offset, 0x0);
-    }
-
-    #[test]
-    fn test_rust_pie_data_mappings() {
-        let segs = rust_pie_segments();
-
-        let matched = find_load_segment_for_file_offset(&segs, 0x53000).unwrap();
-        assert_eq!(matched.p_offset, 0x53cc0);
-
-        let matched = find_load_segment_for_file_offset(&segs, 0x56000).unwrap();
-        assert_eq!(matched.p_offset, 0x56b58);
-    }
-
-    #[test]
-    fn test_rust_pie_mid_segment_offsets() {
-        let segs = rust_pie_segments();
-
-        let matched = find_load_segment_for_file_offset(&segs, 0x8000).unwrap();
-        assert_eq!(matched.p_offset, 0x0);
-
-        let matched = find_load_segment_for_file_offset(&segs, 0x20000).unwrap();
-        assert_eq!(matched.p_offset, 0x13c10);
-    }
-
-    #[test]
-    fn test_c_pie_uniform_bias() {
-        let segs = c_pie_segments();
-        // These segments come from a real Linux C binary with 4 KiB pages.
-        let find = |off| find_load_segment_for_file_offset_pagesz(&segs, off, 0x1000);
-
-        let matched = find(0x0).unwrap();
-        assert_eq!(matched.p_offset, 0x0);
-
-        let matched = find(0x1000).unwrap();
-        assert_eq!(matched.p_offset, 0x1000);
-
-        let matched = find(0x2000).unwrap();
-        assert!(
-            matched.p_offset == 0x2000 || matched.p_offset == 0x2e00,
-            "ambiguous case: either segment is acceptable"
-        );
-    }
-
-    #[test]
-    fn test_file_offset_past_all_segments_returns_none() {
-        let segs = rust_pie_segments();
-        assert!(find_load_segment_for_file_offset(&segs, 0x1000000).is_none());
-    }
-
-    #[test]
-    fn test_empty_segments_returns_none() {
-        assert!(find_load_segment_for_file_offset(&[], 0x1000).is_none());
-    }
-
-    #[test]
-    fn test_single_segment() {
-        let segs = vec![seg(0x0, 0x5000, 0x5000, 0x0)];
-        let find = |off| find_load_segment_for_file_offset_pagesz(&segs, off, 0x1000);
-
-        assert_eq!(find(0x0).unwrap().p_offset, 0x0);
-        assert_eq!(find(0x4000).unwrap().p_offset, 0x0);
-        assert!(find(0x5000).is_none());
-    }
-
-    #[test]
-    fn test_bss_memsz_extends_range() {
-        let segs = vec![seg(0x1000, 0x100, 0x2000, 0x1000)];
-        let find = |off| find_load_segment_for_file_offset_pagesz(&segs, off, 0x1000);
-
-        let matched = find(0x2000);
-        assert!(matched.is_some(), "BSS region must be covered by memsz");
-
-        assert!(find(0x3000).is_none());
-    }
-
-    #[test]
-    fn test_16k_pages_non_uniform_bias() {
-        let segs = rust_pie_segments();
-        let matched = find_load_segment_for_file_offset_pagesz(&segs, 0x10000, 0x4000).unwrap();
-        assert_eq!(matched.p_offset, 0x13c10);
-    }
-
-    #[test]
-    fn test_16k_pages_separates_segments() {
-        let segs = rust_pie_segments();
-        let matched = find_load_segment_for_file_offset_pagesz(&segs, 0x0, 0x4000).unwrap();
-        assert_eq!(matched.p_offset, 0x0);
-
-        let matched = find_load_segment_for_file_offset_pagesz(&segs, 0x10000, 0x4000).unwrap();
-        assert_eq!(matched.p_offset, 0x13c10);
-    }
-
-    #[test]
-    fn test_64k_pages_shared_page_ambiguity() {
-        let segs = rust_pie_segments();
-        let matched = find_load_segment_for_file_offset_pagesz(&segs, 0x0, 0x10000).unwrap();
-        assert_eq!(matched.p_offset, 0x0);
-
-        let matched = find_load_segment_for_file_offset_pagesz(&segs, 0x10000, 0x10000).unwrap();
-        assert_eq!(matched.p_offset, 0x13c10);
-    }
-
-    #[test]
-    fn test_bias_computation_with_matched_segment() {
-        let segs = rust_pie_segments();
-
-        let file_off: u64 = 0x13000;
-        let avma_start: u64 = 0x555555568000;
-        let seg = find_load_segment_for_file_offset(&segs, file_off).unwrap();
-        let base_avma = avma_start - file_off;
-        let base_svma = seg.p_vaddr - seg.p_offset;
-
-        let entry_svma: u64 = 0x14c10;
-        let entry_avma = entry_svma - base_svma + base_avma;
-        assert_eq!(entry_avma, 0x555555568c10, "entry point AVMA");
-
-        let computed_svma = entry_avma - base_avma + base_svma;
-        assert_eq!(computed_svma, entry_svma, "round-trip SVMA must match");
-    }
-
     #[test]
     fn test_find_load_contribution_for_file_range_prefers_containing_segment() {
         let segs = rust_pie_segments();
@@ -574,7 +364,9 @@ mod tests {
         let matched = find_load_contribution_for_file_range(&segs, 0x2000, 0x7000).unwrap();
         assert_eq!(matched.p_offset, 0);
 
-        let bias = compute_vma_bias_for_mapping_strict(&segs, 0x2000, 0x402000, 0x7000);
+        let bias = compute_vma_bias_for_mapping_strict_pagesz(
+            &segs, 0x2000, 0x402000, 0x7000, 0x1000,
+        );
         assert_eq!(bias, Some(0));
     }
 
@@ -627,7 +419,13 @@ mod tests {
         let matched = find_load_contribution_for_file_range(&segs, 0x13000, 0x1000);
         assert_eq!(matched, None);
 
-        let strict = compute_vma_bias_for_mapping_strict(&segs, 0x13000, 0x5555_5556_8000, 0x1000);
+        let strict = compute_vma_bias_for_mapping_strict_pagesz(
+            &segs,
+            0x13000,
+            0x5555_5556_8000,
+            0x1000,
+            0x1000,
+        );
         assert_eq!(strict, None);
     }
 
@@ -641,7 +439,13 @@ mod tests {
             p_flags: 0x5,
         }];
 
-        let strict = compute_vma_bias_for_mapping_strict(&segs, 0x13000, 0x5555_5556_8000, 0x800);
+        let strict = compute_vma_bias_for_mapping_strict_pagesz(
+            &segs,
+            0x13000,
+            0x5555_5556_8000,
+            0x800,
+            0x1000,
+        );
         assert_eq!(strict, None);
     }
 }

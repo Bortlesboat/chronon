@@ -321,8 +321,7 @@ or lost.
 **Thread discovery.** Chronon discovers initial threads by listing
 `/proc/<pid>/task/`, seizing the leader before enumerating the remaining tasks.
 Chronon rescans the same scoped directory at most once every 10 ms during normal
-sampling and explicitly seizes new TIDs. `refresh_threads()` forces a scan when
-immediate discovery is needed.
+sampling and explicitly seizes new TIDs.
 Detach disables discovery before releasing any tracees and leaves it disabled.
 Each scan observes the threads present at that instant.
 
@@ -580,20 +579,18 @@ unwind stops and the sample is recorded with a truncation marker. This
 prevents runaway unwinding from consuming unbounded time or memory in
 pathological cases.
 
-Chronon uses the **framehop** crate for DWARF-based unwinding (and
-Compact Unwind on macOS). A critical property of this approach is that
-the unwinder operates entirely on the captured register snapshot and
-stack buffer; it does not make any further reads from the live process.
+Chronon uses the **framehop** crate for DWARF-based unwinding and Compact
+Unwind on macOS. The suspension boundary differs by platform:
 
-This enables a **two-phase capture-then-unwind** pattern: the profiler
-stops the thread, copies its registers and stack memory into local
-buffers, and immediately resumes the thread. All of the expensive work
--- DWARF parsing, FDE lookup, bytecode interpretation, symbol resolution
--- happens afterward on the profiler's own copy of the data. This
-minimizes the pause duration to just the time needed for the memory copy
-(typically microseconds), while the unwinding work (which can take
-hundreds of microseconds for deep stacks) happens in parallel with the
-target's continued execution.
+- Linux copies the required register and stack snapshot, resumes the thread,
+  and performs frame walking and symbolization from that local data.
+- macOS buffers an initial stack region but can fall back to Mach task-memory
+  reads. It therefore completes raw frame walking while the thread is stopped,
+  resumes it, and performs symbolization afterward.
+
+Both paths keep symbol loading and resolution outside the suspension window.
+Linux also moves the entire frame walk outside that window; macOS retains the
+stopped-only raw walk because its fallback reader requires a stable stack.
 
 !!! tip "DWARF vs. frame pointers in practice"
     Chronon tries DWARF (and Compact Unwind on macOS) first and falls
@@ -696,9 +693,13 @@ pipeline looks like this:
 flowchart TD
     A["Stop the target thread<br/>(ptrace / Mach ports)"] --> B["Read CPU registers<br/>(RIP, RSP, RBP / PC, SP, FP, LR)"]
     B --> C["Read stack memory<br/>(128 KiB from the stack pointer)"]
-    C --> R["Resume the target thread"]
-    R --> D["Unwind the call chain<br/>(Compact Unwind / DWARF / frame pointers)"]
+    C --> P{"Platform"}
+    P -->|Linux| R["Resume the target thread"]
+    R --> D["Unwind the captured stack<br/>(DWARF / frame pointers)"]
+    P -->|macOS| DM["Raw unwind while stopped<br/>(Compact Unwind / DWARF / frame pointers)"]
+    DM --> RM["Resume the target thread"]
     D --> E["Resolve symbols<br/>(function names, files, lines)"]
+    RM --> E
     E --> F{"--native-only?"}
     F -->|Yes| G["Output native frames only"]
     F -->|No| H["Also read the Python stack<br/>(debug offsets, frame linked list)"]

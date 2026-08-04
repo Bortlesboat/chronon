@@ -49,10 +49,6 @@ pub(super) fn basename(path: &str) -> &str {
 
 #[inline]
 pub(super) fn normalize_index(index: isize, len: usize) -> PyResult<usize> {
-    if len == 0 {
-        return Err(PyIndexError::new_err("index out of range"));
-    }
-
     let len_isize = isize::try_from(len)
         .map_err(|_| PyOverflowError::new_err("sequence length exceeds Python index range"))?;
     let normalized = if index < 0 { len_isize + index } else { index };

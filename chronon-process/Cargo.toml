@@ -14,7 +14,7 @@ workspace = true
 
 [dependencies]
 libc.workspace = true
-nix = { workspace = true, features = ["process", "fs", "mman", "uio", "event", "user"] }
+nix = { workspace = true, features = ["process", "uio", "event", "user"] }
 memmap2.workspace = true
 goblin.workspace = true
 scroll.workspace = true

@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 const STRING_INTERNER_CAPACITY: usize = 4096;
 
-#[derive(Default)]
 pub(crate) struct StreamInterners {
     strings: HashSet<Arc<str>>,
 }
@@ -34,7 +33,7 @@ impl StreamInterners {
 #[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// A frame from a live in-memory sample.
-pub struct FrameSnapshot {
+pub(crate) struct FrameSnapshot {
     function: Arc<str>,
     file: Arc<str>,
     #[pyo3(get)]
@@ -73,7 +72,7 @@ impl FrameSnapshot {
 #[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// A thread snapshot returned by live sampling.
-pub struct ThreadSnapshot {
+pub(crate) struct ThreadSnapshot {
     #[pyo3(get)]
     id: u64,
     flags: StatusFlags,
@@ -101,7 +100,7 @@ fn snapshot_frame_from(frame: &chronon::Frame, interners: &mut StreamInterners) 
     }
 }
 
-pub(crate) fn snapshot_thread_from(
+fn snapshot_thread_from(
     thread: &chronon::Thread,
     interners: &mut StreamInterners,
 ) -> ThreadSnapshot {

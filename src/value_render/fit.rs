@@ -17,7 +17,7 @@ fn clamped_ellipsis(budget: usize) -> String {
 }
 
 /// How a scalar body is escaped when fitting.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) enum Escape {
     /// Verbatim UTF-8 (atoms, assembled fragments): renders 1:1.
     None,
@@ -29,16 +29,16 @@ pub(super) enum Escape {
 
 /// The affixes wrapped around a fitted body, whose fixed width is reserved out
 /// of the budget and re-applied after the body is cut.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Affixes {
     /// Quote char (`'` or `"`) wrapping the body, if any.
-    pub quote: Option<char>,
+    pub(super) quote: Option<char>,
     /// Emit a `b` before the opening quote (Python `bytes` literal).
-    pub byte_prefix: bool,
+    pub(super) byte_prefix: bool,
     /// A `Name(…)` call wrapper (pathlib repr).
-    pub call: Option<String>,
+    pub(super) call: Option<String>,
     /// Wrap the (quoted) body in `[…]` (non-identifier attribute names).
-    pub brackets: bool,
+    pub(super) brackets: bool,
 }
 
 impl Affixes {
@@ -57,11 +57,11 @@ impl Affixes {
 pub(super) struct FittedScalar {
     /// The affixed, escaped body — e.g. `"hello`, `b"\xff`, `PosixPath('/tm`.
     /// Includes the opening (and, when it fits, closing) affixes.
-    pub body: String,
+    pub(super) body: String,
     /// The trailing marker (`...` / `...(+N)`), or empty.
-    pub marker: String,
+    pub(super) marker: String,
     /// Total rendered width of `body + marker`.
-    pub width: usize,
+    pub(super) width: usize,
 }
 
 /// Fit a scalar body + affixes + source omission to `budget` chars.

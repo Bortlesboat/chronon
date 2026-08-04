@@ -46,14 +46,14 @@ use std::rc::{Rc, Weak};
 /// mappings are skipped.
 #[derive(Clone)]
 pub struct SymModule {
-    pub path: PathBuf,
-    pub avma_range: Range<u64>,
-    pub image_base: Option<ModuleImageBase>,
+    path: PathBuf,
+    avma_range: Range<u64>,
+    image_base: Option<ModuleImageBase>,
     /// Whether this mapping has executable permissions.
     /// Non-executable mappings (data sections) should not be symbolized.
-    pub is_executable: bool,
+    is_executable: bool,
     /// Whether this module is the Python runtime binary/shared library.
-    pub is_python_runtime: bool,
+    is_python_runtime: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -75,20 +75,14 @@ impl From<&MacOSModuleInfo> for SymModule {
         Self {
             path: module.path.clone(),
             avma_range: module.avma_range.clone(),
-            image_base: Some(ModuleImageBase::new(
-                module.base_avma,
-                module
-                    .section_info
-                    .as_ref()
-                    .map_or(0, |info| info.base_svma),
-            )),
+            image_base: Some(ModuleImageBase::new(module.base_avma, module.base_svma())),
             is_executable: true,
             is_python_runtime: false,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(PartialEq)]
 struct MappingLayout {
     avma_range: Range<u64>,
     image_base: Option<ModuleImageBase>,
@@ -129,10 +123,9 @@ fn stale_image_paths(old: &[SymModule], new: &[SymModule]) -> Vec<PathBuf> {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct MappingId(usize);
 
-#[derive(Clone, Copy)]
 struct ModuleAddressIndexEntry {
     start: u64,
     end: u64,
@@ -161,7 +154,7 @@ fn build_module_address_index(modules: &[SymModule]) -> Box<[ModuleAddressIndexE
 }
 
 /// Cached symbol list; each symbol is reference-counted for cheap frame attachment.
-pub type SymbolsRc = Rc<[NativeSymbolRef]>;
+pub(crate) type SymbolsRc = Rc<[NativeSymbolRef]>;
 
 fn symbols_rc(symbols: Vec<NativeSymbol>) -> SymbolsRc {
     Rc::from(
@@ -413,7 +406,7 @@ fn recovery_header_avma(image_base: ModuleImageBase) -> u64 {
 /// Wrapper around symbolization with caching.
 ///
 /// Note: NOT thread-safe. Each thread needs its own `SymbolizerWrapper` instance.
-pub struct SymbolizerWrapper {
+pub(crate) struct SymbolizerWrapper {
     /// Loaded modules for symbolization
     modules: Vec<SymModule>,
 
@@ -632,7 +625,6 @@ impl SymbolEntry {
 }
 
 #[cfg(target_os = "macos")]
-#[derive(Clone, Copy)]
 struct MachOData<'a> {
     data: &'a [u8],
     header_offset: u64,
@@ -939,7 +931,7 @@ impl SymbolizationBackend for PlatformBackend {
 impl SymbolizerWrapper {
     /// Create a new symbolizer for the given process.
     #[cfg(target_os = "linux")]
-    pub fn new(pid: u32) -> crate::Result<Self> {
+    pub(crate) fn new(pid: u32) -> crate::Result<Self> {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()?;
@@ -963,7 +955,7 @@ impl SymbolizerWrapper {
 
     /// Create a new symbolizer for the given process.
     #[cfg(target_os = "macos")]
-    pub fn new(_pid: u32) -> crate::Result<Self> {
+    pub(crate) fn new(_pid: u32) -> crate::Result<Self> {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()?;
@@ -982,7 +974,7 @@ impl SymbolizerWrapper {
     }
 
     /// Enable or disable inline frame expansion
-    pub fn set_include_inlines(&mut self, include: bool) {
+    pub(crate) fn set_include_inlines(&mut self, include: bool) {
         if self.include_inlines == include {
             return;
         }
@@ -1055,7 +1047,7 @@ impl SymbolizerWrapper {
     /// Diffs old vs new module paths to avoid re-loading symbol maps for
     /// modules that haven't changed. Linux debug-file redirects are discovered
     /// lazily during symbol loading.
-    pub fn set_modules(&mut self, mut modules: Vec<SymModule>) {
+    pub(crate) fn set_modules(&mut self, mut modules: Vec<SymModule>) {
         mark_python_runtime_modules(&mut modules);
         let stale_images = stale_image_paths(&self.modules, &modules);
         self.evict_path_states(stale_images.iter().map(PathBuf::as_path));
@@ -1064,9 +1056,8 @@ impl SymbolizerWrapper {
         self.rebuild_module_address_index();
     }
 
-    pub fn update_modules_for_path(&mut self, path: &Path, mut modules: Box<[SymModule]>) {
+    pub(crate) fn update_modules_for_path(&mut self, path: &Path, mut modules: Box<[SymModule]>) {
         mark_python_runtime_modules(modules.as_mut());
-
         let unchanged = self
             .modules
             .iter()
@@ -1272,7 +1263,7 @@ impl SymbolizerWrapper {
 
     /// Resolve a batch of instruction addresses into a caller-owned buffer.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn symbolize_batch_into(&mut self, addrs: &[u64], results: &mut Vec<SymbolsRc>) {
+    pub(crate) fn symbolize_batch_into(&mut self, addrs: &[u64], results: &mut Vec<SymbolsRc>) {
         self.symbolize_batch_with::<PlatformBackend>(addrs, results);
     }
 
@@ -1405,7 +1396,7 @@ impl SymbolizerWrapper {
     /// Discover and cache debug-file redirects for `paths` (skipping ones
     /// already cached); rebuild the `SymbolManager` once if anything new.
     #[cfg(target_os = "linux")]
-    pub fn prefetch_linux_debug_redirects<P>(&mut self, paths: impl IntoIterator<Item = P>)
+    pub(crate) fn prefetch_linux_debug_redirects<P>(&mut self, paths: impl IntoIterator<Item = P>)
     where
         P: AsRef<Path>,
     {
@@ -2014,7 +2005,7 @@ mod tests {
         std::fs::write(&debug_file, b"not-empty").unwrap();
 
         let found = lookup_local_debug_file(build_id, std::slice::from_ref(&debug_root));
-        assert_eq!(found, Some(debug_file.clone()));
+        assert_eq!(found, Some(debug_file));
 
         std::fs::remove_dir_all(root).unwrap();
     }

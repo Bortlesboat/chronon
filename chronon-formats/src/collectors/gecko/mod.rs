@@ -48,9 +48,9 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use chronon_unwind::native::NativeFrame;
-use chronon_unwind::python::stack::ThreadStatus;
-use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
+use chronon_unwind::NativeFrame;
+use chronon_unwind::ThreadStatus;
+use chronon_unwind::{FrameInfo, FrameList, FrameRef};
 
 use super::capture::{CaptureMetadata, ProcessNames};
 use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
@@ -190,7 +190,7 @@ macro_rules! gecko_categories {
         /// Category discriminants are indices into the serialized Gecko category list.
         #[repr(u32)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub(crate) enum Category {
+        enum Category {
             $($variant = $index),+
         }
 
@@ -266,7 +266,7 @@ fn write_categories(writer: &mut impl Write) -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct GeckoOptions {
     pub skip_idle: bool,
     pub full_filenames: bool,
@@ -306,19 +306,6 @@ pub struct GeckoCollector {
 }
 
 impl GeckoCollector {
-    pub fn new(
-        output: impl Into<PathBuf>,
-        start_timestamp_us: u64,
-        sample_interval_us: super::SampleInterval,
-    ) -> io::Result<Self> {
-        Self::with_options(
-            output,
-            start_timestamp_us,
-            sample_interval_us,
-            GeckoOptions::default(),
-        )
-    }
-
     /// # Errors
     /// Returns an I/O error if the spool output file cannot be created.
     pub fn with_options(
@@ -408,7 +395,7 @@ impl GeckoCollector {
                 marker.start,
                 marker.end,
                 marker.category,
-                InternalMarkerData::StateTransition {
+                InternalMarkerData {
                     marker_type: marker.marker_type,
                     duration: marker.end - marker.start,
                     tid: thread_key.tid(),
@@ -1177,18 +1164,15 @@ impl GeckoCollector {
         writer: &mut impl Write,
         data: &InternalMarkerData,
     ) -> std::io::Result<()> {
-        match data {
-            InternalMarkerData::StateTransition {
-                marker_type,
-                duration,
-                tid,
-            } => {
-                write!(
-                    writer,
-                    r#"{{"type":"{marker_type}","duration":{duration},"tid":{tid}}}"#
-                )?;
-            }
-        }
+        let InternalMarkerData {
+            marker_type,
+            duration,
+            tid,
+        } = data;
+        write!(
+            writer,
+            r#"{{"type":"{marker_type}","duration":{duration},"tid":{tid}}}"#
+        )?;
         Ok(())
     }
 
@@ -1356,7 +1340,7 @@ mod tests {
                 1.5,
                 2.5,
                 Category::Gil,
-                InternalMarkerData::StateTransition {
+                InternalMarkerData {
                     marker_type: "GIL",
                     duration: 1.25,
                     tid: 7,
@@ -1393,8 +1377,13 @@ mod tests {
             "chronon-gecko-marker-order-{}-{unique}.json",
             std::process::id()
         ));
-        let mut collector =
-            GeckoCollector::new(&output, 0, std::num::NonZeroU64::new(1_000)).unwrap();
+        let mut collector = GeckoCollector::with_options(
+            &output,
+            0,
+            std::num::NonZeroU64::new(1_000),
+            GeckoOptions::default(),
+        )
+        .unwrap();
 
         collector
             .observe_thread_status(1, 7, ThreadStatus::HAS_EXCEPTION, 1.0)

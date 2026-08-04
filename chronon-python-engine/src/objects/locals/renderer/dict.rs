@@ -40,7 +40,7 @@ struct DictKeysHeader {
     indices_bytes: usize,
 }
 
-pub(super) fn dict_keys_and_values_addrs<P: ProcessMemory>(
+fn dict_keys_and_values_addrs<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,

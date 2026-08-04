@@ -14,7 +14,6 @@ workspace = true
 
 [dependencies]
 chronon-process = { path = "../chronon-process" }
-chronon-suspend = { path = "../chronon-suspend" }
 tracing.workspace = true
 goblin.workspace = true
 scroll.workspace = true

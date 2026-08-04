@@ -17,7 +17,7 @@ use crate::cli::output::{
     emit_diagnostic, fatal_with, symbols, target_error_diagnostic, write_status_line, CliDiagnostic,
 };
 use crate::cli::unwinder::AnyUnwinder;
-use crate::cli::unwinder::{InitializedAnyUnwinder, UninitUnwinder};
+use crate::cli::unwinder::InitializedAnyUnwinder;
 
 use super::config::{ensure_native_only_mode_valid, SpawnStartup};
 use super::lifecycle::{check_early_exit, child_pid};
@@ -102,14 +102,13 @@ impl BootstrappedTarget {
 /// the profiling loop until the process exits or the user interrupts.
 pub(super) fn run_spawn(
     command: &[String],
-    target_rate: super::SampleRate,
     running: Arc<AtomicBool>,
     config: &RunConfig,
 ) -> ExitCode {
     ensure_native_only_mode_valid(&config.opts);
 
     let request = SpawnRequest::new(command, config);
-    let mut target = match bootstrap_spawn_target(&request, target_rate, config) {
+    let mut target = match bootstrap_spawn_target(&request, config) {
         Ok(target) => target,
         Err(failure) => return exit_code_from_bootstrap_failure(failure),
     };
@@ -120,7 +119,7 @@ pub(super) fn run_spawn(
         "Profiling (Ctrl-C to stop)...".green().bold()
     ));
 
-    let session = ProfilingSession::new(target.pid, target_rate, running, config);
+    let session = ProfilingSession::new(target.pid, running, config);
     let result = run_profiling_session(&mut target.unwinder, &session);
 
     let exit_status = target.finish_and_reap_child().unwrap_or_else(|error| {
@@ -159,14 +158,13 @@ fn exit_code_from_process_exit(exit: ProcessExit) -> Option<ExitCode> {
 
 fn bootstrap_spawn_target(
     request: &SpawnRequest,
-    target_rate: super::SampleRate,
     config: &RunConfig,
 ) -> Result<BootstrappedTarget, BootstrapFailure> {
     tracing::debug!(
         target: "chronon::startup::spawn",
         executable = request.executable,
         args = ?request.args,
-        target_rate = %target_rate,
+        target_rate = %config.rate,
         launch_kind = ?request.launch_kind,
         native = config.opts.capture.native(),
         native_only = config.opts.capture.native_only(),
@@ -229,7 +227,7 @@ fn bootstrap_spawn_target(
         .opts
         .capture
         .profiling_mode_for_output(config.primary_format());
-    let unwinder_config = config.opts.capture.to_unwinder_config(mode);
+    let unwinder_config = config.unwinder_config(mode);
     tracing::debug!(
         target: "chronon::startup::spawn",
         pid,
@@ -250,7 +248,7 @@ fn bootstrap_spawn_target(
             pid,
             mode,
             unwinder_config.native,
-            unwinder_config.debug.collect_stats,
+            unwinder_config.collect_stats,
         ) {
             Ok(unwinder) => unwinder,
             Err(err) => {
@@ -269,7 +267,7 @@ fn bootstrap_spawn_target(
         let startup_context = startup::StartupProbeContext::new(
             &request.executable,
             request.launch_kind,
-            &config.opts,
+            config.opts.capture,
             unwinder_config,
             config.startup_timeout,
             forked_child_policy,

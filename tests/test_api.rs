@@ -5,103 +5,26 @@ pub mod common;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
 
-use chronon::ApiThreadStatus;
-use chronon::{is_prerelease_version, is_python_process};
-use chronon::{sample, Frame, Sampler, SamplerError};
+use chronon::is_python_process;
+use chronon::{Frame, SamplerBuilder, SamplerError};
 
-use std::time::Duration;
-
-pub use common::{
-    accept_with_timeout, create_server_socket_ephemeral, setup_python_with_socket, wait_for_signal,
+use common::{
+    accept_with_timeout, create_server_socket_ephemeral, retry_with_backoff, wait_for_signal,
     wait_for_signals, PythonFixture,
 };
 
 const MAX_TRIES: usize = 10;
-const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
-const MAX_BACKOFF: Duration = Duration::from_secs(1);
-
-fn retry_with_backoff<T, E, F>(max_tries: usize, mut f: F) -> Result<T, E>
-where
-    F: FnMut() -> Result<T, E>,
-{
-    let mut delay = INITIAL_BACKOFF;
-    for attempt in 0..max_tries {
-        match f() {
-            Ok(val) => return Ok(val),
-            Err(e) if attempt + 1 == max_tries => return Err(e),
-            Err(_) => {
-                std::thread::sleep(delay);
-                delay = std::cmp::min(delay * 2, MAX_BACKOFF);
-            }
-        }
-    }
-    unreachable!()
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "common/rust_hybrid_fixture.rs"]
 mod rust_hybrid_fixture;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use rust_hybrid_fixture::CompiledRustHybridFixture;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use rust_hybrid_fixture::{LineRange, RustHybridScenario, SourceLineMarkers};
-
-// NOTE: This struct is duplicated in tests/integration/support.rs because the two
-// test binaries use different `PythonFixture` types with incompatible module structures.
-// Keep both copies in sync when modifying fields or method signatures.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-struct PythonRustHybridFixture {
-    python: PythonFixture,
-    compiled: CompiledRustHybridFixture,
-    py_callback_line: u32,
-    module_line: Option<u32>,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl PythonRustHybridFixture {
-    fn spawn(port: u16, scenario: RustHybridScenario) -> Self {
-        let compiled = CompiledRustHybridFixture::build();
-        let rendered = compiled.render_script(port, scenario);
-        let python = PythonFixture::spawn_script_named(&rendered.script, "rust_hybrid_fixture.py");
-
-        Self {
-            python,
-            compiled,
-            py_callback_line: rendered.py_callback_line,
-            module_line: rendered.module_line,
-        }
-    }
-
-    fn pid(&self) -> i32 {
-        self.python.pid()
-    }
-
-    fn library_file_name(&self) -> &str {
-        self.compiled.library_file_name()
-    }
-
-    fn script_path(&self) -> &Path {
-        self.python.script_path.as_path()
-    }
-
-    fn py_callback_line(&self) -> u32 {
-        self.py_callback_line
-    }
-
-    fn module_line(&self) -> Option<u32> {
-        self.module_line
-    }
-
-    fn source_markers(&self) -> SourceLineMarkers {
-        self.compiled.source_markers()
-    }
-}
+use rust_hybrid_fixture::{LineRange, PythonRustHybridFixture, RustHybridScenario};
 
 mod sampler_api {
     use super::*;
 
-    /// Test `Sampler::attach()` basic functionality
+    /// Test `SamplerBuilder::default().attach()` basic functionality
     #[test]
     fn test_sampler_attach() {
         // GIVEN
@@ -120,12 +43,12 @@ time.sleep(10)
         wait_for_signal(&mut stream, b"ready").expect("Signal failed");
 
         // WHEN
-        let result = Sampler::attach(fixture.pid());
+        let result = SamplerBuilder::default().attach(fixture.pid());
 
         // THEN
         assert!(
             result.is_ok(),
-            "Sampler::attach should succeed: {:?}",
+            "SamplerBuilder::attach should succeed: {:?}",
             result.err()
         );
     }
@@ -149,7 +72,10 @@ time.sleep(10)
         wait_for_signal(&mut stream, b"ready").expect("Signal failed");
 
         // WHEN
-        let result = Sampler::builder().native().blocking().attach(fixture.pid());
+        let result = SamplerBuilder::default()
+            .native()
+            .blocking()
+            .attach(fixture.pid());
 
         // THEN
         if let Err(error) = result {
@@ -185,7 +111,9 @@ outer_function()
         let mut stream = accept_with_timeout(&listener).expect("Accept failed");
         wait_for_signal(&mut stream, b"ready").expect("Signal failed");
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            Sampler::attach(fixture.pid()).map_err(|e| e.to_string())
+            SamplerBuilder::default()
+                .attach(fixture.pid())
+                .map_err(|e| e.to_string())
         })
         .expect("Failed to attach");
 
@@ -193,7 +121,10 @@ outer_function()
         let trace = sampler.sample().expect("Sample failed");
 
         // THEN
-        assert!(!trace.is_empty(), "StackTrace should have threads");
+        assert!(
+            !trace.threads().is_empty(),
+            "StackTrace should have threads"
+        );
         let has_deep = trace
             .threads()
             .iter()
@@ -219,7 +150,9 @@ time.sleep(10)
         let mut stream = accept_with_timeout(&listener).expect("Accept failed");
         wait_for_signal(&mut stream, b"ready").expect("Signal failed");
         let sampler = retry_with_backoff(MAX_TRIES, || {
-            Sampler::attach(fixture.pid()).map_err(|e| e.to_string())
+            SamplerBuilder::default()
+                .attach(fixture.pid())
+                .map_err(|e| e.to_string())
         })
         .expect("Failed to attach");
 
@@ -229,181 +162,6 @@ time.sleep(10)
         // THEN
         assert!(major == 3, "Major version should be 3, got {major}");
         assert!(minor >= 12, "Minor version should be >= 12, got {minor}");
-    }
-}
-
-mod recorder_api {
-    use super::*;
-    use chronon::Recorder;
-    use chronon_formats::collectors::binary_format::ProfileReader;
-    use chronon_formats::collectors::BinaryCollector;
-    use std::num::NonZeroU64;
-
-    fn attached_sampler() -> (PythonFixture, std::net::TcpStream, Sampler) {
-        let (fixture, stream) = setup_python_with_socket(10);
-        let sampler = retry_with_backoff(MAX_TRIES, || {
-            Sampler::attach(fixture.pid()).map_err(|error| error.to_string())
-        })
-        .expect("Failed to attach");
-        (fixture, stream, sampler)
-    }
-
-    fn binary_collector(sampler: &Sampler, output: &Path) -> BinaryCollector {
-        let (major, minor, micro) = sampler.python_version();
-        let python_version = (
-            u8::try_from(major).expect("Python major version fits the profile format"),
-            u8::try_from(minor).expect("Python minor version fits the profile format"),
-            u8::try_from(micro).expect("Python micro version fits the profile format"),
-        );
-        BinaryCollector::new(
-            output,
-            python_version,
-            1_000_000,
-            NonZeroU64::new(1_000),
-            false,
-        )
-        .expect("Failed to create binary collector")
-    }
-
-    #[test]
-    fn recorder_snapshots_and_finishes_readable_profiles() {
-        let (_fixture, _stream, sampler) = attached_sampler();
-        let temp = tempfile::tempdir().expect("Failed to create temp directory");
-        let output = temp.path().join("profile.bin");
-        // Linux filesystems accept arbitrary non-NUL path bytes, so exercise
-        // the Path-based API with a non-UTF-8 filename there. Darwin rejects
-        // that byte sequence at open(2) with EILSEQ; keep the same snapshot
-        // coverage on macOS using a valid filesystem name.
-        #[cfg(target_os = "linux")]
-        let snapshot = {
-            use std::os::unix::ffi::OsStringExt;
-            temp.path()
-                .join(std::ffi::OsString::from_vec(b"snapshot-\xff.bin".to_vec()))
-        };
-        #[cfg(not(target_os = "linux"))]
-        let snapshot = temp.path().join("snapshot.bin");
-        let collector = binary_collector(&sampler, &output);
-        let mut recorder = Recorder::new(sampler, collector);
-
-        recorder.sample_once(1_001_000).expect("Failed to sample");
-        let missing_parent = temp.path().join("missing").join("snapshot.bin");
-        let error = recorder
-            .snapshot(&missing_parent)
-            .expect_err("Missing snapshot parent should fail");
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        recorder.snapshot(&snapshot).expect("Failed to snapshot");
-
-        let snapshot_reader = ProfileReader::open(&snapshot).expect("Failed to read snapshot");
-        let snapshot_count = u64::from(snapshot_reader.sample_count());
-        assert!(snapshot_count > 0);
-
-        recorder.sample_once(1_002_000).expect("Failed to sample");
-        let final_count = recorder.finish().expect("Failed to finish");
-        let final_reader = ProfileReader::open(&output).expect("Failed to read final profile");
-        assert_eq!(u64::from(final_reader.sample_count()), final_count);
-        assert!(final_count > snapshot_count);
-    }
-
-    #[test]
-    fn recorder_propagates_finalize_errors() {
-        // The collector streams to a temporary sidecar and renames it onto the
-        // destination at finish. A pre-existing directory at the destination
-        // makes that rename fail, so finalization errors without leaving a
-        // partial file or orphaned sidecar behind.
-        let (_fixture, _stream, sampler) = attached_sampler();
-        let temp = tempfile::tempdir().expect("Failed to create temp directory");
-        let output = temp.path().join("profile.bin");
-        std::fs::create_dir(&output).expect("Failed to create blocking directory");
-
-        let collector = binary_collector(&sampler, &output);
-        let recorder = Recorder::new(sampler, collector);
-
-        let error = recorder
-            .finish()
-            .expect_err("Finalizing onto a directory should fail");
-        assert_eq!(error.kind(), std::io::ErrorKind::IsADirectory);
-
-        // The blocking directory survives and no temporary sidecar is left in
-        // its parent.
-        assert!(output.is_dir());
-        let leftover: Vec<_> = temp
-            .path()
-            .read_dir()
-            .expect("read temp dir")
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name())
-            .filter(|name| name != "profile.bin")
-            .collect();
-        assert!(
-            leftover.is_empty(),
-            "no sidecar should remain, found: {leftover:?}"
-        );
-    }
-}
-
-mod thread_status_api {
-    use super::*;
-
-    #[test]
-    fn test_thread_status_from_bits() {
-        // GIVEN
-        let bits = ApiThreadStatus::HAS_GIL | ApiThreadStatus::ON_CPU;
-
-        // WHEN
-        let status = ApiThreadStatus::from_bits(bits);
-
-        // THEN
-        assert!(status.has_gil());
-        assert!(status.is_on_cpu());
-        assert!(!status.is_unknown());
-        assert!(!status.has_exception());
-    }
-
-    #[test]
-    fn test_thread_status_methods() {
-        // GIVEN
-        let bits = ApiThreadStatus::HAS_GIL
-            | ApiThreadStatus::ON_CPU
-            | ApiThreadStatus::HAS_EXCEPTION
-            | ApiThreadStatus::IN_GC;
-
-        // WHEN
-        let status = ApiThreadStatus::from_bits(bits);
-
-        // THEN
-        assert!(status.has_gil());
-        assert!(status.is_on_cpu());
-        assert!(status.has_exception());
-        assert!(status.in_gc());
-        assert!(!status.is_unknown());
-        assert!(!status.gil_requested());
-        assert_eq!(status.bits(), 0x33);
-    }
-
-    #[test]
-    fn test_thread_status_display() {
-        // GIVEN
-        let status = ApiThreadStatus::from_bits(ApiThreadStatus::HAS_GIL | ApiThreadStatus::ON_CPU);
-        let idle = ApiThreadStatus::from_bits(0);
-        let gc_status = ApiThreadStatus::from_bits(ApiThreadStatus::IN_GC);
-        let combined = ApiThreadStatus::from_bits(
-            ApiThreadStatus::HAS_GIL | ApiThreadStatus::ON_CPU | ApiThreadStatus::IN_GC,
-        );
-
-        // WHEN
-        let display = format!("{status}");
-        let idle_display = format!("{idle}");
-        let gc_display = format!("{gc_status}");
-        let combined_display = format!("{combined}");
-
-        // THEN
-        assert!(display.contains("GIL"));
-        assert!(display.contains("CPU"));
-        assert_eq!(idle_display, "[IDLE]");
-        assert!(gc_display.contains("GC"));
-        assert!(combined_display.contains("GIL"));
-        assert!(combined_display.contains("CPU"));
-        assert!(combined_display.contains("GC"));
     }
 }
 
@@ -425,7 +183,6 @@ mod frame_api {
         };
 
         // WHEN
-        let is_python = frame.is_python();
         let is_native = frame.is_native();
         let func_name = frame.func_name();
         let file_name = frame.file_name();
@@ -436,7 +193,6 @@ mod frame_api {
         let opcode = frame.opcode();
 
         // THEN
-        assert!(is_python);
         assert!(!is_native);
         assert_eq!(func_name, "my_function");
         assert_eq!(file_name, "/path/to/module.py");
@@ -481,7 +237,6 @@ mod frame_api {
         };
 
         // WHEN
-        let is_python = frame.is_python();
         let is_native = frame.is_native();
         let func_name = frame.func_name();
         let file_name = frame.file_name();
@@ -492,7 +247,6 @@ mod frame_api {
         let opcode = frame.opcode();
 
         // THEN
-        assert!(!is_python);
         assert!(is_native);
         assert_eq!(func_name, "malloc");
         assert_eq!(file_name, "/lib/libc.so.6");
@@ -501,163 +255,6 @@ mod frame_api {
         assert_eq!(column, None);
         assert_eq!(end_column, None);
         assert_eq!(opcode, None);
-    }
-
-    #[test]
-    fn test_frame_display() {
-        // GIVEN
-        let py_frame = Frame::Python {
-            function: Rc::from("foo"),
-            file: Rc::from("/path/to/test.py"),
-            line: 42,
-            end_line: -1,
-            column: -1,
-            end_column: -1,
-            opcode: None,
-        };
-        let native_frame = Frame::Native {
-            function: Rc::from("malloc"),
-            module: Rc::from("/lib/libc.so.6"),
-            line: None,
-        };
-        let native_with_line = Frame::Native {
-            function: Rc::from("free"),
-            module: Rc::from("/lib/libc.so.6"),
-            line: Some(100),
-        };
-
-        // WHEN
-        let py_display = format!("{py_frame}");
-        let native_display = format!("{native_frame}");
-        let native_line_display = format!("{native_with_line}");
-
-        // THEN
-        assert_eq!(py_display, "foo (test.py:42)");
-        assert_eq!(native_display, "malloc [libc.so.6]");
-        assert_eq!(native_line_display, "free [libc.so.6:100]");
-    }
-}
-
-mod stack_trace_api {
-    use super::*;
-
-    #[test]
-    fn test_stack_trace_methods() {
-        // GIVEN
-        let (listener, port) = create_server_socket_ephemeral();
-        let script = format!(
-            r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-time.sleep(10)
-"
-        );
-        let fixture = PythonFixture::spawn_script(&script);
-        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
-        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
-        let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            Sampler::attach(fixture.pid()).map_err(|e| e.to_string())
-        })
-        .expect("Failed to attach");
-
-        // WHEN
-        let trace = sampler.sample().expect("Sample failed");
-        let is_empty = trace.is_empty();
-        let len = trace.len();
-        let iter_count = trace.threads().iter().count();
-        let threads = trace.threads();
-        let display = format!("{trace}");
-        let collapsed = trace.to_collapsed();
-
-        // THEN
-        assert!(!is_empty);
-        assert!(len > 0);
-        assert_eq!(iter_count, len);
-        assert_eq!(threads.len(), len);
-        assert!(display.contains("StackTrace"));
-        assert!(!collapsed.is_empty());
-    }
-}
-
-mod thread_api {
-    use super::*;
-
-    #[test]
-    fn test_thread_methods() {
-        // GIVEN
-        let (listener, port) = create_server_socket_ephemeral();
-        let script = format!(
-            r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-time.sleep(10)
-"
-        );
-        let fixture = PythonFixture::spawn_script(&script);
-        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
-        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
-        let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            Sampler::attach(fixture.pid()).map_err(|e| e.to_string())
-        })
-        .expect("Failed to attach");
-        let trace = sampler.sample().expect("Sample failed");
-
-        // WHEN
-        let thread = trace
-            .threads()
-            .first()
-            .expect("Should have at least one thread");
-        let id = thread.id();
-        let _status = thread.status();
-        let frames = thread.frames();
-        let is_empty = thread.is_empty();
-        let len = thread.len();
-        let collapsed = thread.to_collapsed();
-        let display = format!("{thread}");
-
-        // THEN
-        assert!(id > 0);
-        assert!(!frames.is_empty());
-        assert!(!is_empty);
-        assert_eq!(len, frames.len());
-        assert!(!collapsed.is_empty());
-        assert!(display.contains("Thread"));
-    }
-}
-
-mod convenience_functions {
-    use super::*;
-
-    #[test]
-    fn test_sample_function() {
-        // GIVEN
-        let (listener, port) = create_server_socket_ephemeral();
-        let script = format!(
-            r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-time.sleep(10)
-"
-        );
-        let fixture = PythonFixture::spawn_script(&script);
-        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
-        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
-
-        // WHEN
-        let result = retry_with_backoff(MAX_TRIES, || {
-            sample(fixture.pid()).map_err(|e| e.to_string())
-        });
-
-        // THEN
-        assert!(result.is_ok(), "sample() should succeed");
-        let trace = result.unwrap();
-        assert!(!trace.is_empty());
     }
 }
 
@@ -724,30 +321,6 @@ time.sleep(10)
         // THEN
         assert!(result.is_ok(), "Should detect Python process");
     }
-
-    #[test]
-    fn test_is_prerelease_version() {
-        // GIVEN
-        let alpha_version = 0x030D_00A0; // 3.13.0a0
-        let beta_version = 0x030D_00B0; // 3.13.0b0
-        let rc_version = 0x030D_00C0; // 3.13.0rc0
-        let final_version = 0x030D_00F0; // 3.13.0 final
-        let final_patch_version = 0x030D_01F0; // 3.13.1 final
-
-        // WHEN
-        let alpha_is_prerelease = is_prerelease_version(alpha_version);
-        let beta_is_prerelease = is_prerelease_version(beta_version);
-        let rc_is_prerelease = is_prerelease_version(rc_version);
-        let final_is_prerelease = is_prerelease_version(final_version);
-        let final_patch_is_prerelease = is_prerelease_version(final_patch_version);
-
-        // THEN
-        assert!(alpha_is_prerelease);
-        assert!(beta_is_prerelease);
-        assert!(rc_is_prerelease);
-        assert!(!final_is_prerelease);
-        assert!(!final_patch_is_prerelease);
-    }
 }
 
 mod cache_behavior {
@@ -770,7 +343,9 @@ time.sleep(10)
         let mut stream = accept_with_timeout(&listener).expect("Accept failed");
         wait_for_signal(&mut stream, b"ready").expect("Signal failed");
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            Sampler::attach(fixture.pid()).map_err(|e| e.to_string())
+            SamplerBuilder::default()
+                .attach(fixture.pid())
+                .map_err(|e| e.to_string())
         })
         .expect("Failed to attach");
 
@@ -779,7 +354,10 @@ time.sleep(10)
             let trace = sampler
                 .sample()
                 .unwrap_or_else(|_| panic!("Sample {i} failed"));
-            assert!(!trace.is_empty(), "Sample {i} should have threads");
+            assert!(
+                !trace.threads().is_empty(),
+                "Sample {i} should have threads"
+            );
         }
     }
 }
@@ -845,10 +423,10 @@ mod native_mode {
     // These assertion helpers mirror tests/integration/native.rs but operate
     // on the public `Frame` API. See also: python/tests/test_integration_recording.py.
 
-    fn extract_expected_subsequence(
-        frames: &[Frame],
+    fn extract_expected_subsequence<'a>(
+        frames: &'a [Frame],
         expected: &[ExpectedFrame],
-    ) -> Option<Vec<Frame>> {
+    ) -> Option<Vec<&'a Frame>> {
         let mut matched = Vec::with_capacity(expected.len());
         let mut next = 0;
 
@@ -857,7 +435,7 @@ mod native_mode {
             if frame.func_name() == expected_frame.function
                 && frame.is_native() == expected_frame.is_native
             {
-                matched.push(frame.clone());
+                matched.push(frame);
                 next += 1;
                 if next == expected.len() {
                     return Some(matched);
@@ -912,7 +490,7 @@ mod native_mode {
     }
 
     fn assert_python_frame_metadata(frame: &Frame, function: &str, script_path: &Path, line: u32) {
-        assert!(frame.is_python(), "Expected Python frame, got {:?}", frame);
+        assert!(!frame.is_native(), "Expected Python frame, got {:?}", frame);
         assert_eq!(frame.func_name(), function);
         assert_eq!(
             frame.file_name(),
@@ -930,18 +508,24 @@ mod native_mode {
         );
     }
 
-    fn assert_single_thread_hybrid_frames(fixture: &PythonRustHybridFixture, frames: &[Frame]) {
+    fn assert_single_thread_hybrid_frames(fixture: &PythonRustHybridFixture, frames: &[&Frame]) {
         let markers = fixture.source_markers();
         assert_eq!(frames.len(), EXPECTED_SINGLE_THREAD_HYBRID_STACK.len());
         assert_eq!(
-            frames.iter().map(Frame::func_name).collect::<Vec<_>>(),
+            frames
+                .iter()
+                .map(|frame| frame.func_name())
+                .collect::<Vec<_>>(),
             EXPECTED_SINGLE_THREAD_HYBRID_STACK
                 .iter()
                 .map(|frame| frame.function)
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            frames.iter().map(Frame::is_native).collect::<Vec<_>>(),
+            frames
+                .iter()
+                .map(|frame| frame.is_native())
+                .collect::<Vec<_>>(),
             EXPECTED_SINGLE_THREAD_HYBRID_STACK
                 .iter()
                 .map(|frame| frame.is_native)
@@ -949,18 +533,18 @@ mod native_mode {
         );
 
         assert_native_frame_metadata(
-            &frames[0],
+            frames[0],
             fixture.library_file_name(),
             LineExpectation::Range(markers.rust_leaf_line_range),
         );
         assert_python_frame_metadata(
-            &frames[1],
+            frames[1],
             "py_callback",
             fixture.script_path(),
             fixture.py_callback_line(),
         );
         assert_native_frame_metadata(
-            &frames[2],
+            frames[2],
             fixture.library_file_name(),
             LineExpectation::Range(LineRange {
                 start: markers.rust_middle_line.saturating_sub(1),
@@ -968,7 +552,7 @@ mod native_mode {
             }),
         );
         assert_native_frame_metadata(
-            &frames[3],
+            frames[3],
             fixture.library_file_name(),
             LineExpectation::Range(LineRange {
                 start: markers.rust_entry_line.saturating_sub(1),
@@ -976,7 +560,7 @@ mod native_mode {
             }),
         );
         assert_python_frame_metadata(
-            &frames[4],
+            frames[4],
             "<module>",
             fixture.script_path(),
             fixture
@@ -985,18 +569,24 @@ mod native_mode {
         );
     }
 
-    fn assert_mixed_thread_hybrid_frames(fixture: &PythonRustHybridFixture, frames: &[Frame]) {
+    fn assert_mixed_thread_hybrid_frames(fixture: &PythonRustHybridFixture, frames: &[&Frame]) {
         let markers = fixture.source_markers();
         assert_eq!(frames.len(), EXPECTED_MIXED_THREAD_HYBRID_STACK.len());
         assert_eq!(
-            frames.iter().map(Frame::func_name).collect::<Vec<_>>(),
+            frames
+                .iter()
+                .map(|frame| frame.func_name())
+                .collect::<Vec<_>>(),
             EXPECTED_MIXED_THREAD_HYBRID_STACK
                 .iter()
                 .map(|frame| frame.function)
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            frames.iter().map(Frame::is_native).collect::<Vec<_>>(),
+            frames
+                .iter()
+                .map(|frame| frame.is_native())
+                .collect::<Vec<_>>(),
             EXPECTED_MIXED_THREAD_HYBRID_STACK
                 .iter()
                 .map(|frame| frame.is_native)
@@ -1004,18 +594,18 @@ mod native_mode {
         );
 
         assert_native_frame_metadata(
-            &frames[0],
+            frames[0],
             fixture.library_file_name(),
             LineExpectation::Range(markers.rust_leaf_line_range),
         );
         assert_python_frame_metadata(
-            &frames[1],
+            frames[1],
             "py_callback",
             fixture.script_path(),
             fixture.py_callback_line(),
         );
         assert_native_frame_metadata(
-            &frames[2],
+            frames[2],
             fixture.library_file_name(),
             LineExpectation::Range(LineRange {
                 start: markers.rust_middle_line.saturating_sub(1),
@@ -1023,7 +613,7 @@ mod native_mode {
             }),
         );
         assert_native_frame_metadata(
-            &frames[3],
+            frames[3],
             fixture.library_file_name(),
             LineExpectation::Range(LineRange {
                 start: markers.rust_entry_line.saturating_sub(1),
@@ -1039,7 +629,7 @@ mod native_mode {
         let module_frame = frames
             .iter()
             .find(|frame| {
-                frame.is_python()
+                !frame.is_native()
                     && frame.func_name() == "<module>"
                     && frame.line() == Some(module_line as i32)
             })
@@ -1075,7 +665,7 @@ time.sleep(10)
         let mut stream = accept_with_timeout(&listener).expect("Accept failed");
         wait_for_signal(&mut stream, b"ready").expect("Signal failed");
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            Sampler::builder()
+            SamplerBuilder::default()
                 .native()
                 .attach(fixture.pid())
                 .map_err(|e| e.to_string())
@@ -1088,7 +678,10 @@ time.sleep(10)
         let frames = thread.frames();
 
         // THEN
-        assert!(!trace.is_empty(), "Should have at least one thread");
+        assert!(
+            !trace.threads().is_empty(),
+            "Should have at least one thread"
+        );
         assert!(!frames.is_empty(), "Should have frames in native mode");
     }
 
@@ -1102,7 +695,7 @@ time.sleep(10)
         wait_for_signal(&mut stream, b"ready").expect("Signal failed");
 
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            Sampler::builder()
+            SamplerBuilder::default()
                 .native()
                 .attach(fixture.pid())
                 .map_err(|e| e.to_string())
@@ -1110,9 +703,9 @@ time.sleep(10)
         .expect("Failed to attach with native mode");
 
         // WHEN
-        let matched_frames = retry_with_backoff(MAX_TRIES, || {
+        retry_with_backoff(MAX_TRIES, || {
             let trace = sampler.sample().map_err(|e| e.to_string())?;
-            trace
+            let matched_frames = trace
                 .threads()
                 .iter()
                 .find_map(|thread| {
@@ -1121,12 +714,11 @@ time.sleep(10)
                         EXPECTED_SINGLE_THREAD_HYBRID_STACK,
                     )
                 })
-                .ok_or_else(|| "Expected Python/Rust hybrid frame order not found".to_string())
+                .ok_or_else(|| "Expected Python/Rust hybrid frame order not found".to_string())?;
+            assert_single_thread_hybrid_frames(&fixture, &matched_frames);
+            Ok::<(), String>(())
         })
         .expect("Failed to sample expected Python/Rust hybrid stack");
-
-        // THEN
-        assert_single_thread_hybrid_frames(&fixture, &matched_frames);
     }
 
     #[test]
@@ -1139,7 +731,7 @@ time.sleep(10)
         wait_for_signals(&mut stream, &[b"hybrid_ready", b"native_ready"]).expect("Signals failed");
 
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            Sampler::builder()
+            SamplerBuilder::default()
                 .native()
                 .attach(fixture.pid())
                 .map_err(|e| e.to_string())
@@ -1150,32 +742,36 @@ time.sleep(10)
         let module_line = fixture
             .module_line()
             .expect("mixed-thread fixture should have module line");
-        let (hybrid_frames, main_thread_frames) = retry_with_backoff(MAX_TRIES, || {
+        retry_with_backoff(MAX_TRIES, || {
             let trace = sampler.sample().map_err(|e| e.to_string())?;
-            let hybrid_frames = trace.threads().iter().find_map(|thread| {
-                extract_expected_subsequence(thread.frames(), EXPECTED_MIXED_THREAD_HYBRID_STACK)
-            });
-            let main_thread_frames = trace.threads().iter().find_map(|thread| {
-                let frames = thread.frames();
-                frames
-                    .iter()
-                    .any(|frame| {
-                        frame.is_python()
+            let hybrid_frames = trace
+                .threads()
+                .iter()
+                .find_map(|thread| {
+                    extract_expected_subsequence(
+                        thread.frames(),
+                        EXPECTED_MIXED_THREAD_HYBRID_STACK,
+                    )
+                })
+                .ok_or_else(|| "Expected mixed hybrid thread shape not found".to_string())?;
+            let main_thread = trace
+                .threads()
+                .iter()
+                .find(|thread| {
+                    let frames = thread.frames();
+                    frames.iter().any(|frame| {
+                        !frame.is_native()
                             && frame.func_name() == "<module>"
                             && frame.file_name() == fixture.script_path().to_string_lossy()
                             && frame.line() == Some(module_line as i32)
                     })
-                    .then(|| frames.to_vec())
-            });
-            hybrid_frames
-                .zip(main_thread_frames)
-                .ok_or_else(|| "Expected mixed hybrid/main thread shapes not found".to_string())
+                })
+                .ok_or_else(|| "Expected mixed main thread shape not found".to_string())?;
+            assert_mixed_thread_hybrid_frames(&fixture, &hybrid_frames);
+            assert_mixed_main_thread(&fixture, main_thread.frames());
+            Ok::<(), String>(())
         })
         .expect("Failed to sample expected mixed-thread Python/Rust hybrid stacks");
-
-        // THEN
-        assert_mixed_thread_hybrid_frames(&fixture, &hybrid_frames);
-        assert_mixed_main_thread(&fixture, &main_thread_frames);
     }
 }
 
@@ -1239,13 +835,15 @@ else:
 
         // WHEN / THEN attach must pick the live runtime, not the duplicate.
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            Sampler::attach(fixture.pid()).map_err(|e| e.to_string())
+            SamplerBuilder::default()
+                .attach(fixture.pid())
+                .map_err(|e| e.to_string())
         })
         .expect("attach should skip the uninitialised duplicate and find the live runtime");
 
         let trace = sampler
             .sample()
             .expect("sampling the live runtime should succeed");
-        assert!(!trace.is_empty(), "expected at least one thread");
+        assert!(!trace.threads().is_empty(), "expected at least one thread");
     }
 }

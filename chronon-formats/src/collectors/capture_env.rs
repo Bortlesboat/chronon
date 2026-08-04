@@ -17,6 +17,7 @@ pub fn current_host() -> String {
 }
 
 #[must_use]
-pub fn current_user() -> String {
+#[cfg(feature = "pyroscope")]
+pub(crate) fn current_user() -> String {
     first_nonempty_env(&["USER", "LOGNAME", "USERNAME"]).unwrap_or_else(|| "unknown".to_string())
 }

@@ -701,13 +701,11 @@ joining `_raw_paths` with the platform-appropriate separator if
 `_str` is unset. The output looks like the normal Python repr:
 `PosixPath('/etc/hosts')`.
 
-The hook is the generic extension point. Adding a similar shortcut
-for another type (a `datetime`, a `Decimal`, a domain-specific class
-with a useful repr that is cheap to reconstruct from slots) is a
-matter of writing a new `ScalarPrinter` variant and matching it in
-`scalar_printer_for_type`. Each printer is responsible for its own
-bounded reads; the planner gives it the same character budget any
-other scalar would get.
+The special rendering code lives in `renderer/printers.rs`. Adding a
+similar shortcut for another type (a `datetime`, a `Decimal`, or a
+domain-specific class) requires a bounded classifier and renderer,
+then a call from `build_scalar`. The planner gives special renderers
+the same character budget as other scalar values.
 
 ---
 

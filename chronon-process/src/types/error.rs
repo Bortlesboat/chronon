@@ -3,14 +3,14 @@
 //! Errors support context chaining to provide full diagnostic information
 //! when operations fail.
 
-use super::NativeThreadId;
+use super::address::NativeThreadId;
 use std::error::Error as StdError;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use tracing_error::SpanTrace;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum BinaryFormat {
     ElfCore,
     Elf,
@@ -31,7 +31,7 @@ impl fmt::Display for BinaryFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum RemoteObjectKind {
     Unicode,
     Bytes,
@@ -48,7 +48,7 @@ impl fmt::Display for RemoteObjectKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum PyLongOverflowCause {
     #[error("shift overflow at digit {digit}")]
     ShiftAmount { digit: usize },
@@ -60,7 +60,7 @@ pub enum PyLongOverflowCause {
     SignedRange,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum RemoteObjectErrorCause {
     #[error("negative length {length}")]
     NegativeLength { length: isize },
@@ -85,7 +85,7 @@ pub enum RemoteObjectErrorCause {
 
 /// Reasons framehop aborted a native unwind, decoupled from `framehop::Error`
 /// so crates that never link framehop can still name them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
 pub enum NativeFramehopErrorKind {
     #[error("could not read the stack")]
     CouldNotReadStack,
@@ -100,7 +100,7 @@ pub enum NativeFramehopErrorKind {
 }
 
 /// Why the operating system refused Chronon access to the target process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum PermissionDeniedCause {
     /// Chronon asked to ptrace the process it is running in. Linux always refuses that.
     #[error("a process cannot ptrace its own threads")]
@@ -110,7 +110,7 @@ pub enum PermissionDeniedCause {
 }
 
 /// Concrete reasons why native/Python stack merge alignment failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum MergeAlignmentCause {
     #[error("Too many Python frame groups ({python_groups}) for eval frames ({eval_frames})")]
     TooManyPythonFrames {
@@ -208,12 +208,6 @@ pub enum Error {
     #[error("child process buffer size overflow for count {count}")]
     ChildProcessBufferOverflow { count: i32 },
 
-    #[error("callback requested early termination")]
-    CallbackAborted,
-
-    #[error("stopped thread guard has already been consumed")]
-    ThreadGuardConsumed,
-
     #[error("stop token for thread {tid} is stale")]
     StaleThreadStopToken { tid: u64 },
 
@@ -231,9 +225,6 @@ pub enum Error {
 
     #[error("core file contains no thread states")]
     CoreFileHasNoThreadStates,
-
-    #[error("attached process {pid} has no Mach task port")]
-    AttachedProcessTaskPortUnavailable { pid: i32 },
 
     #[error("main-thread selection is unsupported for Python {version}")]
     MainThreadSelectionUnsupported { version: String },
@@ -459,7 +450,8 @@ impl Error {
 
     /// Create a memory write error.
     #[must_use]
-    pub fn memory_write(address: usize, size: usize, source: io::Error) -> Self {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn memory_write(address: usize, size: usize, source: io::Error) -> Self {
         Error::MemoryWrite {
             address,
             size,

@@ -136,14 +136,6 @@ class TestSamplingMode:
         assert SamplingMode.All == SamplingMode.All
         assert SamplingMode.All != SamplingMode.CpuOnly
 
-    @pytest.mark.parametrize("member", ["All", "CpuOnly", "GilOnly", "Exception"])
-    def test_sampling_mode_member_exists(self, member: str) -> None:
-        """Test that SamplingMode member exists."""
-        # GIVEN
-        # WHEN/THEN
-
-        assert hasattr(SamplingMode, member)
-
 
 class TestIsPythonProcess:
     """Test is_python_process function."""
@@ -258,18 +250,23 @@ class TestProfiler:
         assert len(status_values) == len(status_fields)
         assert all(type(value) is bool for value in status_values)
 
-        frames = thread.frames
+        frame_thread = next(
+            (candidate for candidate in sample if candidate.frames), None
+        )
+        assert frame_thread is not None, (
+            "Expected at least one thread with Python frames"
+        )
+        frames = frame_thread.frames
         assert type(frames) is list
 
-        if len(frames) > 0:
-            frame = frames[0]
-            assert isinstance(frame.function, str)
-            assert len(frame.function) > 0
-            assert isinstance(frame.file, str)
-            assert len(frame.file) > 0
-            assert isinstance(frame.line, int)
-            assert frame.line > 0
-            assert type(frame.is_native) is bool
+        frame = frames[0]
+        assert isinstance(frame.function, str)
+        assert len(frame.function) > 0
+        assert isinstance(frame.file, str)
+        assert len(frame.file) > 0
+        assert isinstance(frame.line, int)
+        assert frame.line > 0
+        assert type(frame.is_native) is bool
 
     def test_profiler_native_attach_to_self_raises_permission_error(self) -> None:
         """Native self-profiling should surface a structured permission error."""

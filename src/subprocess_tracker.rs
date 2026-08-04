@@ -2,7 +2,7 @@
 //!
 //! Discovers child processes of the profiled target and spawns a new `chronon`
 //! instance for each one.  Uses the library's [`ChildProcessMonitor`] for
-//! polling and [`discover_children`] for platform-specific enumeration.
+//! polling and `discover_children` for platform-specific enumeration.
 
 use std::io;
 use std::path::Path;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use colored::Colorize;
 
 use crate::cli::output::{
-    symbols, write_status_line, write_summary_line, write_ui_line, write_warning_line, UiEventKind,
+    symbols, write_status_line, write_summary_line, write_warning_line,
     INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV, PYROSCOPE_BASIC_AUTH_ENV,
     PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
 };
@@ -25,7 +25,7 @@ use crate::cli::{
 };
 use crate::pyroscope::{PyroscopeAuth, PyroscopeOptions};
 
-use chronon::children::{self, ChildProcessMonitor};
+use chronon_process::children::{self, ChildProcessMonitor};
 use chronon_process::Pid;
 
 const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -36,8 +36,8 @@ const PYTHON_GRACE_WINDOW_FLOOR: Duration = Duration::from_millis(1_500);
 pub(crate) const SUBPROCESS_EXIT_TARGET_GONE: i32 = 40;
 pub(crate) const SUBPROCESS_EXIT_ATTACH_FAILED: i32 = 42;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct SubprocessSummary {
+#[derive(Default)]
+pub(crate) struct SubprocessSummary {
     pub discovered: usize,
     pub exited_before_attach: usize,
     pub never_became_python: usize,
@@ -45,32 +45,30 @@ pub struct SubprocessSummary {
 }
 
 impl SubprocessSummary {
-    fn attached(self) -> usize {
+    fn attached(&self) -> usize {
         self.discovered.saturating_sub(
             self.exited_before_attach + self.never_became_python + self.failed_to_attach,
         )
     }
 }
 
-#[derive(Debug)]
-pub struct TrackerRun {
+pub(crate) struct TrackerRun {
     children: Vec<(i32, Child)>,
     summary: SubprocessSummary,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct PendingPythonPollOutcome {
     ready: Vec<i32>,
     disappeared: Vec<i32>,
     timed_out: Vec<i32>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingPythonSubprocess {
     pid: i32,
     first_seen_at: Instant,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct PendingPythonSubprocesses {
     subprocesses: Vec<PendingPythonSubprocess>,
 }
@@ -162,43 +160,43 @@ impl PendingPythonSubprocesses {
     }
 }
 
-pub(crate) fn python_readiness_grace_window(startup_timeout: Duration) -> Duration {
+fn python_readiness_grace_window(startup_timeout: Duration) -> Duration {
     startup_timeout
         .saturating_mul(PYTHON_GRACE_WINDOW_MULTIPLIER)
         .max(PYTHON_GRACE_WINDOW_FLOOR)
 }
 
 /// Configuration for subprocess tracking, mirroring the parent's CLI flags.
-pub struct SubprocessConfig {
+pub(crate) struct SubprocessConfig {
     /// Base output path (e.g., `profile.svg`).
-    pub output: String,
+    pub(crate) output: String,
     /// Output formats for child profiles.
-    pub formats: Vec<OutputFormat>,
+    pub(crate) formats: Vec<OutputFormat>,
     /// Target sample rate per captured thread.
-    pub rate: crate::cli::commands::run::SampleRate,
+    pub(crate) rate: crate::cli::commands::run::SampleRate,
     /// Shared capture options copied from the parent profiling session.
-    pub capture: CaptureOptions,
+    pub(crate) capture: CaptureOptions,
     /// Compress binary output with zstd (`--format binary` only).
-    pub binary_compression: bool,
+    pub(crate) binary_compression: bool,
     /// Skip idle threads in Gecko output.
-    pub gecko_skip_idle: bool,
+    pub(crate) gecko_skip_idle: bool,
     /// Suppress status/progress output in spawned child profilers.
-    pub quiet: bool,
+    pub(crate) quiet: bool,
     /// Show full file paths instead of basenames in output.
-    pub full_filenames: bool,
+    pub(crate) full_filenames: bool,
     /// Invocation-level `KEY=VALUE` labels.
-    pub labels: Vec<ProfileLabel>,
+    pub(crate) labels: Vec<ProfileLabel>,
     /// `(label name, target env var)` pairs.
-    pub labels_from_env: Vec<LabelFromEnv>,
-    pub pyroscope: PyroscopeOptions,
+    pub(crate) labels_from_env: Vec<LabelFromEnv>,
+    pub(crate) pyroscope: PyroscopeOptions,
     /// Polling interval for subprocess discovery.
-    pub poll_interval: Duration,
+    pub(crate) poll_interval: Duration,
     /// Startup attach/probe timeout.
-    pub startup_timeout: Duration,
+    pub(crate) startup_timeout: Duration,
     /// Optional bundle directory for merged binary subprocess spools.
-    pub bundle_dir: Option<std::path::PathBuf>,
+    pub(crate) bundle_dir: Option<std::path::PathBuf>,
     /// Directory where children bind snapshot fan-out sockets.
-    pub control_dir: Option<std::path::PathBuf>,
+    pub(crate) control_dir: Option<std::path::PathBuf>,
 }
 
 /// Per-profiler child socket directory; nesting by parent PID avoids collisions.
@@ -245,7 +243,7 @@ pub(crate) fn subprocess_tracking_enabled_message(config: &SubprocessConfig) -> 
     }
 }
 
-fn format_subprocess_summary(summary: SubprocessSummary) -> String {
+fn format_subprocess_summary(summary: &SubprocessSummary) -> String {
     let mut segments = vec![
         format!("{} discovered", summary.discovered),
         format!("{} attached", summary.attached()),
@@ -263,7 +261,7 @@ fn format_subprocess_summary(summary: SubprocessSummary) -> String {
     format!("Subprocess summary: {}", segments.join(", "))
 }
 
-fn log_subprocess_summary(root_pid: i32, summary: SubprocessSummary) {
+fn log_subprocess_summary(root_pid: i32, summary: &SubprocessSummary) {
     tracing::debug!(
         target: "chronon::subprocess",
         root_pid,
@@ -281,16 +279,13 @@ pub(crate) fn log_subprocess_warning(
     capture: CaptureOptions,
     message: impl std::fmt::Display,
 ) {
-    write_ui_line(
-        UiEventKind::Warning,
-        format_args!(
-            "{} Subprocess {} {} ({})",
-            symbols::WARNING.yellow(),
-            child_pid.to_string().yellow().bold(),
-            message,
-            subprocess_mode_tag(capture)
-        ),
-    );
+    write_warning_line(format_args!(
+        "{} Subprocess {} {} ({})",
+        symbols::WARNING.yellow(),
+        child_pid.to_string().yellow().bold(),
+        message,
+        subprocess_mode_tag(capture)
+    ));
 }
 
 fn classify_child_startup_exit(status: ExitStatus) -> Option<i32> {
@@ -580,16 +575,13 @@ fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> io::Result<Child
         output = %output,
         "starting subprocess profiler"
     );
-    write_ui_line(
-        UiEventKind::Info,
-        format_args!(
-            "{} Tracking subprocess {} {} {}",
-            symbols::BULLET.magenta(),
-            child_pid.to_string().yellow().bold(),
-            "->".bright_black(),
-            output.cyan()
-        ),
-    );
+    write_status_line(format_args!(
+        "{} Tracking subprocess {} {} {}",
+        symbols::BULLET.magenta(),
+        child_pid.to_string().yellow().bold(),
+        "->".bright_black(),
+        output.cyan()
+    ));
 
     let chronon_exe = std::env::current_exe().map_err(|error| {
         io::Error::new(
@@ -661,7 +653,7 @@ impl SubprocessPollRecovery {
 ///
 /// Returns a join handle; when the thread completes (after `running` becomes
 /// false) it yields the list of spawned `(target_pid, chronon Child)` pairs.
-pub fn spawn_tracker(
+pub(crate) fn spawn_tracker(
     root_pid: i32,
     running: Arc<AtomicBool>,
     shutdown_rx: Receiver<()>,
@@ -736,7 +728,7 @@ pub fn spawn_tracker(
 
 /// Signal all child `chronon` processes to shut down gracefully (SIGINT) and
 /// wait for them to finish writing their output files.
-pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
+pub(crate) fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
     if run.summary.discovered == 0 && run.children.is_empty() {
         return;
     }
@@ -932,11 +924,11 @@ pub fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
         ));
     }
 
-    log_subprocess_summary(root_pid, run.summary);
+    log_subprocess_summary(root_pid, &run.summary);
     write_summary_line(format_args!(
         "{} {}",
         symbols::BULLET.green(),
-        format_subprocess_summary(run.summary)
+        format_subprocess_summary(&run.summary)
     ));
 }
 
@@ -1144,7 +1136,7 @@ mod tests {
         };
 
         assert_eq!(
-            format_subprocess_summary(summary),
+            format_subprocess_summary(&summary),
             "Subprocess summary: 24 discovered, 21 attached, 3 exited before attach"
         );
     }

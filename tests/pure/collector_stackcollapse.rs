@@ -1,8 +1,8 @@
 //! Integration tests for `StackCollapseCollector`.
 
-use chronon::python::stack::ThreadStatus;
-use chronon::types::FrameInfo;
 use chronon_formats::collectors::{Collector, StackCollapseCollector};
+use chronon_unwind::FrameInfo;
+use chronon_unwind::ThreadStatus;
 
 use crate::collector_common::*;
 mod stackcollapse_collector {
@@ -277,7 +277,7 @@ mod stackcollapse_collector {
             make_frame("cached_bottom", "cached.py", 10),
             make_frame("cached_middle", "cached.py", 20),
         ];
-        let frame_list = make_chain_frame_list(fresh, cached, 0);
+        let frame_list = make_combined_frame_list(fresh, cached, 0);
 
         // WHEN
         collector

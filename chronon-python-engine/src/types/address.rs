@@ -1,17 +1,12 @@
 //! Python-specific address types.
 //!
-//! These are overkill (but cool!) type-safe wrappers for Python object addresses
-//! and identifiers to prevent mixing incompatible values when dealing with remote
-//! Python processes.
-//!
-//! They prevent you to shoot yourself in the foot treating addresses as random
-//! numbers. You may think you are better than this but you are not ;)
+//! Typed wrappers keep code, frame, thread, interpreter, and object addresses
+//! distinct while reading a remote Python process.
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::ops::Sub;
 
-use chronon_process::{AddressDiff, Error, RemoteAddress, Result, StructOffset};
+use chronon_process::{Error, RemoteAddress, Result, StructOffset};
 
 pub(crate) fn checked_remote_add(address: RemoteAddress, bytes: usize) -> Result<RemoteAddress> {
     address
@@ -37,27 +32,17 @@ pub(crate) fn checked_remote_offset(
     })
 }
 
-/// Marker trait for Python object types.
-///
-/// This trait is used with `ObjectAddr<T>` to create type-safe addresses
-/// that prevent mixing different kinds of Python object pointers.
-pub trait ObjectType: Copy + Clone {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CodeObjectMarker;
-impl ObjectType for CodeObjectMarker {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FrameMarker;
-impl ObjectType for FrameMarker {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ThreadStateMarker;
-impl ObjectType for ThreadStateMarker {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InterpreterStateMarker;
-impl ObjectType for InterpreterStateMarker {}
 
 /// A typed address for a specific Python object type.
 ///
@@ -65,12 +50,12 @@ impl ObjectType for InterpreterStateMarker {}
 /// type safety to prevent mixing addresses of different object types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-pub struct ObjectAddr<T: ObjectType> {
+pub struct ObjectAddr<T> {
     addr: RemoteAddress,
     _marker: PhantomData<T>,
 }
 
-impl<T: ObjectType> ObjectAddr<T> {
+impl<T> ObjectAddr<T> {
     pub const NULL: Self = Self {
         addr: RemoteAddress::NULL,
         _marker: PhantomData,
@@ -87,28 +72,19 @@ impl<T: ObjectType> ObjectAddr<T> {
 
     #[inline]
     #[must_use]
-    pub const fn from_remote(addr: RemoteAddress) -> Self {
-        Self {
-            addr,
-            _marker: PhantomData,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn as_remote(self) -> RemoteAddress {
+    pub const fn as_remote(&self) -> RemoteAddress {
         self.addr
     }
 
     #[inline]
     #[must_use]
-    pub const fn as_usize(self) -> usize {
+    pub const fn as_usize(&self) -> usize {
         self.addr.as_usize()
     }
 
     #[inline]
     #[must_use]
-    pub const fn is_null(self) -> bool {
+    pub const fn is_null(&self) -> bool {
         self.addr.is_null()
     }
 
@@ -119,75 +95,27 @@ impl<T: ObjectType> ObjectAddr<T> {
     /// The `bits` parameter is the mask of bits to clear (e.g., 0b11 for low 2 bits).
     #[inline]
     #[must_use]
-    pub const fn clear_low_bits(self, bits: usize) -> Self {
+    pub(crate) const fn clear_low_bits(self, bits: usize) -> Self {
         Self {
             addr: self.addr.clear_low_bits(bits),
             _marker: PhantomData,
         }
     }
-
-    #[inline]
-    #[must_use]
-    pub fn checked_add(self, bytes: usize) -> Option<Self> {
-        self.addr.checked_add(bytes).map(Self::from_remote)
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn checked_sub(self, bytes: usize) -> Option<Self> {
-        self.addr.checked_sub(bytes).map(Self::from_remote)
-    }
 }
 
-impl<T: ObjectType> Default for ObjectAddr<T> {
-    fn default() -> Self {
-        Self::NULL
-    }
-}
-
-impl<T: ObjectType> fmt::Display for ObjectAddr<T> {
+impl<T> fmt::Display for ObjectAddr<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.addr)
     }
 }
 
-impl<T: ObjectType> fmt::LowerHex for ObjectAddr<T> {
+impl<T> fmt::LowerHex for ObjectAddr<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::LowerHex::fmt(&self.addr, f)
     }
 }
 
-impl<T: ObjectType> Sub for ObjectAddr<T> {
-    type Output = AddressDiff;
-
-    #[inline]
-    fn sub(self, rhs: Self) -> AddressDiff {
-        self.addr - rhs.addr
-    }
-}
-
-impl<T: ObjectType> From<usize> for ObjectAddr<T> {
-    #[inline]
-    fn from(addr: usize) -> Self {
-        Self::new(addr)
-    }
-}
-
-impl<T: ObjectType> From<RemoteAddress> for ObjectAddr<T> {
-    #[inline]
-    fn from(addr: RemoteAddress) -> Self {
-        Self::from_remote(addr)
-    }
-}
-
-impl<T: ObjectType> From<ObjectAddr<T>> for usize {
-    #[inline]
-    fn from(addr: ObjectAddr<T>) -> Self {
-        addr.as_usize()
-    }
-}
-
-impl<T: ObjectType> From<ObjectAddr<T>> for RemoteAddress {
+impl<T> From<ObjectAddr<T>> for RemoteAddress {
     #[inline]
     fn from(addr: ObjectAddr<T>) -> Self {
         addr.as_remote()
@@ -203,14 +131,14 @@ pub type InterpreterStateAddr = ObjectAddr<InterpreterStateMarker>;
 /// `PyThread_get_thread_ident` (pthread-derived on macOS).
 ///
 /// This is distinct from the operating system's native thread identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(transparent)]
 pub struct PythonThreadId(u64);
 
 impl PythonThreadId {
     #[inline]
     #[must_use]
-    pub const fn new(id: u64) -> Self {
+    pub(crate) const fn new(id: u64) -> Self {
         Self(id)
     }
 
@@ -254,19 +182,13 @@ mod tests {
     }
 
     #[test]
-    fn test_object_addr_conversions() {
+    fn test_object_addr_to_remote_conversion() {
         // GIVEN
         let frame: FrameAddr = FrameAddr::new(0x1000);
 
         // WHEN / THEN
         let remote: RemoteAddress = frame.into();
         assert_eq!(remote.as_usize(), 0x1000);
-
-        let frame2: FrameAddr = remote.into();
-        assert_eq!(frame2.as_usize(), 0x1000);
-
-        let raw: usize = frame.into();
-        assert_eq!(raw, 0x1000);
     }
 
     #[test]
@@ -298,22 +220,5 @@ mod tests {
 
         // THEN
         assert_eq!(cleared.as_usize(), 0x7fff_1234_5678);
-    }
-
-    #[test]
-    fn test_object_addr_arithmetic() {
-        // GIVEN
-        let code1: CodeObjectAddr = CodeObjectAddr::new(0x3000);
-        let code2: CodeObjectAddr = CodeObjectAddr::new(0x2000);
-
-        // WHEN / THEN
-        let diff = code1 - code2;
-        assert_eq!(diff.as_i128(), 0x1000);
-
-        let result = code1.checked_sub(0x500).expect("address remains valid");
-        assert_eq!(result.as_usize(), 0x2b00);
-
-        let result = code2.checked_add(0x500).expect("address remains valid");
-        assert_eq!(result.as_usize(), 0x2500);
     }
 }

@@ -18,7 +18,7 @@ use self::linux as platform;
 use self::macos as platform;
 
 /// Coarse thread execution state as reported by the OS scheduler.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum CpuState {
     /// Thread is on a run queue or actively executing on a core.
     Running,
@@ -31,7 +31,7 @@ pub enum CpuState {
 }
 
 /// Current process liveness as observed by an authoritative platform watcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum ProcessExitState {
     /// The watcher has not observed process exit, or cannot currently tell.
     RunningOrUnknown,
@@ -39,7 +39,7 @@ pub enum ProcessExitState {
     Exited,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum ProcessLiveness {
     Alive,
     Gone,
@@ -90,7 +90,6 @@ impl ProcessExitWatcher {
 
 /// Snapshot of a process's on-disk executable and a marker that changes across
 /// `exec` calls, used to detect when a target process replaces its image.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessImageIdentity {
     /// Filesystem path to the running executable (e.g. `/usr/bin/python3`).
     executable_path: String,
@@ -102,7 +101,7 @@ pub struct ProcessImageIdentity {
 
 impl ProcessImageIdentity {
     /// Create an identity from an executable path and an optional exec marker.
-    pub(crate) fn new(executable_path: String, image_marker: Option<u64>) -> Self {
+    fn new(executable_path: String, image_marker: Option<u64>) -> Self {
         Self {
             executable_path,
             image_marker,

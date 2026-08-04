@@ -20,7 +20,7 @@ fn attach_sampler(options: &CaptureOptions, pid: i32) -> Result<chronon::Sampler
 /// Attach to a running Python process and sample its stack traces.
 ///
 /// Note: This class is not thread-safe and cannot be shared between threads.
-pub struct Profiler {
+pub(crate) struct Profiler {
     sampler: chronon::Sampler,
     sample_interners: StreamInterners,
     pid: i32,
@@ -115,7 +115,7 @@ impl Profiler {
 ///         insufficient privileges (e.g. ptrace_scope restrictions).
 ///     `ValueError`: If the pid is not a positive integer.
 #[pyfunction]
-pub fn is_python_process(pid: i32) -> PyResult<bool> {
+pub(crate) fn is_python_process(pid: i32) -> PyResult<bool> {
     validate_pid(pid)?;
     match chronon::is_python_process(pid) {
         Ok(is_python) => Ok(is_python),
@@ -131,10 +131,10 @@ pub fn is_python_process(pid: i32) -> PyResult<bool> {
 mod tests {
     #[test]
     fn native_merge_alignment_failures_are_retryable() {
-        let error = chronon::api::Error::Sample {
+        let error = chronon::SamplerError::Sample {
             source: chronon::Error::native_python_merge_alignment_failed(
-                chronon::MergeAlignmentCause::NativeFramehop(
-                    chronon::NativeFramehopErrorKind::CouldNotReadStack,
+                chronon_process::MergeAlignmentCause::NativeFramehop(
+                    chronon_process::NativeFramehopErrorKind::CouldNotReadStack,
                 ),
             ),
         };
@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn unrelated_sample_failures_are_not_retryable() {
-        let error = chronon::api::Error::Sample {
+        let error = chronon::SamplerError::Sample {
             source: chronon::Error::InvalidData("thread list corrupted".to_string()),
         };
         assert!(!error.is_retryable_live_sample_failure());
@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn attach_failures_are_not_retryable() {
-        let error = chronon::api::Error::Attach {
+        let error = chronon::SamplerError::Attach {
             source: chronon::Error::InvalidData("process vanished".to_string()),
         };
         assert!(!error.is_retryable_live_sample_failure());

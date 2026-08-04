@@ -150,4 +150,4 @@ pub enum PyroscopeConfigError {
     UnresolvedEnvironmentLabels,
 }
 
-pub type Result<T> = std::result::Result<T, PyroscopeError>;
+pub(super) type Result<T> = std::result::Result<T, PyroscopeError>;

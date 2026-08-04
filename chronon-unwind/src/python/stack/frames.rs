@@ -10,15 +10,15 @@ use crate::stats::SampleErrorKind;
 use crate::types::frame::{
     FrameCacheAnchor, FrameList, FrameWalkContext, StackChunkInfo, StackChunkList,
 };
-use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
+use crate::unwinder::RemoteUnwinder;
 use crate::{IncompleteFrameWalkReason, ProcessMemory};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
 use chronon_process::{Error, ErrorContext, RemoteAddress, RemoteRead, Result};
-use chronon_python_engine::buffer::get_member_usize;
 use chronon_python_engine::constants::FRAME_CACHE_MAX_FRAMES;
-use chronon_python_engine::objects::reading::{read_ptr, read_py_str_raw};
+use chronon_python_engine::get_member_usize;
 use chronon_python_engine::objects::remote::RemoteInterpreterFrame;
+use chronon_python_engine::objects::{read_ptr, read_py_unicode_raw};
 use chronon_python_engine::offsets::{
     FRAME_OWNED_BY_FRAME_OBJECT, FRAME_OWNED_BY_GENERATOR, FRAME_OWNED_BY_INTERPRETER,
     FRAME_OWNED_BY_THREAD, PY_DATA_STACK_CHUNK_SIZE, STACK_CHUNK_DATA_OFFSET,
@@ -60,14 +60,8 @@ fn invalid_frame_structure(source: FrameStructureError) -> Error {
 /// Walks a Python frame chain, parsing each frame either from owned stack-chunk
 /// snapshots or via a remote read. Owns the output buffers and all per-walk
 /// transition state while borrowing the unwinder for memory access and caches.
-pub(crate) struct FrameWalker<
-    'a,
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
-> {
-    unwinder: &'a mut RemoteUnwinder<P, C, S, N>,
+pub(super) struct FrameWalker<'a, P: ProcessMemory, C: ThreadCapture, S> {
+    unwinder: &'a mut RemoteUnwinder<P, C, S>,
     chunks: StackChunkList,
     ctx: FrameWalkContext,
     owner_tstate: ThreadStateAddr,
@@ -83,11 +77,9 @@ pub(crate) struct FrameWalker<
     imports: ImportTracker,
 }
 
-impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
-    FrameWalker<'a, P, C, S, N>
-{
-    pub(crate) fn new(
-        unwinder: &'a mut RemoteUnwinder<P, C, S, N>,
+impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
+    pub(super) fn new(
+        unwinder: &'a mut RemoteUnwinder<P, C, S>,
         ctx: FrameWalkContext,
         chunks: StackChunkList,
         owner_tstate: ThreadStateAddr,
@@ -116,7 +108,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     ///
     /// # Errors
     /// Returns an error if reading frame data from remote memory fails.
-    pub(crate) fn collect(self) -> Result<FrameList> {
+    pub(super) fn collect(self) -> Result<FrameList> {
         if self.unwinder.is_frame_cache_enabled() {
             return self.collect_with_cache();
         }
@@ -128,7 +120,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
     ///
     /// # Errors
     /// Returns an error if reading frame data from remote memory fails.
-    pub(crate) fn collect_uncached_with_status(
+    pub(super) fn collect_uncached_with_status(
         mut self,
     ) -> Result<(FrameList, Option<IncompleteFrameWalkReason>)> {
         let result = self.walk_chain()?;
@@ -137,7 +129,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
                 expected_base, got, ..
             } = result
             {
-                Some(IncompleteFrameWalkReason::BaseFrameNotReached {
+                Some(IncompleteFrameWalkReason {
                     expected_base: expected_base.as_usize(),
                     actual: got.as_usize(),
                 })
@@ -152,13 +144,8 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
 /// This prevents OOM if we read a corrupted/garbage size value.
 const MAX_STACK_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
-fn process_single_stack_chunk<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+fn process_single_stack_chunk<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     chunk_addr: RemoteAddress,
 ) -> Result<StackChunkInfo> {
     let mut current_size = PY_DATA_STACK_CHUNK_SIZE;
@@ -236,8 +223,8 @@ fn process_single_stack_chunk<
 ///
 /// # Errors
 /// Returns an error if reading stack chunk data from the remote process fails.
-pub fn copy_stack_chunks<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+pub(super) fn copy_stack_chunks<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     tstate_addr: ThreadStateAddr,
 ) -> Result<StackChunkList> {
     // Maximum stack chunks to prevent infinite loops from corrupted chunk list
@@ -247,7 +234,12 @@ pub fn copy_stack_chunks<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
         "Stack chunk copy start",
         "copy_stack_chunks: tstate_addr=0x{:x}, datastack_chunk offset={}",
         tstate_addr.as_usize(),
-        unwinder.core.debug_offsets.thread_state.datastack_chunk
+        unwinder
+            .core
+            .debug_offsets
+            .thread_state
+            .datastack_chunk
+            .as_usize()
     );
 
     let mut chunks: Vec<StackChunkInfo> = Vec::with_capacity(16);
@@ -322,7 +314,7 @@ pub fn copy_stack_chunks<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
     Ok(chunks)
 }
 
-pub fn find_frame_in_chunks(chunks: &StackChunkList, remote_ptr: FrameAddr) -> Option<&[u8]> {
+fn find_frame_in_chunks(chunks: &StackChunkList, remote_ptr: FrameAddr) -> Option<&[u8]> {
     let remote_ptr = remote_ptr.as_usize();
     debug_log!(
         "Frame chunk search",
@@ -362,8 +354,8 @@ pub fn find_frame_in_chunks(chunks: &StackChunkList, remote_ptr: FrameAddr) -> O
 }
 
 /// Reason a frame could not produce user-code frame information.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameSkipReason {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum FrameSkipReason {
     /// Code object address was null
     NullCodeObject,
     /// Frame is owned by the interpreter (internal, not user code)
@@ -376,22 +368,22 @@ pub enum FrameSkipReason {
 
 /// Result of parsing a single frame from memory.
 /// Provides named fields instead of an error-prone 3-tuple.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ParsedFrame {
+#[derive(Debug, PartialEq)]
+struct ParsedFrame {
     /// The parsed frame info, or the reason it was skipped
-    pub frame_result: std::result::Result<FrameInfo, FrameSkipReason>,
+    frame_result: std::result::Result<FrameInfo, FrameSkipReason>,
     /// Address of the next (caller) frame in the chain
-    pub next_frame_addr: FrameAddr,
+    next_frame_addr: FrameAddr,
     /// `localsplus[0]` (first local slot, e.g. argument 0) read from the frame
     /// buffer. Used by import tracking to grab the `name` arg of
     /// `_find_and_load_unlocked` without an extra remote read.
-    pub localsplus0: RemoteAddress,
+    localsplus0: RemoteAddress,
 }
 
 /// Validate whether a frame object is valid for unwinding. The outer error
 /// means the owner field could not be read; the inner one means it was read and
 /// the frame is not user code.
-pub fn validate_frame(
+pub(crate) fn validate_frame(
     frame: &RemoteInterpreterFrame,
     code_object_addr: CodeObjectAddr,
 ) -> crate::Result<std::result::Result<(), FrameSkipReason>> {
@@ -450,13 +442,8 @@ fn validate_frame_result(
 ///
 /// # Errors
 /// Returns an error if reading the frame from remote memory fails.
-pub fn parse_frame_object<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+fn parse_frame_object<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     address: FrameAddr,
     is_entry: bool,
 ) -> Result<ParsedFrame> {
@@ -476,13 +463,8 @@ pub fn parse_frame_object<
     process_interpreter_frame(unwinder, &frame, is_entry)
 }
 
-fn parse_frame_object_or_snapshot<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+fn parse_frame_object_or_snapshot<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     address: FrameAddr,
     is_entry: bool,
     frame_snapshot: Option<&FrameSnapshot>,
@@ -500,13 +482,8 @@ fn parse_frame_object_or_snapshot<
 ///
 /// # Errors
 /// Returns an error if the frame is not found in chunks or if parsing fails.
-pub fn parse_frame_from_chunks<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+fn parse_frame_from_chunks<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     address: FrameAddr,
     chunks: &StackChunkList,
     is_entry: bool,
@@ -526,13 +503,8 @@ pub fn parse_frame_from_chunks<
 /// Process an interpreter frame and extract frame info.
 ///
 /// Common logic shared by `parse_frame_object` and `parse_frame_from_chunks`.
-fn process_interpreter_frame<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+fn process_interpreter_frame<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     frame: &RemoteInterpreterFrame,
     is_entry: bool,
 ) -> Result<ParsedFrame> {
@@ -589,8 +561,8 @@ fn process_interpreter_frame<
 ///
 /// Makes the termination reason explicit at the type level, preventing bugs where
 /// a boolean flag might be forgotten or misinterpreted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameChainTermination {
+#[derive(Clone, Copy)]
+enum FrameChainTermination {
     FullyWalked,
     /// Walker stopped at the matched frame. `walk_resume_addr` is where a
     /// fallback walk must resume to avoid re-pushing the matched frame; NULL
@@ -606,7 +578,7 @@ pub enum FrameChainTermination {
 }
 
 /// Frame data whose walk completed before it was offered to the frame cache.
-pub struct CompleteChain {
+pub(crate) struct CompleteChain {
     frames: Vec<FrameInfo>,
     addrs: Vec<FrameAddr>,
 }
@@ -617,7 +589,7 @@ impl CompleteChain {
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(frames: Vec<FrameInfo>, addrs: Vec<FrameAddr>) -> Self {
+    pub(crate) fn from_parts_for_test(frames: Vec<FrameInfo>, addrs: Vec<FrameAddr>) -> Self {
         Self { frames, addrs }
     }
 }
@@ -625,19 +597,13 @@ impl CompleteChain {
 impl FrameChainTermination {
     #[inline]
     #[must_use]
-    pub fn stopped_at_cache(&self) -> bool {
-        matches!(self, Self::StoppedAtCachedFrame { .. })
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn is_incomplete(&self) -> bool {
+    fn is_incomplete(&self) -> bool {
         matches!(self, Self::IncompleteWalk { .. })
     }
 
     /// Bind collected frames to a termination that permits caching.
     #[must_use]
-    pub fn seal(self, frames: Vec<FrameInfo>, addrs: Vec<FrameAddr>) -> Option<CompleteChain> {
+    fn seal(self, frames: Vec<FrameInfo>, addrs: Vec<FrameAddr>) -> Option<CompleteChain> {
         if self.is_incomplete() {
             None
         } else {
@@ -650,7 +616,7 @@ impl FrameChainTermination {
 ///
 /// 256 bytes covers any sane dotted module name; anything beyond that is
 /// almost certainly garbage memory or a hostile target trying to make us
-/// allocate a lot. `read_py_str_raw` caps the read to this many codepoints.
+/// allocate a lot. `read_py_unicode_raw` caps the read to this many codepoints.
 const MAX_IMPORT_NAME_LEN: usize = 256;
 
 const FROZEN_IMPORTLIB_BOOTSTRAP: &str = "<frozen importlib._bootstrap>";
@@ -690,9 +656,9 @@ impl ImportTracker {
     /// Inspect a successfully-parsed frame and emit a synthetic import frame
     /// when crossing a region boundary. Must be called BEFORE the frame itself
     /// is appended to the output.
-    fn observe<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
+    fn observe<P: ProcessMemory, C: ThreadCapture, S>(
         &mut self,
-        unwinder: &RemoteUnwinder<P, C, S, N>,
+        unwinder: &RemoteUnwinder<P, C, S>,
         frame: &FrameInfo,
         localsplus0: RemoteAddress,
         max_addrs: usize,
@@ -707,7 +673,7 @@ impl ImportTracker {
             // New importlib region begins — flush any prior region first.
             self.flush(max_addrs, frame_info, frame_addrs);
             if !localsplus0.is_null() {
-                if let Ok(name) = read_py_str_raw(
+                if let Ok(name) = read_py_unicode_raw(
                     &unwinder.core.handle,
                     &unwinder.core.debug_offsets,
                     localsplus0,
@@ -760,9 +726,7 @@ enum FrameStep {
 // memory before the walker consumes excessive resources.
 const MAX_WALK_FRAMES: usize = 1024 + 512;
 
-impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
-    FrameWalker<'a, P, C, S, N>
-{
+impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
     fn reset_walk_state(&mut self) {
         self.frame_addr = self.ctx.initial_frame;
         self.prev_frame_addr = FrameAddr::NULL;
@@ -1044,9 +1008,7 @@ fn read_frame_cache_anchor<P: ProcessMemory>(
     ))
 }
 
-impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
-    FrameWalker<'a, P, C, S, N>
-{
+impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
     fn frame_cache_anchor_matches(&mut self) -> bool {
         let offsets = self.unwinder.core.debug_offsets.thread_state;
         let (Some(frame_offset), Some(sequence_offset), Some(expected)) = (
@@ -1117,7 +1079,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         } else if cached_rc.len() > 1 {
             FrameList::chain(vec![], cached_rc, 1)
         } else {
-            FrameList::new()
+            FrameList::default()
         };
 
         Ok(Some(result))
@@ -1244,7 +1206,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
                 "Incomplete walk rejected",
                 "FrameWalker::collect_with_cache: incomplete walk - sample rejected"
             );
-            return Ok(FrameList::new());
+            return Ok(FrameList::default());
         }
 
         let walk_resume_addr = if let FrameChainTermination::StoppedAtCachedFrame {
@@ -1257,7 +1219,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
         };
         if let Some(walk_resume_addr) = walk_resume_addr {
             if !self.extend_from_cache_or_walk(walk_resume_addr)? {
-                return Ok(FrameList::new());
+                return Ok(FrameList::default());
             }
         } else {
             self.record_cache_miss();
@@ -1289,9 +1251,10 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{StackChunkInfo, StackChunkList};
-    use chronon_process::{MockProcess, RemoteAddress, StructOffset};
+    use crate::types::frame::{StackChunkInfo, StackChunkList};
+    use chronon_process::{RemoteAddress, StructOffset};
     use chronon_python_engine::offsets::STACK_CHUNK_DATA_OFFSET;
+    use chronon_test_support::MockProcess;
 
     fn addr(val: usize) -> FrameAddr {
         FrameAddr::new(val)
@@ -1368,13 +1331,14 @@ mod tests {
     }
 
     fn make_frame(file: &str, func: &str) -> FrameInfo {
-        FrameInfo::new(
-            file,
-            chronon_python_engine::LocationInfo::default(),
-            func,
-            None,
-            false,
-        )
+        FrameInfo {
+            file_name: file.into(),
+            location: chronon_python_engine::LocationInfo::default(),
+            func_name: func.into(),
+            opcode: None,
+            is_entry: false,
+            basename_start: chronon_process::basename_start(file),
+        }
     }
 
     #[test]
@@ -1575,7 +1539,10 @@ mod tests {
             got: addr(0x1000),
         };
 
-        assert!(!term.stopped_at_cache());
+        assert!(!matches!(
+            term,
+            FrameChainTermination::StoppedAtCachedFrame { .. }
+        ));
         assert!(term.is_incomplete());
         assert!(term.seal(Vec::new(), Vec::new()).is_none());
         assert!(FrameChainTermination::FullyWalked

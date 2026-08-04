@@ -127,8 +127,7 @@ fn argument_specs(name: &str) -> &'static [ArgumentSpec] {
         | "fstatat64" | "futimesat" | "getxattrat" | "listxattrat" | "mkdirat" | "mknodat"
         | "name_to_handle_at" | "newfstatat" | "open_tree" | "open_tree_attr" | "openat"
         | "openat2" | "readlinkat" | "removexattrat" | "setxattrat" | "statx" | "unlinkat"
-        | "utimensat" => DIRFD_PATH,
-        "file_getattr" | "file_setattr" | "fspick" | "mount_setattr" => DIRFD_PATH,
+        | "utimensat" | "file_getattr" | "file_setattr" | "fspick" | "mount_setattr" => DIRFD_PATH,
         "linkat" | "renameat" | "renameat2" => RENAME_PATHS,
         "symlinkat" => SYMLINKAT_PATHS,
         "move_mount" => MOVE_MOUNT_PATHS,

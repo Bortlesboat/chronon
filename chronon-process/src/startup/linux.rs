@@ -66,7 +66,7 @@ fn with_parsed_elf<T>(
 }
 
 /// Classify a file on disk as Python, native, or unknown.
-pub fn classify_executable_path(
+pub(super) fn classify_executable_path(
     path: &Path,
 ) -> Result<ExecutableKind, ExecutableClassificationError> {
     with_parsed_elf(path, |elf| {

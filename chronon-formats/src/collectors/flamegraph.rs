@@ -11,7 +11,6 @@ use super::{Collector, OpcodeLabels};
 /// Flamegraph collector - aggregates identical stacks and writes SVG output.
 pub struct FlamegraphCollector {
     stack_counts: StackCounts,
-    sample_count: u64,
     pid: i32,
     filters: FrameFilters,
     opcode_labels: Option<Rc<OpcodeLabels>>,
@@ -24,7 +23,6 @@ impl FlamegraphCollector {
     pub fn new(pid: i32) -> Self {
         Self {
             stack_counts: StackCounts::new(),
-            sample_count: 0,
             pid,
             filters: FrameFilters::default(),
             opcode_labels: None,
@@ -69,7 +67,7 @@ impl Collector for FlamegraphCollector {
             &counts,
             output,
             self.pid,
-            self.sample_count,
+            self.stack_counts.sample_count(),
             self.subtitle.as_deref(),
         )
     }

@@ -119,7 +119,7 @@ pub(super) fn discover_merge_sources(
                 if *first_version != python_version {
                     return Err(mixed_python_version_diagnostic(&[
                         (first_path.clone(), *first_version),
-                        (spec.path.clone(), python_version),
+                        (spec.path, python_version),
                     ]));
                 }
             } else {

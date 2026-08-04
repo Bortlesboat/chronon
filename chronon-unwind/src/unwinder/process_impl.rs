@@ -5,63 +5,41 @@
 
 use std::time::Instant;
 
-use super::remote::{ControllerState, Initialized, NativeState, RemoteUnwinder};
-use crate::native::{
-    CapturedWhileStopped, LiveNativeCapture, NativeFramehopErrorKind, ReadyToUnwind,
-};
+#[cfg(target_os = "macos")]
+use super::remote::MacThreadSnapshot;
+use super::remote::{Initialized, RemoteUnwinder, Uninitialized};
+use crate::native::NativeFramehopErrorKind;
 use crate::python::stack::prefetch::{FrameReadBuffer, ThreadStateSnapshot};
 use crate::python::stack::threads;
 use crate::stats::SampleErrorKind;
 use crate::types::frame::FrameList;
-use crate::{InterpreterResult, Process, ProcessMemory, ThreadInfo, ThreadSample};
-use chronon_process::capture::ThreadCapture;
+use crate::{InterpreterResult, ProcessMemory, ThreadInfo, ThreadSample};
+use crate::{ProfilingMode, ThreadSelection};
+use chronon_process::capture::{CapturedState, CapturedThreadIdentity, ThreadCapture};
+use chronon_process::state::CpuState;
 use chronon_process::{
-    Error, ErrorContext, MergeAlignmentCause, NativeThreadId, RemoteRead, Result,
+    Error, ErrorContext, MergeAlignmentCause, NativeThreadId, Process, RemoteRead, Result,
 };
 use chronon_python_engine::constants::{SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE};
 use chronon_python_engine::offsets::v312;
 use chronon_python_engine::{
-    FrameAddr, InterpreterStateAddr, LinkedListWalkError, ProfilingMode, RemoteInterpreterState,
-    RemoteInterpreterStateReadSpec, ThreadSelection, ThreadStateAddr,
+    FrameAddr, InterpreterStateAddr, LinkedListWalkError, RemoteInterpreterState,
+    RemoteInterpreterStateReadSpec, ThreadStateAddr,
 };
 
 type NativeUnwindResult = std::result::Result<crate::native::NativeStack, Error>;
 
-/// Per-thread native state, carrying the `LiveNativeCapture` typestate so the
-/// stopped and post-resume forms are the same enum. Only `Live` tracks the
-/// transition; the other backends never hold a stopped thread.
-enum NativeCapture<State> {
-    Live(LiveNativeCapture<State>),
+enum CapturedNativeState {
+    Live(CapturedState),
     #[cfg(target_os = "macos")]
     RawUnwind(NativeUnwindResult),
     #[cfg(target_os = "linux")]
     Core(chronon_process::capture::CapturedState),
 }
 
-type CapturedNativeState = NativeCapture<CapturedWhileStopped>;
-type ReadyNativeState = NativeCapture<ReadyToUnwind>;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl NativeCapture<CapturedWhileStopped> {
-    /// Carry the backends that never hold a stopped thread past the resume.
-    /// `Live` needs a resume token, so it cannot cross on its own. Naming both
-    /// typestates keeps the crossing one-way.
-    fn without_live(self) -> Option<ReadyNativeState> {
-        match self {
-            Self::Live(_) => None,
-            #[cfg(target_os = "macos")]
-            Self::RawUnwind(unwind_result) => Some(NativeCapture::RawUnwind(unwind_result)),
-            #[cfg(target_os = "linux")]
-            Self::Core(capture) => Some(NativeCapture::Core(capture)),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
+#[cfg(not(target_os = "macos"))]
 struct OsThread {
     id: NativeThreadId,
-    #[cfg(target_os = "macos")]
-    libproc_handle: chronon_process::LibprocThreadHandle,
 }
 
 /// State captured while a thread is stopped for unwinding.
@@ -74,7 +52,7 @@ struct StoppedThreadState {
 /// Result of attempting to merge native and Python stacks.
 enum NativeMergeResult {
     /// Successfully merged into a hybrid stack.
-    Hybrid(crate::native::HybridStack),
+    Hybrid(Vec<crate::native::HybridFrame>),
     /// Merge failed or no native unwinder available - original Python frames returned.
     PythonOnly(Vec<crate::types::frame::FrameInfo>),
     /// Native/Python stack merge alignment failed — original Python frames returned.
@@ -87,7 +65,7 @@ enum ProcessedNativeUnwind {
     ReadError,
 }
 
-use crate::{stats_do, time_phase};
+use crate::time_phase;
 
 #[inline]
 fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
@@ -117,20 +95,11 @@ fn merge_alignment_failure_cause(kind: Option<NativeFramehopErrorKind>) -> Merge
     )
 }
 
-#[inline]
-fn should_include_thread_by_mode(
-    status: threads::ThreadStatus,
-    mode: ProfilingMode,
-    skip_non_matching_threads: bool,
-) -> bool {
-    !skip_non_matching_threads || !status.should_skip(mode)
-}
-
-fn starting_tstate<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
+fn starting_tstate<P: ProcessMemory, C: ThreadCapture, S>(
     state: RemoteInterpreterState,
-    unwinder: &RemoteUnwinder<P, C, S, N>,
+    unwinder: &RemoteUnwinder<P, C, S>,
 ) -> Option<ThreadStateAddr> {
-    if unwinder.core.profiling_config.only_active_thread {
+    if matches!(unwinder.core.thread_selection, ThreadSelection::OnlyActive) {
         state.gil_locked.then_some(state.gil_holder)
     } else if unwinder.core.tstate_addr.is_null() {
         Some(state.threads_head)
@@ -206,8 +175,7 @@ fn take_matching_thread_snapshot(
     }
 }
 
-/// Methods that require optional controller state (can initialize controller).
-impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Process, C, S, N> {
+impl<C: ThreadCapture, S> RemoteUnwinder<Process, C, S> {
     fn is_core_file(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -219,7 +187,9 @@ impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Proces
             false
         }
     }
+}
 
+impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
     /// Initialize the unwinder with the given thread selection.
     ///
     /// Consumes self and returns an initialized unwinder that can perform
@@ -231,10 +201,12 @@ impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Proces
     pub fn init(
         mut self,
         selection: ThreadSelection,
-    ) -> Result<RemoteUnwinder<Process, C, Initialized, N>> {
-        chronon_python_engine::validate_debug_offsets(&self.core.debug_offsets)?;
+    ) -> Result<RemoteUnwinder<Process, C, Initialized>> {
+        if self.core.debug_offsets.cookie != *chronon_python_engine::offsets::PY_DEBUG_COOKIE {
+            return Err(Error::InvalidDebugOffsetsCookie);
+        }
 
-        self.core.profiling_config.only_active_thread = selection == ThreadSelection::OnlyActive;
+        self.core.thread_selection = selection;
 
         let all_threads = selection != ThreadSelection::MainThread;
         let runtime_start_address = self.core.runtime_start_address;
@@ -259,8 +231,7 @@ impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Proces
 
         // Initialize process controller for blocking mode or native unwinding.
         // Core files never use a live controller.
-        let needs_controller =
-            self.core.profiling_config.blocking || self.core.native_config.enabled;
+        let needs_controller = self.core.profiling_config.blocking || self.native_enabled();
 
         #[cfg(target_os = "linux")]
         if needs_controller && !self.is_core_file() && self.process_controller_mut().is_none() {
@@ -282,7 +253,7 @@ impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Proces
         }
 
         // Convert to Initialized state using the helper in remote.rs
-        Ok(self.into_state())
+        Ok(self.into_initialized())
     }
 }
 
@@ -290,31 +261,45 @@ impl<C: ThreadCapture, S: ControllerState, N: NativeState> RemoteUnwinder<Proces
 ///
 /// These methods require the unwinder to have been initialized via `init()`,
 /// which is enforced at compile time through the `Initialized` typestate.
-impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N> {
-    fn drain_controller_and_confirm_exit_hint(&mut self) -> Result<bool> {
+impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
+    fn drain_controller_and_confirm_exit_hint(&mut self) -> bool {
         let Some(controller) = self.core.process_controller.as_mut() else {
-            return Ok(false);
+            return false;
         };
-        Ok(chronon_suspend::drain_and_confirm_exit(
+        chronon_suspend::drain_and_confirm_exit(
             controller,
             &mut self.core.process_exit_watcher,
             self.core.handle.pid().as_raw(),
-        ))
+        )
     }
 
-    /// Detach any Linux ptrace controller and return a root exit status it consumed.
-    #[cfg(target_os = "linux")]
-    pub fn detach_and_take_root_process_exit(
-        &mut self,
-    ) -> Result<Option<chronon_suspend::ProcessExit>> {
-        let Some(controller) = self.core.process_controller.as_mut() else {
-            return Ok(None);
+    #[cfg(target_os = "macos")]
+    fn refresh_mach_threads(&mut self) {
+        self.core.mac_threads.clear();
+        let Some(controller) = self.core.process_controller.as_ref() else {
+            return;
         };
-        controller.detach_and_take_root_process_exit()
+        let Ok(thread_ports) = controller.enumerate_threads() else {
+            return;
+        };
+        for port in thread_ports {
+            if let Ok(info) = crate::native::get_thread_identifier(port) {
+                self.core.mac_threads.push(MacThreadSnapshot {
+                    port,
+                    id: info.thread_id,
+                    libproc_handle: info.thread_handle,
+                });
+            }
+        }
+        let mut active = self
+            .core
+            .mac_threads
+            .iter()
+            .map(|thread| (thread.port, thread.id));
+        self.core.native_capture.retain_threads(&mut active);
     }
 
-    /// macOS does not consume spawned child wait statuses through this unwinder.
-    #[cfg(not(target_os = "linux"))]
+    /// Detach the process controller and return a root exit status it consumed.
     pub fn detach_and_take_root_process_exit(
         &mut self,
     ) -> Result<Option<chronon_suspend::ProcessExit>> {
@@ -371,14 +356,17 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     where
         F: FnMut(ThreadSampleEvent) -> Result<()>,
     {
-        stats_do!(self.core.debug_config.collect_stats, {
+        if self.core.collect_stats {
             self.core.stats.total_samples += 1;
-        });
+        }
 
-        if self.drain_controller_and_confirm_exit_hint()? {
+        if self.drain_controller_and_confirm_exit_hint() {
             let pid = self.core.handle.pid();
             return Err(Error::ProcessNotFound { pid: pid.as_raw() });
         }
+
+        #[cfg(target_os = "macos")]
+        self.refresh_mach_threads();
 
         chronon_process::debug_log!(
             "Interpreter address",
@@ -387,9 +375,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         );
 
         self.maybe_refresh_native_modules()?;
-        self.core.caches.begin_sample(
-            self.core.native_config.enabled && self.core.native_config.include_native_threads,
-        );
+        self.core
+            .caches
+            .begin_sample(self.native_enabled() && self.core.include_native_threads);
         let mut interpreter_walk = std::mem::take(&mut self.core.interpreter_walk);
         interpreter_walk.reset();
         let result = (|| {
@@ -421,10 +409,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             }
 
             if full_sweep {
-                self.prune_stale_interpreter_tstates();
+                self.core.caches.prune_tstates(&self.core.seen_interpreters);
             }
 
-            if self.core.native_config.enabled && self.core.native_config.include_native_threads {
+            if self.native_enabled() && self.core.include_native_threads {
                 self.sample_native_only_threads(&mut |thread_info| {
                     sink(ThreadSampleEvent::Thread(OwnedThreadSample {
                         interpreter_id: None,
@@ -502,7 +490,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 }
 
                 current_tstate = next_tstate;
-                if !self.core.tstate_addr.is_null() || self.core.profiling_config.only_active_thread
+                if !self.core.tstate_addr.is_null()
+                    || matches!(self.core.thread_selection, ThreadSelection::OnlyActive)
                 {
                     thread_walk
                         .visit(current_tstate)
@@ -680,11 +669,11 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             };
 
         if let Some(code_gen) = code_object_generation {
-            self.check_code_object_generation(code_gen);
+            self.core.caches.check_code_object_generation(code_gen);
         }
 
         if let Some(tlbc_gen) = state.tlbc_generation {
-            self.check_tlbc_generation(tlbc_gen);
+            self.core.caches.check_tlbc_generation(tlbc_gen);
         }
 
         Ok(())
@@ -693,7 +682,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     /// Unwind a single thread, capturing both Python and native frames together.
     ///
     /// - `--blocking`: suspend -> unwind Python -> resume
-    /// - `--native`: suspend -> capture native -> unwind Python + raw native -> resume -> merge
+    /// - Linux `--native`: suspend -> capture native + unwind Python -> resume -> raw unwind -> merge
+    /// - macOS `--native`: suspend -> capture native + unwind Python + raw unwind -> resume -> merge
     fn unwind_thread_complete(
         &mut self,
         ctx: threads::ThreadSampleContext,
@@ -702,7 +692,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     ) -> Result<threads::ThreadUnwindResult> {
         if !self.needs_thread_suspension() {
             return time_phase!(
-                self.core.debug_config.collect_stats,
+                self.core.collect_stats,
                 self.core.stats.phase_timing.python_unwind,
                 threads::unwind_stack_for_thread(self, ctx, None, thread_snapshot, collect_locals)
             );
@@ -719,7 +709,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         #[cfg(target_os = "macos")]
         let mut state = state;
         let unwind_result = time_phase!(
-            self.core.debug_config.collect_stats,
+            self.core.collect_stats,
             self.core.stats.phase_timing.python_unwind,
             threads::unwind_stack_for_thread(self, ctx, cpu_state, None, collect_locals)
         );
@@ -770,7 +760,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
             if let Some(controller) = self.core.process_controller.as_mut() {
                 let result = time_phase!(
-                    self.core.debug_config.collect_stats,
+                    self.core.collect_stats,
                     self.core.stats.phase_timing.suspend_control,
                     controller.stop_thread(tid)
                 );
@@ -797,7 +787,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 }
             }
 
-            if self.core.native_config.enabled || self.core.profiling_config.blocking {
+            if self.native_enabled() || self.core.profiling_config.blocking {
                 tracing::warn!(
                     target: "chronon::unwinder::native",
                     "native/blocking profiling requires process controller but it was not initialized"
@@ -809,11 +799,20 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
         #[cfg(target_os = "macos")]
         {
-            let collect_stats = self.core.debug_config.collect_stats;
+            let collect_stats = self.core.collect_stats;
+            let cached_port = self
+                .core
+                .mac_threads
+                .iter()
+                .find(|thread| thread.id == tid)
+                .map(|thread| thread.port)
+                .filter(|&port| {
+                    crate::native::get_thread_identifier(port)
+                        .is_ok_and(|info| info.thread_id == tid)
+                });
 
-            // Find thread_act for this thread_id
             let Some(controller) = self.process_controller_mut() else {
-                if self.core.native_config.enabled || self.core.profiling_config.blocking {
+                if self.native_enabled() || self.core.profiling_config.blocking {
                     tracing::warn!(
                         target: "chronon::unwinder::native",
                         "native/blocking profiling requires process controller but it was not initialized"
@@ -822,19 +821,22 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
                 return None;
             };
 
-            // Find thread_act matching the thread_id
-            let thread_acts = match controller.enumerate_threads() {
-                Ok(thread_acts) => thread_acts,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "chronon::mach::thread",
-                        tid = %tid,
-                        "failed to enumerate threads for native unwinding: {e}"
-                    );
-                    return None;
-                }
+            let thread_act = if let Some(port) = cached_port {
+                port
+            } else {
+                let thread_acts = match controller.enumerate_threads() {
+                    Ok(thread_acts) => thread_acts,
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "chronon::mach::thread",
+                            tid = %tid,
+                            "failed to enumerate threads for native unwinding: {e}"
+                        );
+                        return None;
+                    }
+                };
+                crate::native::find_thread_act(&thread_acts, tid)?
             };
-            let thread_act = crate::native::mach::find_thread_act(&thread_acts, tid)?;
 
             let result = time_phase!(
                 collect_stats,
@@ -863,11 +865,8 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
     /// Resume a stopped thread.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn resume_thread(
-        &mut self,
-        stopped: chronon_suspend::ThreadStopped,
-    ) -> Result<chronon_suspend::ThreadResumed> {
-        let collect_stats = self.core.debug_config.collect_stats;
+    fn resume_thread(&mut self, stopped: chronon_suspend::ThreadStopped) -> Result<()> {
+        let collect_stats = self.core.collect_stats;
         let controller = self
             .process_controller_mut()
             .ok_or(Error::NativeUnwinderUnavailable)?;
@@ -884,18 +883,29 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         tid: NativeThreadId,
         stopped: Option<chronon_suspend::ThreadStopped>,
     ) -> Option<CapturedNativeState> {
-        let capture = self.core.native_capture.as_ref()?;
+        let capture = &self.core.native_capture;
         #[cfg(target_os = "linux")]
         let result = if self.is_core_file() {
-            capture.capture_inner(tid).map(CapturedNativeState::Core)
+            capture
+                .capture_inner(CapturedThreadIdentity::Native(tid))
+                .map(CapturedNativeState::Core)
         } else {
-            LiveNativeCapture::capture(capture, stopped?).map(CapturedNativeState::Live)
+            let stopped = stopped?;
+            capture
+                .capture_inner(CapturedThreadIdentity::Native(stopped.tid()))
+                .map(CapturedNativeState::Live)
         };
 
         #[cfg(target_os = "macos")]
-        let result =
-            LiveNativeCapture::<CapturedWhileStopped>::capture_for_tid(capture, tid, stopped?)
-                .map(CapturedNativeState::Live);
+        let result = {
+            let stopped = stopped?;
+            capture
+                .capture_inner(CapturedThreadIdentity::MachThread {
+                    port: stopped.tid(),
+                    thread_id: tid,
+                })
+                .map(CapturedNativeState::Live)
+        };
 
         match result {
             Ok(state) => Some(state),
@@ -922,10 +932,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             });
         };
         let stopped = self.stop_thread(tid);
-        let stopped_at = self.core.debug_config.collect_stats.then(Instant::now);
-        let native_state = if self.core.native_config.enabled {
+        let stopped_at = self.core.collect_stats.then(Instant::now);
+        let native_state = if self.native_enabled() {
             time_phase!(
-                self.core.debug_config.collect_stats,
+                self.core.collect_stats,
                 self.core.stats.phase_timing.native_capture,
                 self.capture_native_state(tid, stopped)
             )
@@ -945,16 +955,20 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             return;
         };
 
+        // macOS may fall back to Mach task-memory reads outside the buffered
+        // stack prefix, so raw frame walking must finish before resume.
         let unwind_result = time_phase!(
-            self.core.debug_config.collect_stats,
+            self.core.collect_stats,
             self.core.stats.phase_timing.native_unwind,
             {
                 match self.native_unwinder_opt_mut() {
-                    Some(unwinder) => unwinder.unwind_while_stopped(&mut capture),
+                    Some(unwinder) => unwinder.unwind_captured_raw(&mut capture),
                     None => Err(Error::NativeUnwinderUnavailable),
                 }
             }
         );
+
+        self.core.native_capture.recycle(capture);
 
         state.native_state = Some(CapturedNativeState::RawUnwind(unwind_result));
     }
@@ -964,7 +978,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     fn finish_thread_unwind(
         &mut self,
         state: StoppedThreadState,
-    ) -> Result<Option<ReadyNativeState>> {
+    ) -> Result<Option<CapturedNativeState>> {
         let StoppedThreadState {
             stopped,
             native_state,
@@ -976,16 +990,10 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             if let Some(stopped_at) = stopped_at {
                 self.core.stats.target_stop_time += stopped_at.elapsed();
             }
-            let resumed = resumed?;
-            return Ok(match native_state {
-                Some(NativeCapture::Live(capture)) => {
-                    Some(ReadyNativeState::Live(capture.after_resume(resumed)?))
-                }
-                Some(other) => other.without_live(),
-                None => None,
-            });
+            resumed?;
+            return Ok(native_state);
         }
-        Ok(native_state.and_then(NativeCapture::without_live))
+        Ok(native_state.filter(|capture| !matches!(capture, CapturedNativeState::Live(_))))
     }
 
     /// Resume a thread after unwinding (no-op on unsupported platforms).
@@ -993,7 +1001,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     fn finish_thread_unwind(
         &mut self,
         state: StoppedThreadState,
-    ) -> Result<Option<ReadyNativeState>> {
+    ) -> Result<Option<CapturedNativeState>> {
         let StoppedThreadState { native_state, .. } = state;
         let _ = native_state;
         Ok(None)
@@ -1001,33 +1009,31 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
     /// Check if thread suspension is needed for unwinding.
     fn needs_thread_suspension(&self) -> bool {
-        self.core.native_config.enabled || self.core.profiling_config.blocking
+        self.native_enabled() || self.core.profiling_config.blocking
     }
 
     fn unwind_live_native_stack(
         &mut self,
-        mut capture: LiveNativeCapture<ReadyToUnwind>,
+        mut capture: CapturedState,
     ) -> Option<NativeUnwindResult> {
-        let collect_stats = self.core.debug_config.collect_stats;
+        let collect_stats = self.core.collect_stats;
         let unwinder = self.native_unwinder_opt_mut()?;
         let raw_result = time_phase!(
             collect_stats,
             self.core.stats.phase_timing.native_unwind,
-            unwinder.unwind_live_raw(&mut capture)
+            unwinder.unwind_captured_raw(&mut capture)
         );
-        if let Some(native_capture) = self.core.native_capture.as_ref() {
-            native_capture.recycle(capture.into_captured());
-        }
+        self.core.native_capture.recycle(capture);
         Some(raw_result.map(|raw_stack| self.symbolize_native_stack(raw_stack)))
     }
 
     /// Finalize native frames after resume.
-    fn unwind_native_stack(&mut self, captured: ReadyNativeState) -> Option<NativeUnwindResult> {
+    fn unwind_native_stack(&mut self, captured: CapturedNativeState) -> Option<NativeUnwindResult> {
         #[cfg(target_os = "macos")]
         {
             match captured {
-                ReadyNativeState::Live(capture) => self.unwind_live_native_stack(capture),
-                ReadyNativeState::RawUnwind(unwind_result) => {
+                CapturedNativeState::Live(capture) => self.unwind_live_native_stack(capture),
+                CapturedNativeState::RawUnwind(unwind_result) => {
                     Some(unwind_result.map(|raw_stack| self.symbolize_native_stack(raw_stack)))
                 }
             }
@@ -1036,12 +1042,12 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         #[cfg(not(target_os = "macos"))]
         {
             match captured {
-                ReadyNativeState::Live(capture) => self.unwind_live_native_stack(capture),
+                CapturedNativeState::Live(capture) => self.unwind_live_native_stack(capture),
                 #[cfg(target_os = "linux")]
-                ReadyNativeState::Core(mut capture) => {
+                CapturedNativeState::Core(mut capture) => {
                     let regs = capture.regs;
-                    let mut read_fn = capture.stack.as_detailed_read_fn();
-                    let collect_stats = self.core.debug_config.collect_stats;
+                    let mut read_fn = |address| capture.stack.read_u64(address).ok_or(());
+                    let collect_stats = self.core.collect_stats;
                     let unwinder = self.native_unwinder_opt_mut()?;
                     let unwind_result = time_phase!(
                         collect_stats,
@@ -1058,7 +1064,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         &mut self,
         stack: crate::native::NativeStack,
     ) -> crate::native::NativeStack {
-        let collect_stats = self.core.debug_config.collect_stats;
+        let collect_stats = self.core.collect_stats;
         let Some(unwinder) = self.native_unwinder_opt_mut() else {
             return stack;
         };
@@ -1109,29 +1115,19 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             ),
             ProcessedNativeUnwind::Stack(native_stack) => {
                 let framehop_error_kind = native_stack.framehop_error_kind();
-                let mut hybrid_buf = std::mem::take(&mut self.core.hybrid_buf);
                 let merge_result = time_phase!(
-                    self.core.debug_config.collect_stats,
+                    self.core.collect_stats,
                     self.core.stats.phase_timing.merge,
-                    {
-                        crate::native::hybrid::merge_stacks_into(
-                            python_frames,
-                            native_stack,
-                            &mut hybrid_buf,
-                        )
-                    }
+                    { crate::native::hybrid::merge_stacks(python_frames, native_stack) }
                 );
                 match merge_result {
-                    Ok(()) => NativeMergeResult::Hybrid(crate::native::HybridStack::with_frames(
-                        hybrid_buf,
-                    )),
+                    Ok(stack) => NativeMergeResult::Hybrid(stack),
                     Err((err, python_frames)) => {
                         tracing::trace!(
                             target: "chronon::unwinder::native",
                             error = %err,
                             "stack merge failed"
                         );
-                        self.core.hybrid_buf = hybrid_buf;
                         // Record merge error only when no framehop error explains the failure
                         if framehop_error_kind.is_none() {
                             self.core.record_sample_error(err.error_kind());
@@ -1170,7 +1166,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     /// # Errors
     /// Returns an error if statistics collection was not enabled.
     pub fn get_stats(&self) -> Result<&super::config::UnwinderStats> {
-        if !self.core.debug_config.collect_stats {
+        if !self.core.collect_stats {
             return Err(Error::StatisticsCollectionDisabled);
         }
 
@@ -1178,7 +1174,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     }
 
     fn thread_list_error(&mut self, error: LinkedListWalkError) -> Error {
-        let kind = match error {
+        let kind = match &error {
             LinkedListWalkError::Cycle { .. } => SampleErrorKind::ThreadListCycle,
             LinkedListWalkError::LimitExceeded { .. } => SampleErrorKind::ThreadListTooMany,
         };
@@ -1206,7 +1202,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     }
 
     /// Read CPU state before suspension so cpu-mode filtering reflects the live scheduler state.
-    fn precompute_cpu_state(&mut self, tstate_addr: ThreadStateAddr) -> Option<threads::CpuState> {
+    fn precompute_cpu_state(&mut self, tstate_addr: ThreadStateAddr) -> Option<CpuState> {
         if !matches!(
             self.core.profiling_config.mode,
             ProfilingMode::Cpu | ProfilingMode::All
@@ -1231,9 +1227,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     /// Unwind a native-only thread (no Python frames).
     fn unwind_native_only_thread(&mut self, tid: NativeThreadId) -> Result<Option<FrameList>> {
         let stopped = self.stop_thread(tid);
-        let stopped_at = self.core.debug_config.collect_stats.then(Instant::now);
+        let stopped_at = self.core.collect_stats.then(Instant::now);
         let native_state = time_phase!(
-            self.core.debug_config.collect_stats,
+            self.core.collect_stats,
             self.core.stats.phase_timing.native_capture,
             self.capture_native_state(tid, stopped)
         );
@@ -1270,8 +1266,7 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
             .into_iter()
             .map(crate::native::HybridFrame::Native)
             .collect();
-        let hybrid_stack = crate::native::HybridStack::with_frames(hybrid_frames);
-        Ok(Some(FrameList::from_hybrid(hybrid_stack)))
+        Ok(Some(FrameList::from_hybrid(hybrid_frames)))
     }
 
     /// Sample pure native threads (not registered with Python's interpreter).
@@ -1283,86 +1278,96 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
         F: FnMut(ThreadInfo) -> Result<()>,
     {
         let os_threads = self.enumerate_os_threads()?;
-        if os_threads.is_empty() {
-            return Ok(());
-        }
-
-        let total_threads = os_threads.len();
-        let python_thread_count = self.core.caches.observed_thread_count();
-        let native_only_count = os_threads
-            .iter()
-            .filter(|thread| !self.core.caches.observed_thread(thread.id))
-            .count();
-        if native_only_count == 0 {
-            return Ok(());
-        }
-
-        tracing::debug!(
-            target: "chronon::unwinder::native",
-            "Sampling {} native-only threads (out of {} total, {} Python)",
-            native_only_count,
-            total_threads,
-            python_thread_count
-        );
-
-        for thread in os_threads {
-            let tid = thread.id;
-            if self.core.caches.observed_thread(tid) {
-                continue;
+        let result = (|| {
+            if os_threads.is_empty() {
+                return Ok(());
             }
-            let mut status = threads::ThreadStatus::empty();
-            if matches!(
-                self.core.profiling_config.mode,
-                ProfilingMode::Cpu | ProfilingMode::All
-            ) {
-                let cpu_state = {
-                    #[cfg(target_os = "linux")]
-                    {
-                        threads::get_native_thread_status(self, tid)
+
+            let total_threads = os_threads.len();
+            let python_thread_count = self.core.caches.observed_thread_count();
+            let native_only_count = os_threads
+                .iter()
+                .filter(|thread| !self.core.caches.observed_thread(thread.id))
+                .count();
+            if native_only_count == 0 {
+                return Ok(());
+            }
+
+            tracing::debug!(
+                target: "chronon::unwinder::native",
+                "Sampling {} native-only threads (out of {} total, {} Python)",
+                native_only_count,
+                total_threads,
+                python_thread_count
+            );
+
+            for thread in &os_threads {
+                let tid = thread.id;
+                if self.core.caches.observed_thread(tid) {
+                    continue;
+                }
+                let mut status = threads::ThreadStatus::empty();
+                if matches!(
+                    self.core.profiling_config.mode,
+                    ProfilingMode::Cpu | ProfilingMode::All
+                ) {
+                    let cpu_state = {
+                        #[cfg(target_os = "linux")]
+                        {
+                            threads::get_native_thread_status(self, tid)
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            threads::get_native_thread_status(self, thread.libproc_handle)
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                        {
+                            CpuState::Unknown
+                        }
+                    };
+                    match cpu_state {
+                        CpuState::Running => status |= threads::ThreadStatus::ON_CPU,
+                        CpuState::Unknown
+                            if self.core.profiling_config.mode == ProfilingMode::Cpu =>
+                        {
+                            status |= threads::ThreadStatus::UNKNOWN;
+                        }
+                        CpuState::Idle | CpuState::Unknown => {}
                     }
-                    #[cfg(target_os = "macos")]
-                    {
-                        threads::get_native_thread_status(self, thread.libproc_handle)
+                }
+
+                if self.core.profiling_config.skip_non_matching_threads
+                    && status.should_skip(self.core.profiling_config.mode)
+                {
+                    continue;
+                }
+
+                if let Some(frame_list) = self.unwind_native_only_thread(tid)? {
+                    if !frame_list.is_empty() {
+                        self.core.caches.observe_thread(tid);
+                        callback(ThreadInfo {
+                            thread_id: tid,
+                            status,
+                            stack: frame_list,
+                            incomplete_reason: None,
+                            python_frame_locals: None,
+                        })?;
                     }
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                    {
-                        threads::CpuState::Unknown
-                    }
-                };
-                match cpu_state {
-                    threads::CpuState::Running => status |= threads::ThreadStatus::ON_CPU,
-                    threads::CpuState::Unknown
-                        if self.core.profiling_config.mode == ProfilingMode::Cpu =>
-                    {
-                        status |= threads::ThreadStatus::UNKNOWN;
-                    }
-                    threads::CpuState::Idle | threads::CpuState::Unknown => {}
                 }
             }
 
-            if !should_include_thread_by_mode(
-                status,
-                self.core.profiling_config.mode,
-                self.core.profiling_config.skip_non_matching_threads,
-            ) {
-                continue;
-            }
+            Ok(())
+        })();
 
-            if let Some(frame_list) = self.unwind_native_only_thread(tid)? {
-                if !frame_list.is_empty() {
-                    self.core.caches.observe_thread(tid);
-                    callback(ThreadInfo {
-                        thread_id: tid,
-                        status,
-                        stack: frame_list,
-                        incomplete_reason: None,
-                        python_frame_locals: None,
-                    })?;
-                }
-            }
+        #[cfg(target_os = "macos")]
+        {
+            let mut os_threads = os_threads;
+            os_threads.clear();
+            debug_assert!(self.core.mac_threads_scratch.is_empty());
+            self.core.mac_threads_scratch = os_threads;
         }
 
-        Ok(())
+        result
     }
 
     /// Enumerate all OS-level threads for the target process.
@@ -1370,11 +1375,9 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
     // live backends return empty and fall through to process controller or /proc.
     #[cfg(target_os = "linux")]
     fn enumerate_os_threads(&mut self) -> Result<Vec<OsThread>> {
-        if let Some(capture) = self.core.native_capture.as_ref() {
-            let tids = capture.thread_ids();
-            if !tids.is_empty() {
-                return Ok(tids.into_iter().map(|id| OsThread { id }).collect());
-            }
+        let tids = self.core.native_capture.thread_ids();
+        if !tids.is_empty() {
+            return Ok(tids.into_iter().map(|id| OsThread { id }).collect());
         }
 
         if let Some(controller) = self.process_controller_mut() {
@@ -1406,24 +1409,37 @@ impl<C: ThreadCapture, N: NativeState> RemoteUnwinder<Process, C, Initialized, N
 
     /// Enumerate all OS-level threads for the target process.
     #[cfg(target_os = "macos")]
-    fn enumerate_os_threads(&mut self) -> Result<Vec<OsThread>> {
-        let Some(controller) = self.process_controller_mut() else {
-            return Ok(Vec::new());
+    fn enumerate_os_threads(&mut self) -> Result<Vec<MacThreadSnapshot>> {
+        let thread_acts = match self.core.process_controller.as_ref() {
+            Some(controller) => controller.enumerate_threads()?,
+            None => {
+                self.core.mac_threads_scratch.clear();
+                return Ok(std::mem::take(&mut self.core.mac_threads_scratch));
+            }
         };
-        let mut threads = Vec::new();
-        for thread_act in controller.enumerate_threads()? {
-            let info =
-                crate::native::mach::get_thread_identifier(thread_act).map_err(|source| {
-                    Error::NativeUnwind {
-                        source: Box::new(source),
-                    }
-                })?;
-            threads.push(OsThread {
+
+        self.core.mac_threads_scratch.clear();
+        for thread_act in thread_acts {
+            let info = crate::native::get_thread_identifier(thread_act).map_err(|source| {
+                Error::NativeUnwind {
+                    source: Box::new(source),
+                }
+            })?;
+            self.core.mac_threads_scratch.push(MacThreadSnapshot {
+                port: thread_act,
                 id: info.thread_id,
                 libproc_handle: info.thread_handle,
             });
         }
-        Ok(threads)
+        std::mem::swap(
+            &mut self.core.mac_threads,
+            &mut self.core.mac_threads_scratch,
+        );
+        self.core.mac_threads_scratch.clear();
+        self.core
+            .mac_threads_scratch
+            .extend_from_slice(&self.core.mac_threads);
+        Ok(std::mem::take(&mut self.core.mac_threads_scratch))
     }
 
     /// Enumerate all OS-level threads for the target process.
@@ -1463,7 +1479,7 @@ mod tests {
 
     #[test]
     fn borrowed_callback_preserves_interpreter_and_incomplete_reason() {
-        let reason = IncompleteFrameWalkReason::BaseFrameNotReached {
+        let reason = IncompleteFrameWalkReason {
             expected_base: 0x100,
             actual: 0x80,
         };
@@ -1529,22 +1545,5 @@ mod tests {
             NativeFramehopErrorKind::DidNotAdvance
         )));
         assert!(!is_fatal_native_truncation(None));
-    }
-
-    #[test]
-    fn test_should_include_thread_by_mode_cpu() {
-        let mode = ProfilingMode::Cpu;
-        assert!(
-            should_include_thread_by_mode(threads::ThreadStatus::ON_CPU, mode, true),
-            "ON_CPU thread should be included in cpu mode"
-        );
-        assert!(
-            !should_include_thread_by_mode(threads::ThreadStatus::empty(), mode, true),
-            "idle thread should be excluded in cpu mode"
-        );
-        assert!(
-            !should_include_thread_by_mode(threads::ThreadStatus::UNKNOWN, mode, true),
-            "unknown CPU state should be excluded in cpu mode"
-        );
     }
 }

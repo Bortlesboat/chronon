@@ -18,9 +18,9 @@ const DEFAULT_OUTPUT_WIDTH: usize = 120;
 const MIN_OUTPUT_WIDTH: usize = 80;
 const MAX_OUTPUT_WIDTH: usize = 240;
 
-pub const ELLIPSIS: &str = "...";
-pub const MARKER_START: &str = "...(+";
-pub const MARKER_END: &str = ")";
+pub(super) const ELLIPSIS: &str = "...";
+const MARKER_START: &str = "...(+";
+const MARKER_END: &str = ")";
 
 /// Terminal width from `$COLUMNS`, clamped to `[MIN, MAX]`; default otherwise.
 pub fn output_width() -> usize {
@@ -88,9 +88,8 @@ fn count_marker(dropped: usize) -> String {
 #[must_use]
 pub(super) fn marker_text(omitted: Omitted, budget: usize) -> Option<String> {
     match omitted {
-        Omitted::None => None,
+        Omitted::None | Omitted::Count(0) => None,
         Omitted::Unknown => Some(ELLIPSIS.to_string()),
-        Omitted::Count(0) => None,
         Omitted::Count(n) => {
             let counted = count_marker(n);
             if chars_count(&counted) <= budget {
@@ -108,9 +107,8 @@ pub(super) fn marker_text(omitted: Omitted, budget: usize) -> Option<String> {
 #[must_use]
 pub(super) fn marker_overhead_for(omitted: Omitted) -> usize {
     match omitted {
-        Omitted::None => 0,
+        Omitted::None | Omitted::Count(0) => 0,
         Omitted::Unknown => ELLIPSIS.len(),
-        Omitted::Count(0) => 0,
         Omitted::Count(n) => marker_overhead(n),
     }
 }

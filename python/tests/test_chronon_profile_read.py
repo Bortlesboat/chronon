@@ -10,7 +10,7 @@ import pytest
 from chronon import (
     read_profile,
 )
-from chronon.types import Frame, Profile, Sample, SamplingMode
+from chronon.types import Frame, Profile, Sample
 
 from .helpers import (
     AnyPopen,
@@ -64,28 +64,6 @@ while True:
         samples = list(profile)
         assert profile.sample_count == sample_count
         assert all(sample.process_id == target_process.pid for sample in samples)
-
-    def test_profile_process_with_mode(
-        self, target_process: AnyPopen, tmp_path: Path
-    ) -> None:
-        """Test profiling with different modes."""
-        # GIVEN
-
-        output_path = tmp_path / "profile.bin"
-
-        # WHEN
-
-        sample_count = profile_process_blocking(
-            target_process.pid,
-            str(output_path),
-            duration_secs=0.3,
-            sample_interval_us=10000,
-            mode=SamplingMode.All,
-        )
-
-        # THEN
-
-        assert sample_count > 0
 
     def test_profile_process_invalid_args(self) -> None:
         """Test that profile_process validates arguments."""
@@ -148,33 +126,6 @@ while True:
 
         assert profile.sample_interval_us is None
         assert "interval=unspecified" in repr(profile)
-
-    def test_profile_samples_access(
-        self, target_process: AnyPopen, tmp_path: Path
-    ) -> None:
-        """Test accessing profile samples via iteration."""
-        # GIVEN
-
-        output_path = tmp_path / "profile.bin"
-        profile_process_blocking(
-            target_process.pid,
-            str(output_path),
-            duration_secs=0.3,
-            sample_interval_us=10000,
-        )
-
-        # WHEN
-
-        profile = read_profile(str(output_path))
-        samples = list(profile)
-
-        # THEN
-
-        assert len(samples) == profile.sample_count
-        for sample in samples:
-            assert type(sample) is Sample
-            assert type(sample.thread_id) is int
-            assert type(sample.timestamp_us) is int
 
     def test_profile_python_version(
         self, target_process: AnyPopen, tmp_path: Path

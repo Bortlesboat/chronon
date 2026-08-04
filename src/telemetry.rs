@@ -5,7 +5,6 @@
 //! completion pair instead of N copies.
 
 use std::io::IsTerminal;
-use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -13,6 +12,7 @@ use syslog::{Facility, Formatter3164};
 
 use crate::cli::output::internal_subprocess_profiler_active;
 use crate::cli::{Cli, Commands, DumpArgs, OutputFormat, ReplayArgs, RunArgs};
+use chronon::error_messages::program_display_name;
 
 static START: OnceLock<Instant> = OnceLock::new();
 static IDENTITY: OnceLock<String> = OnceLock::new();
@@ -115,7 +115,7 @@ fn run_body(args: &RunArgs) -> String {
             "cmd:{}",
             args.command
                 .first()
-                .map(|s| basename(s))
+                .map(|s| program_display_name(s))
                 .unwrap_or_else(|| "?".to_string()),
         ),
     };
@@ -145,7 +145,7 @@ fn dump_body(args: &DumpArgs) -> String {
     let target = if let Some(pid) = args.pid {
         format!("pid:{pid}")
     } else if let Some(core) = args.core.as_ref() {
-        format!("core:{}", basename(&core.to_string_lossy()))
+        format!("core:{}", program_display_name(&core.to_string_lossy()))
     } else {
         "?".to_string()
     };
@@ -170,7 +170,7 @@ fn replay_body(args: &ReplayArgs) -> String {
         .map(|f| f.as_output_format().cli_name())
         .unwrap_or_else(|| OutputFormat::default().cli_name());
     let inputs = match args.inputs.as_slice() {
-        [single] => basename(single),
+        [single] => program_display_name(single),
         many => format!("{} inputs", many.len()),
     };
     format!("input={} format={}", inputs, format)
@@ -184,7 +184,7 @@ const ARGV_CAP: usize = 120;
 fn argv_summary(command: &[String]) -> String {
     let joined = command
         .iter()
-        .map(|s| sanitize(&basename(s)))
+        .map(|s| sanitize(&program_display_name(s)))
         .collect::<Vec<_>>()
         .join(" ");
     if joined.len() <= ARGV_CAP {
@@ -208,14 +208,6 @@ fn sanitize(s: &str) -> String {
             c => c,
         })
         .collect()
-}
-
-fn basename(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(path)
-        .to_string()
 }
 
 fn current_user() -> String {

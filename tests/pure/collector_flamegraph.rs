@@ -1,12 +1,15 @@
 //! Integration tests for `FlamegraphCollector`.
 
-use chronon::python::stack::ThreadStatus;
-use chronon::types::{FrameInfo, FrameList};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon::HybridStack;
 use chronon_formats::collectors::{Collector, FlamegraphCollector};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use chronon_unwind::ThreadStatus;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use chronon_unwind::{FrameInfo, FrameList};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::collector_common::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod flamegraph_collector {
     use super::*;
 
@@ -119,7 +122,7 @@ mod flamegraph_collector {
             make_frame("cached_bottom", "cached.py", 10),
             make_frame("cached_middle", "cached.py", 20),
         ];
-        let frame_list = make_chain_frame_list(fresh, cached, 0);
+        let frame_list = make_combined_frame_list(fresh, cached, 0);
 
         // WHEN
         collector
@@ -148,7 +151,7 @@ mod flamegraph_collector {
             make_frame("skip_this", "skip.py", 1),
             make_frame("include_this", "include.py", 2),
         ];
-        let frame_list = make_chain_frame_list(fresh, cached, 1);
+        let frame_list = make_combined_frame_list(fresh, cached, 1);
 
         // WHEN
         collector
@@ -321,10 +324,10 @@ mod flamegraph_collector {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
             let mut collector = FlamegraphCollector::new(1234);
-            let hybrid = HybridStack::with_frames(vec![
+            let hybrid = vec![
                 make_hybrid_python_frame("py_inner", "inner.py", 10),
                 make_hybrid_python_frame("py_outer", "outer.py", 20),
-            ]);
+            ];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -347,7 +350,7 @@ mod flamegraph_collector {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
             let mut collector = FlamegraphCollector::new(1234);
-            let hybrid = HybridStack::with_frames(vec![
+            let hybrid = vec![
                 make_hybrid_native_frame_with_symbol("malloc", "libc.so.6", Some(100), 0x7fff_1234),
                 make_hybrid_native_frame_with_symbol(
                     "PyObject_Call",
@@ -355,7 +358,7 @@ mod flamegraph_collector {
                     Some(200),
                     0x7fff_5678,
                 ),
-            ]);
+            ];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -381,8 +384,7 @@ mod flamegraph_collector {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
             let mut collector = FlamegraphCollector::new(1234);
-            let hybrid =
-                HybridStack::with_frames(vec![make_hybrid_native_frame_no_symbol(0xdead_beef)]);
+            let hybrid = vec![make_hybrid_native_frame_no_symbol(0xdead_beef)];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -407,11 +409,11 @@ mod flamegraph_collector {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
             let mut collector = FlamegraphCollector::new(1234);
-            let hybrid = HybridStack::with_frames(vec![
+            let hybrid = vec![
                 make_hybrid_python_frame("py_func", "script.py", 42),
                 make_hybrid_native_frame_with_symbol("c_helper", "libhelper.so", Some(10), 0x1234),
                 make_hybrid_native_frame_no_symbol(0xabcd_0000),
-            ]);
+            ];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -441,10 +443,10 @@ mod flamegraph_collector {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
             let mut collector = FlamegraphCollector::new(1234);
-            let hybrid = HybridStack::with_frames(vec![
+            let hybrid = vec![
                 make_hybrid_python_frame("hot_py", "hot.py", 1),
                 make_hybrid_native_frame_with_symbol("hot_native", "libhot.so", Some(1), 0x1000),
-            ]);
+            ];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -479,7 +481,7 @@ mod flamegraph_collector {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
             let mut collector = FlamegraphCollector::new(1234);
-            let hybrid = HybridStack::with_frames(vec![]);
+            let hybrid = vec![];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -503,12 +505,12 @@ mod flamegraph_collector {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
             let mut collector = FlamegraphCollector::new(1234);
-            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_symbol(
+            let hybrid = vec![make_hybrid_native_frame_with_symbol(
                 "func_no_line",
                 "module.so",
                 None,
                 0x5000,
-            )]);
+            )];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN

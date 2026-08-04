@@ -26,8 +26,6 @@ use crate::collectors::capture::CaptureMetadata;
 
 /// Buffer size for reading (512KB, same as C implementation).
 const READ_BUFFER_SIZE: usize = 512 * 1024;
-const MAX_DECODED_REPEAT_CHUNK: usize = MAX_REPEAT_RUN_LEN;
-
 /// Binary profile reader.
 pub struct ProfileReader {
     /// Profile file path, used to lazily stream sample data.
@@ -166,13 +164,6 @@ impl ProfileReader {
         })
     }
 
-    /// Get the file header.
-    #[inline]
-    #[must_use]
-    pub fn header(&self) -> &Header {
-        &self.header
-    }
-
     /// Get Python version as (major, minor, micro).
     #[inline]
     #[must_use]
@@ -201,13 +192,6 @@ impl ProfileReader {
         self.header.sample_count
     }
 
-    /// Get thread count.
-    #[inline]
-    #[must_use]
-    pub fn thread_count(&self) -> u32 {
-        self.header.thread_count
-    }
-
     /// Get the string table.
     #[inline]
     #[must_use]
@@ -232,15 +216,8 @@ impl ProfileReader {
     /// Resolve a string index to its value.
     #[inline]
     #[must_use]
-    pub fn get_string(&self, idx: u32) -> Option<&str> {
+    fn get_string(&self, idx: u32) -> Option<&str> {
         self.strings.get(idx as usize).map(String::as_str)
-    }
-
-    /// Resolve a frame index to its components.
-    #[inline]
-    #[must_use]
-    pub fn get_frame(&self, idx: u32) -> Option<&ProfileFrame> {
-        self.frames.get(idx as usize)
     }
 
     /// Resolve a frame index against the frame and string tables without allocating.
@@ -248,17 +225,14 @@ impl ProfileReader {
     /// Returns an error when the frame or its string-table references are invalid.
     #[inline]
     pub fn resolve(&self, frame_idx: u32) -> Result<ResolvedFrame<'_>> {
-        let frame = self.get_frame(frame_idx).ok_or(Error::InvalidFrameIndex {
-            index: frame_idx,
-            count: u32::try_from(self.frames.len())
-                .map_err(|_| Error::IntegerOverflow("frame table length"))?,
-        })?;
-        self.resolve_frame(frame)
-    }
-
-    /// Resolve a stored frame against the string table without allocating.
-    #[inline]
-    pub fn resolve_frame<'a>(&'a self, frame: &ProfileFrame) -> Result<ResolvedFrame<'a>> {
+        let frame = self
+            .frames
+            .get(frame_idx as usize)
+            .ok_or(Error::InvalidFrameIndex {
+                index: frame_idx,
+                count: u32::try_from(self.frames.len())
+                    .map_err(|_| Error::IntegerOverflow("frame table length"))?,
+            })?;
         let string_count = u32::try_from(self.strings.len())
             .map_err(|_| Error::IntegerOverflow("string table length"))?;
         let file_name = self
@@ -325,7 +299,7 @@ impl ProfileReader {
     }
 
     /// Get compression type name.
-    pub fn compression_type(&self) -> &'static str {
+    fn compression_type(&self) -> &'static str {
         match self.header.compression {
             super::header::COMPRESSION_NONE => "none",
             super::header::COMPRESSION_ZSTD => "zstd",
@@ -348,20 +322,12 @@ impl ProfileReader {
     }
 
     fn open_sample_stream(&self) -> Result<Box<dyn Read>> {
-        Self::open_sample_stream_from(&self.path, self.sample_data_size, self.header.compression)
-    }
-
-    fn open_sample_stream_from(
-        path: &Path,
-        sample_data_size: u64,
-        compression: u32,
-    ) -> Result<Box<dyn Read>> {
-        let file = File::open(path)?;
+        let file = File::open(&self.path)?;
         let mut reader = BufReader::with_capacity(READ_BUFFER_SIZE, file);
         reader.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
-        let sample_stream = reader.take(sample_data_size);
+        let sample_stream = reader.take(self.sample_data_size);
 
-        match compression {
+        match self.header.compression {
             COMPRESSION_NONE => Ok(Box::new(sample_stream)),
             COMPRESSION_ZSTD => {
                 let decoder = zstd::Decoder::new(sample_stream).map_err(Error::Decompression)?;
@@ -378,7 +344,6 @@ fn optional_position(value: i32) -> Option<i32> {
 }
 
 /// Statistics about a profile file.
-#[derive(Debug, PartialEq, Eq)]
 pub struct ReaderStats {
     pub file_size: u64,
     pub sample_count: u32,
@@ -533,7 +498,7 @@ struct IteratorCore {
     decode_out_pos: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct PendingRepeatState {
     key: ThreadKey,
     thread_id: chronon_unwind::NativeThreadId,
@@ -637,7 +602,7 @@ impl IteratorCore {
             state
         });
 
-        while self.decode_out.len() < MAX_DECODED_REPEAT_CHUNK && pending.remaining > 0 {
+        while self.decode_out.len() < MAX_REPEAT_RUN_LEN && pending.remaining > 0 {
             if !self.stream_buf.has_data() {
                 if self.stream_buf.is_eof() {
                     return Some(Err(Error::UnexpectedEof));
@@ -845,6 +810,7 @@ mod tests {
     use crate::collectors::binary_format::encoding::{
         encode_sample, flush_rle, ThreadEncoderState,
     };
+    use crate::collectors::binary_format::write_test_sample;
     use crate::collectors::binary_format::writer::{ProfileWriter, WriteOptions};
     use crate::collectors::binary_format::StatusFlags;
     use std::io::Cursor;
@@ -869,24 +835,24 @@ mod tests {
             writer.set_start_timestamp(1_000_000);
             writer.set_sample_interval(std::num::NonZeroU64::new(1000));
 
-            writer
-                .write_sample(
-                    tid(123),
-                    pid(1),
-                    1_001_000,
-                    StatusFlags::HAS_GIL,
-                    &[("test.py", "main", 10), ("helper.py", "helper", 20)],
-                )
-                .expect("write profile sample");
-            writer
-                .write_sample(
-                    tid(456),
-                    pid(1),
-                    1_002_000,
-                    StatusFlags::ON_CPU,
-                    &[("other.py", "other", 30)],
-                )
-                .expect("write profile sample");
+            write_test_sample(
+                &mut writer,
+                tid(123),
+                pid(1),
+                1_001_000,
+                StatusFlags::HAS_GIL,
+                &[("test.py", "main", 10), ("helper.py", "helper", 20)],
+            )
+            .expect("write profile sample");
+            write_test_sample(
+                &mut writer,
+                tid(456),
+                pid(1),
+                1_002_000,
+                StatusFlags::ON_CPU,
+                &[("other.py", "other", 30)],
+            )
+            .expect("write profile sample");
             writer.finish().unwrap();
         }
 
@@ -913,15 +879,15 @@ mod tests {
             writer.set_python_version(3, 15, 2);
             writer.set_start_timestamp(1_000_000);
             writer.set_sample_interval(std::num::NonZeroU64::new(250));
-            writer
-                .write_sample(
-                    tid(0x0102_0304_0506_0708),
-                    pid(0x1112_1314),
-                    1_000_250,
-                    StatusFlags::HAS_GIL | StatusFlags::ON_CPU,
-                    &[("worker.py", "run", 42)],
-                )
-                .unwrap();
+            write_test_sample(
+                &mut writer,
+                tid(0x0102_0304_0506_0708),
+                pid(0x1112_1314),
+                1_000_250,
+                StatusFlags::HAS_GIL | StatusFlags::ON_CPU,
+                &[("worker.py", "run", 42)],
+            )
+            .unwrap();
             writer.finish().unwrap();
         }
 
@@ -1049,7 +1015,7 @@ mod tests {
     fn test_reader_get_frame_invalid() {
         let (reader, path) = create_test_profile("get_frame_invalid");
 
-        let frame = reader.get_frame(99999);
+        let frame = reader.frames().get(99999);
         assert!(frame.is_none());
 
         std::fs::remove_file(&path).ok();
@@ -1074,19 +1040,36 @@ mod tests {
     }
 
     #[test]
-    fn test_reader_stats() {
-        let (reader, path) = create_test_profile("stats");
+    fn rejects_frame_string_index_outside_table() {
+        let mut profile = Cursor::new(Vec::new());
+        {
+            let mut writer =
+                ProfileWriter::new(&mut profile, WriteOptions::no_compression()).unwrap();
+            write_test_sample(
+                &mut writer,
+                tid(1),
+                pid(1),
+                1,
+                StatusFlags::empty(),
+                &[("test.py", "main", 1)],
+            )
+            .unwrap();
+            writer.finish().unwrap();
+        }
 
-        let stats = reader.stats();
-        assert!(stats.file_size > 0);
-        assert_eq!(stats.sample_count, 2);
-        assert_eq!(stats.thread_count, 2);
-        assert_eq!(stats.string_count, 6);
-        assert_eq!(stats.frame_count, 3);
-        assert!(stats.sample_data_size > 0);
-        assert_eq!(stats.compression, "none");
+        let mut bytes = profile.into_inner();
+        let (header, _) = Header::read(&mut Cursor::new(&bytes)).unwrap();
+        bytes[header.frame_table_offset as usize] = 0x7f;
 
-        std::fs::remove_file(&path).ok();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        assert!(matches!(
+            ProfileReader::open(file.path()),
+            Err(Error::InvalidStringIndex {
+                index: 127,
+                count: 2
+            })
+        ));
     }
 
     #[test]
@@ -1096,20 +1079,20 @@ mod tests {
         let metadata = crate::collectors::capture::sample_capture_metadata();
         let mut buf = Cursor::new(Vec::new());
         {
-            let mut writer = ProfileWriter::new(&mut buf, WriteOptions::zstd()).unwrap();
+            let mut writer = ProfileWriter::new(&mut buf, WriteOptions::default()).unwrap();
             writer.set_python_version(3, 12, 0);
             writer.set_start_timestamp(1_000_000);
             writer.set_sample_interval(std::num::NonZeroU64::new(1000));
             writer.set_capture_metadata(metadata.clone());
-            writer
-                .write_sample(
-                    tid(1),
-                    pid(1),
-                    1_001_000,
-                    StatusFlags::empty(),
-                    &[("a.py", "f", 1)],
-                )
-                .expect("write profile sample");
+            write_test_sample(
+                &mut writer,
+                tid(1),
+                pid(1),
+                1_001_000,
+                StatusFlags::empty(),
+                &[("a.py", "f", 1)],
+            )
+            .expect("write profile sample");
             writer.finish().unwrap();
         }
 
@@ -1153,33 +1136,33 @@ mod tests {
             writer.set_python_version(3, 12, 0);
             writer.set_start_timestamp(1_000_000);
             writer.set_sample_interval(std::num::NonZeroU64::new(1000));
-            writer
-                .write_sample(
-                    tid(7),
-                    pid(1),
-                    1_001_000,
-                    StatusFlags::HAS_GIL,
-                    &[("test.py", "func", 1)],
-                )
-                .expect("write profile sample");
-            writer
-                .write_sample(
-                    tid(7),
-                    pid(1),
-                    1_002_000,
-                    StatusFlags::HAS_GIL,
-                    &[("test.py", "func", 1)],
-                )
-                .expect("write profile sample");
-            writer
-                .write_sample(
-                    tid(7),
-                    pid(1),
-                    1_003_000,
-                    StatusFlags::ON_CPU,
-                    &[("test.py", "func", 1)],
-                )
-                .expect("write profile sample");
+            write_test_sample(
+                &mut writer,
+                tid(7),
+                pid(1),
+                1_001_000,
+                StatusFlags::HAS_GIL,
+                &[("test.py", "func", 1)],
+            )
+            .expect("write profile sample");
+            write_test_sample(
+                &mut writer,
+                tid(7),
+                pid(1),
+                1_002_000,
+                StatusFlags::HAS_GIL,
+                &[("test.py", "func", 1)],
+            )
+            .expect("write profile sample");
+            write_test_sample(
+                &mut writer,
+                tid(7),
+                pid(1),
+                1_003_000,
+                StatusFlags::ON_CPU,
+                &[("test.py", "func", 1)],
+            )
+            .expect("write profile sample");
             writer.finish().unwrap();
         }
 
@@ -1412,7 +1395,7 @@ mod tests {
 
         let reader = ProfileReader::open(&temp_path).unwrap();
         assert_eq!(reader.sample_count(), 0);
-        assert_eq!(reader.thread_count(), 0);
+        assert_eq!(reader.stats().thread_count, 0);
         assert!(reader.strings().is_empty());
         assert!(reader.frames().is_empty());
 
@@ -1469,11 +1452,19 @@ mod tests {
                 let frames: Vec<(&str, &str, i32)> = (0..5)
                     .map(|j| ("file.py", "func", (i * 5 + j) as i32))
                     .collect();
-                w.write_sample(tid(1), pid(1), i * 1000, StatusFlags::HAS_GIL, &frames)
-                    .expect("write profile sample");
+                write_test_sample(
+                    &mut w,
+                    tid(1),
+                    pid(1),
+                    i * 1000,
+                    StatusFlags::HAS_GIL,
+                    &frames,
+                )
+                .expect("write profile sample");
             }
             for i in 20..30u64 {
-                w.write_sample(
+                write_test_sample(
+                    &mut w,
                     tid(1),
                     pid(1),
                     i * 1000,
@@ -1497,7 +1488,7 @@ mod tests {
             ref_samples.push(sample.to_owned());
         }
 
-        let header = ref_reader.header();
+        let start_timestamp = ref_reader.start_timestamp();
         let sample_data_size = ref_reader.stats().sample_data_size;
         let header_size = super::HEADER_SIZE;
         let raw_samples = &file_data[header_size..header_size + sample_data_size];
@@ -1506,7 +1497,7 @@ mod tests {
         let trickle = TrickleReader::new(raw_samples.to_vec(), 7);
         let mut trickle_cursor = SampleCursor {
             core: IteratorCore {
-                start_timestamp: header.start_timestamp_us,
+                start_timestamp,
                 needs_swap: false,
                 stream_buf: StreamBuffer::new(Some(Box::new(trickle)), 64, 7),
                 frame_count: u32::MAX,

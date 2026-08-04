@@ -52,7 +52,7 @@ pub(super) trait SpoolRecord: Default {
     fn read_from<R: Read>(reader: &mut R, record: &mut Self) -> io::Result<bool>;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct StickyIoError(Arc<io::Error>);
 
 impl fmt::Display for StickyIoError {

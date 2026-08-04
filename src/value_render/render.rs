@@ -391,7 +391,7 @@ fn render_composite(
     let b = brackets(kind, type_name);
 
     if items.is_empty() && !planner_omitted.is_some() && !b.dynamic_prefix {
-        return style_container_text(&b.empty, kind);
+        return style_container_text(&b.empty);
     }
 
     let suffix_len = chars_count(b.suffix);
@@ -643,7 +643,7 @@ fn is_ascii_identifier(name: &str) -> bool {
     bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
 }
 
-fn style_container_text(text: &str, _kind: NodeKind) -> Rendered {
+fn style_container_text(text: &str) -> Rendered {
     // An empty container marker (`[]`, `set()`, `Type<>`): delimiters dim.
     Rendered {
         styled: style_delimiter(text),
@@ -664,7 +664,11 @@ fn style_container_prefix(prefix: &str, kind: NodeKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value_render::{render_plain as plain, strip_ansi};
+    use chronon_test_support::strip_ansi;
+
+    fn plain(preview: &Preview, budget: usize) -> String {
+        strip_ansi(&render_preview(preview, budget).styled)
+    }
 
     fn atom(text: &str, kind: AtomKind) -> Preview {
         Preview::Scalar(ScalarPreview::Atom {

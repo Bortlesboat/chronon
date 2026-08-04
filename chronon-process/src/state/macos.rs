@@ -1,19 +1,15 @@
 //! macOS process-state inspection via Mach APIs and `proc_pidinfo`.
 
-use crate::{LibprocThreadHandle, ProcessImageIdentity};
+use crate::LibprocThreadHandle;
 use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
 
-use super::{CpuState, ProcessExitState, ProcessLiveness};
+use super::{CpuState, ProcessExitState, ProcessImageIdentity, ProcessLiveness};
 
 /// Buffer for non-blocking kqueue polling.
 const KEVENT_POLL_BUF_SIZE: usize = 4;
 
 pub(super) struct ProcessExitWatcher {
     kqueue: Kqueue,
-    /// Inner latch: once we observe NOTE_EXIT, stay in Exited state even if
-    /// EV_CLEAR resets the kernel event. The outer wrapper in state/mod.rs
-    /// also latches, but this makes the inner watcher self-consistent.
-    exited: bool,
 }
 
 impl ProcessExitWatcher {
@@ -41,16 +37,10 @@ impl ProcessExitWatcher {
             ))
         })?;
 
-        Ok(Self {
-            kqueue,
-            exited: false,
-        })
+        Ok(Self { kqueue })
     }
 
     pub(super) fn poll(&mut self) -> crate::Result<ProcessExitState> {
-        if self.exited {
-            return Ok(ProcessExitState::Exited);
-        }
         let timeout = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -85,7 +75,6 @@ impl ProcessExitWatcher {
             })? == EventFilter::EVFILT_PROC
                 && event.fflags().contains(FilterFlag::NOTE_EXIT)
             {
-                self.exited = true;
                 return Ok(ProcessExitState::Exited);
             }
         }

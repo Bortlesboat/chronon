@@ -13,7 +13,7 @@ mod common;
 use common::{open_shared_profile, SharedProfileData};
 
 mod types;
-pub use types::{
+pub(crate) use types::{
     CollapsedStack, Frame, FrameIter, HeatmapData, LineOpcodeStat, OpcodePosition, RuntimeStats,
     Sample, SampleIter,
 };
@@ -30,11 +30,7 @@ fn labels_to_dict<'py>(
 }
 
 fn make_sample_iter(shared: Arc<SharedProfileData>) -> Result<SampleIter, ProfileError> {
-    Ok(SampleIter {
-        stream: shared.reader.samples()?,
-        shared,
-        yielded: 0,
-    })
+    SampleIter::new(shared)
 }
 
 mod heatmap;
@@ -42,7 +38,7 @@ use heatmap::compute_heatmap_payload;
 
 #[pyclass(module = "chronon.types", frozen)]
 /// Opened Chronon binary profile.
-pub struct Profile {
+pub(crate) struct Profile {
     shared: Arc<SharedProfileData>,
 }
 
@@ -196,7 +192,7 @@ impl Profile {
 
 #[pyfunction]
 /// Open a Chronon binary profile (`.chronon` or `.bin`) for analysis.
-pub fn read_profile(py: Python<'_>, path: PathBuf) -> PyResult<Profile> {
+pub(crate) fn read_profile(py: Python<'_>, path: PathBuf) -> PyResult<Profile> {
     py.detach(move || {
         let shared = open_shared_profile(path)?;
         Ok(Profile { shared })

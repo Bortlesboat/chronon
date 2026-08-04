@@ -14,12 +14,11 @@ mod tuple;
 mod type_object;
 
 use crate::objects::graph::{
-    ChildCursor, CursorItem, GraphAdapter, GraphPlanner, NodeId, NodeKind, NodeSummary,
-    PreviewBuilder, TraversalQuota, TraversalQuotaState,
+    ChildCursor, CursorItem, GraphAdapter, GraphPlanner, NodeKind, NodeSummary, PreviewBuilder,
+    TraversalQuota,
 };
-use crate::objects::reading::{
-    read_py_bytes_preview, read_py_long, read_py_str_preview, read_py_str_raw,
-};
+use crate::objects::reading::{read_py_bytes_preview, read_py_long};
+use crate::objects::unicode::{read_py_unicode_preview, read_py_unicode_raw};
 use crate::offsets::{
     PyDebugOffsets, PY_TPFLAGS_BYTES_SUBCLASS, PY_TPFLAGS_DICT_SUBCLASS, PY_TPFLAGS_LIST_SUBCLASS,
     PY_TPFLAGS_LONG_SUBCLASS, PY_TPFLAGS_TUPLE_SUBCLASS, PY_TPFLAGS_UNICODE_SUBCLASS,
@@ -40,7 +39,7 @@ fn nonnegative_size(value: isize, field: &'static str) -> chronon_process::Resul
         .map_err(|_| chronon_process::Error::InvalidData(format!("negative {field}")))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LocalBinding {
     pub name: Bounded<String>,
     pub value: Preview,
@@ -48,10 +47,9 @@ pub struct LocalBinding {
     pub is_argument: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LocalRenderMode {
-    #[default]
     Normal,
     Verbose,
 }
@@ -63,40 +61,40 @@ pub enum LocalRenderMode {
 ///
 /// Normal mode keeps conservative values that yield a compact preview. Verbose
 /// uses much larger — but still finite — values.
-#[derive(Debug, Clone, Copy)]
-pub struct RenderPolicy {
+#[derive(Clone, Copy)]
+pub(super) struct RenderPolicy {
     /// Codepoints/octets read for a single scalar value (str/bytes/repr).
-    pub max_value_chars: usize,
+    max_value_chars: usize,
     /// Codepoints read for a binding, attribute, or dict-key name.
-    pub max_name_chars: usize,
+    pub(super) max_name_chars: usize,
     /// Codepoints read for a type's `tp_name` (a fixed-buffer C-string read).
-    pub max_type_name: usize,
+    max_type_name: usize,
     /// Children rendered per container (list/tuple/dict/set).
-    pub max_container_items: usize,
+    max_container_items: usize,
     /// Attributes emitted per object before it is elided with `...`.
-    pub max_object_attrs: usize,
+    max_object_attrs: usize,
     /// Attribute candidates scanned per object (dict entries + descriptors).
-    pub max_scanned_attrs: usize,
+    max_scanned_attrs: usize,
     /// Slotted attributes read per object.
-    pub max_slot_attrs: usize,
+    max_slot_attrs: usize,
     /// Nodes visited while planning a single value's graph.
-    pub max_nodes: usize,
+    max_nodes: usize,
     /// Edges visited while planning a single value's graph.
-    pub max_edges: usize,
+    max_edges: usize,
     /// Nesting depth expanded before eliding deeper values with `...`.
-    pub max_depth: usize,
+    max_depth: usize,
     /// Total nodes budgeted across every value in one frame. Once exhausted, the
     /// remaining bindings are dropped and the frame is flagged truncated so the
     /// CLI shows a "more locals omitted" marker.
-    pub max_frame_nodes: usize,
+    max_frame_nodes: usize,
     /// Maximum bindings rendered for a mapping-backed namespace (module globals,
     /// class bodies) before the rest are omitted. Bounds a legitimately huge
     /// module so it cannot produce unbounded output.
-    pub max_frame_bindings: usize,
+    max_frame_bindings: usize,
     /// Maximum bindings scanned.
-    pub max_scanned_frame_bindings: usize,
+    max_scanned_frame_bindings: usize,
     /// The render mode this policy was created for.
-    pub render_mode: LocalRenderMode,
+    pub(super) render_mode: LocalRenderMode,
 }
 
 impl RenderPolicy {
@@ -159,7 +157,7 @@ impl RenderPolicy {
     }
 
     #[must_use]
-    pub const fn for_mode(render_mode: LocalRenderMode) -> Self {
+    pub(super) const fn for_mode(render_mode: LocalRenderMode) -> Self {
         match render_mode {
             LocalRenderMode::Verbose => Self::VERBOSE,
             LocalRenderMode::Normal => Self::NORMAL,
@@ -175,17 +173,11 @@ impl RenderPolicy {
         )
     }
 
-    pub fn show_dunders(self) -> bool {
+    fn show_dunders(self) -> bool {
         match self.render_mode {
             LocalRenderMode::Normal => false,
             LocalRenderMode::Verbose => true,
         }
-    }
-}
-
-impl Default for RenderPolicy {
-    fn default() -> Self {
-        Self::NORMAL
     }
 }
 
@@ -197,21 +189,20 @@ const SUBCLASS_MASK: u64 = PY_TPFLAGS_LONG_SUBCLASS
     | PY_TPFLAGS_UNICODE_SUBCLASS
     | PY_TPFLAGS_DICT_SUBCLASS;
 
-pub struct Renderer<'a, P: ProcessMemory> {
-    pub handle: &'a P,
-    pub offsets: &'a PyDebugOffsets,
-    pub policy: RenderPolicy,
+pub(super) struct Renderer<'a, P: ProcessMemory> {
+    handle: &'a P,
+    offsets: &'a PyDebugOffsets,
+    policy: RenderPolicy,
     quota: TraversalQuota,
-    quota_state: TraversalQuotaState,
     frame_nodes: usize,
     object_type_cache: RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
-    scalar_printer_cache: RefCell<HashMap<RemoteAddress, Option<printers::ScalarPrinter>>>,
-    scalar_repr_cache: RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
+    path_flavor_cache: RefCell<HashMap<RemoteAddress, Option<printers::PathFlavor>>>,
+    path_repr_cache: RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
     slot_attrs_cache: RefCell<HashMap<RemoteAddress, object_slots::SlotAttrRead>>,
 }
 
 impl<'a, P: ProcessMemory> Renderer<'a, P> {
-    pub fn new(handle: &'a P, offsets: &'a PyDebugOffsets, policy: RenderPolicy) -> Self {
+    pub(super) fn new(handle: &'a P, offsets: &'a PyDebugOffsets, policy: RenderPolicy) -> Self {
         let quota = TraversalQuota::new(
             policy.max_nodes,
             policy.max_edges,
@@ -224,28 +215,23 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             offsets,
             policy,
             quota,
-            quota_state: TraversalQuotaState::new(),
             frame_nodes: 0,
             object_type_cache: RefCell::new(HashMap::new()),
-            scalar_printer_cache: RefCell::new(HashMap::new()),
-            scalar_repr_cache: RefCell::new(HashMap::new()),
+            path_flavor_cache: RefCell::new(HashMap::new()),
+            path_repr_cache: RefCell::new(HashMap::new()),
             slot_attrs_cache: RefCell::new(HashMap::new()),
         }
-    }
-
-    pub fn reset_quota_state(&mut self) {
-        self.quota_state = TraversalQuotaState::new();
     }
 
     /// Whether the per-frame node budget has been spent. Callers stop rendering
     /// further bindings once this is true and flag the frame truncated so the CLI
     /// shows a "more locals omitted" marker.
     #[must_use]
-    pub fn frame_budget_exhausted(&self) -> bool {
+    pub(super) fn frame_budget_exhausted(&self) -> bool {
         self.frame_nodes >= self.policy.max_frame_nodes
     }
 
-    pub fn render(&mut self, addr: RemoteAddress) -> (NodeKind, Preview) {
+    pub(super) fn render(&mut self, addr: RemoteAddress) -> (NodeKind, Preview) {
         if addr.is_null() {
             return (
                 NodeKind::None,
@@ -260,8 +246,8 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             offsets: self.offsets,
             policy: self.policy,
             object_type_cache: &self.object_type_cache,
-            scalar_printer_cache: &self.scalar_printer_cache,
-            scalar_repr_cache: &self.scalar_repr_cache,
+            path_flavor_cache: &self.path_flavor_cache,
+            path_repr_cache: &self.path_repr_cache,
             slot_attrs_cache: &self.slot_attrs_cache,
         };
         // Cap this value's node budget to what the frame has left, so one huge
@@ -270,25 +256,19 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
         quota.max_nodes = quota
             .max_nodes
             .min(self.policy.max_frame_nodes.saturating_sub(self.frame_nodes));
-        let mut planner = GraphPlanner::with_state(quota, self.quota_state);
+        let mut planner = GraphPlanner::new(quota);
         let graph = match planner.plan(self.handle, &adapter, addr) {
             Ok(g) => g,
             Err(_) => {
-                self.quota_state = planner.state();
-                self.frame_nodes = self.frame_nodes.saturating_add(self.quota_state.nodes);
+                self.frame_nodes = self.frame_nodes.saturating_add(planner.visited_nodes());
                 return (
                     NodeKind::Generic,
                     Preview::Scalar(ScalarPreview::Sentinel(Sentinel::Unknown)),
                 );
             }
         };
-        self.quota_state = planner.state();
-        self.frame_nodes = self.frame_nodes.saturating_add(self.quota_state.nodes);
-        let root = graph
-            .roots
-            .first()
-            .copied()
-            .unwrap_or_else(|| NodeId::from(addr));
+        self.frame_nodes = self.frame_nodes.saturating_add(planner.visited_nodes());
+        let root = addr;
 
         let kind = graph
             .nodes
@@ -350,14 +330,14 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
             continue;
         };
 
-        let Ok(name) = read_py_str_raw(handle, offsets, name_addr, policy.max_name_chars) else {
+        let Ok(name) = read_py_unicode_raw(handle, offsets, name_addr, policy.max_name_chars)
+        else {
             continue;
         };
         if !policy.show_dunders() && object::is_dunder_name(&name) {
             continue;
         }
 
-        renderer.reset_quota_state();
         let (kind, value) = renderer.render(value_addr);
         bindings.push(LocalBinding {
             name: Bounded::complete(name),
@@ -392,8 +372,8 @@ struct PythonGraphAdapter<'a> {
     offsets: &'a PyDebugOffsets,
     policy: RenderPolicy,
     object_type_cache: &'a RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
-    scalar_printer_cache: &'a RefCell<HashMap<RemoteAddress, Option<printers::ScalarPrinter>>>,
-    scalar_repr_cache: &'a RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
+    path_flavor_cache: &'a RefCell<HashMap<RemoteAddress, Option<printers::PathFlavor>>>,
+    path_repr_cache: &'a RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
     slot_attrs_cache: &'a RefCell<HashMap<RemoteAddress, object_slots::SlotAttrRead>>,
 }
 
@@ -412,45 +392,44 @@ impl PythonGraphAdapter<'_> {
         Ok(type_addr)
     }
 
-    fn scalar_printer_for<P: ProcessMemory>(
+    fn path_flavor_for<P: ProcessMemory>(
         &self,
         handle: &P,
         addr: RemoteAddress,
         type_name: &str,
-    ) -> chronon_process::Result<Option<printers::ScalarPrinter>> {
+    ) -> chronon_process::Result<Option<printers::PathFlavor>> {
         let Some(type_addr) = self.object_type_addr(handle, addr)? else {
             return Ok(None);
         };
-        if let Some(printer) = self.scalar_printer_cache.borrow().get(&type_addr).copied() {
-            return Ok(printer);
+        if let Some(flavor) = self.path_flavor_cache.borrow().get(&type_addr).copied() {
+            return Ok(flavor);
         }
 
-        let printer =
-            printers::scalar_printer_for_type(handle, self.offsets, type_addr, type_name)?;
-        self.scalar_printer_cache
+        let flavor = printers::path_flavor_for_type(handle, self.offsets, type_addr, type_name)?;
+        self.path_flavor_cache
             .borrow_mut()
-            .insert(type_addr, printer);
-        Ok(printer)
+            .insert(type_addr, flavor);
+        Ok(flavor)
     }
 
-    fn scalar_repr_for<P: ProcessMemory>(
+    fn path_repr_for<P: ProcessMemory>(
         &self,
         handle: &P,
         addr: RemoteAddress,
         type_name: &str,
         max_chars: usize,
     ) -> chronon_process::Result<Option<ScalarPreview>> {
-        if let Some(cached) = self.scalar_repr_cache.borrow().get(&addr).cloned() {
+        if let Some(cached) = self.path_repr_cache.borrow().get(&addr).cloned() {
             return Ok(cached);
         }
 
-        let repr = match self.scalar_printer_for(handle, addr, type_name)? {
-            Some(printer) => printer.render(handle, self.offsets, addr, type_name, max_chars)?,
+        let repr = match self.path_flavor_for(handle, addr, type_name)? {
+            Some(flavor) => {
+                printers::render_path(handle, self.offsets, addr, type_name, flavor, max_chars)?
+            }
             None => None,
         };
-        self.scalar_repr_cache
-            .borrow_mut()
-            .insert(addr, repr.clone());
+        self.path_repr_cache.borrow_mut().insert(addr, repr.clone());
         Ok(repr)
     }
 }
@@ -486,7 +465,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             NodeKind::Set => (read_set_used_hint(handle, self.offsets, addr).ok(), true),
             NodeKind::Generic => {
                 if self
-                    .scalar_repr_for(handle, addr, &type_name, self.policy.max_value_chars)
+                    .path_repr_for(handle, addr, &type_name, self.policy.max_value_chars)
                     .ok()
                     .flatten()
                     .is_some()
@@ -579,9 +558,8 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 })
             }
             NodeKind::Float => float::build_scalar(handle, self.offsets, addr),
-            NodeKind::String => {
-                read_py_str_preview(handle, self.offsets, addr, max_units).map(ScalarPreview::Str)
-            }
+            NodeKind::String => read_py_unicode_preview(handle, self.offsets, addr, max_units)
+                .map(ScalarPreview::Str),
             NodeKind::Bytes => read_py_bytes_preview(handle, self.offsets, addr, max_units)
                 .map(ScalarPreview::Bytes),
             NodeKind::Generic
@@ -591,7 +569,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             | NodeKind::Set => {
                 if summary.kind == NodeKind::Generic {
                     if let Some(repr) = self
-                        .scalar_repr_for(handle, addr, &summary.type_name, max_units)
+                        .path_repr_for(handle, addr, &summary.type_name, max_units)
                         .ok()
                         .flatten()
                     {

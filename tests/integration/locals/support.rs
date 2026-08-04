@@ -7,22 +7,33 @@ use std::path::PathBuf;
 use std::process::Command;
 
 #[derive(Debug, Clone)]
-pub struct BoundValue {
-    pub name: String,
-    pub value: String,
+pub(super) struct BoundValue {
+    pub(super) name: String,
+    pub(super) value: String,
 }
 
-pub type LocalBindings = Vec<BoundValue>;
-pub type LocalsByFunction = HashMap<String, LocalBindings>;
-pub type LocalsByThread = Vec<LocalsByFunction>;
-pub type LocalFrameDataByFunction = HashMap<String, chronon::python::FrameLocals>;
-pub type LocalFrameDataByThread = Vec<LocalFrameDataByFunction>;
+type LocalBindings = Vec<BoundValue>;
+type LocalsByFunction = HashMap<String, LocalBindings>;
+pub(super) type LocalsByThread = Vec<LocalsByFunction>;
+pub(super) type LocalFrameDataByFunction = HashMap<String, chronon_unwind::FrameLocals>;
+pub(super) type LocalFrameDataByThread = Vec<LocalFrameDataByFunction>;
 
-pub fn run_script_and_get_locals(script_body: &str, locals_enabled: bool) -> LocalsByThread {
+pub(super) fn assert_simple_roundtrip_locals(expected: &str, threads: LocalsByThread) {
+    let frame_map = &threads[0];
+    let first = frame_map.get("first_func").expect("first_func missing");
+    let second = frame_map.get("second_func").expect("second_func missing");
+
+    let local = binding_value(first, "the_local").expect("the_local missing");
+    let arg = binding_value(second, "the_argument").expect("the_argument missing");
+    assert_eq!(local, expected);
+    assert_eq!(arg, expected);
+}
+
+pub(super) fn run_script_and_get_locals(script_body: &str, locals_enabled: bool) -> LocalsByThread {
     run_script_and_get_locals_with_frames(script_body, locals_enabled, &[])
 }
 
-pub fn run_script_and_get_locals_with_frames(
+pub(super) fn run_script_and_get_locals_with_frames(
     script_body: &str,
     locals_enabled: bool,
     required_frames: &[&str],
@@ -35,7 +46,7 @@ pub fn run_script_and_get_locals_with_frames(
     )
 }
 
-pub fn run_script_and_get_locals_with_mode_and_frames(
+pub(super) fn run_script_and_get_locals_with_mode_and_frames(
     script_body: &str,
     locals_enabled: bool,
     locals_mode: chronon::LocalRenderMode,
@@ -50,7 +61,7 @@ pub fn run_script_and_get_locals_with_mode_and_frames(
     .into_bindings()
 }
 
-pub fn run_script_and_get_frame_data_with_frames(
+pub(super) fn run_script_and_get_frame_data_with_frames(
     script_body: &str,
     locals_enabled: bool,
     required_frames: &[&str],
@@ -63,7 +74,7 @@ pub fn run_script_and_get_frame_data_with_frames(
     )
 }
 
-pub fn run_script_and_get_frame_data_with_mode_and_frames(
+pub(super) fn run_script_and_get_frame_data_with_mode_and_frames(
     script_body: &str,
     locals_enabled: bool,
     locals_mode: chronon::LocalRenderMode,
@@ -79,7 +90,7 @@ pub fn run_script_and_get_frame_data_with_mode_and_frames(
 }
 
 #[cfg(target_os = "linux")]
-pub fn run_script_and_get_locals_for_core(
+pub(super) fn run_script_and_get_locals_for_core(
     script_body: &str,
     locals_enabled: bool,
 ) -> Option<LocalsByThread> {
@@ -128,7 +139,7 @@ fn run_script_and_get_frame_data_for_core_with_mode_and_frames(
 }
 
 #[cfg(target_os = "linux")]
-pub fn with_core_frame_data(
+pub(super) fn with_core_frame_data(
     script_body: &str,
     locals_enabled: bool,
     required_frames: &[&str],
@@ -148,7 +159,7 @@ pub fn with_core_frame_data(
 }
 
 #[cfg(target_os = "linux")]
-pub fn with_core_locals(
+pub(super) fn with_core_locals(
     script_body: &str,
     locals_enabled: bool,
     required_frames: &[&str],
@@ -166,7 +177,7 @@ pub fn with_core_locals(
 }
 
 #[cfg(target_os = "linux")]
-pub fn with_core_locals_with_mode(
+pub(super) fn with_core_locals_with_mode(
     script_body: &str,
     locals_enabled: bool,
     locals_mode: chronon::LocalRenderMode,
@@ -207,7 +218,7 @@ fn locals_config(locals_enabled: bool, locals_mode: chronon::LocalRenderMode) ->
     }
 }
 
-pub fn simple_roundtrip_script(argument_literal: &str) -> String {
+pub(super) fn simple_roundtrip_script(argument_literal: &str) -> String {
     format!(
         r#"
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -226,17 +237,25 @@ first_func()
     )
 }
 
-pub fn binding_value<'a>(bindings: &'a [BoundValue], name: &str) -> Option<&'a str> {
+pub(super) fn binding_value<'a>(bindings: &'a [BoundValue], name: &str) -> Option<&'a str> {
     bindings
         .iter()
         .find(|b| b.name == name)
         .map(|b| b.value.as_str())
 }
 
+pub(super) fn render_plain(
+    preview: &chronon_python_engine::preview::Preview,
+    budget: usize,
+) -> String {
+    let styled = chronon::value_render::render_preview(preview, budget).styled;
+    chronon_test_support::strip_ansi(&styled)
+}
+
 /// Render a named frame's binding at an unbounded width, so the returned string
 /// reflects exactly what the engine captured with no CLI width-fitting. Used to
 /// assert that `--locals=verbose` captures full values (no truncation markers).
-pub fn frame_binding_full(
+pub(super) fn frame_binding_full(
     threads: &[LocalFrameDataByFunction],
     required_frames: &[&str],
     frame_name: &str,
@@ -248,10 +267,10 @@ pub fn frame_binding_full(
         .iter()
         .find(|b| b.name.value == binding_name)
         .unwrap_or_else(|| panic!("{binding_name} missing"));
-    chronon::value_render::render_plain(&binding.value, usize::MAX)
+    render_plain(&binding.value, usize::MAX)
 }
 
-pub fn local_value<'a>(bindings: &'a [BoundValue], name: &str) -> &'a str {
+pub(super) fn local_value<'a>(bindings: &'a [BoundValue], name: &str) -> &'a str {
     binding_value(bindings, name).unwrap_or_else(|| panic!("{name} missing"))
 }
 
@@ -269,7 +288,7 @@ fn frame_map_with<'a, V>(
         .expect("expected thread with requested Python frames")
 }
 
-pub fn frame_bindings<'a>(
+pub(super) fn frame_bindings<'a>(
     threads: &'a [LocalsByFunction],
     required_frames: &[&str],
     frame_name: &str,
@@ -280,17 +299,17 @@ pub fn frame_bindings<'a>(
         .unwrap_or_else(|| panic!("{frame_name} missing"))
 }
 
-pub fn frame_data<'a>(
+pub(super) fn frame_data<'a>(
     threads: &'a [LocalFrameDataByFunction],
     required_frames: &[&str],
     frame_name: &str,
-) -> &'a chronon::python::FrameLocals {
+) -> &'a chronon_unwind::FrameLocals {
     frame_map_with(threads, required_frames)
         .get(frame_name)
         .unwrap_or_else(|| panic!("{frame_name} missing"))
 }
 
-pub fn assert_contains<I, S>(value: &str, needles: I)
+pub(super) fn assert_contains<I, S>(value: &str, needles: I)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -301,7 +320,7 @@ where
     }
 }
 
-pub fn assert_not_contains<I, S>(value: &str, needles: I)
+pub(super) fn assert_not_contains<I, S>(value: &str, needles: I)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -319,7 +338,7 @@ trait LocalFrameDataByThreadExt {
 /// Width the test harness renders values at. Pinned (not read from `$COLUMNS`)
 /// so assertions on rendered strings are environment-independent, and wide
 /// enough to match the engine's old 256-char value cap.
-pub const TEST_RENDER_WIDTH: usize = 256;
+pub(super) const TEST_RENDER_WIDTH: usize = 256;
 
 impl LocalFrameDataByThreadExt for LocalFrameDataByThread {
     fn into_bindings(self) -> LocalsByThread {
@@ -334,10 +353,7 @@ impl LocalFrameDataByThreadExt for LocalFrameDataByThread {
                                 .into_iter()
                                 .map(|binding| BoundValue {
                                     name: binding.name.value.clone(),
-                                    value: chronon::value_render::render_plain(
-                                        &binding.value,
-                                        TEST_RENDER_WIDTH,
-                                    ),
+                                    value: render_plain(&binding.value, TEST_RENDER_WIDTH),
                                 })
                                 .collect(),
                         )
@@ -348,7 +364,7 @@ impl LocalFrameDataByThreadExt for LocalFrameDataByThread {
     }
 }
 
-fn collect_frame_data_by_func(thread: &chronon::ThreadInfo) -> LocalFrameDataByFunction {
+fn collect_frame_data_by_func(thread: &chronon_unwind::ThreadInfo) -> LocalFrameDataByFunction {
     let mut out = HashMap::new();
     let mut locals_iter = thread.python_frame_locals.as_ref().map(|v| v.iter());
 
@@ -413,12 +429,13 @@ fn collect_frame_data_from_core(
 ) -> LocalFrameDataByThread {
     let mut by_thread = Vec::new();
     for _ in 0..MAX_TRIES {
-        let mut unwinder =
-            chronon::RemoteUnwinder::from_core_file(core_path, chronon::LibDiscoveryMethod::Auto)
-                .expect("Failed to create core unwinder");
-        if unwinder.apply_config(config).is_err() {
+        let Ok(unwinder) = chronon::PythonUnwinder::from_core_file_with_config(
+            core_path,
+            chronon::LibDiscoveryMethod::Auto,
+            config,
+        ) else {
             continue;
-        }
+        };
         let Ok(mut unwinder) = unwinder.init(chronon::ThreadSelection::AllThreads) else {
             std::thread::sleep(RETRY_DELAY);
             continue;

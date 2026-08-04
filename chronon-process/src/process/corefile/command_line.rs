@@ -11,7 +11,6 @@ const MAX_STACK_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STACK_SEGMENTS: usize = 8;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
 struct ElfPrpsinfo {
     pr_state: libc::c_char,
     pr_sname: libc::c_char,

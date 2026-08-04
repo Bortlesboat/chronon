@@ -1,8 +1,8 @@
-use super::model::{NodeId, PlannedEdge, PlannedGraph, PlannedNode};
+use super::model::{PlannedEdge, PlannedGraph, PlannedNode};
 use super::traits::GraphAdapter;
 use crate::preview::{Edge as PreviewEdge, Omitted, Preview, ScalarPreview, Sentinel};
 use crate::NodeKind;
-use chronon_process::ProcessMemory;
+use chronon_process::{ProcessMemory, RemoteAddress};
 use std::collections::HashSet;
 
 struct BuildCtx<'a, P, A> {
@@ -13,26 +13,26 @@ struct BuildCtx<'a, P, A> {
 
 /// Maps a planned object graph into a [`Preview`] tree, emitting every planned
 /// child and recording per-container *planner* omission (children not read).
-pub struct PreviewBuilder {
+pub(in crate::objects) struct PreviewBuilder {
     max_depth: usize,
-    active: HashSet<NodeId>,
+    active: HashSet<RemoteAddress>,
 }
 
 impl PreviewBuilder {
     #[must_use]
-    pub fn new(max_depth: usize) -> Self {
+    pub(in crate::objects) fn new(max_depth: usize) -> Self {
         Self {
             max_depth,
             active: HashSet::new(),
         }
     }
 
-    pub fn build<P: ProcessMemory, A: GraphAdapter<P>>(
+    pub(in crate::objects) fn build<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         handle: &P,
         adapter: &A,
         graph: &PlannedGraph,
-        root: NodeId,
+        root: RemoteAddress,
     ) -> Preview {
         let ctx = BuildCtx {
             handle,
@@ -45,7 +45,7 @@ impl PreviewBuilder {
     fn build_node<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         ctx: &BuildCtx<'_, P, A>,
-        node_id: NodeId,
+        node_id: RemoteAddress,
         depth: usize,
     ) -> Preview {
         if depth > self.max_depth {
@@ -61,7 +61,7 @@ impl PreviewBuilder {
             } else {
                 let scalar = ctx
                     .adapter
-                    .build_scalar(ctx.handle, node_id.as_remote(), &node.summary)
+                    .build_scalar(ctx.handle, node_id, &node.summary)
                     .unwrap_or(ScalarPreview::Sentinel(Sentinel::Unknown));
                 Preview::Scalar(scalar)
             }
@@ -182,9 +182,9 @@ mod tests {
         }
     }
 
-    fn scalar_node(id: usize) -> (NodeId, PlannedNode) {
+    fn scalar_node(id: usize) -> (RemoteAddress, PlannedNode) {
         (
-            NodeId(id),
+            RemoteAddress::new(id),
             PlannedNode {
                 summary: NodeSummary {
                     kind: NodeKind::Int,
@@ -204,13 +204,13 @@ mod tests {
         kind: NodeKind,
         child_ids: &[usize],
         truncated: bool,
-    ) -> (NodeId, PlannedNode) {
+    ) -> (RemoteAddress, PlannedNode) {
         let edges = child_ids
             .iter()
-            .map(|&c| PlannedEdge::Value(NodeId(c)))
+            .map(|&c| PlannedEdge::Value(RemoteAddress::new(c)))
             .collect();
         (
-            NodeId(id),
+            RemoteAddress::new(id),
             PlannedNode {
                 summary: NodeSummary {
                     kind,
@@ -225,8 +225,8 @@ mod tests {
         )
     }
 
-    fn mock() -> chronon_process::MockProcess {
-        chronon_process::MockProcess::new(0)
+    fn mock() -> chronon_test_support::MockProcess {
+        chronon_test_support::MockProcess::new(0)
     }
 
     fn atom_text(pv: &Preview) -> &str {
@@ -236,7 +236,7 @@ mod tests {
         }
     }
 
-    fn build(graph: &PlannedGraph, root: NodeId) -> Preview {
+    fn build(graph: &PlannedGraph, root: RemoteAddress) -> Preview {
         let handle = mock();
         PreviewBuilder::new(4).build(&handle, &StubAdapter, graph, root)
     }
@@ -250,10 +250,7 @@ mod tests {
             let (nid, node) = scalar_node(id);
             nodes.insert(nid, node);
         }
-        let graph = PlannedGraph {
-            roots: vec![root_id],
-            nodes,
-        };
+        let graph = PlannedGraph { nodes };
 
         let Preview::Composite {
             kind,
@@ -282,10 +279,7 @@ mod tests {
         let (root_id, root_node) = container_node(100, NodeKind::Tuple, &[], false);
         let mut nodes = HashMap::new();
         nodes.insert(root_id, root_node);
-        let graph = PlannedGraph {
-            roots: vec![root_id],
-            nodes,
-        };
+        let graph = PlannedGraph { nodes };
 
         let Preview::Composite { items, omitted, .. } = build(&graph, root_id) else {
             panic!("expected composite");
@@ -303,10 +297,7 @@ mod tests {
         let mut nodes = HashMap::new();
         nodes.insert(root_id, root_node);
         nodes.insert(child_id, child_node);
-        let graph = PlannedGraph {
-            roots: vec![root_id],
-            nodes,
-        };
+        let graph = PlannedGraph { nodes };
 
         let Preview::Composite { omitted, .. } = build(&graph, root_id) else {
             panic!("expected composite");
@@ -322,10 +313,7 @@ mod tests {
         let mut nodes = HashMap::new();
         nodes.insert(root_id, root_node);
         nodes.insert(child_id, child_node);
-        let graph = PlannedGraph {
-            roots: vec![root_id],
-            nodes,
-        };
+        let graph = PlannedGraph { nodes };
 
         let Preview::Composite { omitted, .. } = build(&graph, root_id) else {
             panic!("expected composite");
@@ -339,10 +327,7 @@ mod tests {
         let (root_id, root_node) = container_node(100, NodeKind::Tuple, &[1], false);
         let mut nodes = HashMap::new();
         nodes.insert(root_id, root_node);
-        let graph = PlannedGraph {
-            roots: vec![root_id],
-            nodes,
-        };
+        let graph = PlannedGraph { nodes };
 
         let Preview::Composite { items, .. } = build(&graph, root_id) else {
             panic!("expected composite");

@@ -30,9 +30,6 @@ pub enum Error {
     InvalidThreadId { value: u64 },
     #[error("invalid process ID {value}")]
     InvalidProcessId { value: i64 },
-    /// Invalid UTF-8 in string table.
-    #[error("invalid UTF-8 in string table: {0}")]
-    InvalidUtf8(#[source] std::str::Utf8Error),
     /// Invalid UTF-8 in an owned string-table entry.
     #[error("invalid UTF-8 in string table: {0}")]
     InvalidOwnedUtf8(#[source] std::string::FromUtf8Error),

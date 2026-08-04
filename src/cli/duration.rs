@@ -8,8 +8,8 @@
 
 use std::time::Duration;
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum DurationParseError {
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub(super) enum DurationParseError {
     #[error("invalid duration: '{input}'")]
     Invalid { input: String },
     #[error("duration too large: '{input}'")]
@@ -21,15 +21,14 @@ pub(crate) enum DurationParseError {
 }
 
 /// Unit applied to a bare numeric value with no suffix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DurationUnit {
+enum DurationUnit {
     Millis,
     Seconds,
 }
 
 const NANOS_PER_MICRO: u64 = 1_000;
 const NANOS_PER_MILLI: u64 = 1_000_000;
-pub(crate) const NANOS_PER_SECOND: u64 = 1_000_000_000;
+pub(super) const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const NANOS_PER_MINUTE: u64 = 60 * NANOS_PER_SECOND;
 const NANOS_PER_HOUR: u64 = 60 * NANOS_PER_MINUTE;
 
@@ -40,10 +39,7 @@ const NANOS_PER_HOUR: u64 = 60 * NANOS_PER_MINUTE;
 /// Returns a human-readable message if the input is empty, has an unknown
 /// suffix, isn't a plain decimal, overflows a `Duration`, or is positive but
 /// rounds to less than 1ns.
-pub(crate) fn parse_duration(
-    input: &str,
-    default_unit: DurationUnit,
-) -> Result<Duration, DurationParseError> {
+fn parse_duration(input: &str, default_unit: DurationUnit) -> Result<Duration, DurationParseError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(invalid(input));
@@ -90,7 +86,7 @@ fn invalid(input: &str) -> DurationParseError {
 
 /// Strip a case-insensitive suffix from `input` against a precedence-ordered
 /// table (longest match first). Returns `(prefix, value)` for the first match.
-pub(crate) fn split_suffix<'a, V: Copy>(
+pub(super) fn split_suffix<'a, V: Copy>(
     input: &'a str,
     table: &[(&[u8], V)],
 ) -> Option<(&'a str, V)> {
@@ -102,13 +98,12 @@ pub(crate) fn split_suffix<'a, V: Copy>(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScaledDecimalError {
+pub(super) enum ScaledDecimalError {
     Invalid,
     Overflow,
 }
 
-pub(crate) fn parse_scaled_decimal(num_part: &str, scale: u64) -> Result<u64, ScaledDecimalError> {
+pub(super) fn parse_scaled_decimal(num_part: &str, scale: u64) -> Result<u64, ScaledDecimalError> {
     let mut parts = num_part.split('.');
     let whole = parts.next().ok_or(ScaledDecimalError::Invalid)?;
     let fraction = parts.next();
@@ -153,17 +148,17 @@ pub(crate) fn format_for_round_trip(duration: Duration) -> String {
 }
 
 /// Bare numbers count as seconds.
-pub(crate) fn parse_seconds_default(s: &str) -> Result<Duration, DurationParseError> {
+pub(super) fn parse_seconds_default(s: &str) -> Result<Duration, DurationParseError> {
     parse_duration(s, DurationUnit::Seconds)
 }
 
 /// Bare numbers count as milliseconds.
-pub(crate) fn parse_millis_default(s: &str) -> Result<Duration, DurationParseError> {
+fn parse_millis_default(s: &str) -> Result<Duration, DurationParseError> {
     parse_duration(s, DurationUnit::Millis)
 }
 
 /// Bare numbers count as milliseconds; zero is rejected.
-pub(crate) fn parse_positive_millis_default(s: &str) -> Result<Duration, DurationParseError> {
+pub(super) fn parse_positive_millis_default(s: &str) -> Result<Duration, DurationParseError> {
     let parsed = parse_millis_default(s)?;
     if parsed.is_zero() {
         return Err(DurationParseError::Zero);

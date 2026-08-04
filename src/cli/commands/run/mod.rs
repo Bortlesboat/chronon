@@ -22,8 +22,9 @@ mod session;
 mod spawn;
 mod startup;
 
+pub(crate) use config::RunConfig;
 pub(crate) use config::{parse_rate_arg, SampleRate};
-pub use config::{BundleConfig, RunConfig, RunOptions};
+pub(in crate::cli) use config::{BundleConfig, RunOptions};
 
 const MAX_PYROSCOPE_RATE_HZ: u64 = 1_000_000;
 
@@ -40,7 +41,7 @@ pub(crate) enum RunTarget {
 /// [`attach::run_attach`] or [`spawn::run_spawn`]. Returns the spawned child's exit code when
 /// available; falls back to [`ExitCode::SUCCESS`] for attach mode and for
 /// spawned children that Chronon had to force-kill.
-pub fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
+pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
     init_ui_verbosity(if config.quiet {
         UiVerbosity::Quiet
     } else {
@@ -173,10 +174,10 @@ pub fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
 
     match target {
         RunTarget::Attach(pid) => {
-            attach::run_attach(*pid, config.rate, running, config);
+            attach::run_attach(*pid, running, config);
             ExitCode::SUCCESS
         }
-        RunTarget::Spawn(command) => spawn::run_spawn(command, config.rate, running, config),
+        RunTarget::Spawn(command) => spawn::run_spawn(command, running, config),
         RunTarget::Missing | RunTarget::Conflicting => ExitCode::FAILURE,
     }
 }
@@ -194,11 +195,12 @@ fn output_formats_diagnostic(formats: &[OutputFormat]) -> Option<CliDiagnostic> 
         }
     }
 
-    let local_formats: Vec<_> = formats
+    if formats
         .iter()
         .filter(|format| format.writes_local_file())
-        .collect();
-    if local_formats.len() > 1 {
+        .count()
+        > 1
+    {
         return Some(
             CliDiagnostic::error("A run can write only one local output format at a time.")
                 .detail("Repeated `--format` is supported for one local format plus `pyroscope`.")

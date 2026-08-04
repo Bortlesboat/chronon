@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// detect later exec events reliably on macOS.
 #[must_use]
 pub(super) struct SpawnTraceSessionImpl {
-    pid: Pid,
+    pub(super) pid: Pid,
     events: ProcessEventWaiter,
     detach_stop_timeout: Duration,
     initial_stop_held: bool,
@@ -83,11 +83,6 @@ impl SpawnTraceSessionImpl {
         let exit = detach_tracee(self.pid, self.detach_stop_timeout)?;
         self.initial_stop_held = false;
         Ok(exit)
-    }
-
-    /// Get the raw PID of the traced child.
-    pub(super) fn pid_raw(&self) -> i32 {
-        self.pid.as_raw()
     }
 
     /// Non-blocking poll combining kqueue exec detection with `waitpid`.

@@ -4,8 +4,18 @@
 //! Both Linux (ptrace seize-once) and macOS (Mach APIs) export a `ProcessController`
 //! with a similar core interface and platform-specific diagnostics.
 
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_CONTROLLER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_controller_id() -> u64 {
+    match NEXT_CONTROLLER_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+    {
+        Ok(id) => id,
+        Err(_) => std::process::abort(),
+    }
+}
 
 #[cfg(target_os = "linux")]
 /// Linux suspension uses the kernel's native thread identifier.
@@ -16,41 +26,40 @@ pub type ThreadId = chronon_process::NativeThreadId;
 pub type ThreadId = u32;
 
 #[cfg(target_os = "macos")]
-pub mod macos;
+mod macos;
 
 #[cfg(target_os = "linux")]
-pub mod linux;
+mod linux;
 
-/// Why a thread stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopReason {
+#[cfg(target_os = "linux")]
+pub use linux::{reap_process, ProcessController, ReapProcessOutcome};
+
+#[cfg(target_os = "macos")]
+pub use macos::ProcessController;
+
+/// Why a thread stopped internally.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+enum StopReason {
     /// Thread was interrupted by the profiler (e.g., `PTRACE_INTERRUPT` or `thread_suspend`).
     Interrupted,
     /// Thread received a trap.
     Trap,
     /// Linux: Thread is in a group-stop state (requires `PTRACE_LISTEN` to resume).
-    #[cfg(target_os = "linux")]
     GroupStop,
-    /// macOS: Thread stopped due to a Mach exception.
-    #[cfg(target_os = "macos")]
-    MachException,
-    /// Thread received a signal (Linux: `nix::sys::signal::Signal`, macOS: `i32`).
-    #[cfg(target_os = "linux")]
-    Signal(nix::sys::signal::Signal),
     /// Thread received a signal.
-    #[cfg(target_os = "macos")]
-    Signal(i32),
+    Signal(nix::sys::signal::Signal),
 }
 
 /// Evidence that a specific stop operation completed for a thread.
 ///
-/// The generation changes on each successful stop so callers cannot safely
-/// reuse stale stop tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The controller assigns a fresh generation to every new stop, even if the OS
+/// reuses a thread ID, so callers cannot safely reuse stale stop tokens.
+#[derive(Debug, Clone, Copy)]
 pub struct ThreadStopped {
     tid: ThreadId,
     generation: u64,
-    reason: StopReason,
+    controller_id: u64,
 }
 
 /// A stopped thread that is resumed automatically when the guard is dropped.
@@ -69,7 +78,10 @@ impl crate::ProcessController {
     ///
     /// # Errors
     /// Returns an error if the thread cannot be stopped.
-    pub fn stop_thread_scoped(&mut self, tid: ThreadId) -> crate::Result<StoppedThread<'_>> {
+    pub fn stop_thread_scoped(
+        &mut self,
+        tid: ThreadId,
+    ) -> chronon_process::Result<StoppedThread<'_>> {
         let token = self.stop_thread(tid)?;
         Ok(StoppedThread {
             controller: self,
@@ -80,12 +92,7 @@ impl crate::ProcessController {
 }
 
 impl StoppedThread<'_> {
-    /// Return the stop token needed to capture the thread's state.
-    pub fn token(&self) -> crate::Result<ThreadStopped> {
-        self.token.ok_or(crate::Error::ThreadGuardConsumed)
-    }
-
-    /// Resume the thread, returning evidence that it is running again.
+    /// Resume the thread.
     ///
     /// # Errors
     /// Returns an error if the controller cannot resume the thread. The guard
@@ -93,12 +100,16 @@ impl StoppedThread<'_> {
     pub fn resume(
         mut self,
         signal: Option<nix::sys::signal::Signal>,
-    ) -> crate::Result<ThreadResumed> {
-        let token = self.token.ok_or(crate::Error::ThreadGuardConsumed)?;
+    ) -> chronon_process::Result<()> {
+        let Some(token) = self.token else {
+            return Err(chronon_process::Error::InvalidData(
+                "stopped-thread guard has no stop token".to_string(),
+            ));
+        };
         self.resume_signal = signal;
-        let resumed = self.controller.continue_thread(token, signal)?;
+        self.controller.continue_thread(token, signal)?;
         self.token = None;
-        Ok(resumed)
+        Ok(())
     }
 }
 
@@ -119,11 +130,11 @@ impl Drop for StoppedThread<'_> {
 }
 
 impl ThreadStopped {
-    pub(crate) fn new(tid: ThreadId, generation: u64, reason: StopReason) -> Self {
+    fn new(tid: ThreadId, generation: u64, controller_id: u64) -> Self {
         Self {
             tid,
             generation,
-            reason,
+            controller_id,
         }
     }
 
@@ -138,147 +149,24 @@ impl ThreadStopped {
         self.tid
     }
 
-    #[must_use]
-    pub fn generation(self) -> u64 {
+    fn generation(self) -> u64 {
         self.generation
     }
 
-    #[must_use]
-    pub fn reason(self) -> StopReason {
-        self.reason
-    }
-}
-
-/// Evidence that a specific stopped thread has been resumed.
-///
-/// This token is intentionally unforgeable outside the crate and is used to
-/// gate transitions from "captured while stopped" to "safe to unwind".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThreadResumed {
-    tid: ThreadId,
-    generation: u64,
-}
-
-impl ThreadResumed {
-    pub(crate) fn new(tid: ThreadId, generation: u64) -> Self {
-        Self { tid, generation }
-    }
-
-    #[must_use]
-    pub fn tid(self) -> ThreadId {
-        self.tid
-    }
-
-    #[must_use]
-    pub fn generation(self) -> u64 {
-        self.generation
+    fn belongs_to(self, controller_id: u64) -> bool {
+        self.controller_id == controller_id
     }
 }
 
 /// Non-authoritative liveness information from a process controller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ControllerLivenessHint {
+enum ControllerLivenessHint {
     /// The controller does not currently know that all tracked threads are gone.
-    #[default]
     AliveOrUnknown,
     /// The controller currently tracks no threads.
     ///
     /// This only means all tracked threads are gone. It is not proof that the
     /// OS process itself has exited.
     TrackedThreadsGone,
-}
-
-/// Result of draining events from the process.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct PollResult {
-    /// Number of new threads discovered.
-    pub new_threads: usize,
-}
-
-/// Summary of an explicit controller teardown.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct DetachReport {
-    /// Threads successfully detached via the platform detach API.
-    pub detached_threads: usize,
-    /// Threads that reached a terminal exit state and were reaped/removed.
-    pub reaped_threads: usize,
-}
-
-/// A recorded event from the process controller, timestamped relative to
-/// when event recording was enabled.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ControllerEvent {
-    pub elapsed: std::time::Duration,
-    pub thread_id: Option<ThreadId>,
-    pub kind: EventKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventKind {
-    ThreadSeized,
-    ThreadStopped {
-        reason: StopReason,
-    },
-    ThreadResumed,
-    ThreadCreated,
-    ThreadDetached,
-
-    #[cfg(target_os = "linux")]
-    GroupStopDetected,
-    SignalReceived {
-        signal: i32,
-    },
-
-    #[cfg(target_os = "macos")]
-    ExceptionReceived,
-    #[cfg(target_os = "macos")]
-    ExceptionReplySent {
-        handled: bool,
-    },
-}
-
-/// Thread-safe event queue for recording controller events.
-#[derive(Clone)]
-pub struct EventQueue {
-    events: Arc<Mutex<Vec<ControllerEvent>>>,
-    start_time: Instant,
-}
-
-impl EventQueue {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            events: Arc::new(Mutex::new(Vec::new())),
-            start_time: Instant::now(),
-        }
-    }
-
-    pub fn record(&self, thread_id: Option<ThreadId>, kind: EventKind) {
-        let event = ControllerEvent {
-            elapsed: self.start_time.elapsed(),
-            thread_id,
-            kind,
-        };
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(event);
-    }
-
-    #[must_use]
-    pub fn events(&self) -> Vec<ControllerEvent> {
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    pub fn clear(&self) {
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    }
 }
 
 /// Drain controller events and run two-tier exit confirmation (authoritative
@@ -348,23 +236,7 @@ pub fn drain_and_confirm_exit(
 }
 
 fn needs_exit_confirmation(drain_succeeded: bool, liveness_hint: ControllerLivenessHint) -> bool {
-    !drain_succeeded || liveness_hint == ControllerLivenessHint::TrackedThreadsGone
-}
-
-impl Default for EventQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Debug for EventQueue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let events = self.events();
-        f.debug_struct("EventQueue")
-            .field("event_count", &events.len())
-            .field("events", &events)
-            .finish()
-    }
+    !drain_succeeded || matches!(liveness_hint, ControllerLivenessHint::TrackedThreadsGone)
 }
 
 #[cfg(test)]

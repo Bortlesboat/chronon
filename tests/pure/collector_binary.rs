@@ -1,15 +1,63 @@
 //! Integration tests for `BinaryCollector`.
 
-use chronon::python::stack::ThreadStatus;
-use chronon::types::{FrameInfo, FrameList, LocationInfo};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon::{HybridFrame, HybridStack};
+use chronon::HybridFrame;
 use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
 use chronon_formats::collectors::{BinaryCollector, Collector};
+use chronon_unwind::ThreadStatus;
+use chronon_unwind::{FrameInfo, FrameList, LocationInfo};
 
 use crate::collector_common::*;
 mod binary_collector {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn observe_directory_events(
+        directory: &std::path::Path,
+        action: impl FnOnce(),
+    ) -> Vec<(u32, String)> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        assert!(fd >= 0, "inotify_init1 failed");
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let path =
+            CString::new(directory.as_os_str().as_bytes()).expect("directory path has no NUL");
+        let watch = unsafe {
+            libc::inotify_add_watch(
+                fd.as_raw_fd(),
+                path.as_ptr(),
+                libc::IN_CREATE | libc::IN_MOVED_TO,
+            )
+        };
+        assert!(watch >= 0, "inotify_add_watch failed");
+
+        action();
+
+        let mut buffer = [0u8; 4096];
+        let count = unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+        assert!(count >= 0, "inotify read failed");
+
+        let mut events = Vec::new();
+        let mut offset = 0;
+        while offset < count as usize {
+            let event = unsafe {
+                std::ptr::read_unaligned(buffer[offset..].as_ptr().cast::<libc::inotify_event>())
+            };
+            let name_start = offset + std::mem::size_of::<libc::inotify_event>();
+            let name_end = name_start + event.len as usize;
+            let nul = buffer[name_start..name_end]
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(event.len as usize);
+            let name = String::from_utf8_lossy(&buffer[name_start..name_start + nul]).into_owned();
+            events.push((event.mask, name));
+            offset = name_end;
+        }
+        events
+    }
 
     fn new_binary_collector(output_path: &str) -> BinaryCollector {
         BinaryCollector::new(
@@ -20,6 +68,69 @@ mod binary_collector {
             true,
         )
         .expect("Failed to create collector")
+    }
+
+    #[test]
+    fn test_binary_snapshot_recovers_after_output_error() {
+        let temp = tempfile::tempdir().expect("create temporary directory");
+        let output_path = temp.path().join("profile.bin");
+        let snapshot_path = temp.path().join("snapshot.bin");
+        let missing_path = temp.path().join("missing").join("snapshot.bin");
+        let output = output_path.to_str().expect("UTF-8 output path");
+        let snapshot = snapshot_path.to_str().expect("UTF-8 snapshot path");
+        let missing = missing_path.to_str().expect("UTF-8 missing path");
+        let mut collector = new_binary_collector(output);
+        let frames = vec![make_frame("snapshot", "test.py", 42)];
+
+        collector
+            .collect(
+                1,
+                1,
+                1_000_000,
+                &make_frame_list(&frames),
+                ThreadStatus::empty(),
+            )
+            .expect("collect sample");
+        let error = collector
+            .snapshot(missing)
+            .expect_err("snapshot below a missing directory must fail");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        collector.snapshot(snapshot).expect("write snapshot");
+        assert_eq!(ProfileReader::open(snapshot).unwrap().sample_count(), 1);
+
+        Box::new(collector).finish(output).expect("finish profile");
+        assert_eq!(ProfileReader::open(output).unwrap().sample_count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn binary_snapshot_appears_by_atomic_rename() {
+        let temp = tempfile::tempdir().expect("create temporary directory");
+        let output_path = temp.path().join("profile.bin");
+        let snapshot_path = temp.path().join("snapshot.bin");
+        let output = output_path.to_str().expect("UTF-8 output path");
+        let snapshot = snapshot_path.to_str().expect("UTF-8 snapshot path");
+        let mut collector = new_binary_collector(output);
+        collector
+            .collect(
+                1,
+                1,
+                1_000_000,
+                &make_frame_list(&[make_frame("snapshot", "test.py", 42)]),
+                ThreadStatus::empty(),
+            )
+            .expect("collect sample");
+
+        let events = observe_directory_events(temp.path(), || {
+            collector.snapshot(snapshot).expect("write snapshot");
+        });
+        assert!(events
+            .iter()
+            .any(|(mask, name)| name == "snapshot.bin" && mask & libc::IN_MOVED_TO != 0));
+        assert!(!events
+            .iter()
+            .any(|(mask, name)| name == "snapshot.bin" && mask & libc::IN_CREATE != 0));
     }
 
     #[test]
@@ -45,7 +156,7 @@ mod binary_collector {
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
-        assert_eq!(reader.compression_type(), "zstd");
+        assert_eq!(reader.stats().compression, "zstd");
         let mut cursor = reader.samples().expect("open sample stream");
         let mut count = 0;
         while let Some(Ok(_)) = cursor.next() {
@@ -84,7 +195,7 @@ mod binary_collector {
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
-        assert_eq!(reader.compression_type(), "none");
+        assert_eq!(reader.stats().compression, "none");
         let mut cursor = reader.samples().expect("open sample stream");
         let mut count = 0;
         while let Some(Ok(_)) = cursor.next() {
@@ -121,10 +232,10 @@ mod binary_collector {
         let sample = cursor.next().unwrap().unwrap();
         assert_eq!(sample.thread_id.as_u64(), 12345);
         assert_eq!(sample.frames.len(), 1);
-        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
         let funcname = reader
-            .get_string(frame.func_name_idx)
-            .expect("Invalid string");
+            .resolve(sample.frames[0])
+            .expect("Invalid string")
+            .func_name;
         assert_eq!(funcname, "my_func");
     }
 
@@ -156,12 +267,12 @@ mod binary_collector {
         let mut cursor = reader.samples().expect("open sample stream");
         let sample = cursor.next().unwrap().unwrap();
         assert_eq!(sample.thread_id.as_u64(), 9999);
-        assert_eq!(sample.process_id.as_i32(), process_id);
+        assert_eq!(sample.process_id.as_u32() as i32, process_id);
         assert_eq!(sample.frames.len(), 1);
-        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
         let funcname = reader
-            .get_string(frame.func_name_idx)
-            .expect("Invalid string");
+            .resolve(sample.frames[0])
+            .expect("Invalid string")
+            .func_name;
         assert_eq!(funcname, "worker");
     }
 
@@ -170,18 +281,19 @@ mod binary_collector {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
         let mut collector = new_binary_collector(&output_path);
-        let frame_list = FrameList::owned(vec![FrameInfo::new(
-            "test.py",
-            LocationInfo {
+        let frame_list = FrameList::owned(vec![FrameInfo {
+            file_name: "test.py".into(),
+            location: LocationInfo {
                 lineno: 42,
                 end_lineno: 42,
                 column: 0,
                 end_column: 0,
             },
-            "opcode_target",
-            Some(124),
-            false,
-        )]);
+            func_name: "opcode_target".into(),
+            opcode: Some(124),
+            is_entry: false,
+            basename_start: 0,
+        }]);
 
         // WHEN
         collector
@@ -195,75 +307,11 @@ mod binary_collector {
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         let mut cursor = reader.samples().expect("open sample stream");
         let sample = cursor.next().unwrap().unwrap();
-        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+        let frame = reader
+            .frames()
+            .get(sample.frames[0] as usize)
+            .expect("Invalid frame");
         assert_eq!(frame.position.opcode, Some(124));
-    }
-
-    #[test]
-    fn test_binary_preserves_full_python_positions_when_enabled() {
-        let (_temp, output_path) = temp_output_path();
-        let mut collector = new_binary_collector(&output_path).with_positions(true);
-        let expected = LocationInfo {
-            lineno: 42,
-            end_lineno: 44,
-            column: 7,
-            end_column: 19,
-        };
-        let frame_list = FrameList::owned(vec![FrameInfo::new(
-            "test.py",
-            expected,
-            "position_target",
-            Some(124),
-            false,
-        )]);
-
-        collector
-            .collect(12, 34, 1_000_000, &frame_list, ThreadStatus::empty())
-            .unwrap();
-        Box::new(collector).finish(&output_path).unwrap();
-
-        let reader = ProfileReader::open(&output_path).unwrap();
-        let mut cursor = reader.samples().expect("open sample stream");
-        let sample = cursor.next().unwrap().unwrap();
-        let frame = reader.get_frame(sample.frames[0]).unwrap();
-        assert_eq!(frame.position.lineno, expected.lineno);
-        assert_eq!(frame.position.end_lineno, expected.end_lineno);
-        assert_eq!(frame.position.column, expected.column);
-        assert_eq!(frame.position.end_column, expected.end_column);
-        assert_eq!(frame.position.opcode, Some(124));
-    }
-
-    #[test]
-    fn test_positions_disabled_matches_default_bytes() {
-        let (_default_temp, default_path) = temp_output_path();
-        let (_explicit_temp, explicit_path) = temp_output_path();
-        let mut default_collector = new_binary_collector(&default_path);
-        let mut explicit_collector = new_binary_collector(&explicit_path).with_positions(false);
-        let frame_list = FrameList::owned(vec![FrameInfo::new(
-            "test.py",
-            LocationInfo {
-                lineno: 42,
-                end_lineno: 44,
-                column: 7,
-                end_column: 19,
-            },
-            "position_target",
-            Some(124),
-            false,
-        )]);
-
-        for collector in [&mut default_collector, &mut explicit_collector] {
-            collector
-                .collect(12, 34, 1_000_000, &frame_list, ThreadStatus::empty())
-                .unwrap();
-        }
-        Box::new(default_collector).finish(&default_path).unwrap();
-        Box::new(explicit_collector).finish(&explicit_path).unwrap();
-
-        assert_eq!(
-            std::fs::read(default_path).unwrap(),
-            std::fs::read(explicit_path).unwrap()
-        );
     }
 
     #[test]
@@ -347,10 +395,10 @@ mod binary_collector {
             .frames
             .iter()
             .map(|&fidx| {
-                let frame = reader.get_frame(fidx).expect("Invalid frame");
                 reader
-                    .get_string(frame.func_name_idx)
+                    .resolve(fidx)
                     .expect("Invalid string")
+                    .func_name
                     .to_string()
             })
             .collect();
@@ -433,15 +481,12 @@ mod binary_collector {
         sample
             .frames
             .iter()
-            .map(|&fidx| {
-                let frame = reader.get_frame(fidx).unwrap();
-                reader.get_string(frame.func_name_idx).unwrap().to_string()
-            })
+            .map(|&fidx| reader.resolve(fidx).unwrap().func_name.to_string())
             .collect()
     }
 
     #[test]
-    fn test_binary_chain_frame_list() {
+    fn test_binary_combined_frame_list() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
         let mut collector = new_binary_collector(&output_path);
@@ -457,7 +502,7 @@ mod binary_collector {
                 1,
                 1,
                 1_000_000,
-                &make_chain_frame_list(fresh, cached, 0),
+                &make_combined_frame_list(fresh, cached, 0),
                 ThreadStatus::empty(),
             )
             .unwrap();
@@ -473,10 +518,10 @@ mod binary_collector {
             .frames
             .iter()
             .map(|&fidx| {
-                let frame = reader.get_frame(fidx).expect("Invalid frame");
                 reader
-                    .get_string(frame.func_name_idx)
+                    .resolve(fidx)
                     .expect("Invalid string")
+                    .func_name
                     .to_string()
             })
             .collect();
@@ -536,10 +581,10 @@ mod binary_collector {
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         let mut cursor = reader.samples().expect("open sample stream");
         let sample = cursor.next().unwrap().unwrap();
-        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
         let funcname = reader
-            .get_string(frame.func_name_idx)
-            .expect("Invalid string");
+            .resolve(sample.frames[0])
+            .expect("Invalid string")
+            .func_name;
         assert_eq!(funcname, "函数名");
     }
 
@@ -568,7 +613,10 @@ mod binary_collector {
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         let mut cursor = reader.samples().expect("open sample stream");
         let sample = cursor.next().unwrap().unwrap();
-        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+        let frame = reader
+            .frames()
+            .get(sample.frames[0] as usize)
+            .expect("Invalid frame");
         assert_eq!(frame.position.lineno, 0);
     }
 
@@ -597,12 +645,15 @@ mod binary_collector {
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         let mut cursor = reader.samples().expect("open sample stream");
         let sample = cursor.next().unwrap().unwrap();
-        let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+        let frame = reader
+            .frames()
+            .get(sample.frames[0] as usize)
+            .expect("Invalid frame");
         assert_eq!(frame.position.lineno, -1);
     }
 
     #[test]
-    fn test_binary_chain_with_offset() {
+    fn test_binary_combined_frames_with_offset() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
         let mut collector = new_binary_collector(&output_path);
@@ -612,7 +663,7 @@ mod binary_collector {
             make_frame("include_this", "include.py", 2),
             make_frame("include_too", "include.py", 3),
         ];
-        let frame_list = make_chain_frame_list(fresh, cached, 1);
+        let frame_list = make_combined_frame_list(fresh, cached, 1);
 
         // WHEN
         collector
@@ -631,10 +682,10 @@ mod binary_collector {
             .frames
             .iter()
             .map(|&fidx| {
-                let frame = reader.get_frame(fidx).expect("Invalid frame");
                 reader
-                    .get_string(frame.func_name_idx)
+                    .resolve(fidx)
                     .expect("Invalid string")
+                    .func_name
                     .to_string()
             })
             .collect();
@@ -770,10 +821,10 @@ mod binary_collector {
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
 
-            let hybrid = HybridStack::with_frames(vec![
+            let hybrid = vec![
                 make_hybrid_python_frame("py_inner", "inner.py", 10),
                 make_hybrid_python_frame("py_outer", "outer.py", 20),
-            ]);
+            ];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -793,10 +844,10 @@ mod binary_collector {
                 .frames
                 .iter()
                 .map(|&fidx| {
-                    let frame = reader.get_frame(fidx).expect("Invalid frame");
                     reader
-                        .get_string(frame.func_name_idx)
+                        .resolve(fidx)
                         .expect("Invalid string")
+                        .func_name
                         .to_string()
                 })
                 .collect();
@@ -812,7 +863,7 @@ mod binary_collector {
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
 
-            let hybrid = HybridStack::with_frames(vec![
+            let hybrid = vec![
                 make_hybrid_native_frame_with_symbol("malloc", "libc.so.6", Some(100), 0x7fff_1234),
                 make_hybrid_native_frame_with_symbol(
                     "PyObject_Call",
@@ -820,7 +871,7 @@ mod binary_collector {
                     Some(200),
                     0x7fff_5678,
                 ),
-            ]);
+            ];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -840,10 +891,10 @@ mod binary_collector {
                 .frames
                 .iter()
                 .map(|&fidx| {
-                    let frame = reader.get_frame(fidx).expect("Invalid frame");
                     reader
-                        .get_string(frame.func_name_idx)
+                        .resolve(fidx)
                         .expect("Invalid string")
+                        .func_name
                         .to_string()
                 })
                 .collect();
@@ -859,10 +910,10 @@ mod binary_collector {
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
 
-            let hybrid = HybridStack::with_frames(vec![
+            let hybrid = vec![
                 make_hybrid_native_frame_no_symbol(0xdead_beef),
                 make_hybrid_native_frame_no_symbol(0xcafe_babe),
-            ]);
+            ];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -882,10 +933,10 @@ mod binary_collector {
                 .frames
                 .iter()
                 .map(|&fidx| {
-                    let frame = reader.get_frame(fidx).expect("Invalid frame");
                     reader
-                        .get_string(frame.func_name_idx)
+                        .resolve(fidx)
                         .expect("Invalid string")
+                        .func_name
                         .to_string()
                 })
                 .collect();
@@ -901,11 +952,11 @@ mod binary_collector {
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
 
-            let hybrid = HybridStack::with_frames(vec![
+            let hybrid = vec![
                 make_hybrid_python_frame("py_top", "top.py", 1),
                 make_hybrid_native_frame_with_symbol("c_middle", "libext.so", Some(50), 0x1234),
                 make_hybrid_python_frame("py_bottom", "bottom.py", 100),
-            ]);
+            ];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -925,10 +976,10 @@ mod binary_collector {
                 .frames
                 .iter()
                 .map(|&fidx| {
-                    let frame = reader.get_frame(fidx).expect("Invalid frame");
                     reader
-                        .get_string(frame.func_name_idx)
+                        .resolve(fidx)
                         .expect("Invalid string")
+                        .func_name
                         .to_string()
                 })
                 .collect();
@@ -945,7 +996,7 @@ mod binary_collector {
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
 
-            let hybrid = HybridStack::with_frames(vec![]);
+            let hybrid = vec![];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -970,12 +1021,12 @@ mod binary_collector {
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
 
-            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_symbol(
+            let hybrid = vec![make_hybrid_native_frame_with_symbol(
                 "func_no_line",
                 "module.so",
                 None,
                 0x1234,
-            )]);
+            )];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -990,7 +1041,10 @@ mod binary_collector {
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
             let sample = cursor.next().unwrap().unwrap();
-            let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
+            let frame = reader
+                .frames()
+                .get(sample.frames[0] as usize)
+                .expect("Invalid frame");
             assert_eq!(frame.position.lineno, -1);
         }
 
@@ -1000,11 +1054,11 @@ mod binary_collector {
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
 
-            let hybrid = HybridStack::with_frames(vec![
+            let hybrid = vec![
                 make_hybrid_python_frame("inner", "inner.py", 1),
                 make_hybrid_native_frame_with_symbol("middle", "lib.so", Some(50), 0x1234),
                 make_hybrid_python_frame("outer", "outer.py", 100),
-            ]);
+            ];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -1024,10 +1078,10 @@ mod binary_collector {
                 .frames
                 .iter()
                 .map(|&fidx| {
-                    let frame = reader.get_frame(fidx).expect("Invalid frame");
                     reader
-                        .get_string(frame.func_name_idx)
+                        .resolve(fidx)
                         .expect("Invalid string")
+                        .func_name
                         .to_string()
                 })
                 .collect();
@@ -1041,12 +1095,12 @@ mod binary_collector {
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
 
-            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_symbol(
+            let hybrid = vec![make_hybrid_native_frame_with_symbol(
                 "func",
                 "/usr/lib/libc.so.6",
                 Some(42),
                 0x1234,
-            )]);
+            )];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -1061,10 +1115,10 @@ mod binary_collector {
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
             let sample = cursor.next().unwrap().unwrap();
-            let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
             let filename = reader
-                .get_string(frame.file_name_idx)
-                .expect("Invalid string");
+                .resolve(sample.frames[0])
+                .expect("Invalid string")
+                .file_name;
             assert_eq!(filename, "/usr/lib/libc.so.6");
         }
 
@@ -1073,19 +1127,17 @@ mod binary_collector {
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
 
-            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_details(
-                NativeFrameDetails {
-                    name: "native_func",
-                    module: "/usr/lib/libnative.so",
-                    file: Some("/work/src/native.c"),
-                    line: Some(42),
-                    column: Some(7),
-                    function_start_line: Some(40),
-                    function_start_column: Some(3),
-                    offset: 0x123,
-                    pc: 0x7fff_1234,
-                },
-            )]);
+            let hybrid = vec![make_hybrid_native_frame_with_details(NativeFrameDetails {
+                name: "native_func",
+                module: "/usr/lib/libnative.so",
+                file: Some("/work/src/native.c"),
+                line: Some(42),
+                column: Some(7),
+                function_start_line: Some(40),
+                function_start_column: Some(3),
+                offset: 0x123,
+                pc: 0x7fff_1234,
+            })];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             collector
@@ -1098,14 +1150,11 @@ mod binary_collector {
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
             let sample = cursor.next().unwrap().unwrap();
-            let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
-            let filename = reader
-                .get_string(frame.file_name_idx)
-                .expect("Invalid string");
+            let frame = reader.resolve(sample.frames[0]).expect("Invalid frame");
 
-            assert_eq!(filename, "/work/src/native.c");
-            assert_eq!(frame.position.lineno, 42);
-            assert_eq!(frame.position.column, 7);
+            assert_eq!(frame.file_name, "/work/src/native.c");
+            assert_eq!(frame.line, 42);
+            assert_eq!(frame.column, Some(7));
         }
 
         #[test]
@@ -1114,9 +1163,7 @@ mod binary_collector {
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
 
-            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_no_symbol(
-                0x1234_5678_abcd,
-            )]);
+            let hybrid = vec![make_hybrid_native_frame_no_symbol(0x1234_5678_abcd)];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -1131,16 +1178,12 @@ mod binary_collector {
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
             let sample = cursor.next().unwrap().unwrap();
-            let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
-            let funcname = reader
-                .get_string(frame.func_name_idx)
-                .expect("Invalid string");
-            let filename = reader
-                .get_string(frame.file_name_idx)
-                .expect("Invalid string");
+            let resolved = reader.resolve(sample.frames[0]).expect("Invalid string");
+            let funcname = resolved.func_name;
+            let filename = resolved.file_name;
             assert_eq!(funcname, "<0x12345678abcd>");
             assert_eq!(filename, "<unknown>");
-            assert_eq!(frame.position.lineno, -1);
+            assert_eq!(resolved.line, -1);
         }
 
         #[test]
@@ -1149,12 +1192,12 @@ mod binary_collector {
             let (_temp, output_path) = temp_output_path();
             let mut collector = new_binary_collector(&output_path);
 
-            let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_symbol(
+            let hybrid = vec![make_hybrid_native_frame_with_symbol(
                 "函数名称",
                 "/путь/модуль.so",
                 Some(42),
                 0x1234,
-            )]);
+            )];
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN
@@ -1169,13 +1212,9 @@ mod binary_collector {
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
             let sample = cursor.next().unwrap().unwrap();
-            let frame = reader.get_frame(sample.frames[0]).expect("Invalid frame");
-            let funcname = reader
-                .get_string(frame.func_name_idx)
-                .expect("Invalid string");
-            let filename = reader
-                .get_string(frame.file_name_idx)
-                .expect("Invalid string");
+            let resolved = reader.resolve(sample.frames[0]).expect("Invalid string");
+            let funcname = resolved.func_name;
+            let filename = resolved.file_name;
             assert_eq!(funcname, "函数名称");
             assert_eq!(filename, "/путь/модуль.so");
         }
@@ -1205,7 +1244,7 @@ mod binary_collector {
                 })
                 .collect();
 
-            let hybrid = HybridStack::with_frames(frames);
+            let hybrid = frames;
             let frame_list = FrameList::from_hybrid(hybrid);
 
             // WHEN

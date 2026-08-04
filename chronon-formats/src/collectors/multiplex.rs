@@ -2,8 +2,8 @@
 
 use std::io;
 
-use chronon_unwind::python::stack::ThreadStatus;
-use chronon_unwind::types::FrameList;
+use chronon_unwind::FrameList;
+use chronon_unwind::ThreadStatus;
 
 use super::{Collector, OpcodeLabels};
 

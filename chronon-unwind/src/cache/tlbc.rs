@@ -23,23 +23,22 @@ use chronon_process::RemoteAddress;
 use chronon_python_engine::{CodeObjectAddr, TLBCIndex};
 
 /// Maximum TLBC array size to prevent unbounded memory reads from malformed data.
-pub const MAX_TLBC_SIZE: usize = 2048;
+pub(crate) const MAX_TLBC_SIZE: usize = 2048;
 
 /// Default initial capacity for the TLBC cache.
-pub const DEFAULT_TLBC_CACHE_CAPACITY: usize = 128;
+const DEFAULT_TLBC_CACHE_CAPACITY: usize = 128;
 
 /// Cached TLBC array for a single code object.
-#[derive(Debug, Clone)]
-pub struct TLBCCacheEntry {
+pub(crate) struct TLBCCacheEntry {
     /// Array of bytecode addresses (one per thread index).
-    pub tlbc_array: Vec<RemoteAddress>,
-    pub generation: u32,
+    pub(crate) tlbc_array: Vec<RemoteAddress>,
+    pub(crate) generation: u32,
 }
 
 impl TLBCCacheEntry {
     /// Looks up bytecode address for a thread's TLBC index (NULL entries mean unallocated).
     #[must_use]
-    pub fn get(&self, tlbc_index: TLBCIndex) -> Option<RemoteAddress> {
+    pub(crate) fn get(&self, tlbc_index: TLBCIndex) -> Option<RemoteAddress> {
         let index = tlbc_index.as_usize();
         if index < self.tlbc_array.len() {
             let addr = self.tlbc_array[index];
@@ -51,7 +50,7 @@ impl TLBCCacheEntry {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct TLBCCacheStats {
     pub hits: u64,
     pub misses: u64,
@@ -65,7 +64,7 @@ pub struct TLBCCacheStats {
 /// Only used for free-threaded Python builds (3.13+ with --disable-gil).
 ///
 /// Uses `CodeObjectAddr` keys for type safety to prevent mixing with frame addresses.
-pub struct TLBCCache {
+pub(crate) struct TLBCCache {
     entries: HashMap<CodeObjectAddr, TLBCCacheEntry>,
     generation: u32,
     stats: TLBCCacheStats,
@@ -73,31 +72,17 @@ pub struct TLBCCache {
 
 impl TLBCCache {
     #[must_use]
-    pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_TLBC_CACHE_CAPACITY)
-    }
-
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: HashMap::with_capacity(capacity),
-            generation: 0,
-            stats: TLBCCacheStats::default(),
-        }
-    }
-
-    #[must_use]
-    pub fn stats(&self) -> &TLBCCacheStats {
+    pub(crate) fn stats(&self) -> &TLBCCacheStats {
         &self.stats
     }
 
     #[must_use]
-    pub fn generation(&self) -> u32 {
+    pub(crate) fn generation(&self) -> u32 {
         self.generation
     }
 
     /// Clears cache if generation changed to prevent using stale thread indices.
-    pub fn check_generation(&mut self, new_generation: u32) -> bool {
+    pub(crate) fn check_generation(&mut self, new_generation: u32) -> bool {
         if new_generation == self.generation {
             false
         } else {
@@ -109,7 +94,7 @@ impl TLBCCache {
     }
 
     /// Looks up cached TLBC array, removing stale entries (generation mismatch).
-    pub fn get(
+    pub(crate) fn get(
         &mut self,
         code_addr: CodeObjectAddr,
         current_generation: u32,
@@ -133,14 +118,18 @@ impl TLBCCache {
     }
 
     /// Inserts pre-read TLBC entry (avoids borrow conflicts when reading during lookup).
-    pub fn insert(&mut self, code_addr: CodeObjectAddr, entry: TLBCCacheEntry) {
+    pub(crate) fn insert(&mut self, code_addr: CodeObjectAddr, entry: TLBCCacheEntry) {
         self.entries.insert(code_addr, entry);
     }
 }
 
 impl Default for TLBCCache {
     fn default() -> Self {
-        Self::new()
+        Self {
+            entries: HashMap::with_capacity(DEFAULT_TLBC_CACHE_CAPACITY),
+            generation: 0,
+            stats: TLBCCacheStats::default(),
+        }
     }
 }
 
@@ -160,7 +149,7 @@ mod tests {
 
     #[test]
     fn test_generation_invalidation() {
-        let mut cache = TLBCCache::new();
+        let mut cache = TLBCCache::default();
 
         // Manually insert an entry for testing
         cache.entries.insert(
@@ -186,7 +175,7 @@ mod tests {
 
     #[test]
     fn test_get_stale_entry() {
-        let mut cache = TLBCCache::new();
+        let mut cache = TLBCCache::default();
 
         // Insert entry with generation 0
         cache.entries.insert(
@@ -218,7 +207,7 @@ mod tests {
 
     #[test]
     fn test_insert_and_get() {
-        let mut cache = TLBCCache::new();
+        let mut cache = TLBCCache::default();
 
         let entry = TLBCCacheEntry {
             tlbc_array: vec![bytecode_addr(0x1000), bytecode_addr(0x2000)],
@@ -233,5 +222,16 @@ mod tests {
         assert_eq!(entry.tlbc_array.len(), 2);
         assert_eq!(entry.get(TLBCIndex::main()), Some(bytecode_addr(0x1000)));
         assert_eq!(entry.get(TLBCIndex::new(1)), Some(bytecode_addr(0x2000)));
+        assert_eq!(entry.get(TLBCIndex::new(2)), None);
+    }
+
+    #[test]
+    fn null_thread_local_entry_is_unallocated() {
+        let entry = TLBCCacheEntry {
+            tlbc_array: vec![bytecode_addr(0x1000), RemoteAddress::NULL],
+            generation: 0,
+        };
+
+        assert_eq!(entry.get(TLBCIndex::new(1)), None);
     }
 }

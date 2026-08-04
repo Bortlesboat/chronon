@@ -8,7 +8,7 @@ use colored::Colorize;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use chronon_formats::collectors::binary_format::{Error as BinaryProfileError, ProfileReader};
-use chronon_formats::collectors::Collector;
+use chronon_formats::collectors::{Collector, FrameFilters};
 
 use crate::cli::collector_factory;
 use crate::cli::output::{
@@ -60,7 +60,10 @@ pub(super) fn run_single(
 
     let replay_options = collector_factory::ReplayOptions {
         full_filenames,
-        hide_importlib,
+        filters: FrameFilters {
+            importlib: hide_importlib,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut collector = match collector_factory::build_replay_collector_with_options(
@@ -293,11 +296,11 @@ pub(super) mod tests {
 
     use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader, StatusFlags};
     use chronon_formats::collectors::{BinaryCollector, Collector, GeckoCollector, GeckoOptions};
-    use chronon_unwind::native::{
-        HybridFrame, HybridStack, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation,
+    use chronon_unwind::ThreadStatus;
+    use chronon_unwind::{FrameInfo, FrameList, FrameRef, LocationInfo};
+    use chronon_unwind::{
+        HybridFrame, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation,
     };
-    use chronon_unwind::python::stack::ThreadStatus;
-    use chronon_unwind::types::{FrameInfo, FrameList, FrameRef, LocationInfo};
     use tempfile::{NamedTempFile, TempDir};
 
     use super::super::driver::materialize_frame_list;
@@ -307,18 +310,19 @@ pub(super) mod tests {
     use crate::cli::ReplayOutputFormat;
 
     pub(in super::super) fn simple_frame_list(func: &str) -> FrameList {
-        FrameList::owned(vec![FrameInfo::new(
-            "test.py",
-            LocationInfo {
+        FrameList::owned(vec![FrameInfo {
+            file_name: "test.py".into(),
+            location: LocationInfo {
                 lineno: 1,
                 end_lineno: 1,
                 column: 0,
                 end_column: 0,
             },
-            func,
-            None,
-            false,
-        )])
+            func_name: func.into(),
+            opcode: None,
+            is_entry: false,
+            basename_start: 0,
+        }])
     }
 
     pub(in super::super) fn write_binary_spool(
@@ -443,18 +447,19 @@ pub(super) mod tests {
             false,
         )
         .expect("binary collector");
-        let python = FrameInfo::new(
-            "test.py",
-            LocationInfo {
+        let python = FrameInfo {
+            file_name: "test.py".into(),
+            location: LocationInfo {
                 lineno: 12,
                 end_lineno: 12,
                 column: 0,
                 end_column: 0,
             },
-            "python_func",
-            Some(42),
-            false,
-        );
+            func_name: "python_func".into(),
+            opcode: Some(42),
+            is_entry: false,
+            basename_start: 0,
+        };
         let native = NativeFrame {
             pc: 0x1234,
             sp: 0,
@@ -475,10 +480,10 @@ pub(super) mod tests {
             ),
             is_python_runtime: false,
         };
-        let frame_list = FrameList::from_hybrid(HybridStack::with_frames(vec![
-            HybridFrame::Python(python.clone()),
+        let frame_list = FrameList::from_hybrid(vec![
+            HybridFrame::Python(python),
             HybridFrame::Native(native),
-        ]));
+        ]);
 
         collector
             .collect(4242, 7, 1_001_000, &frame_list, ThreadStatus::HAS_GIL)

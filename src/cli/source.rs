@@ -6,18 +6,18 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 
-pub struct SourceProvider {
+pub(super) struct SourceProvider {
     cache: HashMap<String, Vec<String>>,
 }
 
 impl SourceProvider {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             cache: HashMap::new(),
         }
     }
 
-    pub fn get_lines(&mut self, file_path: &str) -> Option<&[String]> {
+    fn get_lines(&mut self, file_path: &str) -> Option<&[String]> {
         if !self.cache.contains_key(file_path) {
             let lines = Self::read_file(file_path)?;
             self.cache.insert(file_path.to_string(), lines);
@@ -26,7 +26,7 @@ impl SourceProvider {
         self.cache.get(file_path).map(Vec::as_slice)
     }
 
-    pub fn get_highlighted_context(
+    pub(super) fn get_highlighted_context(
         &mut self,
         file_path: &str,
         location: &LocationInfo,
@@ -139,12 +139,6 @@ fn highlight_source_line(line: &str, column: i32, end_column: i32) -> String {
         highlight.white().bold().underline(),
         after.white()
     )
-}
-
-impl Default for SourceProvider {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[cfg(test)]

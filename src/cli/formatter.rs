@@ -9,22 +9,22 @@ use super::source::SourceProvider;
 use super::PythonVersion;
 
 /// Filters applied while rendering frames for the `dump` command.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct DisplayFilters {
-    pub runtime: bool,
-    pub importlib: bool,
+#[derive(Copy, Clone, Default)]
+pub(super) struct DisplayFilters {
+    pub(super) runtime: bool,
+    pub(super) importlib: bool,
 }
 
 impl DisplayFilters {
     #[must_use]
-    pub fn new(runtime: bool, importlib: bool) -> Self {
+    pub(super) fn new(runtime: bool, importlib: bool) -> Self {
         Self { runtime, importlib }
     }
 
     /// Clear filters that only act on Python frames — they're dead weight in
     /// native-only mode and would silently drift if new ones get added.
     #[must_use]
-    pub fn for_native_only(mut self) -> Self {
+    pub(super) fn for_native_only(mut self) -> Self {
         self.importlib = false;
         self
     }
@@ -41,7 +41,7 @@ struct NativeFrameDisplay<'a> {
     offset: Option<u64>,
 }
 
-pub fn format_func_name(name: &str, is_native: bool) -> String {
+fn format_func_name(name: &str, is_native: bool) -> String {
     if name == "<module>" {
         name.bright_black().italic().to_string()
     } else if is_native || name == "<native>" {
@@ -53,7 +53,7 @@ pub fn format_func_name(name: &str, is_native: bool) -> String {
     }
 }
 
-pub fn format_file_path(path: &str, is_synthetic: bool) -> String {
+fn format_file_path(path: &str, is_synthetic: bool) -> String {
     if is_synthetic {
         "~".bright_black().italic().to_string()
     } else if let Some(last_slash) = path.rfind('/') {
@@ -64,7 +64,7 @@ pub fn format_file_path(path: &str, is_synthetic: bool) -> String {
     }
 }
 
-pub fn format_start_location(lineno: i32, column: i32) -> String {
+fn format_start_location(lineno: i32, column: i32) -> String {
     if lineno < 0 {
         return String::new();
     }
@@ -80,7 +80,7 @@ fn frame_label(index: usize) -> String {
     format!("Frame {index}").bright_black().bold().to_string()
 }
 
-pub struct FormattedFrame {
+pub(super) struct FormattedFrame {
     text: String,
     has_source: bool,
 }
@@ -90,11 +90,11 @@ impl FormattedFrame {
         Self { text, has_source }
     }
 
-    pub fn text(&self) -> &str {
+    pub(super) fn text(&self) -> &str {
         &self.text
     }
 
-    pub fn has_source(&self) -> bool {
+    pub(super) fn has_source(&self) -> bool {
         self.has_source
     }
 
@@ -103,7 +103,7 @@ impl FormattedFrame {
     }
 }
 
-pub struct FrameFormatter<'a> {
+pub(super) struct FrameFormatter<'a> {
     source_provider: Option<&'a mut SourceProvider>,
     show_source: bool,
     /// Python (major, minor) version for opcode name resolution.
@@ -113,7 +113,7 @@ pub struct FrameFormatter<'a> {
 }
 
 impl<'a> FrameFormatter<'a> {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             source_provider: None,
             show_source: false,
@@ -123,32 +123,28 @@ impl<'a> FrameFormatter<'a> {
         }
     }
 
-    pub fn with_source(mut self, provider: &'a mut SourceProvider) -> Self {
+    pub(super) fn with_source(mut self, provider: &'a mut SourceProvider) -> Self {
         self.source_provider = Some(provider);
         self.show_source = true;
         self
     }
 
-    pub fn with_python_version(mut self, version: PythonVersion) -> Self {
+    pub(super) fn with_python_version(mut self, version: PythonVersion) -> Self {
         self.python_version = Some(version);
         self
     }
 
-    pub fn with_opcodes(mut self, show: bool) -> Self {
+    pub(super) fn with_opcodes(mut self, show: bool) -> Self {
         self.show_opcodes = show;
         self
     }
 
-    pub fn with_source_context(mut self, lines: usize) -> Self {
+    pub(super) fn with_source_context(mut self, lines: usize) -> Self {
         self.source_context = lines;
         self
     }
 
-    pub fn format_frame_info_detailed(
-        &mut self,
-        index: usize,
-        frame: &FrameInfo,
-    ) -> FormattedFrame {
+    fn format_frame_info_detailed(&mut self, index: usize, frame: &FrameInfo) -> FormattedFrame {
         let base = self.format_frame_info_basic(index, frame);
 
         if self.show_source {
@@ -173,7 +169,7 @@ impl<'a> FrameFormatter<'a> {
         let loc_display = format_start_location(loc.lineno, loc.column);
 
         let opcode_display = match (self.show_opcodes, frame.opcode) {
-            (false, _) => String::new(),
+            (false, _) | (true, None) => String::new(),
             (true, Some(op)) => {
                 let name = self
                     .python_version
@@ -185,7 +181,6 @@ impl<'a> FrameFormatter<'a> {
                     format!(" {}", format!("opcode:{name}").bright_black().italic())
                 }
             }
-            (true, None) => String::new(),
         };
 
         let index_display = frame_label(index);
@@ -204,7 +199,7 @@ impl<'a> FrameFormatter<'a> {
         }
     }
 
-    pub fn should_skip_frame_ref_with_filter(
+    pub(super) fn should_skip_frame_ref_with_filter(
         frame: &FrameRef<'_>,
         filters: DisplayFilters,
     ) -> bool {
@@ -220,7 +215,7 @@ impl<'a> FrameFormatter<'a> {
         }
     }
 
-    pub fn format_frame_ref_detailed(
+    pub(super) fn format_frame_ref_detailed(
         &mut self,
         index: usize,
         frame: &FrameRef<'_>,
@@ -233,7 +228,7 @@ impl<'a> FrameFormatter<'a> {
         }
     }
 
-    pub fn format_frame_ref(&mut self, index: usize, frame: &FrameRef<'_>) -> String {
+    pub(super) fn format_frame_ref(&mut self, index: usize, frame: &FrameRef<'_>) -> String {
         self.format_frame_ref_detailed(index, frame).into_text()
     }
 
@@ -312,16 +307,11 @@ impl<'a> FrameFormatter<'a> {
     }
 }
 
-impl Default for FrameFormatter<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon::{LocationInfo, NativeSymbol, NativeSymbolFlags, SourceLocation};
+    use chronon::LocationInfo;
+    use chronon_unwind::{NativeSymbol, NativeSymbolFlags, SourceLocation};
 
     fn make_native_frame(
         is_python_runtime: bool,
@@ -351,7 +341,14 @@ mod tests {
     }
 
     fn make_python_frame() -> FrameInfo {
-        FrameInfo::new("test.py", LocationInfo::default(), "worker", None, false)
+        FrameInfo {
+            file_name: "test.py".into(),
+            location: LocationInfo::default(),
+            func_name: "worker".into(),
+            opcode: None,
+            is_entry: false,
+            basename_start: 0,
+        }
     }
 
     fn runtime_only() -> DisplayFilters {
@@ -411,13 +408,14 @@ mod tests {
     }
 
     fn make_importlib_frame() -> FrameInfo {
-        FrameInfo::new(
-            "<frozen importlib._bootstrap>",
-            LocationInfo::default(),
-            "_find_and_load_unlocked",
-            None,
-            false,
-        )
+        FrameInfo {
+            file_name: "<frozen importlib._bootstrap>".into(),
+            location: LocationInfo::default(),
+            func_name: "_find_and_load_unlocked".into(),
+            opcode: None,
+            is_entry: false,
+            basename_start: 0,
+        }
     }
 
     #[test]

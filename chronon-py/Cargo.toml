@@ -21,3 +21,4 @@ thiserror.workspace = true
 pyo3 = "0.29"
 chronon = { path = ".." }
 chronon-formats = { path = "../chronon-formats" }
+chronon-process = { path = "../chronon-process" }

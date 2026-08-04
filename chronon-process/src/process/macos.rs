@@ -36,7 +36,7 @@ extern "C" {
     fn proc_pidpath(pid: c_int, buffer: *mut std::ffi::c_void, buffersize: u32) -> c_int;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq)]
 enum PidAccess {
     Exists,
     NotFound,
@@ -250,24 +250,15 @@ fn procargs_bytes(pid: i32) -> Result<Vec<u8>> {
 
 /// Resolve the command line for a process ID via `KERN_PROCARGS2`.
 #[must_use]
-pub fn command_line(pid: i32) -> Option<String> {
+pub(super) fn command_line(pid: i32) -> Option<String> {
     let bytes = procargs_bytes(pid).ok()?;
     format_procargs(&bytes)
 }
 
-/// Read one environment variable from a live target process.
-///
-/// # Errors
-/// Returns an error when `KERN_PROCARGS2` cannot be read or the selected value
-/// is not valid UTF-8.
-pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
-    environment_variables(pid, &[name])?
-        .into_iter()
-        .next()
-        .unwrap_or(Ok(None))
-}
-
-pub fn environment_variables(pid: i32, names: &[&str]) -> Result<Vec<Result<Option<String>>>> {
+pub(super) fn environment_variables(
+    pid: i32,
+    names: &[&str],
+) -> Result<Vec<Result<Option<String>>>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -469,7 +460,7 @@ impl MacOSProcess {
     /// # Errors
     /// Returns `PermissionDenied` if `task_for_pid` fails, or `ProcessNotFound`
     /// if the resulting task port is null.
-    pub fn new(pid: i32) -> Result<Self> {
+    pub(super) fn new(pid: i32) -> Result<Self> {
         let task = get_task_for_pid(pid)?;
         Ok(Self {
             pid,
@@ -477,15 +468,9 @@ impl MacOSProcess {
         })
     }
 
-    /// Get the Mach task port.
-    #[must_use]
-    pub fn task(&self) -> task_t {
-        self.task.raw()
-    }
-
     /// Get a shared reference to the owned Mach task port.
     #[must_use]
-    pub fn task_port(&self) -> &Arc<OwnedMachPort> {
+    pub(super) fn task_port(&self) -> &Arc<OwnedMachPort> {
         &self.task
     }
 

@@ -8,8 +8,8 @@
 
 use std::rc::Rc;
 
-use chronon_unwind::types::frame::{FrameInfo, LocationInfo, SYNTHETIC_FILENAME};
-use chronon_unwind::types::FrameRef;
+use chronon_unwind::FrameRef;
+use chronon_unwind::{FrameInfo, LocationInfo, SYNTHETIC_FILENAME};
 
 /// Opcode-to-name lookup table (256 slots, one per possible bytecode).
 pub type OpcodeNameTable = [Option<&'static str>; 256];
@@ -64,7 +64,7 @@ impl OpcodeLabels {
     /// Wrap a stack-order (top-to-bottom) iterator to insert synthetic opcode
     /// frames.  The synthetic frame appears *before* the frame it annotates.
     #[inline]
-    pub fn expand_stack<'a, I>(&'a self, iter: I) -> OpcodeExpandIter<'a, I>
+    pub(super) fn expand_stack<'a, I>(&'a self, iter: I) -> OpcodeExpandIter<'a, I>
     where
         I: Iterator<Item = FrameRef<'a>>,
     {
@@ -80,7 +80,7 @@ impl OpcodeLabels {
     /// opcode frames.  The synthetic frame appears *after* the frame it
     /// annotates.
     #[inline]
-    pub fn expand_flamegraph<'a, I>(&'a self, iter: I) -> OpcodeExpandIter<'a, I>
+    pub(super) fn expand_flamegraph<'a, I>(&'a self, iter: I) -> OpcodeExpandIter<'a, I>
     where
         I: Iterator<Item = FrameRef<'a>>,
     {
@@ -98,7 +98,7 @@ impl OpcodeLabels {
 /// When `synthetic_first` is true (stack order), the synthetic frame is
 /// yielded before the real frame.  When false (flamegraph order), the
 /// real frame is yielded first.
-pub struct OpcodeExpandIter<'a, I> {
+pub(super) struct OpcodeExpandIter<'a, I> {
     inner: I,
     labels: &'a OpcodeLabels,
     pending: Option<FrameRef<'a>>,
@@ -137,10 +137,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon_unwind::native::{
-        HybridFrame, HybridStack, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation,
+    use chronon_unwind::FrameList;
+    use chronon_unwind::{
+        HybridFrame, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation,
     };
-    use chronon_unwind::types::FrameList;
 
     fn name_table() -> OpcodeNameTable {
         let mut t: OpcodeNameTable = [None; 256];
@@ -151,18 +151,19 @@ mod tests {
     }
 
     fn python_frame(func: &str, opcode: Option<u8>) -> FrameInfo {
-        FrameInfo::new(
-            "test_script.py",
-            LocationInfo {
+        FrameInfo {
+            file_name: "test_script.py".into(),
+            location: LocationInfo {
                 lineno: 10,
                 end_lineno: 10,
                 column: 0,
                 end_column: 0,
             },
-            func,
+            func_name: func.into(),
             opcode,
-            false,
-        )
+            is_entry: false,
+            basename_start: 0,
+        }
     }
 
     fn native_frame(name: &str) -> NativeFrame {
@@ -186,14 +187,14 @@ mod tests {
     fn names_stack(labels: &OpcodeLabels, frame_list: &FrameList) -> Vec<String> {
         labels
             .expand_stack(frame_list.iter_all())
-            .map(|f| f.func_name().to_string())
+            .map(|f| f.display_name().into_owned())
             .collect()
     }
 
     fn names_flamegraph(labels: &OpcodeLabels, frame_list: &FrameList) -> Vec<String> {
         labels
             .expand_flamegraph(frame_list.iter_all_flamegraph_order())
-            .map(|f| f.func_name().to_string())
+            .map(|f| f.display_name().into_owned())
             .collect()
     }
 
@@ -229,11 +230,11 @@ mod tests {
     #[test]
     fn expands_hybrid_stacks_without_reordering_native_frames() {
         let labels = OpcodeLabels::new(&name_table());
-        let frames = FrameList::from_hybrid(HybridStack::with_frames(vec![
+        let frames = FrameList::from_hybrid(vec![
             HybridFrame::Python(python_frame("inner", Some(85))),
             HybridFrame::Native(native_frame("c_extension")),
             HybridFrame::Python(python_frame("outer", Some(128))),
-        ]));
+        ]);
 
         assert_eq!(
             names_stack(&labels, &frames),

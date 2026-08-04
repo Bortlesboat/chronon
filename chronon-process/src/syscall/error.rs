@@ -34,7 +34,7 @@ impl InspectorInitError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum ReadErrorClass {
     Transient,
     PermissionDenied,
@@ -43,7 +43,6 @@ pub enum ReadErrorClass {
     Unexpected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadOperation {
     ConvertThreadId,
     OpenThread,

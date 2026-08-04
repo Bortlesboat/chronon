@@ -12,16 +12,15 @@ use chronon_process::Result;
 /// Exhaustiveness checking ensures all versions are handled when adding new
 /// versions of Python.
 ///
-/// The variant is determined at `RemoteUnwinder::new()` and never changes,
+/// The variant is determined when the remote unwinder is created and never changes,
 /// allowing the branch predictor to optimize all subsequent dispatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy)]
 pub enum PythonRuntime {
     /// Standard GIL-based Python 3.13
     Gil313,
     /// Free-threaded Python 3.13 (experimental nogil)
     FreeThreaded313,
     /// Standard GIL-based Python 3.14+
-    #[default]
     Gil314Plus,
     /// Free-threaded Python 3.14+ (with full TLBC support)
     FreeThreaded314Plus,
@@ -99,48 +98,33 @@ impl PythonRuntime {
         }
     }
 
-    /// Check if a thread is actively executing Python code.
-    #[inline]
-    pub fn is_thread_active(self, thread: &RemoteThreadState) -> Result<Option<bool>> {
-        if self.is_free_threaded() {
-            thread.status_active().map(Some)
-        } else {
-            thread.holds_gil()
-        }
-    }
-
     /// Should we check TLBC generation for cache invalidation?
     ///
     /// Only relevant for free-threaded builds where the TLBC generation
     /// offset is available in the interpreter state.
     #[inline]
     #[must_use]
-    pub fn should_check_tlbc_generation(self, offsets: &PyDebugOffsets) -> bool {
+    pub(crate) fn should_check_tlbc_generation(self, offsets: &PyDebugOffsets) -> bool {
         self.is_free_threaded() && offsets.interpreter_state.tlbc_generation.is_some()
-    }
-
-    /// Get a human-readable description of this runtime variant.
-    #[must_use]
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Gil313 => "Python 3.13 (GIL)",
-            Self::FreeThreaded313 => "Python 3.13t (free-threaded)",
-            Self::Gil314Plus => "Python 3.14+ (GIL)",
-            Self::FreeThreaded314Plus => "Python 3.14t+ (free-threaded)",
-        }
     }
 }
 
 impl std::fmt::Display for PythonRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.description())
+        f.write_str(match self {
+            Self::Gil313 => "Python 3.13 (GIL)",
+            Self::FreeThreaded313 => "Python 3.13t (free-threaded)",
+            Self::Gil314Plus => "Python 3.14+ (GIL)",
+            Self::FreeThreaded314Plus => "Python 3.14t+ (free-threaded)",
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::SIZEOF_THREAD_STATE;
+    use crate::constants::{SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE};
+    use crate::objects::remote::{RemoteInterpreterFrame, RemoteThreadStateReadSpec};
     use chronon_process::StructOffset;
 
     #[test]
@@ -196,6 +180,28 @@ mod tests {
     }
 
     #[test]
+    fn only_free_threaded_314_uses_the_frame_tlbc_index() -> chronon_process::Result<()> {
+        let mut offsets = crate::offsets::test_offsets();
+        offsets.interpreter_frame.tlbc_index = Some(StructOffset::new(24));
+        let mut buffer = [0; SIZEOF_INTERP_FRAME];
+        buffer[24..28].copy_from_slice(&7_i32.to_ne_bytes());
+        let frame = RemoteInterpreterFrame::from_buffer(buffer, &offsets);
+
+        assert_eq!(
+            PythonRuntime::FreeThreaded314Plus.get_tlbc_index(&frame)?,
+            TLBCIndex::new(7)
+        );
+        for runtime in [
+            PythonRuntime::Gil313,
+            PythonRuntime::FreeThreaded313,
+            PythonRuntime::Gil314Plus,
+        ] {
+            assert_eq!(runtime.get_tlbc_index(&frame)?, TLBCIndex::main());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn thread_has_gil_dispatches_by_runtime_layout() -> chronon_process::Result<()> {
         let thread_addr = ThreadStateAddr::new(0x1000);
         let mut offsets = crate::offsets::test_offsets();
@@ -204,9 +210,7 @@ mod tests {
         offsets.thread_state.status = Some(StructOffset::new(4));
         let mut buffer = [0; SIZEOF_THREAD_STATE];
         buffer[4..8].copy_from_slice(&(1_u32 << 4).to_ne_bytes());
-        let thread = RemoteThreadState::read_spec(&offsets)?.parse_array(buffer);
-        assert_eq!(PythonRuntime::Gil314Plus.is_thread_active(&thread)?, None);
-
+        let thread = RemoteThreadStateReadSpec::new(&offsets)?.parse_array(buffer);
         assert!(PythonRuntime::FreeThreaded314Plus.thread_has_gil(
             &thread,
             thread_addr,
@@ -216,7 +220,7 @@ mod tests {
 
         offsets.thread_state.holds_gil = Some(StructOffset::new(8));
         buffer[8..12].copy_from_slice(&1_i32.to_ne_bytes());
-        let thread = RemoteThreadState::read_spec(&offsets)?.parse_array(buffer);
+        let thread = RemoteThreadStateReadSpec::new(&offsets)?.parse_array(buffer);
         assert!(PythonRuntime::Gil314Plus.thread_has_gil(
             &thread,
             thread_addr,

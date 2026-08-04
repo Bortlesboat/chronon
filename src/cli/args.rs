@@ -1,6 +1,7 @@
 //! Clap argument structs for each subcommand and the shared `*Args` flatten
 //! groups they reuse.
 
+use std::fmt;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use clap::{ArgGroup, Args, ValueHint};
 
 use super::commands;
 use super::config::CaptureOptions;
-use super::duration::{parse_positive_millis_default, parse_seconds_default};
+use super::duration::{parse_positive_millis_default, parse_seconds_default, DurationParseError};
 use super::enums::{
     CoreLibMethod, LocalsDisplayMode, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod,
     StatsFormat, ThreadMode,
@@ -19,7 +20,7 @@ use super::output::{
 };
 use super::{
     parse_dump_source_context, parse_nonzero_usize, parse_positive_usize, parse_stack_size,
-    DEFAULT_BINARY_COMPRESSION, DEFAULT_DUMP_SOURCE_CONTEXT,
+    DEFAULT_DUMP_SOURCE_CONTEXT,
 };
 use super::{LabelFromEnv, ProfileLabel};
 use crate::pyroscope::{
@@ -45,18 +46,40 @@ fn parse_bearer_token(value: &str) -> Result<PyroscopeBearerToken, String> {
     PyroscopeBearerToken::new(value).map_err(|err| err.to_string())
 }
 
-#[derive(Args, Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy)]
+struct PyroscopeDuration(Duration);
+
+impl fmt::Display for PyroscopeDuration {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let nanos = self.0.as_nanos();
+        if self.0.subsec_nanos() == 0 {
+            write!(formatter, "{}s", self.0.as_secs())
+        } else if nanos.is_multiple_of(1_000_000) {
+            write!(formatter, "{}ms", nanos / 1_000_000)
+        } else if nanos.is_multiple_of(1_000) {
+            write!(formatter, "{}us", nanos / 1_000)
+        } else {
+            write!(formatter, "{nanos}ns")
+        }
+    }
+}
+
+fn parse_pyroscope_duration(value: &str) -> Result<PyroscopeDuration, DurationParseError> {
+    parse_positive_millis_default(value).map(PyroscopeDuration)
+}
+
+#[derive(Args, Default)]
 pub(crate) struct BaseProfileArgs {
     /// Enable native stack unwinding (hybrid Python + C stacks)
     #[arg(long, group = "native_mode", help_heading = "Stack Unwinding")]
-    pub native: bool,
+    pub(crate) native: bool,
 
     /// Suspend target during sampling (more accurate, higher overhead)
     #[arg(long, help_heading = "Stack Unwinding")]
-    pub blocking: bool,
+    pub(super) blocking: bool,
 }
 
-#[derive(Args, Clone, Copy, Debug, Default)]
+#[derive(Args, Default)]
 pub(crate) struct PythonAwareArgs {
     /// Profile as native-only (skip Python detection entirely)
     #[arg(
@@ -65,19 +88,19 @@ pub(crate) struct PythonAwareArgs {
         group = "native_mode",
         help_heading = "Stack Unwinding"
     )]
-    pub native_only: bool,
+    pub(crate) native_only: bool,
 
     /// Show Python runtime frames (libpython internals) in native mode
     #[arg(long, requires = "native", help_heading = "Stack Unwinding")]
-    pub show_python_runtime: bool,
+    pub(super) show_python_runtime: bool,
 
     /// Exclude GC frames from output
     #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]
-    pub no_gc: bool,
+    pub(super) no_gc: bool,
 
     /// Disable the Python frame cache
     #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]
-    pub no_cache: bool,
+    pub(super) no_cache: bool,
 
     /// Show raw importlib bootstrap frames (off by default).
     ///
@@ -89,11 +112,11 @@ pub(crate) struct PythonAwareArgs {
     /// `_call_with_frames_removed` tower instead — useful for debugging
     /// the import machinery itself.
     #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]
-    pub show_importlib: bool,
+    pub(super) show_importlib: bool,
 }
 
-#[derive(Args, Clone, Copy, Debug, Default)]
-pub(crate) struct NativeTuningArgs {
+#[derive(Args, Default)]
+pub(super) struct NativeTuningArgs {
     /// Maximum native stack capture size in bytes (requires --native or --native-only)
     #[arg(
         long,
@@ -102,7 +125,7 @@ pub(crate) struct NativeTuningArgs {
         value_parser = parse_stack_size,
         help_heading = "Stack Unwinding"
     )]
-    pub native_stack_size: Option<chronon::NativeStackSize>,
+    pub(super) native_stack_size: Option<chronon::NativeStackSize>,
 
     /// Maximum number of native frames to unwind before truncating (requires --native or --native-only)
     #[arg(
@@ -112,23 +135,23 @@ pub(crate) struct NativeTuningArgs {
         value_parser = parse_nonzero_usize,
         help_heading = "Stack Unwinding"
     )]
-    pub native_max_frames: Option<NonZeroUsize>,
+    pub(super) native_max_frames: Option<NonZeroUsize>,
 }
 
-#[derive(Args, Clone, Copy, Debug, Default)]
+#[derive(Args)]
 pub(crate) struct RunCaptureArgs {
     #[command(flatten)]
-    pub base: BaseProfileArgs,
+    pub(crate) base: BaseProfileArgs,
 
     #[command(flatten)]
-    pub python: PythonAwareArgs,
+    pub(crate) python: PythonAwareArgs,
 
     #[command(flatten)]
-    pub tuning: NativeTuningArgs,
+    pub(super) tuning: NativeTuningArgs,
 
     /// Sample all OS threads, not just Python ones (requires --native)
     #[arg(long, requires = "native", help_heading = "Stack Unwinding")]
-    pub native_all_threads: bool,
+    pub(super) native_all_threads: bool,
 
     /// Insert synthetic per-frame opcode frames into the collected stack output
     #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]
@@ -148,7 +171,7 @@ struct PyroscopeArgs {
     /// Pyroscope server base URL; the push path is appended (--format pyroscope)
     #[arg(
         long,
-        default_value = "http://127.0.0.1:4040",
+        default_value_t = PyroscopeOptions::default().url,
         help_heading = "Pyroscope",
         value_name = "URL"
     )]
@@ -199,27 +222,27 @@ struct PyroscopeArgs {
     /// Pyroscope upload window interval
     #[arg(
         long,
-        default_value = "10s",
-        value_parser = parse_positive_millis_default,
+        default_value_t = PyroscopeDuration(PyroscopeOptions::default().upload_interval),
+        value_parser = parse_pyroscope_duration,
         help_heading = "Pyroscope",
         value_name = "DURATION"
     )]
-    pyroscope_upload_interval: Duration,
+    pyroscope_upload_interval: PyroscopeDuration,
 
     /// Pyroscope HTTP upload timeout
     #[arg(
         long,
-        default_value = "10s",
-        value_parser = parse_positive_millis_default,
+        default_value_t = PyroscopeDuration(PyroscopeOptions::default().upload_timeout),
+        value_parser = parse_pyroscope_duration,
         help_heading = "Pyroscope",
         value_name = "DURATION"
     )]
-    pyroscope_upload_timeout: Duration,
+    pyroscope_upload_timeout: PyroscopeDuration,
 
     /// Maximum queued Pyroscope upload windows before dropping oldest
     #[arg(
         long,
-        default_value = "6",
+        default_value_t = PyroscopeOptions::default().queue_size,
         value_parser = parse_positive_usize,
         help_heading = "Pyroscope",
         value_name = "N"
@@ -229,7 +252,7 @@ struct PyroscopeArgs {
     /// Pyroscope upload retries per window
     #[arg(
         long,
-        default_value = "3",
+        default_value_t = PyroscopeOptions::default().max_retries,
         help_heading = "Pyroscope",
         value_name = "N"
     )]
@@ -297,8 +320,8 @@ impl PyroscopeArgs {
             tenant_id: self.pyroscope_tenant_id,
             auth,
             headers: self.pyroscope_headers,
-            upload_interval: self.pyroscope_upload_interval,
-            upload_timeout: self.pyroscope_upload_timeout,
+            upload_interval: self.pyroscope_upload_interval.0,
+            upload_timeout: self.pyroscope_upload_timeout.0,
             queue_size: self.pyroscope_queue_size,
             max_retries: self.pyroscope_max_retries,
         }
@@ -365,7 +388,8 @@ pub(crate) struct RunArgs {
     )]
     pub(crate) command: Vec<String>,
 
-    /// Output file path [default: profile.<ext>]
+    #[allow(rustdoc::invalid_html_tags)]
+    #[doc = "Output file path [default: profile.<ext>]"]
     #[arg(short = 'o', long, help_heading = "Output", value_hint = ValueHint::FilePath)]
     output: Option<String>,
 
@@ -533,7 +557,7 @@ pub(crate) struct DumpArgs {
     /// flag. The `target` group makes it mutually exclusive with `--pid` and
     /// `--core`.
     #[arg(value_name = "PID")]
-    pub(crate) pid_positional: Option<i32>,
+    pid_positional: Option<i32>,
 
     /// Core file to analyze (mutually exclusive with --pid)
     #[arg(short = 'c', long, conflicts_with = "pid", value_hint = ValueHint::FilePath)]
@@ -625,23 +649,23 @@ pub(crate) struct ReplayArgs {
 
     /// Output file path (default depends on format)
     #[arg(short = 'o', long)]
-    pub(crate) output: Option<String>,
+    pub(super) output: Option<String>,
 
     /// Insert synthetic per-frame opcode frames into the replayed output
     #[arg(long)]
-    pub(crate) opcodes: bool,
+    pub(super) opcodes: bool,
 
     /// Merge multiple binary spools into one replayed output.
     #[arg(long, requires = "format")]
-    pub(crate) merge: bool,
+    pub(super) merge: bool,
 
     /// Keep every Nth logical sample per process during merged replay.
     #[arg(long, requires = "merge", value_name = "N", value_parser = parse_nonzero_usize)]
-    pub(crate) merge_downsample: Option<NonZeroUsize>,
+    pub(super) merge_downsample: Option<NonZeroUsize>,
 
     /// Show full file paths instead of basenames in output
     #[arg(long)]
-    pub(crate) full_filenames: bool,
+    pub(super) full_filenames: bool,
 
     /// Drop importlib bootstrap frames from the replayed output.
     ///
@@ -650,7 +674,7 @@ pub(crate) struct ReplayArgs {
     /// default capture, the bootstrap frames are already gone and this
     /// flag is a no-op.
     #[arg(long)]
-    pub(crate) hide_importlib: bool,
+    pub(super) hide_importlib: bool,
 }
 
 #[derive(Args)]
@@ -685,19 +709,18 @@ pub(crate) struct BenchmarkArgs {
 }
 
 pub(crate) struct ResolvedRunArgs {
-    pub target: commands::run::RunTarget,
-    pub config: commands::run::RunConfig,
+    pub(crate) target: commands::run::RunTarget,
+    pub(crate) config: commands::run::RunConfig,
 }
 
 pub(crate) struct ResolvedDumpArgs {
-    pub target: commands::dump::DumpTarget,
-    pub lib_method: CoreLibMethod,
-    pub options: commands::dump::DumpOptions,
+    pub(crate) target: commands::dump::DumpTarget,
+    pub(crate) lib_method: CoreLibMethod,
+    pub(crate) options: commands::dump::DumpOptions,
 }
 
 impl RunArgs {
     pub(crate) fn resolve(self) -> ResolvedRunArgs {
-        let binary_compression_explicit = self.binary_compression.is_some();
         let formats = self.format;
         let primary_format = OutputFormat::primary(&formats);
         let output = self
@@ -718,7 +741,7 @@ impl RunArgs {
         } else {
             None
         };
-        let capture = CaptureOptions::for_run(self.mode, self.capture, stats_format.is_some());
+        let capture = CaptureOptions::for_run(self.mode, self.capture);
         let pyroscope_enabled = formats.contains(&OutputFormat::Pyroscope);
         let pyroscope = (*self.pyroscope).into_options(pyroscope_enabled);
         let config = commands::run::RunConfig {
@@ -733,10 +756,7 @@ impl RunArgs {
             poll_interval: self.poll_interval,
             opts: commands::run::RunOptions {
                 capture,
-                binary_compression: self
-                    .binary_compression
-                    .unwrap_or(DEFAULT_BINARY_COMPRESSION),
-                binary_compression_explicit,
+                binary_compression: self.binary_compression,
                 gecko_skip_idle: self.gecko_skip_idle,
                 full_filenames: self.full_filenames,
                 labels: self.labels,
@@ -763,8 +783,6 @@ impl DumpArgs {
             display: commands::dump::DumpDisplayOptions {
                 no_source: self.no_source,
                 source_context: self.source_context,
-                locals: self.locals.is_some(),
-                opcodes: self.opcodes,
                 syscalls: self.syscalls,
             },
             capture: CaptureOptions::for_dump(
@@ -793,25 +811,43 @@ impl DumpArgs {
 }
 
 impl BenchmarkArgs {
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        i32,
-        Duration,
-        ThreadMode,
-        commands::benchmark::BenchmarkOptions,
-    ) {
-        let opts = commands::benchmark::BenchmarkOptions {
-            capture: CaptureOptions::for_benchmark(self.base, !self.no_cache, self.show_stats),
-            show_stats: self.show_stats,
-        };
-        (self.pid, self.duration, self.threads, opts)
+    pub(crate) fn into_parts(self) -> (i32, Duration, ThreadMode, CaptureOptions) {
+        let capture = CaptureOptions::for_benchmark(self.base, !self.no_cache, self.show_stats);
+        (self.pid, self.duration, self.threads, capture)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::LabelFromEnv;
+    use super::{LabelFromEnv, PyroscopeArgs, PyroscopeOptions};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct PyroscopeDefaultsParser {
+        #[command(flatten)]
+        pyroscope: PyroscopeArgs,
+    }
+
+    #[test]
+    fn pyroscope_cli_defaults_follow_collector_defaults() {
+        let parsed = PyroscopeDefaultsParser::try_parse_from(["test"])
+            .expect("parse default Pyroscope arguments")
+            .pyroscope
+            .into_options(false);
+        let expected = PyroscopeOptions::default();
+
+        assert_eq!(parsed.url, expected.url);
+        assert_eq!(parsed.service_name, expected.service_name);
+        assert_eq!(parsed.labels, expected.labels);
+        assert_eq!(parsed.labels_from_env, expected.labels_from_env);
+        assert_eq!(parsed.tenant_id, expected.tenant_id);
+        assert!(parsed.auth.is_none() && expected.auth.is_none());
+        assert!(parsed.headers.is_empty() && expected.headers.is_empty());
+        assert_eq!(parsed.upload_interval, expected.upload_interval);
+        assert_eq!(parsed.upload_timeout, expected.upload_timeout);
+        assert_eq!(parsed.queue_size, expected.queue_size);
+        assert_eq!(parsed.max_retries, expected.max_retries);
+    }
 
     #[test]
     fn parses_pyroscope_target_environment_label_selectors() {

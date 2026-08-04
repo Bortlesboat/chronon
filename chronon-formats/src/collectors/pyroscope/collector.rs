@@ -1,13 +1,14 @@
 use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
 use std::io;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use rustc_hash::FxHashMap;
 
-use chronon_unwind::python::stack::ThreadStatus;
-use chronon_unwind::types::FrameList;
+use chronon_unwind::FrameList;
+use chronon_unwind::ThreadStatus;
 
 use crate::collectors::utils::ThreadKey;
 use crate::collectors::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo};
@@ -44,7 +45,7 @@ pub struct PyroscopeCollector {
 impl PyroscopeCollector {
     pub fn new(
         config: PyroscopeConfig,
-        sample_interval_us: u64,
+        sample_interval_us: NonZeroU64,
         filters: FrameFilters,
         full_filenames: bool,
         opcode_labels: Option<OpcodeLabels>,
@@ -61,10 +62,6 @@ impl PyroscopeCollector {
             .spawn(move || uploader_loop(uploader_queue, upload_config, client))
             .map_err(PyroscopeError::UploaderThread)?;
 
-        if sample_interval_us == 0 {
-            return Err(PyroscopeConfigError::SampleRateOutOfRange.into());
-        }
-
         Ok(Self {
             queue,
             uploader: Some(uploader),
@@ -75,7 +72,7 @@ impl PyroscopeCollector {
             flushed_through: Micros::ZERO,
             bridge_gaps,
             thread_last_timestamp: FxHashMap::default(),
-            sample_interval: Micros(sample_interval_us),
+            sample_interval: Micros(sample_interval_us.get()),
             upload_interval: Micros(upload_interval),
             sample_count: 0,
             opcode_labels,

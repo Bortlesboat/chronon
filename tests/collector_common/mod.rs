@@ -5,44 +5,34 @@ use std::rc::Rc;
 
 use tempfile::{NamedTempFile, TempDir};
 
-use chronon::python::stack::ThreadStatus;
-use chronon::types::{FrameInfo, FrameList, LocationInfo};
+use chronon::{FrameInfo, FrameList, LocationInfo, ThreadStatus};
 use chronon_formats::collectors::{CaptureMetadata, Collector, ProcessCaptureInfo};
 
-pub fn read_json_file(path: &str) -> serde_json::Value {
-    let content = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("Failed to read file '{path}': {e}"));
-    serde_json::from_str(&content).unwrap_or_else(|e| {
-        panic!(
-            "Failed to parse JSON: {}\nContent preview: {}",
-            e,
-            &content[..content.len().min(500)]
-        )
-    })
-}
+pub(crate) use crate::common::read_json_file;
 
-pub fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
-    FrameInfo::new(
-        file,
-        LocationInfo {
+pub(crate) fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
+    FrameInfo {
+        file_name: file.into(),
+        location: LocationInfo {
             lineno,
             end_lineno: lineno,
             column: 0,
             end_column: 0,
         },
-        func,
-        None,
-        false,
-    )
+        func_name: func.into(),
+        opcode: None,
+        is_entry: false,
+        basename_start: chronon_process::basename_start(file),
+    }
 }
 
-pub fn make_frame_list(frames: &[FrameInfo]) -> FrameList {
+pub(crate) fn make_frame_list(frames: &[FrameInfo]) -> FrameList {
     FrameList::owned(frames.to_vec())
 }
 
 /// User code + frozen importlib + synthetic `<import …>` + importlib/ path frame.
 /// Used by every collector's `hide_importlib` test.
-pub fn importlib_mixed_frames() -> Vec<FrameInfo> {
+pub(crate) fn importlib_mixed_frames() -> Vec<FrameInfo> {
     vec![
         make_frame("user_func", "app.py", 10),
         make_frame(
@@ -62,7 +52,7 @@ pub fn importlib_mixed_frames() -> Vec<FrameInfo> {
 /// Stack made entirely of frames that `hide_importlib` will drop. Used to
 /// verify collectors don't emit phantom empty/state-only samples when every
 /// frame is filtered out.
-pub fn importlib_only_frames() -> Vec<FrameInfo> {
+pub(crate) fn importlib_only_frames() -> Vec<FrameInfo> {
     vec![
         make_frame(
             "_find_and_load_unlocked",
@@ -82,15 +72,16 @@ pub fn importlib_only_frames() -> Vec<FrameInfo> {
     ]
 }
 
-pub fn make_chain_frame_list(
-    fresh: Vec<FrameInfo>,
+pub(crate) fn make_combined_frame_list(
+    mut fresh: Vec<FrameInfo>,
     cached: Vec<FrameInfo>,
     cached_start_idx: usize,
 ) -> FrameList {
-    FrameList::chain(fresh, Rc::new(cached), cached_start_idx)
+    fresh.extend(cached.into_iter().skip(cached_start_idx));
+    FrameList::owned(fresh)
 }
 
-pub fn temp_output_path() -> (NamedTempFile, String) {
+pub(crate) fn temp_output_path() -> (NamedTempFile, String) {
     let temp_file = NamedTempFile::new().expect("Failed to create temp file");
     let path = temp_file.path().to_string_lossy().to_string();
     (temp_file, path)
@@ -100,7 +91,7 @@ pub fn temp_output_path() -> (NamedTempFile, String) {
 ///
 /// Unlike [`temp_output_path`], nothing is created at the returned path, so a
 /// collector that never renames its sidecar leaves the destination absent.
-pub fn absent_output_path() -> (TempDir, String) {
+pub(crate) fn absent_output_path() -> (TempDir, String) {
     let dir = tempfile::tempdir().expect("Failed to create temp dir");
     let path = dir.path().join("profile.out").to_string_lossy().to_string();
     (dir, path)
@@ -111,7 +102,7 @@ pub fn absent_output_path() -> (TempDir, String) {
 /// variants). The reserved name is short and destination-independent, so this
 /// matches any dot-prefixed `.tmp.` file in the directory. Used to assert a
 /// failed or dropped run leaves no orphan.
-pub fn leftover_temp_sidecars(path: &str) -> Vec<String> {
+pub(crate) fn leftover_temp_sidecars(path: &str) -> Vec<String> {
     let dest = Path::new(path);
     let Some(parent) = dest.parent() else {
         return Vec::new();
@@ -131,7 +122,7 @@ pub fn leftover_temp_sidecars(path: &str) -> Vec<String> {
 /// survives, and no temporary sidecar is orphaned. `build` constructs the
 /// collector for the (directory) destination path — collectors bind their
 /// output either at construction or at `finish`, so the path is handed in here.
-pub fn assert_finish_onto_directory_is_clean<F>(build: F)
+pub(crate) fn assert_finish_onto_directory_is_clean<F>(build: F)
 where
     F: FnOnce(&str) -> Box<dyn Collector>,
 {
@@ -163,15 +154,16 @@ where
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon::{HybridFrame, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation};
+use chronon::{HybridFrame, NativeFrame};
+use chronon_unwind::{NativeSymbol, NativeSymbolFlags, SourceLocation};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn make_hybrid_python_frame(func: &str, file: &str, lineno: i32) -> HybridFrame {
+pub(crate) fn make_hybrid_python_frame(func: &str, file: &str, lineno: i32) -> HybridFrame {
     HybridFrame::Python(make_frame(func, file, lineno))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn make_hybrid_native_frame_with_symbol(
+pub(crate) fn make_hybrid_native_frame_with_symbol(
     name: &str,
     module: &str,
     line: Option<u32>,
@@ -181,7 +173,7 @@ pub fn make_hybrid_native_frame_with_symbol(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn make_hybrid_native_frame_with_symbol_flags(
+pub(crate) fn make_hybrid_native_frame_with_symbol_flags(
     name: &str,
     module: &str,
     line: Option<u32>,
@@ -212,20 +204,22 @@ pub fn make_hybrid_native_frame_with_symbol_flags(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub struct NativeFrameDetails<'a> {
-    pub name: &'a str,
-    pub module: &'a str,
-    pub file: Option<&'a str>,
-    pub line: Option<u32>,
-    pub column: Option<u32>,
-    pub function_start_line: Option<u32>,
-    pub function_start_column: Option<u32>,
-    pub offset: u64,
-    pub pc: u64,
+pub(crate) struct NativeFrameDetails<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) module: &'a str,
+    pub(crate) file: Option<&'a str>,
+    pub(crate) line: Option<u32>,
+    pub(crate) column: Option<u32>,
+    pub(crate) function_start_line: Option<u32>,
+    pub(crate) function_start_column: Option<u32>,
+    pub(crate) offset: u64,
+    pub(crate) pc: u64,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn make_hybrid_native_frame_with_details(details: NativeFrameDetails<'_>) -> HybridFrame {
+pub(crate) fn make_hybrid_native_frame_with_details(
+    details: NativeFrameDetails<'_>,
+) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc: details.pc,
         sp: 0,
@@ -250,7 +244,7 @@ pub fn make_hybrid_native_frame_with_details(details: NativeFrameDetails<'_>) ->
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn make_hybrid_native_frame_no_symbol(pc: u64) -> HybridFrame {
+pub(crate) fn make_hybrid_native_frame_no_symbol(pc: u64) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc,
         sp: 0,
@@ -259,7 +253,7 @@ pub fn make_hybrid_native_frame_no_symbol(pc: u64) -> HybridFrame {
     })
 }
 
-pub fn collect_n_samples_with_pid<C: Collector>(
+pub(crate) fn collect_n_samples_with_pid<C: Collector>(
     collector: &mut C,
     n: u64,
     process_id: i32,
@@ -280,7 +274,7 @@ pub fn collect_n_samples_with_pid<C: Collector>(
     }
 }
 
-pub fn collect_n_samples<C: Collector>(
+pub(crate) fn collect_n_samples<C: Collector>(
     collector: &mut C,
     n: u64,
     thread_id: u64,
@@ -290,7 +284,7 @@ pub fn collect_n_samples<C: Collector>(
     collect_n_samples_with_pid(collector, n, 1, thread_id, frame_list, status);
 }
 
-pub fn capture_metadata_with_names(names: &[(i32, &str)]) -> CaptureMetadata {
+pub(crate) fn capture_metadata_with_names(names: &[(i32, &str)]) -> CaptureMetadata {
     CaptureMetadata {
         profiler_version: None,
         processes: names

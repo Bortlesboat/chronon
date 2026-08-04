@@ -93,10 +93,8 @@ mod tests {
     use super::read_error_diagnostic;
     use chronon_process::syscall::{SnapshotError, SyscallReadError};
     use chronon_process::NativeThreadId;
-    use std::num::NonZeroU64;
-
     fn thread_id(id: u64) -> NativeThreadId {
-        NativeThreadId::new(NonZeroU64::new(id).unwrap())
+        NativeThreadId::try_from(id).unwrap()
     }
 
     #[test]

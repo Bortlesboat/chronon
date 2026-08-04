@@ -2,9 +2,10 @@
 
 use crate::FramehopSectionData;
 use crate::{
-    LiveNativeCapture, NativeConfig, NativeFrame, NativeStack, NativeUnwindStopReason,
-    NativeUnwinderStats, SymModule, SymbolizerWrapper, SymbolsRc,
+    NativeConfig, NativeFrame, NativeStack, NativeUnwindStopReason, NativeUnwinderStats, SymModule,
+    SymbolizerWrapper, SymbolsRc,
 };
+use chronon_process::capture::CapturedState;
 use chronon_process::CapturedRegs;
 use framehop::{FrameAddress, Unwinder};
 use rustc_hash::FxHashSet as HashSet;
@@ -15,7 +16,7 @@ const FRAMEHOP_CACHE_SHARDS: usize = 8;
 
 /// Framehop modules attached on-demand for an address, paired with the
 /// owning library path so they can be tracked per-path.
-pub type InjectedModules = (PathBuf, Box<[framehop::Module<FramehopSectionData>]>);
+type InjectedModules = (PathBuf, Box<[framehop::Module<FramehopSectionData>]>);
 
 fn should_hide_symbolized_runtime_frame(hide: bool, symbol: &crate::NativeSymbol) -> bool {
     hide && symbol.should_ignore && !symbol.is_eval_frame
@@ -109,7 +110,6 @@ type FramehopUnwindRegs = <FramehopUnwinder as Unwinder>::UnwindRegs;
 
 /// Core native unwinder that operates on captured state and pluggable module metadata.
 pub struct NativeUnwinderCore {
-    pid: i32,
     symbolizer: Option<SymbolizerWrapper>,
 
     unwinder: FramehopUnwinder,
@@ -140,7 +140,6 @@ impl NativeUnwinderCore {
         };
 
         Ok(Self {
-            pid,
             symbolizer,
             unwinder: FramehopUnwinder::new(),
             caches: make_framehop_caches(),
@@ -165,23 +164,6 @@ impl NativeUnwinderCore {
     /// Record that the native module map was refreshed (mappings changed).
     pub fn record_module_refresh(&mut self) {
         self.stats.record_module_refresh();
-    }
-
-    pub fn set_config(&mut self, config: NativeConfig) -> crate::Result<()> {
-        if config.symbolize {
-            match self.symbolizer.as_mut() {
-                Some(symbolizer) => symbolizer.set_include_inlines(config.inline_frames),
-                None => {
-                    self.symbolizer =
-                        Some(Self::try_make_symbolizer(self.pid, config.inline_frames)?);
-                }
-            }
-        } else {
-            self.symbolizer = None;
-        }
-
-        self.config = config;
-        Ok(())
     }
 
     pub fn set_symbol_modules(&mut self, sym_modules: Vec<SymModule>) {
@@ -255,7 +237,7 @@ impl NativeUnwinderCore {
         }
     }
 
-    pub fn add_framehop_modules_for_path(
+    fn add_framehop_modules_for_path(
         &mut self,
         path: PathBuf,
         modules: Box<[framehop::Module<FramehopSectionData>]>,
@@ -268,59 +250,39 @@ impl NativeUnwinderCore {
         }
     }
 
-    /// Unwind frames from live captured state without symbolization.
-    ///
-    /// This is used by the temporary macOS experiment that walks frames while
-    /// the thread is still suspended, then symbolizes after resume.
+    /// Unwind an existing register and stack capture without symbolization.
     ///
     /// # Errors
     /// Returns an error when register conversion fails for the host architecture.
-    pub fn unwind_live_raw<State, F>(
+    pub fn unwind_captured_raw<F>(
         &mut self,
-        captured: &mut LiveNativeCapture<State>,
+        captured: &mut CapturedState,
         is_python_runtime: F,
     ) -> crate::Result<NativeStack>
     where
         F: FnMut(u64) -> bool,
     {
-        self.unwind_live_raw_lazy(captured, |_| None, is_python_runtime)
+        self.unwind_captured_raw_lazy(captured, |_| None, is_python_runtime)
     }
 
-    pub fn unwind_live_raw_lazy<State, M, F>(
+    pub fn unwind_captured_raw_lazy<M, F>(
         &mut self,
-        captured: &mut LiveNativeCapture<State>,
-        mut inject_modules: M,
-        mut is_python_runtime: F,
+        captured: &mut CapturedState,
+        inject_modules: M,
+        is_python_runtime: F,
     ) -> crate::Result<NativeStack>
     where
         M: FnMut(u64) -> Option<InjectedModules>,
         F: FnMut(u64) -> bool,
     {
-        let captured = captured.captured_mut();
-        let (pc, regs) = Self::convert_regs(&captured.regs)?;
-        let mut read_fn = captured.stack.as_detailed_read_fn();
-        Ok(self.unwind_with_reader_raw_lazy(
-            pc,
-            regs,
+        let regs = captured.regs;
+        let mut read_fn = |address| captured.stack.read_u64(address).ok_or(());
+        self.unwind_with_memory_reader_raw_lazy(
+            &regs,
             &mut read_fn,
-            &mut inject_modules,
-            &mut is_python_runtime,
-        ))
-    }
-
-    pub fn unwind_with_memory_reader<R, E, F>(
-        &mut self,
-        regs: &CapturedRegs,
-        read_fn: &mut R,
-        is_python_runtime: F,
-    ) -> crate::Result<NativeStack>
-    where
-        R: FnMut(u64) -> std::result::Result<u64, E>,
-        F: FnMut(u64) -> bool,
-    {
-        let raw_stack =
-            self.unwind_with_memory_reader_raw_lazy(regs, read_fn, |_| None, is_python_runtime)?;
-        Ok(self.symbolize_stack(raw_stack))
+            inject_modules,
+            is_python_runtime,
+        )
     }
 
     pub fn unwind_with_memory_reader_raw_lazy<R, E, M, F>(
@@ -364,7 +326,6 @@ impl NativeUnwinderCore {
         let mut frames = Vec::with_capacity(max_frames.min(128));
         let mut frame_addr = FrameAddress::InstructionPointer(pc);
         let mut stop_reason = NativeUnwindStopReason::Complete;
-        let mut frame_count = 0u64;
 
         loop {
             if frames.len() >= max_frames {
@@ -382,7 +343,6 @@ impl NativeUnwinderCore {
                 symbol: None,
                 is_python_runtime: is_python_runtime(addr),
             });
-            frame_count += 1;
 
             let shard = framehop_cache_shard(addr);
             let mut read_stack = |address| read_fn(address).map_err(|_| ());
@@ -397,7 +357,7 @@ impl NativeUnwinderCore {
                     Some(next) => frame_addr = next,
                     None => {
                         stop_reason = NativeUnwindStopReason::FramehopError(
-                            framehop::Error::ReturnAddressIsNull,
+                            crate::NativeFramehopErrorKind::ReturnAddressIsNull,
                         );
                         break;
                     }
@@ -405,13 +365,15 @@ impl NativeUnwinderCore {
                 Ok(None) => break,
                 Err(error) => {
                     tracing::debug!(name: "Framehop unwind error", "framehop error after {} frames: {:?}", frames.len(), error);
-                    stop_reason = NativeUnwindStopReason::FramehopError(error);
+                    stop_reason = NativeUnwindStopReason::FramehopError(
+                        crate::types::classify_framehop_error(error),
+                    );
                     break;
                 }
             }
         }
 
-        self.stats.record_frames(frame_count);
+        self.stats.record_frames(frames.len() as u64);
         NativeStack::with_stop_reason(frames, stop_reason)
     }
 

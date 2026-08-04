@@ -9,7 +9,7 @@ use std::fmt::Write;
 /// Escape one byte: named escapes for `\n\r\t\\\"`, `\xNN` for anything outside
 /// printable ASCII. Shared by the `bytes` path and the `str` ASCII path so they
 /// can't drift apart.
-pub(super) fn push_escaped_byte_with_quote(out: &mut String, b: u8, quote: char) {
+fn push_escaped_byte_with_quote(out: &mut String, b: u8, quote: char) {
     match b {
         b'\\' => out.push_str("\\\\"),
         b'"' if quote == '"' => out.push_str("\\\""),
@@ -47,7 +47,7 @@ fn write_unicode_escape(out: &mut String, ch: char) {
     }
 }
 
-pub(super) fn push_escaped_char(out: &mut String, ch: char, quote: char) {
+fn push_escaped_char(out: &mut String, ch: char, quote: char) {
     if ch.is_ascii() {
         push_escaped_byte_with_quote(out, ch as u8, quote);
     } else if is_evil_codepoint(ch) {
@@ -82,10 +82,9 @@ pub(super) fn escaped_char_width(ch: char, quote: char) -> usize {
 /// [`escaped_char_width`] for the anti-drift cross-check.
 pub(super) fn escaped_byte_width(b: u8, quote: char) -> usize {
     match b {
-        b'\\' => 2,
+        b'\\' | b'\n' | b'\r' | b'\t' => 2,
         b'"' if quote == '"' => 2,
         b'\'' if quote == '\'' => 2,
-        b'\n' | b'\r' | b'\t' => 2,
         b' '..=b'~' => 1,
         // `\xNN`
         _ => 4,

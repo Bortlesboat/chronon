@@ -21,10 +21,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tracing::{debug, trace};
 
-use super::{
-    ControllerLivenessHint, DetachReport, EventKind, EventQueue, PollResult, StopReason,
-    ThreadResumed, ThreadStopped,
-};
+use super::{next_controller_id, ControllerLivenessHint, StopReason, ThreadStopped};
 
 /// `PTRACE_EVENT_STOP` (value 128) - not exposed in libc.
 const PTRACE_EVENT_STOP: i32 = 128;
@@ -145,7 +142,7 @@ fn is_group_stop(tid: i32, sig: Signal) -> bool {
 /// Stopped --(continue_thread)--> Running
 /// Running/PendingStop/Stopped --(terminal wait)--> [removed from map]
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum ThreadState {
     Running { generation: u64 },
     PendingStop { generation: u64 },
@@ -159,20 +156,11 @@ enum WaitStatusOutcome {
     InvalidThreadId(Error),
 }
 
-enum DetachOutcome {
-    Detached,
-    Reaped,
-    Failed,
-    InvalidThreadId(Error),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeizeOutcome {
     Seized,
     Gone,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThreadScan {
     Initial,
     Refresh,
@@ -181,14 +169,6 @@ enum ThreadScan {
 enum ResumeAfterEsrch {
     Resumed,
     Gone,
-}
-
-/// Result of one iteration of the detach convergence loop.
-#[derive(Default)]
-struct DetachIterationResult {
-    made_progress: bool,
-    detached_count: usize,
-    reaped_count: usize,
 }
 
 /// Backoff strategy for idle iterations in detach convergence loops.
@@ -207,10 +187,11 @@ fn detach_idle_backoff(idle_iterations: &mut u32, made_progress: bool) {
 
 #[must_use]
 pub struct ProcessController {
+    controller_id: u64,
+    next_stop_generation: u64,
     pid: i32,
     threads: BTreeMap<i32, ThreadState>,
     next_thread_discovery: Option<Instant>,
-    event_queue: Option<EventQueue>,
     detach_timed_out: bool,
     root_process_exit: Option<ProcessExit>,
     #[cfg(test)]
@@ -226,10 +207,11 @@ pub struct ProcessController {
 impl ProcessController {
     pub fn new(pid: i32) -> Self {
         Self {
+            controller_id: next_controller_id(),
+            next_stop_generation: 1,
             pid,
             threads: BTreeMap::new(),
             next_thread_discovery: None,
-            event_queue: None,
             detach_timed_out: false,
             root_process_exit: None,
             #[cfg(test)]
@@ -241,19 +223,6 @@ impl ProcessController {
             #[cfg(test)]
             test_stop_delay: BTreeMap::new(),
         }
-    }
-
-    pub fn enable_event_recording(&mut self) -> EventQueue {
-        let queue = EventQueue::new();
-        self.event_queue = Some(queue.clone());
-        queue
-    }
-
-    fn record_event(&self, thread_id: Option<i32>, kind: EventKind) -> Result<()> {
-        if let Some(ref queue) = self.event_queue {
-            queue.record(thread_id.map(NativeThreadId::try_from).transpose()?, kind);
-        }
-        Ok(())
     }
 
     fn record_root_process_exit(&mut self, tid: i32, exit: ProcessExit) {
@@ -314,7 +283,7 @@ impl ProcessController {
         Ok(ThreadStopped::new(
             NativeThreadId::try_from(tid)?,
             generation,
-            reason,
+            self.controller_id,
         ))
     }
 
@@ -327,8 +296,12 @@ impl ProcessController {
 
     fn request_stop_if_running(&mut self, tid: i32) -> Result<u64> {
         match self.threads.get(&tid).copied() {
-            Some(ThreadState::Running { generation }) => {
-                let next_generation = generation.saturating_add(1);
+            Some(ThreadState::Running { .. }) => {
+                let next_generation = self.next_stop_generation;
+                self.next_stop_generation = self
+                    .next_stop_generation
+                    .checked_add(1)
+                    .ok_or(Error::IntegerOverflow("thread stop generation"))?;
                 let nix_tid = Pid::from_raw(tid);
                 trace!(target: "chronon::ptrace::thread", tid, "sending PTRACE_INTERRUPT");
                 match ptrace::interrupt(nix_tid) {
@@ -374,18 +347,8 @@ impl ProcessController {
     }
 
     #[must_use]
-    pub fn thread_count(&self) -> usize {
-        self.threads.len()
-    }
-
-    #[must_use]
-    pub fn is_process_dead(&self) -> bool {
-        self.threads.is_empty()
-    }
-
-    #[must_use]
-    pub fn liveness_hint(&self) -> ControllerLivenessHint {
-        if self.is_process_dead() {
+    pub(super) fn liveness_hint(&self) -> ControllerLivenessHint {
+        if self.threads.is_empty() {
             ControllerLivenessHint::TrackedThreadsGone
         } else {
             ControllerLivenessHint::AliveOrUnknown
@@ -405,8 +368,7 @@ impl ProcessController {
     }
 
     pub fn seize_all_threads(&mut self) -> Result<()> {
-        if self.threads.is_empty()
-            && self.seize_one_thread(self.pid, EventKind::ThreadSeized)? == SeizeOutcome::Gone
+        if self.threads.is_empty() && matches!(self.seize_one_thread(self.pid)?, SeizeOutcome::Gone)
         {
             return Err(Error::ProcessNotFound { pid: self.pid });
         }
@@ -420,12 +382,7 @@ impl ProcessController {
         );
         Ok(())
     }
-    pub fn refresh_threads(&mut self) -> Result<PollResult> {
-        self.drain_events_internal()?;
-        self.discover_new_threads()
-    }
-
-    fn seize_one_thread(&mut self, tid: i32, event: EventKind) -> Result<SeizeOutcome> {
+    fn seize_one_thread(&mut self, tid: i32) -> Result<SeizeOutcome> {
         let task_path = format!("/proc/{}/task/{tid}", self.pid);
         match std::fs::metadata(&task_path) {
             Ok(_) => {}
@@ -477,18 +434,14 @@ impl ProcessController {
         }
         self.threads
             .insert(tid, ThreadState::Running { generation: 0 });
-        self.record_event(Some(tid), event)?;
         Ok(SeizeOutcome::Seized)
     }
 
     fn seize_untracked_threads(&mut self, scan: ThreadScan) -> Result<()> {
+        let fail_on_error = matches!(scan, ThreadScan::Initial);
         let path = format!("/proc/{}/task", self.pid);
         let entries =
             std::fs::read_dir(&path).map_err(|e| map_proc_task_read_error(self.pid, &path, e))?;
-        let event = match scan {
-            ThreadScan::Initial => EventKind::ThreadSeized,
-            ThreadScan::Refresh => EventKind::ThreadCreated,
-        };
         for tid in entries.filter_map(|entry| {
             entry
                 .ok()?
@@ -499,8 +452,8 @@ impl ProcessController {
             if self.threads.contains_key(&tid) {
                 continue;
             }
-            if let Err(error) = self.seize_one_thread(tid, event) {
-                if scan == ThreadScan::Initial {
+            if let Err(error) = self.seize_one_thread(tid) {
+                if fail_on_error {
                     return Err(error);
                 }
                 debug!(target: "chronon::ptrace::attach", tid, %error, "failed to seize thread from task scan");
@@ -509,22 +462,18 @@ impl ProcessController {
         Ok(())
     }
 
-    fn discover_new_threads(&mut self) -> Result<PollResult> {
+    fn discover_new_threads(&mut self) -> Result<()> {
         if self.next_thread_discovery.is_none() {
-            return Ok(PollResult::default());
+            return Ok(());
         }
 
         if self.root_process_exit.is_some() || self.threads.is_empty() {
             self.next_thread_discovery = None;
-            return Ok(PollResult::default());
+            return Ok(());
         }
         self.next_thread_discovery = Some(Instant::now() + THREAD_DISCOVERY_INTERVAL);
 
-        let previous_thread_count = self.threads.len();
-        self.seize_untracked_threads(ThreadScan::Refresh)?;
-        Ok(PollResult {
-            new_threads: self.threads.len() - previous_thread_count,
-        })
+        self.seize_untracked_threads(ThreadScan::Refresh)
     }
 
     pub fn stop_thread(&mut self, native_tid: NativeThreadId) -> Result<ThreadStopped> {
@@ -534,7 +483,11 @@ impl ProcessController {
         let generation = match self.threads.get(&tid).copied() {
             Some(ThreadState::Stopped { reason, generation }) => {
                 trace!(target: "chronon::ptrace::thread", tid, ?reason, "thread already stopped");
-                return Ok(ThreadStopped::new(native_tid, generation, reason));
+                return Ok(ThreadStopped::new(
+                    native_tid,
+                    generation,
+                    self.controller_id,
+                ));
             }
             Some(ThreadState::PendingStop { generation }) => generation,
             Some(ThreadState::Running { .. }) => self.request_stop_if_running(tid)?,
@@ -554,7 +507,12 @@ impl ProcessController {
         &mut self,
         stopped: ThreadStopped,
         signal: Option<Signal>,
-    ) -> Result<ThreadResumed> {
+    ) -> Result<()> {
+        if !stopped.belongs_to(self.controller_id) {
+            return Err(Error::StaleThreadStopToken {
+                tid: stopped.tid().as_u64(),
+            });
+        }
         let native_tid = stopped.tid();
         let tid = i32::try_from(native_tid.as_u64()).map_err(|_| Error::InvalidNativeThreadId {
             tid: i128::from(native_tid.as_u64()),
@@ -570,8 +528,17 @@ impl ProcessController {
             }) if *current_generation == generation
         ) {
             trace!(target: "chronon::ptrace::thread", tid, "resuming group-stopped thread with PTRACE_LISTEN");
-            let result = ptrace_listen(nix_tid);
-            return self.finish_resume(result, tid, native_tid, generation, "listen on");
+            return match ptrace_listen(nix_tid) {
+                Ok(()) => {
+                    self.threads
+                        .insert(tid, ThreadState::Running { generation });
+                    Ok(())
+                }
+                Err(nix::errno::Errno::ESRCH) => {
+                    self.finish_resume_after_esrch(tid, native_tid, generation)
+                }
+                Err(error) => Err(ptrace_error(format!("listen on thread {tid}"), error)),
+            };
         }
 
         let resume_signal = match self.threads.get(&tid) {
@@ -598,7 +565,17 @@ impl ProcessController {
         #[cfg(not(test))]
         let continue_result = ptrace::cont(nix_tid, resume_signal);
 
-        self.finish_resume(continue_result, tid, native_tid, generation, "continue")
+        match continue_result {
+            Ok(()) => {
+                self.threads
+                    .insert(tid, ThreadState::Running { generation });
+                Ok(())
+            }
+            Err(nix::errno::Errno::ESRCH) => {
+                self.finish_resume_after_esrch(tid, native_tid, generation)
+            }
+            Err(error) => Err(ptrace_error(format!("continue thread {tid}"), error)),
+        }
     }
 
     /// Drain pending ptrace events and terminal wait statuses.
@@ -642,14 +619,14 @@ impl ProcessController {
         }
     }
 
-    pub fn drain_events(&mut self) -> Result<PollResult> {
+    pub fn drain_events(&mut self) -> Result<()> {
         self.drain_events_internal()?;
         if self
             .next_thread_discovery
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
             return match self.discover_new_threads() {
-                Ok(discovery) => Ok(discovery),
+                Ok(()) => Ok(()),
                 Err(error) => {
                     debug!(
                         target: "chronon::ptrace::discover",
@@ -657,11 +634,11 @@ impl ProcessController {
                         %error,
                         "periodic thread discovery failed"
                     );
-                    Ok(PollResult::default())
+                    Ok(())
                 }
             };
         }
-        Ok(PollResult::default())
+        Ok(())
     }
 
     fn dispatch_drain_status(&mut self, tid: i32, status: WaitStatus) -> Result<()> {
@@ -710,38 +687,14 @@ impl ProcessController {
         }
     }
 
-    /// Record a resume attempt, whichever ptrace request performed it.
-    /// `operation` names the request for the error message.
-    fn finish_resume(
-        &mut self,
-        result: nix::Result<()>,
-        tid: i32,
-        native_tid: NativeThreadId,
-        generation: u64,
-        operation: &str,
-    ) -> Result<ThreadResumed> {
-        match result {
-            Ok(()) => {
-                self.threads
-                    .insert(tid, ThreadState::Running { generation });
-                self.record_event(Some(tid), EventKind::ThreadResumed)?;
-                Ok(ThreadResumed::new(native_tid, generation))
-            }
-            Err(nix::errno::Errno::ESRCH) => {
-                self.finish_resume_after_esrch(tid, native_tid, generation)
-            }
-            Err(error) => Err(ptrace_error(format!("{operation} thread {tid}"), error)),
-        }
-    }
-
     fn finish_resume_after_esrch(
         &mut self,
         tid: i32,
         native_tid: NativeThreadId,
         generation: u64,
-    ) -> Result<ThreadResumed> {
+    ) -> Result<()> {
         match self.reconcile_resume_esrch(tid, generation)? {
-            ResumeAfterEsrch::Resumed => Ok(ThreadResumed::new(native_tid, generation)),
+            ResumeAfterEsrch::Resumed => Ok(()),
             ResumeAfterEsrch::Gone => Err(Error::ThreadNotFound { tid: native_tid }),
         }
     }
@@ -831,61 +784,49 @@ impl ProcessController {
         }
     }
 
-    fn detach_outcome_from_result(&mut self, tid: i32, result: nix::Result<()>) -> DetachOutcome {
+    fn handle_detach_result(&mut self, tid: i32, result: nix::Result<()>) -> bool {
         match result {
-            Ok(()) => {
+            Ok(()) | Err(nix::errno::Errno::ECHILD) => {
                 self.threads.remove(&tid);
-                if let Err(error) = self.record_event(Some(tid), EventKind::ThreadDetached) {
-                    return DetachOutcome::InvalidThreadId(error);
-                }
-                DetachOutcome::Detached
-            }
-            Err(nix::errno::Errno::ECHILD) => {
-                self.threads.remove(&tid);
-                DetachOutcome::Reaped
+                true
             }
             Err(nix::errno::Errno::ESRCH) => {
                 if self.reap_detach_race(tid) {
                     self.threads.remove(&tid);
-                    DetachOutcome::Reaped
+                    true
                 } else {
                     debug!(
                         target: "chronon::ptrace::detach",
                         tid,
                         "detach reported ESRCH without a terminal wait status; keeping it tracked"
                     );
-                    DetachOutcome::Failed
+                    false
                 }
             }
             Err(e) => {
                 debug!(target: "chronon::ptrace::detach", tid, "failed to detach thread: {}", e);
-                DetachOutcome::Failed
+                false
             }
         }
     }
 
-    fn detach_single_thread(&mut self, tid: i32) -> DetachOutcome {
+    fn detach_single_thread(&mut self, tid: i32) -> bool {
         #[cfg(test)]
         if let Some(errno) = self.test_detach_errno.remove(&tid) {
-            return self.detach_outcome_from_result(tid, Err(errno));
+            return self.handle_detach_result(tid, Err(errno));
         }
 
         let nix_tid = Pid::from_raw(tid);
-        self.detach_outcome_from_result(tid, ptrace::detach(nix_tid, None))
+        self.handle_detach_result(tid, ptrace::detach(nix_tid, None))
     }
 
     fn detach_convergence_iteration(
         &mut self,
         pending_stop_deadline: Option<Instant>,
-    ) -> Result<DetachIterationResult> {
+    ) -> Result<bool> {
         let before_drain = self.threads.len();
         self.drain_events_internal()?;
-        let reaped_count = before_drain - self.threads.len();
-        let mut result = DetachIterationResult {
-            made_progress: self.threads.len() != before_drain,
-            reaped_count,
-            ..Default::default()
-        };
+        let mut made_progress = self.threads.len() != before_drain;
 
         let tids: Vec<i32> = self.threads.keys().copied().collect();
         for tid in tids {
@@ -895,12 +836,8 @@ impl ProcessController {
 
             match state {
                 ThreadState::Running { .. } => match self.request_stop_if_running(tid) {
-                    Ok(_) => {
-                        result.made_progress = true;
-                    }
-                    Err(Error::ThreadNotFound { .. }) => {
-                        result.reaped_count += 1;
-                        result.made_progress = true;
+                    Ok(_) | Err(Error::ThreadNotFound { .. }) => {
+                        made_progress = true;
                     }
                     Err(e) => {
                         debug!(
@@ -919,12 +856,8 @@ impl ProcessController {
                             continue;
                         }
                         match self.wait_for_owned_stop(tid, generation, per_thread_timeout) {
-                            Ok(_) => {
-                                result.made_progress = true;
-                            }
-                            Err(Error::ThreadNotFound { .. }) => {
-                                result.reaped_count += 1;
-                                result.made_progress = true;
+                            Ok(_) | Err(Error::ThreadNotFound { .. }) => {
+                                made_progress = true;
                             }
                             Err(Error::OperationTimedOut { .. }) => {
                                 // Timeout: thread stays PendingStop, will retry next iteration.
@@ -941,43 +874,28 @@ impl ProcessController {
                     }
                     // else: skip PendingStop in best-effort mode
                 }
-                ThreadState::Stopped { .. } => match self.detach_single_thread(tid) {
-                    DetachOutcome::Detached => {
-                        result.detached_count += 1;
-                        result.made_progress = true;
-                    }
-                    DetachOutcome::Reaped => {
-                        result.reaped_count += 1;
-                        result.made_progress = true;
-                    }
-                    DetachOutcome::Failed => {}
-                    DetachOutcome::InvalidThreadId(error) => return Err(error),
-                },
+                ThreadState::Stopped { .. } => made_progress |= self.detach_single_thread(tid),
             }
         }
 
-        Ok(result)
+        Ok(made_progress)
     }
 
-    pub fn detach_all(&mut self) -> Result<DetachReport> {
+    fn detach_all(&mut self) -> Result<()> {
         self.next_thread_discovery = None;
         self.detach_timed_out = false;
-        let mut report = DetachReport::default();
         if self.threads.is_empty() {
-            return Ok(report);
+            return Ok(());
         }
 
         let deadline = Instant::now() + detach_timeout_for_thread_count(self.threads.len());
         let mut idle_iterations: u32 = 0;
 
         loop {
-            let step = self.detach_convergence_iteration(Some(deadline))?;
-
-            report.detached_threads += step.detached_count;
-            report.reaped_threads += step.reaped_count;
+            let made_progress = self.detach_convergence_iteration(Some(deadline))?;
 
             if self.threads.is_empty() {
-                return Ok(report);
+                return Ok(());
             }
 
             if Instant::now() >= deadline {
@@ -992,7 +910,7 @@ impl ProcessController {
                 });
             }
 
-            detach_idle_backoff(&mut idle_iterations, step.made_progress);
+            detach_idle_backoff(&mut idle_iterations, made_progress);
         }
     }
 
@@ -1023,8 +941,8 @@ impl ProcessController {
         let mut idle_iterations: u32 = 0;
 
         while !self.threads.is_empty() {
-            let step = match self.detach_convergence_iteration(None) {
-                Ok(step) => step,
+            let made_progress = match self.detach_convergence_iteration(None) {
+                Ok(made_progress) => made_progress,
                 Err(error) => {
                     debug!(
                         target: "chronon::ptrace::detach",
@@ -1032,7 +950,7 @@ impl ProcessController {
                         error = %error,
                         "best-effort final drain failed"
                     );
-                    DetachIterationResult::default()
+                    false
                 }
             };
 
@@ -1040,7 +958,7 @@ impl ProcessController {
                 break;
             }
 
-            detach_idle_backoff(&mut idle_iterations, step.made_progress);
+            detach_idle_backoff(&mut idle_iterations, made_progress);
         }
 
         self.detach_timed_out = !self.threads.is_empty();
@@ -1137,14 +1055,6 @@ impl ProcessController {
 
         if is_group_stop(tid, sig) {
             trace!(target: "chronon::ptrace::event", tid, ?sig, "group-stop detected");
-            if let Err(error) = self.record_event(Some(tid), EventKind::GroupStopDetected) {
-                tracing::warn!(
-                    target: "chronon::ptrace::event",
-                    tid,
-                    %error,
-                    "could not record group-stop event"
-                );
-            }
             return StopReason::GroupStop;
         }
 
@@ -1165,7 +1075,6 @@ impl Drop for ProcessController {
 }
 
 /// Reap a previously-ptraced process using an exact-TID `__WALL` wait.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReapProcessOutcome {
     Reaped,
     TimedOut,
@@ -1235,6 +1144,37 @@ mod tests {
             .expect("test serialization lock poisoned")
     }
 
+    #[test]
+    fn continue_rejects_wrong_controller_thread_and_generation() {
+        let tid = 101;
+        let mut controller = ProcessController::new(tid);
+        controller.threads.insert(
+            tid,
+            ThreadState::Stopped {
+                reason: StopReason::Interrupted,
+                generation: 7,
+            },
+        );
+
+        let invalid_tokens = [
+            ThreadStopped::new(native_tid(tid), 7, controller.controller_id.wrapping_add(1)),
+            ThreadStopped::new(native_tid(tid + 1), 7, controller.controller_id),
+            ThreadStopped::new(native_tid(tid), 8, controller.controller_id),
+        ];
+        for token in invalid_tokens {
+            assert!(matches!(
+                controller.continue_thread(token, None),
+                Err(Error::StaleThreadStopToken { .. })
+            ));
+        }
+        assert!(matches!(
+            controller.threads.get(&tid),
+            Some(ThreadState::Stopped { generation: 7, .. })
+        ));
+
+        controller.threads.clear();
+    }
+
     fn can_ptrace() -> bool {
         if let Ok(scope) = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") {
             if let Ok(level) = scope.trim().parse::<i32>() {
@@ -1267,6 +1207,18 @@ mod tests {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+
+    fn tracer_pid(pid: i32) -> i32 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .expect("read child process status");
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("TracerPid:"))
+            .expect("process status should contain TracerPid")
+            .trim()
+            .parse()
+            .expect("TracerPid should be numeric")
     }
 
     fn assert_stop_timeout(err: Error, tid: i32) {
@@ -1322,7 +1274,13 @@ mod tests {
             1,
             "late-stop recovery should reuse original interrupt generation"
         );
-        assert_eq!(token.reason(), StopReason::Interrupted);
+        assert!(matches!(
+            controller.threads.get(&pid),
+            Some(ThreadState::Stopped {
+                reason: StopReason::Interrupted,
+                ..
+            })
+        ));
 
         controller
             .continue_thread(token, None)
@@ -1380,7 +1338,13 @@ mod tests {
             .expect("second stop should reuse stop claimed by drain");
         assert_eq!(token.tid(), native_tid(pid));
         assert_eq!(token.generation(), 1);
-        assert_eq!(token.reason(), StopReason::Interrupted);
+        assert!(matches!(
+            controller.threads.get(&pid),
+            Some(ThreadState::Stopped {
+                reason: StopReason::Interrupted,
+                ..
+            })
+        ));
 
         controller
             .continue_thread(token, None)
@@ -1394,15 +1358,14 @@ mod tests {
             return;
         };
 
-        let report = controller
+        controller
             .detach_all()
             .expect("detach should recover once delayed stop becomes visible");
         assert_eq!(
-            controller.thread_count(),
+            controller.threads.len(),
             0,
             "all traced threads should be gone after detach"
         );
-        assert_eq!(report.detached_threads + report.reaped_threads, 1);
     }
 
     #[test]
@@ -1445,21 +1408,19 @@ mod tests {
             .stop_thread(native_tid(pid))
             .expect("stop_thread should succeed");
         assert_eq!(token.tid(), native_tid(pid));
+        assert_ne!(tracer_pid(pid), 0, "child should be ptrace-attached");
 
         // Thread is now Stopped. detach_all should detach in a single
         // pass without any wait_for_owned_stop call.
-        let report = controller
+        controller
             .detach_all()
             .expect("detach_all with Stopped thread should succeed");
         assert_eq!(
-            report.detached_threads, 1,
-            "already-stopped thread should be detached"
-        );
-        assert_eq!(
-            controller.thread_count(),
+            controller.threads.len(),
             0,
             "thread map should be empty after detach"
         );
+        assert_eq!(tracer_pid(pid), 0, "PTRACE_DETACH should release the child");
     }
 
     #[test]
@@ -1488,7 +1449,7 @@ mod tests {
 
         controller.detach_all_best_effort();
         assert_eq!(
-            controller.thread_count(),
+            controller.threads.len(),
             0,
             "final detach pass should keep retrying until the late stop becomes detachable"
         );
@@ -1537,7 +1498,7 @@ mod tests {
             "best-effort detach should not pay a second full convergence wait"
         );
         assert_eq!(
-            controller.thread_count(),
+            controller.threads.len(),
             1,
             "best-effort detach should keep timed-out threads tracked for a later retry"
         );
@@ -1549,7 +1510,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(450));
         controller.detach_all_best_effort();
         assert_eq!(
-            controller.thread_count(),
+            controller.threads.len(),
             0,
             "a later final detach retry should recover the delayed stop"
         );
@@ -1578,7 +1539,7 @@ mod tests {
         controller.detach_all_best_effort();
 
         assert_eq!(
-            controller.thread_count(),
+            controller.threads.len(),
             0,
             "final detach pass should interrupt and detach running threads instead of dropping them"
         );
@@ -1608,13 +1569,13 @@ mod tests {
             .insert(pid, ThreadState::PendingStop { generation: 1 });
         controller.set_detach_errno_for_test(pid, nix::errno::Errno::ESRCH);
 
-        let outcome = controller.detach_single_thread(pid);
+        let made_progress = controller.detach_single_thread(pid);
         assert!(
-            matches!(outcome, DetachOutcome::Failed),
+            !made_progress,
             "ambiguous ESRCH should keep the live thread tracked"
         );
         assert_eq!(
-            controller.thread_count(),
+            controller.threads.len(),
             1,
             "live threads must stay tracked after ambiguous detach failures"
         );
@@ -1626,11 +1587,11 @@ mod tests {
         controller
             .detach_all()
             .expect("controller should still be able to detach the live thread later");
-        assert_eq!(controller.thread_count(), 0);
+        assert_eq!(controller.threads.len(), 0);
     }
 
     #[test]
-    fn detach_all_counts_reaps_done_during_initial_drain() {
+    fn detach_all_removes_threads_reaped_during_initial_drain() {
         let _serial = test_serial_guard();
         if !can_ptrace() {
             eprintln!("Skipping test: ptrace not available (check ptrace_scope)");
@@ -1648,14 +1609,9 @@ mod tests {
         assert_eq!(killed, 0, "failed to kill sleep fixture");
         std::thread::sleep(Duration::from_millis(25));
 
-        let report = controller
+        controller
             .detach_all()
             .expect("initial drain should reap the exiting tracee");
-        assert_eq!(report.detached_threads, 0);
-        assert_eq!(
-            report.reaped_threads, 1,
-            "threads removed during the initial drain should be counted"
-        );
-        assert_eq!(controller.thread_count(), 0);
+        assert_eq!(controller.threads.len(), 0);
     }
 }

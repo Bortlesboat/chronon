@@ -89,7 +89,7 @@ pub fn dump_runtime_search_diagnostics(pid: i32, secname: &str, substr: &str) {
 /// section, every PT_LOAD/PT_NOTE program header, DT_NEEDED list, and whether
 /// `expected_secname` is present) as a multi-line string for tracing.
 #[cfg(target_os = "linux")]
-pub fn dump_elf_diagnostics(path: &Path, expected_secname: &str) -> String {
+fn dump_elf_diagnostics(path: &Path, expected_secname: &str) -> String {
     use goblin::elf::program_header::{PT_LOAD, PT_NOTE};
     use std::fmt::Write;
 
@@ -619,7 +619,7 @@ fn pyruntime_base_from_cookie_hit<P: chronon_process::ProcessMemory>(
 /// # Errors
 /// Returns an error if the ELF cannot be parsed or has no `PT_LOAD` segment.
 #[cfg(target_os = "linux")]
-pub fn find_section_in_elf(data: &[u8], secname: &str, elf_file: &Path) -> Result<Option<usize>> {
+fn find_section_in_elf(data: &[u8], secname: &str, elf_file: &Path) -> Result<Option<usize>> {
     use goblin::elf::{program_header::PT_LOAD, Elf};
 
     let elf = Elf::parse(data).map_err(|source| Error::BinaryParse {
@@ -849,7 +849,7 @@ mod tests {
     fn test_pyruntime_base_from_cookie_hit_upstream_3_13plus_returns_cookie_addr() {
         // 3.13+ layout: header sits at offset 0, so cookie addr IS runtime base.
         use crate::offsets::{PyDebugOffsetsHeader, PY_DEBUG_COOKIE};
-        use chronon_process::MockProcess;
+        use chronon_test_support::MockProcess;
 
         let header = PyDebugOffsetsHeader {
             cookie: *PY_DEBUG_COOKIE,
@@ -873,7 +873,7 @@ mod tests {
         use crate::offsets::v312::PyDebugOffsets312;
         use crate::offsets::{PY312_DEBUG_OFFSETS_OFFSET, PY_DEBUG_COOKIE};
         use bytemuck::Zeroable;
-        use chronon_process::MockProcess;
+        use chronon_test_support::MockProcess;
 
         let mut offsets = PyDebugOffsets312::zeroed();
         offsets.cookie[..PY_DEBUG_COOKIE.len()].copy_from_slice(PY_DEBUG_COOKIE);
@@ -896,7 +896,7 @@ mod tests {
         // Stray "xdebugpy" with an unsupported version is a false positive; the
         // scan loop relies on None to keep walking for the real one.
         use crate::offsets::{PyDebugOffsetsHeader, PY_DEBUG_COOKIE};
-        use chronon_process::MockProcess;
+        use chronon_test_support::MockProcess;
 
         let header = PyDebugOffsetsHeader {
             cookie: *PY_DEBUG_COOKIE,

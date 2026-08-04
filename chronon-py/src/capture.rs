@@ -6,7 +6,7 @@ use std::time::Duration;
 /// Sampling mode enumeration.
 #[pyclass(module = "chronon.types", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SamplingMode {
+pub(crate) enum SamplingMode {
     /// Sample all threads (wall-clock profiling).
     All = 0,
     /// Only sample threads currently on CPU.
@@ -28,51 +28,48 @@ impl From<SamplingMode> for chronon::ProfilingMode {
     }
 }
 
-impl From<chronon::ProfilingMode> for SamplingMode {
-    fn from(mode: chronon::ProfilingMode) -> Self {
-        match mode {
-            chronon::ProfilingMode::Cpu => Self::CpuOnly,
-            chronon::ProfilingMode::Gil => Self::GilOnly,
-            chronon::ProfilingMode::Exception => Self::Exception,
-            chronon::ProfilingMode::Wall | chronon::ProfilingMode::All => Self::All,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct CaptureOptions {
-    builder: chronon::SamplerBuilder,
+    mode: SamplingMode,
+    native: bool,
+    blocking: bool,
+    opcodes: bool,
 }
 
 impl CaptureOptions {
     pub(crate) fn new(mode: SamplingMode, native: bool, blocking: bool, opcodes: bool) -> Self {
-        let mut builder = chronon::Sampler::builder().mode(mode.into());
-        if native {
-            builder = builder.native();
+        Self {
+            mode,
+            native,
+            blocking,
+            opcodes,
         }
-        if blocking {
-            builder = builder.blocking();
-        }
-        if opcodes {
-            builder = builder.opcodes();
-        }
-        Self { builder }
     }
 
     pub(crate) fn sampler_builder(self) -> chronon::SamplerBuilder {
-        self.builder
+        let mut builder = chronon::SamplerBuilder::default().mode(self.mode.into());
+        if self.native {
+            builder = builder.native();
+        }
+        if self.blocking {
+            builder = builder.blocking();
+        }
+        if self.opcodes {
+            builder = builder.opcodes();
+        }
+        builder
     }
 
     pub(crate) fn mode(self) -> SamplingMode {
-        self.builder.sampling_mode().into()
+        self.mode
     }
 
     pub(crate) fn native(self) -> bool {
-        self.builder.native_enabled()
+        self.native
     }
 
     pub(crate) fn blocking(self) -> bool {
-        self.builder.blocking_enabled()
+        self.blocking
     }
 }
 
@@ -97,7 +94,7 @@ impl CaptureConfig {
     }
 
     pub(crate) fn record_opcodes(self) -> bool {
-        self.options.builder.opcodes_enabled()
+        self.options.opcodes
     }
 
     pub(crate) fn sampler_builder(self) -> chronon::SamplerBuilder {
@@ -148,13 +145,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_options_keep_one_configured_builder() {
-        let options = CaptureOptions::new(SamplingMode::CpuOnly, true, true, true);
-        let builder = options.sampler_builder();
+    fn sampling_modes_map_to_unwinder_modes() {
+        let cases = [
+            (SamplingMode::All, chronon::ProfilingMode::Wall),
+            (SamplingMode::CpuOnly, chronon::ProfilingMode::Cpu),
+            (SamplingMode::GilOnly, chronon::ProfilingMode::Gil),
+            (SamplingMode::Exception, chronon::ProfilingMode::Exception),
+        ];
+        for (mode, expected) in cases {
+            assert_eq!(chronon::ProfilingMode::from(mode), expected);
+        }
+    }
 
-        assert!(builder.native_enabled());
-        assert!(builder.blocking_enabled());
-        assert!(builder.opcodes_enabled());
-        assert_eq!(options.mode(), SamplingMode::CpuOnly);
+    #[test]
+    fn capture_options_preserve_settings() {
+        let modes = [
+            SamplingMode::All,
+            SamplingMode::CpuOnly,
+            SamplingMode::GilOnly,
+            SamplingMode::Exception,
+        ];
+
+        for mode in modes {
+            for flags in 0..8 {
+                let native = flags & 1 != 0;
+                let blocking = flags & 2 != 0;
+                let opcodes = flags & 4 != 0;
+                let options = CaptureOptions::new(mode, native, blocking, opcodes);
+                let config = CaptureConfig::new(1, options).expect("valid capture config");
+
+                assert_eq!(options.mode(), mode);
+                assert_eq!(options.native(), native);
+                assert_eq!(options.blocking(), blocking);
+                assert_eq!(config.record_opcodes(), opcodes);
+            }
+        }
     }
 }

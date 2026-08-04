@@ -1,73 +1,40 @@
 //! Typed parsing for Linux `/proc/<pid>/maps` entries.
 
-use std::fmt;
 use std::ops::Range;
 use std::path::Path;
 
-/// Whether a mapping is private or shared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProcMapSharing {
-    Private,
-    Shared,
-}
-
-/// Access permissions and sharing mode for a mapping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Access permissions for a mapping.
 pub struct ProcMapPermissions {
     readable: bool,
     writable: bool,
     executable: bool,
-    sharing: ProcMapSharing,
 }
 
 impl ProcMapPermissions {
     /// Return whether the mapping is readable.
     #[must_use]
-    pub fn is_readable(self) -> bool {
+    pub fn is_readable(&self) -> bool {
         self.readable
     }
 
     /// Return whether the mapping is writable.
     #[must_use]
-    pub fn is_writable(self) -> bool {
+    pub fn is_writable(&self) -> bool {
         self.writable
     }
 
     /// Return whether the mapping is executable.
     #[must_use]
-    pub fn is_executable(self) -> bool {
+    pub fn is_executable(&self) -> bool {
         self.executable
     }
 }
 
-impl fmt::Display for ProcMapPermissions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let read = if self.readable { 'r' } else { '-' };
-        let write = if self.writable { 'w' } else { '-' };
-        let execute = if self.executable { 'x' } else { '-' };
-        let sharing = match self.sharing {
-            ProcMapSharing::Private => 'p',
-            ProcMapSharing::Shared => 's',
-        };
-        write!(f, "{read}{write}{execute}{sharing}")
-    }
-}
-
-/// Linux device identity associated with a file-backed mapping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProcMapDevice {
-    pub major: u32,
-    pub minor: u32,
-}
-
 /// A parsed `/proc/<pid>/maps` entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcMapEntry {
     pub address_range: Range<usize>,
     pub permissions: ProcMapPermissions,
     pub file_offset: u64,
-    pub device: ProcMapDevice,
-    pub inode: u64,
     path: String,
     deleted: bool,
 }
@@ -164,10 +131,10 @@ pub fn parse_proc_maps_line(line: &str) -> Result<ProcMapEntry, ProcMapLineParse
             source,
         }
     })?;
-    let device = parse_device(take_field(&mut rest, "device")?)?;
+    parse_device(take_field(&mut rest, "device")?)?;
     let inode_value = take_field(&mut rest, "inode")?;
-    let inode = inode_value
-        .parse()
+    inode_value
+        .parse::<u64>()
         .map_err(|source| ProcMapLineParseError::InvalidDecimal {
             field: "inode",
             value: inode_value.to_owned(),
@@ -207,8 +174,6 @@ pub fn parse_proc_maps_line(line: &str) -> Result<ProcMapEntry, ProcMapLineParse
         address_range: start..end,
         permissions,
         file_offset,
-        device,
-        inode,
         path,
         deleted,
     })
@@ -246,20 +211,18 @@ fn parse_permissions(value: &str) -> Result<ProcMapPermissions, ProcMapLineParse
         b'-' => false,
         _ => return Err(invalid()),
     };
-    let sharing = match bytes[3] {
-        b'p' => ProcMapSharing::Private,
-        b's' => ProcMapSharing::Shared,
+    match bytes[3] {
+        b'p' | b's' => {}
         _ => return Err(invalid()),
-    };
+    }
     Ok(ProcMapPermissions {
         readable,
         writable,
         executable,
-        sharing,
     })
 }
 
-fn parse_device(value: &str) -> Result<ProcMapDevice, ProcMapLineParseError> {
+fn parse_device(value: &str) -> Result<(), ProcMapLineParseError> {
     let (major_value, minor_value) = value
         .split_once(':')
         .ok_or_else(|| ProcMapLineParseError::InvalidDevice(value.to_owned()))?;
@@ -270,10 +233,9 @@ fn parse_device(value: &str) -> Result<ProcMapDevice, ProcMapLineParseError> {
             source,
         })
     };
-    Ok(ProcMapDevice {
-        major: parse("device major", major_value)?,
-        minor: parse("device minor", minor_value)?,
-    })
+    parse("device major", major_value)?;
+    parse("device minor", minor_value)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -288,10 +250,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(entry.address_range, 0x7f1234560000..0x7f1234570000);
-        assert_eq!(entry.permissions.to_string(), "r-xp");
+        assert!(entry.permissions.is_readable());
+        assert!(!entry.permissions.is_writable());
+        assert!(entry.permissions.is_executable());
         assert_eq!(entry.file_offset, 0x1000);
-        assert_eq!(entry.device, ProcMapDevice { major: 8, minor: 1 });
-        assert_eq!(entry.inode, 12345);
         assert_eq!(entry.path(), Some(Path::new("/tmp/a mapped library.so")));
         assert!(entry.is_deleted());
     }

@@ -30,9 +30,7 @@ use super::{Collector, SampleInterval};
 pub struct BinaryCollector {
     writer: ProfileWriter<BufWriter<File>>,
     frame_indices: Vec<u32>,
-    sample_count: u64,
     filters: FrameFilters,
-    positions: bool,
     importlib_cache: ImportlibFrameCache,
     guard: TemporaryFileGuard,
 }
@@ -50,7 +48,7 @@ impl BinaryCollector {
         compression: bool,
     ) -> std::io::Result<Self> {
         let write_options = if compression {
-            WriteOptions::zstd()
+            WriteOptions::default()
         } else {
             WriteOptions::no_compression()
         };
@@ -65,9 +63,7 @@ impl BinaryCollector {
         Ok(Self {
             writer,
             frame_indices: Vec::with_capacity(128),
-            sample_count: 0,
             filters: FrameFilters::default(),
-            positions: false,
             importlib_cache: ImportlibFrameCache::default(),
             guard,
         })
@@ -75,49 +71,8 @@ impl BinaryCollector {
 
     super::frame_filter_builders!();
 
-    /// Preserve complete Python source ranges in the frame table.
-    #[must_use]
-    pub fn with_positions(mut self, positions: bool) -> Self {
-        self.positions = positions;
-        self
-    }
-
-    /// Write a snapshot to a filesystem path while keeping the collector open.
-    ///
-    /// The snapshot is finalized in a sidecar and renamed into place, so a
-    /// failed snapshot never leaves a partial file at `output`.
-    pub fn snapshot_path(&mut self, output: &Path) -> std::io::Result<()> {
-        let (snap_guard, file) = TemporaryFileGuard::create_file(output, "chronon.snap.tmp")?;
-        self.writer.snapshot_to_file(file)?;
-        snap_guard.persist()
-    }
-
-    /// Record one sample, dropping empty or fully filtered stacks.
-    pub fn record_sample(
-        &mut self,
-        process_id: i32,
-        thread_id: u64,
-        timestamp_us: u64,
-        frame_list: &FrameList,
-        status: chronon_unwind::python::stack::ThreadStatus,
-    ) -> BinaryResult<()> {
-        if self.write_frame_list(
-            process_id,
-            thread_id,
-            timestamp_us,
-            frame_list,
-            status.into(),
-        )? {
-            self.sample_count = self
-                .sample_count
-                .checked_add(1)
-                .ok_or(BinaryError::IntegerOverflow("collector sample count"))?;
-        }
-        Ok(())
-    }
-
-    /// Returns true if a sample was actually written; empty (or fully filtered)
-    /// stacks are dropped to keep the spool free of zero-frame entries.
+    /// Empty (or fully filtered) stacks are dropped to keep the spool free of
+    /// zero-frame entries.
     fn write_frame_list(
         &mut self,
         process_id: i32,
@@ -125,7 +80,7 @@ impl BinaryCollector {
         timestamp_us: u64,
         frame_list: &FrameList,
         status: StatusFlags,
-    ) -> BinaryResult<bool> {
+    ) -> BinaryResult<()> {
         self.frame_indices.clear();
 
         for frame_ref in frame_list.iter_all_flamegraph_order() {
@@ -133,28 +88,12 @@ impl BinaryCollector {
                 continue;
             }
             let frame_idx = match frame_ref {
-                FrameRef::Python(pf) => {
-                    if self.positions {
-                        self.writer.intern_frame_with_position(
-                            pf.file_name.as_ref(),
-                            pf.func_name.as_ref(),
-                            ProfileFramePosition {
-                                lineno: pf.location.lineno,
-                                end_lineno: pf.location.end_lineno,
-                                column: pf.location.column,
-                                end_column: pf.location.end_column,
-                                opcode: pf.opcode,
-                            },
-                        )?
-                    } else {
-                        self.writer.intern_frame_with_opcode(
-                            pf.file_name.as_ref(),
-                            pf.func_name.as_ref(),
-                            pf.location.lineno,
-                            pf.opcode,
-                        )?
-                    }
-                }
+                FrameRef::Python(pf) => self.writer.intern_frame_with_opcode(
+                    pf.file_name.as_ref(),
+                    pf.func_name.as_ref(),
+                    pf.location.lineno,
+                    pf.opcode,
+                )?,
                 FrameRef::Native(nf) => {
                     if let Some(ref sym) = nf.symbol {
                         self.writer.intern_native_frame_with_position(
@@ -190,7 +129,7 @@ impl BinaryCollector {
         }
 
         if self.frame_indices.is_empty() {
-            return Ok(false);
+            return Ok(());
         }
 
         let thread_id = chronon_unwind::NativeThreadId::try_from(thread_id)
@@ -203,7 +142,7 @@ impl BinaryCollector {
             status,
             &self.frame_indices,
         )?;
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -214,14 +153,22 @@ impl Collector for BinaryCollector {
         thread_id: u64,
         timestamp_us: u64,
         frame_list: &FrameList,
-        status: chronon_unwind::python::stack::ThreadStatus,
+        status: chronon_unwind::ThreadStatus,
     ) -> std::io::Result<()> {
-        self.record_sample(process_id, thread_id, timestamp_us, frame_list, status)?;
+        self.write_frame_list(
+            process_id,
+            thread_id,
+            timestamp_us,
+            frame_list,
+            status.into(),
+        )?;
         Ok(())
     }
 
     fn snapshot(&mut self, output: &str) -> std::io::Result<()> {
-        self.snapshot_path(Path::new(output))
+        let (guard, file) = TemporaryFileGuard::create_file(Path::new(output), "chronon.snap.tmp")?;
+        self.writer.snapshot_to_file(file)?;
+        guard.persist()
     }
 
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
@@ -235,6 +182,6 @@ impl Collector for BinaryCollector {
     }
 
     fn sample_count(&self) -> u64 {
-        self.sample_count
+        u64::from(self.writer.sample_count())
     }
 }

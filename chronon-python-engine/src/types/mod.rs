@@ -1,11 +1,7 @@
 //! Python-specific type definitions.
 
-pub mod address;
-pub mod frame;
-pub mod profiling;
-pub mod tlbc;
+pub(crate) mod address;
+pub(super) mod frame;
+pub(crate) mod tlbc;
 
-pub use address::*;
-pub use frame::*;
-pub use profiling::*;
-pub use tlbc::*;
+pub(crate) use address::{checked_remote_add, checked_remote_offset, checked_remote_sub};

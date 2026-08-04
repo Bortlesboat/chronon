@@ -7,7 +7,9 @@ use colored::Colorize;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use chronon_formats::collectors::binary_format::{ProfileProcessId, ReplayCursor};
-use chronon_formats::collectors::{CaptureMetadata, Collector, OpcodeLabels, ProcessCaptureInfo};
+use chronon_formats::collectors::{
+    CaptureMetadata, Collector, FrameFilters, OpcodeLabels, ProcessCaptureInfo,
+};
 
 use crate::cli::collector_factory;
 use crate::cli::merge_bundle::MergeBundle;
@@ -101,14 +103,15 @@ pub(super) fn run_merged_cli(
                 .fix("Pass `--format binary`, `--format gecko`, `--format speedscope`, or `--format chrometrace`."),
         )
     };
+    let format = format.as_output_format();
     let format = if format.supports_merge() {
-        format.as_output_format()
+        format
     } else {
         fatal_with(
             CliDiagnostic::error("This replay format does not support `--merge`.")
                 .detail(format!(
                     "`{}` merged replay currently supports only `binary`, `gecko`, `speedscope`, and `chrometrace`.",
-                    format.as_output_format().cli_name()
+                    format.cli_name()
                 ))
                 .fix("Pick `-f binary`, `-f gecko`, `-f speedscope`, or `-f chrometrace`."),
         )
@@ -120,18 +123,19 @@ pub(super) fn run_merged_cli(
     let options = MergeReplayOptions {
         downsample_stride: merge_downsample,
         collector: collector_factory::ReplayOptions {
-            filter_python_runtime: false,
-            gecko_skip_idle: false,
+            filters: FrameFilters {
+                importlib: hide_importlib,
+                ..Default::default()
+            },
             full_filenames,
-            hide_importlib,
-            binary_compression: false,
+            ..Default::default()
         },
     };
 
     run_merged_sources(sources, format, &output, &options, "merged replay");
 }
 
-pub(crate) fn run_merge_from_bundle(
+pub(in crate::cli) fn run_merge_from_bundle(
     bundle: &MergeBundle,
     format: OutputFormat,
     output: &str,
@@ -195,7 +199,7 @@ fn run_merged_sources(
 }
 
 /// Fallible bundle merge for live snapshots; errors are returned so sampling can continue.
-pub(crate) fn try_merge_bundle_dir(
+pub(in crate::cli) fn try_merge_bundle_dir(
     dir: &std::path::Path,
     format: OutputFormat,
     output: &str,
@@ -346,7 +350,7 @@ fn mapped_output_pid(
     let output_pid = identity_namespaces
         .maybe_map_pid(source.identity_group, raw_pid)
         .ok()?;
-    u32::try_from(*output_pid).ok()
+    u32::try_from(output_pid.0).ok()
 }
 
 pub(super) fn replay_merged_sources(
@@ -431,7 +435,7 @@ impl ReplayPolicy for MergedReplayPolicy<'_> {
             .identity_namespaces
             .maybe_map_pid(self.identity_group, raw_pid)?;
         Ok(ReplayIdentity {
-            process_id: *output_pid,
+            process_id: output_pid.0,
             thread_id: merged_effective_thread_id(raw_pid, thread_id.as_u64(), output_pid),
         })
     }
@@ -451,8 +455,8 @@ impl ReplayPolicy for MergedReplayPolicy<'_> {
 }
 
 fn merged_effective_thread_id(raw_pid: i32, thread_id: u64, output_pid: OutputPid) -> u64 {
-    if raw_pid > 0 && thread_id == u64::from(raw_pid as u32) && *output_pid != raw_pid {
-        return u64::from(*output_pid as u32);
+    if raw_pid > 0 && thread_id == u64::from(raw_pid as u32) && output_pid.0 != raw_pid {
+        return u64::from(output_pid.0 as u32);
     }
     thread_id
 }
@@ -561,15 +565,14 @@ pub(super) fn mixed_python_version_diagnostic(
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::{NonZeroU64, NonZeroUsize};
     use std::path::Path;
 
     use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
     use chronon_formats::collectors::{
         CaptureMetadata, Collector, ProcessCaptureInfo, ReplaySampleInfo,
     };
-    use chronon_unwind::python::stack::ThreadStatus;
-    use chronon_unwind::types::FrameList;
+    use chronon_unwind::{FrameList, ThreadStatus};
     use tempfile::TempDir;
 
     use super::super::discovery::{discover_merge_sources, MergeSourceInput};
@@ -1064,10 +1067,7 @@ mod tests {
         ));
 
         let reader = ProfileReader::open(output_path).expect("open downsampled binary");
-        assert_eq!(
-            reader.sample_interval().map(|interval| interval.get()),
-            Some(2_000)
-        );
+        assert_eq!(reader.sample_interval().map(NonZeroU64::get), Some(2_000));
     }
 
     #[test]
@@ -1180,17 +1180,17 @@ mod tests {
 
         let mut namespaces = MergeIdentityNamespaces::new(&sources);
         let merged = merge_capture_metadata(&sources, &mut namespaces);
-        let out_a = *namespaces.maybe_map_pid(IdentityGroup(0), 101).unwrap();
-        let out_b = *namespaces.maybe_map_pid(IdentityGroup(1), 202).unwrap();
+        let out_a = namespaces.maybe_map_pid(IdentityGroup(0), 101).unwrap();
+        let out_b = namespaces.maybe_map_pid(IdentityGroup(1), 202).unwrap();
 
         assert_ne!(out_a, out_b);
         let mut expected = metadata_with(101, &[("rank", "0")]);
-        expected.processes[0].pid = u32::try_from(out_a).unwrap();
+        expected.processes[0].pid = u32::try_from(out_a.0).unwrap();
         let mut process_b = metadata_with(202, &[("rank", "1")])
             .processes
             .pop()
             .unwrap();
-        process_b.pid = u32::try_from(out_b).unwrap();
+        process_b.pid = u32::try_from(out_b.0).unwrap();
         expected.processes.push(process_b);
         assert_eq!(merged, expected);
     }

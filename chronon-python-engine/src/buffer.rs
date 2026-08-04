@@ -3,12 +3,12 @@
 //! This module provides a generic trait and helper functions for reading
 //! typed values from byte buffers in native-endian format.
 
-use chronon_process::{Error, RemoteAddress, Result, StructOffset};
+use chronon_process::{Error, Result, StructOffset};
 
 use crate::offsets::RemoteStructSize;
 
 /// Trait for types that can be read from a byte buffer in native-endian format.
-pub trait BufferReadable: Sized + Copy {
+trait BufferReadable: Sized + Copy {
     /// Size in bytes of this type.
     const SIZE: usize;
     /// Name of this type for debug logging.
@@ -18,15 +18,14 @@ pub trait BufferReadable: Sized + Copy {
 }
 
 /// Accumulates the prefix length needed to read selected fields from a remote struct.
-#[derive(Debug, Clone, Copy)]
-pub struct RemoteStructReadSize {
+pub(crate) struct RemoteStructReadSize {
     bytes: Option<usize>,
     limit: usize,
 }
 
 impl RemoteStructReadSize {
     #[inline]
-    pub fn new(remote_size: Option<RemoteStructSize>, local_capacity: usize) -> Self {
+    pub(crate) fn new(remote_size: Option<RemoteStructSize>, local_capacity: usize) -> Self {
         let limit = remote_size.map_or(local_capacity, |size| size.as_usize().min(local_capacity));
         Self {
             bytes: Some(0),
@@ -35,12 +34,18 @@ impl RemoteStructReadSize {
     }
 
     #[inline]
-    pub fn include<T>(&mut self, offset: StructOffset) -> &mut Self {
-        self.include_bytes(offset, std::mem::size_of::<T>())
+    pub(crate) fn include<T>(&mut self, offset: StructOffset) -> &mut Self {
+        self.bytes = self.bytes.and_then(|current| {
+            offset
+                .as_usize()
+                .checked_add(std::mem::size_of::<T>())
+                .map(|end| current.max(end))
+        });
+        self
     }
 
     #[inline]
-    pub fn include_optional_offset<T>(&mut self, offset: Option<StructOffset>) -> &mut Self {
+    pub(crate) fn include_optional_offset<T>(&mut self, offset: Option<StructOffset>) -> &mut Self {
         if let Some(offset) = offset {
             self.include::<T>(offset);
         }
@@ -48,18 +53,7 @@ impl RemoteStructReadSize {
     }
 
     #[inline]
-    pub fn include_bytes(&mut self, offset: StructOffset, bytes: usize) -> &mut Self {
-        self.bytes = self.bytes.and_then(|current| {
-            offset
-                .as_usize()
-                .checked_add(bytes)
-                .map(|end| current.max(end))
-        });
-        self
-    }
-
-    #[inline]
-    pub fn finish(self) -> Result<usize> {
+    pub(crate) fn finish(self) -> Result<usize> {
         let bytes = self.bytes.ok_or_else(|| {
             Error::InvalidData("remote structure field range exceeds usize".to_string())
         })?;
@@ -167,7 +161,7 @@ impl BufferReadable for i8 {
 }
 
 #[inline]
-pub fn read_member<T: BufferReadable>(obj: &[u8], offset: usize) -> Result<T> {
+fn read_member<T: BufferReadable>(obj: &[u8], offset: usize) -> Result<T> {
     let end = offset
         .checked_add(T::SIZE)
         .ok_or_else(|| Error::BufferBoundsError {
@@ -188,22 +182,22 @@ pub fn read_member<T: BufferReadable>(obj: &[u8], offset: usize) -> Result<T> {
 }
 
 #[inline]
-pub fn get_member_u64(obj: &[u8], offset: usize) -> Result<u64> {
+pub(crate) fn get_member_u64(obj: &[u8], offset: usize) -> Result<u64> {
     read_member::<u64>(obj, offset)
 }
 
 #[inline]
-pub fn get_member_u32(obj: &[u8], offset: usize) -> Result<u32> {
+pub(crate) fn get_member_u32(obj: &[u8], offset: usize) -> Result<u32> {
     read_member::<u32>(obj, offset)
 }
 
 #[inline]
-pub fn get_member_i32(obj: &[u8], offset: usize) -> Result<i32> {
+pub(crate) fn get_member_i32(obj: &[u8], offset: usize) -> Result<i32> {
     read_member::<i32>(obj, offset)
 }
 
 #[inline]
-pub fn get_member_i64(obj: &[u8], offset: usize) -> Result<i64> {
+pub(crate) fn get_member_i64(obj: &[u8], offset: usize) -> Result<i64> {
     read_member::<i64>(obj, offset)
 }
 
@@ -213,17 +207,12 @@ pub fn get_member_usize(obj: &[u8], offset: usize) -> Result<usize> {
 }
 
 #[inline]
-pub fn get_member_address(obj: &[u8], offset: usize) -> Result<RemoteAddress> {
-    read_member::<usize>(obj, offset).map(RemoteAddress::new)
-}
-
-#[inline]
-pub fn get_member_isize(obj: &[u8], offset: usize) -> Result<isize> {
+pub(crate) fn get_member_isize(obj: &[u8], offset: usize) -> Result<isize> {
     read_member::<isize>(obj, offset)
 }
 
 #[inline]
-pub fn get_member_i8(obj: &[u8], offset: usize) -> Result<i8> {
+pub(crate) fn get_member_i8(obj: &[u8], offset: usize) -> Result<i8> {
     read_member::<i8>(obj, offset)
 }
 

@@ -6,12 +6,15 @@
 //! code-object metadata, and `tlbc.rs` caches thread-local bytecode copies for
 //! free-threaded Python runtimes.
 
-pub mod code_object;
-pub mod frame;
+mod code_object;
+mod frame;
 mod python;
-pub mod tlbc;
+mod tlbc;
 
-pub use code_object::{CachedCodeMetadata, CodeObjectCache, CodeObjectCacheStats};
-pub use frame::{FrameCache, FrameCacheConfig, FrameCacheStats};
+pub use code_object::CodeObjectCacheStats;
+pub(crate) use code_object::{CachedCodeMetadata, CodeObjectCache};
+pub(crate) use frame::FrameCache;
+pub use frame::{FrameCacheConfig, FrameCacheStats};
 pub(crate) use python::PythonCaches;
-pub use tlbc::{TLBCCache, TLBCCacheEntry, TLBCCacheStats, MAX_TLBC_SIZE};
+pub use tlbc::TLBCCacheStats;
+pub(crate) use tlbc::{TLBCCache, TLBCCacheEntry, MAX_TLBC_SIZE};

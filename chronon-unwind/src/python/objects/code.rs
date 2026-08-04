@@ -5,14 +5,14 @@
 
 use crate::cache::CachedCodeMetadata;
 use crate::stats::SampleErrorKind;
-use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
+use crate::unwinder::RemoteUnwinder;
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
 use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
-pub use chronon_python_engine::objects::code::parse_linetable;
-use chronon_python_engine::objects::reading::{read_py_bytes_raw, read_py_str_raw};
+use chronon_python_engine::objects::code::parse_linetable;
 use chronon_python_engine::objects::remote::{RemoteCodeObject, TlbcArrayError};
+use chronon_python_engine::objects::{read_py_bytes_raw, read_py_unicode_raw};
 use chronon_python_engine::{CodeObjectAddr, FrameInfo, LocationInfo, TLBCIndex};
 
 /// Specific error types for TLBC operations.
@@ -33,13 +33,8 @@ struct TornCodeObject {
 
 /// Get the TLBC bytecode address for a given code object and `tlbc_index`.
 /// Handles the TLBC cache lookup and population for free-threaded builds.
-fn get_tlbc_bytecode_addr<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+fn get_tlbc_bytecode_addr<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     code_addr: CodeObjectAddr,
     tlbc_index: TLBCIndex,
 ) -> Option<RemoteAddress> {
@@ -59,7 +54,7 @@ fn get_tlbc_bytecode_addr<
         Ok(result) => result,
         Err(e) => {
             debug_log!("TLBC lookup failed", "TLBC lookup failed: {:?}", e);
-            if unwinder.core.debug_config.collect_stats {
+            if unwinder.core.collect_stats {
                 unwinder.core.stats.tlbc_lookup_failures += 1;
             }
             match e {
@@ -102,8 +97,8 @@ fn get_tlbc_bytecode_addr<
 }
 
 /// Read the TLBC array for a code object from remote memory.
-fn read_tlbc_array<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
-    unwinder: &RemoteUnwinder<P, C, S, N>,
+fn read_tlbc_array<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &RemoteUnwinder<P, C, S>,
     code_addr: CodeObjectAddr,
 ) -> std::result::Result<Vec<RemoteAddress>, TlbcError> {
     let code_object = RemoteCodeObject::read(
@@ -133,13 +128,8 @@ fn nul_tainted_field(qualname: &str, filename: &str) -> Option<&'static str> {
 /// metadata (function name, filename, linetable, etc.). If the metadata is
 /// already cached, it returns the cached version. Otherwise, it reads from
 /// remote memory, caches the result, and returns it.
-fn get_or_read_code_metadata<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+fn get_or_read_code_metadata<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     cache_key: CodeObjectAddr,
     real_address: CodeObjectAddr,
 ) -> Result<CachedCodeMetadata> {
@@ -160,7 +150,7 @@ fn get_or_read_code_metadata<
     })?;
 
     let qualname_addr = code_object.qualname()?;
-    let func = read_py_str_raw(
+    let func = read_py_unicode_raw(
         &unwinder.core.handle,
         &unwinder.core.debug_offsets,
         qualname_addr,
@@ -174,7 +164,7 @@ fn get_or_read_code_metadata<
     })?;
 
     let filename_addr = code_object.filename()?;
-    let file = read_py_str_raw(
+    let file = read_py_unicode_raw(
         &unwinder.core.handle,
         &unwinder.core.debug_offsets,
         filename_addr,
@@ -240,21 +230,15 @@ fn get_or_read_code_metadata<
 ///
 /// For free-threaded builds with thread-local bytecode, this function looks up
 /// the TLBC bytecode address. Otherwise, it uses the main code adaptive address.
-fn calculate_bytecode_offset<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+fn calculate_bytecode_offset<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     real_address: CodeObjectAddr,
     instruction_pointer: RemoteAddress,
     tlbc_index: TLBCIndex,
     addr_code_adaptive: RemoteAddress,
 ) -> Result<isize> {
     if unwinder.core.runtime.is_free_threaded() && tlbc_index.is_thread_local() {
-        let code_obj_addr = CodeObjectAddr::from_remote(real_address.as_remote());
-        let tlbc_bytecode_addr = get_tlbc_bytecode_addr(unwinder, code_obj_addr, tlbc_index);
+        let tlbc_bytecode_addr = get_tlbc_bytecode_addr(unwinder, real_address, tlbc_index);
 
         if let Some(bytecode_addr) = tlbc_bytecode_addr {
             debug_log!(
@@ -263,16 +247,16 @@ fn calculate_bytecode_offset<
                 bytecode_addr,
                 tlbc_index
             );
-            isize::try_from((instruction_pointer - bytecode_addr).as_instruction_offset())
+            isize::try_from(instruction_pointer.instruction_offset_from(bytecode_addr))
         } else {
             debug_log!(
                 "TLBC fallback to main bytecode",
                 "calculate_bytecode_offset: TLBC lookup failed, falling back to main bytecode"
             );
-            isize::try_from((instruction_pointer - addr_code_adaptive).as_instruction_offset())
+            isize::try_from(instruction_pointer.instruction_offset_from(addr_code_adaptive))
         }
     } else {
-        isize::try_from((instruction_pointer - addr_code_adaptive).as_instruction_offset())
+        isize::try_from(instruction_pointer.instruction_offset_from(addr_code_adaptive))
     }
     .map_err(|_| Error::InvalidData("bytecode instruction offset exceeds isize".to_string()))
 }
@@ -281,8 +265,8 @@ fn calculate_bytecode_offset<
 ///
 /// # Errors
 /// Returns an error if reading the code object or its fields from remote memory fails.
-pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     address: CodeObjectAddr,
     instruction_pointer: RemoteAddress,
     tlbc_index: TLBCIndex,
@@ -392,7 +376,42 @@ pub fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
 
 #[cfg(test)]
 mod tests {
-    use super::nul_tainted_field;
+    use super::{calculate_bytecode_offset, nul_tainted_field};
+    use crate::stats::SampleErrorKind;
+    use crate::unwinder::{NoNativeCapture, RemoteUnwinder};
+    use chronon_process::RemoteAddress;
+    use chronon_python_engine::{CodeObjectAddr, TLBCIndex};
+    use chronon_test_support::MockProcess;
+
+    fn free_threaded_unwinder(
+        tlbc_array: Option<&[usize]>,
+    ) -> RemoteUnwinder<MockProcess, NoNativeCapture> {
+        let process = MockProcess::new(1);
+        let code_address = 0x3000usize;
+        let array_address = 0x4000usize;
+        let mut code = vec![0; 4096];
+        let pointer = tlbc_array.map_or(0, |_| array_address);
+        code[16..16 + std::mem::size_of::<usize>()].copy_from_slice(&pointer.to_ne_bytes());
+        process.set_memory(code_address, &code);
+
+        if let Some(entries) = tlbc_array {
+            let mut bytes =
+                Vec::with_capacity(std::mem::size_of::<isize>() + std::mem::size_of_val(entries));
+            bytes.extend_from_slice(&(entries.len() as isize).to_ne_bytes());
+            for entry in entries {
+                bytes.extend_from_slice(&entry.to_ne_bytes());
+            }
+            process.set_memory(array_address, &bytes);
+        }
+
+        let mut unwinder = RemoteUnwinder::new_for_test(
+            process,
+            chronon_python_engine::offsets::test_support::free_threaded_debug_offsets(),
+        )
+        .unwrap();
+        unwinder.core.collect_stats = true;
+        unwinder
+    }
 
     #[test]
     fn clean_ascii_names_are_accepted() {
@@ -425,5 +444,49 @@ mod tests {
     #[test]
     fn qualname_takes_precedence_when_both_tainted() {
         assert_eq!(nul_tainted_field("a\0b", "c\0d"), Some("qualname"));
+    }
+
+    #[test]
+    fn thread_local_bytecode_base_is_used() {
+        let mut unwinder = free_threaded_unwinder(Some(&[0x5000, 0x6000]));
+
+        assert_eq!(
+            calculate_bytecode_offset(
+                &mut unwinder,
+                CodeObjectAddr::new(0x3000),
+                RemoteAddress::new(0x6010),
+                TLBCIndex::new(1),
+                RemoteAddress::new(0x7000),
+            )
+            .unwrap(),
+            8
+        );
+        assert_eq!(unwinder.core.stats.tlbc_lookup_failures, 0);
+    }
+
+    #[test]
+    fn unavailable_thread_local_bytecode_falls_back_to_main() {
+        let mut unwinder = free_threaded_unwinder(None);
+
+        assert_eq!(
+            calculate_bytecode_offset(
+                &mut unwinder,
+                CodeObjectAddr::new(0x3000),
+                RemoteAddress::new(0x7010),
+                TLBCIndex::new(1),
+                RemoteAddress::new(0x7000),
+            )
+            .unwrap(),
+            8
+        );
+        assert_eq!(unwinder.core.stats.tlbc_lookup_failures, 1);
+        assert_eq!(
+            unwinder
+                .core
+                .stats
+                .error_stats
+                .get(SampleErrorKind::CodeObjectTlbcNull),
+            1
+        );
     }
 }

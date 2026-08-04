@@ -8,7 +8,6 @@
 use std::path::Path;
 
 /// Platform-specific guidance for permission-denied failures.
-#[derive(Debug, Clone, Copy)]
 pub struct PermissionGuidance {
     /// Short platform-specific explanation line.
     pub context: &'static str,
@@ -17,7 +16,7 @@ pub struct PermissionGuidance {
     /// Action-oriented remediation text.
     pub help: &'static str,
     /// Compact help for one-line surfaces.
-    pub inline_help: &'static str,
+    inline_help: &'static str,
 }
 
 #[cfg(target_os = "linux")]

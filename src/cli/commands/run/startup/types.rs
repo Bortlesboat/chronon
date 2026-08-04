@@ -21,7 +21,7 @@ use chronon_python_engine::runtime::detect_python_version_from_executable;
 
 use super::discovery::classify_process_executable;
 use super::error::StartupError;
-use super::RunOptions;
+use crate::cli::{CaptureOptions, ProfileMode};
 
 const FIX_RETRY_PYTHON_OR_NATIVE: &str = "Retry with a Python process that stays alive long enough to sample, or use `--mode wall` / `--mode cpu` with `--native` for non-Python targets.";
 const FIX_USE_NATIVE_MODE: &str =
@@ -51,15 +51,15 @@ impl StartupProbeFailure {
     }
 }
 
-pub(crate) struct StartupTarget {
-    pub(crate) pid: i32,
-    pub(crate) unwinder: AnyUnwinder,
+pub(in crate::cli::commands::run) struct StartupTarget {
+    pub(in crate::cli::commands::run) pid: i32,
+    pub(in crate::cli::commands::run) unwinder: AnyUnwinder,
     /// Exit status consumed by traced-startup cleanup, if any.
-    pub(crate) recorded_startup_exit: Option<ProcessExit>,
+    pub(in crate::cli::commands::run) recorded_startup_exit: Option<ProcessExit>,
 }
 
 impl StartupTarget {
-    pub(crate) fn new(pid: i32, unwinder: AnyUnwinder) -> Self {
+    pub(in crate::cli::commands::run) fn new(pid: i32, unwinder: AnyUnwinder) -> Self {
         Self {
             pid,
             unwinder,
@@ -72,14 +72,14 @@ impl StartupTarget {
 ///
 /// Chronon supports the obvious case only: the wrapper has exactly one Python
 /// child. Multi-child wrappers error out (see `multiple_python_children_error`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ForkedChildPolicy {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::cli::commands::run) enum ForkedChildPolicy {
     Ignore,
     Follow,
 }
 
 impl ForkedChildPolicy {
-    pub(crate) fn for_launch_kind(launch_kind: ExecutableKind) -> Self {
+    pub(in crate::cli::commands::run) fn for_launch_kind(launch_kind: ExecutableKind) -> Self {
         if matches!(launch_kind, ExecutableKind::PythonBinary) {
             Self::Ignore
         } else {
@@ -93,10 +93,12 @@ impl ForkedChildPolicy {
 /// Captures everything the loop needs to create unwinders and decide on
 /// fallback behavior, without holding mutable references to the child.
 #[derive(Clone, Copy)]
-pub(crate) struct StartupProbeContext<'a> {
+pub(in crate::cli::commands::run) struct StartupProbeContext<'a> {
     pub(super) executable: &'a str,
     pub(super) launch_kind: ExecutableKind,
-    pub(super) opts: &'a RunOptions,
+    pub(super) mode: ProfileMode,
+    pub(super) native: bool,
+    pub(super) native_only: bool,
     unwinder_config: UnwinderConfig,
     startup_timeout: Duration,
     forked_child_policy: ForkedChildPolicy,
@@ -104,10 +106,10 @@ pub(crate) struct StartupProbeContext<'a> {
 
 impl<'a> StartupProbeContext<'a> {
     /// Build a context from the spawn request parameters.
-    pub(crate) fn new(
+    pub(in crate::cli::commands::run) fn new(
         executable: &'a str,
         launch_kind: ExecutableKind,
-        opts: &'a RunOptions,
+        capture: CaptureOptions,
         unwinder_config: UnwinderConfig,
         startup_timeout: Duration,
         forked_child_policy: ForkedChildPolicy,
@@ -115,7 +117,9 @@ impl<'a> StartupProbeContext<'a> {
         Self {
             executable,
             launch_kind,
-            opts,
+            mode: capture.mode(),
+            native: capture.native(),
+            native_only: capture.native_only(),
             unwinder_config,
             startup_timeout,
             forked_child_policy,
@@ -186,7 +190,7 @@ impl<'a> StartupProbeContext<'a> {
         // during startup probing must win over follow-up runtime checks.
         let unsupported = detected_unsupported_python_runtime(pid);
 
-        if self.opts.capture.mode().requires_python() {
+        if self.mode.requires_python() {
             if let Some(message) = unsupported {
                 return Err(StartupError::unsupported_python(message));
             }
@@ -194,18 +198,18 @@ impl<'a> StartupProbeContext<'a> {
                 ExecutableKind::PythonBinary | ExecutableKind::Unknown => {
                     let summary = format!(
                         "The target process never became the Python runtime required by `--mode {}`.",
-                        self.opts.capture.mode().name()
+                        self.mode.name()
                     );
                     let detail = match last_python_err {
                         Some(e) => format!(
                             "Chronon observed `{}`, but startup probing never found a Python runtime suitable for `--mode {}`. {e}",
                             self.executable,
-                            self.opts.capture.mode().name(),
+                            self.mode.name(),
                         ),
                         None => format!(
                             "Chronon observed `{}`, but startup probing never found a Python runtime suitable for `--mode {}`.",
                             self.executable,
-                            self.opts.capture.mode().name()
+                            self.mode.name()
                         ),
                     };
                     StartupError::direct(summary, detail, FIX_RETRY_PYTHON_OR_NATIVE)
@@ -215,18 +219,18 @@ impl<'a> StartupProbeContext<'a> {
                         Some(e) => format!(
                             "`{}` did not expose a Python runtime for `--mode {}`. {e}",
                             self.executable,
-                            self.opts.capture.mode().name(),
+                            self.mode.name(),
                         ),
                         None => format!(
                             "`{}` is a native executable, not a Python process, so `--mode {}` cannot work.",
                             self.executable,
-                            self.opts.capture.mode().name(),
+                            self.mode.name(),
                         ),
                     };
                     StartupError::direct(
                         format!(
                             "The target process is not a Python process, so `--mode {}` cannot work.",
-                            self.opts.capture.mode().name()
+                            self.mode.name()
                         ),
                         detail,
                         FIX_USE_NATIVE_MODE,
@@ -234,7 +238,7 @@ impl<'a> StartupProbeContext<'a> {
                 }
             });
         }
-        if !self.opts.capture.native() {
+        if !self.native {
             if let Some(message) = unsupported {
                 return Err(StartupError::unsupported_python(message));
             }

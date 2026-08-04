@@ -290,19 +290,17 @@ dependencies = [
  "chronon-process",
  "chronon-python-engine",
  "chronon-suspend",
+ "chronon-test-support",
  "chronon-unwind",
  "clap",
  "colored",
- "core-foundation",
  "ctrlc",
  "divan",
  "indicatif",
  "libc",
- "mach2",
  "miette",
  "mimalloc",
  "nix 0.29.0",
- "reqwest",
  "rustc-hash",
  "scopeguard",
  "serde",
@@ -329,7 +327,6 @@ dependencies = [
  "httpdate",
  "inferno",
  "itoa",
- "memchr",
  "prost",
  "reqwest",
  "rustc-hash",
@@ -347,7 +344,6 @@ version = "0.9.1"
 dependencies = [
  "bytemuck",
  "chronon-process",
- "chronon-suspend",
  "flate2",
  "framehop",
  "gimli 0.32.3",
@@ -394,6 +390,7 @@ version = "0.9.1"
 dependencies = [
  "chronon",
  "chronon-formats",
+ "chronon-process",
  "pyo3",
  "thiserror",
 ]
@@ -404,6 +401,7 @@ version = "0.9.1"
 dependencies = [
  "bytemuck",
  "chronon-process",
+ "chronon-test-support",
  "goblin",
  "libc",
  "mach2",
@@ -429,6 +427,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronon-test-support"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "chronon-process",
+ "libc",
+ "mach2",
+]
+
+[[package]]
 name = "chronon-unwind"
 version = "0.9.1"
 dependencies = [
@@ -437,7 +445,7 @@ dependencies = [
  "chronon-process",
  "chronon-python-engine",
  "chronon-suspend",
- "core-foundation",
+ "chronon-test-support",
  "libc",
  "mach2",
  "rustc-hash",

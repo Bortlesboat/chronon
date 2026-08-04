@@ -93,7 +93,7 @@ pub(super) struct Label {
     #[prost(int64, tag = "3")]
     pub(super) num: i64,
     #[prost(int64, tag = "4")]
-    pub(super) num_unit: i64,
+    num_unit: i64,
 }
 
 #[derive(Clone, PartialEq, Message)]

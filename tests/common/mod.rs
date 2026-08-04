@@ -1,4 +1,5 @@
 //! Shared test utilities for chronon integration tests.
+#![allow(dead_code, unused_imports)]
 
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -6,16 +7,59 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 mod chronon_binary_path;
-pub use chronon_binary_path::chronon_binary_path;
+pub(crate) use chronon_binary_path::chronon_binary_path;
 
 const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[allow(dead_code)]
-pub const CONTROL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-pub const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+pub(crate) const CONTROL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-pub trait ChildWaitTimeout {
+pub(crate) fn retry_with_backoff<T, E, F>(max_tries: usize, mut f: F) -> Result<T, E>
+where
+    F: FnMut() -> Result<T, E>,
+{
+    let mut delay = Duration::from_millis(50);
+    for attempt in 0..max_tries {
+        match f() {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt + 1 == max_tries => return Err(error),
+            Err(_) => {
+                std::thread::sleep(delay);
+                delay = std::cmp::min(delay * 2, Duration::from_secs(1));
+            }
+        }
+    }
+    unreachable!()
+}
+
+pub(crate) fn run_chronon(args: &[&str]) -> std::process::Output {
+    Command::new(chronon_binary_path())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("Failed to execute chronon")
+}
+
+pub(crate) fn combined_output(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+pub(crate) fn read_json_file(path: &str) -> serde_json::Value {
+    let content = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("Failed to read file '{path}': {error}"));
+    serde_json::from_str(&content).unwrap_or_else(|error| {
+        let preview: String = content.chars().take(500).collect();
+        panic!("Failed to parse JSON: {error}\nContent preview: {preview}")
+    })
+}
+
+pub(crate) trait ChildWaitTimeout {
     fn wait_timeout(
         &mut self,
         timeout: Duration,
@@ -46,7 +90,7 @@ impl ChildWaitTimeout for std::process::Child {
 /// The socket's own read timeout should be set shorter than `timeout` so that
 /// `read_line` returns `WouldBlock`/`TimedOut` periodically, giving us a chance
 /// to check the wall-clock deadline.
-pub fn read_line_with_timeout<R: std::io::BufRead>(
+pub(crate) fn read_line_with_timeout<R: std::io::BufRead>(
     reader: &mut R,
     buf: &mut String,
     timeout: Duration,
@@ -78,8 +122,7 @@ pub fn read_line_with_timeout<R: std::io::BufRead>(
     }
 }
 
-#[allow(dead_code)]
-pub fn wait_for_path(path: &std::path::Path, timeout: Duration, context: &str) {
+pub(crate) fn wait_for_path(path: &std::path::Path, timeout: Duration, context: &str) {
     let start = std::time::Instant::now();
     while !path.exists() {
         assert!(
@@ -97,8 +140,7 @@ pub fn wait_for_path(path: &std::path::Path, timeout: Duration, context: &str) {
 /// `wait_for_path` alone misses under load. Genuine startup failures still
 /// surface at timeout.
 #[cfg(unix)]
-#[allow(dead_code)]
-pub fn connect_unix_with_retry(
+pub(crate) fn connect_unix_with_retry(
     path: &std::path::Path,
     timeout: Duration,
     context: &str,
@@ -125,7 +167,7 @@ pub fn connect_unix_with_retry(
     }
 }
 
-pub fn python_path() -> String {
+pub(crate) fn python_path() -> String {
     std::env::var("CHRONON_TEST_PYTHON").expect(
         "CHRONON_TEST_PYTHON environment variable must be set to Python 3.12+ interpreter path",
     )
@@ -134,7 +176,7 @@ pub fn python_path() -> String {
 #[must_use]
 /// # Panics
 /// Panics if binding to an ephemeral port fails.
-pub fn create_server_socket_ephemeral() -> (TcpListener, u16) {
+pub(crate) fn create_server_socket_ephemeral() -> (TcpListener, u16) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to ephemeral port");
     let port = listener
         .local_addr()
@@ -150,7 +192,7 @@ pub fn create_server_socket_ephemeral() -> (TcpListener, u16) {
 ///
 /// # Errors
 /// Returns an error if no connection arrives before timeout.
-pub fn accept_with_timeout(listener: &TcpListener) -> Result<TcpStream, String> {
+pub(crate) fn accept_with_timeout(listener: &TcpListener) -> Result<TcpStream, String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("Failed to set nonblocking accept: {e}"))?;
@@ -186,13 +228,16 @@ pub fn accept_with_timeout(listener: &TcpListener) -> Result<TcpStream, String> 
 
 /// # Errors
 /// Returns an error if the expected signal is not received within the timeout.
-pub fn wait_for_signal(stream: &mut TcpStream, expected: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn wait_for_signal(stream: &mut TcpStream, expected: &[u8]) -> Result<Vec<u8>, String> {
     wait_for_signals(stream, &[expected])
 }
 
 /// # Errors
 /// Returns an error if not all expected signals are received within the timeout.
-pub fn wait_for_signals(stream: &mut TcpStream, expected: &[&[u8]]) -> Result<Vec<u8>, String> {
+pub(crate) fn wait_for_signals(
+    stream: &mut TcpStream,
+    expected: &[&[u8]],
+) -> Result<Vec<u8>, String> {
     stream
         .set_read_timeout(Some(SHORT_TIMEOUT))
         .map_err(|e| format!("Failed to set timeout: {e}"))?;
@@ -241,7 +286,7 @@ pub fn wait_for_signals(stream: &mut TcpStream, expected: &[&[u8]]) -> Result<Ve
 }
 
 #[must_use]
-pub fn socket_ready_script(port: u16, sleep_secs: u64) -> String {
+fn socket_ready_script(port: u16, sleep_secs: u64) -> String {
     format!(
         r"
 import socket, time
@@ -256,7 +301,7 @@ time.sleep({sleep_secs})
 /// # Panics
 /// Panics if setting up the Python fixture or socket connection fails.
 #[must_use]
-pub fn setup_python_with_socket(sleep_secs: u64) -> (PythonFixture, TcpStream) {
+pub(crate) fn setup_python_with_socket(sleep_secs: u64) -> (PythonFixture, TcpStream) {
     let (listener, port) = create_server_socket_ephemeral();
     let script = socket_ready_script(port, sleep_secs);
     let fixture = PythonFixture::spawn_script(&script);
@@ -265,7 +310,7 @@ pub fn setup_python_with_socket(sleep_secs: u64) -> (PythonFixture, TcpStream) {
     (fixture, stream)
 }
 
-pub struct PythonFixture {
+pub(crate) struct PythonFixture {
     child: Child,
     pid: i32,
     _temp_dir: tempfile::TempDir,
@@ -276,14 +321,14 @@ impl PythonFixture {
     #[must_use]
     /// # Panics
     /// Panics if the Python process cannot be spawned.
-    pub fn spawn_script(script: &str) -> Self {
+    pub(crate) fn spawn_script(script: &str) -> Self {
         Self::spawn_script_named(script, "test_script.py")
     }
 
     #[must_use]
     /// # Panics
     /// Panics if the Python process cannot be spawned.
-    pub fn spawn_script_named(script: &str, file_name: &str) -> Self {
+    pub(crate) fn spawn_script_named(script: &str, file_name: &str) -> Self {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp directory");
         let script_path = temp_dir.path().join(file_name);
         std::fs::write(&script_path, script).expect("Failed to write script");
@@ -327,11 +372,11 @@ impl PythonFixture {
     }
 
     #[must_use]
-    pub fn pid(&self) -> i32 {
+    pub(crate) fn pid(&self) -> i32 {
         self.pid
     }
 
-    pub fn kill(&mut self) -> std::io::Result<()> {
+    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
         self.child.kill()
     }
 

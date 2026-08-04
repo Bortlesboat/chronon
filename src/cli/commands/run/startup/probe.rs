@@ -54,7 +54,6 @@ const CHILD_PROBE_INTERVAL: Duration = Duration::from_millis(10);
 /// single-Python-child wrapper path.
 const PYTHON_CHILDREN_STABILITY_PROBES: usize = 20;
 
-#[derive(Debug)]
 struct StartupDebugProgress {
     started_at: Instant,
     last_reported_at: Option<Instant>,
@@ -95,7 +94,7 @@ impl StartupDebugProgress {
 }
 
 /// Outcome of the startup loop state machine.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum StartupLoopOutcome {
     /// Python detected and `try_create` returned `true`.
     Created,
@@ -103,7 +102,6 @@ enum StartupLoopOutcome {
     TimedOut,
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum StartupLoopAction {
     RetryNow,
     SleepUntilNextSample,
@@ -334,7 +332,7 @@ pub(super) fn probe_startup(
         pid,
         executable = context.executable,
         launch_kind = ?context.launch_kind,
-        mode = context.opts.capture.mode().name(),
+        mode = context.mode.name(),
         startup_timeout = ?context.startup_timeout(),
         retry_interval = ?STARTUP_PROBE_RETRY_INTERVAL,
         "startup probing configured"
@@ -484,7 +482,7 @@ pub(super) fn finish_startup_probe(
             // We're giving up — dump the full runtime-search diagnostics once
             // so the user can see what state the target was actually in.
             #[cfg(target_os = "linux")]
-            chronon_python_engine::runtime::search::dump_runtime_search_diagnostics(
+            chronon_python_engine::runtime::dump_runtime_search_diagnostics(
                 pid,
                 "PyRuntime",
                 "python",
@@ -561,7 +559,7 @@ mod tests {
     use chronon_suspend::spawn_tracing::SpawnTraceError;
     use chronon_suspend::ProcessExit;
 
-    use crate::cli::commands::run::RunOptions;
+    use crate::cli::CaptureOptions;
 
     use super::super::discovery::is_benign_child_cleanup_error;
     use super::super::error::StartupError;
@@ -681,17 +679,12 @@ mod tests {
         )));
     }
 
-    fn run_options() -> RunOptions {
-        RunOptions::default()
-    }
-
     #[test]
     fn initial_attach_timeout_has_two_second_floor() {
-        let opts = run_options();
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
             ExecutableKind::Unknown,
-            &opts,
+            CaptureOptions::default(),
             chronon::UnwinderConfig::default(),
             Duration::from_millis(500),
             ForkedChildPolicy::Ignore,
@@ -703,11 +696,10 @@ mod tests {
 
     #[test]
     fn initial_attach_timeout_respects_larger_probe_timeout() {
-        let opts = run_options();
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
             ExecutableKind::Unknown,
-            &opts,
+            CaptureOptions::default(),
             chronon::UnwinderConfig::default(),
             Duration::from_secs(5),
             ForkedChildPolicy::Ignore,
@@ -718,11 +710,10 @@ mod tests {
 
     #[test]
     fn traced_attach_starts_probe_deadline_after_attach_returns() {
-        let opts = run_options();
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
             ExecutableKind::Unknown,
-            &opts,
+            CaptureOptions::default(),
             chronon::UnwinderConfig::default(),
             Duration::from_millis(120),
             ForkedChildPolicy::Ignore,
@@ -745,12 +736,12 @@ mod tests {
 
     #[test]
     fn non_python_native_request_requires_native_only() {
-        let mut opts = run_options();
-        opts.capture.enable_native();
+        let mut capture = CaptureOptions::default();
+        capture.enable_native();
         let context = StartupProbeContext::new(
             "/usr/bin/sleep",
             ExecutableKind::NativeBinary,
-            &opts,
+            capture,
             chronon::UnwinderConfig::default(),
             Duration::from_millis(500),
             ForkedChildPolicy::Ignore,
@@ -775,11 +766,11 @@ mod tests {
         assert!(fix.contains("--native-only"));
     }
 
-    fn assert_permission_fallback(opts: &RunOptions, mode: &str) {
+    fn assert_permission_fallback(capture: CaptureOptions, mode: &str) {
         let context = StartupProbeContext::new(
             "/usr/bin/python3",
             ExecutableKind::PythonBinary,
-            opts,
+            capture,
             chronon::UnwinderConfig::default(),
             Duration::from_millis(500),
             ForkedChildPolicy::Ignore,
@@ -819,15 +810,14 @@ mod tests {
 
     #[test]
     fn python_startup_permission_denied_stays_permission_denied() {
-        let opts = run_options();
-        assert_permission_fallback(&opts, "python");
+        assert_permission_fallback(CaptureOptions::default(), "python");
     }
 
     #[test]
     fn native_startup_permission_denied_stays_permission_denied() {
-        let mut opts = run_options();
-        opts.capture.enable_native();
-        assert_permission_fallback(&opts, "native");
+        let mut capture = CaptureOptions::default();
+        capture.enable_native();
+        assert_permission_fallback(capture, "native");
     }
 
     #[test]

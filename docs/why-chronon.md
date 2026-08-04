@@ -66,7 +66,7 @@ However, it has no native C/Rust frame unwinding and does not support core dump 
 
 [^1]: "Low overhead" here means at sustained high sample rates (10+ kHz). At moderate rates (~100 Hz), all external profilers in the table have low overhead in their non-blocking modes.
 [^2]: Samples are streamed to disk incrementally during profiling. py-spy buffers all samples in memory until the session ends, so profiler RAM usage grows linearly with session length.
-[^3]: Capture registers + stack memory, resume the target immediately, unwind asynchronously in the profiler process. py-spy and Austin hold the target paused during the entire unwind.
+[^3]: Linux captures registers and stack memory, resumes the target immediately, then unwinds in the profiler process. macOS performs the raw frame walk while stopped because it may need additional task-memory reads, then resumes before symbolization. py-spy and Austin hold the target paused during their entire unwind.
 [^4]: Chronon tracks 5 per-sample flags (GIL held, on-CPU, in GC, has exception, GIL requested). py-spy exposes 2 (GIL holder, idle/active).
 [^5]: py-spy's `dump --locals` shows local variable names and basic `repr()` values for a limited set of types. It requires a live process (no core dump support) and pauses the target to call into the interpreter. Chronon reads raw `PyObject` memory without executing any code, handles more types (dicts with combined/split storage, sets, frozensets, bytes, nested containers with bounded traversal and cycle detection), and works on both live processes and core dumps.
 [^6]: Via CPython's `_Py_DebugOffsets` metadata (3.12+). py-spy requires per-version `bindgen` struct definitions for each CPython release.

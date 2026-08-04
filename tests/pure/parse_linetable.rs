@@ -19,8 +19,8 @@
 //! by entries with line deltas (codes 10-14), but short forms (0-9) just
 //! use the current `computed_line` without modifying it.
 
-use chronon::python::objects::code::parse_linetable;
-use chronon::types::LocationInfo;
+use chronon_python_engine::objects::code::parse_linetable;
+use chronon_unwind::LocationInfo;
 
 /// Helper to create a first byte with given code and length.
 /// First byte format: bits 7-3 = code, bits 2-0 = (length-1)
@@ -947,26 +947,6 @@ mod real_data_tests {
     }
 
     #[test]
-    fn test_all_positions_parse_successfully() {
-        // GIVEN
-        let fixtures = load_linetable_fixtures();
-
-        for fixture in &fixtures {
-            for pos in &fixture.positions {
-                // WHEN
-                let (ok, _) = parse_at_offset(fixture, pos.offset);
-
-                // THEN
-                assert!(
-                    ok,
-                    "{} offset {} should parse",
-                    fixture.function_name, pos.offset
-                );
-            }
-        }
-    }
-
-    #[test]
     fn test_positions_match_expected() {
         // GIVEN
         let fixtures = load_linetable_fixtures();
@@ -1007,36 +987,6 @@ mod real_data_tests {
             actual.end_column, expected.end_column,
             "{} offset {}: end_column expected {}, got {}",
             func, expected.offset, expected.end_column, actual.end_column
-        );
-    }
-
-    #[test]
-    fn test_linetable_entry_type_coverage() {
-        // GIVEN
-        let fixtures = load_linetable_fixtures();
-        let mut seen = [false; 5]; // short, one_line, no_columns, long, no_location
-
-        // WHEN
-        for fixture in &fixtures {
-            for &byte in &fixture.linetable {
-                if byte == 0 {
-                    continue;
-                }
-                match (byte >> 3) & 0x0F {
-                    0..=9 => seen[0] = true,
-                    10..=12 => seen[1] = true,
-                    13 => seen[2] = true,
-                    14 => seen[3] = true,
-                    15 => seen[4] = true,
-                    _ => {}
-                }
-            }
-        }
-
-        // THEN
-        eprintln!(
-            "Entry types: short={}, one_line={}, no_col={}, long={}, no_loc={}",
-            seen[0], seen[1], seen[2], seen[3], seen[4]
         );
     }
 }

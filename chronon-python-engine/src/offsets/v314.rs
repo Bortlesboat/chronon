@@ -15,11 +15,14 @@ use super::common::{
 
 wire_offsets! {
     /// Python 3.14 interpreter-state offset group in wire order.
-    pub struct InterpreterStateOffsets314 -> InterpreterStateOffsets {
-        present {
-            size, id, next, threads_head, threads_main, gc, imports_modules, sysdict, builtins,
-            ceval_gil, gil_runtime_state, gil_runtime_state_enabled, gil_runtime_state_locked,
-            gil_runtime_state_holder, code_object_generation, tlbc_generation,
+    pub(super) struct InterpreterStateOffsets314 -> InterpreterStateOffsets {
+        fields {
+            size: store, id: store, next: store, threads_head: store, threads_main: store,
+            gc: store, imports_modules: ignore, sysdict: validate, builtins: validate,
+            ceval_gil: validate, gil_runtime_state: validate,
+            gil_runtime_state_enabled: ignore, gil_runtime_state_locked: store,
+            gil_runtime_state_holder: store, code_object_generation: store,
+            tlbc_generation: store,
         }
         missing {}
     }
@@ -28,10 +31,10 @@ wire_offsets! {
 wire_offsets! {
     /// Python 3.14 thread-state offset group in wire order.
     /// GIL and exception-status offsets first appear in the 3.15 wire group.
-    pub struct ThreadStateOffsets314 -> ThreadStateOffsets {
-        present {
-            size, prev, next, interp, current_frame, thread_id, native_thread_id, datastack_chunk,
-            status,
+    pub(super) struct ThreadStateOffsets314 -> ThreadStateOffsets {
+        fields {
+            size: store, prev: validate, next: store, interp: store, current_frame: store,
+            thread_id: store, native_thread_id: store, datastack_chunk: store, status: store,
         }
         missing {
             base_frame, last_profiled_frame, last_profiled_frame_seq, holds_gil, gil_requested,
@@ -42,7 +45,7 @@ wire_offsets! {
 
 wire_offsets! {
     /// Python 3.14 interpreter-frame offset group in wire order.
-    pub struct InterpreterFrameOffsets314 -> InterpreterFrameOffsets {
+    pub(super) struct InterpreterFrameOffsets314 -> InterpreterFrameOffsets {
         present {
             size, previous, executable, instr_ptr, localsplus, owner, stackpointer, tlbc_index,
         }
@@ -52,10 +55,11 @@ wire_offsets! {
 
 wire_offsets! {
     /// Python 3.14 code-object offset group in wire order.
-    pub struct CodeObjectOffsets314 -> CodeObjectOffsets {
-        present {
-            size, filename, name, qualname, linetable, firstlineno, argcount, localsplusnames,
-            localspluskinds, co_code_adaptive, co_tlbc,
+    pub(super) struct CodeObjectOffsets314 -> CodeObjectOffsets {
+        fields {
+            size: store, filename: store, name: validate, qualname: store, linetable: store,
+            firstlineno: store, argcount: store, localsplusnames: store,
+            localspluskinds: store, co_code_adaptive: store, co_tlbc: store,
         }
         missing {}
     }
@@ -63,43 +67,45 @@ wire_offsets! {
 
 wire_offsets! {
     /// Python 3.14 garbage-collector offset group in wire order.
-    pub struct GCOffsets314 -> GCOffsets {
-        present { size, collecting }
-        missing { frame, generation_stats_size, generation_stats }
+    pub(super) struct GCOffsets314 -> GCOffsets {
+        fields { size: store, collecting: store }
+        missing { frame }
     }
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct PyDebugOffsets314 {
-    pub cookie: [u8; 8],
-    pub version: u64,
-    pub free_threaded: u64,
-    pub runtime_state: WireRuntimeStateOffsets,
-    pub interpreter_state: InterpreterStateOffsets314,
-    pub thread_state: ThreadStateOffsets314,
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct PyDebugOffsets314 {
+    pub(super) cookie: [u8; 8],
+    pub(super) version: u64,
+    pub(super) free_threaded: u64,
+    pub(super) runtime_state: WireRuntimeStateOffsets,
+    pub(super) interpreter_state: InterpreterStateOffsets314,
+    pub(super) thread_state: ThreadStateOffsets314,
     // NOTE: err_stackitem is only in 3.15
-    pub interpreter_frame: InterpreterFrameOffsets314,
-    pub code_object: CodeObjectOffsets314,
-    pub pyobject: WirePyObjectOffsets,
-    pub type_object: WireTypeObjectOffsets,
-    pub tuple_object: WireTupleObjectOffsets,
-    pub list_object: WireListObjectOffsets,
-    pub set_object: WireSetObjectOffsets,
-    pub dict_object: WireDictObjectOffsets,
-    pub float_object: WireFloatObjectOffsets,
-    pub long_object: WireLongObjectOffsets,
-    pub bytes_object: WireBytesObjectOffsets,
-    pub unicode_object: WireUnicodeObjectOffsets,
-    pub gc: GCOffsets314,
-    pub gen_object: WireGenObjectOffsets,
-    pub llist_node: WireLlistNodeOffsets,
-    pub debugger_support: WireDebuggerSupportOffsets,
+    pub(super) interpreter_frame: InterpreterFrameOffsets314,
+    pub(super) code_object: CodeObjectOffsets314,
+    pub(super) pyobject: WirePyObjectOffsets,
+    pub(super) type_object: WireTypeObjectOffsets,
+    pub(super) tuple_object: WireTupleObjectOffsets,
+    pub(super) list_object: WireListObjectOffsets,
+    pub(super) set_object: WireSetObjectOffsets,
+    pub(super) dict_object: WireDictObjectOffsets,
+    pub(super) float_object: WireFloatObjectOffsets,
+    pub(super) long_object: WireLongObjectOffsets,
+    pub(super) bytes_object: WireBytesObjectOffsets,
+    pub(super) unicode_object: WireUnicodeObjectOffsets,
+    pub(super) gc: GCOffsets314,
+    pub(super) gen_object: WireGenObjectOffsets,
+    pub(super) llist_node: WireLlistNodeOffsets,
+    pub(super) debugger_support: WireDebuggerSupportOffsets,
 }
 
 /// Convert Python 3.14 debug offsets to canonical format
 #[must_use]
-pub fn convert_to_canonical(src: &PyDebugOffsets314) -> Option<PyDebugOffsets> {
+pub(super) fn convert_to_canonical(src: &PyDebugOffsets314) -> Option<PyDebugOffsets> {
+    src.llist_node.validate().ok()?;
+    src.debugger_support.validate().ok()?;
     Some(PyDebugOffsets {
         cookie: src.cookie,
         version: src.version,
@@ -125,14 +131,12 @@ pub fn convert_to_canonical(src: &PyDebugOffsets314) -> Option<PyDebugOffsets> {
         unicode_object: src.unicode_object.try_into().ok()?,
         gc: src.gc.try_into().ok()?,
         gen_object: Some(src.gen_object.try_into().ok()?),
-        llist_node: Some(src.llist_node.try_into().ok()?),
-        debugger_support: Some(src.debugger_support.try_into().ok()?),
     })
 }
 
 /// Parse Python 3.14 debug offsets
 #[must_use]
-pub fn parse(data: &[u8]) -> Option<PyDebugOffsets> {
+pub(super) fn parse(data: &[u8]) -> Option<PyDebugOffsets> {
     let expected_size = std::mem::size_of::<PyDebugOffsets314>();
     tracing::trace!(
         data_len = data.len(),

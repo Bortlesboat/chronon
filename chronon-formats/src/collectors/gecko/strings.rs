@@ -15,12 +15,6 @@ pub(super) struct StringTable {
     ptr_map: RcStrPtrCache<StringIdx>,
 }
 
-impl Default for StringTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl StringTable {
     #[must_use]
     pub(super) fn new() -> Self {

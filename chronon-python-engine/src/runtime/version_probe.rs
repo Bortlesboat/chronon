@@ -25,22 +25,12 @@ const MAX_VERSION_SCAN_BYTES_PER_REGION: usize = 1024 * 1024;
 #[cfg(not(target_os = "linux"))]
 const MAX_VERSION_SCAN_REGIONS: usize = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VersionSource {
-    MemoryString,
-    BinaryString,
-    LibraryName,
-    ExecutableName,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedPythonVersion {
     pub major: u32,
     pub minor: u32,
     pub patch: Option<u32>,
     pub release_flags: Option<String>,
     pub build_suffix: Option<String>,
-    pub source: VersionSource,
 }
 
 impl DetectedPythonVersion {
@@ -209,29 +199,22 @@ fn rodata_version_regex() -> Option<&'static Regex> {
         .as_ref()
 }
 
-fn version_from_captures(
-    captures: &regex::bytes::Captures<'_>,
-    source: VersionSource,
-) -> Option<DetectedPythonVersion> {
+fn version_from_captures(captures: &regex::bytes::Captures<'_>) -> Option<DetectedPythonVersion> {
     Some(DetectedPythonVersion {
         major: parse_capture_u32(captures, "major")?,
         minor: parse_capture_u32(captures, "minor")?,
         patch: parse_capture_u32(captures, "patch"),
         release_flags: parse_capture_string(captures, "release"),
         build_suffix: parse_capture_string(captures, "build"),
-        source,
     })
 }
 
-fn scan_version_bytes(data: &[u8], source: VersionSource) -> Option<DetectedPythonVersion> {
-    version_from_captures(&version_regex()?.captures(data)?, source)
+fn scan_version_bytes(data: &[u8]) -> Option<DetectedPythonVersion> {
+    version_from_captures(&version_regex()?.captures(data)?)
 }
 
 fn scan_rodata_version(data: &[u8]) -> Option<DetectedPythonVersion> {
-    version_from_captures(
-        &rodata_version_regex()?.captures(data)?,
-        VersionSource::BinaryString,
-    )
+    version_from_captures(&rodata_version_regex()?.captures(data)?)
 }
 
 fn module_basename(path: &str) -> &str {
@@ -271,7 +254,7 @@ fn detect_python_version_from_binary(path: &str) -> Option<DetectedPythonVersion
     let rodata = &data[start..end.min(start + MAX_VERSION_SCAN_BYTES_PER_REGION)];
 
     // Try strict regex first (full sys.version with build info).
-    if let Some(version) = scan_version_bytes(rodata, VersionSource::BinaryString) {
+    if let Some(version) = scan_version_bytes(rodata) {
         return Some(version);
     }
 
@@ -316,7 +299,7 @@ fn detect_python_version_from_binary(path: &str) -> Option<DetectedPythonVersion
 
     for (_, offset, size) in sections.iter().take(MAX_VERSION_SCAN_REGIONS) {
         let bytes = &data[*offset..*offset + *size];
-        if let Some(version) = scan_version_bytes(bytes, VersionSource::BinaryString) {
+        if let Some(version) = scan_version_bytes(bytes) {
             return Some(version);
         }
         if let Some(version) = scan_rodata_version(bytes) {
@@ -339,53 +322,14 @@ fn binary_probe_priority(kind: SectionKind) -> u8 {
 }
 
 #[cfg(test)]
-fn parse_version_from_module_name(name: &str) -> Option<DetectedPythonVersion> {
-    if let Some(version) = parse_version_after_prefix(name, "libpython", VersionSource::LibraryName)
-    {
-        return Some(version);
-    }
-    parse_version_after_prefix(name, "python", VersionSource::ExecutableName)
-}
-
-#[cfg(test)]
-fn parse_version_after_prefix(
-    name: &str,
-    prefix: &str,
-    source: VersionSource,
-) -> Option<DetectedPythonVersion> {
-    let lowered = name.to_ascii_lowercase();
-    let rest = lowered.strip_prefix(prefix)?;
-    let major_end = rest.find(|c: char| !c.is_ascii_digit())?;
-    let major = rest.get(..major_end)?.parse().ok()?;
-
-    let rest = rest.get(major_end..)?;
-    let rest = rest.strip_prefix('.')?;
-    let minor_end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    let minor = rest.get(..minor_end)?.parse().ok()?;
-
-    Some(DetectedPythonVersion {
-        major,
-        minor,
-        patch: None,
-        release_flags: None,
-        build_suffix: None,
-        source,
-    })
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn scans_py_spy_style_version_strings() {
-        let version = scan_version_bytes(
-            b"Python 3.10.0rc1 (tags/v3.10.0rc1, Aug 28 2021, 18:25:40)",
-            VersionSource::MemoryString,
-        )
-        .expect("version should be detected");
+        let version =
+            scan_version_bytes(b"Python 3.10.0rc1 (tags/v3.10.0rc1, Aug 28 2021, 18:25:40)")
+                .expect("version should be detected");
 
         assert_eq!(version.major, 3);
         assert_eq!(version.minor, 10);
@@ -395,11 +339,8 @@ mod tests {
 
     #[test]
     fn scans_pystack_free_threading_version_strings() {
-        let version = scan_version_bytes(
-            b"3.13.0+ experimental free-threading build (Python)",
-            VersionSource::MemoryString,
-        )
-        .expect("version should be detected");
+        let version = scan_version_bytes(b"3.13.0+ experimental free-threading build (Python)")
+            .expect("version should be detected");
 
         assert_eq!(version.major, 3);
         assert_eq!(version.minor, 13);
@@ -410,46 +351,18 @@ mod tests {
     #[test]
     fn scans_full_sys_version_in_binary_data() {
         let data = b"\x00stuff\x0003.11.15+ (main, Oct 24 2022, 18:26:48) [GCC 12.2.0]\x00more";
-        let version = scan_version_bytes(data, VersionSource::BinaryString)
-            .expect("full sys.version string should be detected");
+        let version = scan_version_bytes(data).expect("full sys.version string should be detected");
 
         assert_eq!(version.major, 3);
         assert_eq!(version.minor, 11);
         assert_eq!(version.patch, Some(15));
         assert_eq!(version.build_suffix.as_deref(), Some("+"));
-        assert_eq!(version.source, VersionSource::BinaryString);
     }
 
     #[test]
     fn rejects_bare_version_without_parenthetical() {
-        let result = scan_version_bytes(b"\x0003.11.15+\x00", VersionSource::BinaryString);
+        let result = scan_version_bytes(b"\x0003.11.15+\x00");
         assert!(result.is_none());
-    }
-
-    #[test]
-    fn parses_libpython_module_names() {
-        let version = parse_version_from_module_name("libpython3.11.so.1.0")
-            .expect("version should be parsed");
-
-        assert_eq!(version.major, 3);
-        assert_eq!(version.minor, 11);
-        assert_eq!(version.source, VersionSource::LibraryName);
-    }
-
-    #[test]
-    fn parses_python_executable_names() {
-        let version =
-            parse_version_from_module_name("python3.14t").expect("version should be parsed");
-
-        assert_eq!(version.major, 3);
-        assert_eq!(version.minor, 14);
-        assert_eq!(version.source, VersionSource::ExecutableName);
-    }
-
-    #[test]
-    fn ignores_unversioned_python_names() {
-        assert!(parse_version_from_module_name("python").is_none());
-        assert!(parse_version_from_module_name("libpython.so").is_none());
     }
 
     #[test]
@@ -459,7 +372,6 @@ mod tests {
         assert_eq!(version.major, 3);
         assert_eq!(version.minor, 11);
         assert_eq!(version.patch, Some(15));
-        assert_eq!(version.source, VersionSource::BinaryString);
     }
 
     #[test]

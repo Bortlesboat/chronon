@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chronon_unwind::native::{NativeFrame, NativeSymbol};
-use chronon_unwind::types::FrameInfo;
+use chronon_unwind::FrameInfo;
+use chronon_unwind::{NativeFrame, NativeSymbol};
 use hashbrown::hash_table::Entry;
 use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -23,14 +23,14 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 /// `&InternedString` for free, so cache lookups don't have to clone.
 #[derive(Clone)]
 #[repr(transparent)]
-pub struct InternedString(Rc<str>);
+pub(super) struct InternedString(Rc<str>);
 
 impl InternedString {
     /// Borrow as the underlying `Rc<str>`. Lets external caches keyed by
     /// `Rc::as_ptr` (such as [`StringHashCache`]) share this string's memo.
     #[inline]
     #[must_use]
-    pub fn as_rc(&self) -> &Rc<str> {
+    fn as_rc(&self) -> &Rc<str> {
         &self.0
     }
 
@@ -38,7 +38,7 @@ impl InternedString {
     /// allocating. Sound because of `#[repr(transparent)]`.
     #[inline]
     #[must_use]
-    pub fn from_rc(rc: &Rc<str>) -> &Self {
+    fn from_rc(rc: &Rc<str>) -> &Self {
         // SAFETY: `#[repr(transparent)]` guarantees that `InternedString`
         // and `Rc<str>` have the same layout.
         unsafe { &*(rc as *const Rc<str>).cast::<Self>() }
@@ -68,7 +68,7 @@ impl Hash for InternedString {
 /// on different return addresses inside the same function are one flame node,
 /// not siblings.
 #[derive(Eq, PartialEq, Hash, Clone)]
-pub enum FrameKey {
+pub(super) enum FrameKey {
     Python {
         func: InternedString,
         file: InternedString,
@@ -90,7 +90,7 @@ pub enum FrameKey {
 /// Borrowed counterpart to [`FrameKey`] for cache lookups that don't want to
 /// pay an `Rc::clone` per probe.
 #[derive(Clone, Copy)]
-pub enum FrameKeyRef<'a> {
+pub(super) enum FrameKeyRef<'a> {
     Python {
         func: &'a InternedString,
         file: &'a InternedString,
@@ -117,7 +117,7 @@ impl FrameKeyRef<'_> {
     /// True when `self` and `key` would compare equal as owned [`FrameKey`]s.
     #[inline]
     #[must_use]
-    pub fn matches(&self, key: &FrameKey) -> bool {
+    pub(super) fn matches(&self, key: &FrameKey) -> bool {
         match (*self, key) {
             (
                 Self::Python {
@@ -161,8 +161,8 @@ impl FrameKeyRef<'_> {
     /// `Rc<str>` rather than reallocating. Called only on cache miss.
     #[inline]
     #[must_use]
-    pub fn to_owned_key(&self) -> FrameKey {
-        match *self {
+    fn to_owned_key(self) -> FrameKey {
+        match self {
             Self::Python {
                 func,
                 file,
@@ -195,7 +195,7 @@ impl FrameKeyRef<'_> {
 impl<'a> FrameKeyRef<'a> {
     #[inline]
     #[must_use]
-    pub fn from_python(frame: &'a FrameInfo) -> Self {
+    pub(super) fn from_python(frame: &'a FrameInfo) -> Self {
         Self::Python {
             func: InternedString::from_rc(&frame.func_name),
             file: InternedString::from_rc(&frame.file_name),
@@ -206,7 +206,7 @@ impl<'a> FrameKeyRef<'a> {
 
     #[inline]
     #[must_use]
-    pub fn from_native_symbol(sym: &'a NativeSymbol) -> Self {
+    pub(super) fn from_native_symbol(sym: &'a NativeSymbol) -> Self {
         Self::NativeSymbol {
             name: InternedString::from_rc(&sym.name),
             module: InternedString::from_rc(&sym.module),
@@ -226,7 +226,7 @@ impl<'a> FrameKeyRef<'a> {
     /// [`Self::NativeAddress`] (raw PC fallback).
     #[inline]
     #[must_use]
-    pub fn from_native_frame(frame: &'a NativeFrame) -> Self {
+    pub(super) fn from_native_frame(frame: &'a NativeFrame) -> Self {
         match frame.symbol.as_ref() {
             Some(sym) => Self::from_native_symbol(sym),
             None => Self::NativeAddress { pc: frame.pc },
@@ -239,14 +239,14 @@ impl<'a> FrameKeyRef<'a> {
 /// pattern.
 #[inline]
 #[must_use]
-pub fn unknown_pc_name(pc: u64) -> String {
+pub(super) fn unknown_pc_name(pc: u64) -> String {
     format!("<0x{pc:x}>")
 }
 
 /// Write the unresolved-PC display name into an existing `fmt::Write` buffer.
 /// Lets hot paths reuse a scratch `String` instead of heap-allocating per call.
 #[inline]
-pub fn write_unknown_pc_name(w: &mut impl FmtWrite, pc: u64) -> std::fmt::Result {
+pub(super) fn write_unknown_pc_name(w: &mut impl FmtWrite, pc: u64) -> std::fmt::Result {
     write!(w, "<0x{pc:x}>")
 }
 
@@ -255,21 +255,21 @@ pub fn write_unknown_pc_name(w: &mut impl FmtWrite, pc: u64) -> std::fmt::Result
 /// closure passed to `HashTable::entry` return exactly the hash we stored
 /// originally — without it, table growth would re-bucket entries against a
 /// different hash function and subsequent lookups would miss.
-pub struct FrameSlot {
-    pub key: FrameKey,
-    pub idx: u32,
-    pub hash: u64,
+pub(super) struct FrameSlot {
+    pub(super) key: FrameKey,
+    pub(super) idx: u32,
+    pub(super) hash: u64,
 }
 
 /// Frame interner cache: stores [`FrameSlot`]s and looks up by the borrowed
 /// [`FrameKeyRef`] so the hit path does no `Rc::clone`s.
-pub type FrameKeyTable = HashTable<FrameSlot>;
+pub(super) type FrameKeyTable = HashTable<FrameSlot>;
 
 /// Pointer-keyed memo table for `Rc<str>` values.
 ///
 /// The stored strong `Rc<str>` pins each allocation so an address cannot be
 /// reused for different contents while its memo entry is still live.
-pub(crate) struct RcStrPtrCache<T> {
+pub(super) struct RcStrPtrCache<T> {
     map: FxHashMap<*const (), (Rc<str>, T)>,
 }
 
@@ -283,14 +283,14 @@ impl<T> Default for RcStrPtrCache<T> {
 
 impl<T> RcStrPtrCache<T> {
     #[inline]
-    pub(crate) fn get(&self, s: &Rc<str>) -> Option<&T> {
+    pub(super) fn get(&self, s: &Rc<str>) -> Option<&T> {
         self.map
             .get(&Rc::as_ptr(s).cast::<()>())
             .map(|(_, value)| value)
     }
 
     #[inline]
-    pub(crate) fn get_or_insert_with(
+    pub(super) fn get_or_insert_with(
         &mut self,
         s: &Rc<str>,
         compute: impl FnOnce(&str) -> T,
@@ -304,12 +304,12 @@ impl<T> RcStrPtrCache<T> {
     }
 
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.map.len()
     }
 
     #[inline]
-    pub(crate) fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.map.clear();
     }
 }
@@ -327,7 +327,7 @@ impl<T> RcStrPtrCache<T> {
 /// data address with different contents (ABA) and we'd hand back the previous
 /// occupant's hash.
 #[derive(Default)]
-pub struct StringHashCache {
+pub(super) struct StringHashCache {
     map: RcStrPtrCache<u64>,
 }
 
@@ -336,7 +336,7 @@ const STRING_HASH_CACHE_CAPACITY: usize = 4096;
 impl StringHashCache {
     /// Hash `s` once per unique `Rc<str>` pointer.
     #[inline]
-    pub fn hash_str(&mut self, s: &Rc<str>) -> u64 {
+    pub(super) fn hash_str(&mut self, s: &Rc<str>) -> u64 {
         if let Some(hash) = self.map.get(s) {
             return *hash;
         }
@@ -347,25 +347,13 @@ impl StringHashCache {
             .map
             .get_or_insert_with(s, |s| FxBuildHasher.hash_one::<&str>(s))
     }
-
-    #[cfg(feature = "pyroscope")]
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    #[cfg(feature = "pyroscope")]
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.map.clear();
-    }
 }
 
 /// FxHash of a [`FrameKeyRef`], reusing per-string hashes from `string_cache`
 /// so each unique string is byte-hashed at most once across the whole profile.
 #[inline]
 #[must_use]
-pub fn frame_key_hash(string_cache: &mut StringHashCache, key: &FrameKeyRef<'_>) -> u64 {
+fn frame_key_hash(string_cache: &mut StringHashCache, key: &FrameKeyRef<'_>) -> u64 {
     #[inline]
     fn write_str(h: &mut impl Hasher, c: &mut StringHashCache, s: &InternedString) {
         h.write_u64(c.hash_str(s.as_rc()));
@@ -412,7 +400,7 @@ pub fn frame_key_hash(string_cache: &mut StringHashCache, key: &FrameKeyRef<'_>)
 /// Cache hits perform no `Rc::clone`s; the miss path clones each held
 /// `Rc<str>` exactly once and runs `build` to materialize the new frame.
 #[inline]
-pub fn intern_frame<F>(
+pub(super) fn intern_frame<F>(
     table: &mut FrameKeyTable,
     string_cache: &mut StringHashCache,
     key_ref: &FrameKeyRef<'_>,
@@ -440,11 +428,11 @@ where
 /// element. Call [`Separator::next`] before writing each element: it writes a
 /// comma for every call but the first.
 #[derive(Default)]
-pub struct Separator(bool);
+pub(crate) struct Separator(bool);
 
 impl Separator {
     #[inline]
-    pub fn next(&mut self, w: &mut impl IoWrite) -> io::Result<()> {
+    pub(crate) fn next(&mut self, w: &mut impl IoWrite) -> io::Result<()> {
         if std::mem::replace(&mut self.0, true) {
             w.write_all(b",")?;
         }
@@ -453,7 +441,7 @@ impl Separator {
 }
 
 #[inline]
-pub fn write_escaped_json(writer: &mut impl IoWrite, s: &str) -> io::Result<()> {
+pub(super) fn write_escaped_json(writer: &mut impl IoWrite, s: &str) -> io::Result<()> {
     let bytes = s.as_bytes();
     let mut start = 0usize;
 
@@ -520,7 +508,7 @@ fn write_optional_string_field(
 }
 
 /// Write capture metadata as a JSON object value.
-pub fn write_capture_metadata_json(
+pub(crate) fn write_capture_metadata_json(
     writer: &mut impl IoWrite,
     metadata: &crate::collectors::capture::CaptureMetadata,
 ) -> io::Result<()> {
@@ -670,10 +658,10 @@ impl Drop for TemporaryFileGuard {
 /// the process id through `u32` prevents negative ids from sign-extending into
 /// the unused high bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ThreadKey(u128);
+pub(super) struct ThreadKey(u128);
 
 impl ThreadKey {
-    pub(crate) fn from_profile_ids(
+    pub(super) fn from_profile_ids(
         thread_id: chronon_unwind::NativeThreadId,
         process_id: crate::collectors::binary_format::ProfileProcessId,
     ) -> Self {
@@ -683,33 +671,33 @@ impl ThreadKey {
     /// Combine a process id and its native thread id.
     #[inline]
     #[must_use]
-    pub fn new(process_id: i32, thread_id: u64) -> Self {
+    pub(super) fn new(process_id: i32, thread_id: u64) -> Self {
         Self::from_wire(process_id as u32, thread_id)
     }
 
     #[inline]
     #[must_use]
-    pub(crate) fn from_wire(process_id: u32, thread_id: u64) -> Self {
+    pub(super) fn from_wire(process_id: u32, thread_id: u64) -> Self {
         Self((u128::from(process_id) << 64) | u128::from(thread_id))
     }
 
     #[inline]
     #[must_use]
-    pub(crate) fn process_id(self) -> u32 {
+    pub(super) fn process_id(self) -> u32 {
         (self.0 >> 64) as u32
     }
 
     /// Return the native thread id stored in this key.
     #[inline]
     #[must_use]
-    pub fn tid(self) -> u64 {
+    pub(super) fn tid(self) -> u64 {
         self.0 as u64
     }
 
     /// Return whether the thread id matches its process id.
     #[inline]
     #[must_use]
-    pub fn is_main_thread(self) -> bool {
+    pub(super) fn is_main_thread(self) -> bool {
         self.tid() == u64::from(self.process_id())
     }
 }
@@ -721,19 +709,19 @@ impl std::fmt::Display for ThreadKey {
 }
 
 #[inline]
-pub fn remove_file_quiet(path: &Path) {
+pub(super) fn remove_file_quiet(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
 #[inline]
-pub fn stream_file(writer: &mut impl IoWrite, path: &Path) -> io::Result<()> {
+pub(super) fn stream_file(writer: &mut impl IoWrite, path: &Path) -> io::Result<()> {
     let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
     std::io::copy(&mut file, writer)?;
     Ok(())
 }
 
 #[inline]
-pub fn read_u64_opt(
+pub(super) fn read_u64_opt(
     reader: &mut impl Read,
     truncated_msg: &'static str,
 ) -> io::Result<Option<u64>> {
@@ -753,28 +741,28 @@ pub fn read_u64_opt(
 }
 
 #[inline]
-pub fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
+pub(super) fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
     let mut bytes = [0u8; 8];
     reader.read_exact(&mut bytes)?;
     Ok(u64::from_le_bytes(bytes))
 }
 
 #[inline]
-pub fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
+pub(super) fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
     let mut bytes = [0u8; 4];
     reader.read_exact(&mut bytes)?;
     Ok(u32::from_le_bytes(bytes))
 }
 
 #[inline]
-pub fn read_i32(reader: &mut impl Read) -> io::Result<i32> {
+pub(super) fn read_i32(reader: &mut impl Read) -> io::Result<i32> {
     let mut bytes = [0u8; 4];
     reader.read_exact(&mut bytes)?;
     Ok(i32::from_le_bytes(bytes))
 }
 
 #[inline]
-pub fn read_and_validate_magic(
+pub(super) fn read_and_validate_magic(
     reader: &mut impl Read,
     expected: &[u8],
     invalid_msg: &'static str,

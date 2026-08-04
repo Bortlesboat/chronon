@@ -15,10 +15,10 @@ mod common;
 #[path = "common/core_file.rs"]
 mod core_file;
 
-use chronon::python::stack::ThreadStatus;
-use chronon::types::{FrameInfo, FrameList, LocationInfo};
-use chronon_formats::binary_format::{LendingIterator, ProfileReader};
+use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
 use chronon_formats::collectors::{BinaryCollector, Collector};
+use chronon_unwind::ThreadStatus;
+use chronon_unwind::{FrameInfo, FrameList, LocationInfo};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -27,6 +27,8 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+use common::{combined_output, read_json_file, run_chronon};
 
 use tempfile::{NamedTempFile, TempDir};
 
@@ -43,29 +45,6 @@ fn preview(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
-/// Read a file and parse it as JSON.
-fn read_json_file(path: &str) -> serde_json::Value {
-    let content = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("Failed to read file '{path}': {e}"));
-    serde_json::from_str(&content).unwrap_or_else(|e| {
-        panic!(
-            "Failed to parse JSON: {}\nContent preview: {}",
-            e,
-            preview(&content, 500)
-        )
-    })
-}
-
-/// Run the chronon binary with the given arguments.
-fn run_chronon(args: &[&str]) -> Output {
-    Command::new(chronon_binary_path())
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("Failed to execute chronon")
-}
-
 #[cfg(target_os = "linux")]
 fn wait_for_linux_syscall(pid: i32, expected: &str) {
     wait_for_linux_syscalls(pid, &[expected]);
@@ -73,8 +52,6 @@ fn wait_for_linux_syscall(pid: i32, expected: &str) {
 
 #[cfg(target_os = "linux")]
 fn wait_for_linux_syscalls(pid: i32, expected: &[&str]) {
-    use std::num::NonZeroU64;
-
     let inspector = chronon_process::syscall::Inspector::new(pid)
         .expect("open test process for syscall inspection");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -86,8 +63,7 @@ fn wait_for_linux_syscalls(pid: i32, expected: &[&str]) {
             .expect("list test process threads")
             .filter_map(Result::ok)
             .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u64>().ok())
-            .filter_map(NonZeroU64::new)
-            .map(chronon_process::NativeThreadId::new)
+            .filter_map(|raw| chronon_process::NativeThreadId::try_from(raw).ok())
             .filter_map(|thread_id| inspector.inspect(thread_id).ok())
             .filter_map(|inspection| inspection.description)
             .collect();
@@ -335,15 +311,17 @@ fn binary_sample_preview(reader: &ProfileReader, limit: usize) -> String {
 
                 let mut wrote_frame = false;
                 for &idx in sample.frames.iter().take(6) {
-                    let Some(frame) = reader.get_frame(idx) else {
+                    let Ok(frame) = reader.resolve(idx) else {
                         continue;
                     };
-                    let file = reader.get_string(frame.file_name_idx).unwrap_or("<?>");
-                    let func = reader.get_string(frame.func_name_idx).unwrap_or("<?>");
                     if wrote_frame {
                         preview.push_str(" <- ");
                     }
-                    let _ = write!(preview, "{file}:{} {func}", frame.position.lineno);
+                    let _ = write!(
+                        preview,
+                        "{}:{} {}",
+                        frame.file_name, frame.line, frame.func_name
+                    );
                     wrote_frame = true;
                 }
                 preview.push(']');
@@ -373,15 +351,13 @@ struct ThreadSampleCounts {
 
 fn binary_sample_has_function(
     reader: &ProfileReader,
-    sample: &chronon_formats::binary_format::SampleRef<'_>,
+    sample: &chronon_formats::collectors::binary_format::SampleRef<'_>,
     expected_func: &str,
 ) -> bool {
-    sample.frames.iter().any(|&idx| {
-        reader
-            .get_frame(idx)
-            .and_then(|frame| reader.get_string(frame.func_name_idx))
-            == Some(expected_func)
-    })
+    sample
+        .frames
+        .iter()
+        .any(|&idx| reader.resolve(idx).ok().map(|frame| frame.func_name) == Some(expected_func))
 }
 
 fn binary_profile_summary(
@@ -589,7 +565,7 @@ mod run_output_formats {
             bytes.len()
         );
         let reader = ProfileReader::open(&output_path).expect("Failed to open binary output");
-        assert_eq!(reader.compression_type(), "zstd");
+        assert_eq!(reader.stats().compression, "zstd");
     }
 
     #[test]
@@ -613,7 +589,7 @@ mod run_output_formats {
 
         assert_chronon_success(&output, "Uncompressed binary profiling");
         let reader = ProfileReader::open(&output_path).expect("Failed to open binary output");
-        assert_eq!(reader.compression_type(), "none");
+        assert_eq!(reader.stats().compression, "none");
     }
 
     #[test]
@@ -868,18 +844,19 @@ mod replay_command {
             false,
         )
         .expect("Failed to create binary collector");
-        let frames = FrameList::owned(vec![FrameInfo::new(
-            "merge_test.py",
-            LocationInfo {
+        let frames = FrameList::owned(vec![FrameInfo {
+            file_name: "merge_test.py".into(),
+            location: LocationInfo {
                 lineno: 7,
                 end_lineno: 7,
                 column: 0,
                 end_column: 0,
             },
-            func_name,
-            None,
-            false,
-        )]);
+            func_name: func_name.into(),
+            opcode: None,
+            is_entry: false,
+            basename_start: 0,
+        }]);
         collector
             .collect(pid, 1, 1_001_000, &frames, ThreadStatus::ON_CPU)
             .expect("Failed to write sample");
@@ -1295,15 +1272,6 @@ mod dump_command {
             }
             words.next()?.parse().ok()
         })
-    }
-
-    #[cfg(target_os = "linux")]
-    fn combined_output(output: &Output) -> String {
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
     }
 
     #[cfg(target_os = "linux")]
@@ -2114,14 +2082,6 @@ import slow_init
         let mut stream = accept_with_timeout(&listener).expect("Accept failed");
         wait_for_signal(&mut stream, b"ready").expect("Signal failed");
         (fixture, stream)
-    }
-
-    fn combined_output(output: &Output) -> String {
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
     }
 
     #[test]
@@ -3560,7 +3520,7 @@ profiled_sleep()
             );
         }
 
-        let subprocess_output = chronon::children::subprocess_output_path(
+        let subprocess_output = chronon_process::children::subprocess_output_path(
             &output_path_str,
             chronon_process::Pid::from_raw(wrapper_pid),
         );
@@ -3717,7 +3677,7 @@ profiled_sleep()
             "stderr should not warn when an attached subprocess profiler already exited cleanly",
         );
 
-        let subprocess_output = chronon::children::subprocess_output_path(
+        let subprocess_output = chronon_process::children::subprocess_output_path(
             &output_path_str,
             chronon_process::Pid::from_raw(child_pid),
         );

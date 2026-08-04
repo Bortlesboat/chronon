@@ -5,7 +5,7 @@ use std::path::Path;
 use nix::unistd::Pid;
 
 /// Maximum number of child profilers to track simultaneously.
-pub const MAX_CHILD_PROFILERS: usize = 100;
+const MAX_CHILD_PROFILERS: usize = 100;
 
 /// Discover direct child PIDs of the given process.
 ///
@@ -297,7 +297,7 @@ pub fn subprocess_output_path(base_output: &str, pid: Pid) -> String {
 /// Each [`poll`](Self::poll) returns only newly discovered PIDs.  Does not
 /// own a thread — callers drive the polling cadence.
 ///
-/// Seen PIDs use `Vec` (linear scan): bounded by [`MAX_CHILD_PROFILERS`]
+/// Seen PIDs use `Vec` (linear scan): bounded by `MAX_CHILD_PROFILERS`
 /// (100), where hashing overhead exceeds the scan cost.
 pub struct ChildProcessMonitor {
     root_pid: Pid,
@@ -311,11 +311,6 @@ impl ChildProcessMonitor {
             root_pid,
             seen_pids: Vec::new(),
         }
-    }
-
-    #[inline]
-    pub fn seen_pids(&self) -> &[Pid] {
-        &self.seen_pids
     }
 
     #[inline]
@@ -381,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn monitor_poll_reports_nonexistent_pid() -> crate::Result<()> {
+    fn monitor_poll_reports_nonexistent_pid() {
         // GIVEN
         let mut monitor = ChildProcessMonitor::new(Pid::from_raw(999_999_999));
 
@@ -389,8 +384,7 @@ mod tests {
         assert!(monitor.poll().is_err());
 
         // THEN
-        assert!(monitor.seen_pids().is_empty());
-        Ok(())
+        assert!(monitor.seen_pids.is_empty());
     }
 
     #[test]
@@ -415,14 +409,14 @@ mod tests {
 
         // WHEN
         let first = monitor.poll()?;
-        let count_after_first = monitor.seen_pids().len();
+        let count_after_first = monitor.seen_pids.len();
         let second = monitor.poll()?;
 
         // THEN
         for pid in &second {
             assert!(!first.contains(pid), "PID {pid} reported twice");
         }
-        assert!(monitor.seen_pids().len() >= count_after_first);
+        assert!(monitor.seen_pids.len() >= count_after_first);
         Ok(())
     }
 

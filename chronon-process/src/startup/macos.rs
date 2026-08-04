@@ -50,7 +50,7 @@ pub fn process_has_loaded_libpython(pid: i32) -> Result<bool, ExecutableClassifi
 }
 
 /// Classify a file on disk as Python, native, or unknown.
-pub fn classify_executable_path(
+pub(super) fn classify_executable_path(
     path: &Path,
 ) -> Result<ExecutableKind, ExecutableClassificationError> {
     let file = std::fs::File::open(path).map_err(|source| ExecutableClassificationError::Open {
@@ -122,7 +122,7 @@ fn macho_depends_on_python_runtime(macho: &goblin::mach::MachO) -> bool {
 /// Free-threaded python.org builds use `PythonT.framework/PythonT`, while
 /// regular framework builds use `Python.framework/Python`.
 #[must_use]
-pub fn is_python_runtime_path(path: &Path) -> bool {
+fn is_python_runtime_path(path: &Path) -> bool {
     let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };

@@ -67,10 +67,6 @@ impl<T: ModuleInfoRecord> SortedModules<T> {
 
 #[cfg(target_os = "linux")]
 impl SortedModules<ModuleInfo> {
-    pub(crate) fn metadata_at_mut(&mut self, index: usize) -> Option<ModuleMetadataMut<'_>> {
-        self.modules.get_mut(index).map(ModuleInfo::metadata_mut)
-    }
-
     pub(crate) fn iter_metadata_mut(&mut self) -> impl Iterator<Item = ModuleMetadataMut<'_>> + '_ {
         self.modules.iter_mut().map(ModuleInfo::metadata_mut)
     }

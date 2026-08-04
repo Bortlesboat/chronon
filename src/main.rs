@@ -28,7 +28,6 @@ use tracing_subscriber::fmt::{self as tracing_fmt, FmtContext};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{prelude::*, EnvFilter, Registry};
 
-#[derive(Debug, Clone, Copy, Default)]
 struct ChrononLogFormatter;
 
 static LOG_START: OnceLock<Instant> = OnceLock::new();
@@ -144,8 +143,8 @@ fn dispatch_command(command: Commands) -> io::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Benchmark(args) => {
-            let (pid, duration, threads, opts) = args.into_parts();
-            commands::benchmark::run(pid, duration, threads, &opts)?;
+            let (pid, duration, threads, capture) = args.into_parts();
+            commands::benchmark::run(pid, duration, threads, capture)?;
             Ok(ExitCode::SUCCESS)
         }
     }

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::iter::FusedIterator;
 use std::rc::Rc;
 
-use crate::native::{HybridFrame, HybridStack, NativeFrame};
+use crate::native::{HybridFrame, NativeFrame};
 use chronon_python_engine::FrameInfo;
 
 #[inline]
@@ -36,7 +36,7 @@ enum FrameListInner {
         start_idx: usize,
     },
     /// Hybrid stack containing both Python and native frames
-    Hybrid(HybridStack),
+    Hybrid(Vec<HybridFrame>),
 }
 
 /// An opaque collection of stack frames.
@@ -57,7 +57,6 @@ pub struct FrameList {
 ///
 /// Used when iterating over hybrid stacks to distinguish Python
 /// frames from native frames.
-#[derive(Debug, Clone)]
 pub enum FrameRef<'a> {
     /// A Python frame with source information
     Python(&'a FrameInfo),
@@ -66,13 +65,6 @@ pub enum FrameRef<'a> {
 }
 
 impl<'a> FrameRef<'a> {
-    /// Check if this is a Python frame.
-    #[inline]
-    #[must_use]
-    pub fn is_python(&self) -> bool {
-        matches!(self, FrameRef::Python(_))
-    }
-
     /// Check if this is a native frame.
     #[inline]
     #[must_use]
@@ -104,34 +96,12 @@ impl<'a> FrameRef<'a> {
         }
     }
 
-    /// Get the source file, falling back to the native module and then
-    /// `<unknown>` when no source information is available.
-    #[must_use]
-    pub fn file_name(&self) -> &'a str {
-        match self {
-            FrameRef::Python(f) => f.file_name.as_ref(),
-            FrameRef::Native(f) => match &f.symbol {
-                Some(symbol) => symbol.file.as_deref().unwrap_or(symbol.module.as_ref()),
-                None => "<unknown>",
-            },
-        }
-    }
-
     /// Get the native module, or `<unknown>` for unsymbolized and Python frames.
     #[must_use]
     pub fn module_or_unknown(&self) -> &'a str {
         match self {
             FrameRef::Python(_) => "<unknown>",
             FrameRef::Native(f) => f.symbol.as_ref().map_or("<unknown>", |s| s.module.as_ref()),
-        }
-    }
-
-    /// Get the line number for this frame, if available.
-    #[must_use]
-    pub fn line(&self) -> Option<u32> {
-        match self {
-            FrameRef::Python(f) => u32::try_from(f.location.lineno).ok(),
-            FrameRef::Native(f) => f.symbol.as_ref().and_then(|s| s.line),
         }
     }
 
@@ -143,32 +113,9 @@ impl<'a> FrameRef<'a> {
             FrameRef::Native(_) => None,
         }
     }
-
-    /// Get the native frame if this is a native frame.
-    #[must_use]
-    pub fn as_native(&self) -> Option<&'a NativeFrame> {
-        match self {
-            FrameRef::Python(_) => None,
-            FrameRef::Native(f) => Some(f),
-        }
-    }
-
-    /// Check whether the frame's function name exactly matches `name`.
-    #[must_use]
-    pub fn is_func(&self, name: &str) -> bool {
-        self.func_name() == name
-    }
 }
 
 impl FrameList {
-    /// Create a new empty frame list.
-    #[must_use]
-    pub fn new() -> Self {
-        FrameList {
-            inner: FrameListInner::Owned(Vec::new()),
-        }
-    }
-
     /// Create a frame list from an owned vector of frames.
     ///
     /// This is primarily used internally by the frame walking code and for testing.
@@ -183,7 +130,7 @@ impl FrameList {
     /// Wrap shared frames without copying them.
     #[inline]
     #[must_use]
-    pub fn from_cache(cached: Rc<Vec<FrameInfo>>) -> Self {
+    pub(crate) fn from_cache(cached: Rc<Vec<FrameInfo>>) -> Self {
         FrameList {
             inner: FrameListInner::Cached {
                 fresh: Vec::new(),
@@ -200,7 +147,7 @@ impl FrameList {
     /// Panics in debug builds if `cached_start_idx > cached_tail.len()`.
     #[inline]
     #[must_use]
-    pub fn chain(
+    pub(crate) fn chain(
         fresh: Vec<FrameInfo>,
         cached_tail: Rc<Vec<FrameInfo>>,
         cached_start_idx: usize,
@@ -225,7 +172,7 @@ impl FrameList {
     /// This is primarily used internally by the hybrid unwinder.
     #[inline]
     #[must_use]
-    pub fn from_hybrid(hybrid: HybridStack) -> Self {
+    pub fn from_hybrid(hybrid: Vec<HybridFrame>) -> Self {
         FrameList {
             inner: FrameListInner::Hybrid(hybrid),
         }
@@ -249,9 +196,9 @@ impl FrameList {
                 tail: Rc::clone(tail),
                 start_idx: *start_idx,
             },
-            FrameListInner::Hybrid(stack) => FrameListInner::Hybrid(HybridStack::with_frames(
-                prepend(HybridFrame::Python(frame), &stack.frames),
-            )),
+            FrameListInner::Hybrid(stack) => {
+                FrameListInner::Hybrid(prepend(HybridFrame::Python(frame), stack))
+            }
         };
         Self { inner }
     }
@@ -267,7 +214,7 @@ impl FrameList {
                 tail,
                 start_idx,
             } => fresh.len() + (tail.len() - start_idx),
-            FrameListInner::Hybrid(h) => h.frames.len(),
+            FrameListInner::Hybrid(h) => h.len(),
         }
     }
 
@@ -278,20 +225,13 @@ impl FrameList {
         self.len() == 0
     }
 
-    /// Check if this is a hybrid stack (contains native frames).
-    #[inline]
-    #[must_use]
-    pub fn is_hybrid(&self) -> bool {
-        matches!(self.inner, FrameListInner::Hybrid(_))
-    }
-
     /// Iterate over Python frames in stack order (top to bottom).
     ///
     /// For hybrid stacks, this only returns Python frames (native frames are skipped).
     /// Use `iter_all()` to iterate over all frames including native.
     #[inline]
     #[must_use]
-    pub fn iter(&self) -> FrameListIter<'_> {
+    pub(crate) fn iter(&self) -> FrameListIter<'_> {
         match &self.inner {
             FrameListInner::Owned(v) => FrameListIter::Owned(v.iter()),
             FrameListInner::Cached {
@@ -302,32 +242,7 @@ impl FrameList {
                 fresh_iter: fresh.iter(),
                 cached_iter: tail[*start_idx..].iter(),
             },
-            FrameListInner::Hybrid(h) => FrameListIter::Hybrid(h.frames.iter()),
-        }
-    }
-
-    /// Iterate over Python frames in flamegraph order (bottom to top).
-    ///
-    /// This is the reverse of stack order - older/deeper frames come first,
-    /// which is the correct order for flamegraph visualization.
-    ///
-    /// For hybrid stacks, this only returns Python frames.
-    #[inline]
-    #[must_use]
-    pub fn iter_flamegraph_order(&self) -> FrameListFlamegraphIter<'_> {
-        match &self.inner {
-            FrameListInner::Owned(v) => FrameListFlamegraphIter::Owned(v.iter().rev()),
-            FrameListInner::Cached {
-                fresh,
-                tail,
-                start_idx,
-            } => FrameListFlamegraphIter::Cached {
-                // Flamegraph order: cached tail reversed, then fresh reversed
-                cached_iter: tail[*start_idx..].iter().rev(),
-                fresh_iter: fresh.iter().rev(),
-                in_cached: true,
-            },
-            FrameListInner::Hybrid(h) => FrameListFlamegraphIter::Hybrid(h.frames.iter().rev()),
+            FrameListInner::Hybrid(h) => FrameListIter::Hybrid(h.iter()),
         }
     }
 
@@ -337,7 +252,7 @@ impl FrameList {
     /// For non-hybrid stacks, all frames are Python.
     #[inline]
     #[must_use]
-    pub fn iter_all(&self) -> FrameListAllStackIter<'_> {
+    pub fn iter_all(&self) -> impl DoubleEndedIterator<Item = FrameRef<'_>> + FusedIterator + '_ {
         match &self.inner {
             FrameListInner::Owned(v) => FrameListAllStackIter::Owned(v.iter()),
             FrameListInner::Cached {
@@ -349,7 +264,7 @@ impl FrameList {
                 cached_iter: tail[*start_idx..].iter(),
                 in_fresh: true,
             },
-            FrameListInner::Hybrid(h) => FrameListAllStackIter::Hybrid(h.frames.iter()),
+            FrameListInner::Hybrid(h) => FrameListAllStackIter::Hybrid(h.iter()),
         }
     }
 
@@ -358,21 +273,10 @@ impl FrameList {
     /// Returns `FrameRef` enum to distinguish Python from native frames.
     /// For non-hybrid stacks, all frames are Python.
     #[inline]
-    #[must_use]
-    pub fn iter_all_flamegraph_order(&self) -> FrameListAllIter<'_> {
-        match &self.inner {
-            FrameListInner::Owned(v) => FrameListAllIter::Owned(v.iter().rev()),
-            FrameListInner::Cached {
-                fresh,
-                tail,
-                start_idx,
-            } => FrameListAllIter::Cached {
-                cached_iter: tail[*start_idx..].iter().rev(),
-                fresh_iter: fresh.iter().rev(),
-                in_cached: true,
-            },
-            FrameListInner::Hybrid(h) => FrameListAllIter::Hybrid(h.frames.iter().rev()),
-        }
+    pub fn iter_all_flamegraph_order(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = FrameRef<'_>> + FusedIterator + '_ {
+        self.iter_all().rev()
     }
 
     /// Convert to an owned Vec of Python frames.
@@ -380,7 +284,7 @@ impl FrameList {
     /// This copies frames if they are cached. For hybrid stacks, only
     /// Python frames are included (native frames are filtered out).
     #[must_use]
-    pub fn into_vec(self) -> Vec<FrameInfo> {
+    pub(crate) fn into_vec(self) -> Vec<FrameInfo> {
         match self.inner {
             FrameListInner::Owned(v) => v,
             FrameListInner::Cached {
@@ -392,7 +296,6 @@ impl FrameList {
                 fresh
             }
             FrameListInner::Hybrid(h) => h
-                .frames
                 .into_iter()
                 .filter_map(|f| match f {
                     HybridFrame::Python(pf) => Some(pf),
@@ -405,7 +308,9 @@ impl FrameList {
 
 impl Default for FrameList {
     fn default() -> Self {
-        Self::new()
+        Self {
+            inner: FrameListInner::Owned(Vec::new()),
+        }
     }
 }
 
@@ -487,116 +392,8 @@ impl DoubleEndedIterator for FrameListIter<'_> {
     }
 }
 
-/// Iterator over Python frames in flamegraph order (bottom to top).
-pub enum FrameListFlamegraphIter<'a> {
-    Owned(std::iter::Rev<std::slice::Iter<'a, FrameInfo>>),
-    Cached {
-        cached_iter: std::iter::Rev<std::slice::Iter<'a, FrameInfo>>,
-        fresh_iter: std::iter::Rev<std::slice::Iter<'a, FrameInfo>>,
-        in_cached: bool,
-    },
-    Hybrid(std::iter::Rev<std::slice::Iter<'a, HybridFrame>>),
-}
-
-impl<'a> Iterator for FrameListFlamegraphIter<'a> {
-    type Item = &'a FrameInfo;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            FrameListFlamegraphIter::Owned(iter) => iter.next(),
-            FrameListFlamegraphIter::Cached {
-                cached_iter,
-                fresh_iter,
-                in_cached,
-            } => {
-                if *in_cached {
-                    if let Some(frame) = cached_iter.next() {
-                        return Some(frame);
-                    }
-                    *in_cached = false;
-                }
-                fresh_iter.next()
-            }
-            FrameListFlamegraphIter::Hybrid(iter) => {
-                // Skip native frames, only return Python frames
-                loop {
-                    match iter.next()? {
-                        HybridFrame::Python(pf) => return Some(pf),
-                        HybridFrame::Native(_) => {}
-                    }
-                }
-            }
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match self {
-            FrameListFlamegraphIter::Owned(iter) => iter.size_hint(),
-            FrameListFlamegraphIter::Cached {
-                cached_iter,
-                fresh_iter,
-                ..
-            } => add_size_hints(cached_iter.size_hint(), fresh_iter.size_hint()),
-            FrameListFlamegraphIter::Hybrid(iter) => {
-                let (_, hi) = iter.size_hint();
-                (0, hi)
-            }
-        }
-    }
-}
-
-/// Iterator over all frames (Python + Native) in flamegraph order.
-pub enum FrameListAllIter<'a> {
-    Owned(std::iter::Rev<std::slice::Iter<'a, FrameInfo>>),
-    Cached {
-        cached_iter: std::iter::Rev<std::slice::Iter<'a, FrameInfo>>,
-        fresh_iter: std::iter::Rev<std::slice::Iter<'a, FrameInfo>>,
-        in_cached: bool,
-    },
-    Hybrid(std::iter::Rev<std::slice::Iter<'a, HybridFrame>>),
-}
-
-impl<'a> Iterator for FrameListAllIter<'a> {
-    type Item = FrameRef<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            FrameListAllIter::Owned(iter) => iter.next().map(FrameRef::Python),
-            FrameListAllIter::Cached {
-                cached_iter,
-                fresh_iter,
-                in_cached,
-            } => {
-                if *in_cached {
-                    if let Some(frame) = cached_iter.next() {
-                        return Some(FrameRef::Python(frame));
-                    }
-                    *in_cached = false;
-                }
-                fresh_iter.next().map(FrameRef::Python)
-            }
-            FrameListAllIter::Hybrid(iter) => iter.next().map(|f| match f {
-                HybridFrame::Python(pf) => FrameRef::Python(pf),
-                HybridFrame::Native(nf) => FrameRef::Native(nf),
-            }),
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match self {
-            FrameListAllIter::Owned(iter) => iter.size_hint(),
-            FrameListAllIter::Cached {
-                cached_iter,
-                fresh_iter,
-                ..
-            } => add_size_hints(cached_iter.size_hint(), fresh_iter.size_hint()),
-            FrameListAllIter::Hybrid(iter) => iter.size_hint(),
-        }
-    }
-}
-
 /// Iterator over all frames (Python + Native) in stack order (top to bottom).
-pub enum FrameListAllStackIter<'a> {
+enum FrameListAllStackIter<'a> {
     Owned(std::slice::Iter<'a, FrameInfo>),
     Cached {
         fresh_iter: std::slice::Iter<'a, FrameInfo>,
@@ -645,10 +442,28 @@ impl<'a> Iterator for FrameListAllStackIter<'a> {
     }
 }
 
+impl<'a> DoubleEndedIterator for FrameListAllStackIter<'a> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            FrameListAllStackIter::Owned(iter) => iter.next_back().map(FrameRef::Python),
+            FrameListAllStackIter::Cached {
+                fresh_iter,
+                cached_iter,
+                ..
+            } => cached_iter
+                .next_back()
+                .or_else(|| fresh_iter.next_back())
+                .map(FrameRef::Python),
+            FrameListAllStackIter::Hybrid(iter) => iter.next_back().map(|frame| match frame {
+                HybridFrame::Python(frame) => FrameRef::Python(frame),
+                HybridFrame::Native(frame) => FrameRef::Native(frame),
+            }),
+        }
+    }
+}
+
 // FusedIterator implementations - these iterators never return Some after returning None.
 impl FusedIterator for FrameListIter<'_> {}
-impl FusedIterator for FrameListFlamegraphIter<'_> {}
-impl FusedIterator for FrameListAllIter<'_> {}
 impl FusedIterator for FrameListAllStackIter<'_> {}
 
 #[cfg(test)]
@@ -659,18 +474,19 @@ mod tests {
 
     /// Helper to create a test `FrameInfo`.
     fn make_frame(func: &str, file: &str, line: i32) -> FrameInfo {
-        FrameInfo::new(
-            file,
-            LocationInfo {
+        FrameInfo {
+            file_name: file.into(),
+            location: LocationInfo {
                 lineno: line,
                 end_lineno: line,
                 column: 0,
                 end_column: 0,
             },
-            func,
-            None,
-            false,
-        )
+            func_name: func.into(),
+            opcode: None,
+            is_entry: false,
+            basename_start: chronon_process::basename_start(file),
+        }
     }
 
     #[test]
@@ -684,7 +500,6 @@ mod tests {
         // Should have length of cached vec
         assert_eq!(list.len(), 2);
         assert!(!list.is_empty());
-        assert!(!list.is_hybrid());
     }
 
     #[test]
@@ -798,7 +613,7 @@ mod tests {
     #[test]
     fn test_frame_list_into_vec_owned() {
         let frames = vec![make_frame("a", "test.py", 1), make_frame("b", "test.py", 2)];
-        let list = FrameList::owned(frames.clone());
+        let list = FrameList::owned(frames);
 
         let result = list.into_vec();
         assert_eq!(result.len(), 2);
@@ -824,40 +639,6 @@ mod tests {
     }
 
     #[test]
-    fn test_frame_list_iter_flamegraph_order_owned() {
-        let list = FrameList::owned(vec![
-            make_frame("top", "test.py", 1),
-            make_frame("middle", "test.py", 2),
-            make_frame("bottom", "test.py", 3),
-        ]);
-
-        let names: Vec<&str> = list
-            .iter_flamegraph_order()
-            .map(|f| f.func_name.as_ref())
-            .collect();
-        // Flamegraph order is reversed (bottom to top)
-        assert_eq!(names, vec!["bottom", "middle", "top"]);
-    }
-
-    #[test]
-    fn test_frame_list_iter_flamegraph_order_chain() {
-        let fresh = vec![make_frame("fresh_top", "new.py", 1)];
-        let cached = Rc::new(vec![
-            make_frame("cached_bottom", "cache.py", 10),
-            make_frame("cached_middle", "cache.py", 20),
-        ]);
-
-        let list = FrameList::chain(fresh, cached, 0);
-
-        let names: Vec<&str> = list
-            .iter_flamegraph_order()
-            .map(|f| f.func_name.as_ref())
-            .collect();
-        // Flamegraph order: cached reversed, then fresh reversed
-        assert_eq!(names, vec!["cached_middle", "cached_bottom", "fresh_top"]);
-    }
-
-    #[test]
     fn test_frame_list_iter_all_flamegraph_order_owned() {
         let list = FrameList::owned(vec![
             make_frame("top", "test.py", 1),
@@ -868,12 +649,12 @@ mod tests {
         assert_eq!(refs.len(), 2);
 
         // All should be Python frames
-        assert!(refs[0].is_python());
-        assert!(refs[1].is_python());
+        assert!(matches!(refs[0], FrameRef::Python(_)));
+        assert!(matches!(refs[1], FrameRef::Python(_)));
 
         // Check names in flamegraph order
-        assert_eq!(refs[0].func_name(), "bottom");
-        assert_eq!(refs[1].func_name(), "top");
+        assert_eq!(refs[0].display_name(), "bottom");
+        assert_eq!(refs[1].display_name(), "top");
     }
 
     #[test]
@@ -948,10 +729,10 @@ mod tests {
             symbol: None,
             is_python_runtime: false,
         };
-        let list = FrameList::from_hybrid(HybridStack::with_frames(vec![
+        let list = FrameList::from_hybrid(vec![
             HybridFrame::Python(make_frame("python", "test.py", 1)),
             HybridFrame::Native(native),
-        ]));
+        ]);
 
         // WHEN
         let extended = list.with_leaf_frame(FrameInfo::synthetic("syscall: read(/tmp/input)"));
@@ -960,7 +741,7 @@ mod tests {
         // THEN
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[0].func_name(), "syscall: read(/tmp/input)");
-        assert!(frames[1].is_python());
+        assert!(matches!(frames[1], FrameRef::Python(_)));
         assert!(frames[2].is_native());
         assert_eq!(
             extended
@@ -975,30 +756,30 @@ mod tests {
     fn test_frame_list_all_iter_size_hint_for_chain() {
         let fresh = vec![make_frame("fresh", "new.py", 1)];
         let cached = Rc::new(vec![
-            make_frame("cached1", "cache.py", 10),
-            make_frame("cached2", "cache.py", 20),
+            make_frame("cached_bottom", "cache.py", 10),
+            make_frame("cached_middle", "cache.py", 20),
         ]);
         let list = FrameList::chain(fresh, cached, 0);
 
         assert_eq!(list.iter_all_flamegraph_order().size_hint(), (3, Some(3)));
         assert_eq!(list.iter_all().size_hint(), (3, Some(3)));
+        assert_eq!(
+            list.iter_all_flamegraph_order()
+                .map(|frame| frame.display_name().into_owned())
+                .collect::<Vec<_>>(),
+            ["cached_middle", "cached_bottom", "fresh"]
+        );
     }
 
     #[test]
-    fn test_frame_ref_methods() {
+    fn test_python_frame_ref_methods() {
         let frame = make_frame("test_func", "test.py", 42);
         let py_ref = FrameRef::Python(&frame);
 
-        assert!(py_ref.is_python());
         assert!(!py_ref.is_native());
-        assert_eq!(py_ref.func_name(), "test_func");
         assert_eq!(py_ref.display_name(), "test_func");
-        assert_eq!(py_ref.file_name(), "test.py");
         assert_eq!(py_ref.module_or_unknown(), "<unknown>");
-        assert_eq!(py_ref.line(), Some(42));
         assert!(py_ref.as_python().is_some());
-        assert!(py_ref.as_native().is_none());
-        assert!(py_ref.is_func("test_func"));
     }
 
     #[test]
@@ -1024,14 +805,9 @@ mod tests {
         };
         let native_ref = FrameRef::Native(&frame);
 
-        assert_eq!(native_ref.func_name(), "native_func");
         assert_eq!(native_ref.display_name(), "native_func");
-        assert_eq!(native_ref.file_name(), "src/native.rs");
         assert_eq!(native_ref.module_or_unknown(), "libnative.so");
-        assert_eq!(native_ref.line(), Some(27));
-        assert_eq!(native_ref.line(), Some(27));
         assert!(native_ref.as_python().is_none());
-        assert_eq!(native_ref.as_native().map(|frame| frame.pc), Some(0x1234));
     }
 
     #[test]
@@ -1044,11 +820,7 @@ mod tests {
         };
         let native_ref = FrameRef::Native(&frame);
 
-        assert_eq!(native_ref.func_name(), "<unknown>");
         assert_eq!(native_ref.display_name(), "<0x1234>");
-        assert_eq!(native_ref.file_name(), "<unknown>");
         assert_eq!(native_ref.module_or_unknown(), "<unknown>");
-        assert_eq!(native_ref.line(), None);
-        assert_eq!(native_ref.line(), None);
     }
 }

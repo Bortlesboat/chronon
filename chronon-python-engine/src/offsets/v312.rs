@@ -23,19 +23,19 @@ use crate::InterpreterStateAddr;
 /// Fields before `debug_offsets` in the patched 3.12 fork's _`PyRuntimeState`.
 /// Used to calculate the offset to _`Py_DebugOffsets`. I know, i know...
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub struct PyRuntimePrefix312 {
     pub inner_initialized: i32,
-    pub preinitializing: i32,
-    pub preinitialized: i32,
+    preinitializing: i32,
+    preinitialized: i32,
     pub core_initialized: i32,
     pub initialized: i32,
-    pub pad: [u8; 4],
+    pad: [u8; 4],
     pub finalizing: usize,
-    pub interpreters_mutex: usize,
-    pub interpreters_head: usize,
-    pub interpreters_main: usize,
-    pub interpreters_next_id: i64,
+    interpreters_mutex: usize,
+    interpreters_head: usize,
+    interpreters_main: usize,
+    interpreters_next_id: i64,
     pub main_thread: u64,
 }
 
@@ -44,25 +44,26 @@ pub const PY312_DEBUG_OFFSETS_OFFSET: usize = std::mem::size_of::<PyRuntimePrefi
 
 wire_offsets! {
     /// Patched Python 3.12 interpreter-state offset group in wire order.
-    pub struct InterpreterStateOffsets312 -> InterpreterStateOffsets {
-        present {
-            size, id, next, threads_head, gc, sysdict, builtins, ceval_gil, gil_runtime_state,
-            gil_runtime_state_locked, gil_runtime_state_holder,
+    pub(super) struct InterpreterStateOffsets312 -> InterpreterStateOffsets {
+        fields {
+            size: store, id: store, next: store, threads_head: store, gc: store,
+            sysdict: validate, builtins: validate, ceval_gil: validate,
+            gil_runtime_state: validate, gil_runtime_state_locked: store,
+            gil_runtime_state_holder: store,
         }
-        missing {
-            threads_main, imports_modules, gil_runtime_state_enabled, code_object_generation,
-            tlbc_generation,
-        }
+        missing { threads_main, code_object_generation, tlbc_generation }
     }
 }
 
 wire_offsets! {
     /// Patched Python 3.12 thread-state offset group in wire order.
-    pub struct ThreadStateOffsets312 -> ThreadStateOffsets {
-        present {
-            size, prev, next, interp, current_frame, base_frame, last_profiled_frame, thread_id,
-            native_thread_id, datastack_chunk, status, current_exception, exc_state, holds_gil,
-            gil_requested, gc_frame,
+    pub(super) struct ThreadStateOffsets312 -> ThreadStateOffsets {
+        fields {
+            size: store, prev: validate, next: store, interp: store, current_frame: store,
+            base_frame: store, last_profiled_frame: store, thread_id: store,
+            native_thread_id: store, datastack_chunk: store, status: store,
+            current_exception: store, exc_state: store, holds_gil: store,
+            gil_requested: store, gc_frame: store,
         }
         missing { last_profiled_frame_seq }
     }
@@ -70,15 +71,15 @@ wire_offsets! {
 
 wire_offsets! {
     /// Patched Python 3.12 garbage-collector offset group in wire order.
-    pub struct GCOffsets312 -> GCOffsets {
-        present { size, collecting }
-        missing { frame, generation_stats_size, generation_stats }
+    pub(super) struct GCOffsets312 -> GCOffsets {
+        fields { size: store, collecting: store }
+        missing { frame }
     }
 }
 
 wire_offsets! {
     /// Patched Python 3.12 interpreter-frame offset group in wire order.
-    pub struct InterpreterFrameOffsets312 -> InterpreterFrameOffsets {
+    pub(super) struct InterpreterFrameOffsets312 -> InterpreterFrameOffsets {
         present { size, previous, executable, instr_ptr, localsplus, owner }
         missing { stackpointer, tlbc_index }
     }
@@ -86,10 +87,11 @@ wire_offsets! {
 
 wire_offsets! {
     /// Patched Python 3.12 code-object offset group in wire order.
-    pub struct CodeObjectOffsets312 -> CodeObjectOffsets {
-        present {
-            size, filename, name, qualname, linetable, firstlineno, argcount, localsplusnames,
-            localspluskinds, co_code_adaptive,
+    pub(super) struct CodeObjectOffsets312 -> CodeObjectOffsets {
+        fields {
+            size: store, filename: store, name: validate, qualname: store, linetable: store,
+            firstlineno: store, argcount: store, localsplusnames: store,
+            localspluskinds: store, co_code_adaptive: store,
         }
         missing { co_tlbc }
     }
@@ -100,66 +102,66 @@ wire_offsets! {
 /// The 3.12 backport includes `remote_debugger_pending`, which is not present
 /// in the upstream 3.15 group, so its wire layout must remain version-specific.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct DebuggerSupportOffsets312 {
-    pub eval_breaker: u64,
-    pub remote_debugger_support: u64,
-    pub remote_debugging_enabled: u64,
-    pub remote_debugger_pending: u64,
-    pub debugger_pending_call: u64,
-    pub debugger_script_path: u64,
-    pub debugger_script_path_size: u64,
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct DebuggerSupportOffsets312 {
+    eval_breaker: u64,
+    remote_debugger_support: u64,
+    remote_debugging_enabled: u64,
+    remote_debugger_pending: u64,
+    debugger_pending_call: u64,
+    debugger_script_path: u64,
+    debugger_script_path_size: u64,
 }
 
 /// GC statistics fields appended after debugger support in the patched fork.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct GCStatsOffsets312 {
-    pub generation_stats_size: u64,
-    pub generation_stats: u64,
-    pub total_gc_time_ns: u64,
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct GCStatsOffsets312 {
+    generation_stats_size: u64,
+    generation_stats: u64,
+    total_gc_time_ns: u64,
 }
 
 /// Extensible tail of the patched 3.12 debug-offset table.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct ExtraOffsets312 {
-    pub last_profiled_frame_seq: u64,
-    pub code_object_generation: u64,
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+pub(super) struct ExtraOffsets312 {
+    pub(super) last_profiled_frame_seq: u64,
+    pub(super) code_object_generation: u64,
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct PyDebugOffsets312 {
-    pub cookie: [u8; 9], // 9 bytes in 3.12 fork
-    pub pad: [u8; 7],    // Padding to align version to 8 bytes
-    pub version: u64,
-    pub free_threaded: u64,
-    pub runtime_state: WireRuntimeStateOffsets,
-    pub interpreter_state: InterpreterStateOffsets312,
-    pub thread_state: ThreadStateOffsets312,
-    pub err_stackitem: WireErrStackItemOffsets,
-    pub interpreter_frame: InterpreterFrameOffsets312,
-    pub code_object: CodeObjectOffsets312,
-    pub pyobject: WirePyObjectOffsets,
-    pub type_object: WireTypeObjectOffsets,
-    pub tuple_object: WireTupleObjectOffsets,
-    pub list_object: WireListObjectOffsets,
-    pub dict_object: WireDictObjectOffsets,
-    pub float_object: WireFloatObjectOffsets,
-    pub long_object: WireLongObjectOffsets,
-    pub bytes_object: WireBytesObjectOffsets,
-    pub unicode_object: WireUnicodeObjectOffsets,
-    pub gc: GCOffsets312,
-    pub gen_object: WireGenObjectOffsets,
-    pub debugger_support: DebuggerSupportOffsets312,
-    pub gc_stats: GCStatsOffsets312,
-    pub extra: ExtraOffsets312,
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+pub(crate) struct PyDebugOffsets312 {
+    pub(crate) cookie: [u8; 9], // 9 bytes in 3.12 fork
+    pad: [u8; 7],               // Padding to align version to 8 bytes
+    pub(crate) version: u64,
+    pub(super) free_threaded: u64,
+    pub(super) runtime_state: WireRuntimeStateOffsets,
+    pub(super) interpreter_state: InterpreterStateOffsets312,
+    pub(super) thread_state: ThreadStateOffsets312,
+    pub(super) err_stackitem: WireErrStackItemOffsets,
+    pub(super) interpreter_frame: InterpreterFrameOffsets312,
+    pub(super) code_object: CodeObjectOffsets312,
+    pub(super) pyobject: WirePyObjectOffsets,
+    pub(super) type_object: WireTypeObjectOffsets,
+    pub(super) tuple_object: WireTupleObjectOffsets,
+    pub(super) list_object: WireListObjectOffsets,
+    pub(super) dict_object: WireDictObjectOffsets,
+    pub(super) float_object: WireFloatObjectOffsets,
+    pub(super) long_object: WireLongObjectOffsets,
+    pub(super) bytes_object: WireBytesObjectOffsets,
+    pub(super) unicode_object: WireUnicodeObjectOffsets,
+    pub(super) gc: GCOffsets312,
+    pub(super) gen_object: WireGenObjectOffsets,
+    debugger_support: DebuggerSupportOffsets312,
+    gc_stats: GCStatsOffsets312,
+    pub(super) extra: ExtraOffsets312,
 }
 
 /// Convert Python 3.12 fork debug offsets to canonical format
 #[must_use]
-pub fn convert_to_canonical(src: &PyDebugOffsets312) -> Option<PyDebugOffsets> {
+pub(super) fn convert_to_canonical(src: &PyDebugOffsets312) -> Option<PyDebugOffsets> {
     let mut cookie = [0u8; 8];
     cookie.copy_from_slice(&src.cookie[..8]);
 
@@ -195,8 +197,6 @@ pub fn convert_to_canonical(src: &PyDebugOffsets312) -> Option<PyDebugOffsets> {
         unicode_object: src.unicode_object.try_into().ok()?,
         gc: src.gc.try_into().ok()?,
         gen_object: Some(src.gen_object.try_into().ok()?),
-        llist_node: None,
-        debugger_support: None,
     })
 }
 
@@ -232,7 +232,7 @@ pub fn read_code_object_generation<P: ProcessMemory>(
 
 /// Parse debug offsets for patched Python 3.12 fork (9-byte cookie at the runtime offset).
 #[must_use]
-pub fn parse(data: &[u8]) -> Option<PyDebugOffsets> {
+pub(super) fn parse(data: &[u8]) -> Option<PyDebugOffsets> {
     let expected_size = std::mem::size_of::<PyDebugOffsets312>();
     if data.len() < expected_size {
         return None;

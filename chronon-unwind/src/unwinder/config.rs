@@ -5,12 +5,56 @@ use std::time::Duration;
 
 use crate::native::NativeConfig;
 use crate::stats::SampleErrorStats;
-use chronon_python_engine::ProfilingMode;
+use crate::FrameCacheConfig;
 
-pub const MAX_NATIVE_STACK_SIZE: usize = 16 * 1024 * 1024;
+const DEFAULT_NATIVE_STACK_SIZE: usize = 128 * 1024;
+const MAX_NATIVE_STACK_SIZE: usize = 16 * 1024 * 1024;
+
+/// Specifies the profiling mode for stack sampling.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ProfilingMode {
+    /// Every thread, without reading the OS scheduler state, so `ON_CPU` is
+    /// never set. The mode for wall-clock profiling.
+    #[default]
+    Wall = 0,
+    /// Only threads the OS reports as running on a core.
+    Cpu = 1,
+    /// Only the thread holding the GIL.
+    Gil = 2,
+    /// Every thread, as `Wall`, plus the scheduler state read, so samples carry
+    /// `ON_CPU` as well. That bit is the only difference from `Wall`.
+    All = 3,
+    /// Only threads with a live exception. Needs Python 3.15: earlier versions
+    /// either do not export the offsets this reads or, for a patched 3.12, give
+    /// them different semantics, so they are excluded by version.
+    Exception = 4,
+}
+
+/// Specifies which threads to profile during stack unwinding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ThreadSelection {
+    /// Profile all threads in the process.
+    AllThreads,
+    /// Profile only the main thread.
+    MainThread,
+    /// Profile only the currently active thread.
+    OnlyActive,
+}
+
+impl From<ProfilingMode> for ThreadSelection {
+    fn from(mode: ProfilingMode) -> Self {
+        match mode {
+            ProfilingMode::Gil => Self::OnlyActive,
+            ProfilingMode::Wall
+            | ProfilingMode::Cpu
+            | ProfilingMode::All
+            | ProfilingMode::Exception => Self::AllThreads,
+        }
+    }
+}
 
 /// Profiling behavior configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ProfilingConfig {
     /// Profiling mode (Wall, Cpu, Gil, Exception, All).
     pub mode: ProfilingMode,
@@ -24,20 +68,20 @@ pub struct ProfilingConfig {
     /// - macOS: Uses `task_suspend()` for atomic all-thread suspension
     /// - Linux: Uses batched ptrace SEIZE+INTERRUPT for all threads
     pub blocking: bool,
-    /// Only sample the currently active thread.
-    pub only_active_thread: bool,
     /// Skip threads that don't match the profiling mode criteria.
     pub skip_non_matching_threads: bool,
 }
 
 /// Native (C/Rust) stack unwinding configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NativeUnwindConfig {
     /// Enable native stack unwinding.
     pub enabled: bool,
-    /// Maximum native stack size in bytes.
+    /// Native stack capture size in bytes for live processes.
     ///
-    /// Must be between 1 byte and [`MAX_NATIVE_STACK_SIZE`].
+    /// This bounds the captured stack on Linux. On macOS it sizes the initial
+    /// read window, with later reads falling back to task memory. Core-file
+    /// unwinding does not use it. Must be at most 16 MiB.
     pub stack_size: NativeStackSize,
     /// Enable symbol resolution for native frames.
     pub symbolize: bool,
@@ -77,19 +121,28 @@ impl Default for NativeUnwindConfig {
 
 impl From<NativeUnwindConfig> for NativeConfig {
     fn from(config: NativeUnwindConfig) -> Self {
+        let NativeUnwindConfig {
+            enabled: _,
+            stack_size: _,
+            symbolize,
+            inline_frames,
+            max_frames,
+            hide_python_runtime,
+            include_native_threads: _,
+        } = config;
         NativeConfig {
-            symbolize: config.symbolize,
-            inline_frames: config.inline_frames,
-            max_frames: config.max_frames,
-            hide_python_runtime: config.hide_python_runtime,
+            symbolize,
+            inline_frames,
+            max_frames,
+            hide_python_runtime,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NativeStackSize(NonZeroUsize);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum NativeStackSizeError {
     #[error("native stack size must be greater than zero")]
     Zero,
@@ -121,24 +174,23 @@ impl TryFrom<usize> for NativeStackSize {
 
 impl Default for NativeStackSize {
     fn default() -> Self {
-        const DEFAULT: NonZeroUsize =
-            match NonZeroUsize::new(chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE) {
-                Some(value) => value,
-                None => NonZeroUsize::MIN,
-            };
+        const DEFAULT: NonZeroUsize = match NonZeroUsize::new(DEFAULT_NATIVE_STACK_SIZE) {
+            Some(value) => value,
+            None => NonZeroUsize::MIN,
+        };
         Self(DEFAULT)
     }
 }
 
 /// Python-specific unwinding options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PythonUnwindConfig {
     /// Include GC frames in stack traces.
     pub gc: bool,
     /// Include bytecode opcode information.
     pub opcodes: bool,
-    /// Enable frame caching for faster repeated samples.
-    pub cache_frames: bool,
+    /// Frame-cache limits, or `None` to disable frame caching.
+    pub frame_cache: Option<FrameCacheConfig>,
     /// Collect Python local variables for dump-style output, at the given
     /// rendering detail. `None` disables collection.
     pub locals: Option<chronon_python_engine::LocalRenderMode>,
@@ -146,21 +198,13 @@ pub struct PythonUnwindConfig {
     pub track_imports: bool,
 }
 
-/// Statistics collection options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DebugConfig {
-    /// Collect detailed statistics during sampling.
-    pub collect_stats: bool,
-}
-
 /// Configuration for the remote unwinder.
 ///
 /// Groups related settings into logical subconfigs:
-/// - `profiling`: Sampling mode and thread selection
+/// - `profiling`: Sampling mode and filtering
 /// - `native`: Native stack unwinding settings
 /// - `python`: Python-specific options
-/// - `debug`: Statistics collection settings
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct UnwinderConfig {
     /// Profiling behavior settings.
     pub profiling: ProfilingConfig,
@@ -168,11 +212,11 @@ pub struct UnwinderConfig {
     pub native: NativeUnwindConfig,
     /// Python-specific settings.
     pub python: PythonUnwindConfig,
-    /// Statistics collection settings.
-    pub debug: DebugConfig,
+    /// Collect detailed statistics during sampling.
+    pub collect_stats: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct PhaseTimingStats {
     /// Time spent issuing stop/resume control operations.
     pub suspend_control: Duration,
@@ -240,18 +284,8 @@ macro_rules! time_phase {
     }};
 }
 
-/// Execute `$body` only when `$enabled` is true.
-#[macro_export]
-macro_rules! stats_do {
-    ($enabled:expr, $body:block) => {{
-        if $enabled {
-            $body
-        }
-    }};
-}
-
 /// Statistics collected during unwinding operations.
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct UnwinderStats {
     /// Total number of sampling attempts.
     pub total_samples: u64,
@@ -275,7 +309,9 @@ pub struct UnwinderStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{NativeStackSize, NativeUnwindConfig, MAX_NATIVE_STACK_SIZE};
+    use super::{
+        NativeStackSize, NativeUnwindConfig, DEFAULT_NATIVE_STACK_SIZE, MAX_NATIVE_STACK_SIZE,
+    };
     use crate::native::NativeConfig;
     use std::num::NonZeroUsize;
 
@@ -284,10 +320,7 @@ mod tests {
         let high_level = NativeUnwindConfig::default();
         let native = crate::native::NativeConfig::default();
 
-        assert_eq!(
-            high_level.stack_size.get().get(),
-            chronon_python_engine::constants::DEFAULT_NATIVE_STACK_SIZE
-        );
+        assert_eq!(high_level.stack_size.get().get(), DEFAULT_NATIVE_STACK_SIZE);
         assert_eq!(high_level.symbolize, native.symbolize);
         assert_eq!(high_level.inline_frames, native.inline_frames);
         assert_eq!(high_level.max_frames, native.max_frames);

@@ -1,17 +1,16 @@
 //! Integration tests for `ChrometraceCollector`.
 
-use chronon::python::stack::ThreadStatus;
-use chronon::types::FrameList;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon::HybridStack;
 use chronon_formats::collectors::{ChrometraceCollector, Collector};
+use chronon_unwind::FrameList;
+use chronon_unwind::ThreadStatus;
 
 use crate::collector_common::*;
 mod chrometrace_collector {
     use super::*;
 
     fn new_chrometrace_collector(output_path: &str) -> ChrometraceCollector {
-        ChrometraceCollector::new(output_path, 1_000_000, std::num::NonZeroU64::new(1000))
+        ChrometraceCollector::new(output_path, std::num::NonZeroU64::new(1000))
             .expect("create chrometrace collector")
     }
 
@@ -585,7 +584,7 @@ mod chrometrace_collector {
         let mut collector =
             new_chrometrace_collector(&output_path).with_filter_python_runtime(true);
 
-        let hybrid = HybridStack::with_frames(vec![
+        let hybrid = vec![
             make_hybrid_python_frame("my_func", "app.py", 10),
             make_hybrid_native_frame_with_symbol_flags(
                 "_PyEval_EvalFrameDefault",
@@ -594,7 +593,7 @@ mod chrometrace_collector {
                 0x1000,
                 true,
             ),
-        ]);
+        ];
         let frame_list = FrameList::from_hybrid(hybrid);
 
         // WHEN
@@ -928,19 +927,17 @@ mod chrometrace_collector {
     fn test_chrometrace_native_metadata_includes_source_column_module_and_offset() {
         let (_temp, output_path) = temp_output_path();
         let mut collector = new_chrometrace_collector(&output_path);
-        let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_details(
-            NativeFrameDetails {
-                name: "native_func",
-                module: "/usr/lib/libnative.so",
-                file: Some("/work/src/native.c"),
-                line: Some(42),
-                column: Some(7),
-                function_start_line: Some(40),
-                function_start_column: Some(3),
-                offset: 0x123,
-                pc: 0x7fff_1234,
-            },
-        )]);
+        let hybrid = vec![make_hybrid_native_frame_with_details(NativeFrameDetails {
+            name: "native_func",
+            module: "/usr/lib/libnative.so",
+            file: Some("/work/src/native.c"),
+            line: Some(42),
+            column: Some(7),
+            function_start_line: Some(40),
+            function_start_column: Some(3),
+            offset: 0x123,
+            pc: 0x7fff_1234,
+        })];
         let frame_list = FrameList::from_hybrid(hybrid);
 
         collector

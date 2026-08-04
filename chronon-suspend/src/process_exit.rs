@@ -4,7 +4,7 @@ use std::fmt;
 use std::process::ExitStatus;
 
 /// How a process terminated when a concrete status is available.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ProcessExit {
     /// The process exited normally with a numeric status code.
     Exited(i32),
@@ -30,12 +30,6 @@ impl ProcessExit {
         }
 
         Self::Disappeared
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[must_use]
-    pub(crate) fn from_wait_status(status: nix::sys::wait::WaitStatus) -> Option<Self> {
-        Self::from_wait_status_with_pid(status).map(|(_, exit)| exit)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

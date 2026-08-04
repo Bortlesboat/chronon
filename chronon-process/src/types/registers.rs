@@ -7,7 +7,7 @@
 //! via Mach `thread_get_state`.
 
 /// `x86_64` registers captured via `PTRACE_GETREGS`
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct X86_64Regs {
     /// Instruction pointer (RIP)
@@ -18,22 +18,8 @@ pub struct X86_64Regs {
     pub rbp: u64,
 }
 
-impl X86_64Regs {
-    /// Create new `x86_64` registers
-    #[must_use]
-    pub fn new(rip: u64, rsp: u64, rbp: u64) -> Self {
-        Self { rip, rsp, rbp }
-    }
-
-    /// Get stack pointer
-    #[must_use]
-    pub fn sp(&self) -> u64 {
-        self.rsp
-    }
-}
-
 /// aarch64 registers captured via `PTRACE_GETREGS`
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct Aarch64Regs {
     /// Program counter (PC)
@@ -52,19 +38,13 @@ impl Aarch64Regs {
     pub fn new(pc: u64, sp: u64, fp: u64, lr: u64) -> Self {
         Self { pc, sp, fp, lr }
     }
-
-    /// Get stack pointer
-    #[must_use]
-    pub fn sp(&self) -> u64 {
-        self.sp
-    }
 }
 
 /// Architecture-independent container for captured registers.
 ///
 /// This enum allows code to work with registers from either architecture
 /// without needing compile-time architecture selection everywhere.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum CapturedRegs {
     /// `x86_64` registers
     X86_64(X86_64Regs),
@@ -77,8 +57,8 @@ impl CapturedRegs {
     #[must_use]
     pub fn sp(&self) -> u64 {
         match self {
-            CapturedRegs::X86_64(r) => r.sp(),
-            CapturedRegs::Aarch64(r) => r.sp(),
+            CapturedRegs::X86_64(r) => r.rsp,
+            CapturedRegs::Aarch64(r) => r.sp,
         }
     }
 
@@ -86,7 +66,11 @@ impl CapturedRegs {
     #[must_use]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn from_ptrace_regs(regs: &libc::user_regs_struct) -> Self {
-        CapturedRegs::X86_64(X86_64Regs::new(regs.rip, regs.rsp, regs.rbp))
+        CapturedRegs::X86_64(X86_64Regs {
+            rip: regs.rip,
+            rsp: regs.rsp,
+            rbp: regs.rbp,
+        })
     }
 
     /// Create from ptrace user_regs_struct on aarch64 (Linux only)

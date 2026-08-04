@@ -11,13 +11,13 @@ use std::rc::Rc;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use chronon_formats::collectors::binary_format::StatusFlags;
-use chronon_unwind::python::stack::ThreadStatus;
-use chronon_unwind::types::FrameInfo;
+use chronon_unwind::FrameInfo;
+use chronon_unwind::ThreadStatus;
 
 use crate::cli::collector_factory::ReplayOptions;
 use crate::cli::output::CliDiagnostic;
 
-pub(super) const REPLAY_PROGRESS_FLUSH_INTERVAL: u64 = 4_096;
+const REPLAY_PROGRESS_FLUSH_INTERVAL: u64 = 4_096;
 
 pub(super) fn validate_replay_output_path<'a>(
     output: &Path,
@@ -80,9 +80,9 @@ fn replay_output_identity_diagnostic(path: &Path, error: &io::Error) -> CliDiagn
 pub(super) type FrameTable = Box<[ReplayFrame]>;
 
 #[derive(Default)]
-pub(crate) struct MergeReplayOptions {
-    pub downsample_stride: Option<NonZeroUsize>,
-    pub collector: ReplayOptions,
+pub(in crate::cli) struct MergeReplayOptions {
+    pub(in crate::cli) downsample_stride: Option<NonZeroUsize>,
+    pub(in crate::cli) collector: ReplayOptions,
 }
 
 /// Identifies a group of sources that share a real PID namespace; sources from
@@ -95,13 +95,6 @@ pub(super) struct IdentityGroup(pub(super) usize);
 /// can mint one, so it can't be swapped with a raw source PID at a call site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct OutputPid(pub(super) i32);
-
-impl std::ops::Deref for OutputPid {
-    type Target = i32;
-    fn deref(&self) -> &i32 {
-        &self.0
-    }
-}
 
 #[derive(Clone)]
 pub(super) enum ReplayFrame {

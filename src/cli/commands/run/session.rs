@@ -12,8 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use colored::Colorize;
 
-use chronon_formats::collectors::CaptureMetadata;
-use chronon_formats::collectors::Collector;
+use chronon_formats::collectors::{CaptureMetadata, Collector, FrameFilters};
 
 use crate::cli::collector_factory;
 use crate::cli::commands::replay::{run_merge_from_bundle, MergeReplayOptions};
@@ -49,22 +48,15 @@ const MICROS_PER_SECOND: u64 = 1_000_000;
 /// Runtime state for an active profiling session.
 pub(super) struct ProfilingSession<'a> {
     pid: i32,
-    target_rate: SampleRate,
     running: Arc<AtomicBool>,
     config: &'a RunConfig,
 }
 
 impl<'a> ProfilingSession<'a> {
-    /// Create a new session from a target PID, rate, interrupt flag, and config.
-    pub(super) fn new(
-        pid: i32,
-        target_rate: SampleRate,
-        running: Arc<AtomicBool>,
-        config: &'a RunConfig,
-    ) -> Self {
+    /// Create a new session from a target PID, interrupt flag, and config.
+    pub(super) fn new(pid: i32, running: Arc<AtomicBool>, config: &'a RunConfig) -> Self {
         Self {
             pid,
-            target_rate,
             running,
             config,
         }
@@ -158,7 +150,7 @@ fn prepare_fresh_merge_bundle(bundle_dir: &std::path::Path) -> Result<(), CliDia
 /// # Errors
 ///
 /// Returns an error message if collector creation, sampling, or output writing fails.
-pub(super) fn run_profiling_loop(
+fn run_profiling_loop(
     unwinder: &mut InitializedAnyUnwinder,
     session: &ProfilingSession<'_>,
     tracker: Option<&mut super::lifecycle::TrackerGuard>,
@@ -195,7 +187,8 @@ pub(super) fn run_profiling_loop(
             .cause(error.to_string())
     })?;
     let sample_interval_us = session
-        .target_rate
+        .config
+        .rate
         .per_second()
         .and_then(|rate| std::num::NonZeroU64::new((MICROS_PER_SECOND / rate.get()).max(1)));
     let python_version = unwinder.python_version().map_err(|error| {
@@ -251,7 +244,7 @@ pub(super) fn run_profiling_loop(
         start_time,
         start_timestamp_us,
         end_duration: session.config.duration,
-        sample_interval: calculate_sample_interval(session.target_rate),
+        sample_interval: calculate_sample_interval(session.config.rate),
     };
     let mut control_channel = session.config.control.as_ref().map(|spec| {
         let channel = control::parse_control_spec(spec).unwrap_or_else(|err| {
@@ -323,7 +316,7 @@ pub(super) fn run_profiling_loop(
         iterations: result.total_attempts,
         errors: result.error_count,
         elapsed_secs,
-        target_rate: session.target_rate,
+        target_rate: session.config.rate,
     });
 
     let finalize_result = finalize_output(
@@ -595,11 +588,13 @@ fn merge_replay_options(
     MergeReplayOptions {
         downsample_stride: bundle.merge_root_downsample(),
         collector: collector_factory::ReplayOptions {
-            filter_python_runtime: false,
+            filters: FrameFilters {
+                importlib: session.config.opts.capture.hide_importlib(),
+                ..Default::default()
+            },
             gecko_skip_idle: session.config.opts.gecko_skip_idle,
             full_filenames: session.config.opts.full_filenames,
-            hide_importlib: session.config.opts.capture.hide_importlib(),
-            binary_compression: session.config.opts.binary_compression,
+            binary_compression: session.config.opts.binary_compression_enabled(),
         },
     }
 }

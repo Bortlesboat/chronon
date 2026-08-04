@@ -46,14 +46,14 @@ fn elf_recovery_with_source(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct SvmaFileRange {
     svma: u64,
     file_offset: u64,
     size: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum ReferenceContribution<'a> {
     Segment(&'a LoadSegment),
     Text(SvmaFileRange),
@@ -75,28 +75,28 @@ impl ReferenceContribution<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedElfMapping {
-    pub(crate) image_base: ModuleImageBase,
-    pub(crate) is_executable: bool,
+#[derive(Clone, Copy)]
+pub(super) struct ResolvedElfMapping {
+    pub(super) image_base: ModuleImageBase,
+    pub(super) is_executable: bool,
 }
 
-pub(crate) struct ElfImageLayout<'a> {
+pub(super) struct ElfImageLayout<'a> {
     info: &'a ElfSectionInfo,
 }
 
 impl<'a> ElfImageLayout<'a> {
-    pub(crate) fn new(info: &'a ElfSectionInfo) -> Self {
+    pub(super) fn new(info: &'a ElfSectionInfo) -> Self {
         Self { info }
     }
 
     #[must_use]
-    pub(crate) fn base_svma(&self) -> u64 {
+    pub(super) fn base_svma(&self) -> u64 {
         self.info.base_svma
     }
 
     #[must_use]
-    pub(crate) fn resolve_mapping(
+    pub(super) fn resolve_mapping(
         &self,
         mapping_start_file_offset: u64,
         mapping_start_avma: u64,
@@ -111,7 +111,7 @@ impl<'a> ElfImageLayout<'a> {
     }
 
     #[must_use]
-    pub(crate) fn resolve_mapping_with_page_size(
+    pub(super) fn resolve_mapping_with_page_size(
         &self,
         mapping_start_file_offset: u64,
         mapping_start_avma: u64,
@@ -201,7 +201,7 @@ impl<'a> ElfImageLayout<'a> {
     }
 }
 
-pub(crate) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo> {
+pub(super) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo> {
     use std::fs::File;
 
     let file = File::open(path)?;
@@ -382,7 +382,7 @@ impl MappedImage {
 /// gone. `.text`/`.got` are unrecoverable (section headers aren't mapped) so
 /// mapping resolution falls back to the recovered `PT_LOAD` segments.
 #[cfg(target_os = "linux")]
-pub(crate) fn load_elf_sections_from_memory(pid: i32, header_avma: u64) -> Result<ElfSectionInfo> {
+pub(super) fn load_elf_sections_from_memory(pid: i32, header_avma: u64) -> Result<ElfSectionInfo> {
     use goblin::elf::program_header::PT_GNU_EH_FRAME;
 
     const MAX_SECTION: u64 = 64 * 1024 * 1024;
@@ -451,10 +451,10 @@ pub(crate) fn load_elf_sections_from_memory(pid: i32, header_avma: u64) -> Resul
 #[cfg(target_os = "linux")]
 pub(crate) struct MemFuncSym {
     /// Function start in SVMA (link-time address) space.
-    pub svma_start: u64,
+    pub(crate) svma_start: u64,
     /// Function size in bytes (0 when the symbol carried none).
-    pub size: u64,
-    pub name: String,
+    pub(crate) size: u64,
+    pub(crate) name: String,
 }
 
 /// Recover exported function symbols from a deleted object's mapped `.dynsym`,
@@ -598,8 +598,8 @@ pub(crate) fn load_dynamic_symbols_from_memory(
 /// can derive a `DebugId` the same way wholesym would for the on-disk file.
 #[cfg(target_os = "linux")]
 pub(crate) struct RecoveredBuildId {
-    pub bytes: Vec<u8>,
-    pub little_endian: bool,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) little_endian: bool,
 }
 
 /// Recover an object's GNU build ID from a still-mapped `PT_NOTE` segment. With
@@ -778,25 +778,6 @@ fn resolve_image_base_from_reference(
     ModuleImageBase::new(base_svma.wrapping_add(image_bias), base_svma)
 }
 
-/// Calculate the memory range from `PT_LOAD` segments.
-///
-/// Returns (`min_vaddr`, `max_vaddr`) covering all loadable segments.
-#[cfg(test)]
-fn calculate_memory_range(elf: &Elf) -> (u64, u64) {
-    let (min, max) = elf
-        .program_headers
-        .iter()
-        .filter(|ph| ph.p_type == PT_LOAD)
-        .fold((u64::MAX, 0u64), |(mi, ma), ph| {
-            (mi.min(ph.p_vaddr), ma.max(ph.p_vaddr + ph.p_memsz))
-        });
-    if min == u64::MAX {
-        (0, 0)
-    } else {
-        (min, max)
-    }
-}
-
 /// Convert a `ModuleInfo` to a framehop Module.
 ///
 /// Uses one image-wide `base_avma` / `base_svma` pair together with the
@@ -804,7 +785,7 @@ fn calculate_memory_range(elf: &Elf) -> (u64, u64) {
 ///
 /// This is the shared conversion logic used by both `ModuleManager`
 /// and `CoreModuleLoader`.
-pub(crate) fn module_to_framehop(
+pub(super) fn module_to_framehop(
     module: &ModuleInfo,
 ) -> Option<framehop::Module<FramehopSectionData>> {
     let section_info = module.section_info.as_ref()?;
@@ -818,7 +799,7 @@ fn svma_range(svma: Option<u64>, data: Option<&ElfSectionData>) -> Option<Range<
     Some(addr..addr + len)
 }
 
-pub(crate) fn module_to_framehop_with_section_info(
+pub(super) fn module_to_framehop_with_section_info(
     module: &ModuleInfo,
     section_info: &ElfSectionInfo,
 ) -> Option<framehop::Module<FramehopSectionData>> {
@@ -975,32 +956,6 @@ mod tests {
             .resolve_mapping(0x13000, 0x5555_5556_8000, 0x800)
             .map(|resolved| resolved.image_base);
         assert_eq!(resolved, None);
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn test_calculate_memory_range_from_real_elf() {
-        use std::fs::File;
-
-        let paths = ["/bin/ls", "/usr/bin/ls", "/bin/cat", "/usr/bin/cat"];
-
-        for path in &paths {
-            if let Ok(file) = File::open(path) {
-                if let Ok(mmap) = unsafe { Mmap::map(&file) } {
-                    if let Ok(elf) = Elf::parse(&mmap) {
-                        let (min, max) = calculate_memory_range(&elf);
-                        // Should have valid range
-                        assert!(max >= min, "max should be >= min");
-                        if min != u64::MAX {
-                            // If we found PT_LOAD segments, range should be reasonable
-                            assert!(max - min > 0, "memory range should be non-zero");
-                        }
-                        return;
-                    }
-                }
-            }
-        }
-        eprintln!("No ELF binary found, skipping test");
     }
 
     #[test]

@@ -34,17 +34,17 @@ except ImportError:
     def cell_magic(func: MagicCallable) -> MagicCallable:
         return func
 
-    def magic_arguments() -> MagicDecorator:
+    def _identity_decorator() -> MagicDecorator:
         def decorator(func: MagicCallable) -> MagicCallable:
             return func
 
         return decorator
+
+    def magic_arguments() -> MagicDecorator:
+        return _identity_decorator()
 
     def argument(*args: Any, **kwargs: Any) -> MagicDecorator:
-        def decorator(func: MagicCallable) -> MagicCallable:
-            return func
-
-        return decorator
+        return _identity_decorator()
 
     def parse_argstring(func: MagicCallable, line: str) -> Any:
         return type(

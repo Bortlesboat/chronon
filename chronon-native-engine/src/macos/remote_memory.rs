@@ -17,19 +17,32 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 /// Section bytes stored as either zero-copy remapped memory or owned data.
-#[derive(Debug, Clone)]
-pub enum SectionBytes {
+#[derive(Clone)]
+pub struct SectionBytes(SectionBytesStorage);
+
+#[derive(Clone)]
+enum SectionBytesStorage {
     Remapped(VmSubData),
     Owned(Arc<[u8]>),
+}
+
+impl SectionBytes {
+    pub(super) fn remapped(data: VmSubData) -> Self {
+        Self(SectionBytesStorage::Remapped(data))
+    }
+
+    pub(super) fn owned(data: Arc<[u8]>) -> Self {
+        Self(SectionBytesStorage::Owned(data))
+    }
 }
 
 impl Deref for SectionBytes {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        match self {
-            SectionBytes::Remapped(data) => data.deref(),
-            SectionBytes::Owned(data) => data.deref(),
+        match &self.0 {
+            SectionBytesStorage::Remapped(data) => data.deref(),
+            SectionBytesStorage::Owned(data) => data.deref(),
         }
     }
 }
@@ -41,9 +54,9 @@ impl AsRef<[u8]> for SectionBytes {
 }
 
 /// Subrange of a page-aligned virtual memory mapping from a foreign task.
-#[derive(Debug, Clone)]
-pub struct VmSubData {
-    page_aligned_data: VmData,
+#[derive(Clone)]
+pub(super) struct VmSubData {
+    mapping: Arc<VmMapping>,
     slice_offset: usize,
     slice_len: usize,
 }
@@ -53,7 +66,7 @@ impl VmSubData {
     ///
     /// # Errors
     /// Returns an error if the range overflows or the remap fails.
-    pub fn map_from_task(task: mach_port_t, address: u64, size: u64) -> Result<Self> {
+    pub(super) fn map_from_task(task: mach_port_t, address: u64, size: u64) -> Result<Self> {
         if size == 0 {
             return Err(remote_memory_error(
                 "range validation",
@@ -74,18 +87,12 @@ impl VmSubData {
         let slice_len =
             usize::try_from(size).map_err(|_| Error::IntegerOverflow("remote memory size"))?;
 
+        let (_, mapping) = map_remote_range(task, aligned_start_addr, aligned_size)?;
         Ok(Self {
-            page_aligned_data: VmData::map_from_task(task, aligned_start_addr, aligned_size)?,
+            mapping: Arc::new(mapping),
             slice_offset,
             slice_len,
         })
-    }
-
-    /// Get the full byte slice for the original (pre-alignment) address range.
-    pub fn get_full_slice(&self) -> &[u8] {
-        self.page_aligned_data
-            .mapping
-            .validated_slice(self.slice_offset, self.slice_len)
     }
 }
 
@@ -93,7 +100,8 @@ impl Deref for VmSubData {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        self.get_full_slice()
+        self.mapping
+            .validated_slice(self.slice_offset, self.slice_len)
     }
 }
 
@@ -103,33 +111,6 @@ impl AsRef<[u8]> for VmSubData {
     }
 }
 
-/// Page-aligned virtual memory mapping from a target task.
-#[derive(Debug, Clone)]
-pub struct VmData {
-    address_range: Range<u64>,
-    mapping: Arc<VmMapping>,
-}
-
-impl VmData {
-    /// Remap a page-aligned memory range from the target task.
-    ///
-    /// # Errors
-    /// Returns an error if the address is not page-aligned or the remap fails.
-    pub fn map_from_task(task: mach_port_t, original_address: u64, size: u64) -> Result<Self> {
-        let (address_range, mapping) = map_remote_range(task, original_address, size)?;
-        Ok(Self {
-            address_range,
-            mapping: Arc::new(mapping),
-        })
-    }
-
-    /// Get a byte slice for the given address range within this mapping.
-    pub fn get_slice(&self, address_range: Range<u64>) -> Result<&[u8]> {
-        slice_from_mapping(&self.mapping, &self.address_range, address_range)
-    }
-}
-
-#[derive(Debug)]
 struct ForeignVmData {
     address_range: Range<u64>,
     mapping: VmMapping,
@@ -314,7 +295,6 @@ fn resolve_subrange(base_range: &Range<u64>, address_range: &Range<u64>) -> Resu
     Ok((offset, len))
 }
 
-#[derive(Debug)]
 struct VmMapping {
     data: NonNull<u8>,
     data_size: usize,
@@ -384,27 +364,46 @@ unsafe impl Sync for VmMapping {}
 ///
 /// Remapped pages are cached and reused across reads to avoid repeated
 /// `mach_vm_remap` calls for the same address ranges.
-#[derive(Debug)]
-pub struct ForeignMemory {
+pub(crate) struct ForeignMemory {
     task: mach_port_t,
-    data: Vec<ForeignVmData>,
+    epoch: u64,
+    data: Vec<CachedForeignVmData>,
+}
+
+struct CachedForeignVmData {
+    memory: ForeignVmData,
+    last_used: u64,
 }
 
 impl ForeignMemory {
     /// Create a new memory accessor for the given Mach task.
     #[must_use]
-    pub fn new(task: mach_port_t) -> Self {
+    pub(crate) fn new(task: mach_port_t) -> Self {
         Self {
             task,
+            epoch: 0,
             data: Vec::new(),
         }
+    }
+
+    /// Start a new capture and drop mappings that were not used by the
+    /// immediately preceding capture.
+    pub(crate) fn begin_capture(&mut self) {
+        if self.epoch == u64::MAX {
+            self.data.clear();
+            self.epoch = 1;
+            return;
+        }
+        self.epoch += 1;
+        let previous = self.epoch - 1;
+        self.data.retain(|cached| cached.last_used >= previous);
     }
 
     /// Read a u64 from the target process at the given address.
     ///
     /// # Errors
     /// Returns an error if the memory cannot be remapped or read.
-    pub fn read_u64_at_address(&mut self, address: u64) -> Result<u64> {
+    pub(crate) fn read_u64_at_address(&mut self, address: u64) -> Result<u64> {
         let end = checked_range_end(address, 8, "Address overflow reading u64")?;
         let slice = self.get_slice(address..end)?;
         let bytes: [u8; 8] = slice.try_into().map_err(|_| {
@@ -421,12 +420,20 @@ impl ForeignMemory {
     ///
     /// # Errors
     /// Returns an error if no bytes can be read at all.
-    pub fn copy_prefix(&mut self, address: u64, max_len: usize) -> Result<Vec<u8>> {
+    pub(super) fn copy_prefix_into(
+        &mut self,
+        address: u64,
+        max_len: usize,
+        mut buffer: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        buffer.clear();
         if max_len == 0 {
-            return Ok(Vec::new());
+            return Ok(buffer);
         }
 
-        let mut buffer = Vec::with_capacity(max_len);
+        if buffer.capacity() < max_len {
+            buffer.reserve(max_len);
+        }
         let mut offset = 0usize;
         let requested_end = address
             .checked_add(max_len as u64)
@@ -459,7 +466,7 @@ impl ForeignMemory {
     ///
     /// # Errors
     /// Returns an error if the range cannot be remapped.
-    pub fn get_slice(&mut self, range: Range<u64>) -> Result<&[u8]> {
+    fn get_slice(&mut self, range: Range<u64>) -> Result<&[u8]> {
         let vm_data = self.get_data_for_range(range.clone())?;
         vm_data.get_slice(range)
     }
@@ -470,10 +477,12 @@ impl ForeignMemory {
             .end
             .checked_sub(1)
             .ok_or_else(|| remote_memory_error("range validation", "empty range"))?;
-        if let Some(index) = self.data.iter().position(|data| {
-            data.address_range.start <= first_byte_addr && data.address_range.end > last_byte_addr
+        if let Some(index) = self.data.iter().position(|cached| {
+            cached.memory.address_range.start <= first_byte_addr
+                && cached.memory.address_range.end > last_byte_addr
         }) {
-            return Ok(&self.data[index]);
+            self.data[index].last_used = self.epoch;
+            return Ok(&self.data[index].memory);
         }
 
         let start_addr = trunc_page(first_byte_addr);
@@ -482,18 +491,20 @@ impl ForeignMemory {
 
         let replace_from = self
             .data
-            .partition_point(|cached| cached.address_range.end <= start_addr);
+            .partition_point(|cached| cached.memory.address_range.end <= start_addr);
         let replace_to = self
             .data
-            .partition_point(|cached| cached.address_range.start < end_addr);
-        self.data
-            .splice(replace_from..replace_to, std::iter::once(data));
-        Ok(&self.data[replace_from])
+            .partition_point(|cached| cached.memory.address_range.start < end_addr);
+        self.data.splice(
+            replace_from..replace_to,
+            std::iter::once(CachedForeignVmData {
+                memory: data,
+                last_used: self.epoch,
+            }),
+        );
+        Ok(&self.data[replace_from].memory)
     }
 }
-
-// SAFETY: `ForeignMemory` is only mutated behind `&mut self` or external synchronization.
-unsafe impl Send for ForeignMemory {}
 
 #[cfg(test)]
 mod tests {
@@ -530,5 +541,16 @@ mod tests {
         let mut memory = ForeignMemory::new(0);
         let err = memory.read_u64_at_address(u64::MAX - 7).unwrap_err();
         assert!(err.to_string().contains("Address overflow reading u64"));
+    }
+
+    #[test]
+    fn capture_epoch_overflow_drops_cached_state_and_restarts() {
+        let mut memory = ForeignMemory::new(0);
+        memory.epoch = u64::MAX;
+
+        memory.begin_capture();
+
+        assert_eq!(memory.epoch, 1);
+        assert!(memory.data.is_empty());
     }
 }

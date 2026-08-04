@@ -143,7 +143,7 @@ pub(super) fn start_subprocess_tracker(
         formats: config.formats.clone(),
         rate: config.rate,
         capture: config.opts.capture,
-        binary_compression: config.opts.binary_compression,
+        binary_compression: config.opts.binary_compression_enabled(),
         gecko_skip_idle: config.opts.gecko_skip_idle,
         quiet: config.quiet,
         full_filenames: config.opts.full_filenames,
@@ -472,7 +472,7 @@ pub(super) fn ensure_exception_detection_supported(
 ///
 /// Probes are throttled so that steady-state sampling does not turn into
 /// a process-existence syscall on every iteration.
-pub(crate) struct ProcessWatch {
+pub(super) struct ProcessWatch {
     pid: i32,
     allow_exec_transitions: bool,
     exit_watcher: Option<ProcessExitWatcher>,
@@ -484,7 +484,7 @@ pub(crate) struct ProcessWatch {
 
 impl ProcessWatch {
     /// Create a new watcher, capturing the process's current image identity.
-    pub(crate) fn new(pid: i32, allow_exec_transitions: bool) -> Self {
+    pub(super) fn new(pid: i32, allow_exec_transitions: bool) -> Self {
         let exit_watcher = match ProcessExitWatcher::try_new(Pid::from_raw(pid)) {
             Ok(watcher) => Some(watcher),
             Err(error) => {
@@ -511,7 +511,7 @@ impl ProcessWatch {
     }
 
     /// Poll the best available authoritative process-exit watcher.
-    pub(crate) fn poll_authoritative_exit(&mut self) -> bool {
+    pub(super) fn poll_authoritative_exit(&mut self) -> bool {
         let Some(watcher) = self.exit_watcher.as_mut() else {
             return false;
         };
@@ -532,7 +532,7 @@ impl ProcessWatch {
     ///
     /// Returns a diagnostic describing the image change if an exec transition
     /// is detected.
-    pub(crate) fn check_exec_transition(&mut self) -> Result<(), CliDiagnostic> {
+    pub(super) fn check_exec_transition(&mut self) -> Result<(), CliDiagnostic> {
         if !should_run_periodic_probe(&mut self.last_exec_probe, EXEC_TRANSITION_PROBE_INTERVAL) {
             return Ok(());
         }
@@ -656,7 +656,7 @@ impl ProcessWatch {
         false
     }
 
-    pub(crate) fn confirm_process_exit_immediate(&mut self) -> Option<&'static str> {
+    fn confirm_process_exit_immediate(&mut self) -> Option<&'static str> {
         match confirm_exit_immediate(&mut self.exit_watcher, Pid::from_raw(self.pid)) {
             Ok(confirmation) => confirmation,
             Err(error) => {

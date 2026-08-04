@@ -18,11 +18,10 @@ use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::write_status_line;
 use crate::cli::output::{
     detected_unsupported_python_runtime, ensure_process_exists, fatal_with,
-    internal_subprocess_profiler_active, symbols, target_pid_diagnostic, write_ui_line,
-    UiEventKind,
+    internal_subprocess_profiler_active, symbols, target_pid_diagnostic,
 };
 use crate::cli::unwinder::AnyUnwinder;
-use crate::cli::unwinder::{InitializedAnyUnwinder, UninitUnwinder};
+use crate::cli::unwinder::InitializedAnyUnwinder;
 use crate::subprocess_tracker::{
     log_subprocess_warning, subprocess_mode_tag, SUBPROCESS_EXIT_ATTACH_FAILED,
     SUBPROCESS_EXIT_TARGET_GONE,
@@ -194,15 +193,12 @@ fn write_internal_subprocess_attached(pid: i32, capture: crate::cli::CaptureOpti
         mode,
         "internal subprocess attach succeeded"
     );
-    write_ui_line(
-        UiEventKind::Info,
-        format_args!(
-            "{} Attached subprocess {} ({})",
-            symbols::BULLET.green(),
-            pid.to_string().yellow().bold(),
-            mode
-        ),
-    );
+    write_status_line(format_args!(
+        "{} Attached subprocess {} ({})",
+        symbols::BULLET.green(),
+        pid.to_string().yellow().bold(),
+        mode
+    ));
 }
 
 fn internal_native_only_capture() -> crate::cli::CaptureOptions {
@@ -215,12 +211,7 @@ fn internal_native_only_capture() -> crate::cli::CaptureOptions {
 ///
 /// Probes the target until it becomes ready for the requested profiling mode,
 /// then runs the profiling session until interrupted or the duration elapses.
-pub(super) fn run_attach(
-    pid: i32,
-    target_rate: super::SampleRate,
-    running: Arc<AtomicBool>,
-    config: &RunConfig,
-) {
+pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig) {
     #[cfg(target_os = "linux")]
     prevent_parent_stderr_deadlock(pid, config);
 
@@ -228,7 +219,7 @@ pub(super) fn run_attach(
         .opts
         .capture
         .profiling_mode_for_output(config.primary_format());
-    let unwinder_config = config.opts.capture.to_unwinder_config(mode);
+    let unwinder_config = config.unwinder_config(mode);
     let internal_subprocess = internal_subprocess_profiler_active();
 
     if internal_subprocess {
@@ -252,12 +243,12 @@ pub(super) fn run_attach(
             pid,
             mode,
             unwinder_config.native,
-            unwinder_config.debug.collect_stats,
+            unwinder_config.collect_stats,
             "native-only mode",
             "Successfully attached (native-only mode)!",
         );
 
-        return run_attached_session(pid, target_rate, running, config, &mut unwinder);
+        return run_attached_session(pid, running, config, &mut unwinder);
     }
 
     if !internal_subprocess {
@@ -272,7 +263,7 @@ pub(super) fn run_attach(
     let startup_context = startup::StartupProbeContext::new(
         &executable,
         ExecutableKind::Unknown,
-        &config.opts,
+        config.opts.capture,
         unwinder_config,
         config.startup_timeout,
         startup::ForkedChildPolicy::Ignore,
@@ -339,18 +330,17 @@ pub(super) fn run_attach(
         ));
     }
 
-    run_attached_session(pid, target_rate, running, config, &mut unwinder);
+    run_attached_session(pid, running, config, &mut unwinder);
 }
 
 fn run_attached_session(
     pid: i32,
-    target_rate: super::SampleRate,
     running: Arc<AtomicBool>,
     config: &RunConfig,
     unwinder: &mut InitializedAnyUnwinder,
 ) {
-    print_profiling_banner(config.duration, target_rate);
-    let session = ProfilingSession::new(pid, target_rate, running, config);
+    print_profiling_banner(config.duration, config.rate);
+    let session = ProfilingSession::new(pid, running, config);
     if let Err(err) = run_profiling_session(unwinder, &session) {
         fatal_with(err);
     }

@@ -2,11 +2,8 @@
 
 mod list;
 
-pub use chronon_python_engine::types::frame::{
-    FrameCacheAnchor, FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList,
-    SYNTHETIC_FILENAME,
+pub(crate) use chronon_python_engine::{
+    FrameCacheAnchor, FrameWalkContext, StackChunkInfo, StackChunkList,
 };
-pub use list::{
-    FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter, FrameListIter,
-    FrameRef,
-};
+pub(crate) use chronon_python_engine::{FrameInfo, LocationInfo};
+pub use list::{FrameList, FrameListIter, FrameRef};

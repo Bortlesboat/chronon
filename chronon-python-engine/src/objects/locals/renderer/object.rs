@@ -8,7 +8,7 @@ use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::{
     dict_values_size_valid_offsets, heap_type_cached_keys_offset,
 };
-use crate::objects::reading::read_py_str_raw;
+use crate::objects::unicode::read_py_unicode_raw;
 use crate::offsets::{
     PyDebugOffsets, PY_TPFLAGS_HEAPTYPE, PY_TPFLAGS_INLINE_VALUES, PY_TPFLAGS_MANAGED_DICT,
     PY_TPFLAGS_TYPE_SUBCLASS,
@@ -27,34 +27,12 @@ const PY_MINOR_WITH_INLINE_VALUES_FLAG: u32 = 13;
 // `((char *)values) - 1`; `_PyDictOrValues_GetValues()` adds this tag back.
 const PY_DICT_OR_VALUES_VALUES_TAG: usize = 1;
 
-// CPython stores managed dictionaries in a pointer-sized pre-header before
-// the object body; `_PyObject_ManagedDictPointer()` in Include/internal/
-// pycore_object.h computes the address by stepping back over this pre-header
-// on 3.13+. CPython 3.12 used `_PyObject_DictOrValuesPointer()` at the same
-// GIL-build address, but its slot can hold either a dict pointer or a tagged
-// `PyDictValues*`. These layouts model only the pointer-sized distance from
-// that managed slot to `obj`; field names intentionally describe the source
-// slot, not a full CPython pre-header.
-#[repr(C)]
-struct GilManagedDictSlotToObject {
-    dict_or_values: usize,
-    preheader_or_padding_0: usize,
-    preheader_or_padding_1: usize,
-}
-
-#[repr(C)]
-struct FreeThreadedManagedDictSlotToObject {
-    dict: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
 enum ManagedDictSlot {
     Empty,
     Dict(RemoteAddress),
     SplitValues(RemoteAddress),
 }
 
-#[derive(Debug, Clone, Copy)]
 enum AttributeSource {
     Dict(RemoteAddress),
     Split {
@@ -125,14 +103,13 @@ pub(super) struct ObjectAttrCursor {
     incomplete: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
 struct ObjectAttrPolicy {
     hide_dunder_attrs: bool,
     max_visible_attrs: usize,
     max_scanned_attrs: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) struct ObjectAttrLimits {
     visible: usize,
     candidates: usize,
@@ -281,7 +258,7 @@ impl<P: ProcessMemory> ChildCursor<P> for ObjectAttrCursor {
             if !self.take_attr_scan_budget() {
                 return Ok(None);
             }
-            let Ok(name) = read_py_str_raw(handle, &self.offsets, name_addr, self.name_chars)
+            let Ok(name) = read_py_unicode_raw(handle, &self.offsets, name_addr, self.name_chars)
             else {
                 self.incomplete = true;
                 continue;
@@ -391,11 +368,10 @@ fn read_managed_dict_slot<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
 ) -> chronon_process::Result<ManagedDictSlot> {
-    let offset = if offsets.free_threaded != 0 {
-        std::mem::size_of::<FreeThreadedManagedDictSlotToObject>()
-    } else {
-        std::mem::size_of::<GilManagedDictSlotToObject>()
-    };
+    // Free-threaded builds store one pointer before the object; GIL builds
+    // store the managed-dict slot three pointer widths before it.
+    let pointer_widths = if offsets.free_threaded != 0 { 1 } else { 3 };
+    let offset = std::mem::size_of::<usize>() * pointer_widths;
     if obj_addr.as_usize() < offset {
         return Ok(ManagedDictSlot::Empty);
     }
@@ -531,8 +507,7 @@ mod tests {
     fn emitted_label(item: AttrItem) -> Option<String> {
         match item {
             AttrItem::Emit(CursorItem::Attribute { label, .. }) => Some(label.value),
-            AttrItem::Emit(_) => None,
-            AttrItem::Skip | AttrItem::Stop => None,
+            AttrItem::Emit(_) | AttrItem::Skip | AttrItem::Stop => None,
         }
     }
 

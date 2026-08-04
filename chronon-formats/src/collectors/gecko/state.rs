@@ -1,6 +1,6 @@
 //! State tracking for interval markers.
 
-use chronon_unwind::python::stack::ThreadStatus;
+use chronon_unwind::ThreadStatus;
 
 use super::Category;
 

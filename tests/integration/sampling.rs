@@ -22,9 +22,7 @@ sock.recv(16)
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
     wait_for_signal(&mut stream, b"ready").expect("Failed to receive ready");
     let config = UnwinderConfig {
-        debug: chronon::DebugConfig {
-            collect_stats: true,
-        },
+        collect_stats: true,
         ..Default::default()
     };
     let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
@@ -138,7 +136,7 @@ fn assert_interpreter_has_func(interp: &InterpreterResult, func_names: &[&str], 
         .threads
         .iter()
         .flat_map(|t| t.stack.iter_all())
-        .any(|f| func_names.iter().any(|name| f.is_func(name)));
+        .any(|f| func_names.iter().any(|name| f.func_name() == *name));
     assert!(
         has_func,
         "{label} should have one of {func_names:?} in stack"
@@ -169,18 +167,16 @@ fn test_subinterpreter_stack_trace() {
         !trace.is_empty(),
         "Should have at least one interpreter result"
     );
-    let main_interp = trace.iter().find(|i| i.interpreter_id == 0);
-    let sub_interp = trace.iter().find(|i| i.interpreter_id > 0);
-    assert!(
-        main_interp.is_some(),
-        "Main interpreter should be present (id=0)"
-    );
-    if let Some(main) = main_interp {
-        assert_interpreter_has_func(main, &["main_worker"], "Main interpreter");
-    }
-    if let Some(sub) = sub_interp {
-        assert_interpreter_has_func(sub, &["sub_worker", "nested_func"], "Subinterpreter");
-    }
+    let main_interp = trace
+        .iter()
+        .find(|i| i.interpreter_id == 0)
+        .expect("Main interpreter should be present (id=0)");
+    let sub_interp = trace
+        .iter()
+        .find(|i| i.interpreter_id > 0)
+        .expect("Subinterpreter should be present");
+    assert_interpreter_has_func(main_interp, &["main_worker"], "Main interpreter");
+    assert_interpreter_has_func(sub_interp, &["sub_worker", "nested_func"], "Subinterpreter");
 }
 
 /// Generate a subinterpreter worker script with two threads connecting back on the given port.
@@ -298,11 +294,6 @@ fn test_multiple_subinterpreters_with_threads() {
     let trace = get_stack_trace_with_retry(fixture.pid()).expect("Failed to get stack trace");
 
     // THEN
-    assert!(
-        trace.len() >= 2,
-        "Should have at least 2 interpreters, got {}",
-        trace.len()
-    );
     let interpreter_ids: std::collections::HashSet<_> =
         trace.iter().map(|i| i.interpreter_id).collect();
     assert!(
@@ -319,13 +310,16 @@ fn test_multiple_subinterpreters_with_threads() {
         "Should have at least 5 threads total, got {total_threads}"
     );
     let all_funcnames = collect_all_funcnames(&trace);
-    let expected_funcs = ["main_worker", "worker1", "worker2", "nested_func"];
-    let found_funcs: Vec<_> = expected_funcs
-        .iter()
-        .filter(|f| all_funcnames.iter().any(|s| s == *f))
-        .collect();
-    assert!(
-        !found_funcs.is_empty(),
-        "Should find at least some expected functions"
-    );
+    for expected in [
+        "main_worker",
+        "worker1",
+        "worker1.<locals>.nested_func",
+        "worker2",
+        "worker2.<locals>.nested_func",
+    ] {
+        assert!(
+            all_funcnames.contains(expected),
+            "Should find {expected}; got {all_funcnames:?}"
+        );
+    }
 }

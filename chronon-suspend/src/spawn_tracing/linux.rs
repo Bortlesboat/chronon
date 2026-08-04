@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 /// `PTRACE_O_TRACEEXEC`, and exposes exec/exit events through `poll_event`.
 #[must_use]
 pub(super) struct SpawnTraceSessionImpl {
-    pid: Pid,
+    pub(super) pid: Pid,
     detach_stop_timeout: Duration,
     detached: bool,
 }
@@ -84,11 +84,6 @@ impl SpawnTraceSessionImpl {
         Ok(exit)
     }
 
-    /// Get the raw PID of the traced child.
-    pub(super) fn pid_raw(&self) -> i32 {
-        self.pid.as_raw()
-    }
-
     /// Non-blocking poll for the next ptrace event via `waitpid(WNOHANG)`.
     ///
     /// # Errors
@@ -147,8 +142,8 @@ impl SpawnTraceSessionImpl {
                 continue_traced(self.pid)?;
                 Ok(SpawnTraceEvent::Idle)
             }
-            Ok(WaitStatus::StillAlive) | Ok(WaitStatus::Continued(_)) => Ok(SpawnTraceEvent::Idle),
-            Err(nix::errno::Errno::EINTR) => Ok(SpawnTraceEvent::Idle),
+            Ok(WaitStatus::StillAlive | WaitStatus::Continued(_))
+            | Err(nix::errno::Errno::EINTR) => Ok(SpawnTraceEvent::Idle),
             Err(err) => Err(SpawnTraceError::operation(
                 "waitpid during ptrace startup",
                 err,
@@ -185,7 +180,7 @@ impl Drop for SpawnTraceSessionImpl {
 /// stops on its first `exec`.
 ///
 /// Linux traced-spawn semantics here follow `ptrace(2)`:
-/// https://man7.org/linux/man-pages/man2/ptrace.2.html
+/// <https://man7.org/linux/man-pages/man2/ptrace.2.html>
 pub(super) fn prepare_command_for_traced_startup(command: &mut Command) {
     // SAFETY: `pre_exec` must remain async-signal-safe. We call raw
     // `libc::ptrace` directly so no allocation-heavy wrapper runs in the child.

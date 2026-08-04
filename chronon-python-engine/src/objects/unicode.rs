@@ -11,14 +11,13 @@ use chronon_process::{
     Result,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct UnicodeState {
     kind: u8,
     compact: bool,
     ascii: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
 struct UnicodeLayout {
     state_offset: usize,
     length_offset: usize,
@@ -57,7 +56,7 @@ impl UnicodeLayout {
         }
     }
 
-    fn parse_state(self, header: &[u8], address: RemoteAddress) -> Result<UnicodeState> {
+    fn parse_state(&self, header: &[u8], address: RemoteAddress) -> Result<UnicodeState> {
         if self.free_threaded_state {
             let ft_raw = get_member_u32(header, self.state_offset)?;
             let ft = parse_free_threaded_unicode_state(ft_raw);
@@ -79,10 +78,10 @@ impl UnicodeLayout {
     }
 
     fn resolve_data_address(
-        self,
+        &self,
         header: &[u8],
         address: RemoteAddress,
-        state: UnicodeState,
+        state: &UnicodeState,
     ) -> Result<RemoteAddress> {
         if state.compact {
             if state.ascii {
@@ -217,7 +216,7 @@ fn decode_unicode_body<P: ProcessMemory>(
     let state = header.layout.parse_state(&header.bytes, address)?;
     let data_addr = header
         .layout
-        .resolve_data_address(&header.bytes, address, state)?;
+        .resolve_data_address(&header.bytes, address, &state)?;
 
     let decoded = match state.kind {
         1 => {
@@ -293,7 +292,7 @@ pub fn read_py_unicode_raw<P: ProcessMemory>(
 /// # Errors
 /// Returns an error if the string has an invalid length or if reading from
 /// remote memory fails.
-pub fn read_py_unicode_preview<P: ProcessMemory>(
+pub(super) fn read_py_unicode_preview<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     address: RemoteAddress,

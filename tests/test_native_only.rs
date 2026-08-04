@@ -17,30 +17,20 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-#[path = "common/chronon_binary_path.rs"]
-mod chronon_binary_path_helper;
+mod common;
 #[cfg(target_os = "linux")]
 #[path = "common/core_file.rs"]
 mod core_file;
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use tempfile::{NamedTempFile, TempDir};
 
-use chronon_binary_path_helper::chronon_binary_path;
+use common::{read_json_file, run_chronon};
 #[cfg(target_os = "linux")]
 use core_file::generate_core_file;
-
-fn run_chronon(args: &[&str]) -> Output {
-    Command::new(chronon_binary_path())
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("Failed to execute chronon")
-}
 
 #[derive(Debug, Clone)]
 struct Frame {
@@ -372,18 +362,6 @@ fn spawn_and_profile(bin_path: &Path, native_only: bool) -> (Vec<Frame>, Vec<Vec
             bin_path.to_str().unwrap(),
         ]);
         (temp_file, output)
-    })
-}
-
-fn read_json_file(path: &str) -> serde_json::Value {
-    let content = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("Failed to read file '{path}': {e}"));
-    serde_json::from_str(&content).unwrap_or_else(|e| {
-        panic!(
-            "Failed to parse JSON: {}\nContent preview: {}",
-            e,
-            &content[..content.len().min(500)]
-        )
     })
 }
 
@@ -974,23 +952,6 @@ mod spawn_fallback {
 
 mod native_only_flag {
     use super::*;
-
-    #[test]
-    fn test_native_only_flag_skips_python_check() {
-        // GIVEN
-        let fixture = NativeFixture::spawn_c(C_SINGLE_THREAD);
-
-        // WHEN
-        let (frames, samples, logical_samples) = profile_pid(fixture.pid(), "3");
-
-        // THEN
-        let expected = &["main", "compute", "inner_loop"];
-        assert_symbols_resolved(&frames, expected);
-        assert_has_line_numbers(&frames, expected);
-        assert_has_source_files(&frames, expected);
-        assert_call_chain(&samples, &frames, expected);
-        assert_minimum_samples(logical_samples, 1);
-    }
 
     #[test]
     fn test_native_only_rejects_python_modes() {

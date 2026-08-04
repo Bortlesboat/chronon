@@ -6,55 +6,49 @@
 use super::error::{Error, Result};
 
 /// Maximum bytes needed for a 64-bit varint (ceil(64/7) = 10).
-pub const MAX_VARINT_LEN: usize = 10;
+const MAX_VARINT_LEN: usize = 10;
 
 /// Lightweight read cursor over a byte slice.
 ///
 /// Provides bounds-checked sequential byte access with save/restore
 /// support for error recovery in binary format decoders.
-pub struct ReadCursor<'a> {
+pub(super) struct ReadCursor<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> ReadCursor<'a> {
     /// Create a new cursor starting at position 0.
-    pub fn new(data: &'a [u8]) -> Self {
+    pub(super) fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
     /// Create a new cursor starting at the given offset.
-    pub fn from_offset(data: &'a [u8], pos: usize) -> Self {
+    pub(super) fn from_offset(data: &'a [u8], pos: usize) -> Self {
         Self { data, pos }
     }
 
     /// Current position in the buffer.
     #[inline]
-    pub fn pos(&self) -> usize {
+    pub(super) fn pos(&self) -> usize {
         self.pos
     }
 
     /// Set the current position (for save/restore on error).
     #[inline]
-    pub fn set_pos(&mut self, pos: usize) {
+    pub(super) fn set_pos(&mut self, pos: usize) {
         self.pos = pos;
     }
 
     /// Number of bytes remaining after the current position.
     #[inline]
-    pub fn remaining(&self) -> usize {
+    pub(super) fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
-    }
-
-    /// Whether all bytes have been consumed.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.pos >= self.data.len()
     }
 
     /// Read a single byte, advancing the position.
     #[inline]
-    pub fn read_u8(&mut self) -> Result<u8> {
+    pub(super) fn read_u8(&mut self) -> Result<u8> {
         if self.pos >= self.data.len() {
             return Err(Error::UnexpectedEof);
         }
@@ -65,7 +59,7 @@ impl<'a> ReadCursor<'a> {
 
     /// Read `n` bytes as a slice, advancing the position.
     #[inline]
-    pub fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(super) fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         self.check_remaining(n)?;
         let start = self.pos;
         self.pos += n;
@@ -74,7 +68,7 @@ impl<'a> ReadCursor<'a> {
 
     /// Check that at least `n` bytes remain, returning `UnexpectedEof` otherwise.
     #[inline]
-    pub fn check_remaining(&self, n: usize) -> Result<()> {
+    pub(super) fn check_remaining(&self, n: usize) -> Result<()> {
         if self.remaining() < n {
             return Err(Error::UnexpectedEof);
         }
@@ -86,7 +80,7 @@ impl<'a> ReadCursor<'a> {
 ///
 /// Returns the number of bytes written.
 #[inline]
-pub fn encode_u64(buf: &mut [u8], mut value: u64) -> usize {
+fn encode_u64(buf: &mut [u8], mut value: u64) -> usize {
     // Fast path for single-byte values (0-127) - most common case
     if value < 0x80 {
         // Binary format field fits in u8
@@ -110,21 +104,15 @@ pub fn encode_u64(buf: &mut [u8], mut value: u64) -> usize {
     i + 1
 }
 
-/// Encode an unsigned 32-bit integer as LEB128.
-#[inline]
-pub fn encode_u32(buf: &mut [u8], value: u32) -> usize {
-    encode_u64(buf, u64::from(value))
-}
-
 /// Encode a signed 32-bit integer using `ZigZag` encoding then LEB128.
 ///
 /// `ZigZag` maps signed integers to unsigned: 0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, etc.
 /// This ensures small-magnitude values (positive or negative) encode in few bytes.
 #[inline]
-pub fn encode_i32(buf: &mut [u8], value: i32) -> usize {
+fn encode_i32(buf: &mut [u8], value: i32) -> usize {
     // ZigZag intentionally reinterprets signed bits as unsigned.
     let zigzag = ((value as u32) << 1) ^ ((value >> 31) as u32);
-    encode_u32(buf, zigzag)
+    encode_u64(buf, u64::from(zigzag))
 }
 
 /// Decode an unsigned 64-bit LEB128 integer from a [`ReadCursor`].
@@ -134,7 +122,7 @@ pub fn encode_i32(buf: &mut [u8], value: i32) -> usize {
 /// # Errors
 /// Returns an error if the varint is truncated or overflows 64 bits.
 #[inline]
-pub fn decode_u64(cursor: &mut ReadCursor) -> Result<u64> {
+pub(super) fn decode_u64(cursor: &mut ReadCursor) -> Result<u64> {
     // Fast path for single-byte varints (0-127)
     if cursor.pos < cursor.data.len() && (cursor.data[cursor.pos] & 0x80) == 0 {
         let byte = cursor.data[cursor.pos];
@@ -175,7 +163,7 @@ pub fn decode_u64(cursor: &mut ReadCursor) -> Result<u64> {
 /// # Errors
 /// Returns an error if the varint is invalid or the value exceeds `u32::MAX`.
 #[inline]
-pub fn decode_u32(cursor: &mut ReadCursor) -> Result<u32> {
+pub(super) fn decode_u32(cursor: &mut ReadCursor) -> Result<u32> {
     let value = decode_u64(cursor)?;
     if value > u64::from(u32::MAX) {
         return Err(Error::InvalidVarint);
@@ -184,22 +172,9 @@ pub fn decode_u32(cursor: &mut ReadCursor) -> Result<u32> {
     Ok(value as u32)
 }
 
-/// Decode a signed 32-bit `ZigZag`-encoded integer.
-///
-/// # Errors
-/// Returns an error if the underlying varint is invalid.
-#[inline]
-pub fn decode_i32(cursor: &mut ReadCursor) -> Result<i32> {
-    let zigzag = decode_u32(cursor)?;
-    // ZigZag decode: (n >> 1) ^ -(n & 1)
-    // ZigZag decoding inherently reinterprets unsigned bits as signed
-    let decoded = ((zigzag >> 1) as i32) ^ -((zigzag & 1) as i32);
-    Ok(decoded)
-}
-
 /// Append an unsigned 64-bit LEB128 integer to a Vec.
 #[inline]
-pub fn write_u64(buf: &mut Vec<u8>, value: u64) {
+pub(super) fn write_u64(buf: &mut Vec<u8>, value: u64) {
     let mut tmp = [0u8; MAX_VARINT_LEN];
     let len = encode_u64(&mut tmp, value);
     buf.extend_from_slice(&tmp[..len]);
@@ -207,13 +182,13 @@ pub fn write_u64(buf: &mut Vec<u8>, value: u64) {
 
 /// Append an unsigned 32-bit LEB128 integer to a Vec.
 #[inline]
-pub fn write_u32(buf: &mut Vec<u8>, value: u32) {
+pub(super) fn write_u32(buf: &mut Vec<u8>, value: u32) {
     write_u64(buf, u64::from(value));
 }
 
 /// Append a signed 32-bit ZigZag-encoded integer to a Vec.
 #[inline]
-pub fn write_i32(buf: &mut Vec<u8>, value: i32) {
+pub(super) fn write_i32(buf: &mut Vec<u8>, value: i32) {
     let mut tmp = [0u8; MAX_VARINT_LEN];
     let len = encode_i32(&mut tmp, value);
     buf.extend_from_slice(&tmp[..len]);
@@ -303,20 +278,6 @@ mod tests {
         // -2 -> 3
         assert_eq!(encode_i32(&mut buf, -2), 1);
         assert_eq!(buf[0], 3);
-    }
-
-    #[test]
-    fn test_i32_roundtrip() {
-        let values = [0, 1, -1, 127, -128, i32::MAX, i32::MIN];
-
-        for &val in &values {
-            let mut buf = [0u8; 10];
-            let len = encode_i32(&mut buf, val);
-
-            let mut cursor = ReadCursor::new(&buf[..len]);
-            let decoded = decode_i32(&mut cursor).unwrap();
-            assert_eq!(decoded, val, "roundtrip failed for {val}");
-        }
     }
 
     #[test]

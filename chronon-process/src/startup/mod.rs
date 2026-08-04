@@ -40,7 +40,7 @@ pub fn classify_executable_path(
 }
 
 /// Classification of an executable file or a live process image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ExecutableKind {
     /// A Python executable or binary linked against `libpython`.
     PythonBinary,

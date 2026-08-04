@@ -17,6 +17,15 @@ PYTEST_ARGS         ?= --import-mode=importlib python/tests -q
 PY_COVERAGE_DIR     ?= target/llvm-cov
 PY_COVERAGE_OUTPUT  ?= $(PY_COVERAGE_DIR)/python-tests.lcov
 PY_COVERAGE_HTML_DIR ?= $(PY_COVERAGE_DIR)/python-tests-html
+PY_COVERAGE_REPORT_ARGS ?= \
+  -p chronon-py \
+  -p chronon \
+  -p chronon-formats \
+  -p chronon-native-engine \
+  -p chronon-python-engine \
+  -p chronon-process \
+  -p chronon-suspend \
+  -p chronon-unwind
 UV_VENV_ABS         := $(abspath $(UV_VENV_DIR))
 UV_ENV              = VIRTUAL_ENV="$(UV_VENV_ABS)" PATH="$(UV_VENV_ABS)/bin:$$PATH"
 UV_RUN              = $(UV_ENV) $(UV) run --active --no-sync
@@ -114,9 +123,13 @@ py-coverage: py-env             ## Measure Rust/PyO3 coverage exercised by Pytho
 		echo "-> Running Python tests"; \
 		$(UV_RUN) pytest $(PYTEST_ARGS); \
 		echo "-> Coverage summary"; \
-		$(CARGO_LLVM_COV) report; \
+		$(CARGO_LLVM_COV) report $(PY_COVERAGE_REPORT_ARGS); \
 		echo "-> Writing LCOV report to $(PY_COVERAGE_OUTPUT)"; \
-		$(CARGO_LLVM_COV) report --lcov --output-path "$(PY_COVERAGE_OUTPUT)"; \
+		$(CARGO_LLVM_COV) report $(PY_COVERAGE_REPORT_ARGS) --lcov --output-path "$(PY_COVERAGE_OUTPUT)"; \
+		awk '/^SF:.*\/chronon-py\/src\// { in_pyo3 = 1; next } /^end_of_record$$/ { in_pyo3 = 0 } in_pyo3 && /^LH:[1-9][0-9]*$$/ { covered = 1 } END { exit !covered }' "$(PY_COVERAGE_OUTPUT)" || { \
+			echo "coverage report is missing executed chronon-py sources"; \
+			exit 1; \
+		}; \
 		echo "-> Rust/PyO3 coverage saved to $(PY_COVERAGE_OUTPUT)"; \
 		echo "-> Open interactive HTML with: make py-coverage-html"
 
@@ -147,7 +160,7 @@ py-coverage-html: py-env        ## Build and open an HTML Rust/PyO3 coverage rep
 		echo "-> Running Python tests"; \
 		$(UV_RUN) pytest $(PYTEST_ARGS); \
 		echo "-> Generating HTML report in $(PY_COVERAGE_HTML_DIR)"; \
-		$(CARGO_LLVM_COV) report --html --output-dir "$(PY_COVERAGE_HTML_DIR)"; \
+		$(CARGO_LLVM_COV) report $(PY_COVERAGE_REPORT_ARGS) --html --output-dir "$(PY_COVERAGE_HTML_DIR)"; \
 		echo "-> Opening $(PY_COVERAGE_HTML_DIR)/index.html"; \
 		open "$(PY_COVERAGE_HTML_DIR)/index.html" 2>/dev/null || \
 		xdg-open "$(PY_COVERAGE_HTML_DIR)/index.html" 2>/dev/null || \

@@ -16,10 +16,10 @@ use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-pub mod symbols {
-    pub const BULLET: &str = "●";
-    pub const THREAD_ICON: &str = "◎";
-    pub const WARNING: &str = "⚠";
+pub(crate) mod symbols {
+    pub(crate) const BULLET: &str = "●";
+    pub(super) const THREAD_ICON: &str = "◎";
+    pub(crate) const WARNING: &str = "⚠";
 }
 
 pub(crate) const INTERNAL_SUBPROCESS_PROFILER_ENV: &str = "CHRONON_SUBPROCESS_PROFILER";
@@ -28,14 +28,14 @@ pub(crate) const PYROSCOPE_BASIC_AUTH_ENV: &str = "CHRONON_PYROSCOPE_BASIC_AUTH"
 pub(crate) const PYROSCOPE_BEARER_TOKEN_ENV: &str = "CHRONON_PYROSCOPE_BEARER_TOKEN";
 pub(crate) const PYROSCOPE_HEADERS_ENV: &str = "CHRONON_INTERNAL_PYROSCOPE_HEADERS";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiVerbosity {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum UiVerbosity {
     Normal,
     Quiet,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiEventKind {
+#[derive(Clone, Copy, PartialEq)]
+enum UiEventKind {
     Progress,
     Info,
     Warning,
@@ -46,8 +46,8 @@ pub enum UiEventKind {
 /// Contributor rule for user-facing diagnostics:
 /// lead with the concrete problem, then include only the most useful cause,
 /// note, and fix lines. Avoid stacking vague wrappers like "failed to fail".
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CliDiagnostic {
+#[derive(Debug)]
+pub(crate) struct CliDiagnostic {
     severity: Severity,
     summary: String,
     related: Vec<RelatedDiagnostic>,
@@ -64,11 +64,11 @@ impl CliDiagnostic {
         }
     }
 
-    pub fn error(summary: impl Into<String>) -> Self {
+    pub(crate) fn error(summary: impl Into<String>) -> Self {
         Self::new(Severity::Error, summary)
     }
 
-    pub fn warning(summary: impl Into<String>) -> Self {
+    pub(crate) fn warning(summary: impl Into<String>) -> Self {
         Self::new(Severity::Warning, summary)
     }
 
@@ -77,24 +77,24 @@ impl CliDiagnostic {
         self
     }
 
-    pub fn cause(self, cause: impl Into<String>) -> Self {
+    pub(crate) fn cause(self, cause: impl Into<String>) -> Self {
         self.related(Severity::Advice, cause)
     }
 
-    pub fn detail(self, detail: impl Into<String>) -> Self {
+    pub(crate) fn detail(self, detail: impl Into<String>) -> Self {
         self.related(Severity::Advice, detail)
     }
 
-    pub fn note(self, note: impl Into<String>) -> Self {
+    pub(crate) fn note(self, note: impl Into<String>) -> Self {
         self.related(Severity::Advice, note)
     }
 
-    pub fn fix(mut self, fix: impl Into<String>) -> Self {
+    pub(crate) fn fix(mut self, fix: impl Into<String>) -> Self {
         set_if_present(&mut self.help, fix.into());
         self
     }
 
-    pub fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let mut rendered = String::new();
         if render_handler().render_report(&mut rendered, self).is_err() {
             return self.summary.clone();
@@ -135,7 +135,7 @@ impl Diagnostic for CliDiagnostic {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 struct RelatedDiagnostic {
     severity: Severity,
     message: String,
@@ -229,23 +229,23 @@ static PROGRESS_LINE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static UI_VERBOSITY: OnceLock<UiVerbosity> = OnceLock::new();
 
 #[must_use]
-pub fn current_ui_verbosity() -> UiVerbosity {
+fn current_ui_verbosity() -> UiVerbosity {
     *UI_VERBOSITY.get_or_init(|| UiVerbosity::Normal)
 }
 
-pub fn init_ui_verbosity(verbosity: UiVerbosity) {
+pub(crate) fn init_ui_verbosity(verbosity: UiVerbosity) {
     let _ = UI_VERBOSITY.set(verbosity);
     debug_assert_eq!(current_ui_verbosity(), verbosity);
 }
 
 #[must_use]
-pub fn internal_subprocess_profiler_active() -> bool {
+pub(crate) fn internal_subprocess_profiler_active() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| std::env::var_os(INTERNAL_SUBPROCESS_PROFILER_ENV).is_some())
 }
 
 #[must_use]
-pub fn should_render_ui_event(kind: UiEventKind, verbosity: UiVerbosity) -> bool {
+fn should_render_ui_event(kind: UiEventKind, verbosity: UiVerbosity) -> bool {
     match verbosity {
         UiVerbosity::Normal => true,
         UiVerbosity::Quiet => matches!(kind, UiEventKind::Warning | UiEventKind::Error),
@@ -256,7 +256,7 @@ fn stderr_is_terminal() -> bool {
     std::io::stderr().is_terminal()
 }
 
-pub fn clear_progress_line_if_needed() {
+fn clear_progress_line_if_needed() {
     if !PROGRESS_LINE_ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }
@@ -269,11 +269,11 @@ pub fn clear_progress_line_if_needed() {
     let _ = stderr.flush();
 }
 
-pub fn mark_progress_line_active() {
+pub(crate) fn mark_progress_line_active() {
     PROGRESS_LINE_ACTIVE.store(true, Ordering::SeqCst);
 }
 
-pub fn clear_progress_line() {
+fn clear_progress_line() {
     if !stderr_is_terminal() {
         return;
     }
@@ -283,7 +283,7 @@ pub fn clear_progress_line() {
     let _ = stderr.flush();
 }
 
-pub fn progress_ui_enabled() -> bool {
+pub(crate) fn progress_ui_enabled() -> bool {
     should_render_ui_event(UiEventKind::Progress, current_ui_verbosity())
 }
 
@@ -335,29 +335,29 @@ pub(crate) fn emit_diagnostic(message: &CliDiagnostic) {
     write_best_effort_line(&mut stderr, format_args!("{}", rendered.trim_end()));
 }
 
-pub fn write_status_line(args: fmt::Arguments<'_>) {
+pub(crate) fn write_status_line(args: fmt::Arguments<'_>) {
     write_ui_message(UiEventKind::Info, true, args);
 }
 
-pub fn write_status(args: fmt::Arguments<'_>) {
+pub(crate) fn write_status(args: fmt::Arguments<'_>) {
     write_ui_message(UiEventKind::Info, false, args);
 }
 
-pub fn write_ui_line(kind: UiEventKind, args: fmt::Arguments<'_>) {
+fn write_ui_line(kind: UiEventKind, args: fmt::Arguments<'_>) {
     write_ui_message(kind, true, args);
 }
 
-pub fn write_warning_line(args: fmt::Arguments<'_>) {
-    write_ui_message(UiEventKind::Warning, true, args);
+pub(crate) fn write_summary_line(args: fmt::Arguments<'_>) {
+    write_ui_line(UiEventKind::Summary, args);
 }
 
-pub fn write_summary_line(args: fmt::Arguments<'_>) {
-    write_ui_message(UiEventKind::Summary, true, args);
+pub(crate) fn write_warning_line(args: fmt::Arguments<'_>) {
+    write_ui_line(UiEventKind::Warning, args);
 }
 
 /// Emit the canonical "wrote a profile" summary. Suppressed under `--quiet`
 /// and in subprocess profilers whose parent will print its own merged result.
-pub fn write_profile_summary(output: &str, format: super::OutputFormat) {
+pub(crate) fn write_profile_summary(output: &str, format: super::OutputFormat) {
     if internal_subprocess_profiler_active() {
         return;
     }
@@ -371,25 +371,25 @@ pub fn write_profile_summary(output: &str, format: super::OutputFormat) {
     }
 }
 
-pub fn fatal_with(message: CliDiagnostic) -> ! {
+pub(crate) fn fatal_with(message: CliDiagnostic) -> ! {
     emit_diagnostic(&message);
     process::exit(1);
 }
 
-pub fn warn_with(message: CliDiagnostic) {
+pub(crate) fn warn_with(message: CliDiagnostic) {
     emit_diagnostic(&message);
 }
 
 /// Diagnostic for a PID with no live process behind it. Shared so the strict
 /// single-target path and the best-effort `--subprocesses` sweep word a missing
 /// target identically.
-pub fn process_missing_diagnostic(pid: i32) -> CliDiagnostic {
+pub(crate) fn process_missing_diagnostic(pid: i32) -> CliDiagnostic {
     CliDiagnostic::error(format!("Process {pid} does not exist."))
         .detail("Chronon could not find a live process with that PID.")
         .fix("Check the PID and retry while the target is still running.")
 }
 
-pub fn ensure_process_exists(pid: i32) {
+pub(crate) fn ensure_process_exists(pid: i32) {
     match process_liveness(Pid::from_raw(pid)) {
         Ok(ProcessLiveness::Alive) => {}
         Ok(ProcessLiveness::Gone) => fatal_with(process_missing_diagnostic(pid)),
@@ -577,7 +577,10 @@ fn yama_ptrace_scope_note() -> Option<String> {
     }
 }
 
-pub fn permission_error_diagnostic(message: CliDiagnostic, err: &ChrononError) -> CliDiagnostic {
+pub(crate) fn permission_error_diagnostic(
+    message: CliDiagnostic,
+    err: &ChrononError,
+) -> CliDiagnostic {
     let mut diagnostic = add_permission_guidance(message);
 
     let chain_info = walk_permission_chain(err);
@@ -600,7 +603,10 @@ pub fn permission_error_diagnostic(message: CliDiagnostic, err: &ChrononError) -
     diagnostic
 }
 
-pub fn target_error_diagnostic(summary: impl Into<String>, err: &ChrononError) -> CliDiagnostic {
+pub(crate) fn target_error_diagnostic(
+    summary: impl Into<String>,
+    err: &ChrononError,
+) -> CliDiagnostic {
     if err.is_permission_denied() {
         permission_error_diagnostic(CliDiagnostic::error(summary), err)
     } else {
@@ -608,7 +614,7 @@ pub fn target_error_diagnostic(summary: impl Into<String>, err: &ChrononError) -
     }
 }
 
-pub fn output_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnostic {
+pub(crate) fn output_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnostic {
     path_write_error_diagnostic(
         Severity::Error,
         format!("Chronon collected samples, but couldn't write `{path}`."),
@@ -619,7 +625,7 @@ pub fn output_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnost
     )
 }
 
-pub fn pyroscope_upload_error_diagnostic(err: &io::Error) -> CliDiagnostic {
+pub(crate) fn pyroscope_upload_error_diagnostic(err: &io::Error) -> CliDiagnostic {
     CliDiagnostic::error(
         "Chronon collected samples, but couldn't upload any profile windows to Pyroscope.",
     )
@@ -632,7 +638,7 @@ pub fn pyroscope_upload_error_diagnostic(err: &io::Error) -> CliDiagnostic {
     )
 }
 
-pub fn output_path_check_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnostic {
+pub(crate) fn output_path_check_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnostic {
     path_write_error_diagnostic(
         Severity::Error,
         format!("Chronon cannot write to `{path}` — aborting before profiling starts."),
@@ -643,7 +649,7 @@ pub fn output_path_check_error_diagnostic(path: &str, err: &io::Error) -> CliDia
     )
 }
 
-pub fn nfs_output_warning_diagnostic(path: &str) -> CliDiagnostic {
+pub(crate) fn nfs_output_warning_diagnostic(path: &str) -> CliDiagnostic {
     CliDiagnostic::warning(format!("Output path `{path}` is on an NFS filesystem."))
         .detail(
             "Chronon streams profile data to disk as it samples, so writing to NFS adds \
@@ -652,7 +658,7 @@ pub fn nfs_output_warning_diagnostic(path: &str) -> CliDiagnostic {
         .fix("Point `-o` at local storage (e.g. /tmp) and copy the result afterward.")
 }
 
-pub fn snapshot_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnostic {
+pub(crate) fn snapshot_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagnostic {
     path_write_error_diagnostic(
         Severity::Warning,
         format!("Chronon couldn't write snapshot `{path}`."),
@@ -664,7 +670,7 @@ pub fn snapshot_write_error_diagnostic(path: &str, err: &io::Error) -> CliDiagno
 }
 
 /// Build a summary line for a non-Python process, including the program name when known.
-pub fn non_python_summary(pid: i32) -> String {
+pub(crate) fn non_python_summary(pid: i32) -> String {
     match chronon::process_name(pid) {
         Some(program) => format!("Process {pid} is running `{program}`, not Python."),
         None => format!("Process {pid} is not running Python."),
@@ -672,16 +678,15 @@ pub fn non_python_summary(pid: i32) -> String {
 }
 
 /// Structured wording for a detected-but-unsupported Python runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnsupportedPythonRuntimeMessage {
-    pub summary: String,
-    pub cause: String,
-    pub fix: &'static str,
+pub(crate) struct UnsupportedPythonRuntimeMessage {
+    pub(crate) summary: String,
+    pub(crate) cause: String,
+    pub(crate) fix: &'static str,
 }
 
 /// Build user-facing copy for a detected Python runtime Chronon cannot profile.
 #[must_use]
-pub fn unsupported_python_runtime_message(
+pub(crate) fn unsupported_python_runtime_message(
     version: &DetectedPythonVersion,
 ) -> UnsupportedPythonRuntimeMessage {
     if version.is_upstream_312() {
@@ -727,7 +732,9 @@ pub(crate) fn version_is_definitively_unsupported(version: &DetectedPythonVersio
     !version.is_supported_upstream_runtime() && !version.is_upstream_312()
 }
 
-pub fn detected_unsupported_python_runtime(pid: i32) -> Option<UnsupportedPythonRuntimeMessage> {
+pub(crate) fn detected_unsupported_python_runtime(
+    pid: i32,
+) -> Option<UnsupportedPythonRuntimeMessage> {
     let version = detect_live_python_version(pid)?;
     if !version_is_definitively_unsupported(&version) {
         return None;
@@ -735,7 +742,7 @@ pub fn detected_unsupported_python_runtime(pid: i32) -> Option<UnsupportedPython
     Some(unsupported_python_runtime_message(&version))
 }
 
-pub fn target_pid_diagnostic(
+pub(crate) fn target_pid_diagnostic(
     summary: impl Into<String>,
     err: &ChrononError,
     pid: i32,
@@ -781,7 +788,7 @@ fn format_thread_status(status: ThreadStatus) -> String {
     }
 }
 
-pub fn print_thread_header(
+pub(crate) fn print_thread_header(
     out: &mut impl Write,
     thread_id: NativeThreadId,
     status: ThreadStatus,
@@ -797,7 +804,7 @@ pub fn print_thread_header(
     )
 }
 
-pub fn print_no_frames(out: &mut impl Write) -> io::Result<()> {
+pub(crate) fn print_no_frames(out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "      {}", "(no frames)".bright_black().italic())
 }
 
@@ -805,7 +812,7 @@ pub fn print_no_frames(out: &mut impl Write) -> io::Result<()> {
 /// stdout is a terminal (so each line shows up immediately during slow work),
 /// block-buffered when piped to another program (better throughput). Mirrors
 /// ripgrep's `grep::cli::stdout` strategy.
-pub struct BufferedStdout<'a>(BufferedStdoutKind<'a>);
+pub(crate) struct BufferedStdout<'a>(BufferedStdoutKind<'a>);
 
 enum BufferedStdoutKind<'a> {
     Line(io::LineWriter<io::StdoutLock<'a>>),
@@ -828,7 +835,7 @@ impl BufferedStdout<'_> {
 /// Run `f` with a fresh [`BufferedStdout`], then flush. Convenience wrapper
 /// for command entry points so each command's `run()` doesn't repeat the
 /// lock / build / flush dance.
-pub fn with_buffered_stdout<F, R>(f: F) -> io::Result<R>
+pub(crate) fn with_buffered_stdout<F, R>(f: F) -> io::Result<R>
 where
     F: FnOnce(&mut BufferedStdout<'_>) -> io::Result<R>,
 {
@@ -929,14 +936,13 @@ mod tests {
 
     #[test]
     fn formats_old_python_runtime_message() {
-        use chronon_python_engine::runtime::{DetectedPythonVersion, VersionSource};
+        use chronon_python_engine::runtime::DetectedPythonVersion;
         let message = super::unsupported_python_runtime_message(&DetectedPythonVersion {
             major: 3,
             minor: 11,
             patch: Some(9),
             release_flags: None,
             build_suffix: None,
-            source: VersionSource::MemoryString,
         });
 
         assert!(message.summary.contains("CPython 3.11.9"));

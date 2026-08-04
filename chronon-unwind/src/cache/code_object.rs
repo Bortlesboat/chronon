@@ -23,26 +23,25 @@ use chronon_process::RemoteAddress;
 use chronon_python_engine::CodeObjectAddr;
 
 /// Default initial capacity for the code object cache.
-pub const DEFAULT_CODE_OBJECT_CACHE_CAPACITY: usize = 256;
+const DEFAULT_CODE_OBJECT_CACHE_CAPACITY: usize = 256;
 
 /// Default initial capacity for the location cache.
-pub const DEFAULT_LOCATION_CACHE_CAPACITY: usize = 1024;
+const DEFAULT_LOCATION_CACHE_CAPACITY: usize = 1024;
 
 /// Cached metadata for a Python code object.
 ///
-/// Uses `Rc<str>` and `Rc<[u8]>` for O(1) cloning - critical since this is cloned
-/// on every cache hit in the hot path of stack unwinding.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CachedCodeMetadata {
-    pub func_name: Rc<str>,
-    pub file_name: Rc<str>,
-    pub basename_start: usize,
-    pub first_lineno: i32,
-    pub linetable: Rc<[u8]>,
-    pub addr_code_adaptive: RemoteAddress,
+/// The reference-counted fields make cache-hit clones inexpensive.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CachedCodeMetadata {
+    pub(crate) func_name: Rc<str>,
+    pub(crate) file_name: Rc<str>,
+    pub(crate) basename_start: usize,
+    pub(crate) first_lineno: i32,
+    pub(crate) linetable: Rc<[u8]>,
+    pub(crate) addr_code_adaptive: RemoteAddress,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct CodeObjectCacheStats {
     pub hits: u64,
     pub misses: u64,
@@ -57,7 +56,7 @@ pub struct CodeObjectCacheStats {
 ///
 /// Also caches location lookups (`code_addr`, `bytecode_offset`) -> `LocationInfo` to avoid
 /// re-parsing linetables for the same bytecode position.
-pub struct CodeObjectCache {
+pub(crate) struct CodeObjectCache {
     entries: FxHashMap<CodeObjectAddr, CachedCodeMetadata>,
     /// Cache for (`code_addr`, `bytecode_offset`) -> `LocationInfo`
     /// Avoids re-parsing linetable for the same bytecode position
@@ -67,28 +66,10 @@ pub struct CodeObjectCache {
 }
 
 impl CodeObjectCache {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_CODE_OBJECT_CACHE_CAPACITY)
-    }
-
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher),
-            location_cache: FxHashMap::with_capacity_and_hasher(
-                DEFAULT_LOCATION_CACHE_CAPACITY,
-                FxBuildHasher,
-            ),
-            generation: 0,
-            stats: CodeObjectCacheStats::default(),
-        }
-    }
-
     /// Get cached location info for (`code_addr`, `bytecode_offset`)
     #[inline]
     #[must_use]
-    pub fn get_location(
+    pub(crate) fn get_location(
         &self,
         code_addr: CodeObjectAddr,
         bytecode_offset: usize,
@@ -98,7 +79,7 @@ impl CodeObjectCache {
 
     /// Cache location info for (`code_addr`, `bytecode_offset`)
     #[inline]
-    pub fn insert_location(
+    pub(crate) fn insert_location(
         &mut self,
         code_addr: CodeObjectAddr,
         bytecode_offset: usize,
@@ -109,12 +90,12 @@ impl CodeObjectCache {
     }
 
     #[must_use]
-    pub fn stats(&self) -> &CodeObjectCacheStats {
+    pub(crate) fn stats(&self) -> &CodeObjectCacheStats {
         &self.stats
     }
 
     /// Clears cache if generation changed to prevent using stale code object pointers.
-    pub fn check_generation(&mut self, new_generation: u64) -> bool {
+    pub(crate) fn check_generation(&mut self, new_generation: u64) -> bool {
         if new_generation == self.generation {
             false
         } else {
@@ -126,7 +107,7 @@ impl CodeObjectCache {
         }
     }
 
-    pub fn get(&mut self, address: CodeObjectAddr) -> Option<&CachedCodeMetadata> {
+    pub(crate) fn get(&mut self, address: CodeObjectAddr) -> Option<&CachedCodeMetadata> {
         match self.entries.get(&address) {
             Some(entry) => {
                 self.stats.hits += 1;
@@ -139,14 +120,25 @@ impl CodeObjectCache {
         }
     }
 
-    pub fn insert(&mut self, address: CodeObjectAddr, metadata: CachedCodeMetadata) {
+    pub(crate) fn insert(&mut self, address: CodeObjectAddr, metadata: CachedCodeMetadata) {
         self.entries.insert(address, metadata);
     }
 }
 
 impl Default for CodeObjectCache {
     fn default() -> Self {
-        Self::new()
+        Self {
+            entries: FxHashMap::with_capacity_and_hasher(
+                DEFAULT_CODE_OBJECT_CACHE_CAPACITY,
+                FxBuildHasher,
+            ),
+            location_cache: FxHashMap::with_capacity_and_hasher(
+                DEFAULT_LOCATION_CACHE_CAPACITY,
+                FxBuildHasher,
+            ),
+            generation: 0,
+            stats: CodeObjectCacheStats::default(),
+        }
     }
 }
 
@@ -171,7 +163,7 @@ mod tests {
 
     #[test]
     fn test_insert_and_get() {
-        let mut cache = CodeObjectCache::new();
+        let mut cache = CodeObjectCache::default();
         cache.insert(code_addr(0x1000), make_metadata("foo"));
 
         assert_eq!(cache.entries.len(), 1);
@@ -186,14 +178,14 @@ mod tests {
 
     #[test]
     fn test_miss() {
-        let mut cache = CodeObjectCache::new();
+        let mut cache = CodeObjectCache::default();
         assert!(cache.get(code_addr(0x1000)).is_none());
         assert_eq!(cache.stats().misses, 1);
     }
 
     #[test]
     fn test_generation_invalidation() {
-        let mut cache = CodeObjectCache::new();
+        let mut cache = CodeObjectCache::default();
         cache.insert(code_addr(0x1000), make_metadata("foo"));
         cache.insert(code_addr(0x2000), make_metadata("bar"));
 

@@ -3,7 +3,7 @@ use super::support::*;
 #[test]
 fn test_string_local_and_argument_process() {
     let threads = run_script_and_get_locals(&simple_roundtrip_script("\"Hello world\""), true);
-    assert_string_locals(threads);
+    assert_simple_roundtrip_locals("\"Hello world\"", threads);
 }
 
 #[test]
@@ -15,18 +15,7 @@ fn test_string_local_and_argument_core() {
         eprintln!("Skipping string core test: gcore unavailable");
         return;
     };
-    assert_string_locals(threads);
-}
-
-fn assert_string_locals(threads: Vec<std::collections::HashMap<String, Vec<BoundValue>>>) {
-    let frame_map = &threads[0];
-    let first = frame_map.get("first_func").expect("first_func missing");
-    let second = frame_map.get("second_func").expect("second_func missing");
-
-    let local = binding_value(first, "the_local").expect("the_local missing");
-    let arg = binding_value(second, "the_argument").expect("the_argument missing");
-    assert_eq!(local, "\"Hello world\"");
-    assert_eq!(arg, "\"Hello world\"");
+    assert_simple_roundtrip_locals("\"Hello world\"", threads);
 }
 
 #[test]
@@ -141,7 +130,10 @@ fn test_verbose_shows_full_long_local_name_process() {
         });
     // Verbose keeps the whole 150-char name with no dropped codepoints.
     assert_eq!(binding.name.value.chars().count(), LONG_NAME_LEN);
-    assert_eq!(binding.name.omitted, chronon::preview::Omitted::None);
+    assert_eq!(
+        binding.name.omitted,
+        chronon_python_engine::preview::Omitted::None
+    );
 }
 
 #[test]
@@ -157,12 +149,12 @@ fn test_normal_clips_long_local_name_with_marker_process() {
         .iter()
         .find(|b| {
             name.starts_with(b.name.value.as_str())
-                && b.name.omitted != chronon::preview::Omitted::None
+                && b.name.omitted != chronon_python_engine::preview::Omitted::None
         })
         .expect("expected a clipped long-named local with an omission");
     assert_eq!(binding.name.value.chars().count(), 96);
     assert_eq!(
         binding.name.omitted,
-        chronon::preview::Omitted::Count(LONG_NAME_LEN - 96)
+        chronon_python_engine::preview::Omitted::Count(LONG_NAME_LEN - 96)
     );
 }

@@ -4,6 +4,8 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
+use crate::common::PythonFixture;
+
 const MARKER_PY_CALLBACK: &str = "line_marker:py_callback";
 const MARKER_SINGLE_THREAD_MODULE: &str = "line_marker:single_thread_module";
 const MARKER_MIXED_THREADS_MODULE: &str = "line_marker:mixed_threads_module";
@@ -15,7 +17,7 @@ const MARKER_RUST_NATIVE_LEAF_LOOP_START: &str = "line_marker:rust_native_leaf_l
 const MARKER_RUST_NATIVE_LEAF_LOOP_END: &str = "line_marker:rust_native_leaf_loop_end";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RustHybridScenario {
+pub(crate) enum RustHybridScenario {
     SingleThread,
     MixedThreads,
 }
@@ -30,33 +32,33 @@ impl RustHybridScenario {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LineRange {
-    pub start: u32,
-    pub end: u32,
+pub(crate) struct LineRange {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
 }
 
 impl LineRange {
     #[must_use]
-    pub fn contains(self, line: u32) -> bool {
+    pub(crate) fn contains(self, line: u32) -> bool {
         self.start <= line && line <= self.end
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SourceLineMarkers {
-    pub rust_entry_line: u32,
-    pub rust_middle_line: u32,
-    pub rust_leaf_line_range: LineRange,
-    pub rust_native_leaf_line_range: LineRange,
+pub(crate) struct SourceLineMarkers {
+    pub(crate) rust_entry_line: u32,
+    pub(crate) rust_middle_line: u32,
+    pub(crate) rust_leaf_line_range: LineRange,
+    pub(crate) rust_native_leaf_line_range: LineRange,
 }
 
-pub struct RenderedRustHybridScript {
-    pub script: String,
-    pub py_callback_line: u32,
-    pub module_line: Option<u32>,
+pub(crate) struct RenderedRustHybridScript {
+    pub(crate) script: String,
+    pub(crate) py_callback_line: u32,
+    pub(crate) module_line: Option<u32>,
 }
 
-pub struct CompiledRustHybridFixture {
+pub(crate) struct CompiledRustHybridFixture {
     _build_dir: TempDir,
     module_dir: PathBuf,
     driver_template: String,
@@ -66,7 +68,7 @@ pub struct CompiledRustHybridFixture {
 
 impl CompiledRustHybridFixture {
     #[must_use]
-    pub fn build() -> Self {
+    pub(crate) fn build() -> Self {
         let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("fixtures")
@@ -113,7 +115,7 @@ impl CompiledRustHybridFixture {
     }
 
     #[must_use]
-    pub fn render_script(
+    pub(crate) fn render_script(
         &self,
         port: u16,
         scenario: RustHybridScenario,
@@ -138,15 +140,53 @@ impl CompiledRustHybridFixture {
             script,
         }
     }
+}
 
-    #[must_use]
-    pub fn library_file_name(&self) -> &str {
-        &self.library_file_name
+#[allow(dead_code)]
+pub(crate) struct PythonRustHybridFixture {
+    python: PythonFixture,
+    compiled: CompiledRustHybridFixture,
+    py_callback_line: u32,
+    module_line: Option<u32>,
+}
+
+#[allow(dead_code)]
+impl PythonRustHybridFixture {
+    pub(crate) fn spawn(port: u16, scenario: RustHybridScenario) -> Self {
+        let compiled = CompiledRustHybridFixture::build();
+        let rendered = compiled.render_script(port, scenario);
+        let python = PythonFixture::spawn_script_named(&rendered.script, "rust_hybrid_fixture.py");
+
+        Self {
+            python,
+            compiled,
+            py_callback_line: rendered.py_callback_line,
+            module_line: rendered.module_line,
+        }
     }
 
-    #[must_use]
-    pub fn source_markers(&self) -> SourceLineMarkers {
-        self.source_markers
+    pub(crate) fn pid(&self) -> i32 {
+        self.python.pid()
+    }
+
+    pub(crate) fn library_file_name(&self) -> &str {
+        &self.compiled.library_file_name
+    }
+
+    pub(crate) fn script_path(&self) -> &Path {
+        self.python.script_path.as_path()
+    }
+
+    pub(crate) fn py_callback_line(&self) -> u32 {
+        self.py_callback_line
+    }
+
+    pub(crate) fn module_line(&self) -> Option<u32> {
+        self.module_line
+    }
+
+    pub(crate) fn source_markers(&self) -> SourceLineMarkers {
+        self.compiled.source_markers
     }
 }
 

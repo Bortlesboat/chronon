@@ -9,21 +9,23 @@ use crate::python::stack::frames::{copy_stack_chunks, FrameWalker};
 use crate::python::stack::prefetch::{FrameReadBuffer, FrameSnapshot, ThreadStateSnapshot};
 use crate::stats::SampleErrorKind;
 use crate::types::FrameWalkContext;
-use crate::unwinder::{ControllerState, NativeState, RemoteUnwinder};
+use crate::unwinder::RemoteUnwinder;
 use crate::ProcessMemory;
+use crate::ProfilingMode;
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
-use chronon_process::{Error, ErrorContext, NativeThreadId, RemoteAddress, RemoteRead, Result};
+use chronon_process::state::CpuState;
+use chronon_process::{
+    Error, ErrorContext, NativeThreadId, RemoteAddress, RemoteRead, Result, StructOffset,
+};
 use chronon_python_engine::constants::{
     FRAME_CACHE_MAX_FRAMES, SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE,
 };
 use chronon_python_engine::objects::remote::RemoteThreadState;
 use chronon_python_engine::{
-    read_interpreters_head, FrameAddr, InterpreterStateAddr, ProfilingMode, PythonThreadId,
+    read_interpreters_head, FrameAddr, InterpreterStateAddr, PythonThreadId,
     RemoteInterpreterStateReadSpec, ThreadStateAddr,
 };
-
-pub use chronon_process::state::CpuState;
 
 bitflags! {
     /// Thread status flags indicating various runtime states.
@@ -87,30 +89,24 @@ pub enum ActivityRank {
 }
 
 /// Context for sampling a thread's stack. All fields public for struct literal construction.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ThreadSampleContext {
-    pub tstate_addr: ThreadStateAddr,
-    pub gil_holder_tstate: ThreadStateAddr,
-    pub gc_frame: FrameAddr,
-    pub gc_collecting: bool,
+pub(crate) struct ThreadSampleContext {
+    pub(crate) tstate_addr: ThreadStateAddr,
+    pub(crate) gil_holder_tstate: ThreadStateAddr,
+    pub(crate) gc_frame: FrameAddr,
+    pub(crate) gc_collecting: bool,
     /// Expected interpreter owning this tstate. Used to validate tstate->interp
     /// before writing last_profiled_frame; a freed tstate's interp back-pointer
     /// will not match.
-    pub interp_addr: InterpreterStateAddr,
+    pub(crate) interp_addr: InterpreterStateAddr,
 }
 
 /// Returns: (`interpreter_state`, tstate) where tstate is NULL if `all_threads` is true
 ///
 /// # Errors
 /// Returns an error if reading the interpreter or thread state from remote memory fails.
-pub fn populate_initial_state_data<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
+pub(crate) fn populate_initial_state_data<P: ProcessMemory, C: ThreadCapture, S>(
     all_threads: bool,
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     runtime_start_address: RemoteAddress,
 ) -> Result<(InterpreterStateAddr, ThreadStateAddr)> {
     debug_log!(
@@ -186,7 +182,7 @@ pub fn populate_initial_state_data<
             .debug_offsets
             .interpreter_state
             .threads_main
-            .map_or(0, |offset| offset.as_u64())
+            .map_or(0, StructOffset::as_usize)
     );
 
     debug_log!(
@@ -239,8 +235,8 @@ fn find_python_312_main_thread<P: ProcessMemory>(
 }
 
 #[cfg(target_os = "linux")]
-pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
-    unwinder: &RemoteUnwinder<P, C, S, N>,
+pub(crate) fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &RemoteUnwinder<P, C, S>,
     tid: NativeThreadId,
     _python_thread_id: PythonThreadId,
 ) -> CpuState {
@@ -248,13 +244,8 @@ pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
 }
 
 #[cfg(target_os = "linux")]
-pub fn get_native_thread_status<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &RemoteUnwinder<P, C, S, N>,
+pub(crate) fn get_native_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &RemoteUnwinder<P, C, S>,
     tid: NativeThreadId,
 ) -> CpuState {
     // Core files don't have live process state - return unknown
@@ -271,8 +262,8 @@ pub fn get_native_thread_status<
 }
 
 #[cfg(target_os = "macos")]
-pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+pub(crate) fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     _tid: NativeThreadId,
     python_thread_id: PythonThreadId,
 ) -> CpuState {
@@ -331,13 +322,8 @@ pub fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState,
 }
 
 #[cfg(target_os = "macos")]
-pub fn get_native_thread_status<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &RemoteUnwinder<P, C, S, N>,
+pub(crate) fn get_native_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &RemoteUnwinder<P, C, S>,
     thread_handle: chronon_process::LibprocThreadHandle,
 ) -> CpuState {
     let state = chronon_process::state::thread_cpu_state(unwinder.core.handle.pid(), thread_handle);
@@ -346,7 +332,7 @@ pub fn get_native_thread_status<
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn get_thread_status(
+pub(crate) fn get_thread_status(
     _unwinder: &RemoteUnwinder,
     _tid: NativeThreadId,
     _python_thread_id: PythonThreadId,
@@ -367,14 +353,13 @@ pub struct ThreadInfo {
 }
 
 /// Result of unwinding a thread's stack.
-#[derive(Debug)]
-pub struct ThreadUnwindResult {
+pub(crate) struct ThreadUnwindResult {
     /// Thread information (None if thread was skipped).
-    pub thread_info: Option<ThreadInfo>,
+    pub(crate) thread_info: Option<ThreadInfo>,
     /// Valid native thread ID, including for threads filtered before frame walking.
-    pub traversed_thread_id: Option<NativeThreadId>,
+    pub(crate) traversed_thread_id: Option<NativeThreadId>,
     /// Address of the next thread state in the linked list.
-    pub next_tstate: ThreadStateAddr,
+    pub(crate) next_tstate: ThreadStateAddr,
 }
 
 /// Detect thread status (GIL, CPU, exceptions) from thread state.
@@ -383,8 +368,8 @@ pub struct ThreadUnwindResult {
 /// - Whether the thread holds the GIL (or is active in free-threaded builds)
 /// - Whether the thread is currently on CPU
 /// - Whether the thread has an active exception
-fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S: ControllerState, N: NativeState>(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     ts: &RemoteThreadState,
     ctx: &ThreadSampleContext,
     tid: NativeThreadId,
@@ -471,13 +456,8 @@ struct ThreadStateRead {
     frame_snapshot: Option<FrameSnapshot>,
 }
 
-fn read_thread_state_for_sample<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+fn read_thread_state_for_sample<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     current_tstate: ThreadStateAddr,
     snapshot: Option<ThreadStateSnapshot>,
 ) -> Result<ThreadStateRead> {
@@ -551,13 +531,8 @@ fn read_thread_state_for_sample<
 
 /// Collect frames for a thread, handling cache/uncached branching and error recovery.
 ///
-fn collect_frames_for_thread<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+fn collect_frames_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     ctx: CollectFramesContext,
 ) -> Result<(
     crate::types::FrameList,
@@ -629,10 +604,8 @@ fn collect_frames_for_thread<
                     })?;
                 let zero: usize = 0;
                 if interp_matches {
-                    if let Err(write_err) = unwinder
-                        .core
-                        .handle
-                        .write_memory(lpf_addr, &zero.to_ne_bytes())
+                    if let Err(write_err) =
+                        unwinder.core.handle.write(lpf_addr, &zero.to_ne_bytes())
                     {
                         tracing::warn!(
                             tid = %tid,
@@ -679,7 +652,7 @@ fn collect_frames_for_thread<
             if let Err(write_err) = unwinder
                 .core
                 .handle
-                .write_memory(lpf_addr, &frame_addr.as_usize().to_ne_bytes())
+                .write(lpf_addr, &frame_addr.as_usize().to_ne_bytes())
             {
                 tracing::warn!(
                     tid = %tid,
@@ -697,13 +670,8 @@ fn collect_frames_for_thread<
 ///
 /// # Errors
 /// Returns an error if reading thread or frame state from remote memory fails.
-pub(crate) fn unwind_stack_for_thread<
-    P: ProcessMemory,
-    C: ThreadCapture,
-    S: ControllerState,
-    N: NativeState,
->(
-    unwinder: &mut RemoteUnwinder<P, C, S, N>,
+pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &mut RemoteUnwinder<P, C, S>,
     ctx: ThreadSampleContext,
     cpu_state_override: Option<CpuState>,
     thread_snapshot: Option<ThreadStateSnapshot>,
@@ -854,6 +822,7 @@ pub(crate) fn unwind_stack_for_thread<
 #[cfg(test)]
 mod tests {
     use super::{ActivityRank, ThreadStatus};
+    use crate::ProfilingMode;
 
     #[test]
     fn activity_rank_classifies_each_flag() {
@@ -872,5 +841,16 @@ mod tests {
         // Sanity check: derived Ord matches declaration order.
         assert!(HasGil > OnCpu && OnCpu > GilRequested);
         assert!(GilRequested > HasException && HasException > Idle);
+    }
+
+    #[test]
+    fn thread_status_filtering_matches_profile_mode() {
+        assert!(!ThreadStatus::ON_CPU.should_skip(ProfilingMode::Cpu));
+        assert!(ThreadStatus::empty().should_skip(ProfilingMode::Cpu));
+        assert!(ThreadStatus::UNKNOWN.should_skip(ProfilingMode::Cpu));
+        assert!(!ThreadStatus::HAS_GIL.should_skip(ProfilingMode::Gil));
+        assert!(!ThreadStatus::HAS_EXCEPTION.should_skip(ProfilingMode::Exception));
+        assert!(!ThreadStatus::empty().should_skip(ProfilingMode::Wall));
+        assert!(!ThreadStatus::empty().should_skip(ProfilingMode::All));
     }
 }

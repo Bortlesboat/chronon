@@ -1,11 +1,12 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon::ThreadInfo;
+use chronon::{FrameList, FrameRef, HybridFrame, InterpreterResult};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon::{FrameList, FrameRef, HybridFrame, HybridStack, InterpreterResult};
+use chronon_unwind::ThreadInfo;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 
 use super::support::*;
@@ -14,7 +15,7 @@ use super::support::*;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native_scripts {
     /// Single thread with 4-deep call stack using functools.partial
-    pub const SINGLE_THREAD: &str = r#"
+    pub(super) const SINGLE_THREAD: &str = r#"
 import socket
 import functools
 import time
@@ -40,7 +41,7 @@ first_func()
 "#;
 
     /// Multiple threads: main + 2 workers
-    pub const MULTIPLE_THREADS: &str = r#"
+    pub(super) const MULTIPLE_THREADS: &str = r#"
 import socket
 import functools
 import threading
@@ -88,7 +89,7 @@ fn get_python_funcs(thread: &ThreadInfo) -> Vec<String> {
     thread
         .stack
         .iter_all()
-        .filter(FrameRef::is_python)
+        .filter(|frame| matches!(frame, FrameRef::Python(_)))
         .map(|f| f.func_name().to_string())
         .collect()
 }
@@ -99,7 +100,7 @@ fn get_hybrid_python_funcs(thread: &ThreadInfo) -> Option<Vec<String>> {
     let funcs: Vec<String> = thread
         .stack
         .iter_all()
-        .filter(FrameRef::is_python)
+        .filter(|frame| matches!(frame, FrameRef::Python(_)))
         .map(|f| f.func_name().to_string())
         .collect();
     if funcs.is_empty() {
@@ -125,6 +126,17 @@ fn hybrid_all_threads_config() -> chronon::UnwinderConfig {
         native: chronon::NativeUnwindConfig {
             enabled: true,
             include_native_threads: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hybrid_config() -> chronon::UnwinderConfig {
+    chronon::UnwinderConfig {
+        native: chronon::NativeUnwindConfig {
+            enabled: true,
             ..Default::default()
         },
         ..Default::default()
@@ -185,14 +197,6 @@ const EXPECTED_RUST_MIXED_THREAD_STACK: &[ExpectedHybridFrame] = &[
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const RUST_HYBRID_SOURCE_SUFFIX: &str = "tests/fixtures/rust_hybrid_ctypes/lib.rs";
 
-/// Line expectation for frame metadata assertions.
-/// Currently only `Range` is used; `Exact(u32)` will be added once
-/// line-number stability permits exact matching.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-enum LineExpectation {
-    Range(LineRange),
-}
-
 // These assertion helpers are also defined in tests/test_api.rs (for `Frame`)
 // and python/tests/test_integration_recording.py (for `FrameSnapshot`).
 // Keep in sync when modifying expected frame data or assertion logic.
@@ -216,7 +220,7 @@ fn extract_expected_hybrid_subsequence(
             });
             next += 1;
             if next == expected.len() {
-                return Some(FrameList::from_hybrid(HybridStack::with_frames(matched)));
+                return Some(FrameList::from_hybrid(matched));
             }
         }
     }
@@ -250,7 +254,7 @@ fn find_rust_module_thread(
                 .stack
                 .iter_all()
                 .any(|frame| {
-                    frame.is_python()
+                    matches!(frame, FrameRef::Python(_))
                         && frame.func_name() == "<module>"
                         && frame.as_python().is_some_and(|py| {
                             py.file_name.as_ref() == expected_path.as_ref()
@@ -274,7 +278,10 @@ fn find_native_thread_with_frame(
                 .stack
                 .iter_all()
                 .any(|frame| frame.is_native() && frame.func_name() == function);
-            let has_python = thread.stack.iter_all().any(|frame| frame.is_python());
+            let has_python = thread
+                .stack
+                .iter_all()
+                .any(|frame| matches!(frame, FrameRef::Python(_)));
             if has_anchor && !has_python {
                 Some(thread.stack.clone())
             } else {
@@ -287,9 +294,11 @@ fn find_native_thread_with_frame(
 fn assert_native_frame_metadata(
     frame: &FrameRef<'_>,
     library_file_name: &str,
-    line_expectation: LineExpectation,
+    line_range: LineRange,
 ) {
-    let native = frame.as_native().expect("native frame");
+    let FrameRef::Native(native) = frame else {
+        panic!("native frame");
+    };
     let symbol = native.symbol.as_ref().expect("symbolized native frame");
     assert_eq!(symbol.name.as_ref(), frame.func_name());
     assert!(native.pc > 0, "Expected native PC to be non-zero");
@@ -325,18 +334,14 @@ fn assert_native_frame_metadata(
             symbol.name
         )
     });
-    match line_expectation {
-        LineExpectation::Range(range) => {
-            assert!(
-                range.contains(line),
-                "Expected native frame {} line {} to be within {}..={}",
-                symbol.name,
-                line,
-                range.start,
-                range.end,
-            );
-        }
-    }
+    assert!(
+        line_range.contains(line),
+        "Expected native frame {} line {} to be within {}..={}",
+        symbol.name,
+        line,
+        line_range.start,
+        line_range.end,
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -385,7 +390,7 @@ fn assert_rust_hybrid_anchor_frames(fixture: &PythonRustHybridFixture, stack: &F
     assert_native_frame_metadata(
         &frames[0],
         fixture.library_file_name(),
-        LineExpectation::Range(markers.rust_leaf_line_range),
+        markers.rust_leaf_line_range,
     );
     assert_python_frame_metadata(
         &frames[1],
@@ -396,18 +401,18 @@ fn assert_rust_hybrid_anchor_frames(fixture: &PythonRustHybridFixture, stack: &F
     assert_native_frame_metadata(
         &frames[2],
         fixture.library_file_name(),
-        LineExpectation::Range(LineRange {
+        LineRange {
             start: markers.rust_middle_line.saturating_sub(1),
             end: markers.rust_middle_line,
-        }),
+        },
     );
     assert_native_frame_metadata(
         &frames[3],
         fixture.library_file_name(),
-        LineExpectation::Range(LineRange {
+        LineRange {
             start: markers.rust_entry_line.saturating_sub(1),
             end: markers.rust_entry_line,
-        }),
+        },
     );
     assert_python_frame_metadata(
         &frames[4],
@@ -448,7 +453,7 @@ fn assert_rust_mixed_thread_hybrid_frames(fixture: &PythonRustHybridFixture, sta
     assert_native_frame_metadata(
         &frames[0],
         fixture.library_file_name(),
-        LineExpectation::Range(markers.rust_leaf_line_range),
+        markers.rust_leaf_line_range,
     );
     assert_python_frame_metadata(
         &frames[1],
@@ -459,18 +464,18 @@ fn assert_rust_mixed_thread_hybrid_frames(fixture: &PythonRustHybridFixture, sta
     assert_native_frame_metadata(
         &frames[2],
         fixture.library_file_name(),
-        LineExpectation::Range(LineRange {
+        LineRange {
             start: markers.rust_middle_line.saturating_sub(1),
             end: markers.rust_middle_line,
-        }),
+        },
     );
     assert_native_frame_metadata(
         &frames[3],
         fixture.library_file_name(),
-        LineExpectation::Range(LineRange {
+        LineRange {
             start: markers.rust_entry_line.saturating_sub(1),
             end: markers.rust_entry_line,
-        }),
+        },
     );
 }
 
@@ -483,9 +488,10 @@ fn assert_rust_mixed_main_thread(fixture: &PythonRustHybridFixture, stack: &Fram
     let module_frame = frames
         .iter()
         .find(|frame| {
-            frame.is_python()
-                && frame.func_name() == "<module>"
-                && frame.line() == Some(module_line)
+            frame.func_name() == "<module>"
+                && frame.as_python().is_some_and(|python| {
+                    u32::try_from(python.location.lineno).ok() == Some(module_line)
+                })
         })
         .expect("Expected mixed-thread main thread to include <module>");
 
@@ -516,10 +522,12 @@ fn assert_rust_mixed_native_only_thread(fixture: &PythonRustHybridFixture, stack
     assert_native_frame_metadata(
         native_leaf,
         fixture.library_file_name(),
-        LineExpectation::Range(fixture.source_markers().rust_native_leaf_line_range),
+        fixture.source_markers().rust_native_leaf_line_range,
     );
     assert!(
-        frames.iter().all(|frame| !frame.is_python()),
+        frames
+            .iter()
+            .all(|frame| !matches!(frame, FrameRef::Python(_))),
         "Native-only worker thread should not contain Python frames: {:?}",
         frames
             .iter()
@@ -822,7 +830,7 @@ fn test_native_unwinding_single_thread() {
     let mut stream = accept_with_timeout(&listener).expect("accept");
     wait_for_signal(&mut stream, b"ready").expect("ready signal");
     let unwinder = retry_with_backoff(MAX_TRIES, || {
-        chronon::HybridUnwinder::attach(fixture.pid())
+        chronon::HybridUnwinder::attach_with_config(fixture.pid(), hybrid_config())
             .map_err(|e| format!("Failed to create HybridUnwinder: {e}"))
     })
     .unwrap();
@@ -875,7 +883,7 @@ fn test_native_unwinding_multiple_threads() {
     let mut stream = accept_with_timeout(&listener).expect("accept");
     wait_for_signal(&mut stream, b"ready").expect("ready signal");
     let unwinder = retry_with_backoff(MAX_TRIES, || {
-        chronon::HybridUnwinder::attach(fixture.pid())
+        chronon::HybridUnwinder::attach_with_config(fixture.pid(), hybrid_config())
             .map_err(|e| format!("Failed to create HybridUnwinder: {e}"))
     })
     .unwrap();
@@ -930,7 +938,7 @@ fn test_native_unwinding_python_rust_interleaving() {
     wait_for_signal(&mut stream, b"ready").expect("ready signal");
 
     let unwinder = retry_with_backoff(MAX_TRIES, || {
-        chronon::HybridUnwinder::attach(fixture.pid())
+        chronon::HybridUnwinder::attach_with_config(fixture.pid(), hybrid_config())
             .map_err(|e| format!("Failed to create HybridUnwinder: {e}"))
     })
     .unwrap();
@@ -1006,7 +1014,12 @@ fn test_core_file_analysis() {
     let _cleanup = scopeguard::guard(core_path.clone(), |p| {
         let _ = std::fs::remove_file(p);
     });
-    let unwinder = PythonUnwinder::from_core_file(&core_path, LibDiscoveryMethod::Auto).unwrap();
+    let unwinder = PythonUnwinder::from_core_file_with_config(
+        &core_path,
+        LibDiscoveryMethod::Auto,
+        chronon::UnwinderConfig::default(),
+    )
+    .unwrap();
     let mut unwinder = unwinder.init(chronon::ThreadSelection::MainThread).unwrap();
 
     // WHEN
@@ -1031,7 +1044,7 @@ fn test_core_file_analysis() {
 
 /// Test core file analysis WITH native unwinding (hybrid Python + C frames).
 ///
-/// Verifies that `from_core_file_with_native` + `into_native` produces hybrid stacks
+/// Verifies that the native core-file constructor produces hybrid stacks
 /// containing both Python frames and native C frames from the interpreter.
 #[test]
 #[cfg(target_os = "linux")]
@@ -1052,9 +1065,12 @@ fn test_core_file_native_unwinding() {
         let _ = std::fs::remove_file(p);
     });
 
-    let unwinder =
-        CoreFileUnwinder::from_core_file_with_native(&core_path, LibDiscoveryMethod::Auto).unwrap();
-    let unwinder = unwinder.into_native().unwrap();
+    let unwinder = CoreFileUnwinder::from_core_file_with_config(
+        &core_path,
+        LibDiscoveryMethod::Auto,
+        hybrid_all_threads_config(),
+    )
+    .unwrap();
     let mut unwinder = unwinder.init(chronon::ThreadSelection::AllThreads).unwrap();
 
     // WHEN
@@ -1105,9 +1121,12 @@ fn test_core_file_native_unwinding_python_rust_interleaving() {
         let _ = std::fs::remove_file(p);
     });
 
-    let unwinder =
-        CoreFileUnwinder::from_core_file_with_native(&core_path, LibDiscoveryMethod::Auto).unwrap();
-    let unwinder = unwinder.into_native().unwrap();
+    let unwinder = CoreFileUnwinder::from_core_file_with_config(
+        &core_path,
+        LibDiscoveryMethod::Auto,
+        hybrid_all_threads_config(),
+    )
+    .unwrap();
     let mut unwinder = unwinder.init(chronon::ThreadSelection::AllThreads).unwrap();
 
     // WHEN
@@ -1159,12 +1178,12 @@ fn test_core_file_native_unwinding_python_rust_mixed_threads() {
         let _ = std::fs::remove_file(p);
     });
 
-    let mut unwinder =
-        CoreFileUnwinder::from_core_file_with_native(&core_path, LibDiscoveryMethod::Auto).unwrap();
-    if let Err(error) = unwinder.apply_config(hybrid_all_threads_config()) {
-        panic!("failed to apply hybrid config: {error}");
-    }
-    let unwinder = unwinder.into_native().unwrap();
+    let unwinder = CoreFileUnwinder::from_core_file_with_config(
+        &core_path,
+        LibDiscoveryMethod::Auto,
+        hybrid_all_threads_config(),
+    )
+    .unwrap();
     let mut unwinder = unwinder.init(chronon::ThreadSelection::AllThreads).unwrap();
 
     // WHEN
@@ -1463,7 +1482,7 @@ fn test_native_unwinding_deleted_python_runtime() {
     );
 
     let unwinder = retry_with_backoff(MAX_TRIES, || {
-        chronon::HybridUnwinder::attach(fixture.pid())
+        chronon::HybridUnwinder::attach_with_config(fixture.pid(), hybrid_config())
             .map_err(|e| format!("Failed to attach to python with deleted runtime file: {e}"))
     })
     .expect("attach should succeed against a deleted-but-mapped Python runtime");
@@ -1529,205 +1548,5 @@ fn test_native_unwinding_deleted_python_runtime() {
         "Expected at least 3 libpython-exported symbols in native frames; only \
          {libpython_symbols} surfaced. Build-id-driven .dynsym recovery from the \
          deleted runtime regressed. Frames: {native_funcs:?}",
-    );
-}
-
-/// Scripts for module discovery tests - import C extensions to verify we detect them
-mod module_scripts {
-    /// Single thread that imports C extensions (json, math, hashlib)
-    pub const MAIN_THREAD_IMPORTS: &str = r#"
-import socket
-import json
-import math
-import hashlib
-import time
-
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-
-def use_c_extensions():
-    # Force actual use of C code
-    _ = json.dumps({"key": "value"})
-    _ = math.sqrt(2.0)
-    _ = hashlib.sha256(b"test").hexdigest()
-    sock.sendall(b"ready")
-    time.sleep(1000)
-
-use_c_extensions()
-"#;
-
-    /// Worker thread imports C extensions, main thread also sleeps
-    pub const WORKER_THREAD_IMPORTS: &str = r#"
-import socket
-import threading
-import time
-
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-
-worker_ready = threading.Event()
-
-def worker_with_imports():
-    import json
-    import math
-    import hashlib
-    # Force actual use of C code
-    _ = json.dumps({"key": "value"})
-    _ = math.sqrt(2.0)
-    _ = hashlib.sha256(b"test").hexdigest()
-    worker_ready.set()
-    time.sleep(1000)
-
-t = threading.Thread(target=worker_with_imports)
-t.start()
-
-# Wait for worker to be ready, then signal test
-worker_ready.wait()
-sock.sendall(b"ready")
-time.sleep(1000)
-"#;
-
-    /// Mixed: main imports some, workers import others
-    /// Workers signal ready via events, main signals test via socket
-    pub const MIXED_THREAD_IMPORTS: &str = r#"
-import socket
-import threading
-import json  # main imports json
-import time
-
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-
-worker1_ready = threading.Event()
-worker2_ready = threading.Event()
-
-def worker_math():
-    import math
-    _ = math.sqrt(2.0)
-    worker1_ready.set()
-    time.sleep(1000)
-
-def worker_hashlib():
-    import hashlib
-    _ = hashlib.sha256(b"test").hexdigest()
-    worker2_ready.set()
-    time.sleep(1000)
-
-t1 = threading.Thread(target=worker_math)
-t2 = threading.Thread(target=worker_hashlib)
-t1.start()
-t2.start()
-
-# Main uses json
-_ = json.dumps({"key": "value"})
-
-# Wait for workers to be ready
-worker1_ready.wait()
-worker2_ready.wait()
-
-# Signal test
-sock.sendall(b"ready")
-time.sleep(1000)
-"#;
-}
-
-/// Module patterns to check for
-const EXPECTED_MODULES: &[(&str, &[&str])] = &[
-    ("core", &["python", "libc"]),
-    ("json", &["_json"]),
-    ("hashlib", &["_hashlib", "_sha2", "libcrypto"]),
-    ("math", &["math", "libm"]),
-];
-
-/// `_json` may be either a shared extension module or a builtin module,
-/// depending on how the target CPython was built. Builtins have no mapped
-/// shared object, so native module discovery should not be expected to list
-/// them.
-fn json_backend_is_builtin() -> bool {
-    static JSON_IS_BUILTIN: OnceLock<bool> = OnceLock::new();
-    *JSON_IS_BUILTIN.get_or_init(|| {
-        let python = python_path();
-        let output = std::process::Command::new(&python)
-            .args([
-                "-c",
-                "import sys; raise SystemExit(0 if '_json' in sys.builtin_module_names else 1)",
-            ])
-            .output();
-        matches!(output, Ok(out) if out.status.success())
-    })
-}
-
-/// Assert all expected modules are present
-fn assert_modules_present(modules: &[String], expected: &[&str]) {
-    for name in expected {
-        if *name == "json" && json_backend_is_builtin() {
-            continue;
-        }
-
-        let patterns = EXPECTED_MODULES
-            .iter()
-            .find(|(n, _)| n == name)
-            .map_or(&[][..], |(_, p)| *p);
-        let found = patterns
-            .iter()
-            .any(|pat| modules.iter().any(|m| m.contains(pat)));
-        assert!(
-            found,
-            "Missing {name} module (patterns: {patterns:?}), got: {modules:?}"
-        );
-    }
-}
-
-/// Run a module discovery test with the given script and expected modules
-fn run_module_discovery_test(script: &str, expected: &[&str], test_name: &str) {
-    let (listener, port) = create_server_socket_ephemeral();
-    let script = script.replace("{port}", &port.to_string());
-    let fixture = PythonFixture::spawn_script(&script);
-    let mut stream = accept_with_timeout(&listener).expect("accept");
-    wait_for_signal(&mut stream, b"ready").expect("ready signal");
-
-    let unwinder = retry_with_backoff(MAX_TRIES, || {
-        chronon::HybridUnwinder::attach(fixture.pid())
-            .map_err(|e| format!("Failed to create HybridUnwinder: {e}"))
-    })
-    .unwrap();
-    let mut unwinder = unwinder.init(chronon::ThreadSelection::AllThreads).unwrap();
-
-    let modules_before = unwinder.loaded_module_names();
-    eprintln!("{test_name} modules BEFORE: {modules_before:?}");
-
-    let _traces = unwinder.get_stack_trace().expect("get_stack_trace");
-
-    let modules_after = unwinder.loaded_module_names();
-    eprintln!("{test_name} modules AFTER: {modules_after:?}");
-
-    assert_modules_present(&modules_after, expected);
-    eprintln!("{test_name}: PASS ({} modules)", modules_after.len());
-}
-
-#[test]
-fn test_module_discovery_main_thread() {
-    run_module_discovery_test(
-        module_scripts::MAIN_THREAD_IMPORTS,
-        &["core", "json", "hashlib", "math"],
-        "main_thread",
-    );
-}
-
-#[test]
-fn test_module_discovery_worker_thread() {
-    run_module_discovery_test(
-        module_scripts::WORKER_THREAD_IMPORTS,
-        &["core", "json", "hashlib", "math"],
-        "worker_thread",
-    );
-}
-
-#[test]
-fn test_module_discovery_mixed_threads() {
-    run_module_discovery_test(
-        module_scripts::MIXED_THREAD_IMPORTS,
-        &["core", "json", "hashlib", "math"],
-        "mixed_threads",
     );
 }

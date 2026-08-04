@@ -41,14 +41,74 @@ macro_rules! wire_offset_group {
     ) => {
         $(#[$meta])*
         #[repr(C)]
-        #[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+        #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
         $visibility struct $name {
-            $(pub $field: u64,)*
+            $(pub(super) $field: u64,)*
         }
     };
 }
 
 macro_rules! wire_offsets {
+    (
+        $(#[$meta:meta])*
+        $visibility:vis struct $wire:ident -> $canonical:ident {
+            fields { $($field:ident : $mode:ident),* $(,)? }
+            missing { $($missing:ident),* $(,)? }
+        }
+    ) => {
+        $(#[$meta])*
+        #[repr(C)]
+        #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+        $visibility struct $wire {
+            $(pub(super) $field: u64,)*
+        }
+
+        impl TryFrom<$wire> for $canonical {
+            type Error = ();
+
+            fn try_from(src: $wire) -> Result<Self, Self::Error> {
+                wire_offsets!(@convert src [] [] [] [$($missing),*]; $($field : $mode),*)
+            }
+        }
+    };
+    (@convert $src:ident [$($stored:ident),*] [$($validated:ident),*]
+        [$($validated_size:ident),*] [$($missing:ident),*];
+    ) => {{
+        $(let _ = chronon_process::StructOffset::try_new($src.$validated).ok_or(())?;)*
+        $(let _ = $crate::offsets::RemoteStructSize::from_wire($src.$validated_size).ok_or(())?;)*
+        Ok(Self {
+            $($stored: $crate::offsets::FromWireField::from_wire($src.$stored).ok_or(())?,)*
+            $($missing: None,)*
+        })
+    }};
+    (@convert $src:ident [$($stored:ident),*] [$($validated:ident),*]
+        [$($validated_size:ident),*] [$($missing:ident),*];
+        $field:ident : store $(, $($rest:tt)*)?
+    ) => {
+        wire_offsets!(@convert $src [$($stored,)* $field] [$($validated),*]
+            [$($validated_size),*] [$($missing),*]; $($($rest)*)?)
+    };
+    (@convert $src:ident [$($stored:ident),*] [$($validated:ident),*]
+        [$($validated_size:ident),*] [$($missing:ident),*];
+        $field:ident : validate $(, $($rest:tt)*)?
+    ) => {
+        wire_offsets!(@convert $src [$($stored),*] [$($validated,)* $field]
+            [$($validated_size),*] [$($missing),*]; $($($rest)*)?)
+    };
+    (@convert $src:ident [$($stored:ident),*] [$($validated:ident),*]
+        [$($validated_size:ident),*] [$($missing:ident),*];
+        $field:ident : validate_size $(, $($rest:tt)*)?
+    ) => {
+        wire_offsets!(@convert $src [$($stored),*] [$($validated),*]
+            [$($validated_size,)* $field] [$($missing),*]; $($($rest)*)?)
+    };
+    (@convert $src:ident [$($stored:ident),*] [$($validated:ident),*]
+        [$($validated_size:ident),*] [$($missing:ident),*];
+        $field:ident : ignore $(, $($rest:tt)*)?
+    ) => {
+        wire_offsets!(@convert $src [$($stored),*] [$($validated),*]
+            [$($validated_size),*] [$($missing),*]; $($($rest)*)?)
+    };
     (
         $(#[$meta:meta])*
         $visibility:vis struct $wire:ident -> $canonical:ident {
@@ -59,10 +119,10 @@ macro_rules! wire_offsets {
     ) => {
         $(#[$meta])*
         #[repr(C)]
-        #[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+        #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
         $visibility struct $wire {
-            $(pub $present: u64,)*
-            $($(pub $ignored: u64,)*)?
+            $(pub(super) $present: u64,)*
+            $($(pub(super) $ignored: u64,)*)?
         }
 
         impl TryFrom<$wire> for $canonical {
@@ -81,37 +141,105 @@ macro_rules! wire_offsets {
 mod canonical;
 mod common;
 pub mod v312;
-pub mod v313;
-pub mod v314;
-pub mod v315;
+mod v313;
+mod v314;
+mod v315;
 
-pub use canonical::*;
-pub use common::*;
+#[cfg(test)]
+pub(crate) use canonical::ErrStackItemOffsets;
+pub(crate) use canonical::{
+    BytesObjectOffsets, CodeObjectOffsets, GCOffsets, InterpreterFrameOffsets, PY_TAG_BITS,
+};
+pub use canonical::{
+    InterpreterStateOffsets, PyDebugOffsets, RemoteStructSize, RuntimeStateOffsets,
+    ThreadStateOffsets,
+};
+pub use common::{
+    FRAME_OWNED_BY_FRAME_OBJECT, FRAME_OWNED_BY_GENERATOR, FRAME_OWNED_BY_INTERPRETER,
+    FRAME_OWNED_BY_THREAD, PY_DATA_STACK_CHUNK_SIZE, PY_DEBUG_COOKIE, STACK_CHUNK_DATA_OFFSET,
+    STACK_CHUNK_PREVIOUS_OFFSET, STACK_CHUNK_SIZE_OFFSET,
+};
+pub(crate) use common::{
+    PYLONG_BITS_IN_DIGIT, PYLONG_DIGIT_BYTES, PYLONG_NON_SIZE_BITS, PYLONG_SIGN_MASK,
+    PYLONG_SIGN_NEGATIVE, PY_CODE_LOCATION_INFO_LONG, PY_CODE_LOCATION_INFO_NONE,
+    PY_CODE_LOCATION_INFO_NO_COLUMNS, PY_CODE_LOCATION_INFO_ONE_LINE0,
+    PY_CODE_LOCATION_INFO_ONE_LINE1, PY_CODE_LOCATION_INFO_ONE_LINE2, PY_TPFLAGS_BYTES_SUBCLASS,
+    PY_TPFLAGS_DICT_SUBCLASS, PY_TPFLAGS_HEAPTYPE, PY_TPFLAGS_INLINE_VALUES,
+    PY_TPFLAGS_LIST_SUBCLASS, PY_TPFLAGS_LONG_SUBCLASS, PY_TPFLAGS_MANAGED_DICT,
+    PY_TPFLAGS_TUPLE_SUBCLASS, PY_TPFLAGS_TYPE_SUBCLASS, PY_TPFLAGS_UNICODE_SUBCLASS,
+};
 pub use v312::PY312_DEBUG_OFFSETS_OFFSET;
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support {
+    use super::*;
+
+    fn wire_offsets() -> v315::PyDebugOffsets315 {
+        let mut wire = v315::PyDebugOffsets315 {
+            cookie: *PY_DEBUG_COOKIE,
+            version: (3 << 24) | (15 << 16) | 0xF0,
+            ..Default::default()
+        };
+        wire.runtime_state.size = 1;
+        wire.interpreter_state.size = crate::constants::INTERP_STATE_BUFFER_SIZE as u64;
+        wire.thread_state.size = crate::constants::SIZEOF_THREAD_STATE as u64;
+        wire.interpreter_frame.size = crate::constants::SIZEOF_INTERP_FRAME as u64;
+        wire.code_object.size = crate::constants::SIZEOF_CODE_OBJ as u64;
+        wire.pyobject.size = std::mem::size_of::<usize>() as u64;
+        wire.type_object.size = crate::constants::SIZEOF_TYPE_OBJ as u64;
+        wire.heap_type_object.size = crate::constants::SIZEOF_TYPE_OBJ as u64;
+        wire.tuple_object.size = 64;
+        wire.list_object.size = 64;
+        wire.set_object.size = 64;
+        wire.dict_object.size = 64;
+        wire.float_object.size = 64;
+        wire.long_object.size = crate::constants::SIZEOF_LONG_OBJ as u64;
+        wire.bytes_object.size = crate::constants::SIZEOF_BYTES_OBJ as u64;
+        wire.unicode_object.size = crate::constants::SIZEOF_UNICODE_OBJ as u64;
+        wire.gc.size = crate::constants::SIZEOF_GC_RUNTIME_STATE as u64;
+        wire.gen_object.size = crate::constants::SIZEOF_GEN_OBJ as u64;
+        wire
+    }
+
+    #[must_use]
+    pub fn debug_offsets() -> PyDebugOffsets {
+        let wire = wire_offsets();
+        v315::convert_to_canonical(&wire).expect("valid test debug offsets")
+    }
+
+    #[must_use]
+    pub fn free_threaded_debug_offsets() -> PyDebugOffsets {
+        let mut wire = wire_offsets();
+        wire.free_threaded = 1;
+        wire.code_object.co_tlbc = 16;
+        v315::convert_to_canonical(&wire).expect("valid free-threaded test debug offsets")
+    }
+}
 
 use bytemuck::{Pod, Zeroable};
 
 /// Header containing just enough to detect version
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-pub struct PyDebugOffsetsHeader {
-    pub cookie: [u8; 8],
-    pub version: u64,
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct PyDebugOffsetsHeader {
+    pub(crate) cookie: [u8; 8],
+    pub(crate) version: u64,
 }
 
 impl PyDebugOffsetsHeader {
     #[must_use]
-    pub fn validate_cookie(&self) -> bool {
+    fn validate_cookie(&self) -> bool {
         self.cookie == *PY_DEBUG_COOKIE
     }
 
     #[must_use]
-    pub fn major_version(&self) -> u32 {
+    fn major_version(&self) -> u32 {
         ((self.version >> 24) & 0xFF) as u32
     }
 
     #[must_use]
-    pub fn minor_version(&self) -> u32 {
+    fn minor_version(&self) -> u32 {
         ((self.version >> 16) & 0xFF) as u32
     }
 }
@@ -121,7 +249,7 @@ impl PyDebugOffsetsHeader {
 /// This function reads the version first, then uses the appropriate
 /// struct layout for that version, converting to the canonical format.
 #[must_use]
-pub fn parse_debug_offsets(data: &[u8]) -> Option<PyDebugOffsets> {
+fn parse_debug_offsets(data: &[u8]) -> Option<PyDebugOffsets> {
     if data.len() < std::mem::size_of::<PyDebugOffsetsHeader>() {
         tracing::trace!(
             data_len = data.len(),
@@ -169,15 +297,9 @@ pub fn parse_debug_offsets(data: &[u8]) -> Option<PyDebugOffsets> {
     }
 }
 
-/// Parse debug offsets for patched Python 3.12 fork (9-byte cookie at offset 72).
-#[must_use]
-pub fn parse_debug_offsets_312(data: &[u8]) -> Option<PyDebugOffsets> {
-    v312::parse(data)
-}
-
 /// Get the expected debug offsets size for a given Python version.
 #[must_use]
-pub fn debug_offsets_size_for_version(major: u32, minor: u32) -> Option<usize> {
+pub(crate) fn debug_offsets_size_for_version(major: u32, minor: u32) -> Option<usize> {
     if major != 3 {
         return None;
     }
@@ -309,7 +431,7 @@ pub fn validate_buffer_sizes(offsets: &PyDebugOffsets) -> Result<(), BufferSizeE
 
 /// Where the `b"xdebugpy"` cookie (and the debug-offset table) was found inside
 /// `_PyRuntime`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum CookieVariant {
     Standard,
     Patched312Fork,
@@ -401,19 +523,19 @@ pub fn probe_debug_offsets<P: chronon_process::ProcessMemory>(
             )
         })
         .map_err(DebugOffsetsError::Read)?;
-    let offsets = parse_debug_offsets_312(&data).ok_or(DebugOffsetsError::NoCookie)?;
+    let offsets = v312::parse(&data).ok_or(DebugOffsetsError::NoCookie)?;
     Ok((offsets, CookieVariant::Patched312Fork))
 }
 
 /// Error returned when a Python object size exceeds our buffer size.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 #[error(
     "Python {object_name} size ({actual_size} bytes) exceeds buffer size ({buffer_size} bytes)"
 )]
 pub struct BufferSizeError {
-    pub object_name: String,
-    pub actual_size: usize,
-    pub buffer_size: usize,
+    object_name: String,
+    actual_size: usize,
+    buffer_size: usize,
 }
 
 #[cfg(test)]
@@ -528,6 +650,28 @@ mod tests {
     }
 
     #[test]
+    fn canonical_conversion_rejects_zero_validate_only_size() {
+        let mut wire = test_wire_offsets();
+        wire.heap_type_object.size = 0;
+        assert!(v315::convert_to_canonical(&wire).is_none());
+    }
+
+    #[test]
+    fn canonical_conversion_accepts_zero_removed_optional_offsets() {
+        let mut wire = test_wire_offsets();
+        wire.interpreter_state.imports_modules = 0;
+        wire.interpreter_state.gil_runtime_state_enabled = 0;
+        wire.gc.generation_stats_size = 0;
+        wire.gc.generation_stats = 0;
+        assert!(v315::convert_to_canonical(&wire).is_some());
+
+        let mut wire = wire_offsets_313();
+        wire.interpreter_state.imports_modules = 0;
+        wire.interpreter_state.gil_runtime_state_enabled = 0;
+        assert!(v313::convert_to_canonical(&wire).is_some());
+    }
+
+    #[test]
     fn test_validate_buffer_sizes_at_exact_limit() {
         use crate::constants::*;
 
@@ -587,10 +731,6 @@ mod tests {
 
         let mut raw315 = test_wire_offsets();
         let offsets315 = v315::convert_to_canonical(&raw315).expect("valid 3.15 offsets");
-        assert!(offsets315
-            .interpreter_state
-            .gil_runtime_state_enabled
-            .is_none());
         assert!(offsets315.thread_state.base_frame.is_none());
         assert!(offsets315.thread_state.last_profiled_frame_seq.is_none());
         assert!(offsets315.interpreter_frame.stackpointer.is_none());
@@ -732,7 +872,7 @@ mod tests {
             Some(chronon_process::StructOffset::new(0x140))
         );
 
-        let mock = chronon_process::MockProcess::new(1);
+        let mock = chronon_test_support::MockProcess::new(1);
         let interpreter = crate::InterpreterStateAddr::new(0x1_000);
         mock.set_value(interpreter.as_usize() + 0x140, 73_u64);
         assert_eq!(
@@ -767,7 +907,7 @@ mod tests {
     /// `interpreters_head` pointing to `head_value`.
     #[cfg(target_os = "linux")]
     fn setup_std_runtime(
-        mock: &chronon_process::MockProcess,
+        mock: &chronon_test_support::MockProcess,
         base: usize,
         interpreters_head_off: u64,
         head_value: usize,
@@ -786,7 +926,7 @@ mod tests {
     /// Lay out a valid patched-3.12-fork table at `base + PY312_DEBUG_OFFSETS_OFFSET`.
     #[cfg(target_os = "linux")]
     fn setup_patched_312_runtime(
-        mock: &chronon_process::MockProcess,
+        mock: &chronon_test_support::MockProcess,
         base: usize,
         interpreters_head_off: u64,
         head_value: usize,
@@ -814,7 +954,7 @@ mod tests {
     /// Probe `base`, then follow `interpreters_head` — the liveness check the
     /// search loop applies to a parsed candidate.
     #[cfg(target_os = "linux")]
-    fn probed_interpreters_head(mock: &chronon_process::MockProcess, base: usize) -> u64 {
+    fn probed_interpreters_head(mock: &chronon_test_support::MockProcess, base: usize) -> u64 {
         use chronon_process::{ProcessMemory, RemoteAddress};
         let addr = RemoteAddress::new(base);
         let (offsets, _) = probe_debug_offsets(mock, addr).expect("offsets should parse");
@@ -831,7 +971,8 @@ mod tests {
     fn probe_rejects_unmapped() {
         // Bogus address: the header read fails with a non-permission cause, so
         // the search loop skips it rather than aborting.
-        use chronon_process::{MockProcess, RemoteAddress};
+        use chronon_process::RemoteAddress;
+        use chronon_test_support::MockProcess;
 
         let mock = MockProcess::new(1);
         let err = probe_debug_offsets(&mock, RemoteAddress::new(0xdead_beef)).unwrap_err();
@@ -842,7 +983,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn probe_rejects_wrong_bytes() {
         // Mapped with enough bytes for both layout reads but no cookie: NoCookie.
-        use chronon_process::{MockProcess, RemoteAddress};
+        use chronon_process::RemoteAddress;
+        use chronon_test_support::MockProcess;
 
         let mock = MockProcess::new(1);
         let base: usize = 0x7000_0000_0000;
@@ -891,7 +1033,8 @@ mod tests {
     fn probe_errors_on_torn_table() {
         // Cookie + version present, but only the header is mapped: the full-table
         // read runs off the end of the region.
-        use chronon_process::{MockProcess, RemoteAddress};
+        use chronon_process::RemoteAddress;
+        use chronon_test_support::MockProcess;
 
         let mock = MockProcess::new(1);
         let base: usize = 0x7000_0000_0000;
@@ -910,7 +1053,8 @@ mod tests {
     fn probe_reports_unsupported_version() {
         // Valid cookie but a version we have no layout for: distinct from a
         // cookie mismatch so the attach can report the real version.
-        use chronon_process::{MockProcess, RemoteAddress};
+        use chronon_process::RemoteAddress;
+        use chronon_test_support::MockProcess;
 
         let mock = MockProcess::new(1);
         let base: usize = 0x7000_0000_0000;
@@ -933,7 +1077,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn probe_reports_live_interpreter() {
-        use chronon_process::MockProcess;
+        use chronon_test_support::MockProcess;
 
         let mock = MockProcess::new(1);
         let base: usize = 0x7000_0000_0000;
@@ -948,7 +1092,7 @@ mod tests {
     fn probe_reports_uninitialised_duplicate() {
         // gh-144563 / ctypes-CDLL: cookie present but Py_Initialize never ran, so
         // interpreters_head is NULL — the search loop skips it.
-        use chronon_process::MockProcess;
+        use chronon_test_support::MockProcess;
 
         let mock = MockProcess::new(1);
         let base: usize = 0x7000_0000_0000;
@@ -960,7 +1104,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn probe_handles_patched_312_fork_live() {
-        use chronon_process::MockProcess;
+        use chronon_test_support::MockProcess;
 
         let mock = MockProcess::new(1);
         let base: usize = 0x7000_0000_0000;
@@ -972,7 +1116,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn probe_handles_patched_312_fork_uninitialised() {
-        use chronon_process::MockProcess;
+        use chronon_test_support::MockProcess;
 
         let mock = MockProcess::new(1);
         let base: usize = 0x7000_0000_0000;

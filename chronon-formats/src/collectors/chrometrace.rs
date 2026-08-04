@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use chronon_unwind::python::stack::ThreadStatus;
-use chronon_unwind::types::{FrameList, FrameRef};
+use chronon_unwind::ThreadStatus;
+use chronon_unwind::{FrameList, FrameRef};
 
 use std::path::Path;
 
@@ -397,7 +397,6 @@ impl ChrometraceCollector {
     /// Returns an I/O error if output file creation fails.
     pub fn new(
         output: impl Into<PathBuf>,
-        _start_timestamp_us: u64,
         sample_interval_us: super::SampleInterval,
     ) -> io::Result<Self> {
         // Stream to a temporary sidecar; `finish` renames it onto the

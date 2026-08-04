@@ -1,6 +1,6 @@
 use std::io::Read;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(super) enum Snapshot {
     Running,
     OutsideSyscall,

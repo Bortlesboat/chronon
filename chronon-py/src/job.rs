@@ -9,13 +9,13 @@ use pyo3::prelude::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[pyclass(module = "chronon.types", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JobState {
+pub(crate) enum JobState {
     Pending = 0,
     Running = 1,
     Done = 2,
@@ -32,7 +32,7 @@ impl JobState {
 #[pyclass(module = "chronon.types", frozen, eq, from_py_object)]
 #[derive(Clone, PartialEq)]
 /// Result metadata for a completed background profiling job.
-pub struct ProfileRunResult {
+pub(crate) struct ProfileRunResult {
     #[pyo3(get)]
     pid: i32,
     #[pyo3(get)]
@@ -90,7 +90,7 @@ struct JobShared {
 
 impl JobShared {
     fn data(&self) -> MutexGuard<'_, JobData> {
-        self.data.lock().unwrap_or_else(|error| error.into_inner())
+        self.data.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn update(&self, update: impl FnOnce(&mut JobData)) {
@@ -122,7 +122,7 @@ impl JobShared {
                     let (next, wait) = self
                         .changed
                         .wait_timeout(data, remaining)
-                        .unwrap_or_else(|error| error.into_inner());
+                        .unwrap_or_else(PoisonError::into_inner);
                     data = next;
                     if wait.timed_out() && !data.is_terminal() {
                         return Err(PyTimeoutError::new_err("profile job wait timed out"));
@@ -132,7 +132,7 @@ impl JobShared {
                     data = self
                         .changed
                         .wait(data)
-                        .unwrap_or_else(|error| error.into_inner());
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
             }
         }
@@ -187,7 +187,7 @@ impl Drop for JobCompletionGuard {
 
 #[pyclass(module = "chronon.types", unsendable)]
 /// Handle for a background profiling job writing to a file.
-pub struct ProfileProcessJob {
+pub(crate) struct ProfileProcessJob {
     pid: i32,
     output_path: PathBuf,
     shared: Arc<JobShared>,
@@ -377,7 +377,7 @@ impl ProfileProcessJob {
 /// Returns:
 ///     A `ProfileProcessJob` handle that can be polled, cancelled, snapshotted,
 ///     or waited to completion.
-pub fn profile_process(
+pub(crate) fn profile_process(
     pid: i32,
     output_path: PathBuf,
     duration_secs: Option<f64>,
@@ -425,7 +425,6 @@ pub fn profile_process(
             let start = Instant::now();
             let result = sampler.sample_until_file(
                 &output_path_thread,
-                config,
                 compression,
                 &cancel_thread,
                 duration,

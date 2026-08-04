@@ -16,31 +16,34 @@ use crate::cli::{
 use crate::pyroscope::PyroscopeOptions;
 
 /// Options for run command.
-pub struct RunOptions {
+pub(in crate::cli) struct RunOptions {
     /// Shared capture options (mode, native, blocking, opcode capture, etc.).
-    pub capture: CaptureOptions,
-    /// Enable binary zstd compression for output files.
-    pub binary_compression: bool,
-    /// Whether binary compression was explicitly selected on the command line.
-    pub binary_compression_explicit: bool,
+    pub(in crate::cli) capture: CaptureOptions,
+    /// Explicit binary compression selection, or `None` for the default.
+    pub(in crate::cli) binary_compression: Option<bool>,
     /// Skip idle threads in Gecko output.
-    pub gecko_skip_idle: bool,
+    pub(in crate::cli) gecko_skip_idle: bool,
     /// Show full file paths instead of basenames in output.
-    pub full_filenames: bool,
+    pub(in crate::cli) full_filenames: bool,
     /// Invocation-level `KEY=VALUE` labels to stash in the profile.
-    pub labels: Vec<ProfileLabel>,
+    pub(in crate::cli) labels: Vec<ProfileLabel>,
     /// `(label name, target env var)` pairs resolved from the target's
     /// environment at capture time and added as labels.
-    pub labels_from_env: Vec<LabelFromEnv>,
-    pub pyroscope: PyroscopeOptions,
+    pub(in crate::cli) labels_from_env: Vec<LabelFromEnv>,
+    pub(in crate::cli) pyroscope: PyroscopeOptions,
 }
 
-impl Default for RunOptions {
-    fn default() -> Self {
+impl RunOptions {
+    #[must_use]
+    pub(in crate::cli) fn binary_compression_enabled(&self) -> bool {
+        self.binary_compression.unwrap_or(true)
+    }
+
+    #[cfg(test)]
+    fn for_test() -> Self {
         Self {
             capture: CaptureOptions::default(),
-            binary_compression: true,
-            binary_compression_explicit: false,
+            binary_compression: None,
             gecko_skip_idle: false,
             full_filenames: false,
             labels: Vec::new(),
@@ -50,8 +53,8 @@ impl Default for RunOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum RunFormatOptionError {
+#[derive(Debug, thiserror::Error)]
+pub(in crate::cli) enum RunFormatOptionError {
     #[error("`--binary-compression` requires `--format binary`, not `--format {format}`")]
     BinaryCompression { format: &'static str },
     #[error("`--gecko-skip-idle` requires `--format gecko`, not `--format {format}`")]
@@ -65,7 +68,7 @@ pub enum RunFormatOptionError {
 /// subprocess profiler that writes its spool into a parent's bundle directory.
 /// "No bundle" is represented by the surrounding `Option`, not an extra variant
 /// here, so a `BundleConfig` value always carries a real bundle directory.
-pub enum BundleConfig {
+pub(in crate::cli) enum BundleConfig {
     /// Root profiling run with `--merge`: assemble a final merged output by
     /// replaying every per-process spool inside `bundle_dir`.
     MergeRoot {
@@ -80,7 +83,10 @@ pub enum BundleConfig {
 impl BundleConfig {
     /// Build a merge-root bundle for the given final output path.
     #[must_use]
-    pub fn merge_root(output: &str, downsample_stride: Option<NonZeroUsize>) -> Self {
+    pub(in crate::cli) fn merge_root(
+        output: &str,
+        downsample_stride: Option<NonZeroUsize>,
+    ) -> Self {
         Self::MergeRoot {
             bundle_dir: crate::cli::merge_bundle::bundle_dir_for_output(output),
             downsample_stride,
@@ -89,13 +95,13 @@ impl BundleConfig {
 
     /// Build a child-spool bundle from an existing bundle directory.
     #[must_use]
-    pub fn child_spool(bundle_dir: PathBuf) -> Self {
+    pub(in crate::cli) fn child_spool(bundle_dir: PathBuf) -> Self {
         Self::ChildSpool { bundle_dir }
     }
 
     /// The directory holding subprocess binary spools and the merge manifest.
     #[must_use]
-    pub fn bundle_dir(&self) -> &Path {
+    pub(super) fn bundle_dir(&self) -> &Path {
         match self {
             Self::MergeRoot { bundle_dir, .. } | Self::ChildSpool { bundle_dir } => bundle_dir,
         }
@@ -103,20 +109,20 @@ impl BundleConfig {
 
     /// Whether this run is the merge root (responsible for finalizing the merged output).
     #[must_use]
-    pub fn is_merge_root(&self) -> bool {
+    pub(super) fn is_merge_root(&self) -> bool {
         matches!(self, Self::MergeRoot { .. })
     }
 
     /// Whether this run is a child spool writing into a parent run's bundle directory
     /// rather than to the user-specified output path.
     #[must_use]
-    pub fn is_child_spool(&self) -> bool {
+    pub(super) fn is_child_spool(&self) -> bool {
         matches!(self, Self::ChildSpool { .. })
     }
 
     /// Per-process downsample stride applied during the final replay merge.
     #[must_use]
-    pub fn merge_root_downsample(&self) -> Option<NonZeroUsize> {
+    pub(super) fn merge_root_downsample(&self) -> Option<NonZeroUsize> {
         match self {
             Self::MergeRoot {
                 downsample_stride, ..
@@ -128,7 +134,7 @@ impl BundleConfig {
 
 /// Resolution of `--startup-method` and `--native-only` into the actual
 /// spawn-startup behavior.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum SpawnStartup {
     /// Observe exec transitions, then attach a Python-aware unwinder.
     TraceExec,
@@ -151,51 +157,61 @@ impl SpawnStartup {
 }
 
 /// Full configuration for a profiling run, combining output settings with runtime options.
-pub struct RunConfig {
+pub(crate) struct RunConfig {
     /// Output file path (e.g. `profile.json`).
-    pub output: String,
+    pub(in crate::cli) output: String,
     /// Requested output formats. Multiple formats use a multiplex collector.
-    pub formats: Vec<OutputFormat>,
+    pub(in crate::cli) formats: Vec<OutputFormat>,
     /// Maximum profiling duration, or `None` to run until exit or Ctrl-C.
-    pub duration: Option<Duration>,
+    pub(in crate::cli) duration: Option<Duration>,
     /// Target sample rate per captured thread.
-    pub rate: SampleRate,
+    pub(in crate::cli) rate: SampleRate,
     /// Control channel spec (e.g. "fifo:/tmp/chronon-ctl").
-    pub control: Option<String>,
+    pub(in crate::cli) control: Option<String>,
     /// Show unwinder and failed-sample statistics after profiling, in the
     /// selected format.
-    pub stats_format: Option<StatsFormat>,
+    pub(in crate::cli) stats_format: Option<StatsFormat>,
     /// Suppress progress/status output while keeping warnings/errors and summaries.
-    pub quiet: bool,
+    pub(in crate::cli) quiet: bool,
     /// Track subprocesses recursively.
-    pub subprocesses: bool,
+    pub(in crate::cli) subprocesses: bool,
     /// Subprocess discovery polling interval.
-    pub poll_interval: Duration,
+    pub(in crate::cli) poll_interval: Duration,
     /// Runtime profiling options (mode, native, blocking, etc.).
-    pub opts: RunOptions,
+    pub(in crate::cli) opts: RunOptions,
     /// Maximum time for the startup attach/probe sequence.
-    pub startup_timeout: Duration,
+    pub(in crate::cli) startup_timeout: Duration,
     /// Bundle participation: present for root `--merge` runs and child subprocess
     /// profilers, absent for plain runs.
-    pub bundle: Option<BundleConfig>,
+    pub(in crate::cli) bundle: Option<BundleConfig>,
     /// User-selected startup-probe technique; resolved into [`SpawnStartup`].
-    pub startup_method: StartupMethod,
+    pub(in crate::cli) startup_method: StartupMethod,
 }
 
 impl RunConfig {
     /// The local format, or Pyroscope when no local output was requested.
     #[must_use]
-    pub fn primary_format(&self) -> OutputFormat {
+    pub(super) fn primary_format(&self) -> OutputFormat {
         OutputFormat::primary(&self.formats)
     }
 
     #[must_use]
-    pub fn has_format(&self, format: OutputFormat) -> bool {
+    pub(in crate::cli) fn has_format(&self, format: OutputFormat) -> bool {
         self.formats.contains(&format)
     }
 
-    pub fn validate_format_options(&self) -> Result<(), RunFormatOptionError> {
-        if self.opts.binary_compression_explicit && !self.has_format(OutputFormat::Binary) {
+    #[must_use]
+    pub(in crate::cli) fn unwinder_config(
+        &self,
+        mode: chronon::ProfilingMode,
+    ) -> chronon::UnwinderConfig {
+        let mut config = self.opts.capture.to_unwinder_config(mode);
+        config.collect_stats = self.stats_format.is_some();
+        config
+    }
+
+    pub(in crate::cli) fn validate_format_options(&self) -> Result<(), RunFormatOptionError> {
+        if self.opts.binary_compression.is_some() && !self.has_format(OutputFormat::Binary) {
             return Err(RunFormatOptionError::BinaryCompression {
                 format: self.primary_format().cli_name(),
             });
@@ -292,13 +308,13 @@ pub(super) fn ensure_native_only_mode_valid(opts: &RunOptions) {
 ///
 /// Fractional values are allowed with any suffix and rounded down to the
 /// nearest whole Hz.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum SampleRate {
     Unlimited,
     PerSecond(NonZeroU64),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum SampleRateParseError {
     #[error("invalid sample rate: '{input}'")]
     Invalid { input: String },
@@ -383,7 +399,7 @@ pub(super) fn calculate_sample_interval(target_per_thread_rate: SampleRate) -> O
 }
 
 /// Format rate with appropriate unit (Hz, kHz, MHz)
-pub(super) fn format_rate(rate: u64) -> String {
+fn format_rate(rate: u64) -> String {
     if rate >= 1_000_000 {
         format!("{:.1}MHz", rate as f64 / 1_000_000.0)
     } else if rate >= 1000 {
@@ -400,19 +416,20 @@ mod tests {
     use clap::Parser;
 
     use super::{
-        high_overhead_warning, parse_rate_arg, RunOptions, SampleRateParseError, SpawnStartup,
+        high_overhead_warning, parse_rate_arg, RunOptions, SampleRate, SampleRateParseError,
+        SpawnStartup,
     };
     use crate::cli::{Cli, Commands};
 
     fn parsed_hz(value: &str) -> Option<u64> {
         parse_rate_arg(value)
             .ok()
-            .and_then(|rate| rate.per_second())
+            .and_then(SampleRate::per_second)
             .map(std::num::NonZeroU64::get)
     }
 
     fn run_options() -> RunOptions {
-        RunOptions::default()
+        RunOptions::for_test()
     }
 
     fn resolved_spawn_startup(run_args: &[&str]) -> SpawnStartup {
@@ -454,7 +471,7 @@ mod tests {
 
     #[test]
     fn run_options_enable_binary_compression_by_default() {
-        assert!(RunOptions::default().binary_compression);
+        assert!(RunOptions::for_test().binary_compression_enabled());
     }
 
     #[test]

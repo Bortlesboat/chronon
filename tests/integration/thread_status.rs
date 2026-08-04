@@ -88,7 +88,7 @@ fn test_thread_status_gil_detection() {
         .expect("Failed to create unwinder");
 
     // Skip test if GIL detection not supported (Python < 3.15)
-    if !unwinder.debug_offsets().supports_gil_detection() {
+    if !unwinder.debug_offsets().thread_state.holds_gil.is_some() {
         eprintln!(
             "Skipping test_thread_status_gil_detection: Python {} lacks holds_gil offset",
             unwinder.debug_offsets().version_string()
@@ -166,7 +166,7 @@ fn test_thread_status_all_mode() {
         .expect("Failed to create unwinder");
 
     // Skip test if GIL detection not supported (Python < 3.15)
-    if !unwinder.debug_offsets().supports_gil_detection() {
+    if !unwinder.debug_offsets().thread_state.holds_gil.is_some() {
         eprintln!(
             "Skipping test_thread_status_all_mode: Python {} lacks holds_gil offset",
             unwinder.debug_offsets().version_string()

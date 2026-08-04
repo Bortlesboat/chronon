@@ -9,7 +9,6 @@ use crate::preview::Bounded;
 use crate::{CodeObjectAddr, FrameAddr};
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 
-#[doc(hidden)]
 use renderer::{render_mapping_bindings, RenderPolicy, Renderer};
 pub use renderer::{LocalBinding, LocalRenderMode};
 use std::collections::HashMap;
@@ -17,7 +16,7 @@ use std::collections::HashMap;
 const MAX_LOCALS: usize = 1024;
 const CO_FAST_LOCAL: u8 = 0x20;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FrameBindings {
     is_globals_namespace: bool,
@@ -38,11 +37,6 @@ impl FrameBindings {
         self.truncated
     }
 
-    /// Bindings read from a frame's own locals (fast locals or a plain mapping).
-    fn locals(bindings: Vec<LocalBinding>) -> Self {
-        Self::locals_with_truncation(bindings, false)
-    }
-
     /// Fast-local bindings plus whether the per-frame budget cut the list short.
     fn locals_with_truncation(bindings: Vec<LocalBinding>, truncated: bool) -> Self {
         Self {
@@ -61,18 +55,13 @@ impl FrameBindings {
             bindings,
         }
     }
-
-    fn empty_locals() -> Self {
-        Self::locals(Vec::new())
-    }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct LocalsReader {
     code_cache: HashMap<(CodeObjectAddr, LocalRenderMode), LocalsLayout>,
 }
 
-#[derive(Debug, Clone)]
 struct LocalsLayout {
     argcount: usize,
     names: Vec<Bounded<String>>,
@@ -112,7 +101,6 @@ impl LocalsReader {
                 truncated = true;
                 break;
             }
-            renderer.reset_quota_state();
             let (kind, value) = renderer.render(*addr);
             out.push(LocalBinding {
                 name: name.clone(),
@@ -198,7 +186,7 @@ fn read_frame_mapping_bindings<P: ProcessMemory>(
     render_policy: &RenderPolicy,
 ) -> Result<FrameBindings> {
     let Some(mapping) = frame.locals_mapping(debug_offsets)? else {
-        return Ok(FrameBindings::empty_locals());
+        return Ok(FrameBindings::locals_with_truncation(Vec::new(), false));
     };
 
     let (bindings, truncated) =
@@ -271,7 +259,7 @@ fn read_localsplus_names<P: ProcessMemory>(
         let name = if item_ptr.is_null() {
             Bounded::complete(format!("local_{i}"))
         } else {
-            crate::objects::reading::read_py_str_preview(
+            crate::objects::unicode::read_py_unicode_preview(
                 handle,
                 debug_offsets,
                 item_ptr,

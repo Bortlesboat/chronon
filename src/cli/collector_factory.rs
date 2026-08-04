@@ -61,30 +61,29 @@ fn resolve_pyroscope_environment_labels(
     Ok(options)
 }
 
-pub struct CollectorContext<'a> {
-    pub formats: &'a [OutputFormat],
-    pub pid: i32,
-    pub output: &'a str,
-    pub python_version: PythonVersion,
-    pub start_timestamp_us: u64,
-    pub sample_interval_us: Option<NonZeroU64>,
+pub(super) struct CollectorContext<'a> {
+    pub(super) formats: &'a [OutputFormat],
+    pub(super) pid: i32,
+    pub(super) output: &'a str,
+    pub(super) python_version: PythonVersion,
+    pub(super) start_timestamp_us: u64,
+    pub(super) sample_interval_us: Option<NonZeroU64>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct ReplayOptions {
-    pub filter_python_runtime: bool,
-    pub gecko_skip_idle: bool,
-    pub full_filenames: bool,
-    pub hide_importlib: bool,
-    pub binary_compression: bool,
+#[derive(Default)]
+pub(super) struct ReplayOptions {
+    pub(super) filters: FrameFilters,
+    pub(super) gecko_skip_idle: bool,
+    pub(super) full_filenames: bool,
+    pub(super) binary_compression: bool,
 }
 
-pub(crate) struct OpcodeLabelPlan {
-    pub labels: Option<OpcodeLabels>,
-    pub warning: Option<String>,
+pub(super) struct OpcodeLabelPlan {
+    pub(super) labels: Option<OpcodeLabels>,
+    pub(super) warning: Option<String>,
 }
 
-pub(crate) fn plan_opcode_labels(
+pub(super) fn plan_opcode_labels(
     format: OutputFormat,
     version: PythonVersion,
     enabled: bool,
@@ -117,8 +116,7 @@ struct FormatCollectorParams<'a> {
     output: &'a str,
     start_timestamp_us: u64,
     sample_interval_us: Option<NonZeroU64>,
-    filter_python_runtime: bool,
-    hide_importlib: bool,
+    filters: FrameFilters,
     full_filenames: bool,
     gecko_skip_idle: bool,
     opcode_labels: Option<OpcodeLabels>,
@@ -142,9 +140,13 @@ macro_rules! shared_setup {
                     filters: FrameFilters,
                     opcode_labels: Option<OpcodeLabels>,
                 ) -> Self {
+                    let FrameFilters {
+                        python_runtime,
+                        importlib,
+                    } = filters;
                     let collector = self
-                        .with_filter_python_runtime(filters.python_runtime)
-                        .with_hide_importlib(filters.importlib);
+                        .with_filter_python_runtime(python_runtime)
+                        .with_hide_importlib(importlib);
                     match opcode_labels {
                         Some(labels) => collector.with_opcode_names(labels),
                         None => collector,
@@ -169,17 +171,13 @@ fn build_format_collector(
     format: OutputFormat,
     mut p: FormatCollectorParams,
 ) -> io::Result<Box<dyn Collector>> {
-    let filters = FrameFilters {
-        python_runtime: p.filter_python_runtime,
-        importlib: p.hide_importlib,
-    };
     // Labels are owned and only one arm runs, so take them once here.
     let labels = p.opcode_labels.take();
 
     match format {
         OutputFormat::Flamegraph => Ok(Box::new(
             FlamegraphCollector::new(p.pid)
-                .shared(filters, labels)
+                .shared(p.filters, labels)
                 .with_full_filenames(p.full_filenames),
         )),
         OutputFormat::Gecko => Ok(Box::new(
@@ -193,23 +191,23 @@ fn build_format_collector(
                 },
             )
             .map_err(|error| collector_io_error("Gecko", error))?
-            .shared(filters, labels),
+            .shared(p.filters, labels),
         )),
         OutputFormat::Speedscope => Ok(Box::new(
-            SpeedscopeCollector::new(p.output, p.start_timestamp_us, p.sample_interval_us)
+            SpeedscopeCollector::new(p.output, p.sample_interval_us)
                 .map_err(|error| collector_io_error("Speedscope", error))?
-                .shared(filters, labels)
+                .shared(p.filters, labels)
                 .with_full_filenames(p.full_filenames),
         )),
         OutputFormat::Chrometrace => Ok(Box::new(
-            ChrometraceCollector::new(p.output, p.start_timestamp_us, p.sample_interval_us)
+            ChrometraceCollector::new(p.output, p.sample_interval_us)
                 .map_err(|error| collector_io_error("Chrome trace", error))?
-                .shared(filters, labels)
+                .shared(p.filters, labels)
                 .with_full_filenames(p.full_filenames),
         )),
         OutputFormat::Stackcollapse => Ok(Box::new(
             StackCollapseCollector::new()
-                .shared(filters, labels)
+                .shared(p.filters, labels)
                 .with_full_filenames(p.full_filenames),
         )),
         OutputFormat::Pyroscope => Err(io::Error::new(
@@ -229,11 +227,14 @@ struct BinaryCollectorParams<'a> {
     start_timestamp_us: u64,
     sample_interval_us: Option<NonZeroU64>,
     compression: bool,
-    filter_python_runtime: bool,
-    hide_importlib: bool,
+    filters: FrameFilters,
 }
 
 fn build_binary_collector(p: BinaryCollectorParams<'_>) -> io::Result<Box<dyn Collector>> {
+    let FrameFilters {
+        python_runtime,
+        importlib,
+    } = p.filters;
     let collector = BinaryCollector::new(
         p.output,
         p.python_version.as_tuple(),
@@ -242,18 +243,20 @@ fn build_binary_collector(p: BinaryCollectorParams<'_>) -> io::Result<Box<dyn Co
         p.compression,
     )
     .map_err(|error| collector_io_error("binary", error))?
-    .with_filter_python_runtime(p.filter_python_runtime)
-    .with_hide_importlib(p.hide_importlib);
+    .with_filter_python_runtime(python_runtime)
+    .with_hide_importlib(importlib);
     Ok(Box::new(collector))
 }
 
-pub fn build_run_collector(
+pub(super) fn build_run_collector(
     ctx: &CollectorContext,
     opts: &RunOptions,
     opcode_labels: Option<OpcodeLabels>,
 ) -> io::Result<Box<dyn Collector>> {
-    let filter_runtime = opts.capture.filters_python_runtime();
-    let hide_importlib = opts.capture.hide_importlib();
+    let filters = FrameFilters {
+        python_runtime: opts.capture.filters_python_runtime(),
+        importlib: opts.capture.hide_importlib(),
+    };
     let mut collectors = Vec::with_capacity(ctx.formats.len());
 
     for &format in ctx.formats {
@@ -263,11 +266,13 @@ pub fn build_run_collector(
                 python_version: ctx.python_version,
                 start_timestamp_us: ctx.start_timestamp_us,
                 sample_interval_us: ctx.sample_interval_us,
-                compression: opts.binary_compression,
-                filter_python_runtime: filter_runtime,
-                hide_importlib,
+                compression: opts.binary_compression_enabled(),
+                filters,
             })?,
             OutputFormat::Pyroscope => {
+                let sample_interval_us = ctx.sample_interval_us.ok_or_else(|| {
+                    io::Error::other(crate::pyroscope::PyroscopeConfigError::SampleRateOutOfRange)
+                })?;
                 let options = resolve_pyroscope_environment_labels(opts.pyroscope.clone(), ctx.pid)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
                 let config = PyroscopeConfig::new(
@@ -280,11 +285,8 @@ pub fn build_run_collector(
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
                 let c = PyroscopeCollector::new(
                     config,
-                    ctx.sample_interval_us.map_or(0, NonZeroU64::get),
-                    FrameFilters {
-                        python_runtime: filter_runtime,
-                        importlib: hide_importlib,
-                    },
+                    sample_interval_us,
+                    filters,
                     opts.full_filenames,
                     opcode_labels.clone(),
                 )
@@ -298,8 +300,7 @@ pub fn build_run_collector(
                     output: ctx.output,
                     start_timestamp_us: ctx.start_timestamp_us,
                     sample_interval_us: ctx.sample_interval_us,
-                    filter_python_runtime: filter_runtime,
-                    hide_importlib,
+                    filters,
                     full_filenames: opts.full_filenames,
                     gecko_skip_idle: opts.gecko_skip_idle,
                     opcode_labels: opcode_labels.clone(),
@@ -321,7 +322,7 @@ pub fn build_run_collector(
     }
 }
 
-pub fn build_replay_collector_with_options(
+pub(super) fn build_replay_collector_with_options(
     format: OutputFormat,
     output: &str,
     start_timestamp_us: u64,
@@ -339,8 +340,7 @@ pub fn build_replay_collector_with_options(
             start_timestamp_us,
             sample_interval_us,
             compression: options.binary_compression,
-            filter_python_runtime: options.filter_python_runtime,
-            hide_importlib: options.hide_importlib,
+            filters: options.filters,
         }),
         format => build_format_collector(
             format,
@@ -349,8 +349,7 @@ pub fn build_replay_collector_with_options(
                 output,
                 start_timestamp_us,
                 sample_interval_us,
-                filter_python_runtime: options.filter_python_runtime,
-                hide_importlib: options.hide_importlib,
+                filters: options.filters,
                 full_filenames: options.full_filenames,
                 gecko_skip_idle: options.gecko_skip_idle,
                 opcode_labels,
@@ -369,21 +368,22 @@ fn collector_io_error(format: &str, error: io::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon::types::{FrameInfo, FrameList, LocationInfo};
+    use chronon::{FrameInfo, FrameList, LocationInfo};
 
     fn python_frame(func: &str, opcode: u8) -> FrameInfo {
-        FrameInfo::new(
-            "test.py",
-            LocationInfo {
+        FrameInfo {
+            file_name: "test.py".into(),
+            location: LocationInfo {
                 lineno: 1,
                 end_lineno: 1,
                 column: 0,
                 end_column: 0,
             },
-            func,
-            Some(opcode),
-            false,
-        )
+            func_name: func.into(),
+            opcode: Some(opcode),
+            is_entry: false,
+            basename_start: 0,
+        }
     }
 
     #[test]
@@ -405,14 +405,20 @@ mod tests {
             "unsupported versions should produce a numeric-fallback warning"
         );
 
-        let labels = plan.labels.expect("opcode labels should still be created");
+        let labels = plan.labels.expect("numeric labels should be available");
         let frames = FrameList::owned(vec![python_frame("target", 250)]);
-        let names: Vec<_> = labels
-            .expand_stack(frames.iter_all())
-            .map(|frame| frame.func_name().to_string())
-            .collect();
-
-        assert_eq!(names, vec!["opcode:250", "target"]);
+        let output = tempfile::NamedTempFile::new().expect("create collector output");
+        let output_path = output.path().to_string_lossy().into_owned();
+        let mut collector = StackCollapseCollector::new();
+        collector.set_opcode_labels(Some(labels));
+        collector
+            .collect(1, 1, 1, &frames, chronon_unwind::ThreadStatus::empty())
+            .expect("collect frame");
+        Box::new(collector)
+            .finish(&output_path)
+            .expect("finish collector");
+        let collapsed = std::fs::read_to_string(output_path).expect("read collector output");
+        assert_eq!(collapsed, "target (test.py:1);opcode:250 1\n");
     }
 
     #[test]

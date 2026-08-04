@@ -16,31 +16,20 @@ impl PythonCaches {
         Self {
             frame: FrameCache::disabled(),
             predicted_tstates: FxHashMap::default(),
-            code_objects: CodeObjectCache::new(),
-            tlbc: runtime.is_free_threaded().then(TLBCCache::new),
+            code_objects: CodeObjectCache::default(),
+            tlbc: runtime.is_free_threaded().then(TLBCCache::default),
         }
     }
 
-    pub(crate) fn configure_frame_cache(&mut self, enabled: bool) {
-        if enabled {
-            self.enable_frame_cache();
-        } else {
-            self.disable_frame_cache();
+    pub(crate) fn configure_frame_cache(&mut self, config: Option<FrameCacheConfig>) {
+        match config {
+            Some(config) => self.frame = FrameCache::enabled(config),
+            None => self.disable_frame_cache(),
         }
     }
 
     pub(crate) fn frame_cache_enabled(&self) -> bool {
         self.frame.is_enabled()
-    }
-
-    pub(crate) fn enable_frame_cache(&mut self) {
-        if !self.frame.is_enabled() {
-            self.frame = FrameCache::new(FrameCacheConfig::default());
-        }
-    }
-
-    pub(crate) fn enable_frame_cache_with_config(&mut self, config: FrameCacheConfig) {
-        self.frame = FrameCache::new(config);
     }
 
     pub(crate) fn disable_frame_cache(&mut self) {
@@ -138,11 +127,6 @@ impl PythonCaches {
     pub(crate) fn check_code_object_generation(&mut self, generation: u64) {
         self.code_objects.check_generation(generation);
     }
-
-    #[cfg(test)]
-    pub(crate) fn disable_tlbc(&mut self) {
-        self.tlbc = None;
-    }
 }
 
 #[cfg(test)]
@@ -156,7 +140,7 @@ mod tests {
         let tstate = ThreadStateAddr::new(0x2000);
 
         caches.remember_tstate(interp, tstate);
-        caches.configure_frame_cache(false);
+        caches.configure_frame_cache(None);
 
         assert_eq!(caches.predicted_tstate(interp), None);
     }

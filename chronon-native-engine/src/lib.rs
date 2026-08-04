@@ -14,7 +14,10 @@
 //! ```rust,ignore
 //! use chronon_suspend::ProcessController;
 //! use chronon_native_engine::{
-//!     LinuxLiveCapture, LiveNativeCapture, NativeConfig, NativeUnwinderCore,
+//!     LinuxLiveCapture, NativeConfig, NativeUnwinderCore,
+//! };
+//! use chronon_process::{
+//!     capture::CapturedThreadIdentity, NativeThreadId, ThreadCapture,
 //! };
 //! use std::num::NonZeroUsize;
 //!
@@ -24,36 +27,37 @@
 //! // ProcessController ptrace-seizes every thread in /proc/<pid>/task/.
 //! let mut ctl = ProcessController::new(pid);
 //! ctl.seize_all_threads()?;
-//! let tid_i32 = 12345;
-//! let stop_token = ctl.stop_thread(tid_i32)?;
+//! let tid = NativeThreadId::try_from(12345_u64)?;
+//! let stopped = ctl.stop_thread_scoped(tid)?;
 //!
 //! // Step 2 — capture registers + stack while stopped.
 //! // LinuxLiveCapture reads registers via ptrace(GETREGS) and copies
-//! // 32 KiB of stack via process_vm_readv.  Wrap the result in a
-//! // LiveNativeCapture to track the stopped/resumed state.
+//! // 32 KiB of stack via process_vm_readv.
 //! let capture = LinuxLiveCapture::new(
-//!     pid,
 //!     NonZeroUsize::new(32 * 1024).unwrap_or(NonZeroUsize::MIN),
 //! );
-//! let captured = LiveNativeCapture::capture(&capture, stop_token)?;
+//! let mut captured = capture.capture_inner(CapturedThreadIdentity::Native(tid))?;
 //!
 //! // Step 3 — resume the thread.
-//! // The ThreadResumed token proves the thread is running again,
-//! // which is required before unwinding the captured stack.
-//! let resumed = ctl.continue_thread(stop_token, None)?;
-//! let mut ready = captured.after_resume(resumed)?;
+//! // Linux capture owns the complete stack snapshot, so resume before doing
+//! // the slower frame walk.
+//! stopped.resume(None)?;
 //!
 //! // Step 4 — unwind.
 //! // The is_python_runtime callback marks CPython eval-loop frames so
 //! // chronon-unwind can splice in Python frames later.  Pass |_| false
 //! // if you don't care about Python.
 //! let mut unwinder = NativeUnwinderCore::new(pid, NativeConfig::default())?;
-//! let raw = unwinder.unwind_live_raw(&mut ready, |_pc| false)?;
+//! let raw = unwinder.unwind_captured_raw(&mut captured, |_pc| false)?;
 //! let native_stack = unwinder.symbolize_stack(raw);
 //!
 //! // Step 5 — inspect the result.
 //! // NativeStack is ordered innermost (top of stack) to outermost (main).
-//! println!("{} frames (truncated={})", native_stack.len(), native_stack.is_truncated());
+//! println!(
+//!     "{} frames ({:?})",
+//!     native_stack.frames.len(),
+//!     native_stack.stop_reason
+//! );
 //! for frame in &native_stack.frames {
 //!     if let Some(sym) = &frame.symbol {
 //!         // sym.name:   function name (e.g. "PyEval_EvalFrameDefault")
@@ -67,8 +71,8 @@
 //!     }
 //! }
 //!
-//! // Don't forget to detach when you're done sampling.
-//! ctl.detach_all();
+//! // Dropping the controller resumes any stopped threads and detaches.
+//! drop(ctl);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -91,36 +95,26 @@
 //!
 //! # Unwind methods
 //!
-//! [`NativeUnwinderCore::unwind_live_raw`] is the public live-process entry
-//! point. It takes a `&mut LiveNativeCapture<ReadyToUnwind>` and returns the
+//! [`NativeUnwinderCore::unwind_captured_raw`] walks an existing
+//! [`chronon_process::capture::CapturedState`] and returns the
 //! raw (un-symbolized) stack; pair it with
 //! [`NativeUnwinderCore::symbolize_stack`] to resolve addresses to function
-//! names. Use this for live-process profiling -- the typestate ensures you
-//! captured while the thread was stopped and only unwind after resuming it.
+//! names. The caller owns platform sequencing: Linux resumes before this call;
+//! macOS completes the raw walk before resuming because its reader can fall
+//! back to task memory.
 //!
-//! # Utilities
-//!
-//! ```rust
-//! use chronon_native_engine::utils::{is_python_module, path_to_name};
-//!
-//! assert!(is_python_module("libpython3.13.so.1.0"));
-//! assert!(!is_python_module("libstdc++.so.6"));
-//!
-//! let name = path_to_name(std::path::Path::new("/usr/lib/libpython3.13.so"));
-//! assert_eq!(name, "libpython3.13.so");
-//! ```
-pub mod capture;
-pub mod error;
+mod capture;
+mod error;
 #[cfg(target_os = "linux")]
-pub mod linux;
+mod linux;
 #[cfg(target_os = "macos")]
-pub mod macos;
-pub mod module_base;
-pub mod module_traits;
-pub mod symbols;
-pub mod types;
-pub mod unwinder_core;
-pub mod utils;
+mod macos;
+mod module_base;
+mod module_traits;
+mod symbols;
+mod types;
+mod unwinder_core;
+mod utils;
 
 #[cfg(target_os = "macos")]
 pub(crate) type FramehopSectionData = crate::macos::SectionBytes;
@@ -131,17 +125,23 @@ pub(crate) type FramehopSectionData = std::sync::Arc<[u8]>;
 
 #[cfg(target_os = "macos")]
 pub use capture::MacOSLiveCapture;
-pub use capture::{CapturedWhileStopped, LiveNativeCapture, ReadyToUnwind};
 #[cfg(target_os = "linux")]
 pub use capture::{CoreFileCapture, LinuxLiveCapture};
 pub use error::{Error, Result};
-pub use module_base::ModuleImageBase;
+#[cfg(target_os = "linux")]
+pub use linux::{CoreModuleLoader, ModuleManager, RDebugReader};
+#[cfg(target_os = "macos")]
+pub use macos::{find_thread_act, get_thread_identifier, DyldModuleManager, ThreadIdentifierInfo};
+pub(crate) use module_base::ModuleImageBase;
 pub use module_traits::{ModuleInfoRecord, ModuleSource};
-pub use symbols::{SymModule, SymbolizerWrapper, SymbolsRc};
+pub use symbols::SymModule;
+pub(crate) use symbols::{SymbolizerWrapper, SymbolsRc};
+pub(crate) use types::NativeSymbolRef;
 pub use types::{
-    basename_start, NativeConfig, NativeFrame, NativeFramehopErrorKind, NativeStack, NativeSymbol,
-    NativeSymbolFlags, NativeSymbolRef, NativeUnwindStopReason, NativeUnwinderStats,
-    SourceLocation,
+    NativeConfig, NativeFrame, NativeFramehopErrorKind, NativeStack, NativeSymbol,
+    NativeSymbolFlags, NativeUnwindStopReason, NativeUnwinderStats, SourceLocation,
 };
 pub use unwinder_core::NativeUnwinderCore;
-pub use utils::{is_python_module, path_to_name};
+#[cfg(target_os = "linux")]
+pub(crate) use utils::is_python_module;
+pub(crate) use utils::path_to_name;

@@ -13,7 +13,7 @@ use crate::{FrameAddr, InterpreterStateAddr, PythonRuntime, RemoteThreadState, T
 const MAX_THREADS_PER_INTERPRETER: usize = 4096;
 
 /// A parsed `PyInterpreterState` read from a remote process.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct RemoteInterpreterState {
     /// Address from which this state was read.
@@ -41,7 +41,7 @@ pub struct RemoteInterpreterState {
 }
 
 /// Cached description of the `PyInterpreterState` prefix required by Chronon.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct RemoteInterpreterStateReadSpec {
     read_len: usize,
     interpreter: InterpreterStateOffsets,
@@ -235,7 +235,7 @@ pub fn read_interpreters_head<P: ProcessMemory>(
 }
 
 /// Failure while validating a bounded CPython linked-list traversal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum LinkedListWalkError {
     /// An address appeared more than once in the same traversal.
     #[error("cycle at {address}")]
@@ -246,7 +246,6 @@ pub enum LinkedListWalkError {
 }
 
 /// Cycle and length guard for a typed CPython linked list.
-#[derive(Debug)]
 pub struct LinkedListWalk<A> {
     seen: FxHashSet<A>,
     limit: Option<usize>,

@@ -6,26 +6,21 @@ mod process_impl;
 mod remote;
 
 pub use config::{
-    DebugConfig, NativeStackSize, NativeStackSizeError, NativeUnwindConfig, PhaseTimingStats,
-    ProfilingConfig, PythonUnwindConfig, UnwinderConfig, UnwinderStats, MAX_NATIVE_STACK_SIZE,
+    NativeStackSize, NativeStackSizeError, NativeUnwindConfig, PhaseTimingStats, ProfilingConfig,
+    ProfilingMode, PythonUnwindConfig, ThreadSelection, UnwinderConfig, UnwinderStats,
 };
-pub use remote::{
-    ControllerState, Initialized, NativeCaptureConfigExt, NativeDisabled, NativeEnabled,
-    NativeState, RemoteUnwinder, Uninitialized,
-};
+pub use remote::{Initialized, RemoteUnwinder, Uninitialized};
 
 #[cfg(target_os = "linux")]
-pub use remote::{
-    CoreFileUnwinder, HybridUnwinder, InitializedHybridCoreFileUnwinder, InitializedHybridUnwinder,
-};
+pub use remote::{CoreFileUnwinder, HybridUnwinder, InitializedHybridUnwinder};
 
 #[cfg(target_os = "macos")]
 pub use remote::{HybridUnwinder, InitializedHybridUnwinder, MACOS_EAGER_MODULE_REFRESH_SAMPLES};
 
 pub use remote::InitializedPythonUnwinder;
 
-use crate::Process;
 use chronon_process::capture::ThreadCapture;
+use chronon_process::Process;
 
 /// Type alias for Python-only stack unwinding (no native/C frames).
 ///
@@ -37,13 +32,12 @@ pub type PythonUnwinder = RemoteUnwinder<Process, NoNativeCapture>;
 ///
 /// Use this when you only need Python stack unwinding (no native/C frames).
 /// For native stack unwinding, use [`HybridUnwinder`] instead.
-#[derive(Debug, Clone, Copy, Default)]
 pub struct NoNativeCapture;
 
 impl ThreadCapture for NoNativeCapture {
     fn capture_inner(
         &self,
-        _tid: chronon_process::NativeThreadId,
+        _identity: chronon_process::capture::CapturedThreadIdentity,
     ) -> chronon_process::Result<chronon_process::capture::CapturedState> {
         Err(chronon_process::Error::NativeCaptureDisabled)
     }

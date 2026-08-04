@@ -2,7 +2,7 @@ use super::{dict::DictCursor, tuple::read_tuple_len};
 use crate::buffer::{get_member_isize, get_member_u64, get_member_usize};
 use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::type_object_layout;
-use crate::objects::reading::read_py_str_raw;
+use crate::objects::unicode::read_py_unicode_raw;
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 
@@ -24,12 +24,12 @@ const PTR_BYTES: usize = std::mem::size_of::<usize>();
 const ISIZE_BYTES: usize = std::mem::size_of::<isize>();
 const U64_BYTES: usize = std::mem::size_of::<u64>();
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(super) struct TypeInfo {
-    pub addr: RemoteAddress,
-    pub flags: u64,
-    pub basicsize: isize,
-    pub dictoffset: isize,
+    pub(super) addr: RemoteAddress,
+    pub(super) flags: u64,
+    basicsize: isize,
+    pub(super) dictoffset: isize,
 }
 
 impl TypeInfo {
@@ -160,13 +160,13 @@ pub(super) fn type_module_has_prefix<P: ProcessMemory>(
         else {
             continue;
         };
-        let Ok(name) = read_py_str_raw(handle, offsets, name_addr, "__module__".len()) else {
+        let Ok(name) = read_py_unicode_raw(handle, offsets, name_addr, "__module__".len()) else {
             continue;
         };
         if name != "__module__" {
             continue;
         }
-        return Ok(read_py_str_raw(
+        return Ok(read_py_unicode_raw(
             handle,
             offsets,
             value_addr,

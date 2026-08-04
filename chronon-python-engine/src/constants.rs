@@ -11,17 +11,16 @@
 //! You may think this is bad but I assure you is so much better than random
 //! stupid vectors everywhere.
 
-pub const SIZEOF_BYTES_OBJ: usize = 64;
-pub const SIZEOF_CODE_OBJ: usize = 256;
-pub const SIZEOF_GEN_OBJ: usize = 256;
+pub(crate) const SIZEOF_BYTES_OBJ: usize = 64;
+pub(crate) const SIZEOF_CODE_OBJ: usize = 256;
+pub(crate) const SIZEOF_GEN_OBJ: usize = 256;
 pub const SIZEOF_INTERP_FRAME: usize = 128;
 pub const SIZEOF_THREAD_STATE: usize = 1024;
-pub const SIZEOF_TYPE_OBJ: usize = 512;
-pub const SIZEOF_UNICODE_OBJ: usize = 80;
-pub const SIZEOF_LONG_OBJ: usize = 48;
-pub const SIZEOF_GC_RUNTIME_STATE: usize = 512;
+pub(crate) const SIZEOF_TYPE_OBJ: usize = 512;
+pub(crate) const SIZEOF_UNICODE_OBJ: usize = 80;
+pub(crate) const SIZEOF_LONG_OBJ: usize = 48;
+pub(crate) const SIZEOF_GC_RUNTIME_STATE: usize = 512;
 
-pub const MAX_PYLONG_DIGITS: usize = 10_000;
+pub(crate) const MAX_PYLONG_DIGITS: usize = 10_000;
 pub const INTERP_STATE_BUFFER_SIZE: usize = 8192;
 pub const FRAME_CACHE_MAX_FRAMES: usize = 1024;
-pub const DEFAULT_NATIVE_STACK_SIZE: usize = 128 * 1024;

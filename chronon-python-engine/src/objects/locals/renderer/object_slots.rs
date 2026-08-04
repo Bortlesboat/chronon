@@ -10,7 +10,7 @@ use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::{
     member_def_is_absolute_object_slot, member_def_layout, member_descriptor_layout,
 };
-use crate::objects::reading::read_py_str_raw;
+use crate::objects::unicode::read_py_unicode_raw;
 use crate::offsets::{PyDebugOffsets, PY_TPFLAGS_HEAPTYPE};
 use chronon_process::{ProcessMemory, RemoteAddress};
 use std::collections::{HashMap, HashSet};
@@ -24,16 +24,16 @@ use std::ops::ControlFlow;
 const MAX_ATTR_NAME_CHARS: usize = 128;
 const MAX_CLASS_DICT_SCAN: usize = 512;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct SlotAttr {
-    pub name: String,
-    pub value_addr: RemoteAddress,
+    pub(super) name: String,
+    pub(super) value_addr: RemoteAddress,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone)]
 pub(super) struct SlotAttrRead {
-    pub attrs: Vec<SlotAttr>,
-    pub incomplete: bool,
+    pub(super) attrs: Vec<SlotAttr>,
+    pub(super) incomplete: bool,
 }
 
 #[derive(Default)]
@@ -42,7 +42,7 @@ struct DescriptorTypeCache {
     info: HashMap<RemoteAddress, DescriptorTypeInfo>,
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default)]
 struct DescriptorTypeInfo {
     is_data_descriptor: Option<bool>,
     is_member_descriptor: Option<bool>,
@@ -198,7 +198,6 @@ fn read_slot_attr_from_descriptor<P: ProcessMemory>(
 /// How far a descriptor scan may read. `max_descriptor_candidates` bounds the
 /// total across the whole MRO (the display path caps this; the functional path
 /// leaves it open); `max_per_class` and `name_chars` are per-class-dict bounds.
-#[derive(Debug, Clone, Copy)]
 struct ScanBounds {
     max_descriptor_candidates: Option<usize>,
     max_per_class: usize,
@@ -256,7 +255,8 @@ fn scan_slot_descriptors<P: ProcessMemory>(
             if !is_data_descriptor(handle, offsets, descr_addr, &mut descriptor_cache)? {
                 continue;
             }
-            let Ok(name) = read_py_str_raw(handle, offsets, name_addr, bounds.name_chars) else {
+            let Ok(name) = read_py_unicode_raw(handle, offsets, name_addr, bounds.name_chars)
+            else {
                 continue;
             };
             if name_filter.is_some_and(|targets| !targets.contains(&name.as_str())) {

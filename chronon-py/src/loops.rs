@@ -1,7 +1,7 @@
 use crate::capture::CaptureConfig;
 use crate::error::{SamplingError, SnapshotError};
 use chronon_formats::collectors::binary_format::{
-    ProfileFramePosition, ProfileProcessId, ProfileWriter, StatusFlags, WriteOptions,
+    ProfileFramePosition, ProfileProcessId, ProfileWriter, WriteOptions,
 };
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
@@ -47,9 +47,9 @@ fn sampling_loop_tick(
     if duration.is_some_and(|duration| start.elapsed() >= duration) {
         return Ok(false);
     }
-    if chronon::process_liveness(pid)
+    if chronon_process::state::process_liveness(chronon_process::Pid::from_raw(pid))
         .map_err(|error| SamplingError::Internal(std::sync::Arc::new(error)))?
-        == chronon::ProcessLiveness::Gone
+        == chronon_process::state::ProcessLiveness::Gone
     {
         return Ok(false);
     }
@@ -62,7 +62,7 @@ fn sampling_loop_tick(
 
 fn record_sample_failure(
     consecutive_failures: &mut u32,
-    error: chronon::api::Error,
+    error: chronon::SamplerError,
 ) -> Result<(), SamplingError> {
     if error.is_permission_denied() {
         return Err(error.into());
@@ -118,7 +118,7 @@ fn write_thread_sample<W: Write + Seek>(
         thread_id,
         process_id,
         timestamp_us,
-        StatusFlags::from(thread.status()),
+        thread.status().into(),
         frame_indices,
     )
 }
@@ -203,34 +203,43 @@ fn run_sampling_loop(
 pub(crate) struct AttachedSampler {
     pid: i32,
     sampler: chronon::Sampler,
+    config: CaptureConfig,
 }
 
 impl AttachedSampler {
     pub(crate) fn attach(pid: i32, config: CaptureConfig) -> Result<Self, SamplingError> {
         let sampler = config.sampler_builder().attach(pid)?;
-        Ok(Self { pid, sampler })
+        Ok(Self {
+            pid,
+            sampler,
+            config,
+        })
     }
 
     pub(crate) fn sample_until_file(
         mut self,
         output_path: &Path,
-        config: CaptureConfig,
         compression: bool,
         cancel: &AtomicBool,
         duration: Option<Duration>,
         snapshot_rx: Receiver<SnapshotRequest>,
     ) -> Result<u64, SamplingError> {
         let process_id = ProfileProcessId::try_from(self.pid)?;
-        let (mut writer, start_timestamp_us) =
-            build_writer(self.pid, &self.sampler, output_path, config, compression)?;
-        let record_opcodes = config.record_opcodes();
+        let (mut writer, start_timestamp_us) = build_writer(
+            self.pid,
+            &self.sampler,
+            output_path,
+            self.config,
+            compression,
+        )?;
+        let record_opcodes = self.config.record_opcodes();
         let mut sample_count = 0u64;
         let mut frame_indices = Vec::new();
 
         run_sampling_loop(
             self.pid,
             &mut self.sampler,
-            config,
+            self.config,
             cancel,
             duration,
             start_timestamp_us,

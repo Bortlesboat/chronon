@@ -4,8 +4,8 @@ use std::sync::Arc;
 use prost::Message as _;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use chronon_unwind::native::{NativeFrame, NativeSymbol};
-use chronon_unwind::types::{FrameInfo, FrameRef};
+use chronon_unwind::{FrameInfo, FrameRef};
+use chronon_unwind::{NativeFrame, NativeSymbol};
 
 use crate::collectors::utils::{
     intern_frame as intern_frame_key, unknown_pc_name, FrameKeyRef, FrameKeyTable, StringHashCache,
@@ -19,7 +19,6 @@ use super::units::{FrameId, Nanos};
 use super::window::WindowSnapshot;
 
 const NANOSECONDS: &str = "nanoseconds";
-const STRING_HASH_CACHE_LIMIT: usize = 65_536;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct StringId(i64);
@@ -289,9 +288,6 @@ impl FrameInterner {
             let id = self.intern_frame(&frame);
             stack.push(id);
         }
-        if self.string_hashes.len() > STRING_HASH_CACHE_LIMIT {
-            self.string_hashes.clear();
-        }
         !stack.is_empty()
     }
 
@@ -376,7 +372,7 @@ fn arc_display_path(value: &Rc<str>, basename: usize, full: bool) -> Arc<str> {
 
 #[cfg(test)]
 mod tests {
-    use chronon_unwind::types::{FrameList, LocationInfo};
+    use chronon_unwind::{FrameList, LocationInfo};
     use prost::Message as _;
 
     use super::super::config::PyroscopeProfileKind;
@@ -386,18 +382,19 @@ mod tests {
     use super::*;
 
     fn frame(func: &str) -> FrameInfo {
-        FrameInfo::new(
-            "app.py",
-            LocationInfo {
+        FrameInfo {
+            file_name: "app.py".into(),
+            location: LocationInfo {
                 lineno: 7,
                 end_lineno: 7,
                 column: 0,
                 end_column: 0,
             },
-            func,
-            None,
-            false,
-        )
+            func_name: func.into(),
+            opcode: None,
+            is_entry: false,
+            basename_start: 0,
+        }
     }
 
     #[test]

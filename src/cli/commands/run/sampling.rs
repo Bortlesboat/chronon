@@ -219,7 +219,6 @@ fn write_labeled_segment<W: Write, T: fmt::Display>(
 fn animated_status_dot_style(step: usize) -> ProgressStyle {
     match step % 4 {
         0 => ProgressStyle::BrightBlack,
-        1 => ProgressStyle::Cyan,
         2 => ProgressStyle::BrightCyan,
         _ => ProgressStyle::Cyan,
     }
@@ -264,7 +263,7 @@ fn handle_control_command(
     child_control_dir: Option<&std::path::Path>,
     collection_enabled: &mut bool,
     snapshot_seq: &mut u32,
-) -> std::io::Result<bool> {
+) -> bool {
     match cmd {
         ControlCommand::Snapshot => {
             if !collector.supports_snapshot() {
@@ -279,7 +278,7 @@ fn handle_control_command(
                     cmd,
                     "local snapshots are unavailable for Pyroscope streaming",
                 );
-                return Ok(false);
+                return false;
             }
             match snapshot {
                 SnapshotSink::Direct { output_base } => {
@@ -288,7 +287,7 @@ fn handle_control_command(
                             "Chronon exhausted the live snapshot sequence.",
                         ));
                         ctl.respond_err(cmd, "snapshot sequence exhausted");
-                        return Ok(false);
+                        return false;
                     };
                     *snapshot_seq = next_snapshot_seq;
                     let snap_path = control::snapshot_filename(output_base, *snapshot_seq);
@@ -331,7 +330,7 @@ fn handle_control_command(
                     );
                 }
             }
-            Ok(false)
+            false
         }
         ControlCommand::Enable => {
             if !*collection_enabled {
@@ -342,7 +341,7 @@ fn handle_control_command(
                 ));
             }
             ctl.respond_ok(cmd, None);
-            Ok(false)
+            false
         }
         ControlCommand::Disable => {
             if *collection_enabled {
@@ -353,7 +352,7 @@ fn handle_control_command(
                 ));
             }
             ctl.respond_ok(cmd, None);
-            Ok(false)
+            false
         }
         ControlCommand::Stop => {
             tracing::debug!(target: "chronon::control", "sample_loop exit: stop via control channel");
@@ -361,7 +360,7 @@ fn handle_control_command(
                 "{} Stopped via control channel",
                 symbols::BULLET.cyan()
             ));
-            Ok(true)
+            true
         }
     }
 }
@@ -635,14 +634,7 @@ pub(super) fn sample_loop(
                     ctx.child_control_dir,
                     &mut collection_enabled,
                     &mut snapshot_seq,
-                )
-                .map_err(|error| {
-                    CliDiagnostic::error(
-                        "Chronon couldn't respond on the profiling control channel.",
-                    )
-                    .cause(error.to_string())
-                    .fix("Check the control-channel client and endpoint, then retry.")
-                })? {
+                ) {
                     stop_via_control = true;
                     break;
                 }
@@ -788,10 +780,10 @@ fn maybe_print_progress(
             .map(|stats| {
                 stats
                     .error_stats
-                    .get(chronon::stats::SampleErrorKind::MergeTooManyPythonFrames)
+                    .get(chronon_unwind::SampleErrorKind::MergeTooManyPythonFrames)
                     + stats
                         .error_stats
-                        .get(chronon::stats::SampleErrorKind::MergeTooFewPythonFrames)
+                        .get(chronon_unwind::SampleErrorKind::MergeTooFewPythonFrames)
             })
             .unwrap_or(0);
 

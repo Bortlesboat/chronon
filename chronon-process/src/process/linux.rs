@@ -25,7 +25,7 @@ fn map_proc_file_error(pid: i32, e: std::io::Error) -> Error {
 pub struct LinuxProcess {
     /// Target process ID.
     pid: i32,
-    /// File handle for /proc/[pid]/mem (fallback method).
+    /// File handle for `/proc/<pid>/mem` (fallback method).
     mem_file: RefCell<Option<(File, bool)>>,
     /// Whether to use the fallback method.
     use_fallback: RefCell<bool>,
@@ -149,14 +149,14 @@ impl LinuxProcess {
         let mut first_addr: usize = 0;
         let mut total_len: usize = 0;
         for read in reads.iter() {
-            if read.is_empty() {
+            if read.buf.is_empty() {
                 continue;
             }
             if nonempty_count == 0 {
                 first_addr = read.addr.as_usize();
             }
             nonempty_count += 1;
-            total_len += read.len();
+            total_len += read.buf.len();
         }
 
         if nonempty_count == 0 {
@@ -173,7 +173,7 @@ impl LinuxProcess {
         let bytes_read = {
             let mut local_iov: SmallVec<[IoSliceMut<'_>; 4]> = SmallVec::new();
             let mut remote_iov: SmallVec<[RemoteIoVec; 4]> = SmallVec::new();
-            for read in reads.iter_mut().filter(|read| !read.is_empty()) {
+            for read in reads.iter_mut().filter(|read| !read.buf.is_empty()) {
                 remote_iov.push(RemoteIoVec {
                     base: read.addr.as_usize(),
                     len: read.buf.len(),
@@ -198,7 +198,7 @@ impl LinuxProcess {
         read_each(self, reads)
     }
 
-    /// Read using /proc/[pid]/mem (fallback method).
+    /// Read using `/proc/<pid>/mem` (fallback method).
     fn read_via_proc_mem(&self, addr: usize, buf: &mut [u8]) -> Result<()> {
         let mut mem_file = self.mem_file(false)?;
         let file = &mut mem_file.0;
@@ -263,7 +263,7 @@ impl LinuxProcess {
         Ok(())
     }
 
-    /// Write using /proc/[pid]/mem (fallback method).
+    /// Write using `/proc/<pid>/mem` (fallback method).
     fn write_via_proc_mem(&self, addr: usize, data: &[u8]) -> Result<()> {
         let mut mem_file = self.mem_file(true)?;
         let file = &mut mem_file.0;
@@ -309,7 +309,7 @@ pub fn command_line(pid: i32) -> Result<Option<String>> {
 /// Resolve the owning uid of a live process from `/proc/<pid>`, or `None` if it
 /// is gone or `/proc` is unreadable.
 #[must_use]
-pub fn process_owner_uid(pid: i32) -> Option<u32> {
+pub(super) fn process_owner_uid(pid: i32) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(format!("/proc/{pid}"))
         .ok()
@@ -331,19 +331,10 @@ pub fn executable_path(pid: i32) -> Result<Option<std::path::PathBuf>> {
     }
 }
 
-/// Read one environment variable from a live target process.
-///
-/// # Errors
-/// Returns an error when `/proc/<pid>/environ` cannot be read or the selected
-/// value is not valid UTF-8.
-pub fn environment_variable(pid: i32, name: &str) -> Result<Option<String>> {
-    environment_variables(pid, &[name])?
-        .into_iter()
-        .next()
-        .unwrap_or(Ok(None))
-}
-
-pub fn environment_variables(pid: i32, names: &[&str]) -> Result<Vec<Result<Option<String>>>> {
+pub(super) fn environment_variables(
+    pid: i32,
+    names: &[&str],
+) -> Result<Vec<Result<Option<String>>>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -386,12 +377,6 @@ impl ProcessMemory for LinuxProcess {
 
     fn pid(&self) -> nix::unistd::Pid {
         nix::unistd::Pid::from_raw(self.pid)
-    }
-}
-
-impl Drop for LinuxProcess {
-    fn drop(&mut self) {
-        self.mem_file.borrow_mut().take();
     }
 }
 

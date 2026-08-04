@@ -7,8 +7,8 @@
 use std::io;
 use std::rc::Rc;
 
-use chronon_unwind::native::NativeFrame;
-use chronon_unwind::types::{FrameInfo, FrameRef};
+use chronon_unwind::NativeFrame;
+use chronon_unwind::{FrameInfo, FrameRef};
 
 use super::utils::{intern_frame, unknown_pc_name, FrameKeyRef, FrameKeyTable, StringHashCache};
 

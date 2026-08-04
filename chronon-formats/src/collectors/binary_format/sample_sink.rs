@@ -29,12 +29,9 @@ impl SampleSink {
                 .create_new(true)
                 .open(&path);
             match opened {
-                Ok(file) => {
-                    return Ok(Self { path, file });
-                }
+                Ok(file) => return Ok(Self { path, file }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     attempts = attempts.saturating_add(1);
-                    continue;
                 }
                 Err(err) => return Err(err.into()),
             }

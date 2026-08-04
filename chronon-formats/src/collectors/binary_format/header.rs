@@ -10,10 +10,10 @@ use super::fields::FieldBuf;
 use super::varint::ReadCursor;
 
 /// File magic number: "TACH" = 0x54414348 in little-endian.
-pub const MAGIC: u32 = 0x5441_4348;
+pub(super) const MAGIC: u32 = 0x5441_4348;
 
 /// Byte-swapped magic for endianness detection.
-pub const MAGIC_SWAPPED: u32 = 0x4843_4154;
+const MAGIC_SWAPPED: u32 = 0x4843_4154;
 
 /// Current format version, written into every new file.
 ///
@@ -21,26 +21,26 @@ pub const MAGIC_SWAPPED: u32 = 0x4843_4154;
 /// [`Header::metadata_offset`]. The reader also accepts older versions down to
 /// [`MIN_SUPPORTED_VERSION`]; a version-3 file simply has no metadata section
 /// (its `metadata_offset` reads back as 0).
-pub const VERSION: u32 = 4;
+pub(super) const VERSION: u32 = 4;
 
 /// Oldest format version the reader still accepts.
 ///
 /// Version 3 files predate the capture-metadata section but are otherwise
 /// layout-compatible: bytes 56..64 were reserved zeros, which decode as a zero
 /// `metadata_offset` (no metadata).
-pub const MIN_SUPPORTED_VERSION: u32 = 3;
+pub(super) const MIN_SUPPORTED_VERSION: u32 = 3;
 
 /// Header size in bytes.
-pub const HEADER_SIZE: usize = 64;
+pub(super) const HEADER_SIZE: usize = 64;
 
 /// Footer size in bytes.
-pub const FOOTER_SIZE: usize = 32;
+pub(super) const FOOTER_SIZE: usize = 32;
 
 /// Compression type: no compression.
-pub const COMPRESSION_NONE: u32 = 0;
+pub(super) const COMPRESSION_NONE: u32 = 0;
 
 /// Compression type: zstd compression.
-pub const COMPRESSION_ZSTD: u32 = 1;
+pub(super) const COMPRESSION_ZSTD: u32 = 1;
 
 /// File header (64 bytes, packed layout).
 ///
@@ -56,8 +56,8 @@ pub const COMPRESSION_ZSTD: u32 = 1;
 /// - Offset 44: `frame_table_offset` (8 bytes)
 /// - Offset 52: compression (4 bytes)
 /// - Offset 56: `metadata_offset` (8 bytes; 0 = no capture-metadata section)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Header {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Header {
     pub magic: u32,
     pub version: u32,
     pub python_version: [u8; 4],
@@ -78,7 +78,7 @@ pub struct Header {
 impl Header {
     /// Create a new header with default values.
     #[must_use]
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             magic: MAGIC,
             version: VERSION,
@@ -96,14 +96,14 @@ impl Header {
 
     /// Set the Python version.
     #[inline]
-    pub fn set_python_version(&mut self, major: u8, minor: u8, micro: u8) {
+    pub(super) fn set_python_version(&mut self, major: u8, minor: u8, micro: u8) {
         self.python_version = [major, minor, micro, 0];
     }
 
     /// Get Python version as (major, minor, micro).
     #[inline]
     #[must_use]
-    pub fn python_version_tuple(&self) -> (u8, u8, u8) {
+    pub(super) fn python_version_tuple(&self) -> (u8, u8, u8) {
         (
             self.python_version[0],
             self.python_version[1],
@@ -116,7 +116,7 @@ impl Header {
     /// # Errors
     ///
     /// Returns an error if reading fails or the header is invalid.
-    pub fn read<R: Read>(reader: &mut R) -> Result<(Self, bool)> {
+    pub(super) fn read<R: Read>(reader: &mut R) -> Result<(Self, bool)> {
         let mut buf = [0u8; HEADER_SIZE];
         reader.read_exact(&mut buf)?;
 
@@ -169,7 +169,7 @@ impl Header {
     /// # Errors
     ///
     /// Returns an error if writing fails.
-    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
+    pub(super) fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
         let mut buf = [0u8; HEADER_SIZE];
 
         // Write fields at their offsets (little-endian)
@@ -194,16 +194,10 @@ impl Header {
     /// # Errors
     ///
     /// Returns an error if writing fails.
-    pub fn write_placeholder<W: Write>(writer: &mut W) -> Result<()> {
+    pub(super) fn write_placeholder<W: Write>(writer: &mut W) -> Result<()> {
         let zeros = [0u8; HEADER_SIZE];
         writer.write_all(&zeros)?;
         Ok(())
-    }
-}
-
-impl Default for Header {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -214,18 +208,18 @@ impl Default for Header {
 /// - Offset 4:  `frame_count` (4 bytes)
 /// - Offset 8:  `total_file_size` (8 bytes)
 /// - Offset 16: checksum (16 bytes, reserved)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Footer {
-    pub string_count: u32,
-    pub frame_count: u32,
-    pub total_file_size: u64,
-    pub checksum: [u8; 16],
+#[derive(Debug, PartialEq)]
+pub(super) struct Footer {
+    pub(super) string_count: u32,
+    pub(super) frame_count: u32,
+    pub(super) total_file_size: u64,
+    checksum: [u8; 16],
 }
 
 impl Footer {
     /// Create a new footer with given values.
     #[must_use]
-    pub fn new(string_count: u32, frame_count: u32, total_file_size: u64) -> Self {
+    pub(super) fn new(string_count: u32, frame_count: u32, total_file_size: u64) -> Self {
         Self {
             string_count,
             frame_count,
@@ -239,7 +233,7 @@ impl Footer {
     /// # Errors
     ///
     /// Returns an error if seeking or reading fails.
-    pub fn read<R: Read + Seek>(reader: &mut R, needs_swap: bool) -> Result<Self> {
+    pub(super) fn read<R: Read + Seek>(reader: &mut R, needs_swap: bool) -> Result<Self> {
         // FOOTER_SIZE is a small constant that fits in i64
         let footer_offset = -(FOOTER_SIZE as i64);
         reader.seek(SeekFrom::End(footer_offset))?;
@@ -268,7 +262,7 @@ impl Footer {
     /// # Errors
     ///
     /// Returns an error if writing fails.
-    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
+    pub(super) fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
         let mut buf = [0u8; FOOTER_SIZE];
 
         buf[0..4].copy_from_slice(&self.string_count.to_le_bytes());

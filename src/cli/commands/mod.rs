@@ -1,7 +1,7 @@
 //! Top-level CLI subcommand implementations.
 
-pub mod benchmark;
-pub mod dump;
-pub mod dump_locals;
-pub mod replay;
-pub mod run;
+pub(crate) mod benchmark;
+pub(crate) mod dump;
+mod dump_locals;
+pub(crate) mod replay;
+pub(crate) mod run;

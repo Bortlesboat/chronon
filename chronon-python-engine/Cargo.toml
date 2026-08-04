@@ -12,6 +12,9 @@ keywords = ["profiler", "python", "engine", "runtime"]
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 chronon-process = { path = "../chronon-process" }
 bytemuck.workspace = true
@@ -27,3 +30,6 @@ tracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
+
+[dev-dependencies]
+chronon-test-support = { path = "../chronon-test-support" }

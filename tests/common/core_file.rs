@@ -1,6 +1,6 @@
 use std::process::Command;
 
-pub fn generate_core_file(pid: i32) -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+pub(crate) fn generate_core_file(pid: i32) -> Option<(tempfile::TempDir, std::path::PathBuf)> {
     let core_dir = tempfile::TempDir::new().expect("Failed to create temp dir for core");
     let core_prefix = core_dir.path().join("core");
     let core_path = core_dir.path().join(format!("core.{pid}"));

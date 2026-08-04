@@ -81,7 +81,7 @@ fn should_skip_child_snapshot(error: &StartupError, liveness: Option<ProcessLive
         )
 }
 
-pub(super) fn direct_child_looks_like_python(pid: i32) -> StartupResult<bool> {
+fn direct_child_looks_like_python(pid: i32) -> StartupResult<bool> {
     let kind = classify_process_executable(pid)
         .map_err(|source| StartupError::Classification { pid, source })?;
     if kind.is_python_binary() {
@@ -104,7 +104,7 @@ pub(super) fn direct_child_looks_like_python(pid: i32) -> StartupResult<bool> {
 /// Outcome of probing a wrapper's direct children for an unwinder target.
 pub(super) enum DirectChildProbe {
     /// Single Python child whose unwinder built successfully. Boxed because
-    /// [`StartupTarget`] carries an [`AnyUnwinder`] that dwarfs the other
+    /// [`StartupTarget`] carries an `AnyUnwinder` that dwarfs the other
     /// variants.
     Selected(Box<StartupTarget>),
     /// Single Python child found, but unwinder creation failed (e.g. runtime
@@ -160,7 +160,7 @@ pub(super) fn try_create_direct_child_target(
     }
 }
 
-pub(crate) fn attached_pid_executable(pid: i32) -> String {
+pub(in crate::cli::commands::run) fn attached_pid_executable(pid: i32) -> String {
     process_image_identity(Pid::from_raw(pid))
         .ok()
         .flatten()
@@ -168,7 +168,7 @@ pub(crate) fn attached_pid_executable(pid: i32) -> String {
         .unwrap_or_else(|| format!("pid {pid}"))
 }
 
-pub(crate) fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {
+pub(in crate::cli::commands::run) fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {
     matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound)
         || matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ECHILD))
 }

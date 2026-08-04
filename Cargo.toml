@@ -7,6 +7,7 @@ members = [
     "chronon-python-engine",
     "chronon-process",
     "chronon-suspend",
+    "chronon-test-support",
     "chronon-unwind",
 ]
 resolver = "2"
@@ -83,20 +84,12 @@ syslog = "7"
 serde_json = "1.0"
 thiserror.workspace = true
 
-# Union rustls-tls-native-roots into wholesym's reqwest features so
-# debuginfod HTTPS uses the system certificate store in /etc/ssl/certs.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-mach2 = "0.4"
-core-foundation = "0.10"
-
 [dev-dependencies]
+chronon-test-support = { path = "chronon-test-support" }
 divan = "0.1"
 scopeguard = "1.2.0"
 tempfile = "3.10"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
 
 [[bench]]
 name = "integration"
@@ -106,6 +99,9 @@ harness = false
 # Enable lint groups (priority -1 so specific lints take precedence)
 all = { level = "warn", priority = -1 }
 cognitive_complexity = "warn"
+
+[workspace.lints.rust]
+unreachable_pub = "warn"
 
 [patch.crates-io]
 samply-symbols = { git = "https://github.com/mstange/samply", rev = "1920bd32c569de5650d1129eb035f43bd28ace27" }

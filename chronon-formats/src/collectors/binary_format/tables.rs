@@ -5,11 +5,9 @@
 
 use std::io::{self, Read};
 
-use super::copy_string;
 use super::error::{Error, Result};
 use super::types::{FrameKind, ProfileFrame, ProfileFramePosition};
 use super::varint;
-use super::varint::ReadCursor;
 
 // Varint encoding constants
 const VARINT_DATA_MASK: u8 = 0x7F; // Mask for extracting 7 data bits
@@ -41,29 +39,6 @@ fn encoded_u32_len(value: u32) -> usize {
 fn encoded_i32_len(value: i32) -> usize {
     let zigzag = ((value as u32) << 1) ^ ((value >> 31) as u32);
     encoded_u32_len(zigzag)
-}
-
-/// Read the string table from a byte slice.
-///
-/// Each string is stored as: [length: varint][utf8_bytes: length]
-///
-/// # Errors
-/// Returns an error if a varint is invalid, data is truncated, or a string is not valid UTF-8.
-pub fn read_string_table(data: &[u8], count: u32) -> Result<Vec<String>> {
-    validate_table_count(count, data.len() as u64, 1)?;
-    let mut strings = table_vec(count)?;
-    let mut cursor = ReadCursor::new(data);
-
-    for _ in 0..count {
-        let len = usize::try_from(varint::decode_u32(&mut cursor)?)
-            .map_err(|_| Error::ResourceLimit("string byte length"))?;
-        let bytes = cursor.read_bytes(len)?;
-        let s = std::str::from_utf8(bytes).map_err(Error::InvalidUtf8)?;
-        let string = copy_string(s)?;
-        strings.push(string);
-    }
-
-    Ok(strings)
 }
 
 pub(super) fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
@@ -117,19 +92,7 @@ fn decode_i32_from_reader<R: Read>(reader: &mut R) -> Result<i32> {
     Ok(((zigzag >> 1) as i32) ^ -((zigzag & 1) as i32))
 }
 
-/// Read the string table from a streaming reader.
-///
-/// Each string is stored as: [length: varint][utf8_bytes: length]
-pub fn read_string_table_from_reader<R: Read>(reader: &mut R, count: u32) -> Result<Vec<String>> {
-    let mut strings = Vec::new();
-    for _ in 0..count {
-        let len = decode_u32_from_reader(reader)?;
-        strings.push(read_string_from_reader(reader, len)?);
-    }
-    Ok(strings)
-}
-
-pub(crate) fn read_string_table_from_bounded_reader<R: Read>(
+pub(super) fn read_string_table_from_bounded_reader<R: Read>(
     reader: &mut std::io::Take<R>,
     count: u32,
 ) -> Result<Vec<String>> {
@@ -168,7 +131,7 @@ pub(super) fn read_string_from_reader<R: Read>(reader: &mut R, len: u32) -> Resu
 /// Write strings to a buffer as a string table.
 ///
 /// Returns the number of bytes written.
-pub fn write_string_table<T: AsRef<str>>(strings: &[T], buf: &mut Vec<u8>) -> Result<usize> {
+pub(super) fn write_string_table<T: AsRef<str>>(strings: &[T], buf: &mut Vec<u8>) -> Result<usize> {
     let start = buf.len();
     let additional = strings.iter().try_fold(0usize, |total, string| {
         let string = string.as_ref();
@@ -212,7 +175,6 @@ fn append_length_prefixed_string(value: &str, len: u32, buf: &mut Vec<u8>) {
 
 use super::types::OPCODE_NONE;
 
-#[derive(Clone, Copy)]
 struct EncodedFramePosition {
     lineno: i32,
     end_lineno_delta: i32,
@@ -262,50 +224,7 @@ fn decode_frame_kind(kind_byte: u8) -> Result<FrameKind> {
     FrameKind::from_byte(kind_byte).ok_or(Error::InvalidLayout("invalid frame kind in frame table"))
 }
 
-/// Read the frame table from a byte slice.
-pub fn read_frame_table(data: &[u8], count: u32) -> Result<Vec<ProfileFrame>> {
-    validate_table_count(count, data.len() as u64, 8)?;
-    let mut frames = table_vec(count)?;
-    let mut cursor = ReadCursor::new(data);
-
-    for _ in 0..count {
-        let file_name_idx = varint::decode_u32(&mut cursor)?;
-        let func_name_idx = varint::decode_u32(&mut cursor)?;
-        let lineno = varint::decode_i32(&mut cursor)?;
-        let end_lineno_delta = varint::decode_i32(&mut cursor)?;
-        let column = varint::decode_i32(&mut cursor)?;
-        let end_column_delta = varint::decode_i32(&mut cursor)?;
-        let opcode_byte = cursor.read_u8()?;
-        let kind = decode_frame_kind(cursor.read_u8()?)?;
-
-        let frame = ProfileFrame::with_position_and_kind(
-            file_name_idx,
-            func_name_idx,
-            EncodedFramePosition {
-                lineno,
-                end_lineno_delta,
-                column,
-                end_column_delta,
-                opcode_byte,
-            }
-            .decode()?,
-            kind,
-        );
-        frames.push(frame);
-    }
-
-    Ok(frames)
-}
-
-/// Read the frame table from a streaming reader.
-pub fn read_frame_table_from_reader<R: Read>(
-    reader: &mut R,
-    count: u32,
-) -> Result<Vec<ProfileFrame>> {
-    read_frame_table_entries_into(reader, count, Vec::new())
-}
-
-pub(crate) fn read_frame_table_from_bounded_reader<R: Read>(
+pub(super) fn read_frame_table_from_bounded_reader<R: Read>(
     reader: &mut std::io::Take<R>,
     count: u32,
 ) -> Result<Vec<ProfileFrame>> {
@@ -361,7 +280,7 @@ fn read_frame_table_entries_into<R: Read>(
 /// Delta encoding: stores (`end_lineno` - lineno) and (`end_column` - column) instead of absolute values.
 /// This is more efficient since deltas are typically small (0 for single-line, ~5-20 for column width).
 /// Returns the number of bytes written.
-pub fn write_frame_table(frames: &[ProfileFrame], buf: &mut Vec<u8>) -> Result<usize> {
+pub(super) fn write_frame_table(frames: &[ProfileFrame], buf: &mut Vec<u8>) -> Result<usize> {
     let start = buf.len();
     let additional = frames.iter().try_fold(0usize, |total, frame| {
         let end_lineno_delta = if frame.position.lineno < 0 {
@@ -439,6 +358,48 @@ pub fn write_frame_table(frames: &[ProfileFrame], buf: &mut Vec<u8>) -> Result<u
 mod tests {
     use super::*;
 
+    fn read_string_table(data: &[u8], count: u32) -> Result<Vec<String>> {
+        let mut reader = data.take(data.len() as u64);
+        read_string_table_from_bounded_reader(&mut reader, count)
+    }
+
+    fn read_frame_table(data: &[u8], count: u32) -> Result<Vec<ProfileFrame>> {
+        let mut reader = data.take(data.len() as u64);
+        read_frame_table_from_bounded_reader(&mut reader, count)
+    }
+
+    fn python_frame(
+        file_name_idx: u32,
+        func_name_idx: u32,
+        lineno: i32,
+        end_lineno: i32,
+        column: i32,
+        end_column: i32,
+        opcode: Option<u8>,
+    ) -> ProfileFrame {
+        ProfileFrame::with_position_and_kind(
+            file_name_idx,
+            func_name_idx,
+            ProfileFramePosition {
+                lineno,
+                end_lineno,
+                column,
+                end_column,
+                opcode,
+            },
+            FrameKind::Python,
+        )
+    }
+
+    fn python_line(file_name_idx: u32, func_name_idx: u32, lineno: i32) -> ProfileFrame {
+        ProfileFrame::with_position_and_kind(
+            file_name_idx,
+            func_name_idx,
+            ProfileFramePosition::line_only(lineno),
+            FrameKind::Python,
+        )
+    }
+
     #[test]
     fn test_string_table_roundtrip() {
         let strings = vec![
@@ -462,10 +423,10 @@ mod tests {
     #[test]
     fn test_frame_table_roundtrip() {
         let frames = vec![
-            ProfileFrame::new(0, 1, 10),
-            ProfileFrame::new(2, 3, -1), // synthetic frame
-            ProfileFrame::with_position(4, 5, 10, 10, 5, 15, Some(100)), // with position
-            ProfileFrame::with_position(100, 200, 12345, 12346, 0, 50, None),
+            python_line(0, 1, 10),
+            python_line(2, 3, -1),                        // synthetic frame
+            python_frame(4, 5, 10, 10, 5, 15, Some(100)), // with position
+            python_frame(100, 200, 12345, 12346, 0, 50, None),
         ];
 
         let mut buf = Vec::new();
@@ -480,15 +441,7 @@ mod tests {
 
     #[test]
     fn rejects_overflowing_frame_deltas() {
-        let frames = vec![ProfileFrame::with_position(
-            0,
-            0,
-            i32::MAX,
-            i32::MIN,
-            0,
-            0,
-            None,
-        )];
+        let frames = vec![python_frame(0, 0, i32::MAX, i32::MIN, 0, 0, None)];
         let mut encoded = vec![99];
         let error = write_frame_table(&frames, &mut encoded).unwrap_err();
 
@@ -510,23 +463,9 @@ mod tests {
         let available = encoded.len() as u64;
         let mut reader = std::io::Cursor::new(encoded).take(available);
 
-        let error = read_string_table_from_reader(&mut reader, 1).unwrap_err();
+        let error = read_string_table_from_bounded_reader(&mut reader, 1).unwrap_err();
 
         assert!(matches!(error, Error::UnexpectedEof));
-    }
-
-    #[test]
-    fn unbounded_string_reader_reads_before_allocating_for_count() {
-        let error = read_string_table_from_reader(&mut [].as_slice(), u32::MAX).unwrap_err();
-
-        assert!(matches!(error, Error::InvalidVarint));
-    }
-
-    #[test]
-    fn unbounded_frame_reader_reads_before_allocating_for_count() {
-        let error = read_frame_table_from_reader(&mut [].as_slice(), u32::MAX).unwrap_err();
-
-        assert!(matches!(error, Error::InvalidVarint));
     }
 
     #[test]
@@ -580,10 +519,10 @@ mod tests {
         buf.extend_from_slice(&[0xE2, 0x82, 0x28]); // Invalid: 0x28 is not a continuation byte
 
         let error = read_string_table(&buf, 1).unwrap_err();
-        let Error::InvalidUtf8(source) = error else {
-            panic!("expected borrowed UTF-8 error");
+        let Error::InvalidOwnedUtf8(source) = error else {
+            panic!("expected owned UTF-8 error");
         };
-        assert_eq!(source.valid_up_to(), 0);
+        assert_eq!(source.utf8_error().valid_up_to(), 0);
     }
 
     #[test]
@@ -592,7 +531,7 @@ mod tests {
         varint::write_u32(&mut encoded, 3);
         encoded.extend_from_slice(&[0xE2, 0x82, 0x28]);
 
-        let error = read_string_table_from_reader(&mut encoded.as_slice(), 1).unwrap_err();
+        let error = read_string_table(&encoded, 1).unwrap_err();
         let Error::InvalidOwnedUtf8(source) = error else {
             panic!("expected owned UTF-8 error");
         };
@@ -614,7 +553,7 @@ mod tests {
         let mut encoded = [0x80; 10];
         encoded[9] = 0x02;
 
-        let error = read_string_table_from_reader(&mut encoded.as_slice(), 1).unwrap_err();
+        let error = read_string_table(&encoded, 1).unwrap_err();
 
         assert!(matches!(error, Error::InvalidVarint));
     }
@@ -622,7 +561,7 @@ mod tests {
     #[test]
     fn test_frame_table_all_sentinels() {
         // All fields are sentinel values (-1)
-        let frame = ProfileFrame::with_position(0, 0, -1, -1, -1, -1, None);
+        let frame = python_frame(0, 0, -1, -1, -1, -1, None);
         let frames = vec![frame.clone()];
 
         let mut buf = Vec::new();
@@ -635,7 +574,7 @@ mod tests {
     #[test]
     fn test_frame_table_lineno_sentinel_column_real() {
         // lineno=-1 but column is real
-        let frame = ProfileFrame::with_position(1, 2, -1, -1, 5, 10, Some(42));
+        let frame = python_frame(1, 2, -1, -1, 5, 10, Some(42));
         let frames = vec![frame.clone()];
 
         let mut buf = Vec::new();
@@ -648,7 +587,7 @@ mod tests {
     #[test]
     fn test_frame_table_negative_delta() {
         // end_lineno < lineno (negative delta)
-        let frame = ProfileFrame::with_position(0, 0, 100, 90, 50, 40, None);
+        let frame = python_frame(0, 0, 100, 90, 50, 40, None);
         let frames = vec![frame.clone()];
 
         let mut buf = Vec::new();
@@ -661,7 +600,7 @@ mod tests {
     #[test]
     fn test_frame_table_max_indices() {
         // Maximum file/func indices
-        let frame = ProfileFrame::with_position(u32::MAX, u32::MAX, 1, 1, 0, 0, Some(1));
+        let frame = python_frame(u32::MAX, u32::MAX, 1, 1, 0, 0, Some(1));
         let frames = vec![frame.clone()];
 
         let mut buf = Vec::new();
@@ -674,7 +613,7 @@ mod tests {
     #[test]
     fn test_frame_table_opcode_254() {
         // Opcode = 254 (valid, maximum before OPCODE_NONE)
-        let frame = ProfileFrame::with_position(0, 0, 1, 1, 0, 0, Some(254));
+        let frame = python_frame(0, 0, 1, 1, 0, 0, Some(254));
         let frames = vec![frame.clone()];
 
         let mut buf = Vec::new();
@@ -687,7 +626,7 @@ mod tests {
     #[test]
     fn test_frame_table_opcode_none() {
         // Opcode = None (encoded as 255)
-        let frame = ProfileFrame::with_position(0, 0, 1, 1, 0, 0, None);
+        let frame = python_frame(0, 0, 1, 1, 0, 0, None);
         let frames = vec![frame.clone()];
 
         let mut buf = Vec::new();
@@ -731,10 +670,10 @@ mod tests {
     fn test_frame_table_mixed_sentinels() {
         // Various combinations of sentinel values
         let frames = vec![
-            ProfileFrame::with_position(0, 0, -1, -1, -1, -1, None),
-            ProfileFrame::with_position(1, 1, 10, 20, -1, -1, Some(50)),
-            ProfileFrame::with_position(2, 2, -1, -1, 5, 15, None),
-            ProfileFrame::with_position(3, 3, 100, 100, 0, 50, Some(0)),
+            python_frame(0, 0, -1, -1, -1, -1, None),
+            python_frame(1, 1, 10, 20, -1, -1, Some(50)),
+            python_frame(2, 2, -1, -1, 5, 15, None),
+            python_frame(3, 3, 100, 100, 0, 50, Some(0)),
         ];
 
         let mut buf = Vec::new();
@@ -761,7 +700,7 @@ mod tests {
         // Stress test with 1000+ frames
         let frames: Vec<ProfileFrame> = (0..1000)
             .map(|i| {
-                ProfileFrame::with_position(
+                python_frame(
                     i as u32,
                     i as u32 * 2,
                     i % 1000,

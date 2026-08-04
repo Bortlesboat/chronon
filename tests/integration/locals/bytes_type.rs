@@ -11,21 +11,6 @@ fn assert_bytes_ascii(threads: Vec<std::collections::HashMap<String, Vec<BoundVa
     assert!(arg.contains("Hello world"), "got {arg}");
 }
 
-fn assert_bytes_binary(threads: Vec<std::collections::HashMap<String, Vec<BoundValue>>>) {
-    let frame_map = &threads[0];
-    let first = frame_map.get("first_func").expect("first_func missing");
-    let second = frame_map.get("second_func").expect("second_func missing");
-
-    assert_eq!(
-        binding_value(first, "the_local").expect("the_local missing"),
-        "b\"\\xff\""
-    );
-    assert_eq!(
-        binding_value(second, "the_argument").expect("the_argument missing"),
-        "b\"\\xff\""
-    );
-}
-
 #[test]
 fn test_bytes_ascii_local_and_argument_process() {
     let script = r#"
@@ -85,7 +70,7 @@ def second_func(the_argument):
 
 first_func()
 "#;
-    assert_bytes_binary(run_script_and_get_locals(script, true));
+    assert_simple_roundtrip_locals("b\"\\xff\"", run_script_and_get_locals(script, true));
 }
 
 #[test]
@@ -109,5 +94,5 @@ first_func()
         eprintln!("Skipping bytes binary core test: gcore unavailable");
         return;
     };
-    assert_bytes_binary(threads);
+    assert_simple_roundtrip_locals("b\"\\xff\"", threads);
 }

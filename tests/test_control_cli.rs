@@ -12,8 +12,6 @@ use tempfile::TempDir;
 
 use nix::sys::socket::{setsockopt, sockopt};
 
-use chronon_formats::collectors::binary_format::header::{FOOTER_SIZE, HEADER_SIZE};
-use chronon_formats::collectors::binary_format::{MAGIC, VERSION};
 use chronon_formats::output::snapshot_filename;
 
 use common::{
@@ -282,19 +280,16 @@ fn validate_format(format: &str, path: &Path) {
         "binary" => {
             let bytes =
                 std::fs::read(path).unwrap_or_else(|e| panic!("[{format}] read output: {e}"));
-            let min_size = HEADER_SIZE + FOOTER_SIZE;
+            let min_size = 64 + 32;
             assert!(
                 bytes.len() >= min_size,
                 "[{format}] binary file too small ({} bytes, need >= {min_size})",
                 bytes.len()
             );
             let magic = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-            assert_eq!(magic, MAGIC, "[{format}] bad binary magic");
+            assert_eq!(magic, 0x5441_4348, "[{format}] bad binary magic");
             let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-            assert_eq!(
-                version, VERSION,
-                "[{format}] unexpected binary version {version}"
-            );
+            assert_eq!(version, 4, "[{format}] unexpected binary version {version}");
         }
         _ => panic!("unknown format: {format}"),
     }

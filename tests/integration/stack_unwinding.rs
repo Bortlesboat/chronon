@@ -113,24 +113,16 @@ main_work()
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept connection");
     wait_for_signal(&mut stream, b"working").expect("Failed to receive working signal");
     let config = chronon::UnwinderConfig::default();
-    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
         .expect("Failed to create unwinder");
 
     // Skip test for free-threaded builds - there's no GIL so no "active thread" concept
-    if unwinder.is_free_threaded() {
+    if chronon_python_engine::PythonRuntime::from_debug_offsets(unwinder.debug_offsets())
+        .is_free_threaded()
+    {
         return;
     }
 
-    let active_config = chronon::UnwinderConfig {
-        profiling: chronon::ProfilingConfig {
-            only_active_thread: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    if let Err(error) = unwinder.apply_config(active_config) {
-        panic!("failed to apply active-thread config: {error}");
-    }
     let mut unwinder = unwinder
         .init(chronon::ThreadSelection::OnlyActive)
         .expect("Failed to initialize unwinder");
@@ -163,7 +155,10 @@ main_work()
             if total_threads == 1 {
                 found_only_one = true;
                 let thread = &trace[0].threads[0];
-                let has_main_work = thread.stack.iter_all().any(|f| f.is_func("main_work"));
+                let has_main_work = thread
+                    .stack
+                    .iter_all()
+                    .any(|f| f.func_name() == "main_work");
                 if has_main_work {
                     break;
                 }

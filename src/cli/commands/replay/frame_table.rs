@@ -2,8 +2,8 @@
 //!
 //! During live profiling the frame cache naturally shares `Rc<str>` pointers
 //! across samples, so the pointer-hash deduplication in collectors like
-//! [`FlamegraphCollector`] works out of the box. During replay each call to
-//! `FrameInfo::new` would allocate a fresh `Rc<str>`, defeating the dedup and
+//! `FlamegraphCollector` works out of the box. During replay, constructing each
+//! `FrameInfo` with fresh strings would allocate new `Rc<str>` values, defeating dedup and
 //! causing O(samples) memory growth instead of O(unique stacks). Building the
 //! table once up front and cloning from it (cheap `Rc` refcount bump) keeps
 //! all samples that reference the same frame sharing the same pointers.
@@ -13,7 +13,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashSet;
 
 use chronon_formats::collectors::binary_format::{Error, FrameKind, ProfileReader};
-use chronon_unwind::types::{FrameInfo, LocationInfo};
+use chronon_unwind::{FrameInfo, LocationInfo};
 
 use super::types::{FrameTable, ReplayFrame, ReplayNativeFrame};
 
@@ -31,40 +31,52 @@ pub(super) fn build_frame_table_with_interner(
         .iter()
         .map(|value| intern_shared_string(interner, value))
         .collect();
-    let stats = reader.stats();
-    (0..stats.frame_count)
-        .map(|i| {
-            let stored = reader.get_frame(i).ok_or(Error::InvalidFrameIndex {
-                index: i,
-                count: stats.frame_count,
-            })?;
-            let frame = reader.resolve_frame(stored)?;
-            let file_name = shared_strings[stored.file_name_idx as usize].clone();
-            let func_name = shared_strings[stored.func_name_idx as usize].clone();
+    let string_count = u32::try_from(shared_strings.len())
+        .map_err(|_| Error::IntegerOverflow("string table length"))?;
+    reader
+        .frames()
+        .iter()
+        .map(|frame| {
+            let string_at = |index| {
+                shared_strings
+                    .get(index as usize)
+                    .cloned()
+                    .ok_or(Error::InvalidStringIndex {
+                        index,
+                        count: string_count,
+                    })
+            };
+            let file_name = string_at(frame.file_name_idx)?;
+            let func_name = string_at(frame.func_name_idx)?;
             let basename_start = chronon_process::basename_start(&file_name);
             Ok(match frame.kind {
                 FrameKind::Python => ReplayFrame::Python(FrameInfo {
                     file_name,
                     location: LocationInfo {
-                        lineno: frame.line,
-                        end_lineno: frame.end_line.unwrap_or(-1),
-                        column: frame.column.unwrap_or(-1),
-                        end_column: frame.end_column.unwrap_or(-1),
+                        lineno: frame.position.lineno,
+                        end_lineno: optional_position(frame.position.end_lineno).unwrap_or(-1),
+                        column: optional_position(frame.position.column).unwrap_or(-1),
+                        end_column: optional_position(frame.position.end_column).unwrap_or(-1),
                     },
                     func_name,
-                    opcode: frame.opcode,
+                    opcode: frame.position.opcode,
                     is_entry: false,
                     basename_start,
                 }),
                 FrameKind::Native => ReplayFrame::Native(ReplayNativeFrame {
                     func_name,
                     file_or_module: file_name,
-                    line: u32::try_from(frame.line).ok(),
-                    column: frame.column.and_then(|column| u32::try_from(column).ok()),
+                    line: u32::try_from(frame.position.lineno).ok(),
+                    column: optional_position(frame.position.column)
+                        .and_then(|column| u32::try_from(column).ok()),
                 }),
             })
         })
         .collect()
+}
+
+fn optional_position(value: i32) -> Option<i32> {
+    (value >= 0).then_some(value)
 }
 
 fn intern_shared_string(interner: &mut FxHashSet<Rc<str>>, value: &str) -> Rc<str> {

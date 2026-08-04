@@ -207,11 +207,11 @@ use crate::types::{FrameCacheAnchor, FrameInfo, NativeThreadId};
 use chronon_python_engine::{FrameAddr, ThreadStateAddr};
 use rustc_hash::FxHashSet;
 
-pub const DEFAULT_MAX_THREADS: usize = 32;
-pub const DEFAULT_MAX_FRAMES: usize = 1024;
+const DEFAULT_MAX_THREADS: usize = 32;
+const DEFAULT_MAX_FRAMES: usize = 1024;
 const INVALIDATION_INTERVAL: u32 = 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameCacheConfig {
     pub max_threads: usize,
     pub max_frames: usize,
@@ -226,7 +226,7 @@ impl Default for FrameCacheConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct FrameCacheStats {
     pub hits: u64,
     pub partial_hits: u64,
@@ -235,7 +235,6 @@ pub struct FrameCacheStats {
     pub stale_invalidations: u64,
 }
 
-#[derive(Debug, Clone)]
 struct Entry {
     thread_id: NativeThreadId,
     thread_state_addr: ThreadStateAddr,
@@ -253,9 +252,8 @@ fn partial_match_index(entry: &Entry, anchor: FrameCacheAnchor) -> Option<usize>
     (entry.anchor_sequence.wrapping_add(real_pops) == anchor.sequence).then_some(match_idx)
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(PartialEq)]
 enum SampleTracking {
-    #[default]
     Skip,
     Track,
     Invalidate,
@@ -264,7 +262,7 @@ enum SampleTracking {
 /// Frame cache - stores frame stacks per thread for fast lookup.
 ///
 /// Provides full and partial cache lookups and stores completed frame stacks.
-pub struct FrameCache {
+pub(crate) struct FrameCache {
     slot_index: HashMap<NativeThreadId, usize>,
     entries: Vec<Option<Entry>>,
     config: FrameCacheConfig,
@@ -277,7 +275,7 @@ pub struct FrameCache {
 
 impl FrameCache {
     #[must_use]
-    pub fn new(config: FrameCacheConfig) -> Self {
+    pub(crate) fn enabled(config: FrameCacheConfig) -> Self {
         Self::from_config(config, true)
     }
 
@@ -300,12 +298,12 @@ impl FrameCache {
         Self::from_config(FrameCacheConfig::default(), false)
     }
 
-    pub(crate) fn is_enabled(&self) -> bool {
+    pub(super) fn is_enabled(&self) -> bool {
         self.enabled
     }
 
     #[must_use]
-    pub fn stats(&self) -> &FrameCacheStats {
+    pub(crate) fn stats(&self) -> &FrameCacheStats {
         &self.stats
     }
 
@@ -563,20 +561,11 @@ impl FrameCache {
             }
         }
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.iter().all(std::option::Option::is_none)
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.iter().filter(|e| e.is_some()).count()
-    }
 }
 
 impl Default for FrameCache {
     fn default() -> Self {
-        Self::new(FrameCacheConfig::default())
+        Self::enabled(FrameCacheConfig::default())
     }
 }
 
@@ -586,13 +575,14 @@ mod tests {
     use crate::types::LocationInfo;
 
     fn make_frame(name: &str) -> FrameInfo {
-        FrameInfo::new(
-            "test.py",
-            LocationInfo::default(),
-            name,
-            None,
-            false, // is_entry
-        )
+        FrameInfo {
+            file_name: "test.py".into(),
+            location: LocationInfo::default(),
+            func_name: name.into(),
+            opcode: None,
+            is_entry: false,
+            basename_start: 0,
+        }
     }
 
     fn addr(val: usize) -> FrameAddr {
@@ -610,6 +600,10 @@ mod tests {
         FrameCacheAnchor { frame, sequence }
     }
 
+    fn complete_chain(frames: Vec<FrameInfo>, addrs: Vec<FrameAddr>) -> CompleteChain {
+        CompleteChain::from_parts_for_test(frames, addrs)
+    }
+
     fn store(
         cache: &mut FrameCache,
         thread_id: NativeThreadId,
@@ -621,7 +615,7 @@ mod tests {
             thread_id,
             thread_state_addr,
             0,
-            CompleteChain::for_test(frames, addrs),
+            complete_chain(frames, addrs),
         )
     }
 
@@ -681,7 +675,7 @@ mod tests {
             tid(1),
             tstate,
             17,
-            CompleteChain::for_test(
+            complete_chain(
                 vec![make_frame("leaf"), make_frame("caller")],
                 vec![addr(0x1000), addr(0x2000)],
             ),
@@ -718,7 +712,7 @@ mod tests {
             tid(1),
             ThreadStateAddr::new(0xCAFE),
             17,
-            CompleteChain::for_test(vec![make_frame("leaf")], vec![addr(0x1000)]),
+            complete_chain(vec![make_frame("leaf")], vec![addr(0x1000)]),
         );
 
         assert!(cache
@@ -766,7 +760,7 @@ mod tests {
             tid(1),
             tstate,
             40,
-            CompleteChain::for_test(
+            complete_chain(
                 vec![
                     make_frame("leaf"),
                     make_frame("<GC>"),
@@ -820,7 +814,7 @@ mod tests {
             tid(1),
             tstate,
             usize::MAX,
-            CompleteChain::for_test(
+            complete_chain(
                 vec![
                     make_frame("leaf"),
                     make_frame("anchor"),
@@ -876,11 +870,11 @@ mod tests {
             vec![addr(0x3000)],
         );
 
-        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.entries.iter().flatten().count(), 3);
 
         invalidate_after_observing(&mut cache, &[1, 3]);
 
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.iter().flatten().count(), 2);
         assert!(cache.find(tid(1)).is_some());
         assert!(cache.find(tid(2)).is_none());
         assert!(cache.find(tid(3)).is_some());
@@ -907,11 +901,11 @@ mod tests {
             cache.begin_sample(false);
             cache.finish_sample();
         }
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.entries.iter().flatten().count(), 1);
 
         cache.begin_sample(false);
         cache.finish_sample();
-        assert!(cache.is_empty());
+        assert!(cache.entries.iter().flatten().next().is_none());
     }
 
     #[test]
@@ -951,13 +945,13 @@ mod tests {
         cache.begin_sample(false);
         cache.observe_thread(tid(1));
         cache.cancel_sample();
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.iter().flatten().count(), 2);
 
         cache.begin_sample(false);
         cache.observe_thread(tid(1));
         cache.observe_thread(tid(2));
         cache.finish_sample();
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.iter().flatten().count(), 2);
     }
 
     #[test]
@@ -968,7 +962,7 @@ mod tests {
             max_threads: 4,
             max_frames: 3,
         };
-        let mut cache = FrameCache::new(config);
+        let mut cache = FrameCache::enabled(config);
 
         let frames = vec![
             make_frame("a"),
@@ -1266,7 +1260,7 @@ mod tests {
             vec![make_frame("old")],
             vec![addr(0x1000)],
         );
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.entries.iter().flatten().count(), 1);
 
         // Store new frames for same thread
         store(
@@ -1276,7 +1270,7 @@ mod tests {
             vec![make_frame("new")],
             vec![addr(0x2000)],
         );
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.entries.iter().flatten().count(), 1);
 
         // Verify new frames are stored
         let list = cache
@@ -1297,7 +1291,7 @@ mod tests {
             max_threads: 2,
             max_frames: 10,
         };
-        let mut cache = FrameCache::new(config);
+        let mut cache = FrameCache::enabled(config);
 
         // Fill both slots
         store(
@@ -1314,11 +1308,11 @@ mod tests {
             vec![make_frame("b")],
             vec![addr(0x2000)],
         );
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.iter().flatten().count(), 2);
 
         // Invalidate thread 1
         invalidate_after_observing(&mut cache, &[2]);
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.entries.iter().flatten().count(), 1);
 
         // Thread 3 should take the freed slot
         store(
@@ -1328,7 +1322,7 @@ mod tests {
             vec![make_frame("c")],
             vec![addr(0x3000)],
         );
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.iter().flatten().count(), 2);
 
         // Verify thread 3 is accessible
         let result = cache.full_candidate(
@@ -1346,7 +1340,7 @@ mod tests {
             max_threads: 2,
             max_frames: 10,
         };
-        let mut cache = FrameCache::new(config);
+        let mut cache = FrameCache::enabled(config);
 
         // Fill all slots
         store(
@@ -1379,7 +1373,7 @@ mod tests {
         assert_eq!(&*rc, &[make_frame("c")][..]);
 
         // But thread 3 should not be cached
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.iter().flatten().count(), 2);
         let result = cache.full_candidate(
             tid(3),
             ThreadStateAddr::NULL,
@@ -1395,7 +1389,7 @@ mod tests {
             max_threads: 2,
             max_frames: 10,
         };
-        let mut cache = FrameCache::new(config);
+        let mut cache = FrameCache::enabled(config);
 
         // Store for thread 1 in slot 0
         store(

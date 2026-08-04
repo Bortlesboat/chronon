@@ -20,10 +20,10 @@
 //!
 //! ```rust,no_run
 //! use chronon_formats::collectors::{Collector, FlamegraphCollector};
-//! use chronon_unwind::{Error, PythonUnwinder, ThreadSelection};
+//! use chronon_unwind::{Error, PythonUnwinder, ThreadSelection, UnwinderConfig};
 //!
 //! // Set up the unwinder (see chronon-unwind docs for variants).
-//! let mut unwinder = PythonUnwinder::new(12345)?
+//! let mut unwinder = PythonUnwinder::with_config(12345, UnwinderConfig::default())?
 //!     .init(ThreadSelection::AllThreads)?;
 //!
 //! // Pick your output format.
@@ -66,7 +66,7 @@
 //! [`BinaryCollector`](collectors::BinaryCollector) writes Chronon's binary
 //! profile format (`.chronon` by convention; `.bin` remains supported),
 //! which you can read back programmatically with
-//! `chronon_formats::binary_format`. Use this for archiving or building
+//! `chronon_formats::collectors::binary_format`. Use this for archiving or building
 //! custom analysis tools.
 //!
 //! Each collector's constructor takes different arguments (PID,
@@ -78,18 +78,18 @@
 //! // Flamegraph: needs the PID for the title.
 //! let fg = FlamegraphCollector::new(12345);
 //!
-//! // Speedscope: needs output path, start timestamp and sample interval (microseconds).
+//! // Speedscope: needs output path and sample interval (microseconds).
 //! let ss = SpeedscopeCollector::new(
 //!     "profile.speedscope.json",
-//!     1_700_000_000_000_000,
 //!     std::num::NonZeroU64::new(1_000),
 //! )?;
 //!
 //! // Gecko: needs output path, start timestamp, and sample interval.
-//! let gecko = GeckoCollector::new(
+//! let gecko = GeckoCollector::with_options(
 //!     "profile.gecko.json",
 //!     1_700_000_000_000_000,
 //!     std::num::NonZeroU64::new(1_000),
+//!     GeckoOptions::default(),
 //! )?;
 //!
 //! # let _ = (fg, ss, gecko);
@@ -101,25 +101,35 @@
 //! Write a profile and read it back:
 //!
 //! ```rust,no_run
-//! use chronon_formats::binary_format::{
-//!     LendingIterator, NativeThreadId, ProfileProcessId, ProfileReader, ProfileWriter,
-//!     StatusFlags, WriteOptions,
+//! use chronon_formats::collectors::binary_format::{
+//!     LendingIterator, ProfileFramePosition, ProfileProcessId, ProfileReader,
+//!     ProfileWriter, StatusFlags, WriteOptions,
 //! };
+//! use chronon_unwind::NativeThreadId;
 //!
 //! let mut writer = ProfileWriter::create("run.chronon", WriteOptions::default())?;
 //! writer.set_python_version(3, 13, 0);
 //! writer.set_start_timestamp(1_700_000_000_000_000);
 //! writer.set_sample_interval(std::num::NonZeroU64::new(1_000));
 //!
-//! writer.write_sample(
+//! let frames = [
+//!     writer.intern_frame_with_position(
+//!         "/app/worker.py",
+//!         "run_job",
+//!         ProfileFramePosition::line_only(42),
+//!     )?,
+//!     writer.intern_frame_with_position(
+//!         "/app/main.py",
+//!         "main",
+//!         ProfileFramePosition::line_only(10),
+//!     )?,
+//! ];
+//! writer.write_sample_raw(
 //!     NativeThreadId::try_from(9001)?,
 //!     ProfileProcessId::try_from(42)?,
 //!     1_700_000_000_000_000,
 //!     StatusFlags::HAS_GIL | StatusFlags::ON_CPU,
-//!     &[
-//!         ("/app/worker.py", "run_job", 42),
-//!         ("/app/main.py", "main", 10),
-//!     ],
+//!     &frames,
 //! )?;
 //! writer.finish()?;
 //!
@@ -150,6 +160,3 @@
 //! ```
 pub mod collectors;
 pub mod output;
-
-pub use collectors::binary_format;
-pub use output::formatting;

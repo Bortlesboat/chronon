@@ -4,7 +4,7 @@ use super::{
     type_object::{read_type_mro, read_type_name, type_module_has_prefix},
 };
 use crate::objects::graph::{ChildCursor, CursorItem};
-use crate::objects::reading::read_py_str_preview;
+use crate::objects::unicode::read_py_unicode_preview;
 use crate::offsets::PyDebugOffsets;
 use crate::preview::{Bounded, Omitted, ScalarPreview};
 use chronon_process::{ProcessMemory, RemoteAddress};
@@ -13,45 +13,13 @@ const MAX_PATH_SEGMENTS: usize = 16;
 const PATH_STR_SLOT: &str = "_str";
 const PATH_RAW_PATHS_SLOT: &str = "_raw_paths";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ScalarPrinter {
-    Path(PathFlavor),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum PathFlavor {
     Posix,
     Windows,
 }
 
-pub(super) fn scalar_printer_for_type<P: ProcessMemory>(
-    handle: &P,
-    offsets: &PyDebugOffsets,
-    type_addr: RemoteAddress,
-    type_name: &str,
-) -> chronon_process::Result<Option<ScalarPrinter>> {
-    if let Some(flavor) = path_flavor_for_type(handle, offsets, type_addr, type_name)? {
-        return Ok(Some(ScalarPrinter::Path(flavor)));
-    }
-    Ok(None)
-}
-
-impl ScalarPrinter {
-    pub(super) fn render<P: ProcessMemory>(
-        self,
-        handle: &P,
-        offsets: &PyDebugOffsets,
-        addr: RemoteAddress,
-        type_name: &str,
-        max_units: usize,
-    ) -> chronon_process::Result<Option<ScalarPreview>> {
-        match self {
-            Self::Path(flavor) => render_path(handle, offsets, addr, type_name, flavor, max_units),
-        }
-    }
-}
-
-fn path_flavor_for_type<P: ProcessMemory>(
+pub(super) fn path_flavor_for_type<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     type_addr: RemoteAddress,
@@ -78,7 +46,7 @@ fn path_flavor_for_type<P: ProcessMemory>(
     Ok(has_pure_path.then_some(flavor).flatten())
 }
 
-fn render_path<P: ProcessMemory>(
+pub(super) fn render_path<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
@@ -138,7 +106,7 @@ fn read_cached_path_string<P: ProcessMemory>(
     let Some(str_addr) = str_addr else {
         return Ok(None);
     };
-    read_py_str_preview(handle, offsets, str_addr, max_units)
+    read_py_unicode_preview(handle, offsets, str_addr, max_units)
         .map(Some)
         .or(Ok(None))
 }
@@ -164,7 +132,7 @@ fn read_raw_path_string<P: ProcessMemory>(
         let CursorItem::Value(path_addr) = item else {
             continue;
         };
-        let Ok(raw_path) = read_py_str_preview(handle, offsets, path_addr, max_units) else {
+        let Ok(raw_path) = read_py_unicode_preview(handle, offsets, path_addr, max_units) else {
             continue;
         };
         raw_paths.push(raw_path);

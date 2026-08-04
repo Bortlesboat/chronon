@@ -31,6 +31,7 @@ const NATIVE_ENDIAN: Endian = scroll::LE;
 const NATIVE_ENDIAN: Endian = scroll::BE;
 
 use crate::debug_log;
+use crate::elf::{LinkMap, RDebug};
 use crate::types::address::{NativeThreadId, RemoteAddress};
 use crate::types::error::{BinaryFormat, Error, Result};
 #[cfg(target_arch = "aarch64")]
@@ -52,7 +53,6 @@ const MAX_CORE_PAGE_SIZE: u64 = 0x10000;
 
 /// `elf_siginfo` - signal info embedded in prstatus
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
 struct ElfSiginfo {
     signo: i32,
     code: i32,
@@ -61,7 +61,6 @@ struct ElfSiginfo {
 
 /// prstatus timeval
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
 struct PrTimeval {
     tv_sec: i64,
     tv_usec: i64,
@@ -70,7 +69,6 @@ struct PrTimeval {
 /// `elf_prstatus` for `x86_64`
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
 struct ElfPrstatus {
     pr_info: ElfSiginfo,
     pr_cursig: i16,
@@ -92,7 +90,6 @@ struct ElfPrstatus {
 /// elf_prstatus for aarch64
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
 struct ElfPrstatus {
     pr_info: ElfSiginfo,
     pr_cursig: i16,
@@ -130,7 +127,6 @@ const AARCH64_REG_SP: usize = 31;
 #[cfg(target_arch = "aarch64")]
 const AARCH64_REG_PC: usize = 32;
 
-#[derive(Debug, Clone, Copy)]
 struct ProgramHeaderInfo {
     phdr: u64,
     phnum: u64,
@@ -138,9 +134,8 @@ struct ProgramHeaderInfo {
 }
 
 /// Method for discovering shared libraries in core files
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum LibDiscoveryMethod {
-    #[default]
     Auto,
     Rendezvous,
     NtFile,
@@ -172,7 +167,6 @@ pub struct SharedLibrary {
 }
 
 /// Thread state extracted from `NT_PRSTATUS` notes in core files
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreThreadState {
     pub tid: NativeThreadId,
     pub regs: CapturedRegs,
@@ -183,52 +177,6 @@ struct CachedElf {
     load_segments: Vec<ProgramHeader>,
 }
 
-#[cfg(target_pointer_width = "64")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct RDebug {
-    r_version: i32,
-    _pad: i32,
-    r_map: u64,
-    r_brk: u64,
-    r_state: i32,
-    _pad2: i32,
-    r_ldbase: u64,
-}
-
-#[cfg(target_pointer_width = "32")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct RDebug {
-    r_version: i32,
-    r_map: u32,
-    r_brk: u32,
-    r_state: i32,
-    r_ldbase: u32,
-}
-
-#[cfg(target_pointer_width = "64")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct LinkMap {
-    addr: u64,
-    name: u64,
-    ld: u64,
-    next: u64,
-    prev: u64,
-}
-
-#[cfg(target_pointer_width = "32")]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct LinkMap {
-    addr: u32,
-    name: u32,
-    ld: u32,
-    next: u32,
-    prev: u32,
-}
-
 /// Core file process handle implementing `ProcessMemory`
 pub struct CoreFileProcess {
     source_path: PathBuf,
@@ -236,7 +184,7 @@ pub struct CoreFileProcess {
     ctx: Ctx,
     program_headers: Vec<ProgramHeader>,
     segments: Vec<ProgramHeader>,
-    pub shared_libs: Vec<SharedLibrary>,
+    shared_libs: Vec<SharedLibrary>,
     elf_cache: RefCell<HashMap<PathBuf, CachedElf>>,
     executable_path: Option<PathBuf>,
 }
@@ -361,12 +309,6 @@ impl CoreFileProcess {
         if !ctx.is_big() {
             return Err(Error::InvalidData(
                 "Cannot read a 32-bit core file from a 64-bit build".into(),
-            ));
-        }
-        #[cfg(target_pointer_width = "32")]
-        if ctx.is_big() {
-            return Err(Error::InvalidData(
-                "Cannot read a 64-bit core file from a 32-bit build".into(),
             ));
         }
         if ctx.le != NATIVE_ENDIAN {
@@ -782,8 +724,8 @@ impl CoreFileProcess {
 
             let link_map: LinkMap = self.read_struct_from_core(link_map_ptr)?;
 
-            let name = if link_map.name != 0 {
-                self.read_string_from_core(link_map.name)?
+            let name = if link_map.l_name != 0 {
+                self.read_string_from_core(link_map.l_name)?
             } else {
                 OsString::new()
             };
@@ -797,7 +739,7 @@ impl CoreFileProcess {
             };
 
             if let Some(p) = path {
-                let avma_end = match self.compute_library_extent(&p, link_map.addr) {
+                let avma_end = match self.compute_library_extent(&p, link_map.l_addr) {
                     Ok(avma_end) => avma_end,
                     Err(error) => {
                         debug_log!(
@@ -811,7 +753,7 @@ impl CoreFileProcess {
                 };
                 shared_libs.push(SharedLibrary {
                     path: p,
-                    avma_start: link_map.addr,
+                    avma_start: link_map.l_addr,
                     avma_end,
                     file_off_start: 0,
                     page_size: 0,
@@ -820,7 +762,7 @@ impl CoreFileProcess {
             }
 
             is_first = false;
-            link_map_ptr = link_map.next;
+            link_map_ptr = link_map.l_next;
         }
 
         Ok(shared_libs)
@@ -1186,7 +1128,7 @@ impl CoreFileProcess {
 
         Ok(CoreThreadState {
             tid: NativeThreadId::new(native_tid),
-            regs: CapturedRegs::X86_64(X86_64Regs::new(rip, rsp, rbp)),
+            regs: CapturedRegs::X86_64(X86_64Regs { rip, rsp, rbp }),
         })
     }
 
@@ -1319,23 +1261,21 @@ mod tests {
         mmap[offset..offset + bytes.len()].copy_from_slice(bytes);
     }
 
+    fn link_map(l_addr: u64, l_name: u64, l_next: u64) -> LinkMap {
+        let mut link_map = <LinkMap as bytemuck::Zeroable>::zeroed();
+        link_map.l_addr = l_addr;
+        link_map.l_name = l_name;
+        link_map.l_next = l_next;
+        link_map
+    }
+
     fn rendezvous_process_for_path(path: &Path) -> CoreFileProcess {
         const LINK_MAP_ADDR: u64 = 0x1000;
         const PATH_ADDR: u64 = 0x1100;
 
         let path_bytes = path.as_os_str().as_bytes();
         let mut mmap = MmapMut::map_anon(0x200).unwrap();
-        write_link_map(
-            &mut mmap,
-            0,
-            LinkMap {
-                addr: 0x4000,
-                name: PATH_ADDR as _,
-                ld: 0,
-                next: 0,
-                prev: 0,
-            },
-        );
+        write_link_map(&mut mmap, 0, link_map(0x4000, PATH_ADDR, 0));
         mmap[0x100..0x100 + path_bytes.len()].copy_from_slice(path_bytes);
         let process_mmap = mmap.make_read_only().unwrap();
         let segment = ProgramHeader {
@@ -1431,28 +1371,8 @@ mod tests {
         const SECOND_LINK_MAP: u64 = 0x1100;
 
         let mut mmap = MmapMut::map_anon(0x200).unwrap();
-        write_link_map(
-            &mut mmap,
-            0,
-            LinkMap {
-                addr: 0x4000,
-                name: 0,
-                ld: 0,
-                next: SECOND_LINK_MAP as _,
-                prev: 0,
-            },
-        );
-        write_link_map(
-            &mut mmap,
-            0x100,
-            LinkMap {
-                addr: 0x8000,
-                name: 0,
-                ld: 0,
-                next: SECOND_LINK_MAP as _,
-                prev: FIRST_LINK_MAP as _,
-            },
-        );
+        write_link_map(&mut mmap, 0, link_map(0x4000, 0, SECOND_LINK_MAP));
+        write_link_map(&mut mmap, 0x100, link_map(0x8000, 0, SECOND_LINK_MAP));
         let process_mmap = mmap.make_read_only().unwrap();
         let segment = ProgramHeader {
             p_type: PT_LOAD,

@@ -7,38 +7,35 @@
 
 use crate::{CapturedRegs, NativeThreadId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("stack memory is unavailable at 0x{address:x}")]
-pub struct StackReadError {
-    pub address: u64,
-}
-
 /// Identity that ties captured registers and stack memory to the stopped thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapturedThreadIdentity {
     /// Native operating-system thread identifier.
     Native(NativeThreadId),
-    /// Controller-scoped Mach thread port name.
+    /// Controller-scoped Mach thread identity.
     #[cfg(target_os = "macos")]
-    MachPort(u32),
-}
-
-impl From<NativeThreadId> for CapturedThreadIdentity {
-    fn from(thread_id: NativeThreadId) -> Self {
-        Self::Native(thread_id)
-    }
+    MachThread {
+        /// Mach thread port owned by the controller.
+        port: u32,
+        /// Native thread ID used to prevent cache aliasing if a port name is reused.
+        thread_id: NativeThreadId,
+    },
 }
 
 /// Trait for reading thread state for native unwinding.
 pub trait ThreadCapture: Send {
     /// Capture thread state for a stopped thread.
-    fn capture_inner(&self, tid: NativeThreadId) -> crate::Result<CapturedState>;
+    fn capture_inner(&self, identity: CapturedThreadIdentity) -> crate::Result<CapturedState>;
 
     /// Recycle captured state after consumers are done with it.
     ///
     /// Backends that allocate owned capture buffers can override this to keep
     /// those buffers out of the allocator on high-frequency sampling paths.
     fn recycle(&self, _captured: CapturedState) {}
+
+    /// Discard cached capture resources for threads that are no longer active.
+    /// Each item is the Mach thread port paired with its native thread ID.
+    #[cfg(target_os = "macos")]
+    fn retain_threads(&self, _active: &mut dyn Iterator<Item = (u32, NativeThreadId)>) {}
 
     /// Enumerate thread IDs known to this capture backend.
     ///
@@ -52,8 +49,6 @@ pub trait ThreadCapture: Send {
 
 /// Captured state that works for both live processes and core files.
 pub struct CapturedState {
-    /// Identity of the thread that was captured.
-    pub thread_identity: CapturedThreadIdentity,
     /// Captured CPU registers (IP, SP, BP/FP, etc.)
     pub regs: CapturedRegs,
     /// How to read stack memory during unwinding
@@ -62,13 +57,6 @@ pub struct CapturedState {
 
 /// How to read stack memory during DWARF unwinding.
 pub enum StackAccess {
-    /// Pre-captured buffer (live processes via ptrace/Mach).
-    Buffer {
-        /// Stack memory bytes
-        data: Vec<u8>,
-        /// Base address (stack pointer at capture time)
-        base: u64,
-    },
     /// Pre-captured buffer whose initialized storage may be larger than the
     /// valid stack snapshot. Bytes beyond `valid_len` must not be read.
     BoundedBuffer {
@@ -104,7 +92,6 @@ impl StackAccess {
     /// Read a u64 from the stack at the given address.
     pub fn read_u64(&mut self, addr: u64) -> Option<u64> {
         match self {
-            StackAccess::Buffer { data, base } => read_u64_from_buffer(data, *base, addr),
             StackAccess::BoundedBuffer {
                 data,
                 base,
@@ -115,9 +102,5 @@ impl StackAccess {
             }
             StackAccess::Reader(read_fn) => read_fn(addr),
         }
-    }
-
-    pub fn as_detailed_read_fn(&mut self) -> impl FnMut(u64) -> Result<u64, StackReadError> + '_ {
-        move |address| self.read_u64(address).ok_or(StackReadError { address })
     }
 }

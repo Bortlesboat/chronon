@@ -12,5 +12,6 @@ mod collector_flamegraph;
 mod collector_gecko;
 mod collector_speedscope;
 mod collector_stackcollapse;
+#[path = "../common/mod.rs"]
+mod common;
 mod parse_linetable;
-mod tlbc_index;

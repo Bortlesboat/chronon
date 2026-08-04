@@ -7,14 +7,14 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chronon_formats::collectors::utils::sidecar_path;
+use chronon_formats::collectors::sidecar_path;
 
-pub const BUNDLE_SUFFIX: &str = "chronon.d";
-pub const MANIFEST_FILENAME: &str = "merge-session.meta";
+const BUNDLE_SUFFIX: &str = "chronon.d";
+const MANIFEST_FILENAME: &str = "merge-session.meta";
 const PROCESS_METADATA_SUFFIX: &str = "process.meta";
 
 #[must_use]
-pub fn is_binary_profile_path(path: &Path) -> bool {
+pub(crate) fn is_binary_profile_path(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|ext| ext.to_str()),
         Some("bin") | Some("chronon")
@@ -22,27 +22,27 @@ pub fn is_binary_profile_path(path: &Path) -> bool {
 }
 
 #[must_use]
-pub fn is_bundle_dir(path: &Path) -> bool {
+pub(crate) fn is_bundle_dir(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.ends_with(".chronon.d"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcessMetadata {
-    pub pid: i32,
-    pub display_name: Option<String>,
+#[derive(Debug, PartialEq)]
+pub(crate) struct ProcessMetadata {
+    pub(crate) pid: i32,
+    pub(crate) display_name: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeManifestProcess {
-    pub pid: i32,
-    pub display_name: Option<String>,
-    pub spool: String,
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MergeManifestProcess {
+    pub(crate) pid: i32,
+    pub(crate) display_name: Option<String>,
+    pub(crate) spool: String,
 }
 
 impl MergeManifestProcess {
-    pub fn from_metadata(meta: ProcessMetadata, spool: String) -> Self {
+    fn from_metadata(meta: ProcessMetadata, spool: String) -> Self {
         Self {
             pid: meta.pid,
             display_name: meta.display_name,
@@ -51,16 +51,16 @@ impl MergeManifestProcess {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeManifest {
-    pub version: u32,
-    pub created_at_unix_ms: u64,
-    pub final_output: Option<String>,
-    pub processes: Vec<MergeManifestProcess>,
+#[derive(Debug, PartialEq)]
+pub(crate) struct MergeManifest {
+    pub(crate) version: u32,
+    created_at_unix_ms: u64,
+    final_output: Option<String>,
+    pub(crate) processes: Vec<MergeManifestProcess>,
 }
 
 impl MergeManifest {
-    pub fn new(
+    pub(crate) fn new(
         final_output: Option<String>,
         processes: Vec<MergeManifestProcess>,
     ) -> io::Result<Self> {
@@ -79,14 +79,14 @@ impl MergeManifest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeBundle {
-    pub dir: PathBuf,
-    pub manifest: MergeManifest,
+#[derive(Debug, PartialEq)]
+pub(crate) struct MergeBundle {
+    pub(crate) dir: PathBuf,
+    pub(crate) manifest: MergeManifest,
 }
 
 impl MergeBundle {
-    pub fn load(dir: &Path) -> io::Result<Self> {
+    pub(crate) fn load(dir: &Path) -> io::Result<Self> {
         let manifest = match read_manifest(dir)? {
             Some(manifest) => sanitize_manifest(manifest),
             None => build_manifest_from_bundle(dir, None)?,
@@ -99,12 +99,12 @@ impl MergeBundle {
 }
 
 #[must_use]
-pub fn bundle_dir_for_output(output: &str) -> PathBuf {
+pub(crate) fn bundle_dir_for_output(output: &str) -> PathBuf {
     sidecar_path(Path::new(output), BUNDLE_SUFFIX)
 }
 
 #[must_use]
-pub fn spool_path_for_process(bundle_dir: &Path, pid: i32) -> PathBuf {
+pub(crate) fn spool_path_for_process(bundle_dir: &Path, pid: i32) -> PathBuf {
     bundle_dir.join(format!("process.{pid}.bin"))
 }
 
@@ -112,25 +112,25 @@ pub fn spool_path_for_process(bundle_dir: &Path, pid: i32) -> PathBuf {
 ///
 /// The `.chronon.d` suffix preserves PID recovery from `process.<pid>.bin`
 /// names, while the final merge ignores this nested cache.
-pub const LIVE_SNAPSHOT_DIR_NAME: &str = "live-snapshot.chronon.d";
+const LIVE_SNAPSHOT_DIR_NAME: &str = "live-snapshot.chronon.d";
 
 /// Path to a bundle's live-snapshot scratch directory.
 #[must_use]
-pub fn live_snapshot_dir(bundle_dir: &Path) -> PathBuf {
+pub(crate) fn live_snapshot_dir(bundle_dir: &Path) -> PathBuf {
     bundle_dir.join(LIVE_SNAPSHOT_DIR_NAME)
 }
 
 #[must_use]
-pub fn process_metadata_path(spool_path: &Path) -> PathBuf {
+fn process_metadata_path(spool_path: &Path) -> PathBuf {
     sidecar_path(spool_path, PROCESS_METADATA_SUFFIX)
 }
 
 #[must_use]
-pub fn manifest_path(bundle_dir: &Path) -> PathBuf {
+fn manifest_path(bundle_dir: &Path) -> PathBuf {
     bundle_dir.join(MANIFEST_FILENAME)
 }
 
-pub fn ensure_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
+pub(crate) fn ensure_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(bundle_dir)
 }
 
@@ -154,12 +154,12 @@ fn pid_from_bundle_process_spool_name(name: &str) -> Option<i32> {
 }
 
 #[must_use]
-pub fn is_bundle_process_spool_name(name: &str) -> bool {
+fn is_bundle_process_spool_name(name: &str) -> bool {
     pid_from_bundle_process_spool_name(name).is_some()
 }
 
 #[must_use]
-pub fn is_process_metadata_path(path: &Path) -> bool {
+fn is_process_metadata_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.ends_with(".process.meta"))
@@ -196,7 +196,7 @@ fn bundle_process_spools(bundle_dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(spools)
 }
 
-pub fn reset_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
+pub(crate) fn reset_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
     ensure_bundle_dir(bundle_dir)?;
 
     for entry in std::fs::read_dir(bundle_dir)? {
@@ -218,7 +218,10 @@ pub fn reset_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn write_process_metadata(spool_path: &Path, metadata: &ProcessMetadata) -> io::Result<()> {
+pub(crate) fn write_process_metadata(
+    spool_path: &Path,
+    metadata: &ProcessMetadata,
+) -> io::Result<()> {
     let mut file = File::create(process_metadata_path(spool_path))?;
     writeln!(file, "pid {}", metadata.pid)?;
     if let Some(name) = metadata.display_name.as_deref() {
@@ -227,7 +230,7 @@ pub fn write_process_metadata(spool_path: &Path, metadata: &ProcessMetadata) -> 
     Ok(())
 }
 
-pub fn read_process_metadata(spool_path: &Path) -> io::Result<Option<ProcessMetadata>> {
+pub(crate) fn read_process_metadata(spool_path: &Path) -> io::Result<Option<ProcessMetadata>> {
     let Some(contents) = read_optional_to_string(&process_metadata_path(spool_path))? else {
         return Ok(None);
     };
@@ -247,7 +250,7 @@ pub fn read_process_metadata(spool_path: &Path) -> io::Result<Option<ProcessMeta
     Ok(Some(ProcessMetadata { pid, display_name }))
 }
 
-pub fn write_manifest(bundle_dir: &Path, manifest: &MergeManifest) -> io::Result<()> {
+pub(crate) fn write_manifest(bundle_dir: &Path, manifest: &MergeManifest) -> io::Result<()> {
     let mut writer = BufWriter::new(File::create(manifest_path(bundle_dir))?);
     writeln!(writer, "version {}", manifest.version)?;
     writeln!(writer, "created_at_unix_ms {}", manifest.created_at_unix_ms)?;
@@ -268,7 +271,7 @@ pub fn write_manifest(bundle_dir: &Path, manifest: &MergeManifest) -> io::Result
     writer.flush()
 }
 
-pub fn read_manifest(bundle_dir: &Path) -> io::Result<Option<MergeManifest>> {
+fn read_manifest(bundle_dir: &Path) -> io::Result<Option<MergeManifest>> {
     let Some(contents) = read_optional_to_string(&manifest_path(bundle_dir))? else {
         return Ok(None);
     };
@@ -378,7 +381,7 @@ fn sanitize_manifest(mut manifest: MergeManifest) -> MergeManifest {
     manifest
 }
 
-pub fn build_manifest_from_bundle(
+pub(crate) fn build_manifest_from_bundle(
     bundle_dir: &Path,
     final_output: Option<&str>,
 ) -> io::Result<MergeManifest> {

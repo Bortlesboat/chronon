@@ -7,8 +7,8 @@ use bindings::{inline_arguments, push_omitted_marker, render_bindings_section};
 use chronon::value_render::output_width;
 use layout::{continuation_connector, ARGUMENTS_TITLE, GLOBALS_TITLE, LOCALS_TITLE};
 
-pub fn format_frame_locals(
-    locals: &chronon::python::FrameLocals,
+pub(in crate::cli::commands) fn format_frame_locals(
+    locals: &chronon_unwind::FrameLocals,
     is_last_frame: bool,
     no_truncate: bool,
 ) -> Vec<String> {

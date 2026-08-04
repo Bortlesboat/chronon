@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone)]
 /// A single frame from a stored sample.
-pub struct Frame {
+pub(crate) struct Frame {
     pub(super) shared: Arc<SharedProfileData>,
     pub(super) frame_idx: u32,
 }
@@ -124,7 +124,7 @@ impl Frame {
 #[pyclass(module = "chronon.types", frozen, eq, from_py_object)]
 #[derive(Clone)]
 /// A single stored thread sample from a binary profile.
-pub struct Sample {
+pub(crate) struct Sample {
     pub(super) shared: Arc<SharedProfileData>,
     pub(super) sample: ProfileSample,
 }
@@ -194,7 +194,7 @@ impl_thread_flag_getters!(Sample, sample.status;
 #[pyclass(module = "chronon.types", from_py_object)]
 #[derive(Clone)]
 /// Iterator over the frames in a stored sample.
-pub struct FrameIter {
+pub(crate) struct FrameIter {
     pub(super) sample: Sample,
     pub(super) index: usize,
 }
@@ -228,57 +228,57 @@ impl FrameIter {
 #[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// Collapsed stack plus aggregated sample count.
-pub struct CollapsedStack {
+pub(crate) struct CollapsedStack {
     #[pyo3(get)]
-    pub stack: String,
+    pub(super) stack: String,
     #[pyo3(get)]
-    pub count: u64,
+    pub(super) count: u64,
 }
 
 #[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// Column-range sample counts for one opcode occurrence.
-pub struct OpcodePosition {
+pub(crate) struct OpcodePosition {
     #[pyo3(get)]
-    pub column: i32,
+    pub(super) column: i32,
     #[pyo3(get)]
-    pub end_column: i32,
+    pub(super) end_column: i32,
     #[pyo3(get)]
-    pub count: u64,
+    pub(super) count: u64,
 }
 
 #[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// Aggregated opcode counts for a single source line.
-pub struct LineOpcodeStat {
+pub(crate) struct LineOpcodeStat {
     #[pyo3(get)]
-    pub line: i32,
+    pub(super) line: i32,
     #[pyo3(get)]
-    pub opcode: u8,
+    pub(super) opcode: u8,
     #[pyo3(get)]
-    pub count: u64,
+    pub(super) count: u64,
     #[pyo3(get)]
-    pub positions: Vec<OpcodePosition>,
+    pub(super) positions: Vec<OpcodePosition>,
 }
 
 #[pyclass(module = "chronon.types", frozen, eq, hash, from_py_object)]
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 /// Counts of runtime state flags across the selected samples.
-pub struct RuntimeStats {
+pub(crate) struct RuntimeStats {
     #[pyo3(get)]
-    pub total_samples: u64,
+    pub(super) total_samples: u64,
     #[pyo3(get)]
-    pub gil_held: u64,
+    pub(super) gil_held: u64,
     #[pyo3(get)]
-    pub gil_requested: u64,
+    pub(super) gil_requested: u64,
     #[pyo3(get)]
-    pub on_cpu: u64,
+    pub(super) on_cpu: u64,
     #[pyo3(get)]
-    pub cpu_unknown: u64,
+    pub(super) cpu_unknown: u64,
     #[pyo3(get)]
-    pub has_exception: u64,
+    pub(super) has_exception: u64,
     #[pyo3(get)]
-    pub gc_samples: u64,
+    pub(super) gc_samples: u64,
 }
 
 impl From<StatusCounts> for RuntimeStats {
@@ -347,17 +347,17 @@ impl RuntimeStats {
 #[pyclass(module = "chronon.types", frozen, eq, from_py_object)]
 #[derive(Clone, PartialEq, Eq)]
 /// Heatmap-ready aggregates for a source file.
-pub struct HeatmapData {
+pub(crate) struct HeatmapData {
     #[pyo3(get)]
-    pub cumulative_line_times: HashMap<i32, u64>,
+    pub(super) cumulative_line_times: HashMap<i32, u64>,
     #[pyo3(get)]
-    pub self_line_times: HashMap<i32, u64>,
+    pub(super) self_line_times: HashMap<i32, u64>,
     #[pyo3(get)]
-    pub opcode_stats: Vec<LineOpcodeStat>,
+    pub(super) opcode_stats: Vec<LineOpcodeStat>,
     #[pyo3(get)]
-    pub runtime_stats: RuntimeStats,
+    pub(super) runtime_stats: RuntimeStats,
     #[pyo3(get)]
-    pub collapsed_stacks: Vec<CollapsedStack>,
+    pub(super) collapsed_stacks: Vec<CollapsedStack>,
 }
 
 #[pymethods]
@@ -376,10 +376,20 @@ impl HeatmapData {
 
 #[pyclass(module = "chronon.types", unsendable)]
 /// Iterator over stored samples in a binary profile.
-pub struct SampleIter {
-    pub(super) shared: Arc<SharedProfileData>,
-    pub(super) stream: SampleCursor,
-    pub(super) yielded: usize,
+pub(crate) struct SampleIter {
+    shared: Arc<SharedProfileData>,
+    stream: SampleCursor,
+    yielded: usize,
+}
+
+impl SampleIter {
+    pub(super) fn new(shared: Arc<SharedProfileData>) -> Result<Self, ProfileError> {
+        Ok(Self {
+            stream: shared.reader.samples()?,
+            shared,
+            yielded: 0,
+        })
+    }
 }
 
 impl SampleIter {

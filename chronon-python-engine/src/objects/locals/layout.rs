@@ -13,59 +13,59 @@ const DICT_KEYS_SPLIT: u8 = 2;
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 const ISIZE_BYTES: usize = std::mem::size_of::<isize>();
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DictKeysLayout {
-    pub dk_log2_index_bytes: usize,
-    pub dk_kind: usize,
-    pub dk_nentries: usize,
-    pub dk_indices: usize,
+#[derive(Clone, Copy)]
+pub(super) struct DictKeysLayout {
+    pub(super) dk_log2_index_bytes: usize,
+    pub(super) dk_kind: usize,
+    pub(super) dk_nentries: usize,
+    pub(super) dk_indices: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DictEntryLayout {
-    pub key: usize,
-    pub value: usize,
-    pub size: usize,
+#[derive(Clone, Copy)]
+pub(super) struct DictEntryLayout {
+    pub(super) key: usize,
+    pub(super) value: usize,
+    pub(super) size: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SetObjectLayout {
-    pub used: usize,
-    pub mask: usize,
-    pub table: usize,
+#[derive(Clone, Copy)]
+pub(super) struct SetObjectLayout {
+    pub(super) used: usize,
+    pub(super) mask: usize,
+    pub(super) table: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SetEntryLayout {
-    pub key: usize,
-    pub hash: usize,
-    pub size: usize,
+#[derive(Clone, Copy)]
+pub(super) struct SetEntryLayout {
+    pub(super) key: usize,
+    pub(super) hash: usize,
+    pub(super) size: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TypeObjectLayout {
-    pub tp_name: usize,
-    pub tp_basicsize: usize,
-    pub tp_flags: usize,
-    pub tp_flags_from_debug_offsets: bool,
-    pub tp_dict: usize,
-    pub tp_descr_set: usize,
-    pub tp_dictoffset: usize,
-    pub tp_mro: usize,
+#[derive(Clone, Copy)]
+pub(super) struct TypeObjectLayout {
+    pub(super) tp_name: usize,
+    pub(super) tp_basicsize: usize,
+    pub(super) tp_flags: usize,
+    pub(super) tp_flags_from_debug_offsets: bool,
+    pub(super) tp_dict: usize,
+    pub(super) tp_descr_set: usize,
+    pub(super) tp_dictoffset: usize,
+    pub(super) tp_mro: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct MemberDescriptorLayout {
-    pub d_member: usize,
-    pub size: usize,
+#[derive(Clone, Copy)]
+pub(super) struct MemberDescriptorLayout {
+    pub(super) d_member: usize,
+    pub(super) size: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct MemberDefLayout {
-    pub typ: usize,
-    pub offset: usize,
-    pub flags: usize,
-    pub size: usize,
+#[derive(Clone, Copy)]
+pub(super) struct MemberDefLayout {
+    pub(super) typ: usize,
+    pub(super) offset: usize,
+    pub(super) flags: usize,
+    pub(super) size: usize,
 }
 
 #[repr(C)]
@@ -147,18 +147,6 @@ struct SetEntry {
 }
 
 #[repr(C)]
-struct PyVarObjectPrefixFallback {
-    ob_base: PyObjectPrefixFallback,
-    ob_size: isize,
-}
-
-#[repr(C)]
-struct TypeObjectPrefixFallback {
-    ob_base: PyVarObjectPrefixFallback,
-    payload: TypeObjectPayload,
-}
-
-#[repr(C)]
 struct TypeObjectPayload {
     tp_name: usize,
     tp_basicsize: isize,
@@ -201,12 +189,6 @@ struct TypeObjectPayload {
     tp_is_gc: usize,
     tp_bases: usize,
     tp_mro: usize,
-}
-
-#[repr(C)]
-struct PyMemberDescrObjectPrefix {
-    ob_base: PyObjectPrefixFallback,
-    payload: PyMemberDescrObjectPayload,
 }
 
 #[repr(C)]
@@ -324,7 +306,7 @@ struct HeapTypeObjectPayload {
 const PY_MEMBER_T_OBJECT_EX: i32 = 16;
 const PY_MEMBER_RELATIVE_SLOT_FLAG: i32 = 1 << 3;
 
-pub(crate) fn dict_keys_layout(offsets: &PyDebugOffsets) -> DictKeysLayout {
+pub(super) fn dict_keys_layout(offsets: &PyDebugOffsets) -> DictKeysLayout {
     if offsets.minor_version() >= PY_MINOR_WITH_DICTKEYS_MUTEX_LAYOUT {
         // CPython 3.13+ uses compatible offsets for these fields in both GIL and
         // free-threaded builds; `dk_mutex` occupies the byte that was padding.
@@ -344,7 +326,7 @@ pub(crate) fn dict_keys_layout(offsets: &PyDebugOffsets) -> DictKeysLayout {
     }
 }
 
-pub(crate) fn dict_values_values_offset(offsets: &PyDebugOffsets) -> usize {
+pub(super) fn dict_values_values_offset(offsets: &PyDebugOffsets) -> usize {
     if offsets.minor_version() >= PY_MINOR_WITH_COMPACT_UNICODE_DICT_VALUES_LAYOUT {
         std::mem::offset_of!(DictValuesV313, values)
     } else {
@@ -352,7 +334,7 @@ pub(crate) fn dict_values_values_offset(offsets: &PyDebugOffsets) -> usize {
     }
 }
 
-pub(crate) fn dict_values_size_valid_offsets(offsets: &PyDebugOffsets) -> Option<(usize, usize)> {
+pub(super) fn dict_values_size_valid_offsets(offsets: &PyDebugOffsets) -> Option<(usize, usize)> {
     if offsets.minor_version() >= PY_MINOR_WITH_COMPACT_UNICODE_DICT_VALUES_LAYOUT {
         Some((
             std::mem::offset_of!(DictValuesV313, size),
@@ -363,7 +345,7 @@ pub(crate) fn dict_values_size_valid_offsets(offsets: &PyDebugOffsets) -> Option
     }
 }
 
-pub(crate) fn dict_entry_layout(kind: u8) -> DictEntryLayout {
+pub(super) fn dict_entry_layout(kind: u8) -> DictEntryLayout {
     match kind {
         // DICT_KEYS_UNICODE / DICT_KEYS_SPLIT
         // For split dicts value comes from ma_values; `value` offset here is
@@ -382,7 +364,7 @@ pub(crate) fn dict_entry_layout(kind: u8) -> DictEntryLayout {
     }
 }
 
-pub(crate) fn set_object_layout(offsets: &PyDebugOffsets) -> SetObjectLayout {
+pub(super) fn set_object_layout(offsets: &PyDebugOffsets) -> SetObjectLayout {
     if let Some(set_object) = offsets.set_object {
         SetObjectLayout {
             used: set_object.used.as_usize(),
@@ -401,7 +383,7 @@ pub(crate) fn set_object_layout(offsets: &PyDebugOffsets) -> SetObjectLayout {
     }
 }
 
-pub(crate) fn set_entry_layout() -> SetEntryLayout {
+pub(super) fn set_entry_layout() -> SetEntryLayout {
     SetEntryLayout {
         key: std::mem::offset_of!(SetEntry, key),
         hash: std::mem::offset_of!(SetEntry, hash),
@@ -409,7 +391,7 @@ pub(crate) fn set_entry_layout() -> SetEntryLayout {
     }
 }
 
-pub(crate) fn type_object_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
+pub(super) fn type_object_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
     let fallback = type_object_fallback_layout(offsets);
     TypeObjectLayout {
         tp_name: offsets.type_object.tp_name.as_usize(),
@@ -430,10 +412,7 @@ pub(crate) fn type_object_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
 }
 
 fn type_object_fallback_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
-    let payload = pyvar_object_payload_offset(
-        offsets,
-        std::mem::offset_of!(TypeObjectPrefixFallback, payload),
-    );
+    let payload = pyvar_object_payload_offset(offsets);
 
     TypeObjectLayout {
         tp_name: payload + std::mem::offset_of!(TypeObjectPayload, tp_name),
@@ -447,19 +426,16 @@ fn type_object_fallback_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
     }
 }
 
-fn pyobject_payload_offset(offsets: &PyDebugOffsets, _fallback: usize) -> usize {
+fn pyobject_payload_offset(offsets: &PyDebugOffsets) -> usize {
     offsets.pyobject.size.as_usize()
 }
 
-fn pyvar_object_payload_offset(offsets: &PyDebugOffsets, _fallback: usize) -> usize {
+fn pyvar_object_payload_offset(offsets: &PyDebugOffsets) -> usize {
     offsets.pyobject.size.as_usize() + ISIZE_BYTES
 }
 
-pub(crate) fn member_descriptor_layout(offsets: &PyDebugOffsets) -> MemberDescriptorLayout {
-    let payload = pyobject_payload_offset(
-        offsets,
-        std::mem::offset_of!(PyMemberDescrObjectPrefix, payload),
-    );
+pub(super) fn member_descriptor_layout(offsets: &PyDebugOffsets) -> MemberDescriptorLayout {
+    let payload = pyobject_payload_offset(offsets);
     let d_member = payload + std::mem::offset_of!(PyMemberDescrObjectPayload, d_member);
     MemberDescriptorLayout {
         d_member,
@@ -467,7 +443,7 @@ pub(crate) fn member_descriptor_layout(offsets: &PyDebugOffsets) -> MemberDescri
     }
 }
 
-pub(crate) fn member_def_layout() -> MemberDefLayout {
+pub(super) fn member_def_layout() -> MemberDefLayout {
     MemberDefLayout {
         typ: std::mem::offset_of!(PyMemberDefPrefix, typ),
         offset: std::mem::offset_of!(PyMemberDefPrefix, offset),
@@ -476,7 +452,7 @@ pub(crate) fn member_def_layout() -> MemberDefLayout {
     }
 }
 
-pub(crate) fn member_def_is_absolute_object_slot(
+pub(super) fn member_def_is_absolute_object_slot(
     member_type: i32,
     member_flags: i32,
     member_offset: isize,
@@ -486,7 +462,7 @@ pub(crate) fn member_def_is_absolute_object_slot(
         && member_offset >= 0
 }
 
-pub(crate) fn heap_type_cached_keys_offset(offsets: &PyDebugOffsets) -> usize {
+pub(super) fn heap_type_cached_keys_offset(offsets: &PyDebugOffsets) -> usize {
     // Python 3.15 exports this directly. Older layouts do not, but they do
     // export `PyTypeObject` size, so the heap-type payload prefix can still
     // locate `ht_cached_keys` without baking in byte offsets.
@@ -624,7 +600,8 @@ mod tests {
         // GIVEN
         let mut offsets = crate::offsets::test_offsets();
         offsets.heap_type_object = None;
-        let Some(size) = NonZeroUsize::new(std::mem::size_of::<TypeObjectPrefixFallback>()) else {
+        let type_object_size = 1024;
+        let Some(size) = NonZeroUsize::new(type_object_size) else {
             panic!("test type object prefix must be nonempty");
         };
         offsets.type_object.size = crate::offsets::RemoteStructSize::new(size);
@@ -632,8 +609,7 @@ mod tests {
         // WHEN / THEN
         assert_eq!(
             heap_type_cached_keys_offset(&offsets),
-            std::mem::size_of::<TypeObjectPrefixFallback>()
-                + std::mem::offset_of!(HeapTypeObjectPayload, ht_cached_keys)
+            type_object_size + std::mem::offset_of!(HeapTypeObjectPayload, ht_cached_keys)
         );
     }
 

@@ -9,8 +9,8 @@ use super::layout::{
     MIN_VALUE_WIDTH, MULTILINE_VALUE_INDENT, SECTION_INDENT,
 };
 use chronon::value_render::{
-    multiline, render_name, render_preview, render_styled, style_delimiter, style_separator,
-    style_truncation, Rendered,
+    multiline, render_name, render_preview, style_delimiter, style_separator, style_truncation,
+    Rendered,
 };
 
 fn style_section_title(title: &str) -> String {
@@ -104,7 +104,7 @@ fn push_binding_lines(
     let value = if no_truncate || rendered.width <= budget {
         rendered.styled
     } else {
-        render_styled(&binding.value, budget)
+        render_preview(&binding.value, budget).styled
     };
     lines.push(format!(
         "{}{}{}{}: {}",
@@ -206,9 +206,11 @@ pub(super) fn push_omitted_marker(lines: &mut Vec<String>, connector: &str, is_g
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon::preview::{AtomKind, Bounded, Edge, Omitted, Preview, ScalarPreview};
-    use chronon::value_render::strip_ansi;
-    use chronon::NodeKind;
+    use chronon_python_engine::preview::{
+        AtomKind, Bounded, Edge, Omitted, Preview, ScalarPreview,
+    };
+    use chronon_python_engine::NodeKind;
+    use chronon_test_support::strip_ansi;
 
     fn strip_ansi_lines(lines: Vec<String>) -> Vec<String> {
         lines.into_iter().map(|line| strip_ansi(&line)).collect()

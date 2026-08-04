@@ -22,9 +22,9 @@ impl FrameReadBuffer {
 }
 
 /// Parsed `_PyInterpreterFrame` captured before the frame walker asks for it.
-pub(crate) struct FrameSnapshot {
-    pub(crate) addr: FrameAddr,
-    pub(crate) frame: RemoteInterpreterFrame,
+pub(super) struct FrameSnapshot {
+    pub(super) addr: FrameAddr,
+    pub(super) frame: RemoteInterpreterFrame,
 }
 
 /// Parsed `PyThreadState` captured by a speculative sample read.
@@ -64,7 +64,7 @@ impl ThreadStateSnapshot {
     }
 
     #[must_use]
-    pub(crate) fn into_parts(self) -> (RemoteThreadState, Option<FrameSnapshot>) {
+    pub(super) fn into_parts(self) -> (RemoteThreadState, Option<FrameSnapshot>) {
         (self.state, self.top_frame)
     }
 }
@@ -76,7 +76,7 @@ mod tests {
 
     #[test]
     fn thread_snapshot_ignores_stale_predicted_frame() -> chronon_process::Result<()> {
-        let mut debug_offsets = crate::test_debug_offsets();
+        let mut debug_offsets = chronon_python_engine::offsets::test_support::debug_offsets();
         debug_offsets.thread_state.size = chronon_python_engine::offsets::RemoteStructSize::new(
             std::num::NonZeroUsize::new(SIZEOF_THREAD_STATE)
                 .expect("nonzero thread-state test size"),
@@ -86,7 +86,7 @@ mod tests {
         let tstate_addr = ThreadStateAddr::new(0xCAFE);
         let current_frame = FrameAddr::new(0x1000);
         let predicted_frame = FrameAddr::new(0x2000);
-        let read_spec = RemoteThreadState::read_spec(&debug_offsets)?;
+        let read_spec = RemoteThreadStateReadSpec::new(&debug_offsets)?;
         let mut thread_buffer = [0; SIZEOF_THREAD_STATE];
         let frame_offset = debug_offsets.thread_state.current_frame.as_usize();
         thread_buffer[frame_offset..frame_offset + std::mem::size_of::<usize>()]

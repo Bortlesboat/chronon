@@ -745,7 +745,7 @@ const OPCODES_3_15: OpcodeNameTable = {
     t
 };
 
-pub(crate) fn opcode_table(major: u8, minor: u8) -> Option<&'static OpcodeNameTable> {
+pub(super) fn opcode_table(major: u8, minor: u8) -> Option<&'static OpcodeNameTable> {
     match (major, minor) {
         (3, 12) => Some(&OPCODES_3_12),
         (3, 13) => Some(&OPCODES_3_13),
@@ -756,6 +756,6 @@ pub(crate) fn opcode_table(major: u8, minor: u8) -> Option<&'static OpcodeNameTa
 }
 
 #[inline]
-pub(crate) fn opcode_name(major: u8, minor: u8, opcode: u8) -> Option<&'static str> {
+pub(super) fn opcode_name(major: u8, minor: u8, opcode: u8) -> Option<&'static str> {
     opcode_table(major, minor).and_then(|t| t[opcode as usize])
 }

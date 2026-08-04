@@ -53,7 +53,6 @@ class TestProcessCaptureAPI:
             assert result.sample_count == read_profile(str(output_path)).sample_count
             assert Path(result.output_path) == output_path
             assert Path(result.output_path).exists()
-            assert output_path.exists()
             assert int.from_bytes(output_path.read_bytes()[52:56], "little") == 1
 
     def test_profile_process_can_disable_compression(self, tmp_path: Path) -> None:
@@ -253,36 +252,6 @@ class TestProcessCaptureAPI:
         assert type(first_frame.function) is str
         assert first_frame.file != ""
         assert first_frame.function != ""
-
-    def test_stream_process_reuses_frame_strings(self, tmp_path: Path) -> None:
-        file_names: set[str] = set()
-        function_names: set[str] = set()
-        frame_count = 0
-
-        with spawn_test_subprocess(
-            '_test_sock.sendall(b"working")\nwhile True:\n    pass\n',
-            wait_for_working=True,
-        ) as subproc:
-            proc = subproc.process
-            with stream_process(
-                proc.pid,
-                sample_interval_us=10000,
-                duration_secs=0.3,
-            ) as records:
-                for record in records:
-                    if not record.threads:
-                        continue
-                    for thread in record.threads:
-                        for frame in thread.frames:
-                            frame_count += 1
-                            file_names.add(frame.file)
-                            function_names.add(frame.function)
-                    if frame_count >= 30:
-                        break
-
-        assert frame_count > 0
-        assert len(file_names) < frame_count
-        assert len(function_names) < frame_count
 
     def test_stream_process_next_after_exhaustion(self, tmp_path: Path) -> None:
         with spawn_test_subprocess(

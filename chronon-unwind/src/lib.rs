@@ -22,9 +22,7 @@
 //! **Linux core file, Python frames only** -- Use [`RemoteUnwinder`].
 //! Reads from a core file, no live process needed.
 //!
-//! **Linux core file, Python + native frames** -- Use
-//! `CoreFileUnwinder`, then call `.into_native()?` to enable hybrid mode
-//! before initializing.
+//! **Linux core file, Python + native frames** -- Use `CoreFileUnwinder`.
 //!
 //! All variants follow the same protocol: create the unwinder (which
 //! discovers the Python runtime and parses debug offsets), initialize it
@@ -33,10 +31,10 @@
 //! # Python-only stacks from a live process
 //!
 //! ```rust,no_run
-//! use chronon_unwind::{PythonUnwinder, ThreadSelection};
+//! use chronon_unwind::{PythonUnwinder, ThreadSelection, UnwinderConfig};
 //!
 //! let pid = 12345;
-//! let mut unwinder = PythonUnwinder::new(pid)?
+//! let mut unwinder = PythonUnwinder::with_config(pid, UnwinderConfig::default())?
 //!     .init(ThreadSelection::AllThreads)?;
 //!
 //! let interpreters = unwinder.get_stack_trace()?;
@@ -66,9 +64,9 @@
 //! Use [`ThreadSelection::OnlyActive`] to skip idle threads and reduce noise:
 //!
 //! ```rust,no_run
-//! use chronon_unwind::{PythonUnwinder, ThreadSelection};
+//! use chronon_unwind::{PythonUnwinder, ThreadSelection, UnwinderConfig};
 //!
-//! let mut unwinder = PythonUnwinder::new(12345)?
+//! let mut unwinder = PythonUnwinder::with_config(12345, UnwinderConfig::default())?
 //!     .init(ThreadSelection::OnlyActive)?;
 //!
 //! for thread in unwinder.get_stack_trace()?.into_iter().flat_map(|i| i.threads) {
@@ -91,7 +89,7 @@
 //!
 //! # How do I tune the profiler?
 //!
-//! Pass an [`UnwinderConfig`] to `with_config()` instead of using `new()`.
+//! Pass an [`UnwinderConfig`] to `with_config()` when constructing the unwinder.
 //! The most useful knobs:
 //!
 //! ```rust,no_run
@@ -112,7 +110,7 @@
 //!     },
 //!     python: PythonUnwindConfig {
 //!         // Cache resolved frames across samples (faster, uses more memory).
-//!         cache_frames: true,
+//!         frame_cache: Some(FrameCacheConfig::default()),
 //!         // Include bytecode opcode in each frame.
 //!         opcodes: true,
 //!         ..Default::default()
@@ -121,15 +119,15 @@
 //! };
 //!
 //! let mut unwinder = PythonUnwinder::with_config(12345, cfg)?;
-//! // Enable the frame cache (requires cache_frames: true above).
-//! unwinder.enable_frame_cache_with_config(FrameCacheConfig::default());
 //! println!("pid={} python={:?}", unwinder.pid(), unwinder.python_version());
 //!
 //! let mut initialized = unwinder.init(ThreadSelection::AllThreads)?;
 //! let sample = initialized.get_stack_trace()?;
 //! for thread in sample.into_iter().flat_map(|i| i.threads) {
 //!     if let Some(top) = thread.stack.iter_all().next() {
-//!         println!("top: {}:{:?} {}", top.file_name(), top.line(), top.func_name());
+//!         if let Some(top) = top.as_python() {
+//!             println!("top: {}:{} {}", top.file_name, top.location.lineno, top.func_name);
+//!         }
 //!     }
 //! }
 //! # Ok::<(), chronon_unwind::Error>(())
@@ -142,18 +140,27 @@
 //! ```rust,no_run
 //! # #[cfg(any(target_os = "linux", target_os = "macos"))]
 //! # {
-//! use chronon_unwind::{HybridUnwinder, ThreadSelection};
+//! use chronon_unwind::{
+//!     FrameRef, HybridUnwinder, NativeUnwindConfig, ThreadSelection, UnwinderConfig,
+//! };
 //!
-//! let mut unwinder = HybridUnwinder::attach(12345)?
+//! let config = UnwinderConfig {
+//!     native: NativeUnwindConfig {
+//!         enabled: true,
+//!         ..Default::default()
+//!     },
+//!     ..Default::default()
+//! };
+//! let mut unwinder = HybridUnwinder::attach_with_config(12345, config)?
 //!     .init(ThreadSelection::AllThreads)?;
 //!
 //! let sample = unwinder.get_stack_trace()?;
 //! for thread in sample.into_iter().flat_map(|i| i.threads) {
 //!     for frame in thread.stack.iter_all() {
-//!         if let Some(py) = frame.as_python() {
-//!             println!("  [py]     {}:{} {}", py.file_name, py.location.lineno, py.func_name);
-//!         } else {
-//!             println!("  [native] {}:{:?}", frame.file_name(), frame.line());
+//!         match frame {
+//!             FrameRef::Python(py) =>
+//!                 println!("  [py]     {}:{} {}", py.file_name, py.location.lineno, py.func_name),
+//!             FrameRef::Native(native) => println!("  [native] 0x{:x}", native.pc),
 //!         }
 //!     }
 //! }
@@ -172,10 +179,14 @@
 //! # #[cfg(target_os = "linux")]
 //! # {
 //! use chronon_process::LibDiscoveryMethod;
-//! use chronon_unwind::{RemoteUnwinder, ThreadSelection};
+//! use chronon_unwind::{PythonUnwinder, ThreadSelection, UnwinderConfig};
 //!
 //! let path = std::path::Path::new("python.core");
-//! let mut unwinder = RemoteUnwinder::from_core_file(path, LibDiscoveryMethod::Auto)?
+//! let mut unwinder = PythonUnwinder::from_core_file_with_config(
+//!     path,
+//!     LibDiscoveryMethod::Auto,
+//!     UnwinderConfig::default(),
+//! )?
 //!     .init(ThreadSelection::AllThreads)?;
 //!
 //! for thread in unwinder.get_stack_trace()?.into_iter().flat_map(|i| i.threads) {
@@ -194,26 +205,34 @@
 //!
 //! # Post-mortem: hybrid stacks from a Linux core file
 //!
-//! Get both Python and native frames from a Linux core file by first
-//! creating a core-file unwinder and then enabling native mode:
+//! Get both Python and native frames from a Linux core file:
 //!
 //! ```rust,no_run
 //! # #[cfg(target_os = "linux")]
 //! # {
 //! use chronon_process::LibDiscoveryMethod;
-//! use chronon_unwind::{CoreFileUnwinder, ThreadSelection};
+//! use chronon_unwind::{
+//!     CoreFileUnwinder, FrameRef, NativeUnwindConfig, ThreadSelection, UnwinderConfig,
+//! };
 //!
 //! let path = std::path::Path::new("python.core");
-//! let mut unwinder = CoreFileUnwinder::from_core_file_with_native(path, LibDiscoveryMethod::Auto)?
-//!     .into_native()?
+//! let config = UnwinderConfig {
+//!     native: NativeUnwindConfig { enabled: true, ..Default::default() },
+//!     ..Default::default()
+//! };
+//! let mut unwinder = CoreFileUnwinder::from_core_file_with_config(
+//!     path,
+//!     LibDiscoveryMethod::Auto,
+//!     config,
+//! )?
 //!     .init(ThreadSelection::AllThreads)?;
 //!
 //! for thread in unwinder.get_stack_trace()?.into_iter().flat_map(|i| i.threads) {
 //!     for frame in thread.stack.iter_all() {
-//!         if let Some(py) = frame.as_python() {
-//!             println!("  [py]     {}:{} {}", py.file_name, py.location.lineno, py.func_name);
-//!         } else {
-//!             println!("  [native] {}:{:?}", frame.file_name(), frame.line());
+//!         match frame {
+//!             FrameRef::Python(py) =>
+//!                 println!("  [py]     {}:{} {}", py.file_name, py.location.lineno, py.func_name),
+//!             FrameRef::Native(native) => println!("  [native] 0x{:x}", native.pc),
 //!         }
 //!     }
 //! }
@@ -230,9 +249,9 @@
 //! exception, etc.:
 //!
 //! ```rust,no_run
-//! use chronon_unwind::{PythonUnwinder, ThreadSelection, ThreadStatus};
+//! use chronon_unwind::{PythonUnwinder, ThreadSelection, ThreadStatus, UnwinderConfig};
 //!
-//! let mut unwinder = PythonUnwinder::new(12345)?
+//! let mut unwinder = PythonUnwinder::with_config(12345, UnwinderConfig::default())?
 //!     .init(ThreadSelection::AllThreads)?;
 //!
 //! for thread in unwinder.get_stack_trace()?.into_iter().flat_map(|i| i.threads) {
@@ -248,112 +267,65 @@
 //! }
 //! # Ok::<(), chronon_unwind::Error>(())
 //! ```
-pub use chronon_process::{attach, MockProcess, Pid, Process, ProcessMemory, RemoteRead};
-pub mod cache;
-pub mod python;
-pub mod stats;
-pub mod types;
-pub mod unwinder;
+pub(crate) use chronon_process::ProcessMemory;
+mod cache;
+mod python;
+mod stats;
+mod types;
+mod unwinder;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub mod native;
+mod native;
 
-pub use cache::{
-    CodeObjectCache, CodeObjectCacheStats, FrameCache, FrameCacheConfig, FrameCacheStats,
-    TLBCCacheStats,
-};
+pub use cache::{CodeObjectCacheStats, FrameCacheConfig, FrameCacheStats, TLBCCacheStats};
 
-pub use chronon_python_engine::constants::{
-    DEFAULT_NATIVE_STACK_SIZE, FRAME_CACHE_MAX_FRAMES, INTERP_STATE_BUFFER_SIZE, MAX_PYLONG_DIGITS,
-};
-pub use chronon_python_engine::PythonRuntime;
-pub use chronon_python_engine::{FrameInfo, LocationInfo, SYNTHETIC_FILENAME};
-pub use chronon_python_engine::{ProfilingMode, ThreadSelection};
+pub use chronon_python_engine::LocalRenderMode;
+pub use chronon_python_engine::{FrameInfo, LocationInfo};
 
 // Re-export process types
-pub use chronon_process::{Error, ErrorContext, Result};
-pub use chronon_process::{NativeThreadId, RemoteAddress, StructOffset};
+pub use chronon_process::NativeThreadId;
+pub use chronon_process::{Error, Result};
 
 // Re-export types that remain in chronon-unwind
+pub use chronon_python_engine::SYNTHETIC_FILENAME;
 pub use python::stack::{ActivityRank, ThreadInfo, ThreadStatus};
+pub use python::FrameLocals;
 pub use stats::{SampleErrorKind, SampleErrorStats};
-pub use types::frame::{
-    FrameList, FrameListAllIter, FrameListAllStackIter, FrameListFlamegraphIter, FrameListIter,
-    FrameRef,
-};
+pub use types::{FrameList, FrameListIter, FrameRef};
 pub use unwinder::{
-    DebugConfig, Initialized, InitializedPythonUnwinder, NativeStackSize, NativeStackSizeError,
-    NativeUnwindConfig, NoNativeCapture, PhaseTimingStats, ProfilingConfig, PythonUnwindConfig,
-    PythonUnwinder, RemoteUnwinder, UnwinderConfig, UnwinderStats, MAX_NATIVE_STACK_SIZE,
+    Initialized, InitializedPythonUnwinder, NativeStackSize, NativeStackSizeError,
+    NativeUnwindConfig, PhaseTimingStats, ProfilingConfig, ProfilingMode, PythonUnwindConfig,
+    PythonUnwinder, RemoteUnwinder, ThreadSelection, Uninitialized, UnwinderConfig, UnwinderStats,
 };
 
 #[cfg(target_os = "linux")]
-pub use unwinder::{
-    CoreFileUnwinder, HybridUnwinder, InitializedHybridCoreFileUnwinder, InitializedHybridUnwinder,
-};
+pub use unwinder::{CoreFileUnwinder, HybridUnwinder, InitializedHybridUnwinder};
 
 #[cfg(target_os = "macos")]
 pub use unwinder::{HybridUnwinder, InitializedHybridUnwinder, MACOS_EAGER_MODULE_REFRESH_SAMPLES};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::{
-    CapturedWhileStopped, HybridFrame, HybridStack, LiveNativeCapture, NativeConfig, NativeFrame,
-    NativeStack, NativeSymbol, NativeSymbolFlags, NativeUnwinder, NativeUnwinderStats,
-    ReadyToUnwind, SourceLocation, SymbolizerWrapper,
+    HybridFrame, NativeFrame, NativeStack, NativeSymbol, NativeSymbolFlags, NativeUnwinder,
+    NativeUnwinderStats, SourceLocation,
 };
 
+#[cfg(target_os = "macos")]
+pub use native::get_thread_identifier;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use native::RDebugReader;
+
 #[cfg(target_os = "linux")]
-pub use native::{CoreFileCapture, CoreModuleLoader, LinuxLiveCapture};
+pub use native::{CoreFileCapture, LinuxLiveCapture};
 
 #[cfg(target_os = "macos")]
 pub use native::MacOSLiveCapture;
 
-#[cfg(target_os = "macos")]
-pub use chronon_suspend::ProcessController;
-
 #[cfg(target_os = "linux")]
-pub use chronon_process::LinuxProcess;
-
-#[cfg(target_os = "linux")]
-pub use chronon_process::{CoreFileProcess, CoreThreadState, LibDiscoveryMethod, SharedLibrary};
-
-#[cfg(target_os = "macos")]
-pub use chronon_process::MacOSProcess;
-
-#[cfg(test)]
-pub(crate) fn test_debug_offsets() -> chronon_python_engine::offsets::PyDebugOffsets {
-    use chronon_python_engine::constants::{
-        SIZEOF_BYTES_OBJ, SIZEOF_CODE_OBJ, SIZEOF_GC_RUNTIME_STATE, SIZEOF_GEN_OBJ,
-        SIZEOF_INTERP_FRAME, SIZEOF_LONG_OBJ, SIZEOF_THREAD_STATE, SIZEOF_TYPE_OBJ,
-        SIZEOF_UNICODE_OBJ,
-    };
-
-    let mut wire = chronon_python_engine::offsets::v315::PyDebugOffsets315 {
-        cookie: *chronon_python_engine::offsets::PY_DEBUG_COOKIE,
-        version: (3 << 24) | (15 << 16) | 0xF0,
-        ..Default::default()
-    };
-    wire.runtime_state.size = 1;
-    wire.interpreter_state.size = INTERP_STATE_BUFFER_SIZE as u64;
-    wire.thread_state.size = SIZEOF_THREAD_STATE as u64;
-    wire.interpreter_frame.size = SIZEOF_INTERP_FRAME as u64;
-    wire.code_object.size = SIZEOF_CODE_OBJ as u64;
-    wire.pyobject.size = std::mem::size_of::<usize>() as u64;
-    wire.type_object.size = SIZEOF_TYPE_OBJ as u64;
-    wire.heap_type_object.size = SIZEOF_TYPE_OBJ as u64;
-    wire.tuple_object.size = 64;
-    wire.list_object.size = 64;
-    wire.set_object.size = 64;
-    wire.dict_object.size = 64;
-    wire.float_object.size = 64;
-    wire.long_object.size = SIZEOF_LONG_OBJ as u64;
-    wire.bytes_object.size = SIZEOF_BYTES_OBJ as u64;
-    wire.unicode_object.size = SIZEOF_UNICODE_OBJ as u64;
-    wire.gc.size = SIZEOF_GC_RUNTIME_STATE as u64;
-    wire.gen_object.size = SIZEOF_GEN_OBJ as u64;
-    chronon_python_engine::offsets::v315::convert_to_canonical(&wire)
-        .expect("valid test debug offsets")
-}
+pub use chronon_process::LibDiscoveryMethod;
 
 /// Result of unwinding all threads in an interpreter.
 #[derive(Debug)]
@@ -363,12 +335,13 @@ pub struct InterpreterResult {
 }
 
 /// Why a Python frame walk ended before reaching its expected base frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum IncompleteFrameWalkReason {
-    #[error(
-        "did not reach base frame (expected 0x{expected_base:x}, got 0x{actual:x}); stack memory may be missing"
-    )]
-    BaseFrameNotReached { expected_base: usize, actual: usize },
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+#[error(
+    "did not reach base frame (expected 0x{expected_base:x}, got 0x{actual:x}); stack memory may be missing"
+)]
+pub struct IncompleteFrameWalkReason {
+    expected_base: usize,
+    actual: usize,
 }
 
 /// Borrowed output from the streaming thread-sampling API.
@@ -376,7 +349,6 @@ pub enum IncompleteFrameWalkReason {
 /// Python-owned threads carry `Some(interpreter_id)`. Pure native threads that
 /// are not registered with a Python interpreter carry `None`; they also have no
 /// frame-walk incompleteness reason.
-#[derive(Clone, Copy, Debug)]
 pub struct ThreadSample<'a> {
     pub interpreter_id: Option<i64>,
     pub thread_id: NativeThreadId,

@@ -6,16 +6,16 @@
 //! /proc/maps for module discovery. On macOS, uses Mach APIs for thread state
 //! capture and dyld for module discovery.
 
-pub mod hybrid;
-pub mod unwinder;
+pub(crate) mod hybrid;
+mod unwinder;
 
+#[cfg(test)]
+pub(crate) use chronon_native_engine::NativeUnwindStopReason;
+pub(crate) use chronon_native_engine::{NativeConfig, NativeFramehopErrorKind};
 pub use chronon_native_engine::{
-    basename_start, is_python_module, path_to_name, CapturedWhileStopped, LiveNativeCapture,
-    ModuleInfoRecord, ModuleSource, NativeConfig, NativeFrame, NativeFramehopErrorKind,
-    NativeStack, NativeSymbol, NativeSymbolFlags, NativeSymbolRef, NativeUnwindStopReason,
-    NativeUnwinderStats, ReadyToUnwind, SourceLocation, SymModule, SymbolizerWrapper, SymbolsRc,
+    NativeFrame, NativeStack, NativeSymbol, NativeSymbolFlags, NativeUnwinderStats, SourceLocation,
 };
-pub use hybrid::{HybridFrame, HybridStack};
+pub use hybrid::HybridFrame;
 pub use unwinder::NativeUnwinder;
 
 #[cfg(target_os = "macos")]
@@ -23,19 +23,12 @@ pub use chronon_native_engine::MacOSLiveCapture;
 #[cfg(target_os = "linux")]
 pub use chronon_native_engine::{CoreFileCapture, LinuxLiveCapture};
 
+#[cfg(target_os = "macos")]
+pub(crate) use chronon_native_engine::find_thread_act;
+#[cfg(target_os = "macos")]
+pub use chronon_native_engine::get_thread_identifier;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub use chronon_native_engine::linux::r_debug;
-#[cfg(target_os = "linux")]
-pub use chronon_native_engine::linux::CoreModuleLoader;
-#[cfg(target_os = "linux")]
-pub use chronon_native_engine::linux::{ModuleInfo as LinuxModuleInfo, ModuleManager};
-
-#[cfg(target_os = "macos")]
-pub use chronon_native_engine::macos::mach;
-#[cfg(target_os = "macos")]
-pub use chronon_native_engine::macos::mach::get_thread_id;
-#[cfg(target_os = "macos")]
-pub use chronon_native_engine::macos::{DyldModuleManager, ModuleInfo as MacOSModuleInfo};
+pub use chronon_native_engine::RDebugReader;

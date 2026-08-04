@@ -9,9 +9,10 @@ use colored::Colorize;
 use chronon::FrameList;
 #[cfg(target_os = "linux")]
 use chronon::UnwinderConfig;
-use chronon::{ActivityRank, NativeThreadId, ProfilingMode, ThreadSelection, ThreadStatus};
 #[cfg(target_os = "linux")]
-use chronon::{CoreFileUnwinder, InitializedHybridCoreFileUnwinder, RemoteUnwinder};
+use chronon::{CoreFileUnwinder, PythonUnwinder, RemoteUnwinder};
+use chronon::{NativeThreadId, ProfilingMode, ThreadSelection, ThreadStatus};
+use chronon_unwind::ActivityRank;
 
 use crate::cli::formatter::{DisplayFilters, FrameFormatter};
 #[cfg(target_os = "linux")]
@@ -25,7 +26,7 @@ use crate::cli::output::{
 };
 use crate::cli::source::SourceProvider;
 use crate::cli::unwinder::AnyUnwinder;
-use crate::cli::unwinder::{InitUnwinder, UninitUnwinder};
+use crate::cli::unwinder::InitUnwinder;
 use crate::cli::CoreLibMethod;
 use crate::cli::PythonVersion;
 use crate::subprocess_tracker::log_subprocess_warning;
@@ -78,14 +79,19 @@ fn dump_native_only_live(
 }
 
 #[cfg(target_os = "linux")]
+type InitializedCoreFileNativeUnwinder = RemoteUnwinder<
+    chronon_process::Process,
+    chronon_unwind::CoreFileCapture<chronon_process::Process>,
+    chronon_unwind::Initialized,
+>;
+
+#[cfg(target_os = "linux")]
 fn try_create_python_aware_core_native_unwinder(
     core_path: &Path,
     lib_method: chronon::LibDiscoveryMethod,
     config: UnwinderConfig,
-) -> chronon::Result<InitializedHybridCoreFileUnwinder> {
-    let mut unwinder = CoreFileUnwinder::from_core_file_with_native(core_path, lib_method)?;
-    unwinder.apply_config(config)?;
-    let unwinder = unwinder.into_native()?;
+) -> chronon::Result<InitializedCoreFileNativeUnwinder> {
+    let unwinder = CoreFileUnwinder::from_core_file_with_config(core_path, lib_method, config)?;
     unwinder.init(ThreadSelection::AllThreads)
 }
 
@@ -141,25 +147,21 @@ fn run_core_native_only_dump(
 }
 
 /// Display settings for dump command.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DumpDisplayOptions {
+#[derive(Default)]
+pub(crate) struct DumpDisplayOptions {
     /// Disable source code display.
-    pub no_source: bool,
+    pub(crate) no_source: bool,
     /// Number of source lines to show before and after the active line.
-    pub source_context: usize,
-    /// Show locals for Python frames.
-    pub locals: bool,
-    /// Show bytecode opcodes for Python frames.
-    pub opcodes: bool,
+    pub(crate) source_context: usize,
     /// Show the syscall each live Linux thread is blocked in.
     pub syscalls: bool,
 }
 
-pub struct DumpOptions {
-    pub display: DumpDisplayOptions,
-    pub capture: crate::cli::CaptureOptions,
+pub(crate) struct DumpOptions {
+    pub(crate) display: DumpDisplayOptions,
+    pub(crate) capture: crate::cli::CaptureOptions,
     /// Also dump every descendant process (one stack dump per process).
-    pub subprocesses: bool,
+    pub(crate) subprocesses: bool,
 }
 
 pub(crate) enum DumpTarget {
@@ -172,7 +174,7 @@ pub(crate) enum DumpTarget {
 /// Whether a live-process dump is the user's explicit target or a descendant
 /// swept up by `--subprocesses`. The primary target fails loudly; descendants
 /// are best-effort.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum TargetRole {
     Primary,
     Subprocess,
@@ -182,7 +184,6 @@ enum TargetRole {
 /// target yields `Dumped` or, under `--subprocesses` for a non-Python root,
 /// `Skipped` (see [`dump_live_pid`] for the exception). Every other primary
 /// miss exits via `fatal_with`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveDumpOutcome {
     Dumped,
     Skipped,
@@ -295,12 +296,11 @@ impl RenderedDump {
     }
 }
 
-fn should_filter_runtime(opts: &DumpOptions) -> bool {
-    opts.capture.filters_python_runtime()
-}
-
 fn display_filters(opts: &DumpOptions) -> DisplayFilters {
-    DisplayFilters::new(should_filter_runtime(opts), opts.capture.hide_importlib())
+    DisplayFilters::new(
+        opts.capture.filters_python_runtime(),
+        opts.capture.hide_importlib(),
+    )
 }
 
 fn build_frame_formatter<'a>(
@@ -309,7 +309,7 @@ fn build_frame_formatter<'a>(
     python_version: Option<PythonVersion>,
 ) -> FrameFormatter<'a> {
     let mut formatter = FrameFormatter::new()
-        .with_opcodes(opts.display.opcodes)
+        .with_opcodes(opts.capture.opcodes())
         .with_source_context(opts.display.source_context);
     if let Some(version) = python_version {
         formatter = formatter.with_python_version(version);
@@ -431,11 +431,7 @@ fn warn_if_unstable(
 /// no-op build there.
 fn dump_python_runtime_diagnostics_for_failure(pid: i32) {
     #[cfg(target_os = "linux")]
-    chronon_python_engine::runtime::search::dump_runtime_search_diagnostics(
-        pid,
-        "PyRuntime",
-        "python",
-    );
+    chronon_python_engine::runtime::dump_runtime_search_diagnostics(pid, "PyRuntime", "python");
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
@@ -499,7 +495,7 @@ fn live_cmdline_for_pid(pid: i32) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn core_file_cmdline(core_path: &Path) -> Option<String> {
-    match chronon::CoreFileProcess::command_line_from_path(core_path) {
+    match chronon_process::CoreFileProcess::command_line_from_path(core_path) {
         Ok(command_line) => command_line,
         Err(error) => {
             tracing::debug!(
@@ -513,16 +509,22 @@ fn core_file_cmdline(core_path: &Path) -> Option<String> {
     }
 }
 
-pub fn run(target: DumpTarget, lib_method: &CoreLibMethod, opts: &DumpOptions) -> io::Result<()> {
+pub(crate) fn run(
+    target: DumpTarget,
+    lib_method: &CoreLibMethod,
+    opts: &DumpOptions,
+) -> io::Result<()> {
     with_buffered_stdout(|out| dispatch_dump(out, target, lib_method, opts))
 }
 
 fn dispatch_dump(
     out: &mut impl Write,
     target: DumpTarget,
-    #[allow(unused)] lib_method: &CoreLibMethod,
+    lib_method: &CoreLibMethod,
     opts: &DumpOptions,
 ) -> io::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = lib_method;
     let config = opts.capture.to_unwinder_config(ProfilingMode::All);
 
     match target {
@@ -584,25 +586,18 @@ fn dispatch_dump(
                             });
                     run_dump(out, &mut unwinder, &header, opts, TargetRole::Primary).map(|_| ())
                 } else {
-                    let mut unwinder = RemoteUnwinder::from_core_file(&core_path, method)
-                        .unwrap_or_else(|e| {
-                            fatal_with(
-                                CliDiagnostic::error(format!(
-                                    "Chronon couldn't open core file `{}`.",
-                                    core_path.display()
-                                ))
-                                .cause(error_chain_summary(&e))
-                                .fix("Check that the core-file path is correct and readable."),
-                            )
-                        });
-                    if let Err(error) = unwinder.apply_config(config) {
-                        fatal_with(
-                            CliDiagnostic::error(
-                                "Chronon couldn't apply the core-file configuration.",
-                            )
-                            .cause(error_chain_summary(&error)),
-                        );
-                    }
+                    let unwinder =
+                        PythonUnwinder::from_core_file_with_config(&core_path, method, config)
+                            .unwrap_or_else(|e| {
+                                fatal_with(
+                                    CliDiagnostic::error(format!(
+                                        "Chronon couldn't open core file `{}`.",
+                                        core_path.display()
+                                    ))
+                                    .cause(error_chain_summary(&e))
+                                    .fix("Check that the core-file path is correct and readable."),
+                                )
+                            });
                     let mut unwinder = unwinder
                         .init(ThreadSelection::AllThreads)
                         .unwrap_or_else(|e| {
@@ -1078,7 +1073,7 @@ fn render_python_results(
                         &thread.stack,
                         thread.python_frame_locals.as_deref(),
                         filters,
-                        opts.display.locals,
+                        opts.capture.locals_mode().is_some(),
                         opts.capture.locals_mode() == Some(chronon::LocalRenderMode::Verbose),
                     );
                     RenderedThread {
@@ -1099,7 +1094,7 @@ fn render_python_results(
 fn render_python_stack(
     formatter: &mut FrameFormatter<'_>,
     stack: &FrameList,
-    all_python_locals: Option<&[chronon::python::FrameLocals]>,
+    all_python_locals: Option<&[chronon_unwind::FrameLocals]>,
     filters: DisplayFilters,
     show_locals: bool,
     locals_no_truncate: bool,
@@ -1237,14 +1232,13 @@ fn primary_thread_id_for_pid(_target_pid: i32) -> Option<NativeThreadId> {
 mod tests {
     use super::{
         attach_syscalls, display_filters, dump_thread_sort_key, format_non_python_dump_diagnostic,
-        should_filter_runtime, DumpDisplayOptions, DumpOptions, RenderedDump, RenderedInterpreter,
-        RenderedThread,
+        DumpDisplayOptions, DumpOptions, RenderedDump, RenderedInterpreter, RenderedThread,
     };
     use crate::cli::args::{BaseProfileArgs, NativeTuningArgs, PythonAwareArgs};
     use crate::cli::output::unsupported_python_runtime_message;
     use crate::cli::CaptureOptions;
     use chronon::{NativeThreadId, ThreadStatus};
-    use chronon_python_engine::runtime::{DetectedPythonVersion, VersionSource};
+    use chronon_python_engine::runtime::DetectedPythonVersion;
 
     fn native_tid(raw: u64) -> NativeThreadId {
         let Ok(tid) = NativeThreadId::try_from(raw) else {
@@ -1282,7 +1276,7 @@ mod tests {
             subprocesses: false,
         };
 
-        assert!(should_filter_runtime(&opts));
+        assert!(display_filters(&opts).runtime);
     }
 
     #[test]
@@ -1310,7 +1304,7 @@ mod tests {
             subprocesses: false,
         };
 
-        assert!(!should_filter_runtime(&opts));
+        assert!(!display_filters(&opts).runtime);
     }
 
     #[test]
@@ -1324,7 +1318,7 @@ mod tests {
             subprocesses: false,
         };
 
-        assert!(!should_filter_runtime(&opts));
+        assert!(!display_filters(&opts).runtime);
     }
 
     #[test]
@@ -1334,7 +1328,6 @@ mod tests {
         let default = dump_opts_from_flags(PythonAwareArgs::default());
 
         assert!(display_filters(&default).importlib);
-        assert!(default.capture.track_imports());
         assert!(default.capture.hide_importlib());
     }
 
@@ -1349,7 +1342,6 @@ mod tests {
         });
 
         assert!(!display_filters(&raw).importlib);
-        assert!(!raw.capture.track_imports());
         assert!(!raw.capture.hide_importlib());
     }
 
@@ -1433,7 +1425,6 @@ mod tests {
             patch: Some(9),
             release_flags: None,
             build_suffix: None,
-            source: VersionSource::BinaryString,
         });
 
         let rendered = format_non_python_dump_diagnostic(1234, Some(unsupported)).render();

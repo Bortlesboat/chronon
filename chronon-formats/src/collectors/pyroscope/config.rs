@@ -179,7 +179,6 @@ impl PyroscopeProfileKind {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct ProfileTypeSpec {
     pub(super) name: &'static str,
     pub(super) sample_type: &'static str,
@@ -221,12 +220,9 @@ impl Default for PyroscopeOptions {
 
 impl PyroscopeOptions {
     pub fn validate(&self) -> PyroscopeResult<()> {
-        build_push_url(&self.url)?;
-        let headers = build_headers(&self.headers)?;
-        validate_options(
-            self,
+        self.validated_endpoint(
+            &[PUSH_SERVICE, PUSH_METHOD],
             self.service_name.as_deref().unwrap_or("chronon"),
-            &headers,
         )?;
         self.tenant_id.as_deref().map(parse_tenant_id).transpose()?;
         Ok(())
@@ -234,9 +230,10 @@ impl PyroscopeOptions {
 
     /// Verify that the configured Pyroscope server is ready before profiling starts.
     pub fn preflight(&self) -> PyroscopeResult<()> {
-        self.validate()?;
-        let ready_url = build_endpoint_url(&self.url, &[READY_PATH])?;
-        let headers = build_headers(&self.headers)?;
+        let (ready_url, headers) = self.validated_endpoint(
+            &[READY_PATH],
+            self.service_name.as_deref().unwrap_or("chronon"),
+        )?;
         let tenant_id = self.tenant_id.as_deref().map(parse_tenant_id).transpose()?;
         super::upload::preflight(
             ready_url,
@@ -245,6 +242,17 @@ impl PyroscopeOptions {
             self.auth.as_ref(),
             tenant_id.as_ref(),
         )
+    }
+
+    fn validated_endpoint(
+        &self,
+        path: &[&str],
+        service_name: &str,
+    ) -> Result<(Url, HeaderMap), PyroscopeConfigError> {
+        let url = build_endpoint_url(&self.url, path)?;
+        let headers = build_headers(&self.headers)?;
+        validate_options(self, service_name, &headers)?;
+        Ok((url, headers))
     }
 }
 
@@ -275,11 +283,9 @@ impl PyroscopeConfig {
         let service_name = options
             .service_name
             .as_deref()
-            .unwrap_or(&fallback_service_name)
-            .to_string();
-        let push_url = build_push_url(&options.url)?;
-        let headers = build_headers(&options.headers)?;
-        validate_options(&options, &service_name, &headers)?;
+            .unwrap_or(&fallback_service_name);
+        let (push_url, headers) =
+            options.validated_endpoint(&[PUSH_SERVICE, PUSH_METHOD], service_name)?;
         if !options.labels_from_env.is_empty() {
             return Err(PyroscopeConfigError::UnresolvedEnvironmentLabels.into());
         }
@@ -290,17 +296,22 @@ impl PyroscopeConfig {
             .transpose()?;
         let labels = build_labels(
             &options.labels,
-            &service_name,
+            service_name,
             profile_kind,
             runtime.as_ref(),
         );
         let PyroscopeOptions {
+            url: _,
+            service_name: _,
+            labels: _,
+            labels_from_env: _,
+            tenant_id: _,
             auth,
+            headers: _,
             upload_interval,
             upload_timeout,
             queue_size,
             max_retries,
-            ..
         } = options;
         Ok(Self {
             upload_interval,
@@ -317,10 +328,6 @@ impl PyroscopeConfig {
             },
         })
     }
-}
-
-fn build_push_url(value: &str) -> Result<Url, PyroscopeConfigError> {
-    build_endpoint_url(value, &[PUSH_SERVICE, PUSH_METHOD])
 }
 
 fn build_endpoint_url(value: &str, path: &[&str]) -> Result<Url, PyroscopeConfigError> {

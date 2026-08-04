@@ -4,30 +4,22 @@
 //! already-stopped threads using Mach kernel APIs. The captured state is then
 //! used by framehop for DWARF-based stack unwinding.
 //!
-//! Thread suspension is handled by `blocking::ProcessController`. This module
-//! only performs read operations on stopped threads.
+//! Thread suspension is handled by `chronon-suspend`; this module only reads
+//! threads that the caller has already stopped.
 
 use super::check_kern_return;
 use super::remote_memory::ForeignMemory;
 use crate::capture::CapturedThreadState;
 use crate::error::{Error, Result};
-use chronon_process::capture::CapturedThreadIdentity;
 #[cfg(target_arch = "aarch64")]
 use chronon_process::Aarch64Regs;
 #[cfg(target_arch = "x86_64")]
 use chronon_process::X86_64Regs;
 use chronon_process::{CapturedRegs, LibprocThreadHandle, NativeThreadId};
 use mach2::mach_types::thread_act_t;
-use mach2::message::mach_msg_type_number_t;
-use mach2::port::mach_port_t;
-use mach2::task::task_threads;
 use mach2::thread_act::thread_get_state;
 use mach2::thread_status::thread_state_t;
-use mach2::traps::mach_task_self;
-use mach2::vm::mach_vm_deallocate;
-use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
 use std::mem;
-use std::num::NonZeroUsize;
 
 #[cfg(target_arch = "x86_64")]
 use mach2::{structs::x86_thread_state64_t, thread_status::x86_THREAD_STATE64};
@@ -35,203 +27,98 @@ use mach2::{structs::x86_thread_state64_t, thread_status::x86_THREAD_STATE64};
 #[cfg(target_arch = "aarch64")]
 use mach2::{structs::arm_thread_state64_t, thread_status::ARM_THREAD_STATE64};
 
-/// Thread act port array type (matches mach2's typedef)
-type ThreadActPortArrayT = *mut thread_act_t;
-
-/// Mach-based thread state capturer.
-///
-/// Handles the Mach dance (suspend, `get_state`, resume) and
-/// stack memory reading via remapped task pages.
-pub(crate) struct MachCapture {
-    /// Mach task port for the target process
-    task: mach_port_t,
-    /// Stack capture size in bytes
+pub(crate) fn capture_stopped_thread(
     stack_size: usize,
+    thread_act: thread_act_t,
+    memory: &mut ForeignMemory,
+    stack_buffer: Vec<u8>,
+) -> Result<CapturedThreadState> {
+    let regs = get_registers(thread_act)?;
+    let sp = regs.sp();
+    let stack_data = memory
+        .copy_prefix_into(sp, stack_size, stack_buffer)
+        .map_err(|source| Error::MemoryRead {
+            address: sp as usize,
+            size: stack_size,
+            source: Box::new(source),
+        })?;
+    Ok(CapturedThreadState {
+        regs,
+        stack_data,
+        stack_base: sp,
+    })
 }
 
-impl MachCapture {
-    /// Create a new Mach capture for the given task.
-    #[must_use]
-    pub fn new(task: mach_port_t, stack_size: NonZeroUsize) -> Self {
-        Self {
-            task,
-            stack_size: stack_size.get(),
-        }
-    }
+/// Get registers from a suspended thread via `thread_get_state`.
+#[cfg(target_arch = "x86_64")]
+fn get_registers(thread_act: thread_act_t) -> Result<CapturedRegs> {
+    // SAFETY: x86_thread_state64_t is a repr(C) struct of primitive types.
+    // Zero-initialization is valid, and thread_get_state will overwrite it.
+    let mut state: x86_thread_state64_t = unsafe { mem::zeroed() };
+    let mut count = x86_thread_state64_t::count();
 
-    pub fn set_stack_size(&mut self, size: NonZeroUsize) {
-        self.stack_size = size.get();
-    }
+    // SAFETY: thread_get_state is a Mach kernel call that:
+    // - thread_act is a valid thread port from task_threads
+    // - x86_THREAD_STATE64 is the correct flavor for x86_64
+    // - state is a valid mutable buffer of the correct size
+    // - count is initialized to the correct struct size
+    let kr = unsafe {
+        thread_get_state(
+            thread_act,
+            x86_THREAD_STATE64,
+            &mut state as *mut _ as thread_state_t,
+            &mut count,
+        )
+    };
+    check_kern_return(kr, "thread_get_state failed")?;
 
-    /// Get the Mach task port.
-    #[must_use]
-    pub fn task(&self) -> mach_port_t {
-        self.task
-    }
+    Ok(CapturedRegs::X86_64(X86_64Regs {
+        rip: state.__rip,
+        rsp: state.__rsp,
+        rbp: state.__rbp,
+    }))
+}
 
-    /// Get the list of threads in the task.
-    ///
-    /// # Errors
-    /// Returns an error if the Mach `task_threads` call fails.
-    pub fn get_thread_list(&self) -> Result<Vec<thread_act_t>> {
-        let mut thread_list: ThreadActPortArrayT = std::ptr::null_mut();
-        let mut thread_count: mach_msg_type_number_t = 0;
+/// Get registers from a suspended thread via `thread_get_state`.
+#[cfg(target_arch = "aarch64")]
+fn get_registers(thread_act: thread_act_t) -> Result<CapturedRegs> {
+    // SAFETY: arm_thread_state64_t is a repr(C) struct of primitive types.
+    // Zero-initialization is valid, and thread_get_state will overwrite it.
+    let mut state: arm_thread_state64_t = unsafe { mem::zeroed() };
+    let mut count = arm_thread_state64_t::count();
 
-        // SAFETY: task_threads is a Mach kernel call that:
-        // - self.task is a valid task port from task_for_pid
-        // - thread_list/thread_count are valid output pointers
-        // - The kernel allocates the thread array, which we must deallocate
-        let kr = unsafe { task_threads(self.task, &raw mut thread_list, &raw mut thread_count) };
-        check_kern_return(kr, "task_threads failed")?;
+    // SAFETY: thread_get_state is a Mach kernel call that:
+    // - thread_act is a valid thread port from task_threads
+    // - ARM_THREAD_STATE64 is the correct flavor for aarch64
+    // - state is a valid mutable buffer of the correct size
+    // - count is initialized to the correct struct size
+    let kr = unsafe {
+        thread_get_state(
+            thread_act,
+            ARM_THREAD_STATE64,
+            &raw mut state as thread_state_t,
+            &raw mut count,
+        )
+    };
+    check_kern_return(kr, "thread_get_state failed")?;
 
-        // SAFETY: task_threads succeeded, so:
-        // - thread_list points to a valid kernel-allocated array
-        // - thread_count is the exact number of elements
-        // - We copy the data before deallocating
-        let thread_acts =
-            unsafe { std::slice::from_raw_parts(thread_list, thread_count as usize) }.to_owned();
-
-        // SAFETY: Deallocating the kernel-allocated thread array:
-        // - mach_task_self() is always valid
-        // - thread_list is the pointer returned by task_threads
-        // - Size calculation matches what the kernel allocated
-        unsafe {
-            mach_vm_deallocate(
-                mach_task_self(),
-                thread_list as usize as mach_vm_address_t,
-                (thread_count as usize * mem::size_of::<thread_act_t>()) as mach_vm_size_t,
-            );
-        }
-
-        Ok(thread_acts)
-    }
-
-    /// Capture thread state using a caller-provided remapped-memory cache.
-    ///
-    /// Reusing the same `ForeignMemory` across samples avoids remapping the
-    /// same stack pages every time we capture a thread.
-    pub(crate) fn capture_stopped_thread_with_memory(
-        &self,
-        thread_act: thread_act_t,
-        memory: &mut ForeignMemory,
-    ) -> Result<CapturedThreadState> {
-        self.capture_stopped_thread(thread_act, |sp| {
-            self.read_stack_memory_with_memory(memory, sp)
-        })
-    }
-
-    fn capture_stopped_thread<F>(
-        &self,
-        thread_act: thread_act_t,
-        read_stack_memory: F,
-    ) -> Result<CapturedThreadState>
-    where
-        F: FnOnce(u64) -> Result<Vec<u8>>,
-    {
-        // 1. Get registers
-        let regs = Self::get_registers(thread_act)?;
-
-        // 2. Read stack memory
-        let sp = regs.sp();
-        let stack_data = read_stack_memory(sp)?;
-        let stack_len = stack_data.len();
-
-        Ok(CapturedThreadState {
-            regs,
-            stack_data,
-            stack_len,
-            stack_base: sp,
-            thread_identity: CapturedThreadIdentity::MachPort(thread_act),
-        })
-    }
-
-    /// Get registers from a suspended thread via thread_get_state.
-    #[cfg(target_arch = "x86_64")]
-    fn get_registers(thread_act: thread_act_t) -> Result<CapturedRegs> {
-        // SAFETY: x86_thread_state64_t is a repr(C) struct of primitive types.
-        // Zero-initialization is valid, and thread_get_state will overwrite it.
-        let mut state: x86_thread_state64_t = unsafe { mem::zeroed() };
-        let mut count = x86_thread_state64_t::count();
-
-        // SAFETY: thread_get_state is a Mach kernel call that:
-        // - thread_act is a valid thread port from task_threads
-        // - x86_THREAD_STATE64 is the correct flavor for x86_64
-        // - state is a valid mutable buffer of the correct size
-        // - count is initialized to the correct struct size
-        let kr = unsafe {
-            thread_get_state(
-                thread_act,
-                x86_THREAD_STATE64,
-                &mut state as *mut _ as thread_state_t,
-                &mut count,
-            )
-        };
-        check_kern_return(kr, "thread_get_state failed")?;
-
-        Ok(CapturedRegs::X86_64(X86_64Regs::new(
-            state.__rip,
-            state.__rsp,
-            state.__rbp,
-        )))
-    }
-
-    /// Get registers from a suspended thread via `thread_get_state`.
-    #[cfg(target_arch = "aarch64")]
-    fn get_registers(thread_act: thread_act_t) -> Result<CapturedRegs> {
-        // SAFETY: arm_thread_state64_t is a repr(C) struct of primitive types.
-        // Zero-initialization is valid, and thread_get_state will overwrite it.
-        let mut state: arm_thread_state64_t = unsafe { mem::zeroed() };
-        let mut count = arm_thread_state64_t::count();
-
-        // SAFETY: thread_get_state is a Mach kernel call that:
-        // - thread_act is a valid thread port from task_threads
-        // - ARM_THREAD_STATE64 is the correct flavor for aarch64
-        // - state is a valid mutable buffer of the correct size
-        // - count is initialized to the correct struct size
-        let kr = unsafe {
-            thread_get_state(
-                thread_act,
-                ARM_THREAD_STATE64,
-                &raw mut state as thread_state_t,
-                &raw mut count,
-            )
-        };
-        check_kern_return(kr, "thread_get_state failed")?;
-
-        Ok(CapturedRegs::Aarch64(Aarch64Regs::new(
-            state.__pc, state.__sp, state.__fp, state.__lr,
-        )))
-    }
-
-    fn read_stack_memory_with_memory(
-        &self,
-        memory: &mut ForeignMemory,
-        sp: u64,
-    ) -> Result<Vec<u8>> {
-        memory
-            .copy_prefix(sp, self.stack_size)
-            .map_err(|source| Error::MemoryRead {
-                address: sp as usize,
-                size: self.stack_size,
-                source: Box::new(source),
-            })
-    }
+    Ok(CapturedRegs::Aarch64(Aarch64Regs::new(
+        state.__pc, state.__sp, state.__fp, state.__lr,
+    )))
 }
 
 /// Find the Mach thread port matching the given thread ID.
 #[must_use]
 pub fn find_thread_act(thread_acts: &[thread_act_t], tid: NativeThreadId) -> Option<thread_act_t> {
-    thread_acts
-        .iter()
-        .copied()
-        .find(|&thread_act| get_thread_id(thread_act).is_ok_and(|id| id == tid))
+    thread_acts.iter().copied().find(|&thread_act| {
+        get_thread_identifier(thread_act).is_ok_and(|info| info.thread_id == tid)
+    })
 }
 
 /// Get thread identifier info for a Mach thread.
 ///
 /// This retrieves the thread ID (tid) that can be matched against
 /// Python's `native_thread_id`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadIdentifierInfo {
     /// System-wide unique thread identifier.
     pub thread_id: NativeThreadId,
@@ -293,58 +180,4 @@ pub fn get_thread_identifier(thread_act: thread_act_t) -> Result<ThreadIdentifie
         thread_id: NativeThreadId::try_from(info.thread_id)?,
         thread_handle: LibprocThreadHandle::new(info.thread_handle),
     })
-}
-
-/// Get the system-wide unique thread ID for a Mach thread.
-///
-/// # Errors
-/// Returns an error if the Mach `thread_info` call fails.
-pub fn get_thread_id(thread_act: thread_act_t) -> Result<NativeThreadId> {
-    Ok(get_thread_identifier(thread_act)?.thread_id)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chronon_process::X86_64Regs;
-
-    #[test]
-    fn stack_size_is_explicit() {
-        let mut capture = MachCapture::new(0, NonZeroUsize::MIN);
-        assert_eq!(capture.stack_size, 1);
-        capture.set_stack_size(NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN));
-        assert_eq!(capture.stack_size, 4096);
-    }
-
-    #[test]
-    fn test_captured_thread_state_read_stack() {
-        let state = CapturedThreadState {
-            regs: CapturedRegs::X86_64(X86_64Regs::new(0x1000, 0x7fff0000, 0x7fff0100)),
-            stack_data: vec![
-                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // First u64
-                0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, // Second u64
-            ],
-            stack_len: 16,
-            stack_base: 0x7fff0000,
-            thread_identity: CapturedThreadIdentity::MachPort(1234),
-        };
-
-        // Read first u64
-        let val = state.read_stack_u64(0x7fff0000).unwrap();
-        assert_eq!(
-            val,
-            u64::from_ne_bytes([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
-        );
-
-        // Read second u64
-        let val = state.read_stack_u64(0x7fff0008).unwrap();
-        assert_eq!(
-            val,
-            u64::from_ne_bytes([0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18])
-        );
-
-        // Out of range
-        assert!(state.read_stack_u64(0x7fff0010).is_none());
-        assert!(state.read_stack_u64(0x7ffeffff).is_none()); // Before stack base
-    }
 }

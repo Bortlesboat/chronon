@@ -16,10 +16,10 @@ use std::io::{self, Write};
 use crate::cli::output::{fatal_with, with_buffered_stdout, CliDiagnostic};
 use crate::cli::ReplayArgs;
 
-pub(crate) use merge::{run_merge_from_bundle, try_merge_bundle_dir};
-pub(crate) use types::MergeReplayOptions;
+pub(in crate::cli) use merge::{run_merge_from_bundle, try_merge_bundle_dir};
+pub(in crate::cli) use types::MergeReplayOptions;
 
-pub fn run(args: ReplayArgs) -> io::Result<()> {
+pub(crate) fn run(args: ReplayArgs) -> io::Result<()> {
     with_buffered_stdout(|out| run_inner(out, args))
 }
 

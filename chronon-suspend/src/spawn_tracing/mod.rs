@@ -23,11 +23,10 @@ use self::linux as platform;
 #[cfg(target_os = "macos")]
 use self::macos as platform;
 
-/// Convenience alias for spawn-tracing operations.
-pub type Result<T> = std::result::Result<T, SpawnTraceError>;
+type Result<T> = std::result::Result<T, SpawnTraceError>;
 
 /// A traced-spawn wait target that can time out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum SpawnTraceWait {
     /// Waiting for the child's first traced stop after `TRACEME`.
     InitialTraceStop,
@@ -37,7 +36,7 @@ pub enum SpawnTraceWait {
 
 impl SpawnTraceWait {
     #[must_use]
-    pub const fn description(self) -> &'static str {
+    pub const fn description(&self) -> &'static str {
         match self {
             Self::InitialTraceStop => "initial trace stop",
             Self::DetachStop => "detach stop",
@@ -46,7 +45,6 @@ impl SpawnTraceWait {
 }
 
 /// Timeouts that govern a spawn-trace session.
-#[derive(Clone, Copy, Debug)]
 pub struct SpawnTraceConfig {
     /// How long to wait for the child's initial ptrace/trace stop after spawn.
     pub initial_attach_timeout: Duration,
@@ -81,12 +79,14 @@ pub enum SpawnTraceError {
 }
 
 fn terminal_process_exit(status: WaitStatus) -> Result<ProcessExit> {
-    ProcessExit::from_wait_status(status).ok_or(SpawnTraceError::UnexpectedWaitStatus { status })
+    ProcessExit::from_wait_status_with_pid(status)
+        .map(|(_, exit)| exit)
+        .ok_or(SpawnTraceError::UnexpectedWaitStatus { status })
 }
 
 impl SpawnTraceError {
     /// Create an [`Operation`](Self::Operation) error from a step name and source.
-    pub fn operation(
+    fn operation(
         step: &'static str,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
@@ -97,16 +97,16 @@ impl SpawnTraceError {
     }
 
     /// Create a [`TimedOut`](Self::TimedOut) error.
-    pub fn timed_out(wait: SpawnTraceWait) -> Self {
+    fn timed_out(wait: SpawnTraceWait) -> Self {
         Self::TimedOut { wait }
     }
 
     /// Create a [`ProcessGone`](Self::ProcessGone) error.
-    pub fn process_gone(exit: ProcessExit) -> Self {
+    fn process_gone(exit: ProcessExit) -> Self {
         Self::ProcessGone(exit)
     }
 
-    pub fn with_cleanup(self, cleanup: SpawnTraceError) -> Self {
+    fn with_cleanup(self, cleanup: SpawnTraceError) -> Self {
         Self::Cleanup {
             operation: Box::new(self),
             cleanup: Box::new(cleanup),
@@ -115,7 +115,6 @@ impl SpawnTraceError {
 }
 
 /// An event observed while tracing a spawned child during startup.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpawnTraceEvent {
     /// The child called `exec`, replacing its process image.
     Exec,
@@ -149,7 +148,8 @@ fn wait_for_startup_stop(
                 );
                 return Ok(None);
             }
-            Ok(WaitStatus::StillAlive | WaitStatus::Continued(_)) => {}
+            Ok(WaitStatus::StillAlive | WaitStatus::Continued(_))
+            | Err(nix::errno::Errno::EINTR) => {}
             Ok(status @ (WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _))) => {
                 tracing::debug!(
                     target: "chronon::ptrace::startup",
@@ -168,7 +168,6 @@ fn wait_for_startup_stop(
                     "startup observed an unrelated wait status"
                 );
             }
-            Err(nix::errno::Errno::EINTR) => {}
             Err(nix::errno::Errno::ECHILD) => {
                 return Ok(Some(ProcessExit::Disappeared));
             }
@@ -274,7 +273,7 @@ impl SpawnTraceSession {
     /// Get the PID of the traced child.
     #[must_use]
     pub fn pid(&self) -> i32 {
-        self.inner.pid_raw()
+        self.inner.pid.as_raw()
     }
 
     /// Non-blocking poll for the next trace event (exec, exit, or idle).

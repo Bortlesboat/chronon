@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProfileLabel {
     name: String,
     value: String,
@@ -38,7 +38,7 @@ impl fmt::Display for ProfileLabel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LabelFromEnv {
     name: String,
     variable: String,

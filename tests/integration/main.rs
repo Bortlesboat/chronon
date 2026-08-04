@@ -35,6 +35,8 @@ macro_rules! assert_no_funcs {
     };
 }
 
+#[path = "../common/mod.rs"]
+mod common;
 mod support;
 
 mod caching;

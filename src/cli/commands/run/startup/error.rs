@@ -16,7 +16,7 @@ use super::types::{detect_unsupported_python_runtime_from_executable, StartupPro
 
 /// Error from startup probing.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum StartupError {
+pub(in crate::cli::commands::run) enum StartupError {
     #[error("failed checking child status during startup: {source}")]
     ChildStatus {
         #[source]
@@ -162,8 +162,6 @@ impl PartialEq for StartupError {
     }
 }
 
-impl Eq for StartupError {}
-
 impl StartupError {
     fn is_permission_denied(&self) -> bool {
         match self {
@@ -243,7 +241,7 @@ impl StartupError {
     }
 
     /// Return the child's exit status if this error observed one.
-    pub(crate) fn process_exit(&self) -> Option<ProcessExit> {
+    pub(in crate::cli::commands::run) fn process_exit(&self) -> Option<ProcessExit> {
         match self {
             Self::ProcessGone(exit) => Some(*exit),
             Self::Cleanup { startup, .. } => startup.process_exit(),

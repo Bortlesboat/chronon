@@ -12,11 +12,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use lru::LruCache;
 
-use crate::{
-    ErrorContext, LinuxProcess, NativeThreadId, ProcessImageIdentity, ProcessMemory, RemoteAddress,
-};
+use crate::{ErrorContext, LinuxProcess, NativeThreadId, ProcessMemory, RemoteAddress};
 
-use super::{CpuState, ProcessExitState, ProcessLiveness};
+use super::{CpuState, ProcessExitState, ProcessImageIdentity, ProcessLiveness};
 
 // Cap on open `/proc/<pid>/task/<tid>/stat` file handles per sampling thread.
 // Eviction drops the `File`, closing its fd, which keeps chronon under the
@@ -106,8 +104,8 @@ impl ProcessExitWatcher {
 /// Returns `false` for zombies (`Z`) and dead processes (`X`/`x`).
 /// Linux documents `/proc/<pid>/task` and the `stat` state field in
 /// `proc_pid_task(5)` and `proc_pid_stat(5)`:
-/// https://man7.org/linux/man-pages/man5/proc_pid_task.5.html
-/// https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html
+/// <https://man7.org/linux/man-pages/man5/proc_pid_task.5.html>
+/// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>
 pub(super) fn process_liveness(pid: i32) -> crate::Result<ProcessLiveness> {
     let mut tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
@@ -178,9 +176,9 @@ pub(super) fn process_liveness(pid: i32) -> crate::Result<ProcessLiveness> {
 /// `AT_RANDOM` is exposed via `/proc/<pid>/auxv`; see `proc_pid_auxv(5)` and
 /// `getauxval(3)`. The executable-base fallback comes from `/proc/<pid>/maps`;
 /// see `proc_pid_maps(5)`.
-/// https://man7.org/linux/man-pages/man5/proc_pid_auxv.5.html
-/// https://man7.org/linux/man-pages/man3/getauxval.3.html
-/// https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html
+/// <https://man7.org/linux/man-pages/man5/proc_pid_auxv.5.html>
+/// <https://man7.org/linux/man-pages/man3/getauxval.3.html>
+/// <https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html>
 pub(super) fn process_image_identity(pid: i32) -> crate::Result<Option<ProcessImageIdentity>> {
     let Some(executable) = crate::process::linux::executable_path(pid)? else {
         return Ok(None);
@@ -198,7 +196,7 @@ pub(super) fn process_image_identity(pid: i32) -> crate::Result<Option<ProcessIm
 /// Read the scheduler state of a single thread from `/proc/<pid>/task/<tid>/stat`.
 ///
 /// The single-character thread state comes from `proc_pid_stat(5)`:
-/// https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html
+/// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>
 pub(super) fn thread_cpu_state(pid: i32, tid: NativeThreadId) -> CpuState {
     let key = (pid, tid.as_u64());
     THREAD_STAT_FILES.with(|cache| {

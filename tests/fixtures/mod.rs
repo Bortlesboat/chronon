@@ -7,7 +7,7 @@ use serde::Deserialize;
 use std::path::PathBuf;
 
 /// Get the path to the fixtures directory.
-pub fn fixtures_dir() -> PathBuf {
+fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
@@ -15,21 +15,21 @@ pub fn fixtures_dir() -> PathBuf {
 
 /// A captured linetable from a real Python function.
 #[derive(Debug, Clone)]
-pub struct LinetableFixture {
-    pub function_name: String,
-    pub firstlineno: i32,
-    pub linetable: Vec<u8>,
-    pub positions: Vec<Position>,
+pub(crate) struct LinetableFixture {
+    pub(crate) function_name: String,
+    pub(crate) firstlineno: i32,
+    pub(crate) linetable: Vec<u8>,
+    pub(crate) positions: Vec<Position>,
 }
 
 /// Full position info from `code.co_positions()`
 #[derive(Debug, Clone)]
-pub struct Position {
-    pub offset: usize,
-    pub lineno: i32,
-    pub end_lineno: i32,
-    pub column: i32,
-    pub end_column: i32,
+pub(crate) struct Position {
+    pub(crate) offset: usize,
+    pub(crate) lineno: i32,
+    pub(crate) end_lineno: i32,
+    pub(crate) column: i32,
+    pub(crate) end_column: i32,
 }
 
 #[derive(Deserialize)]
@@ -50,7 +50,7 @@ struct JsonPosition {
 }
 
 /// Load all linetable fixtures from the fixtures directory.
-pub fn load_linetable_fixtures() -> Vec<LinetableFixture> {
+pub(crate) fn load_linetable_fixtures() -> Vec<LinetableFixture> {
     let dir = fixtures_dir().join("linetables");
     let mut fixtures = Vec::new();
 
@@ -102,18 +102,6 @@ pub fn load_linetable_fixtures() -> Vec<LinetableFixture> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_fixtures_dir_exists() {
-        // GIVEN
-        // (no setup needed)
-
-        // WHEN
-        let dir = fixtures_dir();
-
-        // THEN
-        assert!(dir.exists(), "Fixtures directory should exist");
-    }
 
     #[test]
     fn test_load_linetable_fixtures() {

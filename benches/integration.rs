@@ -26,6 +26,31 @@ fn python_path() -> String {
     })
 }
 
+fn terminate_fixture(child: &mut Child, pid: i32) {
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    for _ in 0..20 {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+
+    let _ = child.kill();
+    for _ in 0..50 {
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(Some(_)) | Err(_) => return,
+        }
+    }
+
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+}
+
 // These are based on CPython's Tools/inspection/benchmark_external_inspection.py
 
 /// Simple deterministic workload - consistent loop for stable benchmarking
@@ -169,18 +194,19 @@ impl PythonFixture {
         let mut remaining_attempts = 10;
 
         loop {
-            match PythonUnwinder::new(pid) {
-                Ok(mut unwinder) => {
-                    if config.blocking {
-                        unwinder.apply_config(UnwinderConfig {
-                            profiling: ProfilingConfig {
-                                blocking: true,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        })?;
-                    }
-                    unwinder.enable_frame_cache();
+            let unwinder_config = UnwinderConfig {
+                profiling: ProfilingConfig {
+                    blocking: config.blocking,
+                    ..Default::default()
+                },
+                python: chronon::PythonUnwindConfig {
+                    frame_cache: Some(chronon::FrameCacheConfig::default()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            match PythonUnwinder::with_config(pid, unwinder_config) {
+                Ok(unwinder) => {
                     return unwinder.init(chronon::ThreadSelection::AllThreads);
                 }
                 Err(error) => {
@@ -207,32 +233,7 @@ impl Drop for PythonFixture {
     fn drop(&mut self) {
         // Drop unwinder first so ptrace/thread suspension state is fully cleaned up.
         let _ = self.unwinder.take();
-
-        // Send SIGTERM first for graceful shutdown
-        unsafe {
-            libc::kill(self.pid, libc::SIGTERM);
-        }
-        for _ in 0..20 {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
-            }
-        }
-
-        // Then force kill if still running
-        let _ = self.child.kill();
-        for _ in 0..50 {
-            match self.child.try_wait() {
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Ok(Some(_)) | Err(_) => return,
-            }
-        }
-
-        // Last-resort kill by PID; avoid a blocking wait in fixture teardown.
-        unsafe {
-            libc::kill(self.pid, libc::SIGKILL);
-        }
+        terminate_fixture(&mut self.child, self.pid);
     }
 }
 
@@ -318,32 +319,7 @@ impl Drop for HybridFixture {
     fn drop(&mut self) {
         // Drop unwinder first so ptrace/thread suspension state is fully cleaned up.
         let _ = self.unwinder.take();
-
-        // Send SIGTERM first for graceful shutdown
-        unsafe {
-            libc::kill(self.pid, libc::SIGTERM);
-        }
-        for _ in 0..20 {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
-            }
-        }
-
-        // Then force kill if still running
-        let _ = self.child.kill();
-        for _ in 0..50 {
-            match self.child.try_wait() {
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Ok(Some(_)) | Err(_) => return,
-            }
-        }
-
-        // Last-resort kill by PID; avoid a blocking wait in fixture teardown.
-        unsafe {
-            libc::kill(self.pid, libc::SIGKILL);
-        }
+        terminate_fixture(&mut self.child, self.pid);
     }
 }
 
@@ -434,27 +410,6 @@ fn basic_warm_cache(bencher: Bencher) {
         .bench_local(|| black_box(fixture.unwinder().get_stack_trace()));
 }
 
-/// Benchmark: Many threads, only sample GIL-holding thread
-/// Note: Uses default config now (`OnlyActive` requires special handling)
-#[divan::bench(
-    sample_count = 500,
-    sample_size = 10,
-    min_time = 2,
-    skip_ext_time = true
-)]
-fn many_threads_active_only(bencher: Bencher) {
-    let mut fixture = PythonFixture::spawn(SCRIPT_MANY_THREADS);
-
-    // Warmup
-    for _ in 0..50 {
-        let _ = fixture.unwinder().get_stack_trace();
-    }
-
-    bencher
-        .counter(divan::counter::ItemsCount::new(1u32))
-        .bench_local(|| black_box(fixture.unwinder().get_stack_trace()));
-}
-
 /// Benchmark: Basic workload with blocking mode (suspends target during sampling)
 #[divan::bench(
     sample_count = 500,
@@ -504,28 +459,6 @@ fn deep_stack_blocking(bencher: Bencher) {
     skip_ext_time = true
 )]
 fn many_threads_blocking(bencher: Bencher) {
-    let mut fixture =
-        PythonFixture::spawn_with_config(SCRIPT_MANY_THREADS, FixtureConfig::blocking());
-
-    // Warmup
-    for _ in 0..50 {
-        let _ = fixture.unwinder().get_stack_trace();
-    }
-
-    bencher
-        .counter(divan::counter::ItemsCount::new(1u32))
-        .bench_local(|| black_box(fixture.unwinder().get_stack_trace()));
-}
-
-/// Benchmark: Many threads with blocking mode, only active thread
-/// Note: Uses default config now (active-only requires special handling)
-#[divan::bench(
-    sample_count = 500,
-    sample_size = 10,
-    min_time = 2,
-    skip_ext_time = true
-)]
-fn many_threads_active_only_blocking(bencher: Bencher) {
     let mut fixture =
         PythonFixture::spawn_with_config(SCRIPT_MANY_THREADS, FixtureConfig::blocking());
 
@@ -590,27 +523,6 @@ fn deep_stack_native(bencher: Bencher) {
     skip_ext_time = true
 )]
 fn many_threads_native(bencher: Bencher) {
-    let mut fixture = HybridFixture::spawn(SCRIPT_MANY_THREADS, true);
-
-    // Warmup
-    for _ in 0..50 {
-        let _ = fixture.unwinder().get_stack_trace();
-    }
-
-    bencher
-        .counter(divan::counter::ItemsCount::new(1u32))
-        .bench_local(|| black_box(fixture.unwinder().get_stack_trace()));
-}
-
-/// Benchmark: Many threads with native stack unwinding, only active thread
-/// Note: Uses default config now (active-only requires special handling)
-#[divan::bench(
-    sample_count = 500,
-    sample_size = 10,
-    min_time = 2,
-    skip_ext_time = true
-)]
-fn many_threads_active_only_native(bencher: Bencher) {
     let mut fixture = HybridFixture::spawn(SCRIPT_MANY_THREADS, true);
 
     // Warmup

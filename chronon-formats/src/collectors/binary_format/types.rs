@@ -7,9 +7,9 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use bitflags::bitflags;
-use chronon_unwind::python::stack::ThreadStatus as UnwindThreadStatus;
-use chronon_unwind::types::SYNTHETIC_FILENAME;
 use chronon_unwind::NativeThreadId;
+use chronon_unwind::ThreadStatus as UnwindThreadStatus;
+use chronon_unwind::SYNTHETIC_FILENAME;
 
 use super::encoding::DecodedSample;
 use super::error::{Error, Result};
@@ -29,7 +29,7 @@ impl ProfileProcessId {
         self.0.get() as i32
     }
 
-    pub(crate) fn from_wire(value: u32) -> Result<Self> {
+    pub(super) fn from_wire(value: u32) -> Result<Self> {
         if value > i32::MAX as u32 {
             return Err(Error::InvalidProcessId {
                 value: value.into(),
@@ -62,8 +62,8 @@ impl TryFrom<u32> for ProfileProcessId {
 
 /// Stack encoding types for delta compression.
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StackEncoding {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum StackEncoding {
     /// RLE: identical stack repeated N times.
     Repeat = 0x00,
     /// Complete stack listing (first sample or no match).
@@ -78,7 +78,7 @@ impl StackEncoding {
     /// Parse encoding from a byte.
     #[inline]
     #[must_use]
-    pub fn from_byte(b: u8) -> Option<Self> {
+    pub(super) fn from_byte(b: u8) -> Option<Self> {
         match b {
             0x00 => Some(Self::Repeat),
             0x01 => Some(Self::Full),
@@ -91,7 +91,7 @@ impl StackEncoding {
     /// Convert encoding to byte.
     #[inline]
     #[must_use]
-    pub fn as_byte(self) -> u8 {
+    pub(super) fn as_byte(self) -> u8 {
         self as u8
     }
 }
@@ -117,21 +117,15 @@ bitflags! {
 
 const _: () = assert!(UnwindThreadStatus::all().bits() == StatusFlags::all().bits() as u32);
 
-impl Default for StatusFlags {
-    fn default() -> Self {
-        StatusFlags::empty()
-    }
-}
-
-impl From<chronon_unwind::python::stack::ThreadStatus> for StatusFlags {
+impl From<chronon_unwind::ThreadStatus> for StatusFlags {
     #[inline]
-    fn from(status: chronon_unwind::python::stack::ThreadStatus) -> Self {
+    fn from(status: chronon_unwind::ThreadStatus) -> Self {
         StatusFlags::from_bits_truncate(status.bits() as u8)
     }
 }
 
 /// Aggregate counts for status flags across stored samples.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Default)]
 pub struct StatusCounts {
     /// Number of samples recorded.
     pub total_samples: u64,
@@ -164,7 +158,7 @@ impl StatusCounts {
 }
 
 /// Sentinel value for "no opcode" in binary format.
-pub const OPCODE_NONE: u8 = 255;
+pub(super) const OPCODE_NONE: u8 = 255;
 
 /// Frame kind stored in the frame table.
 #[repr(u8)]
@@ -180,7 +174,7 @@ impl FrameKind {
     /// Parse a frame kind from a byte.
     #[inline]
     #[must_use]
-    pub fn from_byte(value: u8) -> Option<Self> {
+    pub(super) fn from_byte(value: u8) -> Option<Self> {
         match value {
             0 => Some(Self::Python),
             1 => Some(Self::Native),
@@ -191,7 +185,7 @@ impl FrameKind {
     /// Convert a frame kind to its byte representation.
     #[inline]
     #[must_use]
-    pub fn as_byte(self) -> u8 {
+    pub(super) fn as_byte(self) -> u8 {
         self as u8
     }
 }
@@ -219,15 +213,6 @@ impl ProfileFramePosition {
             column: -1,
             end_column: -1,
             opcode: None,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn with_opcode(lineno: i32, opcode: Option<u8>) -> Self {
-        Self {
-            opcode,
-            ..Self::line_only(lineno)
         }
     }
 }
@@ -280,71 +265,16 @@ impl ResolvedFrame<'_> {
     /// Return whether this is a synthetic Python frame.
     #[inline]
     #[must_use]
-    pub fn is_synthetic(&self) -> bool {
+    pub(crate) fn is_synthetic(&self) -> bool {
         self.kind == FrameKind::Python && self.file_name == SYNTHETIC_FILENAME
     }
 }
 
 impl ProfileFrame {
-    /// Create a new profile frame.
-    #[inline]
-    #[must_use]
-    pub fn new(file_name_idx: u32, func_name_idx: u32, lineno: i32) -> Self {
-        Self::with_position_and_kind(
-            file_name_idx,
-            func_name_idx,
-            ProfileFramePosition::line_only(lineno),
-            FrameKind::Python,
-        )
-    }
-
-    /// Create a new profile frame with opcode.
-    #[inline]
-    #[must_use]
-    pub fn with_opcode(
-        file_name_idx: u32,
-        func_name_idx: u32,
-        lineno: i32,
-        opcode: Option<u8>,
-    ) -> Self {
-        Self::with_position_and_kind(
-            file_name_idx,
-            func_name_idx,
-            ProfileFramePosition::with_opcode(lineno, opcode),
-            FrameKind::Python,
-        )
-    }
-
-    /// Create a new profile frame with full position info.
-    #[inline]
-    #[must_use]
-    pub fn with_position(
-        file_name_idx: u32,
-        func_name_idx: u32,
-        lineno: i32,
-        end_lineno: i32,
-        column: i32,
-        end_column: i32,
-        opcode: Option<u8>,
-    ) -> Self {
-        Self::with_position_and_kind(
-            file_name_idx,
-            func_name_idx,
-            ProfileFramePosition {
-                lineno,
-                end_lineno,
-                column,
-                end_column,
-                opcode,
-            },
-            FrameKind::Python,
-        )
-    }
-
     /// Create a new profile frame with full position info and an explicit kind.
     #[inline]
     #[must_use]
-    pub fn with_position_and_kind(
+    pub(super) fn with_position_and_kind(
         file_name_idx: u32,
         func_name_idx: u32,
         position: ProfileFramePosition,
@@ -360,7 +290,7 @@ impl ProfileFrame {
 }
 
 /// A single sample record.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProfileSample {
     /// Thread identifier (native thread ID).
     pub thread_id: NativeThreadId,
@@ -379,7 +309,7 @@ pub struct ProfileSample {
 /// the next call to [`LendingIterator::next`](super::reader::LendingIterator).
 /// Call [`to_owned()`](Self::to_owned) to create an independent
 /// [`ProfileSample`] when the data must outlive the iterator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SampleRef<'a> {
     /// Thread identifier.
     pub thread_id: NativeThreadId,
@@ -394,7 +324,7 @@ pub struct SampleRef<'a> {
 }
 
 /// Borrowed view of a decoded REPEAT record chunk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RepeatRunRef<'a> {
     /// Thread identifier.
     pub thread_id: NativeThreadId,
@@ -407,7 +337,7 @@ pub struct RepeatRunRef<'a> {
 }
 
 /// Borrowed replay-facing view of a decoded record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ReplayRecordRef<'a> {
     /// A normal decoded sample record.
     Sample(SampleRef<'a>),

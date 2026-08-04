@@ -17,8 +17,8 @@ use crate::types::FrameInfo;
 use chronon_process::MergeAlignmentCause;
 
 /// Error that can occur during stack merging.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum MergeError {
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub(crate) enum MergeError {
     /// More Python frame groups than eval frames in native stack.
     /// This indicates the Python stack has frames that cannot be placed.
     #[error("Too many Python frame groups ({python_groups}) for eval frames ({eval_frames})")]
@@ -75,92 +75,6 @@ pub enum HybridFrame {
     Native(NativeFrame),
 }
 
-impl HybridFrame {
-    /// Get the function name for this frame.
-    #[must_use]
-    pub fn func_name(&self) -> String {
-        match self {
-            HybridFrame::Python(f) => f.func_name.to_string(),
-            HybridFrame::Native(f) => f.func_name(),
-        }
-    }
-
-    /// Get the file name for this frame.
-    #[must_use]
-    pub fn file_name(&self) -> String {
-        match self {
-            HybridFrame::Python(f) => f.file_name.to_string(),
-            HybridFrame::Native(f) => f
-                .symbol
-                .as_ref()
-                .and_then(|s| s.file.as_ref().map(std::string::ToString::to_string))
-                .or_else(|| f.symbol.as_ref().map(|s| s.module.to_string()))
-                .unwrap_or_else(|| "<unknown>".to_string()),
-        }
-    }
-
-    /// Check if this is a Python frame.
-    #[must_use]
-    pub fn is_python(&self) -> bool {
-        matches!(self, HybridFrame::Python(_))
-    }
-
-    /// Check if this is a native frame.
-    #[must_use]
-    pub fn is_native(&self) -> bool {
-        matches!(self, HybridFrame::Native(_))
-    }
-}
-
-/// A complete hybrid (Python + Native) stack trace.
-#[derive(Debug, Clone)]
-pub struct HybridStack {
-    /// Stack frames from innermost (top) to outermost (bottom)
-    pub frames: Vec<HybridFrame>,
-}
-
-impl HybridStack {
-    /// Create a new empty hybrid stack.
-    #[must_use]
-    pub fn new() -> Self {
-        Self { frames: Vec::new() }
-    }
-
-    /// Create a hybrid stack with the given frames.
-    #[must_use]
-    pub fn with_frames(frames: Vec<HybridFrame>) -> Self {
-        Self { frames }
-    }
-
-    /// Iterate over frames (top to bottom).
-    pub fn iter(&self) -> impl Iterator<Item = &HybridFrame> {
-        self.frames.iter()
-    }
-
-    /// Iterate in flamegraph order (bottom to top).
-    pub fn iter_flamegraph_order(&self) -> impl Iterator<Item = &HybridFrame> {
-        self.frames.iter().rev()
-    }
-
-    /// Count Python frames.
-    #[must_use]
-    pub fn python_frame_count(&self) -> usize {
-        self.frames.iter().filter(|f| f.is_python()).count()
-    }
-
-    /// Count native frames.
-    #[must_use]
-    pub fn native_frame_count(&self) -> usize {
-        self.frames.iter().filter(|f| f.is_native()).count()
-    }
-}
-
-impl Default for HybridStack {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Count the number of Python frame groups based on `is_entry` boundaries.
 ///
 /// Each group corresponds to one eval frame. The first frame starts a group,
@@ -214,36 +128,34 @@ fn count_eval_frames(native_stack: &NativeStack) -> usize {
 /// * `native_stack` - Native stack (from unwinding). Takes ownership to avoid cloning.
 ///
 /// # Returns
-/// * `Ok(())` - Successfully merged into `output`
+/// * `Ok(Vec<HybridFrame>)` - Successfully merged stack
 /// * `Err((MergeError, Vec<FrameInfo>))` - Frame mismatch plus Python frames for fallback
 ///
 /// # Errors
 /// Returns `MergeError::TooManyPythonFrames` if there are more Python frame groups
 /// than eval frames, or `MergeError::TooFewPythonFrames` if there are fewer.
-pub fn merge_stacks_into(
+pub(crate) fn merge_stacks(
     python_frames: Vec<FrameInfo>,
     native_stack: NativeStack,
-    output: &mut Vec<HybridFrame>,
-) -> Result<(), (MergeError, Vec<FrameInfo>)> {
-    output.clear();
-
+) -> Result<Vec<HybridFrame>, (MergeError, Vec<FrameInfo>)> {
     // Fast path: no native frames, just wrap Python frames
     if native_stack.is_empty() {
-        output.reserve(python_frames.len());
-        output.extend(
-            python_frames
-                .into_iter()
-                .filter(|frame| !is_synthetic(frame))
-                .map(HybridFrame::Python),
-        );
-        return Ok(());
+        let frames = python_frames
+            .into_iter()
+            .filter(|frame| !is_synthetic(frame))
+            .map(HybridFrame::Python)
+            .collect();
+        return Ok(frames);
     }
 
     // Fast path: no Python frames, just wrap native frames (keep ALL of them)
     if python_frames.is_empty() {
-        output.reserve(native_stack.len());
-        output.extend(native_stack.frames.into_iter().map(HybridFrame::Native));
-        return Ok(());
+        let frames = native_stack
+            .frames
+            .into_iter()
+            .map(HybridFrame::Native)
+            .collect();
+        return Ok(frames);
     }
 
     // Count Python groups and eval frames to validate before merging
@@ -252,9 +164,12 @@ pub fn merge_stacks_into(
 
     // If all Python frames are synthetic markers, treat as native-only.
     if python_groups == 0 {
-        output.reserve(native_stack.len());
-        output.extend(native_stack.frames.into_iter().map(HybridFrame::Native));
-        return Ok(());
+        let frames = native_stack
+            .frames
+            .into_iter()
+            .map(HybridFrame::Native)
+            .collect();
+        return Ok(frames);
     }
 
     if python_groups > eval_frames {
@@ -287,7 +202,7 @@ pub fn merge_stacks_into(
 
     // Full merge: insert Python frames at each _PyEval_EvalFrameDefault
     // using is_entry boundaries to determine which Python frames belong to each eval frame
-    output.reserve(python_frames.len() + native_stack.len());
+    let mut output = Vec::with_capacity(python_frames.len() + native_stack.frames.len());
 
     // Use a draining iterator so we can move Python frames instead of cloning
     let mut python_drain = python_frames
@@ -331,44 +246,15 @@ pub fn merge_stacks_into(
         output.push(HybridFrame::Native(native_frame));
     }
 
-    Ok(())
-}
-
-/// Merge Python and native frames into a newly allocated hybrid stack.
-///
-/// For hot paths, prefer [`merge_stacks_into`] with a reusable buffer.
-///
-/// # Errors
-/// Returns the merge error and filtered Python frames when Python/native group
-/// alignment fails. The returned frames can be used for Python-only fallback.
-pub fn merge_stacks(
-    python_frames: Vec<FrameInfo>,
-    native_stack: NativeStack,
-) -> Result<HybridStack, (MergeError, Vec<FrameInfo>)> {
-    let mut output = Vec::with_capacity(python_frames.len() + native_stack.len());
-    merge_stacks_into(python_frames, native_stack, &mut output)?;
-    Ok(HybridStack::with_frames(output))
+    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::{NativeSymbol, NativeSymbolFlags, SourceLocation};
+    use crate::native::{NativeSymbol, NativeSymbolFlags, NativeUnwindStopReason, SourceLocation};
     use crate::types::LocationInfo;
     use std::rc::Rc;
-
-    const EVAL_FRAME_SYMBOLS: &[&str] = &[
-        "_PyEval_EvalFrameDefault",
-        "PyEval_EvalFrameDefault",
-        "PyEval_EvalFrameEx",
-    ];
-
-    fn is_eval_frame(func_name: &str) -> bool {
-        if EVAL_FRAME_SYMBOLS.iter().any(|sym| func_name.contains(sym)) {
-            return true;
-        }
-        func_name.starts_with("_TAIL_CALL_") || func_name.starts_with("TAIL_CALL_")
-    }
 
     fn make_python_frame(name: &str, file: &str, line: i32) -> FrameInfo {
         make_python_frame_with_entry(name, file, line, false)
@@ -397,8 +283,7 @@ mod tests {
         }
     }
 
-    fn make_native_frame(name: &str, is_python_runtime: bool) -> NativeFrame {
-        let is_eval = is_eval_frame(name);
+    fn make_native_frame(name: &str, is_eval_frame: bool) -> NativeFrame {
         NativeFrame {
             pc: 0x1000,
             sp: 0x7fff_0000,
@@ -409,66 +294,47 @@ mod tests {
                     "test.so",
                     0,
                     NativeSymbolFlags {
-                        is_eval_frame: is_eval,
+                        is_eval_frame,
                         ..Default::default()
                     },
                 )
                 .into(),
             ),
-            is_python_runtime,
+            is_python_runtime: is_eval_frame,
         }
     }
 
-    #[test]
-    fn test_is_eval_frame() {
-        // Traditional eval frame symbols
-        assert!(is_eval_frame("_PyEval_EvalFrameDefault"));
-        assert!(is_eval_frame("PyEval_EvalFrameDefault"));
-        assert!(is_eval_frame("PyEval_EvalFrameEx"));
-        assert!(is_eval_frame("something_PyEval_EvalFrameDefault_suffix"));
-        assert!(!is_eval_frame("PyEval_GetFrame"));
-        assert!(!is_eval_frame("malloc"));
-
-        // Python 3.14 tail call interpreter LLVM-generated functions
-        assert!(is_eval_frame(
-            "_TAIL_CALL_INSTRUMENTED_CALL.llvm.10282351651392433962"
-        ));
-        assert!(is_eval_frame("_TAIL_CALL_POP_TOP.llvm.123456789"));
-        assert!(is_eval_frame("_TAIL_CALL_BINARY_OP.llvm.9876543210"));
-        assert!(is_eval_frame("TAIL_CALL_CALL.llvm.9000656869750701268"));
-
-        // Python 3.15 emits the tail-call opcode symbols without an LLVM suffix.
-        assert!(is_eval_frame("_TAIL_CALL_RESUME"));
-        assert!(is_eval_frame("TAIL_CALL_CALL"));
-        // Regular function that happens to have .llvm. but not _TAIL_CALL_ prefix
-        assert!(!is_eval_frame("some_function.llvm.123"));
+    fn complete_native_stack(frames: Vec<NativeFrame>) -> NativeStack {
+        NativeStack {
+            frames,
+            stop_reason: NativeUnwindStopReason::Complete,
+        }
     }
 
-    #[test]
-    fn test_is_eval_frame_compiler_suffixes() {
-        // GCC/Clang hot/cold splitting (Python 3.13 deadsnakes uses this heavily)
-        assert!(is_eval_frame("_PyEval_EvalFrameDefault.cold"));
-        assert!(is_eval_frame("PyEval_EvalFrameDefault.cold"));
-        assert!(is_eval_frame("PyEval_EvalFrameEx.cold"));
+    fn frame_name(frame: &HybridFrame) -> String {
+        match frame {
+            HybridFrame::Python(frame) => frame.func_name.to_string(),
+            HybridFrame::Native(frame) => frame.symbol.as_ref().map_or_else(
+                || format!("<0x{:x}>", frame.pc),
+                |symbol| symbol.name.to_string(),
+            ),
+        }
+    }
 
-        // LTO (Link-Time Optimization) variants
-        assert!(is_eval_frame("_PyEval_EvalFrameDefault.lto_priv.0"));
-        assert!(is_eval_frame(
-            "_PyEval_EvalFrameDefault.lto_priv.1.lto_priv.0"
-        ));
+    fn is_python_frame(frame: &HybridFrame) -> bool {
+        matches!(frame, HybridFrame::Python(_))
+    }
 
-        // GCC function cloning suffixes
-        assert!(is_eval_frame("_PyEval_EvalFrameDefault.isra.0"));
-        assert!(is_eval_frame("_PyEval_EvalFrameDefault.constprop.0"));
-        assert!(is_eval_frame("_PyEval_EvalFrameDefault.part.0"));
+    fn is_native_frame(frame: &HybridFrame) -> bool {
+        matches!(frame, HybridFrame::Native(_))
+    }
 
-        // Combined suffixes (GCC can chain these)
-        assert!(is_eval_frame("_PyEval_EvalFrameDefault.constprop.0.cold"));
-        assert!(is_eval_frame("_PyEval_EvalFrameDefault.isra.0.cold"));
+    fn python_frame_count(stack: &[HybridFrame]) -> usize {
+        stack.iter().filter(|frame| is_python_frame(frame)).count()
+    }
 
-        // Ensure unrelated functions with similar suffixes don't match
-        assert!(!is_eval_frame("some_other_function.cold"));
-        assert!(!is_eval_frame("PyEval_GetFrame.cold"));
+    fn native_frame_count(stack: &[HybridFrame]) -> usize {
+        stack.iter().filter(|frame| is_native_frame(frame)).count()
     }
 
     #[test]
@@ -484,27 +350,27 @@ mod tests {
             make_native_frame("main", false),
         ];
 
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
         // Expected: some_c_func, my_python_func, <module>, main
         // (_PyEval_EvalFrameDefault is replaced with Python frames)
-        assert_eq!(hybrid.frames.len(), 4);
-        assert!(hybrid.frames[0].is_native()); // some_c_func
-        assert!(hybrid.frames[1].is_python()); // my_python_func
-        assert!(hybrid.frames[2].is_python()); // <module>
-        assert!(hybrid.frames[3].is_native()); // main
+        assert_eq!(hybrid.len(), 4);
+        assert!(is_native_frame(&hybrid[0])); // some_c_func
+        assert!(is_python_frame(&hybrid[1])); // my_python_func
+        assert!(is_python_frame(&hybrid[2])); // <module>
+        assert!(is_native_frame(&hybrid[3])); // main
     }
 
     #[test]
     fn test_merge_stacks_no_native() {
         let python_frames = vec![make_python_frame("func", "test.py", 10)];
-        let native_stack = NativeStack::new();
+        let native_stack = complete_native_stack(Vec::new());
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
-        assert_eq!(hybrid.frames.len(), 1);
-        assert!(hybrid.frames[0].is_python());
+        assert_eq!(hybrid.len(), 1);
+        assert!(is_python_frame(&hybrid[0]));
     }
 
     #[test]
@@ -514,64 +380,13 @@ mod tests {
             make_native_frame("malloc", false),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
-        assert_eq!(hybrid.frames.len(), 2);
-        assert!(hybrid.frames[0].is_native());
-        assert!(hybrid.frames[1].is_native());
-    }
-
-    #[test]
-    fn test_hybrid_frame_native_file_name_module_fallback() {
-        // Native frame without file falls back to module name
-        let frame = HybridFrame::Native(make_native_frame("malloc", false));
-        assert_eq!(frame.file_name(), "test.so");
-    }
-
-    #[test]
-    fn test_hybrid_frame_native_file_name_unknown() {
-        // Native frame without symbol returns "<unknown>"
-        let native = NativeFrame {
-            pc: 0x1000,
-            sp: 0x7fff_0000,
-            symbol: None,
-            is_python_runtime: false,
-        };
-        let frame = HybridFrame::Native(native);
-        assert_eq!(frame.file_name(), "<unknown>");
-    }
-
-    #[test]
-    fn test_hybrid_stack_iter_order() {
-        // Stack is stored top to bottom (innermost to outermost)
-        let frames = vec![
-            HybridFrame::Python(make_python_frame("inner", "a.py", 1)),
-            HybridFrame::Python(make_python_frame("middle", "a.py", 2)),
-            HybridFrame::Python(make_python_frame("outer", "a.py", 3)),
-        ];
-        let stack = HybridStack::with_frames(frames);
-
-        let names: Vec<_> = stack.iter().map(HybridFrame::func_name).collect();
-        assert_eq!(names, vec!["inner", "middle", "outer"]);
-    }
-
-    #[test]
-    fn test_hybrid_stack_iter_flamegraph_order() {
-        // Flamegraph order is bottom to top (reversed for flame graph visualization)
-        let frames = vec![
-            HybridFrame::Python(make_python_frame("inner", "a.py", 1)),
-            HybridFrame::Python(make_python_frame("middle", "a.py", 2)),
-            HybridFrame::Python(make_python_frame("outer", "a.py", 3)),
-        ];
-        let stack = HybridStack::with_frames(frames);
-
-        let names: Vec<_> = stack
-            .iter_flamegraph_order()
-            .map(HybridFrame::func_name)
-            .collect();
-        assert_eq!(names, vec!["outer", "middle", "inner"]);
+        assert_eq!(hybrid.len(), 2);
+        assert!(is_native_frame(&hybrid[0]));
+        assert!(is_native_frame(&hybrid[1]));
     }
 
     #[test]
@@ -588,23 +403,23 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
         // Expected: func1, func2, func3, <module>, main
         // All 4 Python frames should be inserted at the single eval frame
-        assert_eq!(hybrid.python_frame_count(), 4);
-        assert_eq!(hybrid.native_frame_count(), 1); // main
-        assert_eq!(hybrid.frames.len(), 5);
+        assert_eq!(python_frame_count(&hybrid), 4);
+        assert_eq!(native_frame_count(&hybrid), 1); // main
+        assert_eq!(hybrid.len(), 5);
 
         // Verify order
-        assert!(hybrid.frames[0].is_python()); // func1
-        assert!(hybrid.frames[1].is_python()); // func2
-        assert!(hybrid.frames[2].is_python()); // func3
-        assert!(hybrid.frames[3].is_python()); // <module>
-        assert!(hybrid.frames[4].is_native()); // main
-        assert_eq!(hybrid.frames[4].func_name(), "main");
+        assert!(is_python_frame(&hybrid[0])); // func1
+        assert!(is_python_frame(&hybrid[1])); // func2
+        assert!(is_python_frame(&hybrid[2])); // func3
+        assert!(is_python_frame(&hybrid[3])); // <module>
+        assert!(is_native_frame(&hybrid[4])); // main
+        assert_eq!(frame_name(&hybrid[4]), "main");
     }
 
     #[test]
@@ -620,7 +435,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let result = merge_stacks(python_frames, native_stack);
 
@@ -649,7 +464,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let result = merge_stacks(python_frames, native_stack);
 
@@ -674,14 +489,14 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
         // Fast path: no Python frames, all native frames kept
         // Note: This is the fast path - it keeps ALL native frames including eval frames
-        assert_eq!(hybrid.native_frame_count(), 4);
-        assert_eq!(hybrid.frames.len(), 4);
+        assert_eq!(native_frame_count(&hybrid), 4);
+        assert_eq!(hybrid.len(), 4);
     }
 
     #[test]
@@ -702,30 +517,30 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true), // Second eval
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
         // Expected order:
         // py_func1, py_func2, py_func3, c_callback, py_callback, py_inner, main
-        assert_eq!(hybrid.frames.len(), 7);
-        assert_eq!(hybrid.python_frame_count(), 5);
-        assert_eq!(hybrid.native_frame_count(), 2);
+        assert_eq!(hybrid.len(), 7);
+        assert_eq!(python_frame_count(&hybrid), 5);
+        assert_eq!(native_frame_count(&hybrid), 2);
 
         // First group of Python frames (first eval)
-        assert_eq!(hybrid.frames[0].func_name(), "py_func1");
-        assert_eq!(hybrid.frames[1].func_name(), "py_func2");
-        assert_eq!(hybrid.frames[2].func_name(), "py_func3");
+        assert_eq!(frame_name(&hybrid[0]), "py_func1");
+        assert_eq!(frame_name(&hybrid[1]), "py_func2");
+        assert_eq!(frame_name(&hybrid[2]), "py_func3");
 
         // C callback
-        assert_eq!(hybrid.frames[3].func_name(), "c_callback");
+        assert_eq!(frame_name(&hybrid[3]), "c_callback");
 
         // Second group of Python frames (second eval)
-        assert_eq!(hybrid.frames[4].func_name(), "py_callback");
-        assert_eq!(hybrid.frames[5].func_name(), "py_inner");
+        assert_eq!(frame_name(&hybrid[4]), "py_callback");
+        assert_eq!(frame_name(&hybrid[5]), "py_inner");
 
         // Main
-        assert_eq!(hybrid.frames[6].func_name(), "main");
+        assert_eq!(frame_name(&hybrid[6]), "main");
     }
 
     #[test]
@@ -741,15 +556,15 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
         // <native> should be filtered out
-        assert_eq!(hybrid.python_frame_count(), 2);
-        for frame in &hybrid.frames {
-            if frame.is_python() {
-                assert_ne!(frame.func_name(), "<native>");
+        assert_eq!(python_frame_count(&hybrid), 2);
+        for frame in &hybrid {
+            if is_python_frame(frame) {
+                assert_ne!(frame_name(frame), "<native>");
             }
         }
     }
@@ -767,15 +582,15 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
         // <GC> should be filtered out
-        assert_eq!(hybrid.python_frame_count(), 2);
-        for frame in &hybrid.frames {
-            if frame.is_python() {
-                assert_ne!(frame.func_name(), "<GC>");
+        assert_eq!(python_frame_count(&hybrid), 2);
+        for frame in &hybrid {
+            if is_python_frame(frame) {
+                assert_ne!(frame_name(frame), "<GC>");
             }
         }
     }
@@ -792,15 +607,15 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
         // Native-only fast path after synthetic filtering.
-        assert_eq!(hybrid.python_frame_count(), 0);
-        assert_eq!(hybrid.native_frame_count(), 2);
-        assert_eq!(hybrid.frames[0].func_name(), "_PyEval_EvalFrameDefault");
-        assert_eq!(hybrid.frames[1].func_name(), "main");
+        assert_eq!(python_frame_count(&hybrid), 0);
+        assert_eq!(native_frame_count(&hybrid), 2);
+        assert_eq!(frame_name(&hybrid[0]), "_PyEval_EvalFrameDefault");
+        assert_eq!(frame_name(&hybrid[1]), "main");
     }
 
     #[test]
@@ -815,16 +630,16 @@ mod tests {
             make_native_frame("_TAIL_CALL_BINARY_OP.llvm.1234567890", true),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
         // Tail call frame should be replaced with Python frames
-        assert_eq!(hybrid.python_frame_count(), 2);
-        assert_eq!(hybrid.native_frame_count(), 1); // only main
-        assert_eq!(hybrid.frames[0].func_name(), "func1");
-        assert_eq!(hybrid.frames[1].func_name(), "func2");
-        assert_eq!(hybrid.frames[2].func_name(), "main");
+        assert_eq!(python_frame_count(&hybrid), 2);
+        assert_eq!(native_frame_count(&hybrid), 1); // only main
+        assert_eq!(frame_name(&hybrid[0]), "func1");
+        assert_eq!(frame_name(&hybrid[1]), "func2");
+        assert_eq!(frame_name(&hybrid[2]), "main");
     }
 
     #[test]
@@ -840,7 +655,7 @@ mod tests {
             make_native_frame("some_c_func", false),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let result = merge_stacks(python_frames, native_stack);
 
@@ -865,10 +680,10 @@ mod tests {
             make_native_frame("malloc", false),
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
-        let hybrid = merge_stacks(python_frames.clone(), native_stack).unwrap();
-        assert_eq!(hybrid.frames[0].func_name(), "py_func");
-        assert_eq!(hybrid.frames[1].func_name(), "malloc");
+        let native_stack = complete_native_stack(native_frames);
+        let hybrid = merge_stacks(python_frames, native_stack).unwrap();
+        assert_eq!(frame_name(&hybrid[0]), "py_func");
+        assert_eq!(frame_name(&hybrid[1]), "malloc");
 
         // Eval at end
         let python_frames = vec![make_python_frame("py_func", "test.py", 10)];
@@ -877,11 +692,11 @@ mod tests {
             make_native_frame("main", false),
             make_native_frame("_PyEval_EvalFrameDefault", true),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
-        assert_eq!(hybrid.frames[0].func_name(), "malloc");
-        assert_eq!(hybrid.frames[1].func_name(), "main");
-        assert_eq!(hybrid.frames[2].func_name(), "py_func");
+        assert_eq!(frame_name(&hybrid[0]), "malloc");
+        assert_eq!(frame_name(&hybrid[1]), "main");
+        assert_eq!(frame_name(&hybrid[2]), "py_func");
     }
 
     #[test]
@@ -897,15 +712,15 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true), // Consecutive
             make_native_frame("main", false),
         ];
-        let native_stack = NativeStack::complete(native_frames);
+        let native_stack = complete_native_stack(native_frames);
 
         let hybrid = merge_stacks(python_frames, native_stack).unwrap();
 
         // func1 goes with first eval, func2 with second eval
-        assert_eq!(hybrid.frames.len(), 3);
-        assert_eq!(hybrid.frames[0].func_name(), "func1");
-        assert_eq!(hybrid.frames[1].func_name(), "func2");
-        assert_eq!(hybrid.frames[2].func_name(), "main");
+        assert_eq!(hybrid.len(), 3);
+        assert_eq!(frame_name(&hybrid[0]), "func1");
+        assert_eq!(frame_name(&hybrid[1]), "func2");
+        assert_eq!(frame_name(&hybrid[2]), "main");
     }
 
     #[test]
@@ -946,7 +761,7 @@ mod tests {
     #[test]
     fn test_count_eval_frames() {
         // Empty stack = 0 eval frames
-        let stack = NativeStack::new();
+        let stack = complete_native_stack(Vec::new());
         assert_eq!(count_eval_frames(&stack), 0);
 
         // No eval frames
@@ -954,7 +769,7 @@ mod tests {
             make_native_frame("malloc", false),
             make_native_frame("main", false),
         ];
-        let stack = NativeStack::complete(frames);
+        let stack = complete_native_stack(frames);
         assert_eq!(count_eval_frames(&stack), 0);
 
         // One eval frame
@@ -963,7 +778,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let stack = NativeStack::complete(frames);
+        let stack = complete_native_stack(frames);
         assert_eq!(count_eval_frames(&stack), 1);
 
         // Multiple eval frames
@@ -973,7 +788,7 @@ mod tests {
             make_native_frame("_PyEval_EvalFrameDefault", true),
             make_native_frame("main", false),
         ];
-        let stack = NativeStack::complete(frames);
+        let stack = complete_native_stack(frames);
         assert_eq!(count_eval_frames(&stack), 2);
     }
 }

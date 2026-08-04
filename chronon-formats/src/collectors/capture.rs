@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
 
 /// Per-process capture context.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProcessCaptureInfo {
     /// OS process ID this context describes.
     pub pid: u32,
@@ -22,7 +22,7 @@ pub struct ProcessCaptureInfo {
 }
 
 /// Self-describing capture context for a profile.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CaptureMetadata {
     /// Version of Chronon that produced the profile.
     pub profiler_version: Option<String>,

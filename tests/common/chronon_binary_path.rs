@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 /// Get the path to the chronon binary built by cargo.
 #[must_use]
-pub fn chronon_binary_path() -> PathBuf {
+pub(crate) fn chronon_binary_path() -> PathBuf {
     if let Ok(path) = std::env::var("CARGO_BIN_EXE_chronon") {
         return PathBuf::from(path);
     }

@@ -147,20 +147,11 @@ impl fmt::Display for SampleErrorKind {
 ///
 /// Uses a fixed-size array indexed by [`SampleErrorKind`] discriminant
 /// for O(1) access with no allocations. Thread-safe via atomic operations.
-#[derive(Debug)]
 pub struct SampleErrorStats {
     counts: [AtomicU64; ERROR_KIND_COUNT],
 }
 
 impl SampleErrorStats {
-    /// Create new stats with all counters at zero.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            counts: std::array::from_fn(|_| AtomicU64::new(0)),
-        }
-    }
-
     /// Record an error occurrence. O(1), zero-allocation.
     #[inline]
     pub fn record(&self, kind: SampleErrorKind) {
@@ -193,17 +184,9 @@ impl SampleErrorStats {
 
 impl Default for SampleErrorStats {
     fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Clone for SampleErrorStats {
-    fn clone(&self) -> Self {
-        let new = Self::new();
-        for (i, counter) in self.counts.iter().enumerate() {
-            new.counts[i].store(counter.load(Ordering::Relaxed), Ordering::Relaxed);
+        Self {
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
         }
-        new
     }
 }
 
@@ -240,7 +223,7 @@ mod tests {
 
     #[test]
     fn test_new_stats_are_zero() {
-        let stats = SampleErrorStats::new();
+        let stats = SampleErrorStats::default();
         for kind in SampleErrorKind::ALL {
             assert_eq!(stats.get(*kind), 0, "{kind:?} should start at 0");
         }
@@ -249,7 +232,7 @@ mod tests {
 
     #[test]
     fn test_record_and_get() {
-        let stats = SampleErrorStats::new();
+        let stats = SampleErrorStats::default();
 
         stats.record(SampleErrorKind::FrameChainIncomplete);
         assert_eq!(stats.get(SampleErrorKind::FrameChainIncomplete), 1);
@@ -265,14 +248,13 @@ mod tests {
 
     #[test]
     fn test_iter_nonzero_empty() {
-        let stats = SampleErrorStats::new();
-        let nonzero: Vec<_> = stats.iter_nonzero().collect();
-        assert!(nonzero.is_empty());
+        let stats = SampleErrorStats::default();
+        assert!(stats.iter_nonzero().next().is_none());
     }
 
     #[test]
     fn test_iter_nonzero() {
-        let stats = SampleErrorStats::new();
+        let stats = SampleErrorStats::default();
         stats.record(SampleErrorKind::FrameChainBroken);
         stats.record(SampleErrorKind::FrameChainBroken);
         stats.record(SampleErrorKind::MergeTooManyPythonFrames);
@@ -286,7 +268,7 @@ mod tests {
 
     #[test]
     fn test_iter_nonzero_preserves_order() {
-        let stats = SampleErrorStats::new();
+        let stats = SampleErrorStats::default();
         // Record in reverse order
         stats.record(SampleErrorKind::MergeTooManyPythonFrames);
         stats.record(SampleErrorKind::StackChunkInvalidSize);
@@ -305,7 +287,7 @@ mod tests {
         use std::sync::Arc;
         use std::thread;
 
-        let stats = Arc::new(SampleErrorStats::new());
+        let stats = Arc::new(SampleErrorStats::default());
         let num_threads: u64 = 4;
         let records_per_thread: u64 = 1000;
 

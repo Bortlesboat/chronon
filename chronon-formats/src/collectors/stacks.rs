@@ -10,8 +10,8 @@ use std::rc::Rc;
 use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use chronon_unwind::native::NativeFrame;
-use chronon_unwind::types::{FrameInfo, FrameList, FrameRef};
+use chronon_unwind::NativeFrame;
+use chronon_unwind::{FrameInfo, FrameList, FrameRef};
 
 use super::opcode_labels::OpcodeLabels;
 use super::utils::{RcStrPtrCache, StringHashCache};
@@ -54,7 +54,7 @@ pub fn is_importlib_frame(file: &str) -> bool {
 ///
 /// `Default` is "filter nothing"; collectors flip individual fields based on
 /// CLI flags before recording.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Default)]
 pub struct FrameFilters {
     /// Drop native frames marked as Python runtime internals.
     pub python_runtime: bool,
@@ -66,7 +66,7 @@ impl FrameFilters {
     /// True iff this frame should be dropped under the current filter set.
     /// Synthetic frames (e.g. `<import …>`) always pass through.
     #[inline]
-    pub fn skip_frame(&self, frame: &FrameRef<'_>) -> bool {
+    pub(super) fn skip_frame(&self, frame: &FrameRef<'_>) -> bool {
         skip_frame_with_importlib(*self, frame, |file_name| {
             is_importlib_frame(file_name.as_ref())
         })
@@ -196,7 +196,7 @@ struct StackSlot {
 
 impl FrameData {
     #[inline]
-    pub(crate) fn write_collapsed(&self, buf: &mut String) {
+    pub(super) fn write_collapsed(&self, buf: &mut String) {
         match self {
             FrameData::Python {
                 func_name,
@@ -232,26 +232,28 @@ impl FrameData {
     }
 }
 
-pub(crate) struct StackCounts {
+pub(super) struct StackCounts {
     stacks: HashTable<StackSlot>,
     frame_buf: Vec<FrameData>,
     importlib_cache: ImportlibFrameCache,
     string_hashes: StringHashCache,
     full_filenames: bool,
+    sample_count: u64,
 }
 
 impl StackCounts {
-    pub(crate) fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             stacks: HashTable::with_capacity(4096),
             frame_buf: Vec::with_capacity(FRAME_BUF_CAPACITY),
             importlib_cache: ImportlibFrameCache::default(),
             string_hashes: StringHashCache::default(),
             full_filenames: false,
+            sample_count: 0,
         }
     }
 
-    pub(crate) fn set_full_filenames(&mut self, full_filenames: bool) {
+    pub(super) fn set_full_filenames(&mut self, full_filenames: bool) {
         self.full_filenames = full_filenames;
     }
 
@@ -313,31 +315,26 @@ impl StackCounts {
         (!self.frame_buf.is_empty()).then(|| hasher.finish())
     }
 
-    /// Returns true if the sample was recorded (or aggregated into an
-    /// existing entry). Returns false when every frame was filtered out, so
-    /// callers can avoid inflating their `sample_count` with empty samples.
     #[inline]
-    #[must_use]
-    pub(crate) fn record_frame_list(
+    pub(super) fn record_frame_list(
         &mut self,
         frame_list: &FrameList,
         filters: FrameFilters,
         opcode_labels: Option<&OpcodeLabels>,
-    ) -> bool {
-        self.record_frame_list_count(frame_list, filters, opcode_labels, 1) != 0
+    ) {
+        self.record_frame_list_count(frame_list, filters, opcode_labels, 1);
     }
 
     #[inline]
-    #[must_use]
-    pub(crate) fn record_frame_list_count(
+    pub(super) fn record_frame_list_count(
         &mut self,
         frame_list: &FrameList,
         filters: FrameFilters,
         opcode_labels: Option<&OpcodeLabels>,
         count: u64,
-    ) -> u64 {
+    ) {
         if count == 0 || frame_list.is_empty() {
-            return 0;
+            return;
         }
 
         let hash = if let Some(labels) = opcode_labels {
@@ -348,13 +345,14 @@ impl StackCounts {
         } else {
             self.collect_frames_hashed(frame_list.iter_all_flamegraph_order(), filters)
         };
-        let Some(hash) = hash else { return 0 };
+        let Some(hash) = hash else { return };
 
         let frame_buf = &self.frame_buf;
         let stacks = &mut self.stacks;
         if let Some(slot) = stacks.find_mut(hash, |slot| slot.frames == *frame_buf) {
             slot.count += count;
-            return count;
+            self.sample_count += count;
+            return;
         }
 
         let frames = std::mem::replace(&mut self.frame_buf, Vec::with_capacity(FRAME_BUF_CAPACITY));
@@ -367,14 +365,18 @@ impl StackCounts {
             },
             |slot| slot.hash,
         );
-        count
+        self.sample_count += count;
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(super) fn sample_count(&self) -> u64 {
+        self.sample_count
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
         self.stacks.is_empty()
     }
 
-    pub(crate) fn to_collapsed_counts(&self) -> FxHashMap<String, u64> {
+    pub(super) fn to_collapsed_counts(&self) -> FxHashMap<String, u64> {
         let mut result = FxHashMap::with_capacity_and_hasher(self.stacks.len(), FxBuildHasher);
         let mut buf = String::with_capacity(4096);
 
@@ -391,38 +393,32 @@ impl StackCounts {
 
         result
     }
-
-    #[cfg(test)]
-    pub(crate) fn into_collapsed_counts(self) -> FxHashMap<String, u64> {
-        self.to_collapsed_counts()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon_unwind::native::{
-        HybridFrame, HybridStack, NativeSymbol, NativeSymbolFlags, SourceLocation,
-    };
-    use chronon_unwind::types::{FrameInfo, LocationInfo};
+    use chronon_unwind::{FrameInfo, LocationInfo};
+    use chronon_unwind::{HybridFrame, NativeSymbol, NativeSymbolFlags, SourceLocation};
 
     fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
-        FrameInfo::new(
-            file,
-            LocationInfo {
+        FrameInfo {
+            file_name: file.into(),
+            location: LocationInfo {
                 lineno,
                 end_lineno: lineno,
                 column: 0,
                 end_column: 0,
             },
-            func,
-            None,
-            false,
-        )
+            func_name: func.into(),
+            opcode: None,
+            is_entry: false,
+            basename_start: file.rfind('/').map_or(0, |index| index + 1),
+        }
     }
 
-    fn make_frame_list(frames: &[FrameInfo]) -> chronon_unwind::types::FrameList {
-        chronon_unwind::types::FrameList::owned(frames.to_vec())
+    fn make_frame_list(frames: &[FrameInfo]) -> chronon_unwind::FrameList {
+        chronon_unwind::FrameList::owned(frames.to_vec())
     }
 
     fn make_native_frame_list(line: u32) -> FrameList {
@@ -444,7 +440,7 @@ mod tests {
             ),
             is_python_runtime: false,
         };
-        FrameList::from_hybrid(HybridStack::with_frames(vec![HybridFrame::Native(frame)]))
+        FrameList::from_hybrid(vec![HybridFrame::Native(frame)])
     }
 
     #[test]
@@ -498,11 +494,11 @@ mod tests {
         let frame_list = make_frame_list(&frames);
 
         // WHEN
-        assert!(counts.record_frame_list(&frame_list, FrameFilters::default(), None));
+        counts.record_frame_list(&frame_list, FrameFilters::default(), None);
 
         // THEN
         assert!(!counts.is_empty());
-        let collapsed = counts.into_collapsed_counts();
+        let collapsed = counts.to_collapsed_counts();
         assert_eq!(collapsed.len(), 1);
         let (stack, &count) = collapsed.iter().next().unwrap();
         assert_eq!(count, 1);
@@ -518,11 +514,11 @@ mod tests {
 
         // WHEN
         for _ in 0..50 {
-            assert!(counts.record_frame_list(&frame_list, FrameFilters::default(), None));
+            counts.record_frame_list(&frame_list, FrameFilters::default(), None);
         }
 
         // THEN
-        let collapsed = counts.into_collapsed_counts();
+        let collapsed = counts.to_collapsed_counts();
         assert_eq!(collapsed.len(), 1);
         let &count = collapsed.values().next().unwrap();
         assert_eq!(count, 50);
@@ -545,11 +541,11 @@ mod tests {
             ..FrameFilters::default()
         };
 
-        assert!(counts.record_frame_list(&frame_list, filters, None));
-        assert!(counts.record_frame_list(&frame_list, filters, None));
+        counts.record_frame_list(&frame_list, filters, None);
+        counts.record_frame_list(&frame_list, filters, None);
 
         assert_eq!(counts.stacks.len(), 1);
-        let collapsed = counts.into_collapsed_counts();
+        let collapsed = counts.to_collapsed_counts();
         assert_eq!(collapsed.values().next(), Some(&2));
         assert!(collapsed.keys().next().unwrap().contains("main"));
         assert!(!collapsed.keys().next().unwrap().contains("bootstrap"));
@@ -563,19 +559,11 @@ mod tests {
         let frames_b = vec![make_frame("func_b", "b.py", 2)];
 
         // WHEN
-        assert!(counts.record_frame_list(
-            &make_frame_list(&frames_a),
-            FrameFilters::default(),
-            None
-        ));
-        assert!(counts.record_frame_list(
-            &make_frame_list(&frames_b),
-            FrameFilters::default(),
-            None
-        ));
+        counts.record_frame_list(&make_frame_list(&frames_a), FrameFilters::default(), None);
+        counts.record_frame_list(&make_frame_list(&frames_b), FrameFilters::default(), None);
 
         // THEN
-        let collapsed = counts.into_collapsed_counts();
+        let collapsed = counts.to_collapsed_counts();
         assert_eq!(collapsed.len(), 2);
         for &count in collapsed.values() {
             assert_eq!(count, 1);
@@ -593,10 +581,10 @@ mod tests {
         ];
 
         // WHEN
-        assert!(counts.record_frame_list(&make_frame_list(&frames), FrameFilters::default(), None));
+        counts.record_frame_list(&make_frame_list(&frames), FrameFilters::default(), None);
 
         // THEN
-        let collapsed = counts.into_collapsed_counts();
+        let collapsed = counts.to_collapsed_counts();
         let stack = collapsed.keys().next().unwrap();
         let semicolons = stack.chars().filter(|&c| c == ';').count();
         assert_eq!(semicolons, 2, "3 frames should produce 2 semicolons");
@@ -609,7 +597,7 @@ mod tests {
         let frame_list = make_frame_list(&[]);
 
         // WHEN
-        assert!(!counts.record_frame_list(&frame_list, FrameFilters::default(), None));
+        counts.record_frame_list(&frame_list, FrameFilters::default(), None);
 
         // THEN
         assert!(counts.is_empty());
@@ -629,12 +617,12 @@ mod tests {
         );
 
         // WHEN
-        assert!(counts.record_frame_list(&frame_list_a, FrameFilters::default(), None));
-        assert!(counts.record_frame_list(&frame_list_b, FrameFilters::default(), None));
+        counts.record_frame_list(&frame_list_a, FrameFilters::default(), None);
+        counts.record_frame_list(&frame_list_b, FrameFilters::default(), None);
 
         // THEN
         assert_eq!(counts.stacks.len(), 1);
-        let collapsed = counts.into_collapsed_counts();
+        let collapsed = counts.to_collapsed_counts();
         assert_eq!(
             collapsed.len(),
             1,
@@ -650,10 +638,10 @@ mod tests {
         let first = make_native_frame_list(i32::MAX as u32 + 1);
         let second = make_native_frame_list(u32::MAX);
 
-        assert!(counts.record_frame_list(&first, FrameFilters::default(), None));
-        assert!(counts.record_frame_list(&second, FrameFilters::default(), None));
+        counts.record_frame_list(&first, FrameFilters::default(), None);
+        counts.record_frame_list(&second, FrameFilters::default(), None);
 
         assert_eq!(counts.stacks.len(), 1);
-        assert_eq!(counts.into_collapsed_counts().values().next(), Some(&2));
+        assert_eq!(counts.to_collapsed_counts().values().next(), Some(&2));
     }
 }

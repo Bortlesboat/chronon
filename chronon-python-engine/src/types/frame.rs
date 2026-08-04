@@ -11,7 +11,7 @@ use super::address::FrameAddr;
 pub const SYNTHETIC_FILENAME: &str = "~";
 
 /// Source code location information.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LocationInfo {
     pub lineno: i32,
     pub end_lineno: i32,
@@ -22,7 +22,7 @@ pub struct LocationInfo {
 /// Python stack frame information.
 ///
 /// Uses `Rc<str>` for strings so cloning only increments a reference count.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FrameInfo {
     pub file_name: Rc<str>,
     pub location: LocationInfo,
@@ -37,25 +37,6 @@ pub struct FrameInfo {
 }
 
 impl FrameInfo {
-    #[must_use]
-    pub fn new(
-        file_name: &str,
-        location: LocationInfo,
-        func_name: &str,
-        opcode: Option<u8>,
-        is_entry: bool,
-    ) -> Self {
-        let basename_start = chronon_process::basename_start(file_name);
-        Self {
-            file_name: file_name.into(),
-            location,
-            func_name: func_name.into(),
-            opcode,
-            is_entry,
-            basename_start,
-        }
-    }
-
     #[must_use]
     pub fn synthetic(marker: &str) -> Self {
         Self {
@@ -105,7 +86,6 @@ impl FrameInfo {
 }
 
 /// Information about a captured stack chunk.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StackChunkInfo {
     pub remote_addr: RemoteAddress,
     pub size: usize,
@@ -116,7 +96,7 @@ pub struct StackChunkInfo {
 pub type StackChunkList = Vec<StackChunkInfo>;
 
 /// Frame-cache marker read from a Python thread state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameCacheAnchor {
     pub frame: FrameAddr,
     pub sequence: usize,
@@ -125,7 +105,7 @@ pub struct FrameCacheAnchor {
 /// Context for walking a frame chain.
 ///
 /// All fields are public for struct literal construction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct FrameWalkContext {
     pub initial_frame: FrameAddr,
     pub base_frame: FrameAddr,
@@ -139,16 +119,21 @@ pub struct FrameWalkContext {
 mod tests {
     use super::*;
 
+    fn test_frame(file_name: &str, func_name: &str) -> FrameInfo {
+        FrameInfo {
+            file_name: file_name.into(),
+            location: LocationInfo::default(),
+            func_name: func_name.into(),
+            opcode: None,
+            is_entry: false,
+            basename_start: chronon_process::basename_start(file_name),
+        }
+    }
+
     #[test]
     fn test_basename_with_directory() {
         // GIVEN
-        let frame = FrameInfo::new(
-            "/path/to/file.py",
-            LocationInfo::default(),
-            "func",
-            None,
-            false,
-        );
+        let frame = test_frame("/path/to/file.py", "func");
 
         // WHEN / THEN
         assert_eq!(frame.basename(), "file.py");
@@ -157,7 +142,7 @@ mod tests {
     #[test]
     fn test_basename_without_directory() {
         // GIVEN
-        let frame = FrameInfo::new("file.py", LocationInfo::default(), "func", None, false);
+        let frame = test_frame("file.py", "func");
 
         // WHEN / THEN
         assert_eq!(frame.basename(), "file.py");
@@ -166,7 +151,7 @@ mod tests {
     #[test]
     fn basename_offset_preserves_long_paths() {
         let path = format!("{}/file.py", "a".repeat(70_000));
-        let frame = FrameInfo::new(&path, LocationInfo::default(), "func", None, false);
+        let frame = test_frame(&path, "func");
 
         assert_eq!(frame.basename_start, 70_001);
         assert_eq!(frame.basename(), "file.py");
@@ -175,13 +160,7 @@ mod tests {
     #[test]
     fn test_is_func_match() {
         // GIVEN
-        let frame = FrameInfo::new(
-            "test.py",
-            LocationInfo::default(),
-            "my_function",
-            None,
-            false,
-        );
+        let frame = test_frame("test.py", "my_function");
 
         // WHEN / THEN
         assert!(frame.is_func("my_function"));
@@ -197,27 +176,9 @@ mod tests {
         assert!(frame.is_synthetic());
 
         // GIVEN
-        let regular = FrameInfo::new("test.py", LocationInfo::default(), "func", None, false);
+        let regular = test_frame("test.py", "func");
 
         // WHEN / THEN
         assert!(!regular.is_synthetic());
-    }
-
-    #[test]
-    fn test_frame_walk_context_fields() {
-        let Ok(thread_id) = NativeThreadId::try_from(42) else {
-            panic!("valid native thread id was rejected");
-        };
-        let ctx = FrameWalkContext {
-            initial_frame: FrameAddr::new(0x1000),
-            base_frame: FrameAddr::NULL,
-            gc_frame: FrameAddr::NULL,
-            frame_cache_anchor: None,
-            thread_id,
-            max_addrs: crate::constants::FRAME_CACHE_MAX_FRAMES,
-        };
-
-        assert_eq!(ctx.initial_frame, FrameAddr::new(0x1000));
-        assert_eq!(ctx.base_frame, FrameAddr::NULL);
     }
 }

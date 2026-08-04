@@ -26,7 +26,6 @@ const IO_BUF_CAPACITY: usize = 256 * 1024;
 /// Collector that writes collapsed/folded stack traces as plain text.
 pub struct StackCollapseCollector {
     stack_counts: StackCounts,
-    sample_count: u64,
     filters: FrameFilters,
     opcode_labels: Option<Rc<OpcodeLabels>>,
 }
@@ -37,7 +36,6 @@ impl StackCollapseCollector {
     pub fn new() -> Self {
         Self {
             stack_counts: StackCounts::new(),
-            sample_count: 0,
             filters: FrameFilters::default(),
             opcode_labels: None,
         }

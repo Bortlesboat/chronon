@@ -7,14 +7,14 @@
 
 #![cfg(target_os = "linux")]
 
-pub mod common;
+mod common;
 
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use chronon_process::NativeThreadId;
-use chronon_suspend::{PollResult, ProcessController};
+use chronon_suspend::ProcessController;
 use common::{accept_with_timeout, create_server_socket_ephemeral, wait_for_signal, PythonFixture};
 
 static TEST_SERIAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -100,13 +100,14 @@ if data.strip() == b'create_threads':
 
     // WHEN
     let mut controller = ProcessController::new(pid);
-    let event_queue = controller.enable_event_recording();
     controller
         .seize_all_threads()
         .expect("Failed to seize threads");
 
-    let initial_count = controller.thread_count();
-    event_queue.clear();
+    let initial_count = controller
+        .enumerate_threads()
+        .expect("Failed to enumerate initial threads")
+        .len();
 
     // Tell Python to create 3 threads
     stream
@@ -114,25 +115,22 @@ if data.strip() == b'create_threads':
         .expect("Failed to send command");
 
     wait_for_signal(&mut stream, b"all_created\n").expect("All created signal not received");
-    let poll = controller
-        .refresh_threads()
-        .expect("Failed to refresh threads");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let final_count = loop {
+        controller
+            .drain_events()
+            .expect("Failed to drain thread events");
+        let count = controller
+            .enumerate_threads()
+            .expect("Failed to enumerate discovered threads")
+            .len();
+        if count >= initial_count + 3 || Instant::now() >= deadline {
+            break count;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
 
     // THEN
-    assert_eq!(poll, PollResult { new_threads: 3 });
-
-    let events = event_queue.events();
-    let created_count = events
-        .iter()
-        .filter(|e| matches!(e.kind, chronon_suspend::EventKind::ThreadCreated))
-        .count();
-
-    assert_eq!(
-        created_count, 3,
-        "Expected 3 ThreadCreated events, got {created_count}. Events: {events:?}",
-    );
-
-    let final_count = controller.thread_count();
     assert_eq!(
         final_count,
         initial_count + 3,
@@ -187,7 +185,7 @@ fn test_stop_thread_returns_when_process_exits() {
     let start = Instant::now();
     loop {
         match controller.stop_thread(native_tid(pid)) {
-            Err(chronon_suspend::Error::ThreadNotFound { .. }) => break,
+            Err(chronon_process::Error::ThreadNotFound { .. }) => break,
             Ok(stopped) => {
                 let _ = controller.continue_thread(stopped, None);
             }
@@ -210,7 +208,10 @@ fn test_drain_events_clears_threads_after_process_exit() {
 
     let (mut controller, _pid, mut stream, _fixture) = setup_exit_on_command_fixture();
     assert!(
-        controller.thread_count() >= 1,
+        !controller
+            .enumerate_threads()
+            .expect("Expected tracked thread enumeration to succeed")
+            .is_empty(),
         "Expected at least one tracked thread"
     );
 
@@ -219,7 +220,12 @@ fn test_drain_events_clears_threads_after_process_exit() {
         .expect("Failed to send exit command");
 
     let start = Instant::now();
-    while !controller.is_process_dead() && start.elapsed() < Duration::from_secs(2) {
+    while !controller
+        .enumerate_threads()
+        .expect("Expected tracked thread enumeration to succeed")
+        .is_empty()
+        && start.elapsed() < Duration::from_secs(2)
+    {
         controller
             .drain_events()
             .expect("drain_events should not fail while process exits");
@@ -227,7 +233,10 @@ fn test_drain_events_clears_threads_after_process_exit() {
     }
 
     assert!(
-        controller.is_process_dead(),
+        controller
+            .enumerate_threads()
+            .expect("Expected tracked thread enumeration to succeed")
+            .is_empty(),
         "Expected drain_events to clear tracked threads after process exit"
     );
 }

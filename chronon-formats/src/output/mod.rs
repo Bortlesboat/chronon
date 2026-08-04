@@ -20,7 +20,7 @@ const FLAMEGRAPH_IO_CAPACITY: usize = 256 * 1024;
 ///
 /// # Errors
 /// Returns an I/O error if writing the SVG file fails.
-pub fn write_flamegraph_svg<S: BuildHasher>(
+pub(crate) fn write_flamegraph_svg<S: BuildHasher>(
     stack_counts: &HashMap<String, u64, S>,
     output: &str,
     pid: i32,
@@ -40,17 +40,17 @@ pub fn write_flamegraph_svg<S: BuildHasher>(
     }
     options.count_name = "samples".to_string();
 
-    let lines: Vec<&str> = collapsed_lines
-        .iter()
-        .map(std::string::String::as_str)
-        .collect();
-
     write_atomic(
         Path::new(output),
         "flamegraph.tmp",
         FLAMEGRAPH_IO_CAPACITY,
         |writer| {
-            inferno::flamegraph::from_lines(&mut options, lines, writer).map_err(io::Error::other)
+            inferno::flamegraph::from_lines(
+                &mut options,
+                collapsed_lines.iter().map(String::as_str),
+                writer,
+            )
+            .map_err(io::Error::other)
         },
     )
 }

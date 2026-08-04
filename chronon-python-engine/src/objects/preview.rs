@@ -46,7 +46,7 @@ impl Omitted {
     /// Build an Omitted value from the total length of an object and
     /// the amount of units that were read.
     #[must_use]
-    pub fn build(total_len: usize, read_len: usize) -> Self {
+    pub(crate) fn build(total_len: usize, read_len: usize) -> Self {
         if total_len > read_len {
             Omitted::Count(total_len - read_len)
         } else {
@@ -86,7 +86,7 @@ impl Bounded<String> {
 
 /// A structured preview of a remote Python value: either a scalar or a
 /// container of child edges.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Preview {
     Scalar(ScalarPreview),
 
@@ -104,7 +104,7 @@ pub enum Preview {
 
 /// A scalar preview. Each variant is raw data plus (where applicable) omission
 /// metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScalarPreview {
     /// A `str`.
     Str(Bounded<String>),
@@ -130,14 +130,14 @@ pub enum ScalarPreview {
 }
 
 /// The flavor of an [`ScalarPreview::Atom`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AtomKind {
     Constant,
     Number,
 }
 
 /// A non-value placeholder the CLI renders as `<?>` / `<recursion>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Sentinel {
     /// Unrenderable: a read error, or a container past the depth limit.
     Unknown,
@@ -147,7 +147,7 @@ pub enum Sentinel {
 }
 
 /// One child of a [`Preview::Composite`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Edge {
     /// A list/tuple/set element.
     Value(Preview),

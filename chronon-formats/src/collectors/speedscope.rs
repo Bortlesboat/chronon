@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use chronon_unwind::types::{FrameList, FrameRef};
+use chronon_unwind::{FrameList, FrameRef};
 
 use super::capture::{CaptureMetadata, ProcessNames};
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
@@ -146,11 +146,7 @@ impl SpeedscopeCollector {
     ///
     /// # Errors
     /// Returns an I/O error if the spool output file cannot be created.
-    pub fn new(
-        output: &str,
-        _start_timestamp_us: u64,
-        sample_interval_us: super::SampleInterval,
-    ) -> io::Result<Self> {
+    pub fn new(output: &str, sample_interval_us: super::SampleInterval) -> io::Result<Self> {
         let output_path = PathBuf::from(output);
         let spool_dir = SpoolDir::create(&output_path)?;
 
@@ -379,7 +375,7 @@ impl Collector for SpeedscopeCollector {
         thread_id: u64,
         timestamp_us: u64,
         frame_list: &FrameList,
-        _status: chronon_unwind::python::stack::ThreadStatus,
+        _status: chronon_unwind::ThreadStatus,
     ) -> io::Result<()> {
         if frame_list.is_empty() {
             return Ok(());

@@ -28,9 +28,6 @@ use std::sync::Arc;
 pub struct CoreModuleLoader {
     /// Loaded modules with DWARF info (one per mapping)
     modules: SortedModules<ModuleInfo>,
-
-    /// Cached ELF sections by path
-    elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
 }
 
 impl CoreModuleLoader {
@@ -45,15 +42,12 @@ impl CoreModuleLoader {
     /// Returns an error if the loaded module address ranges are invalid or
     /// overlap. Individual module loading failures are logged and skipped.
     pub fn from_shared_libs(libs: &[SharedLibrary]) -> Result<Self> {
-        let mut loader = Self {
-            modules: SortedModules::default(),
-            elf_cache: HashMap::with_capacity(libs.len()),
-        };
+        let mut elf_cache = HashMap::with_capacity(libs.len());
         let mut modules = Vec::with_capacity(libs.len());
 
-        loader.load_all_modules(libs, &mut modules);
+        Self::load_all_modules(libs, &mut modules, &mut elf_cache);
         let module_count = modules.len();
-        loader.modules = SortedModules::new(modules)?;
+        let modules = SortedModules::new(modules)?;
 
         tracing::debug!(
             name: "Core modules summary",
@@ -62,18 +56,22 @@ impl CoreModuleLoader {
             libs.len()
         );
 
-        Ok(loader)
+        Ok(Self { modules })
     }
 
     /// Load all modules from shared library entries.
-    fn load_all_modules(&mut self, libs: &[SharedLibrary], modules: &mut Vec<ModuleInfo>) {
+    fn load_all_modules(
+        libs: &[SharedLibrary],
+        modules: &mut Vec<ModuleInfo>,
+        elf_cache: &mut HashMap<PathBuf, Arc<ElfSectionInfo>>,
+    ) {
         for lib in libs {
             let result = if !lib.is_rendezvous {
                 // Per-mapping entry (from NT_FILE): use directly
-                self.load_mapping_module(lib, modules)
+                Self::load_mapping_module(lib, modules, elf_cache)
             } else {
                 // Per-library entry (from rendezvous): expand to per-segment
-                self.load_library_modules(lib, modules)
+                Self::load_library_modules(lib, modules, elf_cache)
             };
             if let Err(e) = result {
                 tracing::debug!(
@@ -86,21 +84,17 @@ impl CoreModuleLoader {
         }
     }
 
-    fn module_for_address(&self, addr: u64) -> Option<&ModuleInfo> {
-        self.modules.find(addr)
-    }
-
     /// Load a single per-mapping module (from NT_FILE entry).
     ///
     /// The SharedLibrary already has avma_start, avma_end, and file_off_start.
     /// We just need to find the matching PT_LOAD segment and compute bases.
     fn load_mapping_module(
-        &mut self,
         lib: &SharedLibrary,
         modules: &mut Vec<ModuleInfo>,
+        elf_cache: &mut HashMap<PathBuf, Arc<ElfSectionInfo>>,
     ) -> Result<()> {
         let path = &lib.path;
-        let section_info = self.load_or_get_elf_sections(path)?;
+        let section_info = Self::load_or_get_elf_sections(path, elf_cache)?;
         let name = path_to_name(path);
         let is_python = is_python_module(&name);
         let layout = elf_loader::ElfImageLayout::new(&section_info);
@@ -140,12 +134,12 @@ impl CoreModuleLoader {
     ///
     /// Expands a single library entry into one ModuleInfo per PT_LOAD segment.
     fn load_library_modules(
-        &mut self,
         lib: &SharedLibrary,
         modules: &mut Vec<ModuleInfo>,
+        elf_cache: &mut HashMap<PathBuf, Arc<ElfSectionInfo>>,
     ) -> Result<()> {
         let path = &lib.path;
-        let section_info = self.load_or_get_elf_sections(path)?;
+        let section_info = Self::load_or_get_elf_sections(path, elf_cache)?;
         let name = path_to_name(path);
         let is_python = is_python_module(&name);
         let load_bias = lib.avma_start; // rendezvous base_addr is the load bias
@@ -177,14 +171,16 @@ impl CoreModuleLoader {
     }
 
     /// Load or retrieve cached ELF sections for a file.
-    fn load_or_get_elf_sections(&mut self, path: &Path) -> Result<Arc<ElfSectionInfo>> {
-        if let Some(cached) = self.elf_cache.get(path) {
+    fn load_or_get_elf_sections(
+        path: &Path,
+        elf_cache: &mut HashMap<PathBuf, Arc<ElfSectionInfo>>,
+    ) -> Result<Arc<ElfSectionInfo>> {
+        if let Some(cached) = elf_cache.get(path) {
             return Ok(Arc::clone(cached));
         }
 
         let section_info = Arc::new(elf_loader::load_elf_sections_from_path(path)?);
-        self.elf_cache
-            .insert(path.to_path_buf(), Arc::clone(&section_info));
+        elf_cache.insert(path.to_path_buf(), Arc::clone(&section_info));
         Ok(section_info)
     }
 
@@ -210,7 +206,7 @@ impl ModuleSource for CoreModuleLoader {
     }
 
     fn find_module(&self, addr: u64) -> Option<&Self::Module> {
-        self.module_for_address(addr)
+        self.modules.find(addr)
     }
 }
 
@@ -333,10 +329,7 @@ mod tests {
     fn test_load_mapping_module_does_not_guess_shared_page_overlap() {
         let path = PathBuf::from("/tmp/libshared-page.so");
         let section_info = shared_page_section_info();
-        let mut loader = CoreModuleLoader {
-            modules: SortedModules::default(),
-            elf_cache: HashMap::from([(path.clone(), Arc::clone(&section_info))]),
-        };
+        let mut elf_cache = HashMap::from([(path.clone(), Arc::clone(&section_info))]);
         let lib = SharedLibrary {
             path,
             avma_start: 0x5555_5556_8000,
@@ -347,7 +340,7 @@ mod tests {
         };
         let mut modules = Vec::new();
 
-        loader.load_mapping_module(&lib, &mut modules).unwrap();
+        CoreModuleLoader::load_mapping_module(&lib, &mut modules, &mut elf_cache).unwrap();
 
         assert_eq!(modules.len(), 1);
         assert_eq!(modules[0].image_base, None);
@@ -379,7 +372,6 @@ mod tests {
                 },
             ])
             .unwrap(),
-            elf_cache: HashMap::new(),
         };
 
         let fh_modules = loader.build_framehop_modules();
@@ -414,7 +406,6 @@ mod tests {
         ];
         let loader = CoreModuleLoader {
             modules: SortedModules::new(modules).unwrap(),
-            elf_cache: HashMap::new(),
         };
 
         assert_eq!(

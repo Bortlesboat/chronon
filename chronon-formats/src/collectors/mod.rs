@@ -1,24 +1,25 @@
 //! Sample collectors plus shared binary-format support.
 
 mod binary;
-pub mod capture;
-pub mod capture_env;
+mod capture;
+mod capture_env;
 mod chrometrace;
 mod flamegraph;
 mod frame_intern;
-pub mod gecko;
+mod gecko;
 mod multiplex;
-pub mod opcode_labels;
+mod opcode_labels;
 #[cfg(feature = "pyroscope")]
 pub mod pyroscope;
 mod speedscope;
 mod spool;
 mod stackcollapse;
-pub(crate) mod stacks;
-pub mod utils;
+mod stacks;
+pub(crate) mod utils;
 
 pub use binary::BinaryCollector;
 pub use capture::{CaptureMetadata, ProcessCaptureInfo};
+pub use capture_env::current_host;
 pub use chrometrace::ChrometraceCollector;
 pub use flamegraph::FlamegraphCollector;
 pub use gecko::{GeckoCollector, GeckoOptions};
@@ -27,6 +28,7 @@ pub use opcode_labels::{OpcodeLabels, OpcodeNameTable};
 pub use speedscope::SpeedscopeCollector;
 pub use stackcollapse::StackCollapseCollector;
 pub use stacks::{is_importlib_frame, FrameFilters};
+pub use utils::sidecar_path;
 
 const SYSCALL_FRAME_PREFIX: &str = "syscall: ";
 const MAX_SYSCALL_LABEL_BYTES: usize = 1024;
@@ -85,16 +87,14 @@ macro_rules! stack_count_collector {
             _process_id: i32,
             _thread_id: u64,
             _timestamp_us: u64,
-            frame_list: &chronon_unwind::types::FrameList,
-            _status: chronon_unwind::python::stack::ThreadStatus,
+            frame_list: &chronon_unwind::FrameList,
+            _status: chronon_unwind::ThreadStatus,
         ) -> std::io::Result<()> {
-            if self.stack_counts.record_frame_list(
+            self.stack_counts.record_frame_list(
                 frame_list,
                 self.filters,
                 self.opcode_labels.as_deref(),
-            ) {
-                self.sample_count += 1;
-            }
+            );
             Ok(())
         }
 
@@ -110,11 +110,11 @@ macro_rules! stack_count_collector {
             &mut self,
             _process_id: i32,
             _thread_id: u64,
-            frame_list: &chronon_unwind::types::FrameList,
+            frame_list: &chronon_unwind::FrameList,
             samples: &[$crate::collectors::ReplaySampleInfo],
         ) -> std::io::Result<()> {
             let count = samples.len() as u64;
-            self.sample_count += self.stack_counts.record_frame_list_count(
+            self.stack_counts.record_frame_list_count(
                 frame_list,
                 self.filters,
                 self.opcode_labels.as_deref(),
@@ -124,25 +124,23 @@ macro_rules! stack_count_collector {
         }
 
         fn sample_count(&self) -> u64 {
-            self.sample_count
+            self.stack_counts.sample_count()
         }
     };
 }
 pub(crate) use stack_count_collector;
 
-use chronon_unwind::python::stack::ThreadStatus;
-use chronon_unwind::types::FrameList;
+use chronon_unwind::{FrameList, ThreadStatus};
 use std::num::NonZeroU64;
 
-pub(crate) const DEFAULT_SAMPLE_INTERVAL_US: u64 = 1_000;
+const DEFAULT_SAMPLE_INTERVAL_US: u64 = 1_000;
 pub type SampleInterval = Option<NonZeroU64>;
 
-pub(crate) fn effective_sample_interval_us(interval: SampleInterval) -> u64 {
+fn effective_sample_interval_us(interval: SampleInterval) -> u64 {
     interval.map_or(DEFAULT_SAMPLE_INTERVAL_US, NonZeroU64::get)
 }
 
 /// Replay metadata for one logical sample.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplaySampleInfo {
     pub timestamp_us: u64,
     pub status: ThreadStatus,
@@ -150,9 +148,8 @@ pub struct ReplaySampleInfo {
 
 /// Trait for collecting profiling samples and producing output files.
 ///
-/// Each collector implements `collect()` directly.  Collectors that support
-/// `--opcodes` use `OpcodeLabels::expand_stack()` / `expand_flamegraph()`
-/// iterator adapters to inline synthetic opcode frames with zero allocation.
+/// Each collector implements `collect()` directly. Collectors that support
+/// `--opcodes` use [`OpcodeLabels`] to inline synthetic opcode frames.
 ///
 /// Large structured outputs should preserve bounded-memory writing semantics.
 /// In particular, the JSON collectors that can grow with sample count should

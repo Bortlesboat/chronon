@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use chronon::{FrameCacheConfig, UnwinderConfig};
+use chronon::UnwinderConfig;
+use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
+use chronon_formats::collectors::{BinaryCollector, Collector};
+use chronon_unwind::FrameCacheConfig;
 
 use super::support::*;
 
 #[test]
-fn test_cache_hit_same_stack() {
+fn cache_hit_same_stack_reaches_binary_collector() {
     // GIVEN
     let (listener, port) = create_server_socket_ephemeral();
     let script = format!(
@@ -37,24 +40,23 @@ level1()
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
     let config = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: true,
+            frame_cache: Some(FrameCacheConfig::default()),
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
         .expect("Failed to create unwinder");
 
     // Skip test if frame cache not supported (Python < 3.15)
-    if !unwinder.debug_offsets().supports_gil_detection() {
+    if !unwinder.debug_offsets().thread_state.holds_gil.is_some() {
         eprintln!(
-            "Skipping test_cache_hit_same_stack: Python {} lacks frame cache support",
+            "Skipping cache_hit_same_stack_reaches_binary_collector: Python {} lacks frame cache support",
             unwinder.debug_offsets().version_string()
         );
         return;
     }
 
-    unwinder.enable_frame_cache();
     let mut unwinder = unwinder
         .init(chronon::ThreadSelection::AllThreads)
         .expect("Failed to init");
@@ -63,12 +65,17 @@ level1()
     // WHEN
     let frames1 = sample_frames(&mut stream, &mut unwinder, b"sync1", b"ack", expected);
     let frames2 = sample_frames(&mut stream, &mut unwinder, b"sync2", b"ack", expected);
-    let frames3 = sample_frames(&mut stream, &mut unwinder, b"sync3", b"done", expected);
+    let (hits_before, frames_from_cache_before) = unwinder
+        .frame_cache_stats()
+        .map(|stats| (stats.hits, stats.frames_from_cache))
+        .expect("frame cache must be enabled");
+    let frame_list3 = sample_frame_list(&mut stream, &mut unwinder, b"sync3", b"done", expected)
+        .expect("frames3 should be present");
 
     // THEN
     let frames1 = frames1.expect("frames1 should be present");
     let frames2 = frames2.expect("frames2 should be present");
-    let frames3 = frames3.expect("frames3 should be present");
+    let frames3: Vec<_> = (&frame_list3).into_iter().collect();
     assert_eq!(frames1.len(), frames2.len(), "Frame count should match");
     assert_eq!(frames2.len(), frames3.len(), "Frame count should match");
     assert_eq!(
@@ -111,6 +118,63 @@ level1()
             "Frame {i}: samples 2-3 must have same file_name Rc (cache miss)"
         );
     }
+
+    let cache_stats = unwinder
+        .frame_cache_stats()
+        .expect("frame cache must be enabled");
+    assert!(
+        cache_stats.hits > hits_before,
+        "third sample must hit the frame cache"
+    );
+    assert!(
+        cache_stats.frames_from_cache - frames_from_cache_before
+            >= u64::try_from(expected.len() - 1).unwrap(),
+        "third sample must reuse the cached tail"
+    );
+
+    let output_dir = tempfile::tempdir().expect("create collector output directory");
+    let output_path = output_dir.path().join("cached.chronon");
+    let output = output_path.to_str().expect("UTF-8 collector output path");
+    let mut collector = BinaryCollector::new(
+        output,
+        (3, 15, 0),
+        1_000_000,
+        std::num::NonZeroU64::new(1_000),
+        false,
+    )
+    .expect("create binary collector");
+    collector
+        .collect(
+            fixture.pid(),
+            1,
+            1_001_000,
+            &frame_list3,
+            chronon::ThreadStatus::empty(),
+        )
+        .expect("collect cached frame list");
+    Box::new(collector)
+        .finish(output)
+        .expect("finish binary collector");
+
+    let reader = ProfileReader::open(output).expect("open cached frame profile");
+    let mut samples = reader.samples().expect("open cached frame samples");
+    let sample = samples
+        .next()
+        .expect("cached sample")
+        .expect("read cached sample");
+    let names: Vec<_> = sample
+        .frames
+        .iter()
+        .map(|&index| {
+            reader
+                .resolve(index)
+                .expect("resolve cached frame")
+                .func_name
+        })
+        .collect();
+    assert!(expected
+        .iter()
+        .all(|expected| names.iter().any(|name| name == expected)));
 }
 
 #[test]
@@ -144,14 +208,13 @@ outer()
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
     let config = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: true,
+            frame_cache: Some(FrameCacheConfig::default()),
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
         .expect("Failed to create unwinder");
-    unwinder.enable_frame_cache();
     let mut unwinder = unwinder
         .init(chronon::ThreadSelection::AllThreads)
         .expect("Failed to init");
@@ -175,7 +238,7 @@ outer()
     let inner_frames = [inner_a, inner_b, inner_c, inner_d];
     for (i, frame) in inner_frames.iter().enumerate() {
         assert!(
-            frame.is_func("inner"),
+            frame.func_name.as_ref() == "inner",
             "Frame {} should be 'inner', got '{}'",
             i,
             frame.func_name
@@ -219,16 +282,16 @@ outer()
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
     let config = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: true,
+            frame_cache: Some(FrameCacheConfig::default()),
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
         .expect("Failed to create unwinder");
 
     // Skip test if frame cache not supported (Python < 3.15)
-    if !unwinder.debug_offsets().supports_gil_detection() {
+    if !unwinder.debug_offsets().thread_state.holds_gil.is_some() {
         eprintln!(
             "Skipping test_cache_invalidation_on_return: Python {} lacks frame cache support",
             unwinder.debug_offsets().version_string()
@@ -236,7 +299,6 @@ outer()
         return;
     }
 
-    unwinder.enable_frame_cache();
     let mut unwinder = unwinder
         .init(chronon::ThreadSelection::AllThreads)
         .expect("Failed to init");
@@ -298,16 +360,16 @@ top()
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
     let config = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: true,
+            frame_cache: Some(FrameCacheConfig::default()),
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
         .expect("Failed to create unwinder");
 
     // Skip test if frame cache not supported (Python < 3.15)
-    if !unwinder.debug_offsets().supports_gil_detection() {
+    if !unwinder.debug_offsets().thread_state.holds_gil.is_some() {
         eprintln!(
             "Skipping test_cache_invalidation_on_call: Python {} lacks frame cache support",
             unwinder.debug_offsets().version_string()
@@ -315,7 +377,6 @@ top()
         return;
     }
 
-    unwinder.enable_frame_cache();
     let mut unwinder = unwinder
         .init(chronon::ThreadSelection::AllThreads)
         .expect("Failed to init");
@@ -385,16 +446,16 @@ func_a()
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
     let config = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: true,
+            frame_cache: Some(FrameCacheConfig::default()),
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
         .expect("Failed to create unwinder");
 
     // Skip test if frame cache not supported (Python < 3.15)
-    if !unwinder.debug_offsets().supports_gil_detection() {
+    if !unwinder.debug_offsets().thread_state.holds_gil.is_some() {
         eprintln!(
             "Skipping test_partial_stack_reuse: Python {} lacks frame cache support",
             unwinder.debug_offsets().version_string()
@@ -402,7 +463,6 @@ func_a()
         return;
     }
 
-    unwinder.enable_frame_cache();
     let mut unwinder = unwinder
         .init(chronon::ThreadSelection::AllThreads)
         .expect("Failed to init");
@@ -469,16 +529,16 @@ recurse(5)
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
     let config = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: true,
+            frame_cache: Some(FrameCacheConfig::default()),
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
         .expect("Failed to create unwinder");
 
     // Skip test if frame cache not supported (Python < 3.15)
-    if !unwinder.debug_offsets().supports_gil_detection() {
+    if !unwinder.debug_offsets().thread_state.holds_gil.is_some() {
         eprintln!(
             "Skipping test_recursive_frames: Python {} lacks frame cache support",
             unwinder.debug_offsets().version_string()
@@ -486,7 +546,6 @@ recurse(5)
         return;
     }
 
-    unwinder.enable_frame_cache();
     let mut unwinder = unwinder
         .init(chronon::ThreadSelection::AllThreads)
         .expect("Failed to init");
@@ -498,9 +557,15 @@ recurse(5)
     // THEN
     let frames1 = frames1.expect("frames1");
     let frames2 = frames2.expect("frames2");
-    let recurse_count = frames1.iter().filter(|f| f.is_func("recurse")).count();
+    let recurse_count = frames1
+        .iter()
+        .filter(|f| f.func_name.as_ref() == "recurse")
+        .count();
     assert_eq!(recurse_count, 6, "Should have 6 recursive frames");
-    let recurse_count2 = frames2.iter().filter(|f| f.is_func("recurse")).count();
+    let recurse_count2 = frames2
+        .iter()
+        .filter(|f| f.func_name.as_ref() == "recurse")
+        .count();
     assert_eq!(
         recurse_count, recurse_count2,
         "Both samples should have same frame count"
@@ -556,16 +621,21 @@ recurse(50)
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
     let config_cached = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: true,
+            frame_cache: Some(FrameCacheConfig::default()),
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut unwinder_cached = create_unwinder_with_config_and_retry(fixture.pid(), config_cached)
+    let unwinder_cached = create_unwinder_with_config_and_retry(fixture.pid(), config_cached)
         .expect("Failed to create cached unwinder");
 
     // Skip test if frame cache not supported (Python < 3.15)
-    if !unwinder_cached.debug_offsets().supports_gil_detection() {
+    if !unwinder_cached
+        .debug_offsets()
+        .thread_state
+        .holds_gil
+        .is_some()
+    {
         eprintln!(
             "Skipping test_cache_vs_no_cache_equivalence: Python {} lacks frame cache support",
             unwinder_cached.debug_offsets().version_string()
@@ -573,7 +643,6 @@ recurse(50)
         return;
     }
 
-    unwinder_cached.enable_frame_cache();
     let mut unwinder_cached = unwinder_cached
         .init(chronon::ThreadSelection::AllThreads)
         .expect("Failed to init");
@@ -591,7 +660,7 @@ recurse(50)
     // WHEN (phase 2)
     let config_no_cache = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: false,
+            frame_cache: None,
             ..Default::default()
         },
         ..Default::default()
@@ -714,49 +783,37 @@ fn assert_funcs_match(funcs: &[String], required: &[&str], forbidden: &[&str], l
 
 /// Verify cache isolation assertions for the baz and blech sync points.
 fn assert_cache_isolation(results: &HashMap<String, Vec<String>>) {
-    let t1_baz = results.get("t1:baz1");
-    let t2_baz = results.get("t2:baz2");
-    if let Some(t1_funcs) = t1_baz {
-        assert_funcs_match(
-            t1_funcs,
-            &["baz1", "bar1", "foo1"],
-            &["baz2", "bar2", "foo2"],
-            "t1_baz",
-        );
-    }
-    if let Some(t2_funcs) = t2_baz {
-        assert_funcs_match(
-            t2_funcs,
-            &["baz2", "bar2", "foo2"],
-            &["baz1", "bar1", "foo1"],
-            "t2_baz",
-        );
-    }
-    assert!(
-        t1_baz.is_some() || t2_baz.is_some(),
-        "Should have captured at least one baz snapshot"
+    let t1_baz = results.get("t1:baz1").expect("missing t1:baz1 snapshot");
+    let t2_baz = results.get("t2:baz2").expect("missing t2:baz2 snapshot");
+    assert_funcs_match(
+        t1_baz,
+        &["baz1", "bar1", "foo1"],
+        &["baz2", "bar2", "foo2"],
+        "t1_baz",
     );
-    let t1_blech = results.get("t1:blech1");
-    let t2_blech = results.get("t2:blech2");
-    if let Some(t1_funcs) = t1_blech {
-        assert_funcs_match(
-            t1_funcs,
-            &["blech1", "foo1"],
-            &["bar1", "baz1", "blech2", "foo2"],
-            "t1_blech",
-        );
-    }
-    if let Some(t2_funcs) = t2_blech {
-        assert_funcs_match(
-            t2_funcs,
-            &["blech2", "foo2"],
-            &["bar2", "baz2", "blech1", "foo1"],
-            "t2_blech",
-        );
-    }
-    assert!(
-        t1_blech.is_some() || t2_blech.is_some(),
-        "Should have captured at least one blech snapshot to verify cache invalidation"
+    assert_funcs_match(
+        t2_baz,
+        &["baz2", "bar2", "foo2"],
+        &["baz1", "bar1", "foo1"],
+        "t2_baz",
+    );
+    let t1_blech = results
+        .get("t1:blech1")
+        .expect("missing t1:blech1 snapshot");
+    let t2_blech = results
+        .get("t2:blech2")
+        .expect("missing t2:blech2 snapshot");
+    assert_funcs_match(
+        t1_blech,
+        &["blech1", "foo1"],
+        &["bar1", "baz1", "blech2", "foo2"],
+        "t1_blech",
+    );
+    assert_funcs_match(
+        t2_blech,
+        &["blech2", "foo2"],
+        &["bar2", "baz2", "blech1", "foo1"],
+        "t2_blech",
     );
 }
 
@@ -772,16 +829,16 @@ fn test_cache_per_thread_isolation() {
         .expect("Failed to set timeout");
     let config = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: true,
+            frame_cache: Some(FrameCacheConfig::default()),
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
         .expect("Failed to create unwinder");
 
     // Skip test if frame cache not supported (Python < 3.15)
-    if !unwinder.debug_offsets().supports_gil_detection() {
+    if !unwinder.debug_offsets().thread_state.holds_gil.is_some() {
         eprintln!(
             "Skipping test_cache_per_thread_isolation: Python {} lacks frame cache support",
             unwinder.debug_offsets().version_string()
@@ -789,7 +846,6 @@ fn test_cache_per_thread_isolation() {
         return;
     }
 
-    unwinder.enable_frame_cache();
     let mut unwinder = unwinder
         .init(chronon::ThreadSelection::AllThreads)
         .expect("Failed to init");
@@ -836,16 +892,21 @@ recurse(1100)
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
     let config_cached = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: true,
+            frame_cache: Some(FrameCacheConfig::default()),
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut unwinder_cached = create_unwinder_with_config_and_retry(fixture.pid(), config_cached)
+    let unwinder_cached = create_unwinder_with_config_and_retry(fixture.pid(), config_cached)
         .expect("Failed to create cached unwinder");
 
     // Skip test if frame cache not supported (Python < 3.15)
-    if !unwinder_cached.debug_offsets().supports_gil_detection() {
+    if !unwinder_cached
+        .debug_offsets()
+        .thread_state
+        .holds_gil
+        .is_some()
+    {
         eprintln!(
             "Skipping test_cache_exhaustion: Python {} lacks frame cache support",
             unwinder_cached.debug_offsets().version_string()
@@ -853,7 +914,6 @@ recurse(1100)
         return;
     }
 
-    unwinder_cached.enable_frame_cache();
     let mut unwinder_cached = unwinder_cached
         .init(chronon::ThreadSelection::AllThreads)
         .expect("Failed to init");
@@ -871,7 +931,7 @@ recurse(1100)
     // WHEN (phase 2)
     let config_no_cache = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: false,
+            frame_cache: None,
             ..Default::default()
         },
         ..Default::default()
@@ -894,11 +954,11 @@ recurse(1100)
     let frames_no_cache = frames_no_cache.expect("frames_no_cache");
     let cached_count = frames_cached
         .iter()
-        .filter(|f| f.is_func("recurse"))
+        .filter(|f| f.func_name.as_ref() == "recurse")
         .count();
     let no_cache_count = frames_no_cache
         .iter()
-        .filter(|f| f.is_func("recurse"))
+        .filter(|f| f.func_name.as_ref() == "recurse")
         .count();
     assert!(
         cached_count > 1000,
@@ -957,15 +1017,18 @@ phase_two_root()
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
     let config = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: true,
+            frame_cache: Some(FrameCacheConfig {
+                max_threads: 32,
+                max_frames: 1,
+            }),
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
         .expect("Failed to create unwinder");
 
-    if !unwinder.debug_offsets().supports_gil_detection() {
+    if !unwinder.debug_offsets().thread_state.holds_gil.is_some() {
         eprintln!(
             "Skipping cache_miss_snapshots_stack_chunks_before_walking_chain: \
              Python {} lacks frame cache support",
@@ -974,10 +1037,6 @@ phase_two_root()
         return;
     }
 
-    unwinder.enable_frame_cache_with_config(FrameCacheConfig {
-        max_threads: 32,
-        max_frames: 1,
-    });
     let mut unwinder = unwinder
         .init(chronon::ThreadSelection::AllThreads)
         .expect("Failed to init");
@@ -1047,15 +1106,18 @@ shallow_call()
     let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
     let config = UnwinderConfig {
         python: chronon::PythonUnwindConfig {
-            cache_frames: true,
+            frame_cache: Some(FrameCacheConfig {
+                max_threads: 32,
+                max_frames: 1,
+            }),
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
         .expect("Failed to create unwinder");
 
-    if !unwinder.debug_offsets().supports_gil_detection() {
+    if !unwinder.debug_offsets().thread_state.holds_gil.is_some() {
         eprintln!(
             "Skipping partial_hit_fallback_skips_matched_frame: \
              Python {} lacks frame cache support",
@@ -1064,10 +1126,6 @@ shallow_call()
         return;
     }
 
-    unwinder.enable_frame_cache_with_config(FrameCacheConfig {
-        max_threads: 32,
-        max_frames: 1,
-    });
     let mut unwinder = unwinder
         .init(chronon::ThreadSelection::AllThreads)
         .expect("Failed to init");

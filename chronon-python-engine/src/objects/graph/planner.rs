@@ -1,12 +1,12 @@
-use super::model::{NodeId, NodeKind, NodeSummary, PlannedEdge, PlannedGraph, PlannedNode};
+use super::model::{NodeKind, NodeSummary, PlannedEdge, PlannedGraph, PlannedNode};
 use super::quota::{TraversalQuota, TraversalQuotaState};
 use super::traits::{CursorItem, GraphAdapter};
 use chronon_process::{ProcessMemory, RemoteAddress, Result};
 use std::collections::HashSet;
 
 struct Frontier {
-    by_depth: Vec<Vec<NodeId>>,
-    members: HashSet<NodeId>,
+    by_depth: Vec<Vec<RemoteAddress>>,
+    members: HashSet<RemoteAddress>,
 }
 
 impl Frontier {
@@ -17,7 +17,7 @@ impl Frontier {
         }
     }
 
-    fn enqueue(&mut self, id: NodeId, depth: usize) {
+    fn enqueue(&mut self, id: RemoteAddress, depth: usize) {
         if self.members.insert(id) {
             if self.by_depth.len() <= depth {
                 self.by_depth.resize_with(depth + 1, Vec::new);
@@ -27,23 +27,26 @@ impl Frontier {
     }
 }
 
-pub struct GraphPlanner {
+pub(in crate::objects) struct GraphPlanner {
     quota: TraversalQuota,
     state: TraversalQuotaState,
 }
 
 impl GraphPlanner {
     #[must_use]
-    pub const fn with_state(quota: TraversalQuota, state: TraversalQuotaState) -> Self {
-        Self { quota, state }
+    pub(in crate::objects) const fn new(quota: TraversalQuota) -> Self {
+        Self {
+            quota,
+            state: TraversalQuotaState::new(),
+        }
     }
 
     #[must_use]
-    pub const fn state(&self) -> TraversalQuotaState {
-        self.state
+    pub(in crate::objects) const fn visited_nodes(&self) -> usize {
+        self.state.nodes
     }
 
-    pub fn plan<P: ProcessMemory, A: GraphAdapter<P>>(
+    pub(in crate::objects) fn plan<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         handle: &P,
         adapter: &A,
@@ -56,7 +59,6 @@ impl GraphPlanner {
         let Some(root_id) = self.insert_or_truncate(handle, adapter, &mut graph, root)? else {
             return Ok(graph);
         };
-        graph.roots.push(root_id);
         frontier.enqueue(root_id, 0);
 
         while let Some((item_id, depth)) =
@@ -73,7 +75,7 @@ impl GraphPlanner {
         frontier: &mut Frontier,
         graph: &PlannedGraph,
         current_depth: &mut usize,
-    ) -> Option<(NodeId, usize)> {
+    ) -> Option<(RemoteAddress, usize)> {
         while *current_depth < frontier.by_depth.len()
             && frontier.by_depth[*current_depth].is_empty()
         {
@@ -96,7 +98,7 @@ impl GraphPlanner {
         adapter: &A,
         graph: &mut PlannedGraph,
         frontier: &mut Frontier,
-        parent_id: NodeId,
+        parent_id: RemoteAddress,
         depth: usize,
     ) -> Result<()> {
         if !self.should_expand_node(graph, parent_id, depth) {
@@ -109,14 +111,14 @@ impl GraphPlanner {
             .get(&parent_id)
             .ok_or_else(|| {
                 chronon_process::Error::InvalidData(format!(
-                    "planner frontier references missing node {parent_id:?}"
+                    "planner frontier references missing node NodeId({})",
+                    parent_id.as_usize()
                 ))
             })?
             .summary;
         let max_children = self.max_children_for_summary(summary);
 
-        let Some(mut cursor) = adapter.open_children(handle, parent_id.as_remote(), summary)?
-        else {
+        let Some(mut cursor) = adapter.open_children(handle, parent_id, summary)? else {
             self.mark_expanded(graph, parent_id);
             return Ok(());
         };
@@ -199,9 +201,9 @@ impl GraphPlanner {
         handle: &P,
         adapter: &A,
         graph: &mut PlannedGraph,
-        parent_id: NodeId,
+        parent_id: RemoteAddress,
         addr: RemoteAddress,
-    ) -> Result<Option<NodeId>> {
+    ) -> Result<Option<RemoteAddress>> {
         match self.insert_or_truncate(handle, adapter, graph, addr)? {
             Some(id) => Ok(Some(id)),
             None => {
@@ -215,7 +217,7 @@ impl GraphPlanner {
         &self,
         graph: &mut PlannedGraph,
         frontier: &mut Frontier,
-        child_id: NodeId,
+        child_id: RemoteAddress,
         depth: usize,
     ) {
         let Some(node) = graph.nodes.get(&child_id) else {
@@ -236,20 +238,25 @@ impl GraphPlanner {
         frontier.enqueue(child_id, depth);
     }
 
-    fn should_expand_node(&self, graph: &PlannedGraph, node_id: NodeId, depth: usize) -> bool {
+    fn should_expand_node(
+        &self,
+        graph: &PlannedGraph,
+        node_id: RemoteAddress,
+        depth: usize,
+    ) -> bool {
         let Some(node) = graph.nodes.get(&node_id) else {
             return false;
         };
         !node.expanded && node.summary.is_expandable && depth < self.quota.max_depth
     }
 
-    fn mark_truncated(&self, graph: &mut PlannedGraph, node_id: NodeId) {
+    fn mark_truncated(&self, graph: &mut PlannedGraph, node_id: RemoteAddress) {
         if let Some(node) = graph.nodes.get_mut(&node_id) {
             node.truncated = true;
         }
     }
 
-    fn mark_expanded(&self, graph: &mut PlannedGraph, node_id: NodeId) {
+    fn mark_expanded(&self, graph: &mut PlannedGraph, node_id: RemoteAddress) {
         if let Some(node) = graph.nodes.get_mut(&node_id) {
             node.expanded = true;
         }
@@ -261,8 +268,8 @@ impl GraphPlanner {
         adapter: &A,
         graph: &mut PlannedGraph,
         addr: RemoteAddress,
-    ) -> Result<Option<NodeId>> {
-        let id = NodeId::from(addr);
+    ) -> Result<Option<RemoteAddress>> {
+        let id = addr;
         if graph.nodes.contains_key(&id) {
             return Ok(Some(id));
         }
@@ -284,7 +291,7 @@ impl GraphPlanner {
 
     fn select_frontier_index(
         &self,
-        frontier: &[NodeId],
+        frontier: &[RemoteAddress],
         graph: &PlannedGraph,
         depth: usize,
     ) -> usize {
@@ -344,7 +351,8 @@ mod tests {
     use crate::objects::graph::model::{NodeKind, PlannedNode};
     use crate::objects::graph::traits::{ChildCursor, CursorItem};
     use crate::preview::ScalarPreview;
-    use chronon_process::{MockProcess, ProcessMemory};
+    use chronon_process::ProcessMemory;
+    use chronon_test_support::MockProcess;
 
     const ROOT_ADDR: usize = 1;
 
@@ -412,7 +420,7 @@ mod tests {
         let handle = MockProcess::new(0);
         let adapter = StubAdapter(incomplete);
         let quota = TraversalQuota::new(16_384, 32_768, 3, 16, 16);
-        let mut planner = GraphPlanner::with_state(quota, TraversalQuotaState::new());
+        let mut planner = GraphPlanner::new(quota);
         planner
             .plan(&handle, &adapter, RemoteAddress::new(ROOT_ADDR))
             .expect("planner should succeed")
@@ -421,7 +429,7 @@ mod tests {
     fn root_node(graph: &PlannedGraph) -> &PlannedNode {
         graph
             .nodes
-            .get(&NodeId(ROOT_ADDR))
+            .get(&RemoteAddress::new(ROOT_ADDR))
             .expect("root node should exist")
     }
 

@@ -1,17 +1,22 @@
 //! Integration tests for `GeckoCollector`.
 
-use chronon::python::stack::ThreadStatus;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon::{FrameList, HybridStack};
+use chronon::FrameList;
 use chronon_formats::collectors::{Collector, GeckoCollector, GeckoOptions};
+use chronon_unwind::ThreadStatus;
 
 use crate::collector_common::*;
 mod gecko_collector {
     use super::*;
 
     fn new_gecko_collector(output_path: &str) -> GeckoCollector {
-        GeckoCollector::new(output_path, 1_000_000, std::num::NonZeroU64::new(1000))
-            .expect("create gecko collector")
+        GeckoCollector::with_options(
+            output_path,
+            1_000_000,
+            std::num::NonZeroU64::new(1000),
+            GeckoOptions::default(),
+        )
+        .expect("create gecko collector")
     }
 
     #[test]
@@ -464,10 +469,14 @@ mod gecko_collector {
         // the fix last_sample_time_ms jumps to 104 ms while sample_count stays
         // at 5 (interval ≈ 21 ms).
         let (_temp, output_path) = temp_output_path();
-        let mut collector =
-            GeckoCollector::new(&output_path, 1_000_000, std::num::NonZeroU64::new(1000))
-                .expect("collector")
-                .with_hide_importlib(true);
+        let mut collector = GeckoCollector::with_options(
+            &output_path,
+            1_000_000,
+            std::num::NonZeroU64::new(1000),
+            GeckoOptions::default(),
+        )
+        .expect("collector")
+        .with_hide_importlib(true);
         let filtered = make_frame_list(&importlib_only_frames());
         let surviving = make_frame_list(&[make_frame("user_func", "app.py", 10)]);
 
@@ -751,19 +760,17 @@ mod gecko_collector {
     fn test_gecko_native_metadata_includes_source_column_offset_and_function_start() {
         let (_temp, output_path) = temp_output_path();
         let mut collector = new_gecko_collector(&output_path);
-        let hybrid = HybridStack::with_frames(vec![make_hybrid_native_frame_with_details(
-            NativeFrameDetails {
-                name: "native_func",
-                module: "/usr/lib/libnative.so",
-                file: Some("/work/src/native.c"),
-                line: Some(42),
-                column: Some(7),
-                function_start_line: Some(40),
-                function_start_column: Some(3),
-                offset: 0x1_0000_0123,
-                pc: 0x7fff_1234,
-            },
-        )]);
+        let hybrid = vec![make_hybrid_native_frame_with_details(NativeFrameDetails {
+            name: "native_func",
+            module: "/usr/lib/libnative.so",
+            file: Some("/work/src/native.c"),
+            line: Some(42),
+            column: Some(7),
+            function_start_line: Some(40),
+            function_start_column: Some(3),
+            offset: 0x1_0000_0123,
+            pc: 0x7fff_1234,
+        })];
         let frame_list = FrameList::from_hybrid(hybrid);
 
         collector

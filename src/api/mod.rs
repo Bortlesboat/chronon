@@ -5,24 +5,21 @@
 //! The unwinder reuses its caches and scratch buffers across repeated samples.
 
 mod error;
-mod recorder;
 mod types;
 
 use std::rc::Rc;
 
-pub use error::{Error, Result, SampleFailureKind};
-pub use recorder::Recorder;
-pub use types::{Frame, StackTrace, Thread, ThreadStatus};
+pub use error::Error;
+pub use types::{Frame, StackTrace, Thread};
 
-use error::{map_attach_error, map_sample_error};
+use error::{map_attach_error, map_sample_error, Result};
 
 use crate::{
     HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder, ProfilingMode,
-    PythonUnwinder, ThreadSelection, UnwinderConfig,
+    PythonUnwinder, UnwinderConfig,
 };
 
 /// Builder for configuring a `Sampler`.
-#[derive(Debug, Clone, Copy)]
 pub struct SamplerBuilder {
     config: UnwinderConfig,
 }
@@ -30,36 +27,16 @@ pub struct SamplerBuilder {
 impl Default for SamplerBuilder {
     fn default() -> Self {
         let mut config = UnwinderConfig::default();
-        config.python.cache_frames = true;
+        config.python.frame_cache = Some(crate::FrameCacheConfig::default());
         Self { config }
     }
 }
 
 impl SamplerBuilder {
-    #[inline]
-    fn thread_selection(self) -> ThreadSelection {
-        self.config.profiling.mode.into()
-    }
-
-    fn unwinder_config(self) -> UnwinderConfig {
-        self.config
-    }
-
     /// Enable native (C/C++/Rust) stack unwinding.
     #[must_use]
     pub fn native(mut self) -> Self {
         self.config.native.enabled = true;
-        self
-    }
-
-    /// Include pure native threads when native unwinding is enabled.
-    ///
-    /// This extends sampling to threads created outside Python that never
-    /// registered a Python thread state, such as `std::thread` workers parked
-    /// in Rust or C/C++ code.
-    #[must_use]
-    pub fn include_native_threads(mut self) -> Self {
-        self.config.native.include_native_threads = true;
         self
     }
 
@@ -69,13 +46,6 @@ impl SamplerBuilder {
         self.config.profiling.mode = mode;
         self.config.profiling.skip_non_matching_threads =
             !matches!(mode, ProfilingMode::Wall | ProfilingMode::All);
-        self
-    }
-
-    /// Disable frame caching.
-    #[must_use]
-    pub fn no_cache(mut self) -> Self {
-        self.config.python.cache_frames = false;
         self
     }
 
@@ -101,10 +71,10 @@ impl SamplerBuilder {
     ///
     /// ```rust,no_run
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use chronon::Sampler;
+    /// use chronon::SamplerBuilder;
     ///
     /// let pid = 1234;
-    /// let mut sampler = Sampler::builder()
+    /// let mut sampler = SamplerBuilder::default()
     ///     .blocking()  // Enable blocking mode
     ///     .attach(pid)?;
     /// # Ok(())
@@ -127,30 +97,6 @@ impl SamplerBuilder {
     pub fn opcodes(mut self) -> Self {
         self.config.python.opcodes = true;
         self
-    }
-
-    /// Return whether native stack unwinding is enabled.
-    #[must_use]
-    pub fn native_enabled(&self) -> bool {
-        self.config.native.enabled
-    }
-
-    /// Return whether blocking sampling is enabled.
-    #[must_use]
-    pub fn blocking_enabled(&self) -> bool {
-        self.config.profiling.blocking
-    }
-
-    /// Return whether bytecode opcode collection is enabled.
-    #[must_use]
-    pub fn opcodes_enabled(&self) -> bool {
-        self.config.python.opcodes
-    }
-
-    /// Return the configured sampling mode.
-    #[must_use]
-    pub fn sampling_mode(&self) -> ProfilingMode {
-        self.config.profiling.mode
     }
 
     /// Attach to a process.
@@ -178,19 +124,6 @@ impl SamplerUnwinder {
         }
     }
 
-    fn for_each_thread_sample<F>(
-        &mut self,
-        callback: F,
-    ) -> std::result::Result<(), chronon_unwind::Error>
-    where
-        F: FnMut(crate::ThreadSample<'_>) -> chronon_unwind::Result<()>,
-    {
-        match self {
-            Self::Python(unwinder) => unwinder.for_each_thread_sample(callback),
-            Self::Hybrid(unwinder) => unwinder.for_each_thread_sample(callback),
-        }
-    }
-
     fn python_version(&self) -> (u32, u32, u32) {
         let offsets = match self {
             Self::Python(unwinder) => unwinder.debug_offsets(),
@@ -209,7 +142,6 @@ impl SamplerUnwinder {
 ///
 /// Owns the unwinder state and the most recent public stack trace.
 pub struct Sampler {
-    pid: i32,
     /// Internal unwinder selected from the builder's native mode.
     unwinder: SamplerUnwinder,
     /// Pre-allocated result buffer.
@@ -217,27 +149,10 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    /// Attach to a process with default settings.
-    ///
-    /// Defaults: cache enabled, all threads, Python-only stacks.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if attachment fails.
-    pub fn attach(pid: i32) -> Result<Self> {
-        Self::attach_with_config(pid, SamplerBuilder::default())
-    }
-
-    /// Create a builder for custom configuration.
-    #[must_use]
-    pub fn builder() -> SamplerBuilder {
-        SamplerBuilder::default()
-    }
-
     /// Attach with custom configuration.
     fn attach_with_config(pid: i32, config: SamplerBuilder) -> Result<Self> {
-        let unwinder_config = config.unwinder_config();
-        let thread_selection = config.thread_selection();
+        let unwinder_config = config.config;
+        let thread_selection = unwinder_config.profiling.mode.into();
 
         let unwinder = if unwinder_config.native.enabled {
             let unwinder = HybridUnwinder::attach_with_config(pid, unwinder_config)
@@ -254,9 +169,8 @@ impl Sampler {
         };
 
         Ok(Self {
-            pid,
             unwinder,
-            result: StackTrace::new(),
+            result: StackTrace::default(),
         })
     }
 
@@ -292,7 +206,7 @@ impl Sampler {
 
     /// Convert internal `ThreadInfo` to public Thread.
     #[inline]
-    fn convert_thread_info(info: &crate::python::stack::threads::ThreadInfo) -> Thread {
+    fn convert_thread_info(info: &chronon_unwind::ThreadInfo) -> Thread {
         let mut frames = Vec::with_capacity(info.stack.len());
 
         for frame_ref in info.stack.iter_all() {
@@ -330,33 +244,10 @@ impl Sampler {
 
         Thread {
             id: info.thread_id.as_u64(),
-            status: info.status.into(),
+            status: info.status,
             frames,
         }
     }
-}
-
-/// Sample a process once with default settings.
-///
-/// # Errors
-///
-/// Returns an error if attachment or sampling fails.
-pub fn sample(pid: i32) -> Result<StackTrace> {
-    sample_with(pid, std::convert::identity)
-}
-
-/// Sample a process once with custom settings.
-///
-/// # Errors
-///
-/// Returns an error if attachment or sampling fails.
-pub fn sample_with<F>(pid: i32, configure: F) -> Result<StackTrace>
-where
-    F: FnOnce(SamplerBuilder) -> SamplerBuilder,
-{
-    let mut sampler = configure(Sampler::builder()).attach(pid)?;
-    let trace = sampler.sample()?;
-    Ok(trace.clone())
 }
 
 #[cfg(test)]
@@ -365,10 +256,10 @@ mod tests {
 
     #[test]
     fn sampler_builder_defaults_to_python_only_config() {
-        let config = SamplerBuilder::default().unwinder_config();
+        let config = SamplerBuilder::default().config;
 
         assert!(!config.native.enabled);
-        assert!(config.python.cache_frames);
+        assert!(config.python.frame_cache.is_some());
         assert!(!config.profiling.skip_non_matching_threads);
     }
 
@@ -376,18 +267,17 @@ mod tests {
     fn sampler_builder_native_and_cpu_mode_map_into_unwinder_config() {
         let config = SamplerBuilder::default()
             .native()
-            .include_native_threads()
             .mode(ProfilingMode::Cpu)
+            .blocking()
             .opcodes()
-            .no_cache()
-            .unwinder_config();
+            .config;
 
         assert!(config.native.enabled);
-        assert!(config.native.include_native_threads);
         assert!(config.profiling.skip_non_matching_threads);
         assert_eq!(config.profiling.mode, ProfilingMode::Cpu);
+        assert!(config.profiling.blocking);
         assert!(config.python.opcodes);
-        assert!(!config.python.cache_frames);
+        assert!(config.python.frame_cache.is_some());
     }
 
     #[test]
@@ -400,9 +290,7 @@ mod tests {
             ProfilingMode::Exception,
         ] {
             let builder = SamplerBuilder::default().mode(mode);
-            assert_eq!(builder.sampling_mode(), mode, "{mode:?} must round-trip");
-
-            let config = builder.unwinder_config();
+            let config = builder.config;
             assert_eq!(config.profiling.mode, mode);
             // Wall and All both keep every thread; the difference between them is
             // the scheduler read, not the selection.
@@ -412,39 +300,6 @@ mod tests {
                 "{mode:?} thread selection"
             );
         }
-    }
-
-    #[test]
-    fn test_thread_status_display() {
-        let status = ThreadStatus::from_bits(ThreadStatus::ON_CPU | ThreadStatus::HAS_GIL);
-        assert_eq!(format!("{status}"), "[GIL, CPU]");
-
-        let status = ThreadStatus::from_bits(ThreadStatus::ON_CPU);
-        assert_eq!(format!("{status}"), "[CPU]");
-
-        let status = ThreadStatus::from_bits(0);
-        assert_eq!(format!("{status}"), "[IDLE]");
-    }
-
-    #[test]
-    fn test_frame_display() {
-        let frame = Frame::Python {
-            function: "foo".into(),
-            file: "/path/to/test.py".into(),
-            line: 42,
-            end_line: 42,
-            column: 0,
-            end_column: 10,
-            opcode: None,
-        };
-        assert_eq!(format!("{frame}"), "foo (test.py:42)");
-
-        let frame = Frame::Native {
-            function: "malloc".into(),
-            module: "/lib/libc.so.6".into(),
-            line: None,
-        };
-        assert_eq!(format!("{frame}"), "malloc [libc.so.6]");
     }
 
     #[test]
@@ -488,7 +343,6 @@ mod tests {
     fn test_map_sample_error_non_permission_stays_sample() {
         let err = chronon_unwind::Error::InvalidData("something broke".to_string());
         let mapped = map_sample_error(err);
-        assert!(mapped.sample_failure_kind().is_none());
         match mapped {
             Error::Sample { source } => {
                 assert!(source.to_string().contains("something broke"));
@@ -498,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn test_map_sample_error_preserves_merge_alignment_kind() {
+    fn test_map_sample_error_preserves_merge_alignment_cause() {
         let err = chronon_unwind::Error::native_python_merge_alignment_failed(
             chronon_process::MergeAlignmentCause::TooFewPythonFrames {
                 python_groups: 1,
@@ -506,10 +360,6 @@ mod tests {
             },
         );
         let mapped = map_sample_error(err);
-        assert_eq!(
-            mapped.sample_failure_kind(),
-            Some(SampleFailureKind::NativePythonMergeAlignment)
-        );
         match mapped {
             Error::Sample { source } => {
                 let message = source.to_string();

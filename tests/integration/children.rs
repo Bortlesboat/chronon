@@ -1,7 +1,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use chronon::children::{discover_children, ChildProcessMonitor};
+use chronon_process::children::{discover_children, ChildProcessMonitor};
 use chronon_process::Pid;
 
 use super::support::*;
@@ -71,13 +71,18 @@ fn raw_children(pid: i32) -> chronon::Result<Vec<i32>> {
 
 fn wait_until_monitor_sees(
     monitor: &mut ChildProcessMonitor,
+    seen: &mut Vec<Pid>,
     expected: &[i32],
 ) -> chronon::Result<()> {
     for _ in 0..MAX_TRIES {
-        monitor.poll()?;
+        for pid in monitor.poll()? {
+            if !seen.contains(&pid) {
+                seen.push(pid);
+            }
+        }
         if expected
             .iter()
-            .all(|pid| monitor.seen_pids().contains(&Pid::from_raw(*pid)))
+            .all(|pid| seen.contains(&Pid::from_raw(*pid)))
         {
             return Ok(());
         }
@@ -86,8 +91,7 @@ fn wait_until_monitor_sees(
 
     panic!(
         "Monitor did not observe expected PIDs {:?}; seen {:?}",
-        expected,
-        monitor.seen_pids()
+        expected, seen
     );
 }
 
@@ -221,18 +225,19 @@ fn test_monitor_discovers_new_child() -> Result<(), Box<dyn std::error::Error>> 
     let fixture = spawn_ready_sleep_fixture();
 
     let mut monitor = ChildProcessMonitor::new(Pid::from_raw(std::process::id() as i32));
+    let mut seen = Vec::new();
 
     // WHEN
-    wait_until_monitor_sees(&mut monitor, &[fixture.pid()])?;
+    wait_until_monitor_sees(&mut monitor, &mut seen, &[fixture.pid()])?;
 
     // THEN
     assert!(
-        monitor.seen_pids().contains(&Pid::from_raw(fixture.pid())),
+        seen.contains(&Pid::from_raw(fixture.pid())),
         "Expected {} in seen {:?}",
         fixture.pid(),
-        monitor.seen_pids()
+        seen
     );
-    assert!(!monitor.seen_pids().is_empty());
+    assert!(!seen.is_empty());
     Ok(())
 }
 
@@ -242,9 +247,10 @@ fn test_monitor_deduplicates() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = spawn_ready_sleep_fixture();
 
     let mut monitor = ChildProcessMonitor::new(Pid::from_raw(std::process::id() as i32));
+    let mut seen = Vec::new();
 
     // WHEN
-    wait_until_monitor_sees(&mut monitor, &[fixture.pid()])?;
+    wait_until_monitor_sees(&mut monitor, &mut seen, &[fixture.pid()])?;
 
     let second = monitor.poll()?;
 
@@ -264,15 +270,16 @@ fn test_monitor_accumulates_seen_pids() -> Result<(), Box<dyn std::error::Error>
     let fixture1 = spawn_ready_sleep_fixture();
 
     let mut monitor = ChildProcessMonitor::new(Pid::from_raw(std::process::id() as i32));
-    wait_until_monitor_sees(&mut monitor, &[fixture1.pid()])?;
+    let mut seen = Vec::new();
+    wait_until_monitor_sees(&mut monitor, &mut seen, &[fixture1.pid()])?;
 
     let fixture2 = spawn_ready_sleep_fixture();
 
     // WHEN
-    wait_until_monitor_sees(&mut monitor, &[fixture1.pid(), fixture2.pid()])?;
+    wait_until_monitor_sees(&mut monitor, &mut seen, &[fixture1.pid(), fixture2.pid()])?;
 
     // THEN
-    let seen: Vec<i32> = monitor.seen_pids().iter().map(|pid| pid.as_raw()).collect();
+    let seen: Vec<i32> = seen.iter().map(|pid| pid.as_raw()).collect();
     assert!(
         seen.contains(&fixture1.pid()),
         "First child {} missing from seen {:?}",
@@ -324,11 +331,11 @@ fn test_monitor_with_python_filter() -> Result<(), Box<dyn std::error::Error>> {
     let native_pid = native_sleeper.pid();
 
     let mut monitor = ChildProcessMonitor::new(Pid::from_raw(std::process::id() as i32));
-    wait_until_monitor_sees(&mut monitor, &[py_fixture.pid(), native_pid])?;
+    let mut seen = Vec::new();
+    wait_until_monitor_sees(&mut monitor, &mut seen, &[py_fixture.pid(), native_pid])?;
 
     // WHEN
-    let process_kinds = monitor
-        .seen_pids()
+    let process_kinds = seen
         .iter()
         .copied()
         .map(Pid::as_raw)

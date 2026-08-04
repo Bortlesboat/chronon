@@ -2,37 +2,23 @@
 
 use chronon::ProfilingMode;
 use chronon::{
-    FrameCache, HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder,
-    InterpreterResult, PythonUnwinder, Result, ThreadSample, ThreadSelection, UnwinderConfig,
-    UnwinderStats,
+    HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder, InterpreterResult,
+    PythonUnwinder, Result, ThreadSample, ThreadSelection, UnwinderConfig, UnwinderStats,
 };
-use chronon_process::ThreadCapture;
-use chronon_unwind::unwinder::{Initialized, NativeState, RemoteUnwinder, Uninitialized};
-use chronon_unwind::Process;
+use chronon_process::{Process, ThreadCapture};
+use chronon_unwind::{Initialized, RemoteUnwinder};
 
 #[cfg(target_os = "linux")]
 use super::native_unwinder::CoreNativeOnlyUnwinder;
 use super::native_unwinder::NativeOnlyUnwinder;
 
-/// Trait for uninitialized unwinders that can be initialized.
-pub trait UninitUnwinder: Sized {
-    /// The initialized version of this unwinder.
-    type Initialized: InitUnwinder;
-
-    /// Initialize the unwinder and return an initialized version.
-    ///
-    /// # Errors
-    /// Returns an error if initialization fails.
-    fn init(self, selection: ThreadSelection) -> Result<Self::Initialized>;
-}
-
 /// Trait for initialized unwinders that can perform stack trace collection.
-pub trait InitUnwinder {
+pub(super) trait InitUnwinder {
     fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>>;
     fn for_each_thread_sample<F>(&mut self, callback: F) -> Result<()>
     where
         F: FnMut(ThreadSample<'_>) -> Result<()>;
-    fn frame_cache(&self) -> Option<&FrameCache>;
+    fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats>;
     fn get_stats(&self) -> Result<&UnwinderStats>;
     fn python_version(&self) -> Result<super::PythonVersion>;
     fn supports_exception_detection(&self) -> bool;
@@ -41,14 +27,14 @@ pub trait InitUnwinder {
 }
 
 /// Uninitialized unwinder enum - can be Python-only, Live (with native), or native-only.
-pub enum AnyUnwinder {
+pub(super) enum AnyUnwinder {
     Python(Box<PythonUnwinder>),
     Hybrid(Box<HybridUnwinder>),
     NativeOnly(Box<NativeOnlyUnwinder>),
 }
 
 /// Initialized unwinder enum - result of calling `init()` on `AnyUnwinder`.
-pub enum InitializedAnyUnwinder {
+pub(super) enum InitializedAnyUnwinder {
     Python(Box<InitializedPythonUnwinder>),
     Hybrid(Box<InitializedHybridUnwinder>),
     NativeOnly(Box<NativeOnlyUnwinder>),
@@ -69,48 +55,46 @@ macro_rules! dispatch {
 
 impl InitializedAnyUnwinder {
     #[must_use]
-    pub(crate) fn allows_exec_transitions(&self) -> bool {
+    pub(super) fn allows_exec_transitions(&self) -> bool {
         matches!(self, InitializedAnyUnwinder::NativeOnly(_))
     }
 
-    pub(crate) fn detach_and_take_root_process_exit(
+    pub(super) fn detach_and_take_root_process_exit(
         &mut self,
     ) -> Result<Option<chronon_suspend::ProcessExit>> {
         dispatch!(self, |u| u.detach_and_take_root_process_exit())
     }
 
     /// Code-object cache statistics, when Python unwinding is active.
-    pub(crate) fn code_object_cache_stats(&self) -> Option<&chronon::CodeObjectCacheStats> {
+    pub(super) fn code_object_cache_stats(&self) -> Option<&chronon::CodeObjectCacheStats> {
         match self {
-            InitializedAnyUnwinder::Python(u) => Some(u.code_object_cache().stats()),
-            InitializedAnyUnwinder::Hybrid(u) => Some(u.code_object_cache().stats()),
+            InitializedAnyUnwinder::Python(u) => Some(u.code_object_cache_stats()),
+            InitializedAnyUnwinder::Hybrid(u) => Some(u.code_object_cache_stats()),
             InitializedAnyUnwinder::NativeOnly(_) => None,
         }
     }
 
     /// TLBC cache statistics, present only for free-threaded Python runtimes.
-    pub(crate) fn tlbc_cache_stats(&self) -> Option<&chronon::TLBCCacheStats> {
+    pub(super) fn tlbc_cache_stats(&self) -> Option<&chronon::TLBCCacheStats> {
         match self {
-            InitializedAnyUnwinder::Python(u) => u.tlbc_cache().map(|c| c.stats()),
-            InitializedAnyUnwinder::Hybrid(u) => u.tlbc_cache().map(|c| c.stats()),
+            InitializedAnyUnwinder::Python(u) => u.tlbc_cache_stats(),
+            InitializedAnyUnwinder::Hybrid(u) => u.tlbc_cache_stats(),
             InitializedAnyUnwinder::NativeOnly(_) => None,
         }
     }
 
     /// Native unwinder statistics, when native unwinding is active.
-    pub(crate) fn native_unwinder_stats(&self) -> Option<&chronon::NativeUnwinderStats> {
+    pub(super) fn native_unwinder_stats(&self) -> Option<&chronon::NativeUnwinderStats> {
         match self {
             InitializedAnyUnwinder::Python(_) => None,
-            InitializedAnyUnwinder::Hybrid(u) => {
-                u.native_unwinder_opt().map(chronon::NativeUnwinder::stats)
-            }
+            InitializedAnyUnwinder::Hybrid(u) => u.native_unwinder_stats(),
             InitializedAnyUnwinder::NativeOnly(u) => Some(u.native_unwinder_stats()),
         }
     }
 }
 
 impl AnyUnwinder {
-    pub fn create(pid: i32, config: UnwinderConfig) -> Result<Self> {
+    pub(super) fn create(pid: i32, config: UnwinderConfig) -> Result<Self> {
         if config.native.enabled {
             Ok(AnyUnwinder::Hybrid(Box::new(
                 HybridUnwinder::attach_with_config(pid, config)?,
@@ -126,7 +110,7 @@ impl AnyUnwinder {
     ///
     /// # Errors
     /// Returns an error if attaching or creating the native unwinder fails.
-    pub fn create_native_only(
+    pub(super) fn create_native_only(
         pid: i32,
         mode: ProfilingMode,
         native_config: chronon::NativeUnwindConfig,
@@ -139,12 +123,8 @@ impl AnyUnwinder {
             collect_stats,
         )?)))
     }
-}
 
-impl UninitUnwinder for AnyUnwinder {
-    type Initialized = InitializedAnyUnwinder;
-
-    fn init(self, selection: ThreadSelection) -> Result<Self::Initialized> {
+    pub(super) fn init(self, selection: ThreadSelection) -> Result<InitializedAnyUnwinder> {
         match self {
             AnyUnwinder::Python(u) => {
                 Ok(InitializedAnyUnwinder::Python(Box::new(u.init(selection)?)))
@@ -172,8 +152,12 @@ impl InitUnwinder for InitializedAnyUnwinder {
         dispatch!(self, |u| u.for_each_thread_sample(callback))
     }
 
-    fn frame_cache(&self) -> Option<&FrameCache> {
-        dispatch!(self, |u| u.frame_cache())
+    fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats> {
+        match self {
+            InitializedAnyUnwinder::Python(u) => u.frame_cache_stats(),
+            InitializedAnyUnwinder::Hybrid(u) => u.frame_cache_stats(),
+            InitializedAnyUnwinder::NativeOnly(_) => None,
+        }
     }
 
     fn get_stats(&self) -> Result<&UnwinderStats> {
@@ -197,17 +181,7 @@ impl InitUnwinder for InitializedAnyUnwinder {
     }
 }
 
-impl<C: ThreadCapture, N: NativeState> UninitUnwinder
-    for RemoteUnwinder<Process, C, Uninitialized, N>
-{
-    type Initialized = RemoteUnwinder<Process, C, Initialized, N>;
-
-    fn init(self, selection: ThreadSelection) -> Result<Self::Initialized> {
-        RemoteUnwinder::init(self, selection)
-    }
-}
-
-impl<C: ThreadCapture, N: NativeState> InitUnwinder for RemoteUnwinder<Process, C, Initialized, N> {
+impl<C: ThreadCapture> InitUnwinder for RemoteUnwinder<Process, C, Initialized> {
     fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
         RemoteUnwinder::get_stack_trace(self)
     }
@@ -219,8 +193,8 @@ impl<C: ThreadCapture, N: NativeState> InitUnwinder for RemoteUnwinder<Process, 
         RemoteUnwinder::for_each_thread_sample(self, callback)
     }
 
-    fn frame_cache(&self) -> Option<&FrameCache> {
-        RemoteUnwinder::frame_cache(self)
+    fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats> {
+        RemoteUnwinder::frame_cache_stats(self)
     }
 
     fn get_stats(&self) -> Result<&UnwinderStats> {
@@ -262,7 +236,7 @@ macro_rules! impl_native_only_init_unwinder {
                 })
             }
 
-            fn frame_cache(&self) -> Option<&FrameCache> {
+            fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats> {
                 None
             }
 

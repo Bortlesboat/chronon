@@ -3,10 +3,11 @@
 //! `ProcessController` mirrors the Linux interface, providing thread enumeration
 //! via Mach task APIs and thread suspension via `thread_suspend`/`thread_resume`.
 //!
-//! All these APIs are an abomination and ridiculously undocumented but here we are :)
+//! Each thread port returned by `task_threads` carries a send right. Enumeration
+//! retains one right per tracked thread and releases rights that are not retained.
 
 use chronon_process::{Error, NativeThreadId, Result};
-use mach2::kern_return::KERN_SUCCESS;
+use mach2::kern_return::{KERN_SUCCESS, KERN_TERMINATED};
 use mach2::mach_types::thread_act_t;
 use mach2::port::mach_port_t;
 use mach2::task::task_threads;
@@ -15,45 +16,35 @@ use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_deallocate;
 use mach2::vm_types::mach_vm_address_t;
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::mem;
 use tracing::{debug, trace};
 
-use super::{
-    ControllerLivenessHint, DetachReport, PollResult, StopReason, ThreadResumed, ThreadStopped,
-};
+use super::{next_controller_id, ControllerLivenessHint, ThreadStopped};
 
 extern "C" {
     fn mach_port_deallocate(task: mach_port_t, name: mach_port_t) -> i32;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ThreadInfo {
-    port: thread_act_t,
-    state: ThreadState,
-    generation: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum ThreadState {
     Running,
-    Stopped(StopReason),
+    Stopped { generation: u64 },
 }
 
 #[must_use]
 pub struct ProcessController {
+    controller_id: u64,
+    next_stop_generation: u64,
     pid: i32,
     task: mach_port_t,
-    threads: BTreeMap<u32, ThreadInfo>,
+    threads: BTreeMap<u32, ThreadState>,
 }
-
-// SAFETY: ProcessController is safe to send across threads because:
-// - mach_port_t values are just u32 port names, valid process-wide
-unsafe impl Send for ProcessController {}
 
 impl ProcessController {
     pub fn new(pid: i32, task: mach_port_t) -> Self {
         Self {
+            controller_id: next_controller_id(),
+            next_stop_generation: 1,
             pid,
             task,
             threads: BTreeMap::new(),
@@ -61,7 +52,7 @@ impl ProcessController {
     }
 
     #[must_use]
-    pub fn liveness_hint(&self) -> ControllerLivenessHint {
+    pub(super) fn liveness_hint(&self) -> ControllerLivenessHint {
         if self.threads.is_empty() {
             ControllerLivenessHint::TrackedThreadsGone
         } else {
@@ -70,23 +61,16 @@ impl ProcessController {
     }
 
     /// Return currently tracked thread IDs.
-    ///
-    /// # Errors
-    /// Returns an error if thread enumeration fails.
     pub fn enumerate_threads(&self) -> Result<Vec<u32>> {
-        get_task_threads(self.task, false)
+        Ok(self.threads.keys().copied().collect())
     }
     pub fn seize_all_threads(&mut self) -> Result<()> {
-        let threads = get_task_threads(self.task, true)?;
+        let threads = get_task_threads(self.task)?;
 
         for thread_port in threads {
             if let std::collections::btree_map::Entry::Vacant(e) = self.threads.entry(thread_port) {
                 trace!(target: "chronon::mach::thread", thread_port, "thread seized/tracked");
-                e.insert(ThreadInfo {
-                    port: thread_port,
-                    state: ThreadState::Running,
-                    generation: 0,
-                });
+                e.insert(ThreadState::Running);
             } else {
                 // Already tracked, release the duplicate send right
                 unsafe { mach_port_deallocate(mach_task_self(), thread_port) };
@@ -96,23 +80,25 @@ impl ProcessController {
         Ok(())
     }
     pub fn stop_thread(&mut self, tid: u32) -> Result<ThreadStopped> {
-        if let Some(info) = self.threads.get(&tid) {
-            if let ThreadState::Stopped(reason) = info.state {
-                trace!(target: "chronon::mach::thread", tid, ?reason, "thread already stopped");
-                return Ok(ThreadStopped::new(tid, info.generation, reason));
-            }
+        if let Some(ThreadState::Stopped { generation }) = self.threads.get(&tid) {
+            trace!(target: "chronon::mach::thread", tid, "thread already stopped");
+            return Ok(ThreadStopped::new(tid, *generation, self.controller_id));
         }
 
-        let thread_port =
-            self.threads
-                .get(&tid)
-                .map(|info| info.port)
-                .ok_or(Error::ThreadNotFound {
-                    tid: NativeThreadId::try_from(tid)?,
-                })?;
+        if !self.threads.contains_key(&tid) {
+            return Err(Error::ThreadNotFound {
+                tid: NativeThreadId::try_from(tid)?,
+            });
+        }
+
+        let generation = self.next_stop_generation;
+        self.next_stop_generation = self
+            .next_stop_generation
+            .checked_add(1)
+            .ok_or(Error::IntegerOverflow("thread stop generation"))?;
 
         trace!(target: "chronon::mach::thread", tid, "suspending thread");
-        let kr = unsafe { thread_suspend(thread_port) };
+        let kr = unsafe { thread_suspend(tid) };
         if kr != KERN_SUCCESS {
             return Err(Error::NativeOperationFailed {
                 operation: "thread_suspend",
@@ -121,13 +107,9 @@ impl ProcessController {
             });
         }
 
-        let reason = StopReason::Interrupted;
-        if let Some(info) = self.threads.get_mut(&tid) {
-            info.state = ThreadState::Stopped(reason);
-            info.generation = info.generation.saturating_add(1);
-            let generation = info.generation;
-            let token = ThreadStopped::new(tid, generation, reason);
-            let _ = info;
+        if let Some(state) = self.threads.get_mut(&tid) {
+            *state = ThreadState::Stopped { generation };
+            let token = ThreadStopped::new(tid, generation, self.controller_id);
             return Ok(token);
         }
         Err(Error::ThreadNotFound {
@@ -138,93 +120,120 @@ impl ProcessController {
         &mut self,
         stopped: ThreadStopped,
         _signal: Option<nix::sys::signal::Signal>,
-    ) -> Result<ThreadResumed> {
+    ) -> Result<()> {
+        self.continue_thread_with(stopped, |port| unsafe { thread_resume(port) })
+    }
+
+    fn continue_thread_with(
+        &mut self,
+        stopped: ThreadStopped,
+        resume: impl FnOnce(thread_act_t) -> i32,
+    ) -> Result<()> {
+        if !stopped.belongs_to(self.controller_id) {
+            return Err(Error::StaleThreadStopToken {
+                tid: u64::from(stopped.tid()),
+            });
+        }
         let tid = stopped.tid();
         let generation = stopped.generation();
         let info = self.threads.get(&tid).copied();
 
         match info {
-            Some(ThreadInfo {
-                port,
-                state: ThreadState::Stopped(_),
+            Some(ThreadState::Stopped {
                 generation: current_generation,
             }) if current_generation == generation => {
                 trace!(target: "chronon::mach::thread", tid, "resuming thread");
-                let kr = unsafe { thread_resume(port) };
+                let kr = resume(tid);
                 if kr != KERN_SUCCESS {
-                    // Thread may have exited - deallocate our send right
-                    if let Some(old) = self.threads.remove(&tid) {
-                        unsafe { mach_port_deallocate(mach_task_self(), old.port) };
-                    }
-                    return Ok(ThreadResumed::new(tid, generation));
+                    return Err(Error::NativeOperationFailed {
+                        operation: "thread_resume",
+                        target: Some(u64::from(tid)),
+                        code: kr,
+                    });
                 }
-                if let Some(info) = self.threads.get_mut(&tid) {
-                    info.state = ThreadState::Running;
+                if let Some(state) = self.threads.get_mut(&tid) {
+                    *state = ThreadState::Running;
                 }
-                Ok(ThreadResumed::new(tid, generation))
+                Ok(())
             }
             Some(_) => Err(Error::StaleThreadStopToken {
                 tid: u64::from(tid),
             }),
-            None => Ok(ThreadResumed::new(tid, generation)),
+            None => Err(Error::StaleThreadStopToken {
+                tid: u64::from(tid),
+            }),
         }
     }
-    pub fn drain_events(&mut self) -> Result<PollResult> {
-        let new_threads = self.refresh_thread_list()?;
-        Ok(PollResult { new_threads })
+    pub fn drain_events(&mut self) -> Result<()> {
+        self.refresh_thread_list()
     }
 
-    fn refresh_thread_list(&mut self) -> Result<usize> {
-        let current_threads = get_task_threads(self.task, true)?;
+    fn refresh_thread_list(&mut self) -> Result<()> {
+        let mut current_threads = get_task_threads(self.task)?;
+        current_threads.sort_unstable();
 
-        let current_set: BTreeSet<u32> = current_threads.iter().copied().collect();
-
-        let dead_threads: Vec<u32> = self
-            .threads
-            .keys()
-            .copied()
-            .filter(|tid| !current_set.contains(tid))
-            .collect();
-
-        for tid in dead_threads {
-            if let Some(info) = self.threads.remove(&tid) {
-                debug!(target: "chronon::mach::thread", tid, "thread exited, removing from tracking");
-                unsafe { mach_port_deallocate(mach_task_self(), info.port) };
+        self.threads.retain(|tid, _| {
+            let is_current = current_threads.binary_search(tid).is_ok();
+            if !is_current {
+                debug!(target: "chronon::mach::thread", tid = *tid, "thread exited, removing from tracking");
+                unsafe { mach_port_deallocate(mach_task_self(), *tid) };
             }
-        }
+            is_current
+        });
 
-        let mut new_count = 0;
         for thread_port in current_threads {
             if !self.threads.contains_key(&thread_port) {
                 debug!(target: "chronon::mach::thread", thread_port, "new thread discovered");
-                self.threads.insert(
-                    thread_port,
-                    ThreadInfo {
-                        port: thread_port,
-                        state: ThreadState::Running,
-                        generation: 0,
-                    },
-                );
-                new_count += 1;
+                self.threads.insert(thread_port, ThreadState::Running);
             } else {
                 // Already tracked, release the duplicate send right
                 unsafe { mach_port_deallocate(mach_task_self(), thread_port) };
             }
         }
 
-        Ok(new_count)
+        Ok(())
     }
 
-    pub fn detach_all(&mut self) -> Result<DetachReport> {
-        let mut report = DetachReport::default();
-        for (&tid, info) in &self.threads {
+    fn detach_all(&mut self) -> Result<()> {
+        self.detach_all_with(
+            |port| unsafe { thread_resume(port) },
+            |port| unsafe { mach_port_deallocate(mach_task_self(), port) },
+        )
+    }
+
+    fn detach_all_with(
+        &mut self,
+        mut resume: impl FnMut(thread_act_t) -> i32,
+        mut release: impl FnMut(thread_act_t) -> i32,
+    ) -> Result<()> {
+        let mut first_error = None;
+        let tids: Vec<u32> = self.threads.keys().copied().collect();
+        for tid in tids {
+            let Some(state) = self.threads.get(&tid).copied() else {
+                continue;
+            };
             trace!(target: "chronon::mach::thread", tid, "detaching thread");
-            unsafe { mach_port_deallocate(mach_task_self(), info.port) };
-            report.detached_threads += 1;
+            if let ThreadState::Stopped { generation } = state {
+                let stopped = ThreadStopped::new(tid, generation, self.controller_id);
+                match self.continue_thread_with(stopped, &mut resume) {
+                    Ok(()) => {}
+                    Err(Error::NativeOperationFailed {
+                        operation: "thread_resume",
+                        code: KERN_TERMINATED,
+                        ..
+                    }) => {}
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                }
+            }
+            if self.threads.remove(&tid).is_some() {
+                let _ = release(tid);
+            }
         }
 
-        self.threads.clear();
-        Ok(report)
+        first_error.map_or(Ok(()), Err)
     }
 
     fn detach_all_best_effort(&mut self) {
@@ -238,6 +247,29 @@ impl ProcessController {
         }
     }
 
+    fn release_remaining_thread_rights(&mut self) {
+        self.release_remaining_thread_rights_with(|port| unsafe {
+            mach_port_deallocate(mach_task_self(), port)
+        });
+    }
+
+    fn release_remaining_thread_rights_with(
+        &mut self,
+        mut release: impl FnMut(thread_act_t) -> i32,
+    ) {
+        for (tid, _) in mem::take(&mut self.threads) {
+            let code = release(tid);
+            if code != KERN_SUCCESS {
+                debug!(
+                    target: "chronon::mach::thread",
+                    tid,
+                    code,
+                    "failed to release thread port during terminal cleanup"
+                );
+            }
+        }
+    }
+
     pub fn detach_and_take_root_process_exit(&mut self) -> Result<Option<crate::ProcessExit>> {
         self.detach_all()?;
         Ok(None)
@@ -248,17 +280,18 @@ impl Drop for ProcessController {
     fn drop(&mut self) {
         if !self.threads.is_empty() {
             self.detach_all_best_effort();
+            // Explicit detach retains failed resumes for retry. Drop is the
+            // terminal path, so any rights still owned after that retry must
+            // be released before the controller disappears.
+            self.release_remaining_thread_rights();
         }
     }
 }
 
 /// Get list of threads in a task.
 ///
-/// If `retain_rights` is true, the caller owns the send rights on the returned
-/// ports and must deallocate them when done. If false, send rights are released
-/// immediately and the returned values are just port names (useful for enumeration
-/// only, not for Mach calls).
-fn get_task_threads(task: mach_port_t, retain_rights: bool) -> Result<Vec<u32>> {
+/// The caller owns the send rights on the returned ports and must deallocate them.
+fn get_task_threads(task: mach_port_t) -> Result<Vec<u32>> {
     let mut thread_list: *mut thread_act_t = std::ptr::null_mut();
     let mut thread_count: u32 = 0;
 
@@ -290,19 +323,6 @@ fn get_task_threads(task: mach_port_t, retain_rights: bool) -> Result<Vec<u32>> 
 
     let mut cleanup_error = None;
 
-    if !retain_rights {
-        for &thread in &threads {
-            let code = unsafe { mach_port_deallocate(mach_task_self(), thread) };
-            if code != KERN_SUCCESS && cleanup_error.is_none() {
-                cleanup_error = Some(Error::NativeOperationFailed {
-                    operation: "mach_port_deallocate task thread",
-                    target: Some(u64::from(thread)),
-                    code,
-                });
-            }
-        }
-    }
-
     if array_size != 0 {
         let code = unsafe {
             mach_vm_deallocate(
@@ -325,16 +345,14 @@ fn get_task_threads(task: mach_port_t, retain_rights: bool) -> Result<Vec<u32>> 
     }
 
     if let Some(error) = cleanup_error {
-        if retain_rights {
-            for &thread in &threads {
-                let code = unsafe { mach_port_deallocate(mach_task_self(), thread) };
-                if code != KERN_SUCCESS {
-                    tracing::warn!(
-                        thread,
-                        code,
-                        "failed to release task thread port after cleanup error"
-                    );
-                }
+        for &thread in &threads {
+            let code = unsafe { mach_port_deallocate(mach_task_self(), thread) };
+            if code != KERN_SUCCESS {
+                tracing::warn!(
+                    thread,
+                    code,
+                    "failed to release task thread port after cleanup error"
+                );
             }
         }
         return Err(error);
@@ -352,7 +370,8 @@ mod tests {
     fn test_process_controller_enumerate_threads() {
         let task = unsafe { mach_task_self() };
         let pid = std::process::id() as i32;
-        let controller = ProcessController::new(pid, task);
+        let mut controller = ProcessController::new(pid, task);
+        controller.seize_all_threads().unwrap();
         let threads = controller.enumerate_threads().unwrap();
         assert!(!threads.is_empty(), "should have at least one thread");
     }
@@ -360,16 +379,134 @@ mod tests {
     #[test]
     fn refresh_error_preserves_tracked_threads() {
         let tid = 42;
-        let thread = ThreadInfo {
-            port: MACH_PORT_NULL,
-            state: ThreadState::Running,
-            generation: 7,
-        };
+        let thread = ThreadState::Running;
         let mut controller = ProcessController::new(std::process::id() as i32, MACH_PORT_NULL);
         controller.threads.insert(tid, thread);
 
         assert!(controller.drain_events().is_err());
         assert_eq!(controller.threads.get(&tid), Some(&thread));
+        controller.threads.clear();
+    }
+
+    #[test]
+    fn resume_failure_preserves_state_for_retry() {
+        let tid = 42;
+        let generation = 7;
+        let mut controller = ProcessController::new(std::process::id() as i32, MACH_PORT_NULL);
+        controller
+            .threads
+            .insert(tid, ThreadState::Stopped { generation });
+        let stopped = ThreadStopped::new(tid, generation, controller.controller_id);
+
+        let error = controller
+            .continue_thread_with(stopped, |_| 5)
+            .expect_err("failed resume must be reported");
+        assert!(matches!(
+            error,
+            Error::NativeOperationFailed {
+                operation: "thread_resume",
+                target: Some(42),
+                code: 5,
+            }
+        ));
+        assert!(matches!(
+            controller.threads.get(&tid),
+            Some(ThreadState::Stopped { generation: 7 })
+        ));
+
+        controller
+            .continue_thread_with(stopped, |_| KERN_SUCCESS)
+            .expect("retry should resume the thread");
+        assert!(matches!(
+            controller.threads.get(&tid),
+            Some(ThreadState::Running)
+        ));
+        controller.threads.clear();
+    }
+
+    #[test]
+    fn resume_rejects_invalid_stop_tokens() {
+        let tid = 42;
+        let generation = 7;
+        let mut controller = ProcessController::new(std::process::id() as i32, MACH_PORT_NULL);
+        controller
+            .threads
+            .insert(tid, ThreadState::Stopped { generation });
+
+        let wrong_controller = ThreadStopped::new(tid, generation, controller.controller_id + 1);
+        let missing_thread = ThreadStopped::new(tid + 1, generation, controller.controller_id);
+        let wrong_generation = ThreadStopped::new(tid, generation + 1, controller.controller_id);
+        for (stopped, expected_tid) in [
+            (wrong_controller, tid),
+            (missing_thread, tid + 1),
+            (wrong_generation, tid),
+        ] {
+            assert!(matches!(
+                controller.continue_thread_with(stopped, |_| panic!("resume must not be called")),
+                Err(Error::StaleThreadStopToken { tid }) if tid == u64::from(expected_tid)
+            ));
+        }
+        assert!(matches!(
+            controller.threads.get(&tid),
+            Some(ThreadState::Stopped { generation: 7 })
+        ));
+        controller.threads.clear();
+    }
+
+    #[test]
+    fn release_remaining_thread_rights_drains_map() {
+        let mut controller = ProcessController::new(std::process::id() as i32, MACH_PORT_NULL);
+        controller.threads.insert(141, ThreadState::Running);
+        controller
+            .threads
+            .insert(142, ThreadState::Stopped { generation: 2 });
+        let mut released = Vec::new();
+
+        controller.release_remaining_thread_rights_with(|port| {
+            released.push(port);
+            KERN_SUCCESS
+        });
+
+        assert_eq!(released, vec![141, 142]);
+        assert!(controller.threads.is_empty());
+    }
+
+    #[test]
+    fn detach_ignores_only_terminated_thread_resumes() {
+        let mut controller = ProcessController::new(std::process::id() as i32, MACH_PORT_NULL);
+        controller
+            .threads
+            .insert(42, ThreadState::Stopped { generation: 7 });
+        let mut released = Vec::new();
+
+        controller
+            .detach_all_with(
+                |_| KERN_TERMINATED,
+                |port| {
+                    released.push(port);
+                    KERN_SUCCESS
+                },
+            )
+            .expect("terminated thread should already be detached");
+
+        assert_eq!(released, vec![42]);
+        assert!(controller.threads.is_empty());
+
+        controller
+            .threads
+            .insert(43, ThreadState::Stopped { generation: 8 });
+        let error = controller
+            .detach_all_with(|_| 5, |_| panic!("failed resume must retain the port"))
+            .expect_err("other resume failures must remain visible");
+        assert!(matches!(
+            error,
+            Error::NativeOperationFailed {
+                operation: "thread_resume",
+                target: Some(43),
+                code: 5,
+            }
+        ));
+        assert!(controller.threads.contains_key(&43));
         controller.threads.clear();
     }
 }

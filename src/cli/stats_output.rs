@@ -27,7 +27,7 @@ const SUCCESS_RATE_HIGH_THRESHOLD: f64 = 95.0;
 const SUCCESS_RATE_MEDIUM_THRESHOLD: f64 = 80.0;
 const BREAKDOWN_BAR_WIDTH: usize = 20;
 
-pub(crate) fn success_rate_color(rate: f64) -> Color {
+pub(super) fn success_rate_color(rate: f64) -> Color {
     if rate >= SUCCESS_RATE_HIGH_THRESHOLD {
         Color::Green
     } else if rate >= SUCCESS_RATE_MEDIUM_THRESHOLD {
@@ -42,19 +42,18 @@ enum SamplingStatsKind {
     ProfilingRun { collected_samples: u64 },
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct SamplingCounts {
-    pub total_attempts: u64,
-    pub successful_count: u64,
-    pub failed_count: u64,
+pub(super) struct SamplingCounts {
+    pub(super) total_attempts: u64,
+    pub(super) successful_count: u64,
+    pub(super) failed_count: u64,
 }
 
 /// Phase timings converted to `f64` seconds for display.
 ///
 /// Built from [`chronon::PhaseTimingStats::phases()`], which uses an exhaustive
 /// destructure to guarantee a compile error when a new phase is added.
-#[derive(Clone, Default)]
-pub(crate) struct PhaseTimingSummary {
+#[derive(Default)]
+struct PhaseTimingSummary {
     phases: Vec<(&'static str, f64)>,
 }
 
@@ -108,18 +107,17 @@ impl PhaseTimingSummary {
 }
 
 /// Profiler impact metrics grouped for named-field construction.
-#[derive(Clone, Default)]
-pub(crate) struct ImpactMetrics {
-    pub target_stop_time_secs: f64,
-    pub phase_timing: PhaseTimingSummary,
-    pub show: bool,
+pub(super) struct ImpactMetrics {
+    target_stop_time_secs: f64,
+    phase_timing: PhaseTimingSummary,
+    show: bool,
 }
 
 impl ImpactMetrics {
     /// Build impact metrics from unwinder stats, showing the impact section
     /// only when `show_stats` is requested and profiler work was recorded
     /// (non-zero stop time or phase timing).
-    pub(crate) fn from_stats(
+    pub(super) fn from_stats(
         stats: Result<&chronon::UnwinderStats, chronon::Error>,
         show_stats: bool,
     ) -> Self {
@@ -140,7 +138,7 @@ impl ImpactMetrics {
     }
 }
 
-pub(crate) struct SamplingStatsSummary {
+pub(super) struct SamplingStatsSummary {
     title: &'static str,
     wall_time_secs: f64,
     counts: SamplingCounts,
@@ -150,7 +148,7 @@ pub(crate) struct SamplingStatsSummary {
 }
 
 impl SamplingStatsSummary {
-    pub(crate) fn benchmark(
+    pub(super) fn benchmark(
         title: &'static str,
         wall_time_secs: f64,
         counts: SamplingCounts,
@@ -167,7 +165,7 @@ impl SamplingStatsSummary {
         }
     }
 
-    pub(crate) fn profiling_run(
+    pub(super) fn profiling_run(
         title: &'static str,
         wall_time_secs: f64,
         counts: SamplingCounts,
@@ -358,7 +356,7 @@ fn print_phase_breakdown_stat(
     statusln!();
 }
 
-pub(crate) fn sampling_stats_summary_json(stats: &SamplingStatsSummary) -> serde_json::Value {
+pub(super) fn sampling_stats_summary_json(stats: &SamplingStatsSummary) -> serde_json::Value {
     let mut value = json!({
         "title": stats.title,
         "basic_statistics": {
@@ -398,7 +396,7 @@ pub(crate) fn sampling_stats_summary_json(stats: &SamplingStatsSummary) -> serde
     value
 }
 
-pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
+pub(super) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     print_section_header(stats.title, Color::Green);
 
     statusln!("\n{}", "Basic Statistics:".cyan().bold());
@@ -508,21 +506,20 @@ pub(crate) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     }
 }
 
-#[derive(Clone, Copy)]
 enum UnwinderStatValue {
     Count(u64),
     Ratio(f64),
 }
 
 impl UnwinderStatValue {
-    fn json(self) -> serde_json::Value {
+    fn json(&self) -> serde_json::Value {
         match self {
             Self::Count(value) => json!(value),
             Self::Ratio(value) => json!(value),
         }
     }
 
-    fn display(self) -> String {
+    fn display(&self) -> String {
         match self {
             Self::Count(value) => value.to_string(),
             Self::Ratio(value) => format!("{:.1}%", value * 100.0),
@@ -571,7 +568,7 @@ struct UnwinderStatSection {
     rows: Vec<UnwinderStatRow>,
 }
 
-pub(crate) struct UnwinderStatsSummary {
+pub(super) struct UnwinderStatsSummary {
     total_samples: u64,
     memory_reads: u64,
     memory_bytes_read: u64,
@@ -580,9 +577,8 @@ pub(crate) struct UnwinderStatsSummary {
 }
 
 impl UnwinderStatsSummary {
-    pub(crate) fn new(unwinder: &InitializedAnyUnwinder, stats: &chronon::UnwinderStats) -> Self {
-        let frame_cache = unwinder.frame_cache().map(|cache| {
-            let stats = cache.stats();
+    pub(super) fn new(unwinder: &InitializedAnyUnwinder, stats: &chronon::UnwinderStats) -> Self {
+        let frame_cache = unwinder.frame_cache_stats().map(|stats| {
             let attempts = stats.hits + stats.partial_hits + stats.misses;
             UnwinderStatSection {
                 key: "frame_cache",
@@ -729,7 +725,7 @@ impl UnwinderStatsSummary {
     }
 }
 
-pub(crate) fn unwinder_stats_summary_json(summary: &UnwinderStatsSummary) -> serde_json::Value {
+pub(super) fn unwinder_stats_summary_json(summary: &UnwinderStatsSummary) -> serde_json::Value {
     let mut value = json!({
         "total_samples": summary.total_samples,
         "memory_reads": summary.memory_reads,
@@ -747,7 +743,7 @@ pub(crate) fn unwinder_stats_summary_json(summary: &UnwinderStatsSummary) -> ser
     value
 }
 
-pub(crate) fn print_unwinder_stats_summary(summary: &UnwinderStatsSummary) {
+pub(super) fn print_unwinder_stats_summary(summary: &UnwinderStatsSummary) {
     print_section_header("Unwinder Statistics", Color::Cyan);
 
     statusln!("\n{}", "Frame Cache:".bold());
@@ -797,7 +793,7 @@ struct FailedSampleEntry {
     count: u64,
 }
 
-pub(crate) struct FailedSampleSummary {
+pub(super) struct FailedSampleSummary {
     sample_count: u64,
     successful: u64,
     total_errors: u64,
@@ -805,7 +801,7 @@ pub(crate) struct FailedSampleSummary {
 }
 
 impl FailedSampleSummary {
-    pub(crate) fn new(stats: &chronon::UnwinderStats, sample_count: u64) -> Self {
+    pub(super) fn new(stats: &chronon::UnwinderStats, sample_count: u64) -> Self {
         // Error entries are recorded per thread, so the denominator must use
         // the per-thread sample count rather than per-iteration total_samples.
         let total_errors = stats.error_stats.total();
@@ -822,7 +818,7 @@ impl FailedSampleSummary {
     }
 }
 
-pub(crate) fn failed_sample_stats_json(summary: &FailedSampleSummary) -> serde_json::Value {
+pub(super) fn failed_sample_stats_json(summary: &FailedSampleSummary) -> serde_json::Value {
     let errors: Vec<_> = summary
         .errors
         .iter()
@@ -845,7 +841,7 @@ pub(crate) fn failed_sample_stats_json(summary: &FailedSampleSummary) -> serde_j
     })
 }
 
-pub(crate) fn print_failed_sample_stats(summary: &FailedSampleSummary) {
+pub(super) fn print_failed_sample_stats(summary: &FailedSampleSummary) {
     print_section_header("Failed Sample Statistics", Color::Cyan);
 
     statusln!("\n{}", "Overview:".bold());
@@ -1132,10 +1128,7 @@ mod tests {
             SamplingStatsSummary::benchmark("Benchmark", 4.0, counts(10, 8, 2), 1.0, impact(1.0));
 
         assert_eq!(summary.estimated_slowdown_multiplier(), Some(4.0 / 3.0));
-        assert_eq!(
-            summary.estimated_slowdown_pct().map(|pct| pct.round()),
-            Some(33.0)
-        );
+        assert_eq!(summary.estimated_slowdown_pct().map(f64::round), Some(33.0));
     }
 
     #[test]

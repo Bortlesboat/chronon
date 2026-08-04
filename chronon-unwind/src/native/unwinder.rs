@@ -3,18 +3,16 @@
 //! This wrapper keeps platform module discovery in `chronon-unwind` while
 //! delegating framehop unwinding and symbolization to `chronon-native-engine`.
 
-#[cfg(target_os = "macos")]
-use crate::native::CapturedWhileStopped;
-use crate::native::{LiveNativeCapture, NativeConfig, NativeStack, NativeUnwinderStats};
-use chronon_native_engine::error::Error as NativeError;
-use chronon_native_engine::{ModuleSource, NativeUnwinderCore, SymModule};
+use crate::native::{NativeConfig, NativeStack, NativeUnwinderStats};
+use chronon_native_engine::{Error as NativeError, ModuleSource, NativeUnwinderCore, SymModule};
+use chronon_process::capture::CapturedState;
 use chronon_process::{Error, Result};
 
 #[cfg(target_os = "linux")]
 use chronon_process::CapturedRegs;
 
 #[cfg(target_os = "linux")]
-use chronon_native_engine::linux::{CoreModuleLoader, ModuleManager};
+use chronon_native_engine::{CoreModuleLoader, ModuleManager};
 #[cfg(target_os = "linux")]
 use chronon_process::process::corefile::SharedLibrary;
 #[cfg(target_os = "linux")]
@@ -23,7 +21,7 @@ use rustc_hash::FxHashSet as HashSet;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
-use chronon_native_engine::macos::DyldModuleManager;
+use chronon_native_engine::DyldModuleManager;
 #[cfg(target_os = "macos")]
 use mach2::port::mach_port_t;
 
@@ -53,7 +51,6 @@ pub struct NativeUnwinder {
     lazy_metadata_paths: HashSet<PathBuf>,
 
     core: NativeUnwinderCore,
-    stop_refresh_after_exit: bool,
 }
 
 impl NativeUnwinder {
@@ -69,7 +66,6 @@ impl NativeUnwinder {
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
             core: NativeUnwinderCore::new(pid, config).map_err(map_native_error)?,
-            stop_refresh_after_exit: false,
         })
     }
 
@@ -82,7 +78,6 @@ impl NativeUnwinder {
         Ok(Self {
             module_manager: DyldModuleManager::new(task, pid),
             core: NativeUnwinderCore::new(pid, config).map_err(map_native_error)?,
-            stop_refresh_after_exit: false,
         })
     }
 
@@ -107,22 +102,12 @@ impl NativeUnwinder {
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
             core,
-            stop_refresh_after_exit: false,
         })
     }
 
     #[must_use]
     pub fn stats(&self) -> &NativeUnwinderStats {
         self.core.stats()
-    }
-
-    pub fn set_config(&mut self, config: NativeConfig) -> Result<()> {
-        let enable_symbolization = !self.core.config().symbolize && config.symbolize;
-        self.core.set_config(config).map_err(map_native_error)?;
-        if enable_symbolization {
-            self.sync_symbol_modules();
-        }
-        Ok(())
     }
 
     fn sync_symbol_modules(&mut self) {
@@ -225,20 +210,21 @@ impl NativeUnwinder {
         Ok(())
     }
 
-    /// Unwind native frames from post-resume live captured state.
+    /// Unwind native frames using the platform's captured stack access.
+    ///
+    /// Linux calls this after resuming because its capture owns the complete
+    /// stack snapshot. macOS calls it while the thread remains stopped because
+    /// reads outside the buffered prefix can fall back to live task memory.
     ///
     /// # Errors
     /// Returns an error when unwinding fails.
-    pub fn unwind_live_raw<State>(
-        &mut self,
-        captured: &mut LiveNativeCapture<State>,
-    ) -> Result<NativeStack> {
+    pub fn unwind_captured_raw(&mut self, captured: &mut CapturedState) -> Result<NativeStack> {
         #[cfg(target_os = "linux")]
         {
             if let Some(ref loader) = self.core_module_loader {
                 return self
                     .core
-                    .unwind_live_raw(captured, |addr| loader.is_python_address(addr))
+                    .unwind_captured_raw(captured, |addr| loader.is_python_address(addr))
                     .map_err(map_native_error);
             }
 
@@ -248,7 +234,7 @@ impl NativeUnwinder {
             let metadata_paths = &mut self.lazy_metadata_paths;
             let python_ranges = &self.python_ranges;
             let result = core
-                .unwind_live_raw_lazy(
+                .unwind_captured_raw_lazy(
                     captured,
                     |addr| {
                         let loaded = module_manager.ensure_unwind_modules_for_address(addr);
@@ -269,22 +255,9 @@ impl NativeUnwinder {
         #[cfg(target_os = "macos")]
         {
             self.core
-                .unwind_live_raw(captured, |addr| self.module_manager.is_python_address(addr))
+                .unwind_captured_raw(captured, |addr| self.module_manager.is_python_address(addr))
                 .map_err(map_native_error)
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    /// Unwind native frames while the thread is still stopped, without
-    /// symbolization.
-    ///
-    /// # Errors
-    /// Returns an error when unwinding fails.
-    pub fn unwind_while_stopped(
-        &mut self,
-        captured: &mut LiveNativeCapture<CapturedWhileStopped>,
-    ) -> Result<NativeStack> {
-        self.unwind_live_raw(captured)
     }
 
     /// Symbolize an already-unwound native stack.
@@ -303,12 +276,16 @@ impl NativeUnwinder {
         F: FnMut(u64) -> std::result::Result<u64, E>,
     {
         if let Some(ref loader) = self.core_module_loader {
-            return self
+            let raw = self
                 .core
-                .unwind_with_memory_reader(regs, &mut read_memory, |addr| {
-                    loader.is_python_address(addr)
-                })
-                .map_err(map_native_error);
+                .unwind_with_memory_reader_raw_lazy(
+                    regs,
+                    &mut read_memory,
+                    |_| None,
+                    |addr| loader.is_python_address(addr),
+                )
+                .map_err(map_native_error)?;
+            return Ok(self.core.symbolize_stack(raw));
         }
 
         self.lazy_metadata_paths.clear();
@@ -336,32 +313,14 @@ impl NativeUnwinder {
         raw_result.map(|stack| self.symbolize_stack(stack))
     }
 
-    #[must_use]
-    pub fn loaded_module_names(&self) -> Vec<String> {
-        #[cfg(target_os = "linux")]
-        if let Some(ref loader) = self.core_module_loader {
-            return loader.modules().iter().map(|m| m.name.clone()).collect();
-        }
-
-        self.module_manager
-            .modules()
-            .iter()
-            .map(|m| m.name.clone())
-            .collect()
-    }
-
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub fn check_and_refresh_modules<P: crate::ProcessMemory>(
         &mut self,
-        r_debug_reader: Option<&super::r_debug::RDebugReader<P>>,
+        r_debug_reader: Option<&super::RDebugReader<P>>,
     ) -> Result<bool> {
-        if self.stop_refresh_after_exit {
-            return Ok(false);
-        }
-
         let Some(reader) = r_debug_reader else {
             return Ok(false);
         };
@@ -387,10 +346,6 @@ impl NativeUnwinder {
 
     #[cfg(target_os = "macos")]
     pub fn check_and_refresh_modules(&mut self) -> Result<bool> {
-        if self.stop_refresh_after_exit {
-            return Ok(false);
-        }
-
         if self.module_manager.check_for_changes() {
             self.refresh_modules()?;
             Ok(true)

@@ -17,7 +17,7 @@ pub(crate) enum SamplingError {
     #[error("{0}")]
     NotPython(String),
     #[error(transparent)]
-    Api(Arc<chronon::api::Error>),
+    Api(Arc<chronon::SamplerError>),
     #[error("internal error: {0}")]
     Internal(#[source] Arc<chronon::Error>),
     #[error("profile I/O error: {0}")]
@@ -30,7 +30,7 @@ pub(crate) enum SamplingError {
     RepeatedSampleFailure {
         attempts: u32,
         #[source]
-        source: Arc<chronon::api::Error>,
+        source: Arc<chronon::SamplerError>,
     },
     #[error("profile thread panicked")]
     WorkerPanicked,
@@ -97,18 +97,17 @@ impl From<SnapshotError> for PyErr {
     }
 }
 
-impl From<chronon::api::Error> for SamplingError {
-    fn from(error: chronon::api::Error) -> Self {
+impl From<chronon::SamplerError> for SamplingError {
+    fn from(error: chronon::SamplerError) -> Self {
         match error {
-            chronon::api::Error::PermissionDenied { source } => Self::PermissionDenied {
+            chronon::SamplerError::PermissionDenied { source } => Self::PermissionDenied {
                 message: chronon::error_messages::format_permission_denied(&source),
                 source: Arc::new(source),
             },
-            chronon::api::Error::NotPython => {
+            chronon::SamplerError::NotPython => {
                 Self::NotPython(chronon::error_messages::not_python_message().to_string())
             }
-            chronon::api::Error::Profile(error) => Self::Profile(Arc::new(error)),
-            chronon::api::Error::Internal(error) => Self::Internal(Arc::new(error)),
+            chronon::SamplerError::Internal(error) => Self::Internal(Arc::new(error)),
             error => Self::Api(Arc::new(error)),
         }
     }
@@ -136,7 +135,7 @@ mod tests {
 
     #[test]
     fn attach_errors_use_python_layer_wording() {
-        let error = SamplingError::from(chronon::api::Error::Attach {
+        let error = SamplingError::from(chronon::SamplerError::Attach {
             source: chronon::Error::InvalidData("process vanished".to_string()),
         });
 
@@ -149,7 +148,7 @@ mod tests {
 
     #[test]
     fn sample_errors_use_python_layer_wording() {
-        let error = SamplingError::from(chronon::api::Error::Sample {
+        let error = SamplingError::from(chronon::SamplerError::Sample {
             source: chronon::Error::InvalidData("thread list corrupted".to_string()),
         });
 
@@ -162,7 +161,7 @@ mod tests {
 
     #[test]
     fn not_python_errors_stay_structured() {
-        let error = SamplingError::from(chronon::api::Error::NotPython);
+        let error = SamplingError::from(chronon::SamplerError::NotPython);
 
         assert!(matches!(&error, SamplingError::NotPython(_)));
         assert!(error.to_string().contains("not a Python interpreter"));
@@ -170,7 +169,7 @@ mod tests {
 
     #[test]
     fn internal_errors_do_not_use_cli_style_prose() {
-        let error = SamplingError::from(chronon::api::Error::Internal(
+        let error = SamplingError::from(chronon::SamplerError::Internal(
             chronon::Error::InvalidData("bad unwind".to_string()),
         ));
 
@@ -184,11 +183,11 @@ mod tests {
     #[test]
     fn self_ptrace_wording_survives_context_wrapping() {
         let source = chronon::Error::PermissionDenied {
-            cause: chronon::PermissionDeniedCause::SelfPtrace,
+            cause: chronon_process::PermissionDeniedCause::SelfPtrace,
             detail: "cannot ptrace own process (pid 1): a process cannot ptrace itself".to_string(),
         }
         .with_context("failed to initialize process controller for pid 1");
-        let error = SamplingError::from(chronon::api::Error::PermissionDenied { source });
+        let error = SamplingError::from(chronon::SamplerError::PermissionDenied { source });
 
         assert!(error
             .to_string()

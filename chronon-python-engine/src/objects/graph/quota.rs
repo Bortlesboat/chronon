@@ -3,13 +3,13 @@
 /// checked before the planner issues a new remote read, so exceeding any
 /// single limit causes the walk to stop and mark the remaining subtree as
 /// truncated.
-#[derive(Debug, Clone, Copy)]
-pub struct TraversalQuota {
-    pub max_nodes: usize,
-    pub max_edges: usize,
-    pub max_depth: usize,
-    pub max_children_per_container: usize,
-    pub max_children_per_object: usize,
+#[derive(Clone, Copy)]
+pub(in crate::objects) struct TraversalQuota {
+    pub(in crate::objects) max_nodes: usize,
+    max_edges: usize,
+    pub(in crate::objects) max_depth: usize,
+    pub(super) max_children_per_container: usize,
+    pub(super) max_children_per_object: usize,
 }
 
 impl TraversalQuota {
@@ -17,7 +17,7 @@ impl TraversalQuota {
     /// render policy pass its fields straight through, so the graph walk is
     /// bounded by the same numbers as the rest of rendering.
     #[must_use]
-    pub const fn new(
+    pub(in crate::objects) const fn new(
         max_nodes: usize,
         max_edges: usize,
         max_depth: usize,
@@ -35,23 +35,20 @@ impl TraversalQuota {
 }
 
 /// Running counters consumed during a graph walk, checked against
-/// [`TraversalQuota`] on each step.  Carried across multiple `render()`
-/// calls within the same frame so that one huge local cannot starve later
-/// locals of their budget.
-#[derive(Debug, Clone, Copy)]
-pub struct TraversalQuotaState {
-    pub nodes: usize,
-    pub edges: usize,
+/// [`TraversalQuota`] on each step.
+pub(super) struct TraversalQuotaState {
+    pub(super) nodes: usize,
+    edges: usize,
 }
 
 impl TraversalQuotaState {
     #[must_use]
-    pub const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self { nodes: 0, edges: 0 }
     }
 
     #[must_use]
-    pub fn try_take_node(&mut self, quota: &TraversalQuota) -> bool {
+    pub(super) fn try_take_node(&mut self, quota: &TraversalQuota) -> bool {
         if self.nodes >= quota.max_nodes {
             return false;
         }
@@ -60,7 +57,7 @@ impl TraversalQuotaState {
     }
 
     #[must_use]
-    pub fn try_take_edge(&mut self, quota: &TraversalQuota) -> bool {
+    pub(super) fn try_take_edge(&mut self, quota: &TraversalQuota) -> bool {
         if self.edges >= quota.max_edges {
             return false;
         }

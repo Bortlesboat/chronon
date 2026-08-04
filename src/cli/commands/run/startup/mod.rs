@@ -17,7 +17,6 @@ use std::time::Instant;
 
 use chronon_suspend::spawn_tracing::SpawnTraceSession;
 
-use super::RunOptions;
 use crate::cli::output::CliDiagnostic;
 use crate::cli::unwinder::AnyUnwinder;
 use chronon_suspend::ProcessExit;
@@ -55,9 +54,9 @@ pub(super) fn run_spawn_startup(
         pid,
         executable = context.executable,
         launch_kind = ?context.launch_kind,
-        mode = context.opts.capture.mode().name(),
-        native = context.opts.capture.native(),
-        native_only = context.opts.capture.native_only(),
+        mode = context.mode.name(),
+        native = context.native,
+        native_only = context.native_only,
         "spawn startup probing requested"
     );
     let (session, deadlines) =
@@ -142,9 +141,9 @@ pub(super) fn run_attached_pid_startup_raw(
         target: "chronon::startup::probe",
         pid,
         executable = context.executable,
-        mode = context.opts.capture.mode().name(),
-        native = context.opts.capture.native(),
-        native_only = context.opts.capture.native_only(),
+        mode = context.mode.name(),
+        native = context.native,
+        native_only = context.native_only,
         "attached pid startup probing requested"
     );
 

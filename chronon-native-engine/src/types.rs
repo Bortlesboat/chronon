@@ -3,9 +3,10 @@
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 
-pub use chronon_process::{basename_start, NativeFramehopErrorKind};
+pub(crate) use chronon_process::basename_start;
+pub use chronon_process::NativeFramehopErrorKind;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NativeFrame {
     pub pc: u64,
     pub sp: u64,
@@ -13,19 +14,10 @@ pub struct NativeFrame {
     pub is_python_runtime: bool,
 }
 
-impl NativeFrame {
-    #[must_use]
-    pub fn func_name(&self) -> String {
-        self.symbol
-            .as_ref()
-            .map_or_else(|| format!("<0x{:x}>", self.pc), |s| s.name.to_string())
-    }
-}
-
-pub type NativeSymbolRef = Rc<NativeSymbol>;
+pub(crate) type NativeSymbolRef = Rc<NativeSymbol>;
 
 /// Bundles source-location fields to reduce function argument counts.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct SourceLocation {
     pub file: Option<Rc<str>>,
     pub line: Option<u32>,
@@ -34,7 +26,7 @@ pub struct SourceLocation {
     pub function_start_column: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NativeSymbol {
     pub name: Rc<str>,
     pub file: Option<Rc<str>>,
@@ -52,20 +44,19 @@ pub struct NativeSymbol {
     pub should_ignore: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct NativeSymbolFlags {
     pub is_eval_frame: bool,
     pub is_python_runtime: bool,
 }
 
 impl NativeSymbol {
-    pub fn new(
+    pub fn with_flags(
         name: impl Into<Rc<str>>,
         source: SourceLocation,
         module: impl Into<Rc<str>>,
         offset: u64,
-        is_eval_frame: bool,
-        should_ignore: bool,
+        flags: NativeSymbolFlags,
     ) -> Self {
         let module = module.into();
         let module_basename_start = basename_start(&module);
@@ -81,38 +72,21 @@ impl NativeSymbol {
             module_basename_start,
             file_basename_start,
             offset,
-            is_eval_frame,
-            should_ignore,
+            is_eval_frame: flags.is_eval_frame,
+            should_ignore: flags.is_python_runtime,
         }
-    }
-
-    pub fn with_flags(
-        name: impl Into<Rc<str>>,
-        source: SourceLocation,
-        module: impl Into<Rc<str>>,
-        offset: u64,
-        flags: NativeSymbolFlags,
-    ) -> Self {
-        Self::new(
-            name,
-            source,
-            module,
-            offset,
-            flags.is_eval_frame,
-            flags.is_python_runtime,
-        )
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NativeUnwindStopReason {
     Complete,
     MaxFrames,
-    FramehopError(framehop::Error),
+    FramehopError(NativeFramehopErrorKind),
 }
 
 /// Frames from innermost (top) to outermost (bottom).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NativeStack {
     pub frames: Vec<NativeFrame>,
     pub stop_reason: NativeUnwindStopReason,
@@ -120,29 +94,14 @@ pub struct NativeStack {
 
 impl NativeStack {
     #[must_use]
-    pub fn new() -> Self {
-        Self {
-            frames: Vec::new(),
-            stop_reason: NativeUnwindStopReason::Complete,
-        }
-    }
-
-    #[must_use]
-    pub fn complete(frames: Vec<NativeFrame>) -> Self {
-        Self::with_stop_reason(frames, NativeUnwindStopReason::Complete)
-    }
-
-    #[must_use]
-    pub fn with_stop_reason(frames: Vec<NativeFrame>, stop_reason: NativeUnwindStopReason) -> Self {
+    pub(crate) fn with_stop_reason(
+        frames: Vec<NativeFrame>,
+        stop_reason: NativeUnwindStopReason,
+    ) -> Self {
         Self {
             frames,
             stop_reason,
         }
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.frames.len()
     }
 
     #[must_use]
@@ -151,40 +110,27 @@ impl NativeStack {
     }
 
     #[must_use]
-    pub fn is_truncated(&self) -> bool {
-        !matches!(self.stop_reason, NativeUnwindStopReason::Complete)
-    }
-
-    #[must_use]
     pub fn framehop_error_kind(&self) -> Option<NativeFramehopErrorKind> {
         match self.stop_reason {
-            NativeUnwindStopReason::FramehopError(framehop::Error::CouldNotReadStack(_)) => {
-                Some(NativeFramehopErrorKind::CouldNotReadStack)
-            }
-            NativeUnwindStopReason::FramehopError(
-                framehop::Error::FramepointerUnwindingMovedBackwards,
-            ) => Some(NativeFramehopErrorKind::FramepointerUnwindingMovedBackwards),
-            NativeUnwindStopReason::FramehopError(framehop::Error::DidNotAdvance) => {
-                Some(NativeFramehopErrorKind::DidNotAdvance)
-            }
-            NativeUnwindStopReason::FramehopError(framehop::Error::IntegerOverflow) => {
-                Some(NativeFramehopErrorKind::IntegerOverflow)
-            }
-            NativeUnwindStopReason::FramehopError(framehop::Error::ReturnAddressIsNull) => {
-                Some(NativeFramehopErrorKind::ReturnAddressIsNull)
-            }
+            NativeUnwindStopReason::FramehopError(kind) => Some(kind),
             _ => None,
         }
     }
 }
 
-impl Default for NativeStack {
-    fn default() -> Self {
-        Self::new()
+pub(crate) fn classify_framehop_error(error: framehop::Error) -> NativeFramehopErrorKind {
+    match error {
+        framehop::Error::CouldNotReadStack(_) => NativeFramehopErrorKind::CouldNotReadStack,
+        framehop::Error::FramepointerUnwindingMovedBackwards => {
+            NativeFramehopErrorKind::FramepointerUnwindingMovedBackwards
+        }
+        framehop::Error::DidNotAdvance => NativeFramehopErrorKind::DidNotAdvance,
+        framehop::Error::IntegerOverflow => NativeFramehopErrorKind::IntegerOverflow,
+        framehop::Error::ReturnAddressIsNull => NativeFramehopErrorKind::ReturnAddressIsNull,
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Default)]
 pub struct NativeUnwinderStats {
     samples_captured: u64,
     frames_unwound: u64,
@@ -194,20 +140,20 @@ pub struct NativeUnwinderStats {
 }
 
 impl NativeUnwinderStats {
-    pub fn record_sample(&mut self) {
+    pub(crate) fn record_sample(&mut self) {
         self.samples_captured += 1;
     }
 
-    pub fn record_frames(&mut self, count: u64) {
+    pub(crate) fn record_frames(&mut self, count: u64) {
         self.frames_unwound += count;
     }
 
-    pub fn record_symbols(&mut self, resolved: u64, failures: u64) {
+    pub(crate) fn record_symbols(&mut self, resolved: u64, failures: u64) {
         self.symbols_resolved += resolved;
         self.symbol_failures += failures;
     }
 
-    pub fn record_module_refresh(&mut self) {
+    pub(crate) fn record_module_refresh(&mut self) {
         self.module_refreshes += 1;
     }
 
@@ -248,7 +194,6 @@ impl NativeUnwinderStats {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeConfig {
     pub symbolize: bool,
     pub inline_frames: bool,
@@ -285,22 +230,11 @@ mod tests {
     fn test_framehop_error_kind_extraction() {
         let stack = NativeStack::with_stop_reason(
             Vec::new(),
-            NativeUnwindStopReason::FramehopError(framehop::Error::CouldNotReadStack(0x1234)),
+            NativeUnwindStopReason::FramehopError(NativeFramehopErrorKind::CouldNotReadStack),
         );
         assert_eq!(
             stack.framehop_error_kind(),
             Some(NativeFramehopErrorKind::CouldNotReadStack)
         );
-        assert!(stack.is_truncated());
-    }
-
-    #[test]
-    fn test_stop_reason_determines_truncation() {
-        let complete = NativeStack::with_stop_reason(Vec::new(), NativeUnwindStopReason::Complete);
-        assert!(!complete.is_truncated());
-
-        let max_frames =
-            NativeStack::with_stop_reason(Vec::new(), NativeUnwindStopReason::MaxFrames);
-        assert!(max_frames.is_truncated());
     }
 }

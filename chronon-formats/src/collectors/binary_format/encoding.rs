@@ -14,15 +14,15 @@ use super::varint::ReadCursor;
 
 const RECORD_PREFIX_SIZE: usize = 13;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RecordPrefix {
-    pub(crate) thread_id: NativeThreadId,
-    pub(crate) process_id: ProfileProcessId,
-    pub(crate) encoding: StackEncoding,
+#[derive(Debug, PartialEq)]
+pub(super) struct RecordPrefix {
+    pub(super) thread_id: NativeThreadId,
+    pub(super) process_id: ProfileProcessId,
+    pub(super) encoding: StackEncoding,
 }
 
 impl RecordPrefix {
-    pub(crate) fn decode(cursor: &mut ReadCursor, needs_swap: bool) -> Result<Self> {
+    pub(super) fn decode(cursor: &mut ReadCursor, needs_swap: bool) -> Result<Self> {
         cursor.check_remaining(RECORD_PREFIX_SIZE)?;
         let mut fields = FieldBuf::new(cursor, needs_swap);
         let raw_thread_id = fields.read_u64()?;
@@ -47,7 +47,7 @@ impl RecordPrefix {
 ///
 /// Frame indices are stored in per-thread decoder state and borrowed through
 /// the lending cursor API to avoid per-sample heap allocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecodedSample {
     pub thread_id: NativeThreadId,
     pub process_id: ProfileProcessId,
@@ -55,8 +55,7 @@ pub struct DecodedSample {
     pub status: StatusFlags,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecodedRecordKind {
+pub(super) enum DecodedRecordKind {
     Single,
     Repeat,
 }
@@ -66,7 +65,7 @@ pub(crate) enum DecodedRecordKind {
 /// Writer-side RLE flushes at this limit so live profiling never retains an
 /// unbounded identical-stack run, and reader-side replay uses the same bound
 /// when chunking historical oversized REPEAT records.
-pub const MAX_REPEAT_RUN_LEN: usize = 4_096;
+pub(super) const MAX_REPEAT_RUN_LEN: usize = 4_096;
 
 fn validate_stack_count(count: u32) -> Result<usize> {
     usize::try_from(count).map_err(|_| Error::ResourceLimit("stack depth"))
@@ -74,15 +73,15 @@ fn validate_stack_count(count: u32) -> Result<usize> {
 
 /// Per-thread state for delta decoding.
 #[derive(Debug, Default)]
-pub(crate) struct ThreadDecoderState {
-    pub(crate) prev_timestamp: u64,
-    pub(crate) current_stack: Vec<u32>,
+pub(super) struct ThreadDecoderState {
+    pub(super) prev_timestamp: u64,
+    pub(super) current_stack: Vec<u32>,
     /// Scratch buffer reused across decode calls to avoid per-sample allocation.
     /// Decoders build the new stack here, then swap with `current_stack` on success.
     scratch: Vec<u32>,
 }
 
-pub(crate) fn decode_sample_record_into_keyed<S: BuildHasher>(
+pub(super) fn decode_sample_record_into_keyed<S: BuildHasher>(
     cursor: &mut ReadCursor,
     start_timestamp: u64,
     thread_states: &mut HashMap<ThreadKey, ThreadDecoderState, S>,
@@ -425,14 +424,14 @@ fn decode_pop_push(
 
 /// Encoder state for writing samples.
 #[derive(Debug, Default)]
-pub struct ThreadEncoderState {
-    pub prev_timestamp: u64,
-    pub prev_stack: Vec<u32>,
+pub(super) struct ThreadEncoderState {
+    pub(super) prev_timestamp: u64,
+    pub(super) prev_stack: Vec<u32>,
     /// Pending RLE samples (same stack repeated).
-    pub pending_rle: Vec<(u64, StatusFlags)>, // (delta, status)
+    pub(super) pending_rle: Vec<(u64, StatusFlags)>, // (delta, status)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum EncodingChoice {
     Repeat,
     Full,
@@ -499,7 +498,7 @@ fn choose_encoding_choice(prev: &[u32], curr: &[u32]) -> EncodingChoice {
 ///
 /// The encoder state should be looked up/created by (`thread_id`, `process_id`).
 /// Caller should flush pending RLE before switching to a different encoding.
-pub fn encode_sample(
+pub(super) fn encode_sample(
     buf: &mut Vec<u8>,
     thread_id: NativeThreadId,
     process_id: ProfileProcessId,
@@ -578,7 +577,7 @@ pub fn encode_sample(
 }
 
 /// Flush pending RLE samples to buffer.
-pub fn flush_rle(
+pub(super) fn flush_rle(
     buf: &mut Vec<u8>,
     thread_id: NativeThreadId,
     process_id: ProfileProcessId,
@@ -1389,6 +1388,6 @@ mod tests {
         let third = decode_sample(&mut cursor, 0, &mut states, false).unwrap();
         assert_eq!(third.len(), 2);
 
-        assert!(cursor.is_empty());
+        assert_eq!(cursor.remaining(), 0);
     }
 }

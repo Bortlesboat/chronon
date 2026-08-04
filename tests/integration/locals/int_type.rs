@@ -8,7 +8,7 @@ const INT_LITS: [&str; 3] = ["1234", "1234567890123456", "1152921504606846976"];
 #[test]
 fn test_int_locals_small_and_large_process() {
     for lit in INT_LITS {
-        assert_int_locals(
+        assert_simple_roundtrip_locals(
             lit,
             run_script_and_get_locals(&simple_roundtrip_script(lit), true),
         );
@@ -24,17 +24,6 @@ fn test_int_locals_small_and_large_core() {
             eprintln!("Skipping int core test: gcore unavailable");
             return;
         };
-        assert_int_locals(lit, threads);
+        assert_simple_roundtrip_locals(lit, threads);
     }
-}
-
-fn assert_int_locals(lit: &str, threads: Vec<std::collections::HashMap<String, Vec<BoundValue>>>) {
-    let frame_map = &threads[0];
-    let first = frame_map.get("first_func").expect("first_func missing");
-    let second = frame_map.get("second_func").expect("second_func missing");
-
-    let local = binding_value(first, "the_local").expect("the_local missing");
-    let arg = binding_value(second, "the_argument").expect("the_argument missing");
-    assert_eq!(local, lit);
-    assert_eq!(arg, lit);
 }

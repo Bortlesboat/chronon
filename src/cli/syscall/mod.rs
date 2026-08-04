@@ -13,7 +13,7 @@ use error::{argument_error_diagnostic, init_error_diagnostic, read_error_diagnos
 
 const ACCESS_FAILURE_LIMIT: u8 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum ReadErrorAction {
     Ignore,
     Report,
@@ -27,7 +27,7 @@ pub(crate) struct Inspector {
     access_report_threshold: u8,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct InspectionState {
     last_error: Option<ReadErrorAction>,
     consecutive_errors: u8,
