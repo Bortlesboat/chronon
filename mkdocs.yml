@@ -1,9 +1,9 @@
 site_name: Chronon
 site_description: A high-performance sampling profiler for Python
 site_url: https://hudson-trading.github.io/chronon/
-repo_url: https://github.com/hudson-trading/chronon/
-repo_name: GitLab
-edit_uri: -/edit/master/docs/
+repo_url: https://github.com/hudson-trading/chronon
+repo_name: GitHub
+edit_uri: edit/main/docs/
 
 theme:
   name: material
