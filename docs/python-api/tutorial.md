@@ -6,8 +6,8 @@ spent. The whole thing fits in a single short script.
 
 !!! tip "Prerequisites"
 
-    Install Chronon in the Python environment that you will use.
-    Use a terminal where you can run Python. On Linux, ensure you have ptrace
+    Install Chronon into the Python environment used for this tutorial.
+    On Linux, ensure you have ptrace
     permissions; see
     [Platform permissions](../guide/how-to.md#how-to-set-up-platform-permissions).
 

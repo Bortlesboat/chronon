@@ -12,8 +12,9 @@ integration effectively, from first setup to advanced workflows.
 
 ## Setup and installation
 
-Install Chronon and IPython in the notebook kernel environment.
-Load the extension to use the `%%profile` magic.
+Install Chronon with the `jupyter` optional dependency into the notebook
+kernel's Python environment. The `%%profile` magic is then ready as soon as
+you load the extension.
 
 !!! tip "Virtual environments"
 

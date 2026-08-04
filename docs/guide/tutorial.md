@@ -13,8 +13,9 @@ Start here if you have never used Chronon before.
 
 ## Installation
 
-Install Chronon as described in the project README.
-The [source repository](https://github.com/hudson-trading/chronon) contains the code and issue tracker.
+Build Chronon from the [GitHub repository](https://github.com/hudson-trading/chronon)
+as described in the project README, then make sure the resulting `chronon`
+binary is on your `PATH`.
 
 Verify the installation:
 

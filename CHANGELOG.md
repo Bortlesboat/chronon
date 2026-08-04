@@ -4,7 +4,8 @@ All notable changes to Chronon are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-This file records the changes in each release.
+This file is the single source of truth for the [docs site changelog
+page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
@@ -21,7 +22,7 @@ This file records the changes in each release.
   merge, is available to supported viewers and the Python `Profile` API, and is
   stored in binary format version 4. Version 3 profiles remain readable.
 
-## [0.9.1] - 2026-07-24
+## 0.9.1 - 2026-07-24
 
 ### Fixed
 
@@ -30,7 +31,7 @@ This file records the changes in each release.
   Linux and Docker, while missing or malformed core files report the primary
   failure consistently across Python, hybrid, and native-only modes.
 
-## [0.9.0] - 2026-07-22
+## 0.9.0 - 2026-07-22
 
 ### Added
 
@@ -126,7 +127,7 @@ This file records the changes in each release.
 - `chronon dump --native-only` now rejects the Python-only `--locals` and
   `--opcodes` options during argument parsing.
 
-## [0.8.0] - 2026-06-22
+## 0.8.0 - 2026-06-22
 
 ### Changed
 
@@ -190,7 +191,7 @@ redundant bookkeeping in native unwinding and the Python hot path.
   hot path when it has to. Frame counting is skipped entirely when
   `--locals` is disabled.
 
-## [0.7.1] - 2026-06-04
+## 0.7.1 - 2026-06-04
 
 ### Fixed
 
@@ -204,7 +205,7 @@ redundant bookkeeping in native unwinding and the Python hot path.
   surfaces the version-specific message; the native-stacks
   suggestion is reserved for targets that really aren't Python.
 
-## [0.7.0] - 2026-06-03
+## 0.7.0 - 2026-06-03
 
 ### Added
 
@@ -296,7 +297,7 @@ redundant bookkeeping in native unwinding and the Python hot path.
   -c '...'` and `chronon run --native -- python -c '...'` keep
   working.
 
-## [0.6.0] - 2026-05-27
+## 0.6.0 - 2026-05-27
 
 ### Changed
 
@@ -345,7 +346,7 @@ redundant bookkeeping in native unwinding and the Python hot path.
   the same sort priority so trace viewers place it above worker
   threads.
 
-## [0.5.0] - 2026-05-21
+## 0.5.0 - 2026-05-21
 
 ### Added
 
@@ -447,7 +448,7 @@ redundant bookkeeping in native unwinding and the Python hot path.
   `last_profiled_frame` are skipped when the cache marker already
   matches.
 
-## [0.4.0] - 2026-05-06
+## 0.4.0 - 2026-05-06
 
 ### Added
 
@@ -534,13 +535,13 @@ redundant bookkeeping in native unwinding and the Python hot path.
   flamegraph embed border, "Target Rate (Hz)" axis label clipping,
   and other Zensical-themed touch-ups.
 
-## [0.3.1] - 2026-04-24
+## 0.3.1 - 2026-04-24
 
 ### Added
 
 - Syslog usage telemetry.
 
-## [0.3.0] - 2026-04-23
+## 0.3.0 - 2026-04-23
 
 ### Added
 
@@ -568,7 +569,7 @@ redundant bookkeeping in native unwinding and the Python hot path.
 
 - Project, CLI, Python API, and internals documentation refreshed.
 
-## [0.2.1] - 2026-03-30
+## 0.2.1 - 2026-03-30
 
 ### Added
 
@@ -585,24 +586,10 @@ redundant bookkeeping in native unwinding and the Python hot path.
 
 - Hybrid core unwinding for native-only threads.
 
-## [0.2.0] - 2026-03-24
+## 0.2.0 - 2026-03-24
 
 First stable release.
 
-## [0.1.0] - 2026-02-11
+## 0.1.0 - 2026-02-11
 
 Initial release.
-
-[0.9.1]: https://github.com/hudson-trading/chronon/compare/v0.9.0...v0.9.1
-[0.9.0]: https://github.com/hudson-trading/chronon/compare/v0.8.0...v0.9.0
-[0.8.0]: https://github.com/hudson-trading/chronon/compare/v0.7.1...v0.8.0
-[0.7.1]: https://github.com/hudson-trading/chronon/compare/v0.7.0...v0.7.1
-[0.7.0]: https://github.com/hudson-trading/chronon/compare/v0.6.0...v0.7.0
-[0.6.0]: https://github.com/hudson-trading/chronon/compare/v0.5.0...v0.6.0
-[0.5.0]: https://github.com/hudson-trading/chronon/compare/v0.4.0...v0.5.0
-[0.4.0]: https://github.com/hudson-trading/chronon/compare/v0.3.1...v0.4.0
-[0.3.1]: https://github.com/hudson-trading/chronon/compare/v0.3.0...v0.3.1
-[0.3.0]: https://github.com/hudson-trading/chronon/compare/v0.2.1...v0.3.0
-[0.2.1]: https://github.com/hudson-trading/chronon/compare/v0.2.0...v0.2.1
-[0.2.0]: https://github.com/hudson-trading/chronon/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/hudson-trading/chronon/releases/tag/v0.1.0
