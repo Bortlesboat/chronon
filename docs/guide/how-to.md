@@ -533,7 +533,7 @@ chronon replay rank0.chronon -f binary -o /dev/null
 ```
 ● Profile metadata
   ...
-  Profiler: chronon 0.9.1
+  Profiler: chronon 0.10.0
   Process: 40264
     Host: worker-07
     User: alice

@@ -62,9 +62,8 @@ Confirm that:
 - `isDraft` is `false` and `isImmutable` is `true`;
 - the release attestation verifies;
 - all three platform archives and their `.sha256` files are present;
-- `chronon-installer.sh`, `sha256.sum`, `source.tar.gz`,
-  `source.tar.gz.sha256`, `dist-manifest.json`, and `chronon.cdx.xml` are
-  present.
+- `sha256.sum`, `source.tar.gz`, `source.tar.gz.sha256`,
+  `dist-manifest.json`, and `chronon.cdx.xml` are present.
 
 ## Publication scope
 

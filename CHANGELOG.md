@@ -24,6 +24,42 @@ page](https://hudson-trading.github.io/chronon/changelog/).
   merge, is available to supported viewers and the Python `Profile` API, and is
   stored in binary format version 4. Version 3 profiles remain readable.
 
+- GitHub releases provide prebuilt `chronon` archives for Apple Silicon macOS
+  and Arm64 and x86-64 Linux, plus SHA-256 checksums, a source archive, a release
+  manifest, and a CycloneDX SBOM.
+
+### Changed
+
+- Reduced filtering overhead in the default binary collector by caching
+  importlib-frame decisions. Python-heavy benchmarks improved maximum sampling
+  throughput by roughly 28–30%, with smaller gains when native unwinding
+  dominates the work.
+
+### Fixed
+
+- Collector output is written to a temporary file and atomically moved into
+  place, so an interrupted or failed capture no longer leaves a truncated file
+  at the requested destination.
+
+- Locals remain associated with the correct Python frame when unsupported or
+  invalid frames are omitted from a sampled stack.
+
+- Opcode labels remain enabled for later samples after a collector reports an
+  error.
+
+- Chrome Trace output distinguishes threads waiting for the GIL from threads
+  that neither hold nor requested it.
+
+- Repaired process inspection on macOS, including command-line lookup and
+  diagnostics for unavailable system limits.
+
+- Restored native and hybrid unwinding on Arm64 Linux by handling pointer
+  authentication masks and frame-pointer stack transitions correctly.
+
+- Hybrid unwinding now follows the Python runtime selected during attach on
+  macOS and in processes with duplicate `libpython` images, including renamed
+  Python executables.
+
 ## 0.9.1 - 2026-07-24
 
 ### Fixed
