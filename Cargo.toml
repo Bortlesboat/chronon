@@ -111,3 +111,8 @@ wholesym = { git = "https://github.com/mstange/samply", rev = "1920bd32c569de565
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# GitHub release artifacts use an explicit profile so Debian's existing
+# `cargo build --release --locked` contract remains unchanged.
+[profile.dist]
+inherits = "release"

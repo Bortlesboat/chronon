@@ -9,6 +9,8 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+## 0.10.0 - 2026-08-04
+
 ### Added
 
 - Linux `--syscalls` support for `run` and `dump`. Profiles receive a synthetic

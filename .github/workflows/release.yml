@@ -1,0 +1,312 @@
+# This workflow intentionally customizes cargo-dist's generated orchestration.
+# Keep dist-workspace.toml's allow-dirty = ["ci"] while this file is maintained by hand.
+name: Release
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.lock
+      - Cargo.toml
+      - CHANGELOG.md
+      - LICENSE
+      - RELEASE.md
+      - dist-workspace.toml
+      - pyproject.toml
+      - scripts/install_release_tool.sh
+      - scripts/prepare_release_assets.py
+      - scripts/release_contract.py
+      - scripts/verify_release_archive.py
+  push:
+    branches:
+      - release-ci-test/**
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Exact vX.Y.Z tag, or dry-run to build without publishing"
+        required: true
+        default: dry-run
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag || 'dry-run' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  RUST_TOOLCHAIN: "1.97.0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan and validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      manifest: ${{ steps.plan.outputs.manifest }}
+      publishing: ${{ steps.mode.outputs.publishing }}
+      tag: ${{ steps.mode.outputs.tag }}
+      tag-flag: ${{ steps.mode.outputs.tag-flag }}
+      version: ${{ steps.mode.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Install checksum-verified cargo-dist
+        run: scripts/install_release_tool.sh dist
+
+      - id: mode
+        name: Validate release contracts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || 'dry-run' }}
+        run: |
+          publishing=false
+          tag_flag=""
+          if [[ "$REQUESTED_TAG" != "dry-run" ]]; then
+            publishing=true
+            tag_flag="--tag=$REQUESTED_TAG"
+          fi
+          python3 scripts/release_contract.py --tag "$REQUESTED_TAG" --check-tag-availability
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          echo "publishing=$publishing" >> "$GITHUB_OUTPUT"
+          echo "tag=$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
+          echo "tag-flag=$tag_flag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - id: plan
+        name: Create cargo-dist plan
+        env:
+          TAG_FLAG: ${{ steps.mode.outputs.tag-flag }}
+        run: |
+          dist plan $TAG_FLAG --output-format=json --no-local-paths > plan-dist-manifest.json
+          python3 -m json.tool plan-dist-manifest.json >/dev/null
+          echo "manifest=$(jq -c . plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release plan
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-plan
+          path: plan-dist-manifest.json
+          if-no-files-found: error
+          retention-days: 14
+
+  build:
+    name: Build ${{ matrix.host }}
+    needs: plan
+    if: ${{ github.event_name != 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.manifest).ci.github.artifacts_matrix }}
+    runs-on: ${{ matrix.runner }}
+    container: >- # zizmor: ignore[unpinned-images] non-null images are digest-pinned
+      ${{ matrix.host == 'aarch64-unknown-linux-gnu' &&
+      'quay.io/pypa/manylinux_2_34_aarch64@sha256:05ead14083c12e40fb664c8437351b001fe86d2d79efa289b558cc2a06a71c12' ||
+      matrix.host == 'x86_64-unknown-linux-gnu' &&
+      'quay.io/pypa/manylinux_2_34_x86_64@sha256:ab5d54b9d5d90322eb92bca4db1f62a290bc7d74973fb0d0b0700aba55884134' || null }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Bootstrap checksum-verified rustup in Linux container
+        if: ${{ contains(matrix.host, 'linux-gnu') }}
+        run: |
+          scripts/install_release_tool.sh rustup
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+          echo "/opt/python/cp313-cp313/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Verify native runner architecture
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+        run: |
+          rust_host=$(rustc -vV | sed -n 's/^host: //p')
+          if [[ "$rust_host" != "$EXPECTED_HOST" ]]; then
+            echo "expected $EXPECTED_HOST, got $rust_host" >&2
+            exit 1
+          fi
+
+      - name: Install checksum-verified release tools
+        run: |
+          scripts/install_release_tool.sh dist
+          scripts/install_release_tool.sh cargo-auditable
+
+      - name: Download release plan
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-plan
+          path: target/distrib
+
+      - id: build
+        name: Build release archive
+        env:
+          DIST_ARGS: ${{ matrix.dist_args }}
+          TAG_FLAG: ${{ needs.plan.outputs.tag-flag }}
+          TARGET: ${{ matrix.host }}
+        run: |
+          dist build $TAG_FLAG $DIST_ARGS --print=linkage --output-format=json > local-manifest.json
+          cp local-manifest.json "target/distrib/$TARGET-dist-manifest.json"
+          echo "paths<<EOF" >> "$GITHUB_OUTPUT"
+          dist print-upload-files-from-manifest --manifest local-manifest.json >> "$GITHUB_OUTPUT"
+          echo "target/distrib/$TARGET-dist-manifest.json" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Verify release archive
+        env:
+          MAX_GLIBC: ${{ contains(matrix.host, 'linux-gnu') && '2.34' || '' }}
+          TARGET: ${{ matrix.host }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          arguments=(
+            --archive "target/distrib/chronon-${TARGET}.tar.gz"
+            --version "$VERSION"
+          )
+          if [[ -n "$MAX_GLIBC" ]]; then
+            arguments+=(--max-glibc "$MAX_GLIBC")
+          fi
+          python3 scripts/verify_release_archive.py "${arguments[@]}"
+
+      - name: Upload verified target artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-target-${{ matrix.host }}
+          path: ${{ steps.build.outputs.paths }}
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble:
+    name: Assemble and verify release
+    needs: [plan, build]
+    if: ${{ always() && needs.plan.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Install checksum-verified release tools
+        run: |
+          scripts/install_release_tool.sh dist
+          scripts/install_release_tool.sh cargo-cyclonedx
+
+      - name: Download release plan
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-plan
+          path: release-metadata
+
+      - name: Download target artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: release-target-*
+          path: target/distrib
+          merge-multiple: true
+
+      - name: Build global artifacts and SBOM
+        env:
+          TAG_FLAG: ${{ needs.plan.outputs.tag-flag }}
+        run: |
+          dist build $TAG_FLAG --artifacts=global --output-format=json > global-manifest.json
+          export SOURCE_DATE_EPOCH
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")
+          cargo cyclonedx --verbose --spec-version 1.5
+          test -f chronon.cdx.xml
+          cp chronon.cdx.xml target/distrib/chronon.cdx.xml
+
+      - name: Prepare exact release payload
+        run: >-
+          python3 scripts/prepare_release_assets.py
+          --plan release-metadata/plan-dist-manifest.json
+          --distrib target/distrib
+          --output release-assets
+
+      - name: Upload verified release payload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-assets
+          path: release-assets
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish immutable GitHub release
+    needs: [plan, assemble]
+    if: ${{ needs.plan.outputs.publishing == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: release
+    permissions:
+      contents: write # Required only here to create the tag and GitHub release.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download release plan
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-plan
+          path: release-metadata
+
+      - name: Download exact verified release payload
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Revalidate contracts and release payload
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          python3 scripts/release_contract.py --tag "$RELEASE_TAG" --check-tag-availability
+          python3 scripts/prepare_release_assets.py \
+            --plan release-metadata/plan-dist-manifest.json \
+            --distrib release-assets \
+            --output revalidated-assets
+
+      - name: Create tag and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          title=$(jq -r '.announcement_title' release-metadata/plan-dist-manifest.json)
+          jq -r '.announcement_github_body' release-metadata/plan-dist-manifest.json > release-notes.md
+          gh release create "$RELEASE_TAG" \
+            --target "$GITHUB_SHA" \
+            --title "$title" \
+            --notes-file release-notes.md \
+            release-assets/*
+          immutable=$(gh release view "$RELEASE_TAG" --json isImmutable --jq .isImmutable)
+          if [[ "$immutable" != "true" ]]; then
+            echo "published release is not immutable" >&2
+            exit 1
+          fi
