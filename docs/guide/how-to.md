@@ -913,8 +913,9 @@ RUST_LOG=debug chronon run --pid 12345
 [How to set up platform permissions](#how-to-set-up-platform-permissions)
 above for the one-time fix.
 
-**"Could not find Python runtime"** means the target process is not
-Python 3.12+, or the runtime has not initialized yet. If you are
+**"Could not find Python runtime"** means the target is not upstream CPython
+3.13+, is an unpatched CPython 3.12 process, or the runtime has not initialized
+yet. If you are
 profiling a script via `run --`, Chronon waits for initialization
 automatically. If you are attaching by PID, the target may be running
 an older Python version that Chronon does not support.

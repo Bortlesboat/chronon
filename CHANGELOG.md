@@ -555,8 +555,8 @@ redundant bookkeeping in native unwinding and the Python hot path.
   is killed.
 - macOS build restored after upstream churn (dyld cache lifetimes and
   refresh state).
-- debuginfod over HTTPS now trusts system CAs from `/etc/ssl/certs`,
-  allowing HTTPS connections with system certificate authorities.
+- debuginfod over HTTPS now trusts system CAs from `/etc/ssl/certs`, allowing
+  servers that use locally installed certificate authorities.
 
 ### Performance
 
@@ -567,8 +567,7 @@ redundant bookkeeping in native unwinding and the Python hot path.
 
 ### Documentation
 
-- Removed the "Coming Soon" banner; added an "Ask in Slack" pill on
-  every page pointing at the new `#chronon` channel.
+- Removed the "Coming Soon" banner and polished the documentation navigation.
 - Various rendering and copy fixes: caching/streaming sections, the
   flamegraph embed border, "Target Rate (Hz)" axis label clipping,
   and other Zensical-themed touch-ups.

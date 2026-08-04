@@ -114,15 +114,25 @@ For format-specific workflow details, see
 | `--label <KEY=VALUE>` | none | Attach a label to the captured profile. Repeat for several. |
 | `--label-from-env <[LABEL=]ENV_VAR>` | none | Attach a label whose value is read from the target process's environment. `RANK` names the label after the variable; `rank=SLURM_PROCID` renames it. Unset variables are skipped. Repeat for several. |
 
-Pyroscope output uses `http://127.0.0.1:4040` by default. Configure it with
-`--pyroscope-base-url`, `--pyroscope-service-name`, repeatable
-`--pyroscope-label KEY=VALUE`, and
-`--pyroscope-label-from-env [LABEL=]ENV_VAR`. Multi-tenant, authenticated
-servers can use `--pyroscope-tenant-id`, `--pyroscope-basic-auth`,
-`--pyroscope-bearer-token`, or repeatable `--pyroscope-header` values.
-Upload interval, timeout, queue size, and retry count are independently
-configurable. Prefer the authentication environment variables documented
-below so secrets do not appear in process listings.
+Pyroscope output uses `http://127.0.0.1:4040` by default.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--pyroscope-base-url <URL>` | `http://127.0.0.1:4040` | Server base URL; Chronon appends the push path |
+| `--pyroscope-service-name <NAME>` | generated | Set the `service_name` label |
+| `--pyroscope-label <KEY=VALUE>` | none | Add a static label; repeat for several |
+| `--pyroscope-label-from-env <[LABEL=]ENV_VAR>` | none | Read a label from the target environment; repeat for several |
+| `--pyroscope-tenant-id <TENANT>` | none | Set the `X-Scope-OrgID` tenant header |
+| `--pyroscope-basic-auth <USER:PASSWORD>` | none | Use HTTP basic authentication |
+| `--pyroscope-bearer-token <TOKEN>` | none | Use bearer-token authentication |
+| `--pyroscope-header <KEY=VALUE>` | none | Add an HTTP header; repeat for several |
+| `--pyroscope-upload-interval <DURATION>` | `10s` | Set the pprof upload window interval |
+| `--pyroscope-upload-timeout <DURATION>` | `10s` | Set the HTTP upload timeout |
+| `--pyroscope-queue-size <N>` | `6` | Bound queued upload windows; the oldest is dropped when full |
+| `--pyroscope-max-retries <N>` | `3` | Set upload retries per window |
+
+Prefer the authentication environment variables documented below so secrets
+do not appear in process listings.
 
 !!! tip "Choose output format before tuning sample settings"
 
@@ -167,6 +177,7 @@ For recursive child-process behavior and output naming, see
 | `--merge-downsample <N>` | off | Keep every Nth logical sample per process in merged output (requires `--merge`) |
 | `--poll-interval <DURATION>` | `500ms` | How often to scan for new child processes. Accepts unit suffixes (`500ms`, `1s`); bare numbers are milliseconds. |
 | `--startup-timeout <DURATION>` | `500ms` | How long to wait after the initial traced attach for the target's Python runtime to become ready. Accepts unit suffixes; bare numbers are milliseconds. Increase for targets with heavy import paths (large ML stacks). |
+| `--startup-method <METHOD>` | `trace-exec` | Use `trace-exec` to follow exec transitions or `poll` to wait without intercepting exec |
 
 
 ### Control channel options

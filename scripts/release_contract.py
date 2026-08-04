@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate contracts shared by GitHub releases and internal packaging."""
+"""Validate the source and distribution contracts for GitHub releases."""
 
 from __future__ import annotations
 

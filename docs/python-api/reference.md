@@ -765,8 +765,8 @@ class chronon.types.SampleIter
 ```
 
 Iterator over [`Sample`](#chronon.types.Sample) objects. Returned by
-[`Profile.__iter__()`](#chronon.types.Profile.__iter__). Implements the
-standard iterator protocol (`__iter__`, `__next__`) and exposes
+`Profile.__iter__()`. Implements the standard iterator protocol
+(`__iter__`, `__next__`) and exposes
 `__length_hint__()` so containers like `list()` can pre-allocate.
 
 You normally don't construct one directly: use `for sample in profile`.

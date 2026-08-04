@@ -7,14 +7,17 @@ Start here if you have never used Chronon before.
 
 !!! info "Prerequisites"
 
-    A terminal and Python 3.12+. On Linux, ensure you have ptrace
-    permissions; see [How to set up platform permissions](how-to.md#how-to-set-up-platform-permissions).
+    A terminal and upstream CPython 3.13+, or a Chronon-patched CPython 3.12
+    build. On Linux, ensure you have ptrace permissions; see
+    [How to set up platform permissions](how-to.md#how-to-set-up-platform-permissions).
 
 
 ## Installation
 
-Build Chronon from the [GitHub repository](https://github.com/hudson-trading/chronon)
-as described in the project README, then make sure the resulting `chronon`
+Download a prebuilt archive from [GitHub Releases](https://github.com/hudson-trading/chronon/releases)
+or build Chronon from the [GitHub repository](https://github.com/hudson-trading/chronon)
+as described in the project README. Release archives are available for x86-64
+and Arm64 Linux and Apple Silicon macOS. Make sure the resulting `chronon`
 binary is on your `PATH`.
 
 Verify the installation:

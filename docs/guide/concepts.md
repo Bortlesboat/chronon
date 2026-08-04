@@ -242,7 +242,8 @@ viewable formats.
 
 ### Chrome Trace Event
 
-JSON output for [Perfetto](https://ui.perfetto.dev/) and `chrome://tracing`. Renders samples as a
+JSON output for [Perfetto](https://ui.perfetto.dev/) and other Chrome Trace
+Event viewers. Renders samples as a
 timeline of slices that you can scrub through. Useful when you already
 have other Chrome-trace data (browser, kernel, app traces) and want to
 view Chronon samples alongside them.
@@ -409,17 +410,18 @@ symbol discovery, see [Internals: Core Dumps](../internals/core-dumps.md).
 
 | Python Version | Standard | Free-threaded |
 |----------------|----------|---------------|
-| 3.12           | Yes      | N/A           |
+| 3.12           | Patched builds only | N/A    |
 | 3.13           | Yes      | Yes           |
 | 3.14           | Yes      | Yes           |
 | 3.15          | Yes      | Yes           |
 
-Chronon relies on the `_Py_DebugOffsets` structure introduced in Python 3.12.
-Earlier Python versions are not supported.
+Chronon relies on CPython's runtime debug-offset table. Upstream CPython 3.12
+does not publish the complete table Chronon needs, so only Chronon-patched 3.12
+builds work. Upstream CPython 3.13 and newer are supported; earlier versions
+are not.
 
-Python 3.15 introduced a canonical debug offsets format. Future Python
-versions that maintain this format are automatically supported without any
-changes to Chronon.
+Python 3.15 introduced a canonical debug-offset format. Chronon still validates
+and enables each new Python minor version explicitly before claiming support.
 
 
 ## Runtime control channel

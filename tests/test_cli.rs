@@ -2044,11 +2044,11 @@ mod importlib_filters {
     /// PythonFixture-owned tempdir so cleanup happens on Drop even on SIGKILL.
     fn setup_python_blocked_in_import(sleep_secs: u64) -> (PythonFixture, TcpStream) {
         let (listener, port) = create_server_socket_ephemeral();
-        // Python builds can enable lazy imports by default, which turns
-        // `import slow_init` into a no-op until something touches an
-        // attribute — and then the body runs outside the importlib
-        // bootstrap. Disable it so the module body actually executes
-        // under `_find_and_load_unlocked` where the test expects it.
+        // A launcher may enable lazy imports, which turns `import slow_init`
+        // into a no-op until something touches an attribute, after which the
+        // body runs outside the importlib bootstrap. Disable lazy imports so
+        // the module body executes under `_find_and_load_unlocked` where the
+        // test expects it.
         let script = format!(
             r#"
 try:

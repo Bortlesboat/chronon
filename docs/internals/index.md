@@ -3,8 +3,8 @@
 Chronon is a **sampling profiler** for Python. It reads the internal data
 structures of a running CPython process from the outside, without injecting
 code, without importing modules, and without requiring the target to
-cooperate. It supports CPython 3.12 through 3.15 on Linux and macOS
-(x86-64 and AArch64).
+cooperate. It supports upstream CPython 3.13 through 3.15 plus Chronon's
+patched CPython 3.12 runtime on Linux and macOS (x86-64 and AArch64).
 
 If you are looking for command usage, start with the
 [User Guide](../guide/index.md). This page is a high-level overview of

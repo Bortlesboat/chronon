@@ -100,10 +100,10 @@ pub(crate) fn python_path() -> String {
 
 /// Check if the Python interpreter supports concurrent.interpreters (Python 3.14+)
 pub(crate) fn supports_concurrent_interpreters() -> bool {
-    // Python builds can enable lazy imports by default, so a bare `from concurrent
-    // import interpreters` binds a proxy and always succeeds. Touch an
-    // attribute to force the real import and surface the ImportError on
-    // interpreters (3.13 and earlier) that don't ship the submodule.
+    // Some Python launchers enable lazy imports, so a bare `from concurrent
+    // import interpreters` can bind a proxy and succeed. Touch an attribute to
+    // force the real import and surface the ImportError on interpreters (3.13
+    // and earlier) that don't ship the submodule.
     let python = python_path();
     let output = std::process::Command::new(&python)
         .args([
