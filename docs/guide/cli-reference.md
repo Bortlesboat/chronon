@@ -383,6 +383,18 @@ target's process tree once (no polling) and emits a `Subprocess dump:`
 summary line reporting how many descendants were dumped, skipped (vanished
 or not Python), and failed to attach.
 
+Each dumped descendant's header includes its lineage in gray. Siblings are
+ordered by PID, and their subtrees are kept together:
+
+```text
+● Stack dump for PID 63204 (child 5/10 of 63202; 1/2 of 63201; …; 1/1 of 62199)
+```
+
+The lineage starts with the immediate parent and ends at the requested PID.
+For deep trees, Chronon shows the two nearest relationships and the root
+relationship. Non-Python intermediary processes still appear in the lineage
+even when their own stacks are skipped.
+
 Because the `--pid` target is treated as the tree root under
 `--subprocesses`, it may itself be a non-Python process (a shell wrapper,
 a supervisor, a launcher); Chronon prints a one-line warning and continues
