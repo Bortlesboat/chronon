@@ -11,6 +11,8 @@ import tarfile
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 
+from release_contract import EXPECTED_TARGETS
+
 
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -68,7 +70,6 @@ def main() -> None:
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--distrib", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--expected-platform-archives", type=int, default=3)
     arguments = parser.parse_args()
 
     plan = json.loads(arguments.plan.read_text())
@@ -91,17 +92,17 @@ def main() -> None:
     manifest_path = arguments.output / "dist-manifest.json"
     manifest_path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
 
-    archive_names = sorted(
+    archive_names = {
         name
         for name in expected
         if name.endswith(".tar.gz") and name != "source.tar.gz"
-    )
-    if len(archive_names) != arguments.expected_platform_archives:
+    }
+    expected_archives = {f"chronon-{target}.tar.gz" for target in EXPECTED_TARGETS}
+    if archive_names != expected_archives:
         raise SystemExit(
-            f"expected {arguments.expected_platform_archives} platform archives, "
-            f"found {archive_names}"
+            f"platform archive set mismatch: {sorted(archive_names ^ expected_archives)}"
         )
-    for archive_name in archive_names:
+    for archive_name in sorted(archive_names):
         verify_checksum(
             arguments.output / archive_name, arguments.output / f"{archive_name}.sha256"
         )
@@ -122,7 +123,7 @@ def main() -> None:
         if not asset.is_file() or sha256(asset) != digest:
             raise SystemExit(f"invalid unified checksum entry for {filename}")
         unified_names.add(filename)
-    expected_unified_names = set(archive_names) | {"source.tar.gz"}
+    expected_unified_names = archive_names | {"source.tar.gz"}
     if unified_names != expected_unified_names:
         raise SystemExit(
             f"unified checksum set mismatch: {sorted(unified_names ^ expected_unified_names)}"

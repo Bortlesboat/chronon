@@ -351,7 +351,7 @@ dependencies = [
  "libc",
  "mach2",
  "memmap2",
- "nix 0.29.0",
+ "nix 0.31.2",
  "object 0.37.3",
  "rustc-hash",
  "scroll",

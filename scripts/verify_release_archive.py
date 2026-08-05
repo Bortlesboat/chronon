@@ -28,6 +28,10 @@ def version_tuple(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
 
+def command_output(*command: str | Path) -> str:
+    return subprocess.check_output(command, text=True, stderr=subprocess.STDOUT).strip()
+
+
 def safe_members(archive: tarfile.TarFile) -> list[tarfile.TarInfo]:
     members = archive.getmembers()
     for member in members:
@@ -76,28 +80,26 @@ def main() -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             archive.extractall(temporary_directory, members=members, filter="data")
             binary = Path(temporary_directory, binaries[0].name)
-            output = subprocess.check_output([binary, "--version"], text=True).strip()
+            output = command_output(binary, "--version")
             if arguments.version not in output:
                 raise SystemExit(f"unexpected version output: {output}")
 
             if "linux" in arguments.archive.name:
-                linkage = subprocess.run(
-                    ["ldd", binary],
-                    check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                ).stdout
-                if "not found" in linkage:
-                    raise SystemExit(f"unresolved Linux library:\n{linkage}")
+                if "linux-musl" in arguments.archive.name:
+                    dynamic = command_output("readelf", "-d", binary)
+                    if "(NEEDED)" in dynamic:
+                        raise SystemExit(f"static binary has dependencies:\n{dynamic}")
+                    program_headers = command_output("readelf", "-l", binary)
+                    if "INTERP" in program_headers:
+                        raise SystemExit(
+                            f"static binary has a dynamic loader:\n{program_headers}"
+                        )
+                else:
+                    linkage = command_output("ldd", binary)
+                    if "not found" in linkage:
+                        raise SystemExit(f"unresolved Linux library:\n{linkage}")
                 if arguments.max_glibc:
-                    symbols = subprocess.run(
-                        ["objdump", "-T", binary],
-                        check=True,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                    ).stdout
+                    symbols = command_output("objdump", "-T", binary)
                     required_versions = {
                         version_tuple(match) for match in GLIBC_VERSION.findall(symbols)
                     }

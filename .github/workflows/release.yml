@@ -7,10 +7,12 @@ on:
     paths:
       - .github/workflows/release.yml
       - Cargo.lock
-      - Cargo.toml
+      - "**/Cargo.toml"
       - CHANGELOG.md
       - LICENSE
+      - README.md
       - RELEASE.md
+      - .cargo/config.toml
       - dist-workspace.toml
       - pyproject.toml
       - scripts/install_release_tool.sh
@@ -106,7 +108,7 @@ jobs:
           retention-days: 14
 
   build:
-    name: Build ${{ matrix.host }}
+    name: Build ${{ matrix.targets[0] }}
     needs: plan
     if: ${{ github.event_name != 'pull_request' }}
     strategy:
@@ -114,18 +116,20 @@ jobs:
       matrix: ${{ fromJson(needs.plan.outputs.manifest).ci.github.artifacts_matrix }}
     runs-on: ${{ matrix.runner }}
     container: >- # zizmor: ignore[unpinned-images] non-null images are digest-pinned
-      ${{ matrix.host == 'aarch64-unknown-linux-gnu' &&
+      ${{ matrix.targets[0] == 'aarch64-unknown-linux-gnu' &&
       'quay.io/pypa/manylinux_2_34_aarch64@sha256:05ead14083c12e40fb664c8437351b001fe86d2d79efa289b558cc2a06a71c12' ||
-      matrix.host == 'x86_64-unknown-linux-gnu' &&
+      matrix.targets[0] == 'x86_64-unknown-linux-gnu' &&
       'quay.io/pypa/manylinux_2_34_x86_64@sha256:ab5d54b9d5d90322eb92bca4db1f62a290bc7d74973fb0d0b0700aba55884134' || null }}
     timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.targets[0] }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Bootstrap checksum-verified rustup in Linux container
-        if: ${{ contains(matrix.host, 'linux-gnu') }}
+        if: ${{ contains(matrix.targets[0], 'linux-gnu') }}
         run: |
           scripts/install_release_tool.sh rustup
           echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
@@ -133,16 +137,20 @@ jobs:
 
       - name: Install pinned Rust toolchain
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
           rustup default "$RUST_TOOLCHAIN"
 
-      - name: Verify native runner architecture
+      - name: Install target build packages
+        if: ${{ matrix.packages_install != '' }}
+        run: ${{ matrix.packages_install }}
+
+      - name: Verify build host
         env:
           EXPECTED_HOST: ${{ matrix.host }}
         run: |
           rust_host=$(rustc -vV | sed -n 's/^host: //p')
           if [[ "$rust_host" != "$EXPECTED_HOST" ]]; then
-            echo "expected $EXPECTED_HOST, got $rust_host" >&2
+            echo "expected build host $EXPECTED_HOST, got $rust_host" >&2
             exit 1
           fi
 
@@ -162,7 +170,6 @@ jobs:
         env:
           DIST_ARGS: ${{ matrix.dist_args }}
           TAG_FLAG: ${{ needs.plan.outputs.tag-flag }}
-          TARGET: ${{ matrix.host }}
         run: |
           dist build $TAG_FLAG $DIST_ARGS --print=linkage --output-format=json > local-manifest.json
           cp local-manifest.json "target/distrib/$TARGET-dist-manifest.json"
@@ -173,8 +180,7 @@ jobs:
 
       - name: Verify release archive
         env:
-          MAX_GLIBC: ${{ contains(matrix.host, 'linux-gnu') && '2.34' || '' }}
-          TARGET: ${{ matrix.host }}
+          MAX_GLIBC: ${{ contains(matrix.targets[0], 'linux-gnu') && '2.34' || '' }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           arguments=(
@@ -189,7 +195,7 @@ jobs:
       - name: Upload verified target artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: release-target-${{ matrix.host }}
+          name: release-target-${{ matrix.targets[0] }}
           path: ${{ steps.build.outputs.paths }}
           if-no-files-found: error
           retention-days: 14

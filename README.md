@@ -50,6 +50,8 @@ Prebuilt release archives are published for these targets:
 |---|---|---|
 | Linux, glibc 2.34 or newer | x86-64 | `x86_64-unknown-linux-gnu` |
 | Linux, glibc 2.34 or newer | Arm64 | `aarch64-unknown-linux-gnu` |
+| Linux, statically linked | x86-64 | `x86_64-unknown-linux-musl` |
+| Linux, statically linked | Arm64 | `aarch64-unknown-linux-musl` |
 | macOS | Apple Silicon (Arm64) | `aarch64-apple-darwin` |
 
 There is no Intel macOS release archive. Linux core-dump analysis and
@@ -73,8 +75,8 @@ sudo install -m 0755 "${archive%.tar.gz}/chronon" /usr/local/bin/chronon
 chronon --version
 ```
 
-Use `chronon-aarch64-unknown-linux-gnu.tar.gz` on Arm64 Linux or
-`chronon-x86_64-unknown-linux-gnu.tar.gz` on x86-64 Linux.
+The `*-linux-musl` archives are fully static and are the most portable Linux
+option. The `*-linux-gnu` archives require glibc 2.34 or newer.
 
 ### Build from source
 

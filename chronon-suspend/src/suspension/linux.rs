@@ -93,7 +93,7 @@ fn ptrace_error(operation: impl Into<String>, error: nix::errno::Errno) -> Error
 fn ptrace_listen(pid: Pid) -> nix::Result<()> {
     let ret = unsafe {
         libc::ptrace(
-            PTRACE_LISTEN,
+            PTRACE_LISTEN as _,
             pid.as_raw(),
             std::ptr::null_mut::<libc::c_void>(),
             std::ptr::null_mut::<libc::c_void>(),

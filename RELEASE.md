@@ -32,11 +32,13 @@ release workflow will build and verify every platform without creating a tag or
 GitHub release.
 
 Inspect the `release-assets` workflow artifact before merging. The rehearsal
-must succeed for all three targets:
+must succeed for all five targets:
 
 - `aarch64-apple-darwin`
 - `aarch64-unknown-linux-gnu`
+- `aarch64-unknown-linux-musl`
 - `x86_64-unknown-linux-gnu`
+- `x86_64-unknown-linux-musl`
 
 ## Publish
 
@@ -61,7 +63,7 @@ Confirm that:
 - the tag points to the intended commit on `main`;
 - `isDraft` is `false` and `isImmutable` is `true`;
 - the release attestation verifies;
-- all three platform archives and their `.sha256` files are present;
+- all five platform archives and their `.sha256` files are present;
 - `sha256.sum`, `source.tar.gz`, `source.tar.gz.sha256`,
   `dist-manifest.json`, and `chronon.cdx.xml` are present.
 
