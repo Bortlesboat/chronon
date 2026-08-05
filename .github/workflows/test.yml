@@ -351,6 +351,89 @@ jobs:
           target/nextest/default/junit.xml
           "Linux ARM64 / Python ${{ matrix.python-version.name }}"
 
+  test-static-linux:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+
+    name: Test static Linux (${{ matrix.target }})
+
+    env:
+      TARGET: ${{ matrix.target }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.140
+
+      - name: Configure static Linux test host
+        run: |
+          test "$(uname -m)" = "${TARGET%%-*}"
+          curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+            sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y \
+            binutils gdb libc6-dbg musl-tools \
+            python3.13 python3.13-dev python3.13-dbg
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+
+      - name: Configure Rust caches
+        uses: ./.github/actions/rust-cache
+
+      - name: Run full Rust test suite
+        id: tests
+        run: >-
+          cargo nextest run --release --locked --workspace
+          --exclude chronon-py --target "$TARGET"
+        env:
+          CHRONON_TEST_PYTHON: /usr/bin/python3.13
+
+      - name: Summarize JUnit report
+        if: always()
+        env:
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+        run: >-
+          python3 scripts/ci_junit_summary.py
+          target/nextest/default/junit.xml
+          "Static Linux / ${{ matrix.target }}"
+
+      - name: Verify static release binary
+        run: |
+          binary="target/$TARGET/release/chronon"
+          test -x "$binary"
+          dynamic="$(readelf -d "$binary")"
+          program_headers="$(readelf -l "$binary")"
+          if grep -q '(NEEDED)' <<<"$dynamic"; then
+            echo "$dynamic" >&2
+            exit 1
+          fi
+          if grep -q 'INTERP' <<<"$program_headers"; then
+            echo "$program_headers" >&2
+            exit 1
+          fi
+
+      - name: Run release binary CLI matrix
+        env:
+          CHRONON_BIN: target/${{ matrix.target }}/release/chronon
+        run: bash scripts/ci_cli_smoke.sh direct /usr/bin/python3.13
+
   test-macos:
     runs-on: ${{ matrix.python-version.runner }}
     timeout-minutes: 60
@@ -809,6 +892,7 @@ jobs:
       - python-quality
       - test
       - test-linux-arm
+      - test-static-linux
       - test-macos
       - wheel-linux
       - wheel-linux-arm
