@@ -1,11 +1,41 @@
 //! Child process discovery and subprocess tracking.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use nix::unistd::Pid;
 
 /// Maximum number of child profilers to track simultaneously.
 const MAX_CHILD_PROFILERS: usize = 100;
+
+/// A snapshot of the descendants below one process.
+///
+/// Child lists are sorted by PID, and each descendant appears exactly once.
+#[derive(Debug)]
+pub struct ProcessTree {
+    root: Pid,
+    children: HashMap<Pid, Vec<Pid>>,
+}
+
+impl ProcessTree {
+    /// Return the process at the root of this snapshot.
+    #[must_use]
+    pub fn root(&self) -> Pid {
+        self.root
+    }
+
+    /// Return the sorted direct children of `parent` in this snapshot.
+    #[must_use]
+    pub fn children(&self, parent: Pid) -> &[Pid] {
+        self.children.get(&parent).map_or(&[], Vec::as_slice)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sort_dedup_children(children: &mut Vec<i32>) {
+    children.sort_unstable();
+    children.dedup();
+}
 
 /// Discover direct child PIDs of the given process.
 ///
@@ -18,15 +48,12 @@ pub fn discover_children(pid: Pid) -> crate::Result<Vec<Pid>> {
     let task_dir = proc_pid_path(pid).join("task");
     let entries = std::fs::read_dir(task_dir)?;
 
-    if let Some(children) = discover_children_via_proc_children(entries)? {
-        return Ok(children.into_iter().map(Pid::from_raw).collect());
-    }
-
-    // No CONFIG_PROC_CHILDREN? Fine. We'll do it the hard way (and complain silently).
-    Ok(discover_children_via_stat(pid)?
-        .into_iter()
-        .map(Pid::from_raw)
-        .collect())
+    let mut children = match discover_children_via_proc_children(entries)? {
+        Some(children) => children,
+        None => discover_children_via_stat(pid)?,
+    };
+    sort_dedup_children(&mut children);
+    Ok(children.into_iter().map(Pid::from_raw).collect())
 }
 
 #[cfg(target_os = "linux")]
@@ -51,10 +78,6 @@ fn discover_children_via_proc_children(
         }
     }
 
-    // Multiple threads can report the same child; keep one PID per customer.
-    children.sort_unstable();
-    children.dedup();
-
     Ok(any_children_file_read.then_some(children))
 }
 
@@ -62,25 +85,20 @@ fn discover_children_via_proc_children(
 /// `/proc/{child}/stat`) equals `pid`.
 #[cfg(target_os = "linux")]
 fn discover_children_via_stat(pid: i32) -> crate::Result<Vec<i32>> {
-    let mut children = Vec::new();
+    Ok(process_parents()?
+        .filter_map(|(candidate, parent_pid)| (parent_pid == pid).then_some(candidate))
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+fn process_parents() -> crate::Result<impl Iterator<Item = (i32, i32)>> {
     let entries = std::fs::read_dir("/proc")?;
-
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(candidate) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else {
-            continue;
-        };
-
-        let stat_path = proc_pid_path(candidate).join("stat");
-        let Ok(stat) = std::fs::read_to_string(stat_path) else {
-            continue;
-        };
-        if parse_parent_pid_from_stat(&stat) == Some(pid) {
-            children.push(candidate);
-        }
-    }
-
-    Ok(children)
+    Ok(entries.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let stat = std::fs::read_to_string(proc_pid_path(pid).join("stat")).ok()?;
+        Some((pid, parse_parent_pid_from_stat(&stat)?))
+    }))
 }
 
 #[cfg(target_os = "linux")]
@@ -108,47 +126,35 @@ fn pid_exists(pid: i32) -> bool {
 /// Discover direct child PIDs of the given process.
 #[cfg(target_os = "macos")]
 pub fn discover_children(pid: Pid) -> crate::Result<Vec<Pid>> {
-    Ok(list_child_pids(pid.as_raw())?
-        .into_iter()
-        .map(Pid::from_raw)
-        .collect())
+    let mut children = list_child_pids(pid.as_raw())?;
+    sort_dedup_children(&mut children);
+    Ok(children.into_iter().map(Pid::from_raw).collect())
 }
 
-/// Discover all transitive descendants of `root` (BFS through the process tree).
+/// Take a snapshot of the process tree below `root`.
 ///
-/// On Linux without `CONFIG_PROC_CHILDREN`, falls back to a single
-/// `/proc/*/stat` walk rather than calling [`discover_children`] per node
-/// (which would silently re-walk `/proc` per descendant).
+/// On Linux without `CONFIG_PROC_CHILDREN`, scans `/proc/*/stat` once to avoid
+/// a full scan for every descendant.
 #[cfg(target_os = "linux")]
-pub fn discover_all_descendants(root: Pid) -> crate::Result<Vec<Pid>> {
+pub fn discover_process_tree(root: Pid) -> crate::Result<ProcessTree> {
     let root = root.as_raw();
-    let descendants = match descendants_via_proc_children(root)? {
-        Some(descendants) => descendants,
-        None => descendants_via_stat(root)?,
-    };
-    Ok(descendants.into_iter().map(Pid::from_raw).collect())
+    match process_tree_via_proc_children(root)? {
+        Some(tree) => Ok(tree),
+        None => process_tree_via_stat(root),
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn descendants_via_proc_children(root: i32) -> crate::Result<Option<Vec<i32>>> {
-    let mut visited: std::collections::HashSet<i32> = std::collections::HashSet::from([root]);
+fn process_tree_via_proc_children(root: i32) -> crate::Result<Option<ProcessTree>> {
     let entries = std::fs::read_dir(proc_pid_path(root).join("task"))?;
-    let Some(mut stack) = discover_children_via_proc_children(entries)? else {
+    let Some(children) = discover_children_via_proc_children(entries)? else {
         return Ok(None);
     };
-    let mut out = Vec::new();
-    while let Some(pid) = stack.pop() {
-        if !visited.insert(pid) {
-            continue;
-        }
-        out.push(pid);
-        // Once the fast path worked for root it works kernel-wide; per-pid
-        // failures here are races (pid exited), silently skipped.
-        if let Some(children) = read_children_fast(pid)? {
-            stack.extend(children);
-        }
-    }
-    Ok(Some(out))
+    Ok(Some(build_process_tree(root, children, |pid| {
+        // CONFIG_PROC_CHILDREN is kernel-wide. A PID missing here exited after
+        // the root was inspected, so it contributes no children.
+        Ok(read_children_fast(pid)?.unwrap_or_default())
+    })?))
 }
 
 #[cfg(target_os = "linux")]
@@ -162,51 +168,77 @@ fn read_children_fast(pid: i32) -> crate::Result<Option<Vec<i32>>> {
 }
 
 #[cfg(target_os = "linux")]
-fn descendants_via_stat(root: i32) -> crate::Result<Vec<i32>> {
-    let mut children_of: std::collections::HashMap<i32, Vec<i32>> =
-        std::collections::HashMap::new();
-    let entries = std::fs::read_dir("/proc")?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(proc_pid_path(pid).join("stat")) else {
-            continue;
-        };
-        if let Some(ppid) = parse_parent_pid_from_stat(&stat) {
-            children_of.entry(ppid).or_default().push(pid);
-        }
+fn process_tree_via_stat(root: i32) -> crate::Result<ProcessTree> {
+    let mut children_of = HashMap::<i32, Vec<i32>>::new();
+    for (pid, parent_pid) in process_parents()? {
+        children_of.entry(parent_pid).or_default().push(pid);
     }
-
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(pid) = stack.pop() {
-        if let Some(kids) = children_of.get(&pid) {
-            for &kid in kids {
-                out.push(kid);
-                stack.push(kid);
-            }
-        }
-    }
-    Ok(out)
+    let children = children_of.remove(&root).unwrap_or_default();
+    build_process_tree(root, children, |pid| {
+        Ok(children_of.remove(&pid).unwrap_or_default())
+    })
 }
 
-/// Discover all transitive descendants of `root` (BFS through the process tree).
+/// Take a snapshot of the process tree below `root`.
 #[cfg(target_os = "macos")]
-pub fn discover_all_descendants(root: Pid) -> crate::Result<Vec<Pid>> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.as_raw()];
-    let mut visited = std::collections::HashSet::new();
-    while let Some(pid) = stack.pop() {
-        for child in list_child_pids(pid)? {
-            if visited.insert(child) {
-                out.push(child);
-                stack.push(child);
-            }
+pub fn discover_process_tree(root: Pid) -> crate::Result<ProcessTree> {
+    let root = root.as_raw();
+    let children = list_child_pids(root)?;
+    build_process_tree(root, children, |pid| match list_child_pids(pid) {
+        Ok(children) => Ok(children),
+        Err(crate::Error::ProcessNotFound { .. }) => Ok(Vec::new()),
+        Err(error) => Err(error),
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_process_tree(
+    root: i32,
+    root_children: Vec<i32>,
+    mut children_of: impl FnMut(i32) -> crate::Result<Vec<i32>>,
+) -> crate::Result<ProcessTree> {
+    let mut tree = ProcessTree {
+        root: Pid::from_raw(root),
+        children: HashMap::new(),
+    };
+    let mut visited = HashSet::from([root]);
+    let mut pending = vec![(root, root_children)];
+    while let Some((parent, mut children)) = pending.pop() {
+        sort_dedup_children(&mut children);
+        children.retain(|pid| visited.insert(*pid));
+        for &child in children.iter().rev() {
+            pending.push((child, children_of(child)?));
+        }
+        if !children.is_empty() {
+            tree.children.insert(
+                Pid::from_raw(parent),
+                children.into_iter().map(Pid::from_raw).collect(),
+            );
         }
     }
-    Ok(out.into_iter().map(Pid::from_raw).collect())
+    Ok(tree)
+}
+
+/// Discover all transitive descendants of `root`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn discover_all_descendants(root: Pid) -> crate::Result<Vec<Pid>> {
+    Ok(flatten_process_tree(discover_process_tree(root)?))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn flatten_process_tree(mut tree: ProcessTree) -> Vec<Pid> {
+    let mut descendants = Vec::new();
+    let mut pending = tree.children.remove(&tree.root).unwrap_or_default();
+    pending.reverse();
+
+    while let Some(pid) = pending.pop() {
+        descendants.push(pid);
+        if let Some(children) = tree.children.remove(&pid) {
+            pending.extend(children.into_iter().rev());
+        }
+    }
+
+    descendants
 }
 
 #[cfg(target_os = "macos")]
@@ -253,8 +285,6 @@ fn list_child_pids(ppid: i32) -> crate::Result<Vec<i32>> {
 
     buffer.truncate(buffer.len().min(n as usize));
     buffer.retain(|pid| *pid > 0);
-    buffer.sort_unstable();
-    buffer.dedup();
     Ok(buffer)
 }
 
@@ -423,5 +453,26 @@ mod tests {
     #[test]
     fn discover_children_reports_nonexistent_pid() {
         assert!(discover_children(Pid::from_raw(999_999_999)).is_err());
+    }
+
+    #[test]
+    fn process_tree_is_sorted_deduplicated_and_cycle_safe() -> crate::Result<()> {
+        let mut children =
+            HashMap::from([(20, vec![40, 10, 40]), (30, Vec::new()), (40, Vec::new())]);
+
+        let tree = build_process_tree(10, vec![30, 20, 20], |pid| {
+            Ok(children.remove(&pid).unwrap_or_default())
+        })?;
+
+        assert_eq!(
+            tree.children(Pid::from_raw(10)),
+            [Pid::from_raw(20), Pid::from_raw(30)]
+        );
+        assert_eq!(tree.children(Pid::from_raw(20)), [Pid::from_raw(40)]);
+        assert_eq!(
+            flatten_process_tree(tree),
+            [Pid::from_raw(20), Pid::from_raw(40), Pid::from_raw(30)]
+        );
+        Ok(())
     }
 }
