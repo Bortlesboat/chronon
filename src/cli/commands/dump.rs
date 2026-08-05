@@ -46,6 +46,7 @@ fn dump_native_only_live(
     config: chronon::UnwinderConfig,
     opts: &DumpOptions,
     role: TargetRole,
+    lineage: Option<String>,
 ) -> io::Result<LiveDumpOutcome> {
     let unwinder = match AnyUnwinder::create_native_only(pid, config) {
         Ok(unwinder) => unwinder,
@@ -71,7 +72,7 @@ fn dump_native_only_live(
             }))
         }
     };
-    let header = DumpHeader::for_live_pid(pid);
+    let header = DumpHeader::for_live_pid(pid, lineage);
     run_dump_native_only(out, &mut unwinder, &header, opts, role)
 }
 
@@ -458,6 +459,7 @@ fn format_non_python_dump_diagnostic(
 struct DumpHeader {
     source_desc: String,
     command_line: Option<String>,
+    lineage: Option<String>,
 }
 
 impl DumpHeader {
@@ -466,24 +468,30 @@ impl DumpHeader {
         Self {
             source_desc,
             command_line,
+            lineage: None,
         }
     }
 
-    fn for_live_pid(pid: i32) -> Self {
+    fn for_live_pid(pid: i32, lineage: Option<String>) -> Self {
         Self {
             source_desc: format!("PID {pid}"),
             command_line: live_cmdline_for_pid(pid),
+            lineage,
         }
     }
 }
 
 fn print_dump_header(out: &mut impl Write, header: &DumpHeader) -> io::Result<()> {
-    writeln!(
+    write!(
         out,
         "\n{} Stack dump for {}",
         symbols::BULLET.cyan(),
         header.source_desc.yellow().bold()
     )?;
+    if let Some(lineage) = header.lineage.as_deref() {
+        write!(out, " {}", lineage.bright_black())?;
+    }
+    writeln!(out)?;
     if let Some(cmdline) = header.command_line.as_deref() {
         writeln!(out, "  {} {}", "Command line:".bright_black(), cmdline)?;
     }
@@ -530,7 +538,7 @@ fn dispatch_dump(
 
     match target {
         DumpTarget::Pid(pid) => {
-            dump_live_pid(out, pid, opts, &config, TargetRole::Primary)?;
+            dump_live_pid(out, pid, opts, &config, TargetRole::Primary, None)?;
             if opts.subprocesses {
                 dump_descendants(out, pid, opts, &config)?;
             }
@@ -657,6 +665,7 @@ fn dump_live_pid(
     opts: &DumpOptions,
     config: &chronon::UnwinderConfig,
     role: TargetRole,
+    lineage: Option<String>,
 ) -> io::Result<LiveDumpOutcome> {
     match process_liveness(Pid::from_raw(p)) {
         Ok(ProcessLiveness::Alive) => {}
@@ -688,7 +697,7 @@ fn dump_live_pid(
     );
 
     if opts.capture.native_only() {
-        return dump_native_only_live(out, p, *config, opts, role);
+        return dump_native_only_live(out, p, *config, opts, role, lineage);
     }
 
     tracing::debug!(target: "chronon::dump", pid = p, "probing for Python runtime");
@@ -702,7 +711,7 @@ fn dump_live_pid(
         }
         Ok(false) => {
             if opts.capture.native() {
-                return dump_native_only_live(out, p, *config, opts, role);
+                return dump_native_only_live(out, p, *config, opts, role, lineage);
             }
             if matches!(role, TargetRole::Primary) && opts.subprocesses {
                 warn_with(
@@ -776,7 +785,7 @@ fn dump_live_pid(
             }));
         }
     };
-    let header = DumpHeader::for_live_pid(p);
+    let header = DumpHeader::for_live_pid(p, lineage);
     run_dump(out, &mut unwinder, &header, opts, role)
 }
 
@@ -842,7 +851,7 @@ fn dump_descendants(
     let mut skipped = 0usize;
     let mut failed = 0usize;
     for child in descendants {
-        let outcome = dump_live_pid(out, child, opts, config, TargetRole::Subprocess)?;
+        let outcome = dump_live_pid(out, child, opts, config, TargetRole::Subprocess, None)?;
         // Flush this child's frames before the next child's warning (or, on the
         // final iteration, before the summary) can reach the merged stream.
         out.flush()?;
@@ -1285,7 +1294,7 @@ mod tests {
     fn dump_header_includes_cmdline_when_available() {
         let mut out = Vec::new();
         let pid = std::process::id() as i32;
-        let header = super::DumpHeader::for_live_pid(pid);
+        let header = super::DumpHeader::for_live_pid(pid, None);
 
         super::print_dump_header(&mut out, &header).unwrap();
 
