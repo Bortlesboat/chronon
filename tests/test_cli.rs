@@ -1831,8 +1831,8 @@ parent_worker()
             "Subprocess dump should have a header for the parent PID.\nGot: {preview}"
         );
         assert!(
-            combined.contains(&format!("PID {child_pid}")),
-            "Subprocess dump should have a header for the child PID.\nGot: {preview}"
+            combined.contains(&format!("PID {child_pid} (child 1/1 of {})", fixture.pid())),
+            "Subprocess dump should show the child's lineage.\nGot: {preview}"
         );
     }
 

@@ -30,23 +30,24 @@ use crate::cli::unwinder::InitUnwinder;
 use crate::cli::CoreLibMethod;
 use crate::cli::PythonVersion;
 use crate::subprocess_tracker::log_subprocess_warning;
+use chronon_process::children::ProcessTree;
 use chronon_process::state::{process_liveness, ProcessLiveness};
 use chronon_process::Pid;
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
-use std::fmt::Display;
+use std::fmt::{Display, Write as _};
 use std::io::{self, Write};
 
 const DUMP_MAX_ITERATIONS: u32 = 1024;
+const MAX_LINEAGE_RELATIONSHIPS: usize = 4;
 
 fn dump_native_only_live(
     out: &mut impl Write,
     pid: i32,
     config: chronon::UnwinderConfig,
     opts: &DumpOptions,
-    role: TargetRole,
-    lineage: Option<String>,
+    role: TargetRole<'_>,
 ) -> io::Result<LiveDumpOutcome> {
     let unwinder = match AnyUnwinder::create_native_only(pid, config) {
         Ok(unwinder) => unwinder,
@@ -72,7 +73,7 @@ fn dump_native_only_live(
             }))
         }
     };
-    let header = DumpHeader::for_live_pid(pid, lineage);
+    let header = DumpHeader::for_live_pid(pid, role.lineage());
     run_dump_native_only(out, &mut unwinder, &header, opts, role)
 }
 
@@ -118,7 +119,7 @@ fn run_core_native_only_dump(
     core_path: &Path,
     lib_method: chronon::LibDiscoveryMethod,
     config: UnwinderConfig,
-    header: &DumpHeader,
+    header: &DumpHeader<'_>,
     opts: &DumpOptions,
 ) -> io::Result<()> {
     let mut native_config = config;
@@ -173,9 +174,18 @@ pub(crate) enum DumpTarget {
 /// swept up by `--subprocesses`. The primary target fails loudly; descendants
 /// are best-effort.
 #[derive(Clone, Copy)]
-enum TargetRole {
+enum TargetRole<'a> {
     Primary,
-    Subprocess,
+    Subprocess(&'a str),
+}
+
+impl<'a> TargetRole<'a> {
+    fn lineage(self) -> Option<&'a str> {
+        match self {
+            Self::Primary => None,
+            Self::Subprocess(lineage) => Some(lineage),
+        }
+    }
 }
 
 /// Result of dumping one live process under `--subprocesses`. The primary
@@ -194,14 +204,14 @@ enum LiveDumpOutcome {
 /// routine when sweeping a process tree). `rich` is built lazily so descendants
 /// never pay to render a diagnostic they don't show.
 fn skip_or_fatal(
-    role: TargetRole,
+    role: TargetRole<'_>,
     pid: i32,
     reason: &str,
     rich: impl FnOnce() -> CliDiagnostic,
 ) -> LiveDumpOutcome {
     match role {
         TargetRole::Primary => fatal_with(rich()),
-        TargetRole::Subprocess => {
+        TargetRole::Subprocess(_) => {
             tracing::debug!(target: "chronon::dump", pid, reason, "skipping subprocess");
             LiveDumpOutcome::Skipped
         }
@@ -213,7 +223,7 @@ fn skip_or_fatal(
 /// channel as `run --subprocesses` (so the mode tag and scope stay consistent)
 /// and the sweep keeps going.
 fn warn_or_fatal(
-    role: TargetRole,
+    role: TargetRole<'_>,
     pid: i32,
     capture: crate::cli::CaptureOptions,
     error: &impl Display,
@@ -221,7 +231,7 @@ fn warn_or_fatal(
 ) -> LiveDumpOutcome {
     match role {
         TargetRole::Primary => fatal_with(rich()),
-        TargetRole::Subprocess => {
+        TargetRole::Subprocess(_) => {
             log_subprocess_warning(pid, capture, error.to_string());
             LiveDumpOutcome::Failed
         }
@@ -396,7 +406,7 @@ fn unstable_trace_diagnostic() -> CliDiagnostic {
 /// so a descendant's instability is tagged to its PID via the per-subprocess UI
 /// channel rather than emitted as a bare root-level warning.
 fn warn_if_unstable(
-    role: TargetRole,
+    role: TargetRole<'_>,
     pid: i32,
     capture: crate::cli::CaptureOptions,
     found_complete: bool,
@@ -411,7 +421,7 @@ fn warn_if_unstable(
             ))
             .fix("The dump will still be shown, but `--blocking` may produce more consistent frames."),
         ),
-        TargetRole::Subprocess => log_subprocess_warning(
+        TargetRole::Subprocess(_) => log_subprocess_warning(
             pid,
             capture,
             format!("did not reach a fully stable stack trace after {DUMP_MAX_ITERATIONS} attempts"),
@@ -456,13 +466,13 @@ fn format_non_python_dump_diagnostic(
         .fix("Retry with `--native` to include native frames, or `--native-only` to skip Python probing entirely.")
 }
 
-struct DumpHeader {
+struct DumpHeader<'a> {
     source_desc: String,
     command_line: Option<String>,
-    lineage: Option<String>,
+    lineage: Option<&'a str>,
 }
 
-impl DumpHeader {
+impl<'a> DumpHeader<'a> {
     #[cfg(target_os = "linux")]
     fn new(source_desc: String, command_line: Option<String>) -> Self {
         Self {
@@ -472,7 +482,7 @@ impl DumpHeader {
         }
     }
 
-    fn for_live_pid(pid: i32, lineage: Option<String>) -> Self {
+    fn for_live_pid(pid: i32, lineage: Option<&'a str>) -> Self {
         Self {
             source_desc: format!("PID {pid}"),
             command_line: live_cmdline_for_pid(pid),
@@ -481,14 +491,14 @@ impl DumpHeader {
     }
 }
 
-fn print_dump_header(out: &mut impl Write, header: &DumpHeader) -> io::Result<()> {
+fn print_dump_header(out: &mut impl Write, header: &DumpHeader<'_>) -> io::Result<()> {
     write!(
         out,
         "\n{} Stack dump for {}",
         symbols::BULLET.cyan(),
         header.source_desc.yellow().bold()
     )?;
-    if let Some(lineage) = header.lineage.as_deref() {
+    if let Some(lineage) = header.lineage {
         write!(out, " {}", lineage.bright_black())?;
     }
     writeln!(out)?;
@@ -538,7 +548,7 @@ fn dispatch_dump(
 
     match target {
         DumpTarget::Pid(pid) => {
-            dump_live_pid(out, pid, opts, &config, TargetRole::Primary, None)?;
+            dump_live_pid(out, pid, opts, &config, TargetRole::Primary)?;
             if opts.subprocesses {
                 dump_descendants(out, pid, opts, &config)?;
             }
@@ -664,8 +674,7 @@ fn dump_live_pid(
     p: i32,
     opts: &DumpOptions,
     config: &chronon::UnwinderConfig,
-    role: TargetRole,
-    lineage: Option<String>,
+    role: TargetRole<'_>,
 ) -> io::Result<LiveDumpOutcome> {
     match process_liveness(Pid::from_raw(p)) {
         Ok(ProcessLiveness::Alive) => {}
@@ -697,7 +706,7 @@ fn dump_live_pid(
     );
 
     if opts.capture.native_only() {
-        return dump_native_only_live(out, p, *config, opts, role, lineage);
+        return dump_native_only_live(out, p, *config, opts, role);
     }
 
     tracing::debug!(target: "chronon::dump", pid = p, "probing for Python runtime");
@@ -711,7 +720,7 @@ fn dump_live_pid(
         }
         Ok(false) => {
             if opts.capture.native() {
-                return dump_native_only_live(out, p, *config, opts, role, lineage);
+                return dump_native_only_live(out, p, *config, opts, role);
             }
             if matches!(role, TargetRole::Primary) && opts.subprocesses {
                 warn_with(
@@ -785,8 +794,103 @@ fn dump_live_pid(
             }));
         }
     };
-    let header = DumpHeader::for_live_pid(p, lineage);
+    let header = DumpHeader::for_live_pid(p, role.lineage());
     run_dump(out, &mut unwinder, &header, opts, role)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct DescendantDump {
+    pid: i32,
+    lineage: String,
+}
+
+#[derive(Clone, Copy)]
+struct SiblingRelation {
+    index: usize,
+    count: usize,
+    parent_pid: i32,
+}
+
+fn write_relation(output: &mut String, relation: SiblingRelation) {
+    write!(
+        output,
+        "{}/{} of {}",
+        relation.index, relation.count, relation.parent_pid
+    )
+    .expect("writing to a String cannot fail");
+}
+
+fn format_lineage(lineage: &[SiblingRelation]) -> String {
+    let mut output = String::from("(child ");
+    if lineage.len() > MAX_LINEAGE_RELATIONSHIPS {
+        write_relation(&mut output, lineage[lineage.len() - 1]);
+        output.push_str("; ");
+        write_relation(&mut output, lineage[lineage.len() - 2]);
+        output.push_str("; …; ");
+        write_relation(&mut output, lineage[0]);
+    } else {
+        for (index, &relation) in lineage.iter().rev().enumerate() {
+            if index > 0 {
+                output.push_str("; ");
+            }
+            write_relation(&mut output, relation);
+        }
+    }
+    output.push(')');
+    output
+}
+
+fn plan_descendant_dumps(process_tree: &ProcessTree) -> Vec<DescendantDump> {
+    plan_descendant_dumps_with(process_tree.root().as_raw(), |parent| {
+        process_tree.children(parent)
+    })
+}
+
+fn plan_descendant_dumps_with<'a>(
+    root: i32,
+    children_of: impl Fn(Pid) -> &'a [Pid],
+) -> Vec<DescendantDump> {
+    struct Frame<'a> {
+        parent: Pid,
+        children: &'a [Pid],
+        next_child: usize,
+    }
+
+    let mut dumps = Vec::new();
+    let mut lineage = Vec::new();
+    let root = Pid::from_raw(root);
+    let mut pending = vec![Frame {
+        parent: root,
+        children: children_of(root),
+        next_child: 0,
+    }];
+
+    while let Some(mut frame) = pending.pop() {
+        lineage.truncate(pending.len());
+        let Some(&child) = frame.children.get(frame.next_child) else {
+            continue;
+        };
+
+        lineage.push(SiblingRelation {
+            index: frame.next_child + 1,
+            count: frame.children.len(),
+            parent_pid: frame.parent.as_raw(),
+        });
+        frame.next_child += 1;
+        pending.push(frame);
+
+        dumps.push(DescendantDump {
+            pid: child.as_raw(),
+            lineage: format_lineage(&lineage),
+        });
+        pending.push(Frame {
+            parent: child,
+            children: children_of(child),
+            next_child: 0,
+        });
+    }
+
+    dumps
 }
 
 /// Dump every transitive descendant of `root`, one stack dump per process.
@@ -802,18 +906,15 @@ fn dump_descendants(
     opts: &DumpOptions,
     config: &chronon::UnwinderConfig,
 ) -> io::Result<()> {
-    let mut descendants: Vec<i32> =
-        match chronon_process::children::discover_all_descendants(Pid::from_raw(root)) {
-            Ok(descendants) => descendants,
-            Err(error) => fatal_with(target_pid_diagnostic(
-                format!("Chronon couldn't inspect subprocesses under process {root}."),
-                &error,
-                root,
-            )),
-        }
-        .into_iter()
-        .map(Pid::as_raw)
-        .collect();
+    let process_tree = match chronon_process::children::discover_process_tree(Pid::from_raw(root)) {
+        Ok(process_tree) => process_tree,
+        Err(error) => fatal_with(target_pid_diagnostic(
+            format!("Chronon couldn't inspect subprocesses under process {root}."),
+            &error,
+            root,
+        )),
+    };
+    let mut descendants = plan_descendant_dumps(&process_tree);
     // Never dump Chronon itself: when the target is an ancestor of this process,
     // discovery includes our own PID and we'd try to attach to ourselves.
     let self_pid =
@@ -825,9 +926,7 @@ fn dump_descendants(
                 .cause(error_chain_summary(&error)),
             )
         });
-    descendants.retain(|&pid| pid != self_pid);
-    // Sort for stable, predictable output regardless of discovery order.
-    descendants.sort_unstable();
+    descendants.retain(|descendant| descendant.pid != self_pid);
 
     // Dump bodies go to the (block-buffered, on a non-tty) stdout writer while
     // warnings and the summary go straight to stderr. Flush stdout before any
@@ -850,8 +949,14 @@ fn dump_descendants(
     let mut dumped = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
-    for child in descendants {
-        let outcome = dump_live_pid(out, child, opts, config, TargetRole::Subprocess, None)?;
+    for descendant in descendants {
+        let outcome = dump_live_pid(
+            out,
+            descendant.pid,
+            opts,
+            config,
+            TargetRole::Subprocess(&descendant.lineage),
+        )?;
         // Flush this child's frames before the next child's warning (or, on the
         // final iteration, before the summary) can reach the merged stream.
         out.flush()?;
@@ -875,9 +980,9 @@ fn dump_descendants(
 fn run_dump<U: InitUnwinder>(
     out: &mut impl Write,
     unwinder: &mut U,
-    header: &DumpHeader,
+    header: &DumpHeader<'_>,
     opts: &DumpOptions,
-    role: TargetRole,
+    role: TargetRole<'_>,
 ) -> io::Result<LiveDumpOutcome> {
     let v = match unwinder.python_version() {
         Ok(version) => version,
@@ -917,9 +1022,9 @@ fn run_dump<U: InitUnwinder>(
 fn run_dump_native_only<U: InitUnwinder>(
     out: &mut impl Write,
     unwinder: &mut U,
-    header: &DumpHeader,
+    header: &DumpHeader<'_>,
     opts: &DumpOptions,
-    role: TargetRole,
+    role: TargetRole<'_>,
 ) -> io::Result<LiveDumpOutcome> {
     run_dump_driver(
         out,
@@ -935,9 +1040,9 @@ fn run_dump_native_only<U: InitUnwinder>(
 fn run_dump_driver<U, T>(
     out: &mut impl Write,
     unwinder: &mut U,
-    header: &DumpHeader,
+    header: &DumpHeader<'_>,
     opts: &DumpOptions,
-    role: TargetRole,
+    role: TargetRole<'_>,
     mut collect: impl FnMut(&mut U) -> chronon::Result<T>,
     render: impl FnOnce(T) -> RenderedDump,
 ) -> io::Result<LiveDumpOutcome>
@@ -1160,7 +1265,7 @@ fn render_python_stack(
 fn print_results(
     out: &mut impl Write,
     result: &RenderedDump,
-    header: &DumpHeader,
+    header: &DumpHeader<'_>,
     primary_thread_id: Option<NativeThreadId>,
 ) -> io::Result<()> {
     print_dump_header(out, header)?;
@@ -1248,7 +1353,10 @@ mod tests {
     use crate::cli::output::unsupported_python_runtime_message;
     use crate::cli::CaptureOptions;
     use chronon::{NativeThreadId, ThreadStatus};
+    use chronon_process::Pid;
     use chronon_python_engine::runtime::DetectedPythonVersion;
+    use chronon_test_support::strip_ansi;
+    use std::collections::HashMap;
 
     fn native_tid(raw: u64) -> NativeThreadId {
         let Ok(tid) = NativeThreadId::try_from(raw) else {
@@ -1302,6 +1410,113 @@ mod tests {
         assert!(rendered.contains("Stack dump for"));
         assert!(rendered.contains(&header.source_desc));
         assert!(rendered.contains("Command line:"));
+    }
+
+    #[test]
+    fn descendant_dumps_follow_preorder() {
+        let process_tree = HashMap::from([
+            (
+                Pid::from_raw(10),
+                vec![Pid::from_raw(20), Pid::from_raw(30)],
+            ),
+            (Pid::from_raw(20), vec![Pid::from_raw(40)]),
+            (Pid::from_raw(40), vec![Pid::from_raw(50)]),
+        ]);
+
+        let dumps = super::plan_descendant_dumps_with(10, |parent| {
+            process_tree
+                .get(&parent)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        });
+
+        assert_eq!(
+            dumps,
+            [
+                super::DescendantDump {
+                    pid: 20,
+                    lineage: "(child 1/2 of 10)".to_owned(),
+                },
+                super::DescendantDump {
+                    pid: 40,
+                    lineage: "(child 1/1 of 20; 1/2 of 10)".to_owned(),
+                },
+                super::DescendantDump {
+                    pid: 50,
+                    lineage: "(child 1/1 of 40; 1/1 of 20; 1/2 of 10)".to_owned(),
+                },
+                super::DescendantDump {
+                    pid: 30,
+                    lineage: "(child 2/2 of 10)".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dump_header_includes_lineage() {
+        let header = super::DumpHeader {
+            source_desc: "PID 50".to_owned(),
+            command_line: None,
+            lineage: Some("(child 1/1 of 40; 1/1 of 20; 1/2 of 10)"),
+        };
+        let mut out = Vec::new();
+        super::print_dump_header(&mut out, &header).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+
+        assert_eq!(
+            strip_ansi(&rendered),
+            "\n● Stack dump for PID 50 (child 1/1 of 40; 1/1 of 20; 1/2 of 10)\n"
+        );
+    }
+
+    #[test]
+    fn process_lineage_elides_after_four_relationships() {
+        let relation = |parent_pid| super::SiblingRelation {
+            index: 1,
+            count: 1,
+            parent_pid,
+        };
+        let lineage = [
+            relation(10),
+            relation(20),
+            relation(30),
+            relation(40),
+            relation(50),
+        ];
+
+        assert_eq!(
+            super::format_lineage(&lineage[..super::MAX_LINEAGE_RELATIONSHIPS]),
+            "(child 1/1 of 40; 1/1 of 30; 1/1 of 20; 1/1 of 10)"
+        );
+        assert_eq!(
+            super::format_lineage(&lineage),
+            "(child 1/1 of 50; 1/1 of 40; …; 1/1 of 10)"
+        );
+    }
+
+    #[test]
+    fn descendant_dump_planning_handles_deep_trees() {
+        let depth = 4_096;
+        let process_tree: HashMap<_, _> = (0..depth)
+            .map(|parent| (Pid::from_raw(parent), vec![Pid::from_raw(parent + 1)]))
+            .collect();
+
+        let dumps = super::plan_descendant_dumps_with(0, |parent| {
+            process_tree
+                .get(&parent)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        });
+
+        assert_eq!(dumps.len(), depth as usize);
+        assert_eq!(
+            dumps.last(),
+            Some(&super::DescendantDump {
+                pid: depth,
+                lineage: "(child 1/1 of 4095; 1/1 of 4094; …; 1/1 of 0)".to_owned(),
+            })
+        );
     }
 
     #[test]
