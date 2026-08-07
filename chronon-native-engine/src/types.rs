@@ -116,6 +116,15 @@ impl NativeStack {
             _ => None,
         }
     }
+
+    // Exhaustive so new stop reasons must decide whether they truncate
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        match self.stop_reason {
+            NativeUnwindStopReason::Complete => false,
+            NativeUnwindStopReason::MaxFrames | NativeUnwindStopReason::FramehopError(_) => true,
+        }
+    }
 }
 
 pub(crate) fn classify_framehop_error(error: framehop::Error) -> NativeFramehopErrorKind {

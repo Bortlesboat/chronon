@@ -16,6 +16,8 @@ use crate::stats::SampleErrorKind;
 use crate::types::FrameInfo;
 use chronon_process::MergeAlignmentCause;
 
+const TRUNCATED_TAIL: &str = "<truncated tail>";
+
 /// Error that can occur during stack merging.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub(crate) enum MergeError {
@@ -82,7 +84,7 @@ pub enum HybridFrame {
 #[inline]
 fn is_synthetic(frame: &FrameInfo) -> bool {
     let name = frame.func_name.as_ref();
-    name == "<native>" || name == "<GC>"
+    name == "<native>" || name == "<GC>" || name == TRUNCATED_TAIL
 }
 
 fn count_python_groups(frames: &[FrameInfo]) -> usize {
@@ -109,6 +111,10 @@ fn count_eval_frames(native_stack: &NativeStack) -> usize {
         .iter()
         .filter(|f| f.symbol.as_ref().is_some_and(|s| s.is_eval_frame))
         .count()
+}
+
+fn real_python_frames(frames: Vec<FrameInfo>) -> impl Iterator<Item = FrameInfo> {
+    frames.into_iter().filter(|frame| !is_synthetic(frame))
 }
 
 /// Merge Python and native frames into a hybrid stack.
@@ -140,9 +146,7 @@ pub(crate) fn merge_stacks(
 ) -> Result<Vec<HybridFrame>, (MergeError, Vec<FrameInfo>)> {
     // Fast path: no native frames, just wrap Python frames
     if native_stack.is_empty() {
-        let frames = python_frames
-            .into_iter()
-            .filter(|frame| !is_synthetic(frame))
+        let frames = real_python_frames(python_frames)
             .map(HybridFrame::Python)
             .collect();
         return Ok(frames);
@@ -173,10 +177,16 @@ pub(crate) fn merge_stacks(
     }
 
     if python_groups > eval_frames {
-        let fallback = python_frames
-            .into_iter()
-            .filter(|frame| !is_synthetic(frame))
-            .collect();
+        if eval_frames == 0 && native_stack.is_truncated() {
+            let mut output =
+                Vec::with_capacity(native_stack.frames.len() + python_frames.len() + 1);
+            output.extend(native_stack.frames.into_iter().map(HybridFrame::Native));
+            output.push(HybridFrame::Python(FrameInfo::synthetic(TRUNCATED_TAIL)));
+            output.extend(real_python_frames(python_frames).map(HybridFrame::Python));
+            return Ok(output);
+        }
+
+        let fallback = real_python_frames(python_frames).collect();
         return Err((
             MergeError::TooManyPythonFrames {
                 python_groups,
@@ -187,10 +197,7 @@ pub(crate) fn merge_stacks(
     }
 
     if python_groups < eval_frames {
-        let fallback = python_frames
-            .into_iter()
-            .filter(|frame| !is_synthetic(frame))
-            .collect();
+        let fallback = real_python_frames(python_frames).collect();
         return Err((
             MergeError::TooFewPythonFrames {
                 python_groups,
@@ -205,10 +212,7 @@ pub(crate) fn merge_stacks(
     let mut output = Vec::with_capacity(python_frames.len() + native_stack.frames.len());
 
     // Use a draining iterator so we can move Python frames instead of cloning
-    let mut python_drain = python_frames
-        .into_iter()
-        .filter(|frame| !is_synthetic(frame))
-        .peekable();
+    let mut python_drain = real_python_frames(python_frames).peekable();
 
     for native_frame in native_stack.frames {
         let is_eval = native_frame
@@ -670,6 +674,78 @@ mod tests {
     }
 
     #[test]
+    fn test_incomplete_native_stack_without_eval_frames_keeps_both_stacks() {
+        let python_frames = vec![
+            make_python_frame("inner_python", "test.py", 20),
+            make_python_frame("outer_python", "test.py", 10),
+        ];
+        let native_stack = NativeStack {
+            frames: vec![make_native_frame("numba_jit_code", false)],
+            stop_reason: NativeUnwindStopReason::FramehopError(
+                crate::native::NativeFramehopErrorKind::FramepointerUnwindingMovedBackwards,
+            ),
+        };
+
+        let hybrid = merge_stacks(python_frames, native_stack).unwrap();
+
+        assert_eq!(
+            hybrid.iter().map(frame_name).collect::<Vec<_>>(),
+            [
+                "numba_jit_code",
+                TRUNCATED_TAIL,
+                "inner_python",
+                "outer_python",
+            ]
+        );
+        let HybridFrame::Python(marker) = &hybrid[1] else {
+            panic!("truncation marker should be a Python frame");
+        };
+        assert!(marker.is_synthetic());
+    }
+
+    #[test]
+    fn test_max_frames_fallback_filters_synthetic_python_frames() {
+        let python_frames = vec![
+            make_python_frame("<native>", "", 0),
+            make_python_frame("py_func", "test.py", 10),
+            make_python_frame("<GC>", "", 0),
+        ];
+        let native_stack = NativeStack {
+            frames: vec![make_native_frame("jit_code", false)],
+            stop_reason: NativeUnwindStopReason::MaxFrames,
+        };
+
+        let hybrid = merge_stacks(python_frames, native_stack).unwrap();
+
+        assert_eq!(
+            hybrid.iter().map(frame_name).collect::<Vec<_>>(),
+            ["jit_code", TRUNCATED_TAIL, "py_func"]
+        );
+    }
+
+    #[test]
+    fn test_incomplete_native_stack_with_an_eval_frame_still_errors() {
+        let python_frames = vec![
+            make_python_frame("first_group", "test.py", 10),
+            make_python_frame_with_entry("second_group", "test.py", 20, true),
+        ];
+        let native_stack = NativeStack {
+            frames: vec![make_native_frame("_PyEval_EvalFrameDefault", true)],
+            stop_reason: NativeUnwindStopReason::FramehopError(
+                crate::native::NativeFramehopErrorKind::DidNotAdvance,
+            ),
+        };
+
+        assert_eq!(
+            merge_stacks(python_frames, native_stack).unwrap_err().0,
+            MergeError::TooManyPythonFrames {
+                python_groups: 2,
+                eval_frames: 1,
+            }
+        );
+    }
+
+    #[test]
     fn test_merge_stacks_eval_frame_at_different_positions() {
         // Test eval frame at start, middle, and end of native stack
         let python_frames = vec![make_python_frame("py_func", "test.py", 10)];
@@ -756,6 +832,14 @@ mod tests {
             make_python_frame_with_entry("f3", "a.py", 3, true),
         ];
         assert_eq!(count_python_groups(&frames), 3);
+
+        // Synthetic markers don't count
+        let frames = vec![
+            make_python_frame("<native>", "", 0),
+            make_python_frame(TRUNCATED_TAIL, "", 0),
+            make_python_frame("f1", "a.py", 1),
+        ];
+        assert_eq!(count_python_groups(&frames), 1);
     }
 
     #[test]

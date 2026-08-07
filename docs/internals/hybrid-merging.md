@@ -111,7 +111,15 @@ would fail.
 **3. Validate alignment.**
 
 The number of Python frame groups must equal the number of eval frames. If
-they don't match, the merge cannot proceed safely.
+they don't match, the merge cannot proceed safely, with one exception: when
+the native walk stopped early (a framehop error or the frame limit) before
+reaching *any* eval frame, every Python frame is known to live outward of
+the captured native prefix. Numba and some native extensions trigger this
+by stopping the unwinder inside JIT-compiled code. In that case Chronon
+emits the native prefix, a synthetic `<truncated tail>` marker, and then
+the Python frames. Unlike `<native>` and `<GC>`, this marker survives into
+the output, so it also shows up in Python-only views of the stack, flagging
+where the native information ends.
 
 **4. Substitute.**
 
