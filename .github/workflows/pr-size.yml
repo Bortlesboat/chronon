@@ -1,0 +1,45 @@
+name: PR size label
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  size-label:
+    name: Apply size label
+    runs-on: ubuntu-latest
+    steps:
+      # Kubernetes prow thresholds: XS <10, S <30, M <100, L <500, XL <1000, XXL >=1000.
+      # No code is checked out, so pull_request_target is safe and labels fork PRs too.
+      - name: Label by lines changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          ADDITIONS: ${{ github.event.pull_request.additions }}
+          DELETIONS: ${{ github.event.pull_request.deletions }}
+        run: |
+          total=$((ADDITIONS + DELETIONS))
+          if   [ "$total" -lt 10 ];   then size=XS;  color=009900; range="0-9"
+          elif [ "$total" -lt 30 ];   then size=S;   color=77bb00; range="10-29"
+          elif [ "$total" -lt 100 ];  then size=M;   color=eebb00; range="30-99"
+          elif [ "$total" -lt 500 ];  then size=L;   color=ee9900; range="100-499"
+          elif [ "$total" -lt 1000 ]; then size=XL;  color=ee5500; range="500-999"
+          else                             size=XXL; color=ee0000; range="1000+"
+          fi
+
+          gh label create "size/$size" --repo "$REPO" --color "$color" \
+            --description "Denotes a PR that changes $range lines" --force
+
+          for stale in XS S M L XL XXL; do
+            if [ "$stale" != "$size" ]; then
+              gh api -X DELETE "repos/$REPO/issues/$PR/labels/size%2F$stale" \
+                --silent 2>/dev/null || true
+            fi
+          done
+
+          gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=size/$size" --silent
