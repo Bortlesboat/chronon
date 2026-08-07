@@ -825,7 +825,7 @@ dependencies = [
 [[package]]
 name = "framehop"
 version = "0.16.0"
-source = "git+https://github.com/CodSpeedHQ/framehop?rev=19e6c4d7879d9b7f3327e1db6b8b73af96263668#19e6c4d7879d9b7f3327e1db6b8b73af96263668"
+source = "git+https://github.com/pablogsal/framehop?rev=127c1322bc8e07acb065e6a0bd341d118b6f1e9d#127c1322bc8e07acb065e6a0bd341d118b6f1e9d"
 dependencies = [
  "arrayvec",
  "cfg-if",
