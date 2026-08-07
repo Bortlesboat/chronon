@@ -8,7 +8,7 @@ use std::time::Instant;
 #[cfg(target_os = "macos")]
 use super::remote::MacThreadSnapshot;
 use super::remote::{Initialized, RemoteUnwinder, Uninitialized};
-use crate::native::NativeFramehopErrorKind;
+use crate::native::{NativeFramehopErrorKind, NativeUnwindStopReason};
 use crate::python::stack::prefetch::{FrameReadBuffer, ThreadStateSnapshot};
 use crate::python::stack::threads;
 use crate::stats::SampleErrorKind;
@@ -79,6 +79,15 @@ fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
             SampleErrorKind::NativeFramehopMovedBackwards
         }
         NativeFramehopErrorKind::IntegerOverflow => SampleErrorKind::NativeFramehopIntegerOverflow,
+    }
+}
+
+#[inline]
+fn sample_error_for_stop_reason(reason: &NativeUnwindStopReason) -> Option<SampleErrorKind> {
+    match reason {
+        NativeUnwindStopReason::Complete => None,
+        NativeUnwindStopReason::MaxFrames => Some(SampleErrorKind::NativeStackMaxFrames),
+        NativeUnwindStopReason::FramehopError(kind) => Some(sample_error_for_framehop(*kind)),
     }
 }
 
@@ -1086,9 +1095,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 ProcessedNativeUnwind::ReadError
             }
             Ok(native_stack) => {
-                if let Some(kind) = native_stack.framehop_error_kind() {
-                    self.core
-                        .record_sample_error(sample_error_for_framehop(kind));
+                if let Some(kind) = sample_error_for_stop_reason(&native_stack.stop_reason) {
+                    self.core.record_sample_error(kind);
                 }
                 if is_fatal_native_truncation(native_stack.framehop_error_kind()) {
                     ProcessedNativeUnwind::FatalTruncation
@@ -1114,7 +1122,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 merge_alignment_failure_cause(Some(NativeFramehopErrorKind::CouldNotReadStack)),
             ),
             ProcessedNativeUnwind::Stack(native_stack) => {
-                let framehop_error_kind = native_stack.framehop_error_kind();
+                let native_truncated = native_stack.is_truncated();
                 let merge_result = time_phase!(
                     self.core.collect_stats,
                     self.core.stats.phase_timing.merge,
@@ -1128,8 +1136,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                             error = %err,
                             "stack merge failed"
                         );
-                        // Record merge error only when no framehop error explains the failure
-                        if framehop_error_kind.is_none() {
+                        // Record merge error only when no native truncation explains the failure
+                        if !native_truncated {
                             self.core.record_sample_error(err.error_kind());
                         }
                         NativeMergeResult::MergeFailed(

@@ -105,6 +105,8 @@ sample_error_kinds! {
         NativeFramehopMovedBackwards = 55 => "Framehop: frame pointer moved backwards",
         /// Framehop error: integer overflow during unwind calculations
         NativeFramehopIntegerOverflow = 56 => "Framehop: integer overflow",
+        /// Native unwind stopped at the configured frame limit
+        NativeStackMaxFrames = 57 => "Frame limit reached (truncated unwind)",
     }
 
     "Stack Merging" {

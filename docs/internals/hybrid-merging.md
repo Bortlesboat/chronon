@@ -188,13 +188,18 @@ HybridFrame::Native(NativeFrame)  --native frame with optional symbol name
       register-state or memory-read failure further down).
 
     On merge failure, Chronon falls back to showing only the Python frames,
-    filtered to remove synthetic markers like `<native>` and `<GC>`.
+    filtered to remove synthetic markers like `<native>` and `<GC>`. The
+    truncated-tail case described in step 3 is not a merge failure: it
+    produces a hybrid stack and is counted under the truncation that caused
+    it (a framehop error, or the frame limit as
+    `NativeStackMaxFrames`) rather than as a merge error.
 
     Chronon tracks counts and percentages for each of these causes
-    (along with non-merge native errors like register capture failures
-    and stack read failures) and prints the breakdown at end of run
-    when `--show-stats` is set. This helps distinguish "incomplete
-    unwind info" from "torn stack" from "unusual interpreter state."
+    (along with non-merge native errors like register capture failures,
+    stack read failures, and frame-limit truncations) and prints the
+    breakdown at end of run when `--show-stats` is set. This helps
+    distinguish "incomplete unwind info" from "torn stack" from "unusual
+    interpreter state."
 
 ---
 
