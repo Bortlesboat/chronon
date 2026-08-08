@@ -47,7 +47,7 @@ pub(super) const COMPRESSION_ZSTD: u32 = 1;
 /// Layout (all little-endian):
 /// - Offset 0:  magic (4 bytes)
 /// - Offset 4:  version (4 bytes)
-/// - Offset 8:  `python_version` [major, minor, micro, reserved] (4 bytes)
+/// - Offset 8:  `python_version` (`major`, `minor`, `micro`, `reserved`) (4 bytes)
 /// - Offset 12: `start_timestamp_us` (8 bytes)
 /// - Offset 20: `sample_interval_us` (8 bytes)
 /// - Offset 28: `sample_count` (4 bytes)

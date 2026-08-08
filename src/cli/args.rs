@@ -19,8 +19,8 @@ use super::output::{
     PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
 };
 use super::{
-    parse_dump_source_context, parse_nonzero_usize, parse_positive_usize, parse_stack_size,
-    DEFAULT_DUMP_SOURCE_CONTEXT,
+    parse_dump_source_context, parse_nonzero_usize, parse_positive_i32, parse_positive_usize,
+    parse_stack_size, DEFAULT_DUMP_SOURCE_CONTEXT,
 };
 use super::{LabelFromEnv, ProfileLabel};
 use crate::pyroscope::{
@@ -412,7 +412,7 @@ fn pyroscope_auth_from_env() -> Option<PyroscopeAuth> {
 #[derive(Args)]
 pub(crate) struct RunArgs {
     /// PID of running process to attach to
-    #[arg(short = 'p', long)]
+    #[arg(short = 'p', long, value_parser = parse_positive_i32, allow_hyphen_values = true)]
     pub(crate) pid: Option<i32>,
 
     /// Command to run (any executable, passed through as-is).
@@ -587,7 +587,13 @@ pub(crate) struct RunArgs {
 #[command(group = ArgGroup::new("target").args(["pid", "pid_positional", "core"]))]
 pub(crate) struct DumpArgs {
     /// Process ID to dump (mutually exclusive with --core)
-    #[arg(short = 'p', long, conflicts_with = "core")]
+    #[arg(
+        short = 'p',
+        long,
+        conflicts_with = "core",
+        value_parser = parse_positive_i32,
+        allow_hyphen_values = true
+    )]
     pub(crate) pid: Option<i32>,
 
     /// Process ID to dump, given positionally (e.g. `chronon dump 1234`).
@@ -595,7 +601,11 @@ pub(crate) struct DumpArgs {
     /// Equivalent to `--pid`; provided so a bare PID can be passed without a
     /// flag. The `target` group makes it mutually exclusive with `--pid` and
     /// `--core`.
-    #[arg(value_name = "PID")]
+    #[arg(
+        value_name = "PID",
+        value_parser = parse_positive_i32,
+        allow_hyphen_values = true
+    )]
     pid_positional: Option<i32>,
 
     /// Core file to analyze (mutually exclusive with --pid)
@@ -719,6 +729,7 @@ pub(crate) struct ReplayArgs {
 #[derive(Args)]
 pub(crate) struct BenchmarkArgs {
     /// Process ID to benchmark
+    #[arg(value_parser = parse_positive_i32, allow_hyphen_values = true)]
     pid: i32,
 
     /// Benchmark duration (e.g. `10`, `10s`, `1.5m`, `500ms`)

@@ -78,6 +78,19 @@ fn parse_positive_usize(value: &str) -> Result<usize, IntegerArgumentError> {
     Ok(parse_nonzero_usize(value)?.get())
 }
 
+fn parse_positive_i32(value: &str) -> Result<i32, IntegerArgumentError> {
+    let parsed: i32 = value
+        .parse()
+        .map_err(|source| IntegerArgumentError::Parse {
+            value: value.to_string(),
+            source,
+        })?;
+    if parsed < 1 {
+        return Err(IntegerArgumentError::Zero);
+    }
+    Ok(parsed)
+}
+
 const DEFAULT_DUMP_SOURCE_CONTEXT: usize = 0;
 const MAX_DUMP_SOURCE_CONTEXT: usize = 10;
 
@@ -207,9 +220,11 @@ mod tests {
     use clap::{error::ErrorKind, Parser, ValueEnum};
 
     use super::commands::dump::DumpTarget;
-    use super::commands::run::RunTarget;
+    use super::commands::run::{BundleConfig, RunTarget};
     use super::enums::LocalsDisplayMode;
-    use super::{CaptureOptions, Cli, Commands, OutputFormat, ProfileMode, StartupMethod};
+    use super::{
+        CaptureOptions, Cli, Commands, OutputFormat, ProfileMode, StartupMethod, StatsFormat,
+    };
 
     #[test]
     fn native_only_marks_native_unwinding_enabled() {
@@ -305,12 +320,8 @@ mod tests {
 
     #[test]
     fn append_run_flags_does_not_emit_mode_for_perf() {
-        let capture = CaptureOptions {
-            mode: ProfileMode::Wall,
-            perf: true,
-            kernel: false,
-            ..Default::default()
-        };
+        let mut capture = CaptureOptions::default();
+        capture.enable_perf(false);
         let mut cmd = std::process::Command::new("chronon");
 
         capture.append_run_flags(&mut cmd);
@@ -385,13 +396,68 @@ mod tests {
         let Commands::Run(args) = cli.command else {
             panic!("expected run command");
         };
-        let (_, _, config) = args.into_parts();
+        let config = args.resolve().config;
 
-        assert!(config.opts.capture.perf);
-        assert!(!config.opts.capture.kernel);
-        assert_eq!(config.opts.capture.native_stack_size, Some(32_768));
-        assert!(config.opts.capture.show_python_runtime);
+        assert!(config.opts.capture.perf());
+        assert!(!config.opts.capture.kernel());
+        assert_eq!(
+            config
+                .opts
+                .capture
+                .native_stack_size()
+                .map(|value| value.get().get()),
+            Some(32_768)
+        );
+        assert!(config.opts.capture.show_python_runtime());
         assert!(config.subprocesses);
+    }
+
+    #[test]
+    fn run_cli_accepts_advanced_output_stats_and_merge_options() {
+        let cli = Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--format",
+            "gecko",
+            "--binary-compression",
+            "false",
+            "--gecko-skip-idle",
+            "--full-filenames",
+            "--show-stats",
+            "--stats-format",
+            "json",
+            "--subprocesses",
+            "--merge",
+            "--merge-downsample",
+            "3",
+            "--poll-interval",
+            "250ms",
+        ])
+        .expect("run CLI should accept advanced output, stats, and merge options");
+
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        let config = args.resolve().config;
+
+        assert_eq!(config.formats, vec![OutputFormat::Gecko]);
+        assert_eq!(config.opts.binary_compression, Some(false));
+        assert!(config.opts.gecko_skip_idle);
+        assert!(config.opts.full_filenames);
+        assert_eq!(config.stats_format, Some(StatsFormat::Json));
+        assert!(config.subprocesses);
+        assert_eq!(config.poll_interval, std::time::Duration::from_millis(250));
+
+        let bundle = config.bundle.expect("merge should create a bundle config");
+        let BundleConfig::MergeRoot {
+            downsample_stride, ..
+        } = bundle
+        else {
+            panic!("expected merge-root bundle");
+        };
+        assert_eq!(downsample_stride.map(std::num::NonZeroUsize::get), Some(3));
     }
 
     #[cfg(target_os = "linux")]

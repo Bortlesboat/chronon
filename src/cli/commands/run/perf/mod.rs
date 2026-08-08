@@ -458,32 +458,32 @@ fn print_perf_stats(outcome: &chronon_perf::PerfRunOutcome) {
     write_status_line(format_args!("\n{}", "Basic Statistics:".cyan().bold()));
     print_stat(
         "Wall time:",
-        &format!("{:.3} seconds", outcome.elapsed_secs),
+        format!("{:.3} seconds", outcome.elapsed_secs),
         Color::Yellow,
     );
     print_stat(
         "Target rate:",
-        &format!("{} Hz", outcome.effective_rate),
+        format!("{} Hz", outcome.effective_rate),
         Color::Magenta,
     );
     print_stat(
         "Perf events:",
-        &summary.sample_events.to_string(),
+        summary.sample_events.to_string(),
         Color::Magenta,
     );
     print_stat(
         "Decoded samples:",
-        &summary.samples.to_string(),
+        summary.samples.to_string(),
         Color::Green,
     );
     print_stat(
         "Output samples:",
-        &outcome.replay.output_samples.to_string(),
+        outcome.replay.output_samples.to_string(),
         Color::Green,
     );
     print_stat(
         "Recording failures:",
-        &format!(
+        format!(
             "{recording_failures} ({:.2}%)",
             percentage(recording_failures, summary.sample_events)
         ),
@@ -495,7 +495,7 @@ fn print_perf_stats(outcome: &chronon_perf::PerfRunOutcome) {
     );
     print_stat(
         "Success rate:",
-        &format!("{success_rate:.2}%"),
+        format!("{success_rate:.2}%"),
         if success_rate >= 95.0 {
             Color::Green
         } else {
@@ -556,7 +556,7 @@ fn print_perf_counter(label: &str, value: u64) {
     } else {
         Color::Yellow
     };
-    print_stat(label, &value.to_string(), color);
+    print_stat(label, value.to_string(), color);
 }
 
 fn percentage(part: u64, total: u64) -> f64 {
@@ -728,9 +728,9 @@ mod tests {
     fn quiet_config() -> RunConfig {
         RunConfig {
             output: "profile.gecko.json".to_string(),
-            format: OutputFormat::Gecko,
-            duration: Duration::ZERO,
-            rate: 1_000,
+            formats: vec![OutputFormat::Gecko],
+            duration: None,
+            rate: super::super::SampleRate::PerSecond(std::num::NonZeroU64::new(1_000).unwrap()),
             control: None,
             stats_format: Some(crate::cli::StatsFormat::Text),
             quiet: true,

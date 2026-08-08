@@ -237,7 +237,7 @@ fn commit_stack_sample(
 
 /// Decode REPEAT (RLE) encoding.
 ///
-/// Format: [count: varint][delta: varint, status: u8]... (repeated count times)
+/// Format: `[count: varint][delta: varint, status: u8]...` (repeated count times)
 ///
 /// State is only committed (`prev_timestamp` updated) after all records are
 /// successfully parsed, making this safe to retry on buffer-boundary errors.
@@ -309,7 +309,7 @@ fn read_varint_frames_into(
 
 /// Decode FULL encoding.
 ///
-/// Format: [delta: varint][status: u8][depth: varint][frame_idx: varint]...
+/// Format: `[delta: varint][status: u8][depth: varint][frame_idx: varint]...`
 ///
 /// Builds the new stack in `scratch`, then swaps into `current_stack` on
 /// success so that a mid-parse failure leaves state untouched.
@@ -333,7 +333,7 @@ fn decode_full(
 
 /// Decode SUFFIX encoding.
 ///
-/// Format: [delta: varint][status: u8][`shared_count`: varint][new_count: varint][`new_frames`: varint]...
+/// Format: `[delta: varint][status: u8][shared_count: varint][new_count: varint][new_frames: varint]...`
 ///
 /// Builds the new stack in `scratch`, then swaps into `current_stack` on
 /// success.  The scratch allocation is reused across calls, eliminating
@@ -382,7 +382,7 @@ fn decode_suffix(
 
 /// Decode `POP_PUSH` encoding.
 ///
-/// Format: [delta: varint][status: u8][`pop_count`: varint][push_count: varint][`new_frames`: varint]...
+/// Format: `[delta: varint][status: u8][pop_count: varint][push_count: varint][new_frames: varint]...`
 ///
 /// Builds the new stack in `scratch`, then swaps into `current_stack` on
 /// success.  The scratch allocation is reused across calls.

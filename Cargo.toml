@@ -10,6 +10,16 @@ members = [
     "chronon-test-support",
     "chronon-unwind",
 ]
+default-members = [
+    ".",
+    "chronon-formats",
+    "chronon-native-engine",
+    "chronon-py",
+    "chronon-python-engine",
+    "chronon-process",
+    "chronon-suspend",
+    "chronon-unwind",
+]
 exclude = ["chronon-perf"]
 resolver = "2"
 

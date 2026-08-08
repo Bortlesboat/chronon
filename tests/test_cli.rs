@@ -781,6 +781,33 @@ target()
     }
 
     #[test]
+    fn test_run_stackcollapse_full_filenames_output() {
+        let (fixture, _stream) = setup_python_with_socket(10);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        let output = run_chronon(&[
+            "run",
+            "-p",
+            &fixture.pid().to_string(),
+            "-f",
+            "stackcollapse",
+            "--full-filenames",
+            "-o",
+            &output_path,
+            "-d",
+            "1",
+        ]);
+
+        assert_chronon_success(&output, "Stackcollapse profiling with full filenames");
+        assert_file_contains(
+            &output_path,
+            &fixture.script_path.to_string_lossy(),
+            "Stackcollapse full-filenames output",
+        );
+    }
+
+    #[test]
     fn test_run_chrometrace_output() {
         // GIVEN
         let (fixture, _stream) = setup_python_with_socket(10);
@@ -826,6 +853,10 @@ mod replay_command {
     use super::*;
 
     fn write_binary_spool(path: &Path, pid: i32, func_name: &str) {
+        write_binary_spool_samples(path, pid, func_name, &[1_001_000]);
+    }
+
+    fn write_binary_spool_samples(path: &Path, pid: i32, func_name: &str, timestamps: &[u64]) {
         let mut collector = BinaryCollector::new(
             path,
             (3, 14, 0),
@@ -847,9 +878,11 @@ mod replay_command {
             is_entry: false,
             basename_start: 0,
         }]);
-        collector
-            .collect(pid, 1, 1_001_000, &frames, ThreadStatus::ON_CPU)
-            .expect("Failed to write sample");
+        for &timestamp in timestamps {
+            collector
+                .collect(pid, 1, timestamp, &frames, ThreadStatus::ON_CPU)
+                .expect("Failed to write sample");
+        }
         Box::new(collector)
             .finish(path.to_str().expect("UTF-8 test path"))
             .expect("Failed to finish binary spool");
@@ -981,6 +1014,57 @@ target()
             "merged replay status should be written to stderr.\nstderr: {stderr}"
         );
         assert!(read_json_file(&output_path.to_string_lossy())["threads"].is_array());
+    }
+
+    #[test]
+    fn test_replay_merge_downsample_cli_applies_stride() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let parent_path = temp_dir.path().join("parent.bin");
+        let child_path = temp_dir.path().join("child.bin");
+        write_binary_spool_samples(
+            &parent_path,
+            101,
+            "parent",
+            &[1_001_000, 1_001_500, 1_002_000, 1_002_500],
+        );
+        write_binary_spool_samples(
+            &child_path,
+            202,
+            "child",
+            &[1_001_100, 1_001_600, 1_002_100],
+        );
+
+        let output_path = temp_dir.path().join("downsampled.gecko.json");
+        let replay_output = run_chronon(&[
+            "replay",
+            &parent_path.to_string_lossy(),
+            &child_path.to_string_lossy(),
+            "--merge",
+            "--merge-downsample",
+            "2",
+            "-f",
+            "gecko",
+            "-o",
+            &output_path.to_string_lossy(),
+        ]);
+
+        assert_chronon_success(&replay_output, "Merged replay with downsampling");
+        let json = read_json_file(&output_path.to_string_lossy());
+        let total_samples: u64 = json["threads"]
+            .as_array()
+            .expect("Gecko output should contain threads")
+            .iter()
+            .map(|thread| {
+                thread["samples"]["length"]
+                    .as_u64()
+                    .expect("thread should have a sample length")
+            })
+            .sum();
+
+        assert_eq!(
+            total_samples, 4,
+            "stride 2 should keep two parent samples and two child samples"
+        );
     }
 }
 
@@ -1120,6 +1204,7 @@ mod run_error_cases {
 
     #[test]
     fn test_gecko_and_non_wall_mode_incompatible() {
+        let python = common::python_path();
         let output = run_chronon(&[
             "run",
             "--format",
@@ -1127,7 +1212,7 @@ mod run_error_cases {
             "--mode",
             "cpu",
             "--",
-            "python3",
+            &python,
             "-c",
             "print('x')",
         ]);
@@ -1530,8 +1615,7 @@ while True:
 import threading
 import time
 
-end = time.monotonic() + 0.8
-while time.monotonic() < end:
+while True:
     thread = threading.Thread(target=time.sleep, args=(0.0003,))
     thread.start()
     thread.join()

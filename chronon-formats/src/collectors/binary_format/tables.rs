@@ -275,7 +275,7 @@ fn read_frame_table_entries_into<R: Read>(
 /// Write frames to a buffer as a frame table.
 ///
 /// Each frame is stored as:
-/// [`file_idx`: varint][func_idx: varint][lineno: zigzag][end_lineno_delta: zigzag][column: zigzag][end_column_delta: zigzag][opcode: u8]
+/// `[file_idx: varint][func_idx: varint][lineno: zigzag][end_lineno_delta: zigzag][column: zigzag][end_column_delta: zigzag][opcode: u8]`
 ///
 /// Delta encoding: stores (`end_lineno` - lineno) and (`end_column` - column) instead of absolute values.
 /// This is more efficient since deltas are typically small (0 for single-line, ~5-20 for column width).

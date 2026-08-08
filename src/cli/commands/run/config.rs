@@ -309,6 +309,8 @@ pub(crate) enum SampleRate {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SampleRateParseError {
+    #[error("Sample rate cannot be empty")]
+    Empty,
     #[error("invalid sample rate: '{input}'")]
     Invalid { input: String },
     #[error("sample rate too large: '{input}'")]
@@ -347,7 +349,10 @@ impl FromStr for SampleRate {
 
     fn from_str(rate_str: &str) -> Result<Self, Self::Err> {
         let trimmed = rate_str.trim();
-        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("max") {
+        if trimmed.is_empty() {
+            return Err(SampleRateParseError::Empty);
+        }
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("max") {
             return Ok(Self::Unlimited);
         }
 

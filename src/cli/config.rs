@@ -197,6 +197,13 @@ impl CaptureOptions {
     }
 
     #[cfg(test)]
+    pub(super) fn enable_perf(&mut self, kernel: bool) {
+        self.perf = true;
+        self.kernel = kernel;
+        self.unwinder.native.hide_python_runtime = true;
+    }
+
+    #[cfg(test)]
     pub(super) fn unwinder_mut(&mut self) -> &mut chronon::UnwinderConfig {
         &mut self.unwinder
     }
