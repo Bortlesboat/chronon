@@ -336,7 +336,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
         self.intern_frame_with_position_and_kind(file_name, func_name, pos, FrameKind::Native)
     }
 
-    fn intern_frame_with_position_and_kind(
+    pub(crate) fn intern_frame_with_position_and_kind(
         &mut self,
         file_name: &str,
         func_name: &str,

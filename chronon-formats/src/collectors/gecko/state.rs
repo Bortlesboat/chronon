@@ -185,32 +185,35 @@ impl ThreadState {
         markers.clear();
         let has_gil = status.contains(ThreadStatus::HAS_GIL);
         let on_cpu = status.contains(ThreadStatus::ON_CPU);
+        let python_state_known = !status.contains(ThreadStatus::UNKNOWN);
 
-        self.gil
-            .process(has_gil, self.initialized, time, GIL_LABELS, markers);
         self.cpu
             .process(on_cpu, self.initialized, time, CPU_LABELS, markers);
-        self.code
-            .process(self.initialized, has_gil, on_cpu, time, markers);
+        if python_state_known {
+            self.gil
+                .process(has_gil, self.initialized, time, GIL_LABELS, markers);
+            self.code
+                .process(self.initialized, has_gil, on_cpu, time, markers);
 
-        if status.contains(ThreadStatus::GIL_REQUESTED) {
-            self.gil_wait_since.get_or_insert(time);
-        } else {
-            close(&mut self.gil_wait_since, WAITING_FOR_GIL, time, markers);
-        }
+            if status.contains(ThreadStatus::GIL_REQUESTED) {
+                self.gil_wait_since.get_or_insert(time);
+            } else {
+                close(&mut self.gil_wait_since, WAITING_FOR_GIL, time, markers);
+            }
 
-        self.exception.process(
-            status.contains(ThreadStatus::HAS_EXCEPTION),
-            self.initialized,
-            time,
-            EXCEPTION_LABELS,
-            markers,
-        );
+            self.exception.process(
+                status.contains(ThreadStatus::HAS_EXCEPTION),
+                self.initialized,
+                time,
+                EXCEPTION_LABELS,
+                markers,
+            );
 
-        if status.contains(ThreadStatus::IN_GC) {
-            self.gc_since.get_or_insert(time);
-        } else {
-            close(&mut self.gc_since, GC_COLLECTING, time, markers);
+            if status.contains(ThreadStatus::IN_GC) {
+                self.gc_since.get_or_insert(time);
+            } else {
+                close(&mut self.gc_since, GC_COLLECTING, time, markers);
+            }
         }
 
         self.initialized = true;

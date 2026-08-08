@@ -58,6 +58,25 @@ pub struct SymModule {
     is_python_runtime: bool,
 }
 
+impl SymModule {
+    #[must_use]
+    pub fn new(
+        path: PathBuf,
+        avma_range: Range<u64>,
+        image_base: Option<(u64, u64)>,
+        is_executable: bool,
+        is_python_runtime: bool,
+    ) -> Self {
+        Self {
+            path,
+            avma_range,
+            image_base: image_base.map(|(avma, svma)| ModuleImageBase::new(avma, svma)),
+            is_executable,
+            is_python_runtime,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl From<&LinuxModuleInfo> for SymModule {
     fn from(module: &LinuxModuleInfo) -> Self {
@@ -156,7 +175,7 @@ fn build_module_address_index(modules: &[SymModule]) -> Box<[ModuleAddressIndexE
 }
 
 /// Cached symbol list; each symbol is reference-counted for cheap frame attachment.
-pub(crate) type SymbolsRc = Rc<[NativeSymbolRef]>;
+pub type SymbolsRc = Rc<[NativeSymbolRef]>;
 
 fn symbols_rc(symbols: Vec<NativeSymbol>) -> SymbolsRc {
     Rc::from(
@@ -385,7 +404,7 @@ fn recovery_header_avma(image_base: ModuleImageBase) -> u64 {
 /// Wrapper around symbolization with caching.
 ///
 /// Note: NOT thread-safe. Each thread needs its own `SymbolizerWrapper` instance.
-pub(crate) struct SymbolizerWrapper {
+pub struct SymbolizerWrapper {
     /// Loaded modules for symbolization
     modules: Vec<SymModule>,
 
@@ -899,8 +918,9 @@ impl SymbolizationBackend for PlatformBackend {
 }
 
 impl SymbolizerWrapper {
-    #[cfg(all(target_os = "linux", test))]
-    fn new(pid: u32) -> crate::Result<Self> {
+    /// Create a new symbolizer for the given process.
+    #[cfg(target_os = "linux")]
+    pub fn new(pid: u32) -> crate::Result<Self> {
         Self::with_process(chronon_process::LinuxProcess::without_liveness_check(
             pid as i32,
         ))
@@ -931,7 +951,7 @@ impl SymbolizerWrapper {
 
     /// Create a new symbolizer for the given process.
     #[cfg(target_os = "macos")]
-    pub(crate) fn new(_pid: u32) -> crate::Result<Self> {
+    pub fn new(_pid: u32) -> crate::Result<Self> {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()?;
@@ -1023,7 +1043,7 @@ impl SymbolizerWrapper {
     /// Diffs old vs new module paths to avoid re-loading symbol maps for
     /// modules that haven't changed. Linux debug-file redirects are discovered
     /// lazily during symbol loading.
-    pub(crate) fn set_modules(&mut self, modules: Vec<SymModule>) {
+    pub fn set_modules(&mut self, modules: Vec<SymModule>) {
         let stale_images = stale_image_paths(&self.modules, &modules);
         self.evict_path_states(stale_images.iter().map(PathBuf::as_path));
 
@@ -1335,7 +1355,7 @@ impl SymbolizerWrapper {
 
     /// Resolve a batch of instruction addresses into a caller-owned buffer.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn symbolize_batch_into(&mut self, addrs: &[u64], results: &mut Vec<SymbolsRc>) {
+    pub fn symbolize_batch_into(&mut self, addrs: &[u64], results: &mut Vec<SymbolsRc>) {
         self.symbolize_batch_with::<PlatformBackend>(addrs, results);
     }
 

@@ -135,6 +135,24 @@ Profile a native application without Python detection:
 chronon run --native-only -- ./my-program --its-argument
 ```
 
+### Perf mode (Linux)
+
+Record through the kernel's perf events instead of Chronon's own sampler:
+
+```bash
+chronon run --perf -- python3 script.py
+```
+
+Perf mode adds kernel frames on top of Python and native stacks and samples CPU
+time only. Add `--subprocesses` to include child processes in the same trace.
+Spawned Python commands get `PYTHONPERFSUPPORT=1` automatically; in `--pid`
+attach mode, Python frames resolve only if the target was already started with
+`-X perf` or `PYTHONPERFSUPPORT=1`. Otherwise Chronon warns and still records
+the perf stacks it can. If kernel stacks are unavailable, Chronon warns and
+continues with user-space stacks only; pass `--kernel false` to opt out of
+requesting kernel frames. All output formats are supported, including binary
+output that `chronon replay` can reprocess.
+
 Profile and merge a subprocess tree while preserving a label from the target's
 environment:
 
@@ -184,6 +202,10 @@ works with the standard parent-process ptrace policy. Attaching to an arbitrary
 PID may require relaxing Yama's `ptrace_scope`, granting `CAP_SYS_PTRACE`, or
 running Chronon as root. Containers generally need `SYS_PTRACE` and a seccomp
 policy that permits the relevant system calls.
+
+`chronon run --perf` uses Linux perf events instead of ptrace and may require
+`kernel.perf_event_paranoid=-1`, root, `CAP_PERFMON`, and enough
+`kernel.perf_event_mlock_kb` for the requested stack size.
 
 On macOS, live profiling uses `task_for_pid`. Run with appropriate privileges
 or sign a source build with the debugger entitlement as shown above. The

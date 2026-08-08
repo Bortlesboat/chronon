@@ -12,9 +12,17 @@ pub struct NativeFrame {
     pub sp: u64,
     pub symbol: Option<NativeSymbolRef>,
     pub is_python_runtime: bool,
+    pub kind: NativeFrameKind,
 }
 
-pub(crate) type NativeSymbolRef = Rc<NativeSymbol>;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NativeFrameKind {
+    #[default]
+    Native,
+    Kernel,
+}
+
+pub type NativeSymbolRef = Rc<NativeSymbol>;
 
 /// Bundles source-location fields to reduce function argument counts.
 #[derive(Default)]

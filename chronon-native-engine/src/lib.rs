@@ -134,12 +134,11 @@ pub use linux::{CoreModuleLoader, ModuleManager, RDebugReader};
 pub use macos::{find_thread_act, get_thread_identifier, DyldModuleManager, ThreadIdentifierInfo};
 pub(crate) use module_base::ModuleImageBase;
 pub use module_traits::{ModuleInfoRecord, ModuleSource};
-pub use symbols::SymModule;
-pub(crate) use symbols::{SymbolizerWrapper, SymbolsRc};
-pub(crate) use types::NativeSymbolRef;
+pub use symbols::{SymModule, SymbolizerWrapper, SymbolsRc};
 pub use types::{
-    NativeConfig, NativeFrame, NativeFramehopErrorKind, NativeStack, NativeSymbol,
-    NativeSymbolFlags, NativeUnwindStopReason, NativeUnwinderStats, SourceLocation,
+    NativeConfig, NativeFrame, NativeFrameKind, NativeFramehopErrorKind, NativeStack, NativeSymbol,
+    NativeSymbolFlags, NativeSymbolRef, NativeUnwindStopReason, NativeUnwinderStats,
+    SourceLocation,
 };
 pub use unwinder_core::NativeUnwinderCore;
 #[cfg(target_os = "linux")]

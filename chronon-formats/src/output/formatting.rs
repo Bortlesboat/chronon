@@ -90,7 +90,7 @@ pub fn write_resolved_frame_collapsed_with_labels(
             frame.is_synthetic(),
             buf,
         ),
-        FrameKind::Native => write_native_frame_collapsed(
+        FrameKind::Native | FrameKind::Kernel => write_native_frame_collapsed(
             func_name,
             file_name,
             (frame.line >= 0).then_some(frame.line),

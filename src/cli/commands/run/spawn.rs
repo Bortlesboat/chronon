@@ -36,6 +36,23 @@ struct SpawnRequest {
     startup: SpawnStartup,
 }
 
+pub(super) fn validate_spawn_command(command: &[String]) -> Result<(), CliDiagnostic> {
+    let (program, _) = command.split_first().ok_or_else(|| {
+        command_start_diagnostic(
+            "",
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing command"),
+        )
+    })?;
+    chronon_process::command::preflight_command(program)
+        .map_err(|err| command_start_diagnostic(program, err))
+}
+
+fn command_start_diagnostic(program: &str, cause: impl ToString) -> CliDiagnostic {
+    CliDiagnostic::error(format!("Chronon couldn't start `{program}`."))
+        .cause(cause.to_string())
+        .fix("Check the command path, executable permissions, and any required environment.")
+}
+
 impl SpawnRequest {
     fn new(command: &[String], config: &RunConfig) -> Self {
         debug_assert!(
@@ -66,11 +83,7 @@ impl SpawnRequest {
     }
 
     fn display_cmd(&self) -> String {
-        if self.args.is_empty() {
-            self.executable.clone()
-        } else {
-            format!("{} {}", self.executable, self.args.join(" "))
-        }
+        super::format_command_parts(&self.executable, &self.args)
     }
 }
 
@@ -141,10 +154,10 @@ pub(super) fn run_spawn(
 
 fn exit_code_from_bootstrap_failure(failure: BootstrapFailure) -> ExitCode {
     emit_diagnostic(&failure.diagnostic);
-    failure
-        .exit
-        .and_then(exit_code_from_process_exit)
-        .unwrap_or(ExitCode::FAILURE)
+    match failure.exit {
+        Some(ProcessExit::Exited(0)) | None => ExitCode::FAILURE,
+        Some(exit) => exit_code_from_process_exit(exit).unwrap_or(ExitCode::FAILURE),
+    }
 }
 
 fn exit_code_from_process_exit(exit: ProcessExit) -> Option<ExitCode> {
@@ -378,4 +391,102 @@ fn bootstrap_spawn_target(
         unwinder,
         child,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use chronon_suspend::ProcessExit;
+
+    use crate::cli::commands::run::lifecycle::BootstrapFailure;
+    use crate::cli::output::CliDiagnostic;
+
+    use super::{
+        exit_code_from_bootstrap_failure, exit_code_from_process_exit, validate_spawn_command,
+    };
+
+    fn failure(exit: ProcessExit) -> BootstrapFailure {
+        BootstrapFailure {
+            diagnostic: CliDiagnostic::error("startup failed"),
+            exit: Some(exit),
+        }
+    }
+
+    #[test]
+    fn bootstrap_failure_successful_early_exit_returns_failure() {
+        assert_eq!(
+            exit_code_from_bootstrap_failure(failure(ProcessExit::Exited(0))),
+            std::process::ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn bootstrap_failure_preserves_nonzero_target_exit() {
+        assert_eq!(
+            exit_code_from_bootstrap_failure(failure(ProcessExit::Exited(42))),
+            std::process::ExitCode::from(42)
+        );
+    }
+
+    #[test]
+    fn bootstrap_failure_preserves_signal_exit_code() {
+        assert_eq!(
+            exit_code_from_bootstrap_failure(failure(ProcessExit::Signaled(9))),
+            std::process::ExitCode::from(137)
+        );
+    }
+
+    #[test]
+    fn profiled_spawn_exit_preserves_success_code() {
+        assert_eq!(
+            exit_code_from_process_exit(ProcessExit::Exited(0)),
+            Some(std::process::ExitCode::SUCCESS)
+        );
+    }
+
+    #[test]
+    fn profiled_spawn_exit_preserves_nonzero_code() {
+        assert_eq!(
+            exit_code_from_process_exit(ProcessExit::Exited(42)),
+            Some(std::process::ExitCode::from(42))
+        );
+    }
+
+    #[test]
+    fn profiled_spawn_exit_preserves_signal_code() {
+        assert_eq!(
+            exit_code_from_process_exit(ProcessExit::Signaled(15)),
+            Some(std::process::ExitCode::from(143))
+        );
+    }
+
+    #[test]
+    fn spawn_preflight_reports_missing_target_as_command_error() {
+        let command = vec!["/definitely/not/a/chronon-target".to_string()];
+        let rendered = validate_spawn_command(&command).unwrap_err().render();
+
+        assert!(rendered.contains("Chronon couldn't start `/definitely/not/a/chronon-target`."));
+        assert!(rendered.contains("command path"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_preflight_reports_non_executable_target_as_command_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "chronon-run-non-executable-command-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o644);
+        std::fs::set_permissions(&path, permissions).unwrap();
+
+        let command = vec![path.to_string_lossy().into_owned()];
+        let rendered = validate_spawn_command(&command).unwrap_err().render();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(rendered.contains("Chronon couldn't start"));
+        assert!(rendered.contains("permission denied"));
+    }
 }

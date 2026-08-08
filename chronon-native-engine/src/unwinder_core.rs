@@ -86,6 +86,7 @@ fn push_expanded_symbolized_frames(
             sp: if i == 0 { frame.sp } else { 0 },
             symbol: Some(symbol.clone()),
             is_python_runtime: frame.is_python_runtime,
+            kind: frame.kind,
         });
     }
 }
@@ -392,6 +393,7 @@ impl NativeUnwinderCore {
                 sp: 0,
                 symbol: None,
                 is_python_runtime: is_python_runtime(addr),
+                kind: Default::default(),
             });
 
             let shard = framehop_cache_shard(addr);

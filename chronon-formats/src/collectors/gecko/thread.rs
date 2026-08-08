@@ -13,7 +13,7 @@ pub(super) struct GeckoFrameArgs {
     pub(super) func_line: Option<i32>,
     pub(super) func_column: Option<i32>,
     pub(super) address: Option<u64>,
-    pub(super) is_python: bool,
+    pub(super) category: Category,
 }
 
 pub(super) struct MarkerData {
@@ -240,13 +240,9 @@ impl ThreadData {
             func_line,
             func_column,
             address,
-            is_python,
+            category,
         } = args;
-        let category = if is_python {
-            Category::Python
-        } else {
-            Category::Native
-        };
+        let is_python = category == Category::Python;
 
         let func_key = FuncKey {
             name: name_idx,

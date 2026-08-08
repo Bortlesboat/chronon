@@ -52,7 +52,7 @@ mod gecko_collector {
     }
 
     #[test]
-    fn test_gecko_nine_categories() {
+    fn test_gecko_categories() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
         let mut collector = new_gecko_collector(&output_path);
@@ -77,8 +77,6 @@ mod gecko_collector {
         let categories = json["meta"]["categories"]
             .as_array()
             .expect("categories array");
-        assert_eq!(categories.len(), 9, "Should have exactly 9 categories");
-
         let serialized: Vec<(&str, &str)> = categories
             .iter()
             .map(|category| {
@@ -100,6 +98,7 @@ mod gecko_collector {
                 ("Code Type", "red"),
                 ("Opcodes", "magenta"),
                 ("Exception", "lightblue"),
+                ("Kernel", "brown"),
             ]
         );
     }

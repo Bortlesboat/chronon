@@ -305,7 +305,7 @@ pub use chronon_unwind::{HybridUnwinder, InitializedHybridUnwinder};
 pub use chronon_process::ProcessAttachOptions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use chronon_unwind::{
-    HybridFrame, NativeFrame, NativeStack, NativeUnwinder, NativeUnwinderStats,
+    HybridFrame, NativeFrame, NativeFrameKind, NativeStack, NativeUnwinder, NativeUnwinderStats,
 };
 
 #[doc(hidden)]

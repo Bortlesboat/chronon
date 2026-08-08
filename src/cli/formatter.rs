@@ -337,6 +337,7 @@ mod tests {
                 .into()
             }),
             is_python_runtime,
+            kind: Default::default(),
         }
     }
 
@@ -456,6 +457,7 @@ mod tests {
                 .into(),
             ),
             is_python_runtime: false,
+            kind: Default::default(),
         };
 
         let rendered = FrameFormatter::new().format_frame_ref(0, &FrameRef::Native(&frame));

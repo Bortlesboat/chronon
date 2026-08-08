@@ -253,5 +253,6 @@ fn native_frame(frame: ReplayNativeFrame) -> HybridFrame {
             .into(),
         ),
         is_python_runtime: false,
+        kind: frame.kind,
     })
 }

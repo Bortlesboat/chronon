@@ -305,6 +305,7 @@ mod tests {
                 .into(),
             ),
             is_python_runtime: is_eval_frame,
+            kind: Default::default(),
         }
     }
 

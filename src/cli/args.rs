@@ -90,8 +90,8 @@ pub(crate) struct PythonAwareArgs {
     )]
     pub(crate) native_only: bool,
 
-    /// Show Python runtime frames (libpython internals) in native mode
-    #[arg(long, requires = "native", help_heading = "Stack Unwinding")]
+    /// Show Python runtime frames (libpython internals) when native stacks are captured
+    #[arg(long, requires = "native_mode", help_heading = "Stack Unwinding")]
     pub(super) show_python_runtime: bool,
 
     /// Exclude GC frames from output
@@ -152,6 +152,45 @@ pub(crate) struct RunCaptureArgs {
     /// Sample all OS threads, not just Python ones (requires --native)
     #[arg(long, requires = "native", help_heading = "Stack Unwinding")]
     pub(super) native_all_threads: bool,
+
+    /// Sample with Linux perf: Python, native, and kernel stacks, CPU time
+    /// only. Combine with --subprocesses to include the process tree.
+    #[cfg(target_os = "linux")]
+    #[arg(
+        long,
+        group = "native_mode",
+        conflicts_with_all = [
+            "native",
+            "native_only",
+            "mode",
+            "blocking",
+            "native_all_threads",
+            "no_gc",
+            "no_cache",
+            "opcodes",
+            "native_max_frames",
+            "show_importlib",
+            "startup_method",
+            "startup_timeout",
+            "control",
+            "merge",
+            "merge_downsample",
+            "poll_interval"
+        ],
+        help_heading = "Stack Unwinding"
+    )]
+    pub perf: bool,
+
+    /// Capture kernel stacks in perf mode [default: true]
+    #[cfg(target_os = "linux")]
+    #[arg(
+        long,
+        requires = "perf",
+        action = clap::ArgAction::Set,
+        help_heading = "Stack Unwinding",
+        value_name = "BOOL"
+    )]
+    pub kernel: Option<bool>,
 
     /// Insert synthetic per-frame opcode frames into the collected stack output
     #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]

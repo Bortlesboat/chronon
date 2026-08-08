@@ -11,11 +11,11 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::rc::Rc;
 
-use chronon_unwind::{FrameList, FrameRef};
+use chronon_unwind::{FrameList, FrameRef, NativeFrameKind};
 use lru::LruCache;
 
 use super::binary_format::{
-    Error as BinaryError, ProfileFramePosition, ProfileProcessId, ProfileWriter,
+    Error as BinaryError, FrameKind, ProfileFramePosition, ProfileProcessId, ProfileWriter,
     Result as BinaryResult, StatusFlags, WriteOptions,
 };
 use super::capture::CaptureMetadata;

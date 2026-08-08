@@ -409,6 +409,10 @@ processes. When a Python child is detected, a separate Chronon instance
 is automatically spawned to profile it. This happens recursively;
 grandchildren and further descendants are tracked too.
 
+In `--perf` mode, `--subprocesses` uses perf inheritance instead of spawning
+child Chronon profilers. Child process samples are written into the same output
+as the root process.
+
 ### Example
 
 A program that spawns four worker processes, each doing matrix math:
@@ -442,7 +446,7 @@ chronon run --subprocesses -o profile.svg -- python3 subprocess_demo.py
 ● Running: python3 subprocess_demo.py
 ● Attaching to process 97585...
 ● Profiling (Ctrl-C to stop)...
-● Subprocess tracking enabled
+● Subprocess tracking enabled (python attach; --mode wall; Python children only; grace 1.5s)
 ● Tracking subprocess 97586 -> profile.97586.svg
 ● Tracking subprocess 97587 -> profile.97587.svg
 ● Tracking subprocess 97588 -> profile.97588.svg
@@ -451,7 +455,9 @@ chronon run --subprocesses -o profile.svg -- python3 subprocess_demo.py
 ● Collected 182,807 samples in 0.4s
 ● Writing to profile.svg...
 ● profile.svg written successfully!
-● Waiting for 4 subprocess profiler(s) to finish...
+● Shutting down 4 subprocess profiler(s)...
+● Subprocess shutdown complete
+● Subprocess summary: 4 discovered, 4 attached, 0 exited before attach
 ```
 
 Chronon discovers each child process as it starts and spawns a profiler
@@ -459,6 +465,10 @@ for it. Each child gets its own output file with its PID in the
 filename. The main process flamegraph shows time in the multiprocessing
 management code, while each worker flamegraph shows time in
 `process_chunk`.
+
+With `chronon run --perf --subprocesses`, child samples are included in
+the parent output instead of separate per-child files. Perf mode uses
+kernel inheritance, so `--poll-interval` does not apply.
 
 ### Output file naming
 
@@ -774,6 +784,13 @@ process's memory. The default Yama ptrace scope of 1 restricts tracing
 to parent processes only, which means Chronon cannot attach to arbitrary
 processes by default.
 
+Perf mode (`chronon run --perf`) uses Linux perf events instead of
+ptrace sampling. It usually needs `kernel.perf_event_paranoid=-1`, root,
+or CAP_PERFMON, and can also be limited by the perf ring-buffer
+memory-lock budget (`kernel.perf_event_mlock_kb`) or an oversized
+`--native-stack-size`. If only kernel stacks are denied, pass
+`--kernel false` to collect user-space stacks.
+
 The quickest fix is to relax the ptrace scope for the current boot:
 
 ```bash
@@ -909,9 +926,16 @@ every step of the profiling process:
 RUST_LOG=debug chronon run --pid 12345
 ```
 
-**"Permission denied"** means the OS is blocking ptrace access. See
+**"Permission denied"** means the OS is blocking access. For normal
+sampling this usually means ptrace restrictions; for `--perf` it usually
+means Linux perf permissions such as `kernel.perf_event_paranoid`,
+CAP_PERFMON, or the perf memory-lock budget. See
 [How to set up platform permissions](#how-to-set-up-platform-permissions)
 above for the one-time fix.
+
+**"Chronon couldn't start `<program>`"** means the target command could
+not be executed. Fix the command path, executable bit, or environment;
+this is not a Linux perf or ptrace permission failure.
 
 **"Could not find Python runtime"** means the target is not upstream CPython
 3.13+, is an unpatched CPython 3.12 process, or the runtime has not initialized
@@ -920,9 +944,14 @@ profiling a script via `run --`, Chronon waits for initialization
 automatically. If you are attaching by PID, the target may be running
 an older Python version that Chronon does not support.
 
-**Empty flamegraph** means the profiling duration was too short or the
-process was idle during the capture window. Try a longer `--duration` or
-profile during a period of active work.
+**No samples / no output** means Chronon produced no replayable output
+samples. It removes stale output at that path rather than leaving an old
+profile behind. Try a longer duration, a lower rate, or profile while
+the target is active. In `--perf`, this can mean the target was idle,
+sleeping, or blocked for the whole run because perf samples CPU time
+only. It can also mean perf events were recorded but stacks were filtered
+or truncated; retry with `--show-stats`, check Python perf support for
+attach targets, or lower `--native-stack-size`.
 
 **High failed sample count** is normal for programs with deep recursion,
 rapid generator/coroutine switching, or heavy asyncio code. The profiler

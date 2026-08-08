@@ -200,6 +200,7 @@ pub(crate) fn make_hybrid_native_frame_with_symbol_flags(
             .into(),
         ),
         is_python_runtime: false,
+        kind: Default::default(),
     })
 }
 
@@ -240,6 +241,7 @@ pub(crate) fn make_hybrid_native_frame_with_details(
             .into(),
         ),
         is_python_runtime: false,
+        kind: Default::default(),
     })
 }
 
@@ -250,6 +252,7 @@ pub(crate) fn make_hybrid_native_frame_no_symbol(pc: u64) -> HybridFrame {
         sp: 0,
         symbol: None,
         is_python_runtime: false,
+        kind: Default::default(),
     })
 }
 

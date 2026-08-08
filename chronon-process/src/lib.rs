@@ -115,6 +115,7 @@
 mod auxv;
 pub mod capture;
 pub mod children;
+pub mod command;
 pub mod elf;
 #[cfg(target_os = "linux")]
 pub mod proc_maps;

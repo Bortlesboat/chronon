@@ -13,7 +13,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashSet;
 
 use chronon_formats::collectors::binary_format::{Error, FrameKind, ProfileReader};
-use chronon_unwind::{FrameInfo, LocationInfo};
+use chronon_unwind::{FrameInfo, LocationInfo, NativeFrameKind};
 
 use super::types::{FrameTable, ReplayFrame, ReplayNativeFrame};
 
@@ -63,12 +63,17 @@ pub(super) fn build_frame_table_with_interner(
                     is_entry: false,
                     basename_start,
                 }),
-                FrameKind::Native => ReplayFrame::Native(ReplayNativeFrame {
+                FrameKind::Native | FrameKind::Kernel => ReplayFrame::Native(ReplayNativeFrame {
                     func_name,
                     file_or_module: file_name,
                     line: u32::try_from(frame.position.lineno).ok(),
                     column: optional_position(frame.position.column)
                         .and_then(|column| u32::try_from(column).ok()),
+                    kind: if matches!(frame.kind, FrameKind::Kernel) {
+                        NativeFrameKind::Kernel
+                    } else {
+                        NativeFrameKind::Native
+                    },
                 }),
             })
         })

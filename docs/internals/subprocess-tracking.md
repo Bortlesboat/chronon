@@ -4,7 +4,9 @@ Many Python applications spawn child processes: through
 `multiprocessing`, `subprocess`, `concurrent.futures.ProcessPoolExecutor`,
 or other mechanisms. With `--subprocesses`, Chronon automatically discovers
 these children and spawns a separate profiler for each one. This page
-describes how that machinery works internally.
+describes how that machinery works internally for Chronon's normal sampler.
+In `--perf` mode, `--subprocesses` is handled by perf child-process
+inheritance instead.
 
 For user-facing documentation, see the
 [How-To: Profile subprocesses](../guide/how-to.md#how-to-profile-subprocesses) and
@@ -85,9 +87,11 @@ not get probed immediately. They enter a pending queue and the tracker
 gives each one a **Python readiness grace window** -- `3 ×
 --startup-timeout`, with a 1.5-second floor -- to load Python and
 expose `_PyRuntime`. Children that pass the check inside that window
-get a profiler attached; children that exit, vanish, or never become
-Python within the window are silently dropped from the queue and
-counted under "never became Python" in the shutdown summary. When
+get a profiler attached. Children that exit or vanish before attach are
+reported as `exited before attach`; children that remain alive but never
+expose `_PyRuntime` within the window are reported as `never became
+Python`. Both cases emit subprocess warnings and are included in the
+shutdown summary. When
 `--native-only` is active, this gating is bypassed and all children
 are profiled regardless of whether they run Python.
 
@@ -120,7 +124,7 @@ these come directly from `chronon run` options in
 | `--no-gc` | Yes |
 | `--blocking` | Yes |
 | `--gecko-skip-idle` | Yes |
-| `--show-stats` | Yes |
+| `--show-stats` | No; child profilers run as internal helpers, and user-facing stats are owned by the root run |
 | `--subprocesses` | Yes, enables recursive tracking |
 | `--poll-interval` | Yes, same discovery cadence |
 

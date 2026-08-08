@@ -728,6 +728,7 @@ mod tests {
             sp: 0x5678,
             symbol: None,
             is_python_runtime: false,
+            kind: crate::native::NativeFrameKind::Native,
         };
         let list = FrameList::from_hybrid(vec![
             HybridFrame::Python(make_frame("python", "test.py", 1)),
@@ -802,6 +803,7 @@ mod tests {
                 .into(),
             ),
             is_python_runtime: false,
+            kind: Default::default(),
         };
         let native_ref = FrameRef::Native(&frame);
 
@@ -817,6 +819,7 @@ mod tests {
             sp: 0x5678,
             symbol: None,
             is_python_runtime: false,
+            kind: Default::default(),
         };
         let native_ref = FrameRef::Native(&frame);
 

@@ -297,14 +297,14 @@ impl SamplingStatsSummary {
     }
 }
 
-fn print_section_header(title: &str, color: Color) {
+pub(crate) fn print_section_header(title: &str, color: Color) {
     let separator = "=".repeat(STATS_HEADER_WIDTH + 1);
     statusln!("\n{}", separator.color(color).bold());
     statusln!("{}", title.color(color).bold());
     statusln!("{}", separator.color(color).bold());
 }
 
-fn print_stat(label: &str, value: impl std::fmt::Display, color: Color) {
+pub(crate) fn print_stat(label: &str, value: impl std::fmt::Display, color: Color) {
     statusln!("  {} {}", label.cyan(), value.to_string().color(color));
 }
 

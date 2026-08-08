@@ -243,6 +243,7 @@ gecko_categories! {
     CodeType = 6 => ("Code Type", "red"),
     Opcodes = 7 => ("Opcodes", "magenta"),
     Exception = 8 => ("Exception", "lightblue"),
+    Kernel = 9 => ("Kernel", "brown"),
 }
 
 impl std::fmt::Display for Category {
@@ -621,10 +622,10 @@ impl GeckoCollector {
                             resource_name_idx: *file_idx,
                             line: Some(*lineno),
                             column: col,
-                            func_line: Some(*lineno),
-                            func_column: None,
-                            address: None,
-                            is_python: true,
+                        func_line: Some(*lineno),
+                        func_column: None,
+                        address: None,
+                        category: Category::Python,
                         },
                         prefix,
                     )?
@@ -638,6 +639,7 @@ impl GeckoCollector {
                     function_start_line,
                     function_start_column,
                     address,
+                    category,
                 } => thread.intern_stack_frame(
                     thread::GeckoFrameArgs {
                         name_idx: *name_idx,
@@ -648,7 +650,7 @@ impl GeckoCollector {
                         func_line: *function_start_line,
                         func_column: *function_start_column,
                         address: *address,
-                        is_python: false,
+                        category: *category,
                     },
                     prefix,
                 )?,
@@ -695,6 +697,11 @@ impl GeckoCollector {
     }
 
     fn native_frame_data(&mut self, frame: &NativeFrame) -> io::Result<FrameData> {
+        let category = if matches!(frame.kind, chronon_unwind::NativeFrameKind::Kernel) {
+            Category::Kernel
+        } else {
+            Category::Native
+        };
         let (
             name_idx,
             file_idx,
@@ -759,6 +766,7 @@ impl GeckoCollector {
             function_start_line,
             function_start_column,
             address,
+            category,
         })
     }
 
@@ -1224,6 +1232,7 @@ enum FrameData {
         function_start_line: Option<i32>,
         function_start_column: Option<i32>,
         address: Option<u64>,
+        category: Category,
     },
 }
 
@@ -1388,7 +1397,7 @@ mod tests {
             func_line: Some(4),
             func_column: Some(5),
             address: Some(99),
-            is_python: true,
+            category: Category::Python,
         };
 
         assert_eq!(

@@ -181,6 +181,7 @@ mod tests {
                 .into(),
             ),
             is_python_runtime: false,
+            kind: Default::default(),
         }
     }
 

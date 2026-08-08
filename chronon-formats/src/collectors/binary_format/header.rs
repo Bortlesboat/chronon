@@ -17,10 +17,10 @@ const MAGIC_SWAPPED: u32 = 0x4843_4154;
 
 /// Current format version, written into every new file.
 ///
-/// Version 4 adds the optional capture-metadata section pointed to by
-/// [`Header::metadata_offset`]. The reader also accepts older versions down to
-/// [`MIN_SUPPORTED_VERSION`]; a version-3 file simply has no metadata section
-/// (its `metadata_offset` reads back as 0).
+/// Version 4 adds kernel frame identity and the optional capture-metadata
+/// section pointed to by [`Header::metadata_offset`]. The reader also accepts
+/// older versions down to [`MIN_SUPPORTED_VERSION`]; a version-3 file simply
+/// has no metadata section (its `metadata_offset` reads back as 0).
 pub(super) const VERSION: u32 = 4;
 
 /// Oldest format version the reader still accepts.

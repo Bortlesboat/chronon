@@ -13,7 +13,8 @@ pub(crate) use chronon_native_engine::{
     NativeConfig, NativeFramehopErrorKind, NativeUnwindStopReason,
 };
 pub use chronon_native_engine::{
-    NativeFrame, NativeStack, NativeSymbol, NativeSymbolFlags, NativeUnwinderStats, SourceLocation,
+    NativeFrame, NativeFrameKind, NativeStack, NativeSymbol, NativeSymbolFlags,
+    NativeUnwinderStats, SourceLocation,
 };
 pub use hybrid::HybridFrame;
 pub use unwinder::NativeUnwinder;

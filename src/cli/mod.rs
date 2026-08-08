@@ -304,6 +304,28 @@ mod tests {
     }
 
     #[test]
+    fn append_run_flags_does_not_emit_mode_for_perf() {
+        let capture = CaptureOptions {
+            mode: ProfileMode::Wall,
+            perf: true,
+            kernel: false,
+            ..Default::default()
+        };
+        let mut cmd = std::process::Command::new("chronon");
+
+        capture.append_run_flags(&mut cmd);
+
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(args.iter().any(|arg| arg == "--perf"));
+        assert!(args.windows(2).any(|pair| pair == ["--kernel", "false"]));
+        assert!(!args.iter().any(|arg| arg == "--mode"));
+    }
+
+    #[test]
     fn run_cli_accepts_native_tuning_with_native_mode() {
         let cli = Cli::try_parse_from([
             "chronon",
@@ -340,6 +362,136 @@ mod tests {
             Some(4_096)
         );
         assert!(config.opts.capture.native_only());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_cli_accepts_perf_options() {
+        let cli = Cli::try_parse_from([
+            "chronon",
+            "run",
+            "--pid",
+            "1234",
+            "--perf",
+            "--kernel",
+            "false",
+            "--native-stack-size",
+            "32768",
+            "--show-python-runtime",
+            "--subprocesses",
+        ])
+        .expect("run CLI should accept perf options");
+
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        let (_, _, config) = args.into_parts();
+
+        assert!(config.opts.capture.perf);
+        assert!(!config.opts.capture.kernel);
+        assert_eq!(config.opts.capture.native_stack_size, Some(32_768));
+        assert!(config.opts.capture.show_python_runtime);
+        assert!(config.subprocesses);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_cli_rejects_perf_conflicting_flags() {
+        let cases: &[&[&str]] = &[
+            &["--native"],
+            &["--native-only"],
+            &["--native-all-threads"],
+            &["--blocking"],
+            &["--no-gc"],
+            &["--no-cache"],
+            &["--opcodes"],
+            &["--native-max-frames", "16"],
+            &["--show-importlib"],
+            &["--startup-method", "poll"],
+            &["--startup-timeout", "1s"],
+            &["--mode", "wall"],
+            &["--control", "fifo:/tmp/chronon-test"],
+            &["--subprocesses", "--merge"],
+            &["--subprocesses", "--merge", "--merge-downsample", "2"],
+            &["--poll-interval", "10ms"],
+        ];
+
+        for case in cases {
+            let mut args = vec!["chronon", "run", "--perf"];
+            args.extend_from_slice(case);
+            args.extend_from_slice(&["--", "python"]);
+
+            let Err(err) = Cli::try_parse_from(args) else {
+                panic!("run CLI should reject --perf with {case:?}");
+            };
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_cli_rejects_kernel_without_perf() {
+        let err =
+            match Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--kernel", "false"]) {
+                Ok(_) => panic!("run CLI should reject --kernel without --perf"),
+                Err(err) => err,
+            };
+
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_cli_rejects_empty_rate() {
+        let err = match Cli::try_parse_from([
+            "chronon", "run", "--perf", "--rate", "", "--pid", "1234",
+        ]) {
+            Ok(_) => panic!("run CLI should reject empty rate"),
+            Err(err) => err,
+        };
+
+        assert!(err.to_string().contains("Sample rate cannot be empty"));
+    }
+
+    #[test]
+    fn run_cli_rejects_negative_pid() {
+        for args in [
+            &["chronon", "run", "--pid=-1"][..],
+            &["chronon", "run", "--pid", "-1"][..],
+        ] {
+            let err = match Cli::try_parse_from(args) {
+                Ok(_) => panic!("run CLI should reject negative pid"),
+                Err(err) => err,
+            };
+
+            assert!(err.to_string().contains("value must be at least 1"));
+        }
+    }
+
+    #[test]
+    fn dump_cli_rejects_negative_pid() {
+        for args in [
+            &["chronon", "dump", "--pid=-1"][..],
+            &["chronon", "dump", "--pid", "-1"][..],
+            &["chronon", "dump", "-1"][..],
+        ] {
+            let err = match Cli::try_parse_from(args) {
+                Ok(_) => panic!("dump CLI should reject negative pid"),
+                Err(err) => err,
+            };
+
+            assert!(err.to_string().contains("value must be at least 1"));
+        }
+    }
+
+    #[test]
+    fn benchmark_cli_rejects_negative_pid() {
+        let err = match Cli::try_parse_from(["chronon", "benchmark", "-1"]) {
+            Ok(_) => panic!("benchmark CLI should reject negative pid"),
+            Err(err) => err,
+        };
+
+        assert!(err.to_string().contains("value must be at least 1"));
     }
 
     #[test]

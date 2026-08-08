@@ -16,6 +16,7 @@ use crate::cli::{
 use crate::pyroscope::PyroscopeOptions;
 
 /// Options for run command.
+#[derive(Default)]
 pub(in crate::cli) struct RunOptions {
     /// Shared capture options (mode, native, blocking, opcode capture, etc.).
     pub(in crate::cli) capture: CaptureOptions,
@@ -41,15 +42,7 @@ impl RunOptions {
 
     #[cfg(test)]
     fn for_test() -> Self {
-        Self {
-            capture: CaptureOptions::default(),
-            binary_compression: None,
-            gecko_skip_idle: false,
-            full_filenames: false,
-            labels: Vec::new(),
-            labels_from_env: Vec::new(),
-            pyroscope: PyroscopeOptions::default(),
-        }
+        Self::default()
     }
 }
 

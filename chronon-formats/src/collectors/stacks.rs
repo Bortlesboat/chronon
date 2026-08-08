@@ -439,6 +439,7 @@ mod tests {
                 .into(),
             ),
             is_python_runtime: false,
+            kind: Default::default(),
         };
         FrameList::from_hybrid(vec![HybridFrame::Native(frame)])
     }

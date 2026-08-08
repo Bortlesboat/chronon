@@ -134,6 +134,8 @@ pub(crate) struct CaptureOptions {
     native_only: bool,
     explicit_native_tuning: ExplicitNativeTuning,
     syscalls: bool,
+    perf: bool,
+    kernel: bool,
     unwinder: chronon::UnwinderConfig,
 }
 
@@ -153,6 +155,8 @@ impl Default for CaptureOptions {
             native_only: false,
             explicit_native_tuning: ExplicitNativeTuning::default(),
             syscalls: false,
+            perf: false,
+            kernel: true,
             unwinder,
         }
     }
@@ -172,6 +176,17 @@ impl CaptureOptions {
     #[must_use]
     pub(crate) fn native_only(self) -> bool {
         self.native_only
+    }
+
+    #[must_use]
+    pub(crate) fn perf(self) -> bool {
+        self.perf
+    }
+
+    #[must_use]
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kernel(self) -> bool {
+        self.kernel
     }
 
     #[cfg(test)]
@@ -237,7 +252,7 @@ impl CaptureOptions {
 
     #[must_use]
     pub(super) fn show_python_runtime(self) -> bool {
-        self.native() && !self.unwinder.native.hide_python_runtime
+        (self.native() || self.perf) && !self.unwinder.native.hide_python_runtime
     }
 
     #[must_use]
@@ -309,10 +324,14 @@ impl CaptureOptions {
     #[must_use]
     pub(super) fn for_run(mode: ProfileMode, args: RunCaptureArgs) -> Self {
         let profiling_mode = mode.to_profiling_mode();
+        #[cfg(target_os = "linux")]
+        let (perf, kernel) = (args.perf, args.kernel.unwrap_or(true));
+        #[cfg(not(target_os = "linux"))]
+        let (perf, kernel) = (false, true);
         let native_enabled = args.base.native || args.python.native_only;
         let mut native = chronon::NativeUnwindConfig {
             enabled: native_enabled,
-            hide_python_runtime: args.base.native && !args.python.show_python_runtime,
+            hide_python_runtime: (args.base.native || perf) && !args.python.show_python_runtime,
             include_native_threads: args.native_all_threads,
             ..Default::default()
         };
@@ -331,6 +350,8 @@ impl CaptureOptions {
             native_only: args.python.native_only,
             explicit_native_tuning,
             syscalls: args.syscalls,
+            perf,
+            kernel,
             unwinder: chronon::UnwinderConfig {
                 profiling: chronon::ProfilingConfig {
                     mode: profiling_mode,
@@ -370,6 +391,10 @@ impl CaptureOptions {
                 python,
                 tuning,
                 native_all_threads,
+                #[cfg(target_os = "linux")]
+                perf: false,
+                #[cfg(target_os = "linux")]
+                kernel: None,
                 opcodes,
                 syscalls: false,
             },
@@ -435,7 +460,14 @@ impl CaptureOptions {
     }
 
     pub(crate) fn append_run_flags(self, cmd: &mut std::process::Command) {
-        cmd.arg("--mode").arg(self.mode().name());
+        if self.perf {
+            cmd.arg("--perf");
+            if !self.kernel {
+                cmd.arg("--kernel").arg("false");
+            }
+        } else {
+            cmd.arg("--mode").arg(self.mode().name());
+        }
 
         if self.native_only() {
             cmd.arg("--native-only");

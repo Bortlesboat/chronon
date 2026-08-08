@@ -359,14 +359,17 @@ For implementation details on torn stacks and suspension mechanics, see
 
 ## Subprocess orchestration
 
-When `--subprocesses` is enabled, Chronon runs a monitor loop that
-discovers descendant PIDs and starts child profiler instances for eligible
-processes. Child profilers inherit the parent's capture options and write
-separate output files.
+For normal sampling, `--subprocesses` runs a monitor loop that discovers
+descendant PIDs and starts child profiler instances for eligible processes.
+Child profilers inherit the parent's capture options and write separate output
+files.
 
-Each subprocess gets its own output file. The filename is derived from
-the parent's output path with the child's PID inserted before the
-extension (e.g. `profile.svg` becomes `profile.45678.svg`).
+In `--perf` mode, subprocess profiling uses perf child-process inheritance
+instead, so child samples are included in the root output.
+
+For normal sampling, each subprocess gets its own output file. The filename
+is derived from the parent's output path with the child's PID inserted before
+the extension (e.g. `profile.svg` becomes `profile.45678.svg`).
 
 The `--poll-interval` flag controls how frequently Chronon checks for new
 children. The default is 500 ms. Lower values detect children faster but

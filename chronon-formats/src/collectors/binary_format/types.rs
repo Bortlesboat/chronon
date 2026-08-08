@@ -168,6 +168,8 @@ pub enum FrameKind {
     Python = 0,
     /// A native (C/C++/Rust/system) frame.
     Native = 1,
+    /// A kernel frame.
+    Kernel = 2,
 }
 
 impl FrameKind {
@@ -178,6 +180,7 @@ impl FrameKind {
         match value {
             0 => Some(Self::Python),
             1 => Some(Self::Native),
+            2 => Some(Self::Kernel),
             _ => None,
         }
     }
@@ -259,7 +262,7 @@ impl ResolvedFrame<'_> {
     #[inline]
     #[must_use]
     pub fn is_native(&self) -> bool {
-        self.kind == FrameKind::Native
+        matches!(self.kind, FrameKind::Native | FrameKind::Kernel)
     }
 
     /// Return whether this is a synthetic Python frame.

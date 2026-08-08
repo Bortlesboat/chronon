@@ -108,6 +108,7 @@ pub(super) struct ReplayNativeFrame {
     pub(super) file_or_module: Rc<str>,
     pub(super) line: Option<u32>,
     pub(super) column: Option<u32>,
+    pub(super) kind: chronon_unwind::NativeFrameKind,
 }
 
 pub(super) struct ReplayProgress<'a> {

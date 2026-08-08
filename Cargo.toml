@@ -10,6 +10,7 @@ members = [
     "chronon-test-support",
     "chronon-unwind",
 ]
+exclude = ["chronon-perf"]
 resolver = "2"
 
 [workspace.package]
@@ -86,6 +87,8 @@ syslog = "7"
 serde_json = "1.0"
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+chronon-perf = { path = "chronon-perf" }
 [dev-dependencies]
 chronon-test-support = { path = "chronon-test-support" }
 divan = "0.1"
@@ -106,10 +109,6 @@ cognitive_complexity = "warn"
 
 [workspace.lints.rust]
 unreachable_pub = "warn"
-
-[patch.crates-io]
-samply-symbols = { git = "https://github.com/mstange/samply", rev = "1920bd32c569de5650d1129eb035f43bd28ace27" }
-wholesym = { git = "https://github.com/mstange/samply", rev = "1920bd32c569de5650d1129eb035f43bd28ace27" }
 
 [profile.release]
 opt-level = 3

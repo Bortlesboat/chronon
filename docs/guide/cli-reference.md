@@ -83,12 +83,14 @@ For hybrid Python + native stack behavior and trade-offs, see
 | `--native` | off | Capture hybrid Python + native (C/C++/Rust) stacks |
 | `--native-only` | off | Profile as a native binary, skip Python detection |
 | `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native`) |
-| `--native-stack-size <BYTES>` | engine default | Maximum native stack capture size in bytes (requires `--native` or `--native-only`) |
+| `--native-stack-size <BYTES>` | engine default | Maximum native stack capture size in bytes (requires `--native`, `--native-only`, or `--perf`; perf mode caps the value at 65528) |
 | `--native-max-frames <FRAMES>` | engine default | Maximum native frames to unwind before truncating (requires `--native` or `--native-only`) |
-| `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native mode |
+| `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native and perf modes |
 | `--no-gc` | off | Exclude garbage collection frames |
 | `--opcodes` | off | Insert synthetic per-frame opcode markers into the captured stacks (works best with `--format stackcollapse`) |
 | `--show-importlib` | off | Show the raw `_find_and_load_unlocked` bootstrap tower instead of the default `<import foo.bar>` synthetic frames. Useful when debugging the import machinery itself. See [How-To: Find slow imports](how-to.md#how-to-find-slow-imports). |
+| `--perf` | off | Linux only. Sample with Linux perf instead of Chronon's own sampler: Python, native, and kernel stacks, CPU time only |
+| `--kernel <BOOL>` | `true` | Linux only. Capture kernel stacks in perf mode (requires `--perf`) |
 
 !!! note "Option interactions"
 
@@ -97,6 +99,32 @@ For hybrid Python + native stack behavior and trade-offs, see
     to keep output focused. Use `--show-python-runtime` to include them.
 
     `--native-only` skips Python detection entirely and is not combined with `--native`.
+
+!!! note "Perf mode"
+
+    `--perf` records through the kernel's perf events instead of reading the
+    target's memory. It captures Python, native, and kernel frames in one
+    trace and samples CPU time only (threads that are blocked or sleeping do
+    not appear). Add `--subprocesses` to include child processes in the same
+    trace. Python frames need perf support in the target: spawned commands
+    get `PYTHONPERFSUPPORT=1` automatically. In `--pid` attach mode,
+    Python frames resolve only if the target already runs with `-X perf`
+    or `PYTHONPERFSUPPORT=1`; otherwise Chronon warns and still records
+    the perf stacks it can. All output formats are supported, including binary output
+    that `chronon replay` can reprocess. The only stack options that apply
+    in perf mode are `--kernel`, `--native-stack-size`, and
+    `--show-python-runtime`; flags that tune Chronon's own sampler are
+    rejected, including `--mode`,
+    `--blocking`, `--native`, `--native-only`, `--native-all-threads`,
+    `--native-max-frames`, `--no-gc`, `--no-cache`, `--opcodes`,
+    `--show-importlib`, `--control`, `--startup-method`,
+    `--startup-timeout`, `--poll-interval`, `--merge`, and
+    `--merge-downsample`. Unprivileged runs usually need
+    `kernel.perf_event_paranoid=-1` or CAP_PERFMON; failures can also
+    come from the perf ring-buffer memory-lock budget
+    (`kernel.perf_event_mlock_kb`) or an oversized
+    `--native-stack-size`. If only kernel stacks are blocked, retry with
+    `--kernel false` for user-space stacks only.
 
 
 ### Output options
@@ -172,7 +200,7 @@ For recursive child-process behavior and output naming, see
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--subprocesses` | off | Track and profile child processes recursively |
+| `--subprocesses` | off | Track and profile child processes recursively. Normal sampling writes one output per child; perf mode includes child samples in the same output. |
 | `--merge` | off | Merge a subprocess tree into one final profile (requires `--subprocesses`) |
 | `--merge-downsample <N>` | off | Keep every Nth logical sample per process in merged output (requires `--merge`) |
 | `--poll-interval <DURATION>` | `500ms` | How often to scan for new child processes. Accepts unit suffixes (`500ms`, `1s`); bare numbers are milliseconds. |
@@ -323,7 +351,7 @@ One of these is required:
 | `--native` | off | Include native (C/C++/Rust) frames |
 | `--native-only` | off | Dump native-only stacks, skip Python detection |
 | `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native` or `--native-only`) |
-| `--native-stack-size <BYTES>` | engine default | Maximum native stack capture size in bytes (requires `--native` or `--native-only`) |
+| `--native-stack-size <BYTES>` | engine default | Maximum native stack capture size in bytes (requires `--native` or `--native-only`; max 16 MiB) |
 | `--native-max-frames <FRAMES>` | engine default | Maximum native frames to unwind before truncating (requires `--native` or `--native-only`) |
 | `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native mode |
 | `--no-gc` | off | Exclude garbage collection frames |

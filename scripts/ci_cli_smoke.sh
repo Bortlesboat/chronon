@@ -70,6 +70,7 @@ assert_surface run "
 --help
 --label
 --label-from-env
+--kernel
 --merge
 --merge-downsample
 --mode
@@ -82,6 +83,7 @@ assert_surface run "
 --no-gc
 --opcodes
 --output
+--perf
 --pid
 --poll-interval
 --pyroscope-base-url

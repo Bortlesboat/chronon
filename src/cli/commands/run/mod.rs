@@ -9,14 +9,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::cli::output::{
-    fatal_with, init_ui_verbosity, nfs_output_warning_diagnostic,
-    output_path_check_error_diagnostic, warn_with, CliDiagnostic, UiVerbosity,
+    ensure_output_path_writable, fatal_with, init_ui_verbosity, nfs_output_warning_diagnostic,
+    warn_with, CliDiagnostic, UiVerbosity,
 };
 use crate::cli::{OutputFormat, ProfileMode};
 
 mod attach;
 mod config;
 mod lifecycle;
+#[cfg(target_os = "linux")]
+mod perf;
 mod sampling;
 mod session;
 mod spawn;
@@ -100,7 +102,8 @@ pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
         }
     }
 
-    if config.has_format(OutputFormat::Gecko)
+    if !config.opts.capture.perf()
+        && config.has_format(OutputFormat::Gecko)
         && !matches!(config.opts.capture.mode(), ProfileMode::Wall)
     {
         fatal_with(
@@ -120,7 +123,7 @@ pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
         .is_some_and(BundleConfig::is_child_spool)
         && config.primary_format().writes_local_file()
     {
-        check_output_writable(&config.output);
+        ensure_output_path_writable(&config.output);
         if path_is_on_nfs(&config.output) {
             warn_with(nfs_output_warning_diagnostic(&config.output));
         }
@@ -128,23 +131,7 @@ pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
 
     config::warn_high_overhead_config(config.rate, &config.opts);
 
-    match target {
-        RunTarget::Missing => {
-            fatal_with(
-                CliDiagnostic::error("`chronon run` needs exactly one target to profile.")
-                    .detail("You did not provide `--pid <PID>` or a command after `--`.")
-                    .fix("Pass `--pid <PID>` to attach to a running process, or `chronon run -- <command>` to launch one."),
-            );
-        }
-        RunTarget::Conflicting => {
-            fatal_with(
-                CliDiagnostic::error("`chronon run` cannot take both `--pid` and a command.")
-                    .detail("Attach mode and spawn mode are mutually exclusive.")
-                    .fix("Choose one target style: either `--pid <PID>` or a command after `--`."),
-            );
-        }
-        RunTarget::Attach(_) | RunTarget::Spawn(_) => {}
-    }
+    validate_target(target, config);
 
     if config.has_format(OutputFormat::Pyroscope) {
         if let Err(err) = config.opts.pyroscope.preflight() {
@@ -174,11 +161,103 @@ pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
 
     match target {
         RunTarget::Attach(pid) => {
+            #[cfg(target_os = "linux")]
+            if config.opts.capture.perf() {
+                perf::run_attach(*pid, running, config);
+                return ExitCode::SUCCESS;
+            }
             attach::run_attach(*pid, running, config);
             ExitCode::SUCCESS
         }
-        RunTarget::Spawn(command) => spawn::run_spawn(command, running, config),
+        RunTarget::Spawn(command) => {
+            #[cfg(target_os = "linux")]
+            if config.opts.capture.perf() {
+                return perf::run_spawn(command, running, config);
+            }
+            spawn::run_spawn(command, running, config)
+        }
         RunTarget::Missing | RunTarget::Conflicting => ExitCode::FAILURE,
+    }
+}
+
+fn validate_target(target: &RunTarget, _config: &RunConfig) {
+    match target {
+        RunTarget::Missing => {
+            fatal_with(
+                CliDiagnostic::error("`chronon run` needs exactly one target to profile.")
+                    .detail("You did not provide `--pid <PID>` or a command after `--`.")
+                    .fix("Pass `--pid <PID>` to attach to a running process, or `chronon run -- <command>` to launch one."),
+            );
+        }
+        RunTarget::Conflicting => {
+            fatal_with(
+                CliDiagnostic::error("`chronon run` cannot take both `--pid` and a command.")
+                    .detail("Attach mode and spawn mode are mutually exclusive.")
+                    .fix("Choose one target style: either `--pid <PID>` or a command after `--`."),
+            );
+        }
+        RunTarget::Attach(_) | RunTarget::Spawn(_) => {}
+    }
+
+    #[cfg(target_os = "linux")]
+    if _config.opts.capture.perf() {
+        validate_perf_config(_config);
+        if let RunTarget::Spawn(command) = target {
+            if let Err(diagnostic) =
+                perf::validate_spawn_command(command, _config.opts.capture.kernel())
+            {
+                fatal_with(diagnostic);
+            }
+        }
+        return;
+    }
+
+    if let RunTarget::Spawn(command) = target {
+        if let Err(diagnostic) = spawn::validate_spawn_command(command) {
+            fatal_with(diagnostic);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn format_command(command: &[String]) -> String {
+    command
+        .split_first()
+        .map_or_else(String::new, |(program, args)| {
+            format_command_parts(program, args)
+        })
+}
+
+fn format_command_parts(program: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", args.join(" "))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn validate_perf_config(config: &RunConfig) {
+    if config.formats.len() != 1 || config.has_format(OutputFormat::Pyroscope) {
+        fatal_with(
+            CliDiagnostic::error("`--perf` requires exactly one local output format.")
+                .fix("Choose one of flamegraph, binary, gecko, speedscope, chrometrace, or stackcollapse."),
+        );
+    }
+    if let Some(stack_size) = config.opts.capture.native_stack_size() {
+        let stack_size = stack_size.get().get();
+        let max = chronon_perf::MAX_SAMPLE_USER_STACK as usize;
+        if stack_size > max {
+            fatal_with(
+                CliDiagnostic::error(format!(
+                    "`--native-stack-size {stack_size}` exceeds the perf user-stack limit of {max} bytes."
+                ))
+                .detail("Perf mode captures user stacks in a kernel sample buffer with a fixed per-sample limit.")
+                .fix(format!(
+                    "Choose a value at most {max}, or omit `--native-stack-size` to use the perf maximum."
+                )),
+            );
+        }
     }
 }
 
@@ -238,20 +317,6 @@ fn syscall_mode_diagnostic(capture: crate::cli::CaptureOptions) -> Option<CliDia
             .fix("Use `--mode wall` or `--mode all` with `--syscalls`."),
     )
 }
-
-fn check_output_writable(path: &str) {
-    // truncate(false) so the probe doesn't clobber an existing output file
-    // before profiling has had a chance to produce a replacement.
-    if let Err(err) = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-    {
-        fatal_with(output_path_check_error_diagnostic(path, &err));
-    }
-}
-
 /// Best-effort NFS detection for the output path. Returns false on any statfs
 /// error: a missing answer must never block profiling.
 #[cfg(target_os = "linux")]

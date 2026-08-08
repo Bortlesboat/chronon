@@ -12,6 +12,7 @@ use std::fmt;
 use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -256,7 +257,7 @@ fn stderr_is_terminal() -> bool {
     std::io::stderr().is_terminal()
 }
 
-fn clear_progress_line_if_needed() {
+pub(in crate::cli) fn clear_progress_line_if_needed() {
     if !PROGRESS_LINE_ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }
@@ -649,6 +650,68 @@ pub(crate) fn output_path_check_error_diagnostic(path: &str, err: &io::Error) ->
     )
 }
 
+fn probe_output_path_writable(path: &str) -> io::Result<()> {
+    let path = Path::new(path);
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => open_output_probe(path),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output path is not a regular file",
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => probe_new_output_path(path),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn ensure_output_path_writable(path: &str) {
+    if let Err(err) = probe_output_path_writable(path) {
+        fatal_with(output_path_check_error_diagnostic(path, &err));
+    }
+}
+
+fn open_output_probe(path: &Path) -> io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map(drop)
+}
+
+fn probe_new_output_path(path: &Path) -> io::Result<()> {
+    let parent = output_parent(path);
+    for attempt in 0..100 {
+        let probe = parent.join(format!(
+            ".chronon-write-check-{}-{attempt}.tmp",
+            process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                drop(file);
+                std::fs::remove_file(&probe)?;
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a temporary output probe",
+    ))
+}
+
+fn output_parent(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 pub(crate) fn nfs_output_warning_diagnostic(path: &str) -> CliDiagnostic {
     CliDiagnostic::warning(format!("Output path `{path}` is on an NFS filesystem."))
         .detail(
@@ -879,6 +942,42 @@ impl Write for BufferedStdout<'_> {
 mod tests {
     use super::CliDiagnostic;
     use chronon::Error as ChrononError;
+
+    #[test]
+    fn output_probe_does_not_create_missing_final_path() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let output = temp.path().join("profile.svg");
+
+        super::probe_output_path_writable(output.to_str().unwrap()).unwrap();
+
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn output_probe_rejects_non_regular_path() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let output = temp.path().join("output-dir");
+        std::fs::create_dir(&output).unwrap();
+
+        let err = super::probe_output_path_writable(output.to_str().unwrap()).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_probe_rejects_fifo_path() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let output = temp.path().join("profile.fifo");
+        mkfifo(&output, Mode::from_bits_truncate(0o600)).unwrap();
+
+        let err = super::probe_output_path_writable(output.to_str().unwrap()).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn skips_empty_sections() {

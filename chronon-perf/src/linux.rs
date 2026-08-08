@@ -1,0 +1,1103 @@
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chronon_formats::collectors::{
+    BinaryCollector, ChrometraceCollector, Collector, FlamegraphCollector, GeckoCollector,
+    GeckoOptions, ReplaySampleInfo, SpeedscopeCollector, StackCollapseCollector,
+};
+use chronon_native_engine::{
+    NativeSymbol as ChrononNativeSymbol, SymModule as ChrononSymModule, SymbolizerWrapper,
+};
+use chronon_unwind::{
+    FrameInfo, FrameList, HybridFrame, LocationInfo, NativeFrame as ChrononNativeFrame,
+    NativeFrameKind as ChrononNativeFrameKind, NativeSymbol as UnwindNativeSymbol,
+    NativeSymbolFlags as UnwindNativeSymbolFlags, SourceLocation as UnwindSourceLocation,
+    ThreadStatus,
+};
+use rustc_hash::FxHashMap;
+use stackpulse::process::{RunningProcess, SuspendedLaunchedProcess};
+use stackpulse::{
+    AttachMode, FrameFlags, FrameKind, FrameRecord, NativeSymbolizer, PerfRecorder,
+    PerfRecorderOptions, PerfSpoolReader, PerfSymbolizer, PerfSymbolizerBuilder, ResolvedFrame,
+    SourceLocation as StackpulseSourceLocation, SymModule as StackpulseSymModule,
+    SymbolsRc as StackpulseSymbolsRc, MAX_SAMPLE_USER_STACK,
+};
+
+use crate::{
+    stackpulse_spool_path, PerfCommandError, PerfExitStatus, PerfOutputError, PerfOutputFormat,
+    PerfProgressCallback, PerfProgressSnapshot, PerfReplayProgressCallback,
+    PerfReplayProgressSnapshot, PerfReplaySummary, PerfRunOptions, PerfRunOutcome, Result,
+    PYTHON_PERF_SUPPORT_ENV,
+};
+
+const MICROS_PER_SECOND: u64 = 1_000_000;
+const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
+const REPLAY_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(80);
+
+fn remove_file_quiet(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+struct SpoolCleanup {
+    path: PathBuf,
+}
+
+impl SpoolCleanup {
+    fn new(path: PathBuf) -> Self {
+        remove_file_quiet(&path);
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SpoolCleanup {
+    fn drop(&mut self) {
+        remove_file_quiet(&self.path);
+    }
+}
+
+pub fn run_attach(
+    pid: i32,
+    running: Arc<AtomicBool>,
+    options: PerfRunOptions,
+) -> Result<PerfRunOutcome> {
+    run_attach_with_target(pid, running, options, |_pid, _options| Ok(()))
+}
+
+pub fn run_attach_with_target<G>(
+    pid: i32,
+    running: Arc<AtomicBool>,
+    mut options: PerfRunOptions,
+    on_target: impl FnOnce(i32, &mut PerfRunOptions) -> Result<G>,
+) -> Result<PerfRunOutcome> {
+    let pid = thread_group_id(pid);
+    let pid_u32 = u32::try_from(pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid must be positive"))?;
+    let effective_rate = effective_frequency(options.rate)?;
+    let perf_options = recorder_options(effective_rate, &options)?;
+    let target_guard = on_target(pid, &mut options)?;
+    let stackpulse_spool = SpoolCleanup::new(stackpulse_spool_path(&options.output));
+
+    let mut recorder = PerfRecorder::attach(
+        pid_u32,
+        stackpulse_spool.path(),
+        AttachMode::StopAttachEnableResume,
+        perf_options,
+    )?;
+    if options.inherit_child_processes {
+        // perf inherit only covers children forked after attach
+        for child in chronon_process::children::discover_all_descendants(
+            chronon_process::Pid::from_raw(pid),
+        )? {
+            if let Ok(child_u32) = u32::try_from(child.as_raw()) {
+                let _ = recorder.open_process(child_u32, AttachMode::StopAttachEnableResume);
+            }
+        }
+    }
+    notify_start(&options, &recorder);
+    let start = Instant::now();
+    run_recording_loop(
+        pid,
+        &mut recorder,
+        &running,
+        options.duration,
+        None,
+        options.progress.as_ref(),
+    )?;
+    let summary = recorder.finish()?;
+    let elapsed_secs = start.elapsed().as_secs_f64();
+    drop(target_guard);
+    let replay = replay_stackpulse_spool(stackpulse_spool.path(), pid, &options)?;
+
+    Ok(PerfRunOutcome {
+        summary,
+        elapsed_secs,
+        exit_status: None,
+        replay,
+        effective_rate,
+    })
+}
+
+pub fn run_spawn(
+    command: &[String],
+    running: Arc<AtomicBool>,
+    options: PerfRunOptions,
+) -> Result<PerfRunOutcome> {
+    run_spawn_with_target(command, running, options, |_pid, _options| Ok(()))
+}
+
+pub fn run_spawn_with_target<G>(
+    command: &[String],
+    running: Arc<AtomicBool>,
+    mut options: PerfRunOptions,
+    on_target: impl FnOnce(i32, &mut PerfRunOptions) -> Result<G>,
+) -> Result<PerfRunOutcome> {
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing command"))?;
+    preflight_spawn_command(command)?;
+    let command_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let env_vars = [(OsString::from(PYTHON_PERF_SUPPORT_ENV), OsString::from("1"))];
+    let suspended = SuspendedLaunchedProcess::launch_in_suspended_state(
+        &OsString::from(program),
+        &command_args,
+        &env_vars,
+    )
+    .map_err(|err| command_error(program, err))?;
+
+    let pid_u32 = suspended.pid();
+    let pid = match i32::try_from(pid_u32) {
+        Ok(pid) => pid,
+        Err(_) => {
+            abandon_suspended_process(suspended, pid_u32);
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "child pid exceeds i32::MAX").into(),
+            );
+        }
+    };
+    let setup = || -> Result<(u32, G, SpoolCleanup, PerfRecorder)> {
+        let effective_rate = effective_frequency(options.rate)?;
+        let perf_options = recorder_options(effective_rate, &options)?;
+        let target_guard = on_target(pid, &mut options)?;
+        let stackpulse_spool = SpoolCleanup::new(stackpulse_spool_path(&options.output));
+        let recorder = PerfRecorder::attach(
+            pid_u32,
+            stackpulse_spool.path(),
+            AttachMode::AttachWithEnableOnExec,
+            perf_options,
+        )?;
+        Ok((effective_rate, target_guard, stackpulse_spool, recorder))
+    };
+    let (effective_rate, target_guard, stackpulse_spool, mut recorder) = match setup() {
+        Ok(setup) => setup,
+        Err(err) => {
+            abandon_suspended_process(suspended, pid_u32);
+            return Err(err);
+        }
+    };
+    notify_start(&options, &recorder);
+    let process = match suspended.unsuspend_and_run() {
+        Ok(process) => process,
+        Err(err) => {
+            let _ = recorder.finish();
+            reap_child(pid_u32);
+            return Err(command_error(program, err));
+        }
+    };
+
+    let start = Instant::now();
+    let recording_result = run_recording_loop(
+        pid,
+        &mut recorder,
+        &running,
+        options.duration,
+        Some(&process),
+        options.progress.as_ref(),
+    );
+    let exit_status = match recording_result {
+        Ok(Some(status)) => Some(PerfExitStatus::from(status)),
+        Ok(None) => {
+            kill_process_tree(pid);
+            let _ = process.wait();
+            None
+        }
+        Err(err) => {
+            kill_process_tree(pid);
+            let _ = process.wait();
+            let _ = recorder.finish();
+            return Err(err);
+        }
+    };
+    let summary = recorder.finish()?;
+    let elapsed_secs = start.elapsed().as_secs_f64();
+    drop(target_guard);
+    let replay = replay_stackpulse_spool(stackpulse_spool.path(), pid, &options)?;
+
+    Ok(PerfRunOutcome {
+        summary,
+        elapsed_secs,
+        exit_status,
+        replay,
+        effective_rate,
+    })
+}
+
+fn abandon_suspended_process(suspended: SuspendedLaunchedProcess, pid: u32) {
+    drop(suspended);
+    reap_child(pid);
+}
+
+fn reap_child(pid: u32) {
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None);
+}
+
+fn command_error(
+    program: &str,
+    err: impl std::error::Error + Send + Sync + 'static,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(PerfCommandError::new(program, Box::new(err)))
+}
+
+pub fn preflight_spawn_command(command: &[String]) -> Result<()> {
+    let (program, _) = command
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing command"))?;
+    chronon_process::command::preflight_command(program).map_err(|err| command_error(program, err))
+}
+
+fn effective_frequency(rate: u64) -> Result<u32> {
+    let kernel_max = stackpulse::max_sample_rate()
+        .unwrap_or(u64::from(u32::MAX))
+        .min(u64::from(u32::MAX));
+    let selected = if rate == 0 {
+        kernel_max
+    } else {
+        rate.min(kernel_max)
+    };
+    if selected == 0 {
+        return Err(io::Error::other("kernel perf sample-rate limit is zero").into());
+    }
+    u32::try_from(selected)
+        .map_err(|_| io::Error::other("effective perf sample rate exceeds u32::MAX").into())
+}
+
+fn recorder_options(frequency: u32, options: &PerfRunOptions) -> Result<PerfRecorderOptions> {
+    let stack_size = resolve_stack_size(options.native_stack_size)?;
+    Ok(PerfRecorderOptions {
+        frequency,
+        stack_size,
+        include_kernel: options.include_kernel,
+        inherit_child_processes: options.inherit_child_processes,
+        start_timestamp_us: now_us(),
+        sample_interval_us: (MICROS_PER_SECOND / u64::from(frequency)).max(1),
+    })
+}
+
+pub fn perf_event_paranoid() -> Option<i64> {
+    std::fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Thread-group id owning `pid`; returns `pid` unchanged when unreadable.
+pub fn thread_group_id(pid: i32) -> i32 {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return pid;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Tgid:"))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(pid)
+}
+
+fn notify_start(options: &PerfRunOptions, recorder: &PerfRecorder) {
+    if let Some(callback) = options.kernel_unavailable.as_ref() {
+        if options.include_kernel && !recorder.summary().kernel_enabled {
+            callback();
+        }
+    }
+}
+
+fn resolve_stack_size(requested: Option<u32>) -> Result<u32> {
+    match requested {
+        None => Ok(MAX_SAMPLE_USER_STACK),
+        Some(0) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--native-stack-size must be at least 1",
+        )
+        .into()),
+        Some(value) if value > MAX_SAMPLE_USER_STACK => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--native-stack-size {value} exceeds the perf user-stack limit of \
+                 {MAX_SAMPLE_USER_STACK} bytes"
+            ),
+        )
+        .into()),
+        // perf_event_open requires sample_stack_user to be a multiple of 8
+        Some(value) => Ok((value + 7) & !7),
+    }
+}
+
+fn now_us() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+fn run_recording_loop(
+    pid: i32,
+    recorder: &mut PerfRecorder,
+    running: &AtomicBool,
+    duration: Duration,
+    process: Option<&RunningProcess>,
+    progress: Option<&PerfProgressCallback>,
+) -> Result<Option<nix::sys::wait::WaitStatus>> {
+    let start = Instant::now();
+    loop {
+        if let Some(process) = process {
+            if let Some(status) = process.try_wait()? {
+                return Ok(Some(status));
+            }
+        } else if !recorder.process_is_active(pid) && !recorder.has_active_processes_except(pid) {
+            return Ok(None);
+        }
+        if !running.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if !duration.is_zero() && start.elapsed() >= duration {
+            return Ok(None);
+        }
+
+        recorder.wait()?;
+        recorder.consume_available()?;
+        if let Ok(pid_u32) = u32::try_from(pid) {
+            recorder.refresh_threads(pid_u32)?;
+        }
+        emit_progress(progress, start, recorder);
+    }
+}
+
+fn emit_progress(
+    progress: Option<&PerfProgressCallback>,
+    start: Instant,
+    recorder: &mut PerfRecorder,
+) {
+    let Some(callback) = progress else {
+        return;
+    };
+
+    callback(PerfProgressSnapshot {
+        summary: recorder.summary(),
+        elapsed_secs: start.elapsed().as_secs_f64(),
+        active_processes: recorder.active_process_count(),
+    });
+}
+
+fn kill_process_tree(pid: i32) {
+    let pid = chronon_process::Pid::from_raw(pid);
+    if let Ok(children) = chronon_process::children::discover_all_descendants(pid) {
+        for child in children {
+            let _ = chronon_process::state::kill_process(child);
+        }
+    }
+    let _ = chronon_process::state::kill_process(pid);
+}
+
+fn replay_stackpulse_spool(
+    stackpulse_spool: &std::path::Path,
+    root_pid: i32,
+    options: &PerfRunOptions,
+) -> Result<PerfReplaySummary> {
+    let reader = PerfSpoolReader::open(stackpulse_spool)?;
+    let mut symbolizer = PerfSymbolizerBuilder::for_spool(&reader)
+        .native_symbolizer_factory(native_symbolizer)
+        .build();
+    let mut collector = build_collector(
+        options,
+        root_pid,
+        reader.start_timestamp_us(),
+        reader.sample_interval_us(),
+    )?;
+    let mut stack_cache = FxHashMap::default();
+    let mut prepared_key = None;
+    let mut prepared = Vec::with_capacity(REPLAY_PREPARED_BATCH_LIMIT.min(8));
+    let mut filtered_stack_samples = 0;
+    let mut progress = PerfReplayProgress::new(
+        options.replay_progress.as_ref(),
+        reader.samples().len() as u64,
+    );
+    progress.start(0, 0);
+
+    for sample in reader.samples() {
+        progress.inc(1, collector.sample_count(), filtered_stack_samples);
+        if frame_list_for_stack(
+            &reader,
+            &mut symbolizer,
+            sample.process_id,
+            sample.stack_id,
+            &mut stack_cache,
+        )?
+        .is_none()
+        {
+            filtered_stack_samples += 1;
+            continue;
+        }
+
+        let timestamp_us = reader.timestamp_us(sample);
+        // UNKNOWN: perf never measures GIL/exception state
+        if !collector.replay_prepare_sample(
+            sample.process_id,
+            sample.thread_id,
+            timestamp_us,
+            ThreadStatus::ON_CPU | ThreadStatus::UNKNOWN,
+        )? {
+            continue;
+        }
+
+        let key = (sample.process_id, sample.thread_id, sample.stack_id);
+        if prepared_key.is_some_and(|prepared_key| prepared_key != key) {
+            flush_prepared_samples(
+                collector.as_mut(),
+                &reader,
+                &mut symbolizer,
+                &mut stack_cache,
+                &mut prepared_key,
+                &mut prepared,
+            )?;
+        }
+        if prepared_key.is_none() {
+            prepared_key = Some(key);
+        }
+        prepared.push(ReplaySampleInfo {
+            timestamp_us,
+            status: ThreadStatus::ON_CPU | ThreadStatus::UNKNOWN,
+        });
+        if prepared.len() >= REPLAY_PREPARED_BATCH_LIMIT {
+            flush_prepared_samples(
+                collector.as_mut(),
+                &reader,
+                &mut symbolizer,
+                &mut stack_cache,
+                &mut prepared_key,
+                &mut prepared,
+            )?;
+        }
+    }
+    flush_prepared_samples(
+        collector.as_mut(),
+        &reader,
+        &mut symbolizer,
+        &mut stack_cache,
+        &mut prepared_key,
+        &mut prepared,
+    )?;
+
+    let sample_count = collector.sample_count();
+    progress.complete_processing(sample_count, filtered_stack_samples);
+    collector
+        .finish(&options.output)
+        .map_err(|err| output_error(&options.output, err))?;
+    if sample_count == 0 {
+        remove_stale_output(&options.output)?;
+    }
+    progress.finish(sample_count, filtered_stack_samples);
+    Ok(PerfReplaySummary {
+        output_samples: sample_count,
+        filtered_stack_samples,
+    })
+}
+
+fn output_error(
+    output: &str,
+    err: impl std::error::Error + Send + Sync + 'static,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(PerfOutputError::new(output, Box::new(err)))
+}
+
+fn remove_stale_output(output: &str) -> Result<()> {
+    match std::fs::remove_file(output) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(output_error(output, err)),
+    }
+}
+
+struct PerfReplayProgress<'a> {
+    callback: Option<&'a PerfReplayProgressCallback>,
+    total_samples: u64,
+    processed_samples: u64,
+    last_emit: Instant,
+}
+
+impl<'a> PerfReplayProgress<'a> {
+    fn new(callback: Option<&'a PerfReplayProgressCallback>, total_samples: u64) -> Self {
+        Self {
+            callback,
+            total_samples,
+            processed_samples: 0,
+            last_emit: Instant::now(),
+        }
+    }
+
+    fn start(&mut self, output_samples: u64, filtered_stack_samples: u64) {
+        self.last_emit = Instant::now();
+        self.emit(output_samples, filtered_stack_samples, false);
+    }
+
+    fn inc(&mut self, count: u64, output_samples: u64, filtered_stack_samples: u64) {
+        self.processed_samples = self.processed_samples.saturating_add(count);
+        if !self.should_emit() {
+            return;
+        }
+
+        self.emit(output_samples, filtered_stack_samples, false);
+        self.last_emit = Instant::now();
+    }
+
+    fn finish(&mut self, output_samples: u64, filtered_stack_samples: u64) {
+        self.processed_samples = self.total_samples;
+        self.emit(output_samples, filtered_stack_samples, true);
+    }
+
+    fn complete_processing(&mut self, output_samples: u64, filtered_stack_samples: u64) {
+        self.processed_samples = self.total_samples;
+        self.emit(output_samples, filtered_stack_samples, false);
+        self.last_emit = Instant::now();
+    }
+
+    fn should_emit(&self) -> bool {
+        if self.processed_samples >= self.total_samples {
+            return true;
+        }
+        if self.processed_samples == 1 {
+            return true;
+        }
+        self.last_emit.elapsed() >= REPLAY_PROGRESS_MIN_INTERVAL
+    }
+
+    fn emit(&self, output_samples: u64, filtered_stack_samples: u64, finished: bool) {
+        let Some(callback) = self.callback else {
+            return;
+        };
+
+        callback(PerfReplayProgressSnapshot {
+            processed_samples: self.processed_samples.min(self.total_samples),
+            total_samples: self.total_samples,
+            output_samples,
+            filtered_stack_samples,
+            finished,
+        });
+    }
+}
+
+fn flush_prepared_samples(
+    collector: &mut dyn Collector,
+    reader: &PerfSpoolReader,
+    symbolizer: &mut PerfSymbolizer,
+    stack_cache: &mut FxHashMap<(i32, u32), Option<Rc<FrameList>>>,
+    prepared_key: &mut Option<(i32, u64, u32)>,
+    prepared: &mut Vec<ReplaySampleInfo>,
+) -> Result<()> {
+    let Some((process_id, thread_id, stack_id)) = prepared_key.take() else {
+        return Ok(());
+    };
+    if prepared.is_empty() {
+        return Ok(());
+    }
+
+    let Some(frame_list) =
+        frame_list_for_stack(reader, symbolizer, process_id, stack_id, stack_cache)?
+    else {
+        prepared.clear();
+        return Ok(());
+    };
+    collector.replay_collect_prepared(process_id, thread_id, frame_list.as_ref(), prepared)?;
+    prepared.clear();
+    Ok(())
+}
+
+fn build_collector(
+    options: &PerfRunOptions,
+    root_pid: i32,
+    start_timestamp_us: u64,
+    sample_interval_us: u64,
+) -> Result<Box<dyn Collector>> {
+    let filter_runtime = !options.show_python_runtime;
+    let sample_interval = std::num::NonZeroU64::new(sample_interval_us);
+    let collector: Box<dyn Collector> = match options.format {
+        PerfOutputFormat::Flamegraph => Box::new(
+            FlamegraphCollector::new(root_pid)
+                .with_filter_python_runtime(filter_runtime)
+                .with_full_filenames(options.full_filenames),
+        ),
+        PerfOutputFormat::Binary => Box::new(
+            BinaryCollector::new(
+                &options.output,
+                (0, 0, 0),
+                start_timestamp_us,
+                sample_interval,
+                options.binary_compression,
+            )
+            .map_err(|err| output_error(&options.output, err))?
+            .with_filter_python_runtime(filter_runtime),
+        ),
+        PerfOutputFormat::Gecko => Box::new(
+            GeckoCollector::with_options(
+                &options.output,
+                start_timestamp_us,
+                sample_interval,
+                GeckoOptions {
+                    skip_idle: options.gecko_skip_idle,
+                    full_filenames: options.full_filenames,
+                },
+            )
+            .map_err(|err| output_error(&options.output, err))?
+            .with_filter_python_runtime(filter_runtime),
+        ),
+        PerfOutputFormat::Speedscope => Box::new(
+            SpeedscopeCollector::new(&options.output, sample_interval)
+                .map_err(|err| output_error(&options.output, err))?
+                .with_filter_python_runtime(filter_runtime)
+                .with_full_filenames(options.full_filenames),
+        ),
+        PerfOutputFormat::Chrometrace => Box::new(
+            ChrometraceCollector::new(&options.output, start_timestamp_us, sample_interval)
+                .map_err(|err| output_error(&options.output, err))?
+                .with_filter_python_runtime(filter_runtime)
+                .with_full_filenames(options.full_filenames),
+        ),
+        PerfOutputFormat::Stackcollapse => Box::new(
+            StackCollapseCollector::new()
+                .with_filter_python_runtime(filter_runtime)
+                .with_full_filenames(options.full_filenames),
+        ),
+    };
+    Ok(collector)
+}
+
+fn frame_list_for_stack(
+    reader: &PerfSpoolReader,
+    symbolizer: &mut PerfSymbolizer,
+    process_id: i32,
+    stack_id: u32,
+    stack_cache: &mut FxHashMap<(i32, u32), Option<Rc<FrameList>>>,
+) -> Result<Option<Rc<FrameList>>> {
+    let key = (process_id, stack_id);
+    if let Some(cached) = stack_cache.get(&key) {
+        return Ok(cached.as_ref().map(Rc::clone));
+    }
+
+    let raw_frames = reader
+        .stack_frame_refs(stack_id)?
+        .copied()
+        .collect::<Vec<_>>();
+    if !has_usable_stack_frames(&raw_frames) {
+        stack_cache.insert(key, None);
+        return Ok(None);
+    }
+
+    let mut frames = Vec::with_capacity(raw_frames.len());
+    symbolizer.for_each_resolved_frame_slice(process_id, &raw_frames, |frame| {
+        frames.push(convert_frame(frame));
+    });
+
+    let frame_list = if should_filter_stack_sample(&frames) {
+        None
+    } else {
+        Some(Rc::new(FrameList::from_hybrid(frames)))
+    };
+    stack_cache.insert(key, frame_list.clone());
+    Ok(frame_list)
+}
+
+fn has_usable_stack_frames(frames: &[FrameRecord]) -> bool {
+    frames
+        .iter()
+        .any(|frame| !frame.is_truncated_stack_marker())
+}
+
+fn should_filter_stack_sample(frames: &[HybridFrame]) -> bool {
+    frames.len() <= 3 && frames.iter().any(is_evaluator_trampoline_frame)
+}
+
+fn is_evaluator_trampoline_frame(frame: &HybridFrame) -> bool {
+    match frame {
+        HybridFrame::Native(frame) => frame
+            .symbol
+            .as_ref()
+            .is_some_and(|symbol| symbol.name.contains("trampoline_evaluator")),
+        HybridFrame::Python(_) => false,
+    }
+}
+
+fn convert_frame(frame: &ResolvedFrame) -> HybridFrame {
+    match frame {
+        ResolvedFrame::Python(frame) => HybridFrame::Python(FrameInfo {
+            file_name: Rc::clone(&frame.file_name),
+            location: LocationInfo {
+                lineno: frame.location.lineno,
+                end_lineno: frame.location.end_lineno,
+                column: frame.location.column,
+                end_column: frame.location.end_column,
+            },
+            func_name: Rc::clone(&frame.func_name),
+            opcode: frame.opcode,
+            is_entry: frame.is_entry,
+            basename_start: chronon_process::basename_start(&frame.file_name),
+        }),
+        ResolvedFrame::Native(frame) => HybridFrame::Native(convert_native_frame(frame)),
+    }
+}
+
+fn convert_native_frame(frame: &stackpulse::NativeFrame) -> ChrononNativeFrame {
+    let symbol = frame
+        .symbol
+        .as_ref()
+        .map(|symbol| convert_native_symbol(symbol).into())
+        .or_else(|| {
+            (frame.kind == FrameKind::Kernel).then(|| kernel_fallback_symbol(frame.pc).into())
+        });
+
+    ChrononNativeFrame {
+        pc: frame.pc,
+        sp: frame.sp,
+        symbol,
+        is_python_runtime: frame.is_python_runtime
+            || frame.flags.contains(FrameFlags::PYTHON_RUNTIME),
+        kind: match frame.kind {
+            FrameKind::Kernel => ChrononNativeFrameKind::Kernel,
+            FrameKind::Python | FrameKind::Native | FrameKind::Unknown => {
+                ChrononNativeFrameKind::Native
+            }
+            _ => ChrononNativeFrameKind::Native,
+        },
+    }
+}
+
+fn convert_native_symbol(symbol: &stackpulse::NativeSymbol) -> UnwindNativeSymbol {
+    UnwindNativeSymbol::with_flags(
+        Rc::clone(&symbol.name),
+        UnwindSourceLocation {
+            file: symbol.source.file.clone(),
+            line: symbol.source.line,
+            column: symbol.source.column,
+            function_start_line: symbol.source.function_start_line,
+            function_start_column: symbol.source.function_start_column,
+        },
+        Rc::clone(&symbol.module),
+        symbol.offset,
+        UnwindNativeSymbolFlags {
+            is_eval_frame: symbol.is_eval_frame,
+            is_python_runtime: symbol.should_ignore,
+        },
+    )
+}
+
+fn kernel_fallback_symbol(pc: u64) -> UnwindNativeSymbol {
+    UnwindNativeSymbol::with_flags(
+        "[kernel]",
+        UnwindSourceLocation::default(),
+        "[kernel]",
+        pc,
+        UnwindNativeSymbolFlags::default(),
+    )
+}
+
+struct ChrononNativeSymbolizer {
+    inner: Option<SymbolizerWrapper>,
+    symbols_buf: Vec<chronon_native_engine::SymbolsRc>,
+}
+
+impl ChrononNativeSymbolizer {
+    fn new(pid: i32) -> Self {
+        Self {
+            inner: SymbolizerWrapper::new(u32::try_from(pid).unwrap_or(0)).ok(),
+            symbols_buf: Vec::with_capacity(1),
+        }
+    }
+}
+
+impl NativeSymbolizer for ChrononNativeSymbolizer {
+    fn set_modules(&mut self, modules: Vec<StackpulseSymModule>) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.set_modules(modules.into_iter().map(convert_sym_module).collect());
+        }
+    }
+
+    fn symbolize_one(&mut self, addr: u64) -> StackpulseSymbolsRc {
+        let Some(inner) = self.inner.as_mut() else {
+            return Rc::from([]);
+        };
+        inner.symbolize_batch_into(&[addr], &mut self.symbols_buf);
+        self.symbols_buf
+            .first()
+            .cloned()
+            .map(convert_symbols)
+            .unwrap_or_else(|| Rc::from([]))
+    }
+}
+
+fn native_symbolizer(pid: i32) -> Box<dyn NativeSymbolizer> {
+    Box::new(ChrononNativeSymbolizer::new(pid))
+}
+
+fn convert_sym_module(module: StackpulseSymModule) -> ChrononSymModule {
+    ChrononSymModule::new(
+        module.path,
+        module.avma_range,
+        module.image_base.map(|base| (base.avma, base.svma)),
+        module.is_executable,
+        module.is_python_runtime,
+    )
+}
+
+fn convert_symbols(symbols: chronon_native_engine::SymbolsRc) -> StackpulseSymbolsRc {
+    Rc::from(
+        symbols
+            .iter()
+            .map(|symbol| convert_chronon_symbol(symbol.as_ref()))
+            .collect::<Box<[_]>>(),
+    )
+}
+
+fn convert_chronon_symbol(symbol: &ChrononNativeSymbol) -> stackpulse::NativeSymbol {
+    stackpulse::NativeSymbol::new(
+        Rc::clone(&symbol.name),
+        StackpulseSourceLocation {
+            file: symbol.file.clone(),
+            line: symbol.line,
+            column: symbol.column,
+            function_start_line: symbol.function_start_line,
+            function_start_column: symbol.function_start_column,
+        },
+        Rc::clone(&symbol.module),
+        symbol.offset,
+        symbol.is_eval_frame,
+        symbol.should_ignore,
+    )
+}
+
+impl From<nix::sys::wait::WaitStatus> for PerfExitStatus {
+    fn from(status: nix::sys::wait::WaitStatus) -> Self {
+        match status {
+            nix::sys::wait::WaitStatus::Exited(_, code) => Self {
+                code: Some(code),
+                signal: None,
+            },
+            nix::sys::wait::WaitStatus::Signaled(_, signal, _) => Self {
+                code: None,
+                signal: Some(signal as i32),
+            },
+            _ => Self {
+                code: None,
+                signal: None,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn perf_run_options(inherit_child_processes: bool) -> PerfRunOptions {
+        PerfRunOptions {
+            output: "profile.svg".to_string(),
+            format: PerfOutputFormat::Flamegraph,
+            duration: Duration::ZERO,
+            rate: 100,
+            binary_compression: false,
+            gecko_skip_idle: false,
+            full_filenames: false,
+            show_python_runtime: false,
+            include_kernel: false,
+            inherit_child_processes,
+            native_stack_size: None,
+            kernel_unavailable: None,
+            progress: None,
+            replay_progress: None,
+        }
+    }
+
+    fn native_frame(name: &str) -> HybridFrame {
+        HybridFrame::Native(ChrononNativeFrame {
+            pc: 0,
+            sp: 0,
+            symbol: Some(
+                UnwindNativeSymbol::with_flags(
+                    name,
+                    UnwindSourceLocation::default(),
+                    "python",
+                    0,
+                    UnwindNativeSymbolFlags::default(),
+                )
+                .into(),
+            ),
+            is_python_runtime: false,
+            kind: Default::default(),
+        })
+    }
+
+    #[test]
+    fn filters_short_stack_with_evaluator_trampoline() {
+        let frames = vec![
+            native_frame("py_trampoline_evaluator"),
+            native_frame("PyEval_EvalFrameDefault"),
+        ];
+
+        assert!(should_filter_stack_sample(&frames));
+    }
+
+    #[test]
+    fn keeps_long_stack_with_evaluator_trampoline() {
+        let frames = vec![
+            native_frame("root"),
+            native_frame("caller"),
+            native_frame("py_trampoline_evaluator"),
+            native_frame("leaf"),
+        ];
+
+        assert!(!should_filter_stack_sample(&frames));
+    }
+
+    #[test]
+    fn keeps_short_stack_without_evaluator_trampoline() {
+        let frames = vec![
+            native_frame("PyEval_EvalFrameDefault"),
+            native_frame("leaf"),
+        ];
+
+        assert!(!should_filter_stack_sample(&frames));
+    }
+
+    #[test]
+    fn keeps_partial_stack_with_truncation_marker() {
+        let frame = FrameRecord {
+            module_id: None,
+            file_relative_ip: 0,
+            abs_ip: 0x1234,
+            mode: stackpulse::FrameMode::User,
+        };
+
+        assert!(has_usable_stack_frames(&[
+            frame,
+            FrameRecord::truncated_stack_marker(),
+        ]));
+    }
+
+    #[test]
+    fn filters_stack_with_only_truncation_marker() {
+        assert!(!has_usable_stack_frames(&[
+            FrameRecord::truncated_stack_marker(),
+        ]));
+    }
+
+    #[test]
+    fn converts_truncation_marker_to_visible_frame() {
+        let converted = convert_native_frame(&stackpulse::NativeFrame::truncated_stack_marker());
+
+        assert_eq!(
+            converted
+                .symbol
+                .expect("truncation marker symbol")
+                .name
+                .as_ref(),
+            "<stack truncated>"
+        );
+    }
+
+    #[test]
+    fn resolve_stack_size_defaults_to_perf_max() {
+        assert_eq!(resolve_stack_size(None).unwrap(), MAX_SAMPLE_USER_STACK);
+    }
+
+    #[test]
+    fn recorder_options_uses_child_inheritance_flag() {
+        let without_children = recorder_options(100, &perf_run_options(false)).unwrap();
+        let with_children = recorder_options(100, &perf_run_options(true)).unwrap();
+
+        assert!(!without_children.inherit_child_processes);
+        assert!(with_children.inherit_child_processes);
+    }
+
+    #[test]
+    fn resolve_stack_size_passes_through_in_range_value() {
+        assert_eq!(resolve_stack_size(Some(8_192)).unwrap(), 8_192);
+        assert_eq!(
+            resolve_stack_size(Some(MAX_SAMPLE_USER_STACK)).unwrap(),
+            MAX_SAMPLE_USER_STACK
+        );
+    }
+
+    #[test]
+    fn resolve_stack_size_rounds_up_to_eight_byte_multiple() {
+        assert_eq!(resolve_stack_size(Some(1)).unwrap(), 8);
+        assert_eq!(resolve_stack_size(Some(65_521)).unwrap(), 65_528);
+    }
+
+    #[test]
+    fn convert_native_frame_preserves_kernel_symbol_name() {
+        let frame = stackpulse::NativeFrame {
+            pc: 0xffff_ffff_8000_106d,
+            sp: 0,
+            symbol: Some(stackpulse::NativeSymbol::new(
+                "do_syscall_64+0x6d",
+                StackpulseSourceLocation::default(),
+                "[kernel]",
+                0x6d,
+                false,
+                false,
+            )),
+            is_python_runtime: false,
+            kind: FrameKind::Kernel,
+            origin: stackpulse::SymbolOrigin::KernelSymbols,
+            flags: FrameFlags::empty(),
+        };
+
+        let converted = convert_native_frame(&frame);
+
+        assert_eq!(converted.kind, ChrononNativeFrameKind::Kernel);
+        let symbol = converted.symbol.expect("kernel symbol");
+        assert_eq!(symbol.name.as_ref(), "do_syscall_64+0x6d");
+        assert_eq!(symbol.module.as_ref(), "[kernel]");
+        assert_eq!(symbol.offset, 0x6d);
+    }
+
+    #[test]
+    fn convert_native_frame_preserves_kernel_fallback_pc() {
+        let frame = stackpulse::NativeFrame {
+            pc: 0xffff_ffff_8000_1234,
+            sp: 0,
+            symbol: None,
+            is_python_runtime: false,
+            kind: FrameKind::Kernel,
+            origin: stackpulse::SymbolOrigin::KernelSymbols,
+            flags: FrameFlags::empty(),
+        };
+
+        let converted = convert_native_frame(&frame);
+
+        let symbol = converted.symbol.expect("kernel fallback symbol");
+        assert_eq!(symbol.name.as_ref(), "[kernel]");
+        assert_eq!(symbol.module.as_ref(), "[kernel]");
+        assert_eq!(symbol.offset, 0xffff_ffff_8000_1234);
+    }
+
+    #[test]
+    fn resolve_stack_size_rejects_zero() {
+        let err = resolve_stack_size(Some(0)).unwrap_err();
+        assert_eq!(err.to_string(), "--native-stack-size must be at least 1");
+    }
+
+    #[test]
+    fn resolve_stack_size_rejects_above_perf_max() {
+        let err = resolve_stack_size(Some(MAX_SAMPLE_USER_STACK + 1)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "--native-stack-size {} exceeds the perf user-stack limit of \
+                 {MAX_SAMPLE_USER_STACK} bytes",
+                MAX_SAMPLE_USER_STACK + 1
+            )
+        );
+    }
+}

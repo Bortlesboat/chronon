@@ -13,6 +13,17 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 - GitHub releases provide fully static musl binaries for x86-64 and Arm64 Linux.
 
+- **Linux perf recording with `chronon run --perf`.** Sampling is delegated to
+  the kernel's perf events: one trace carries Python, native, and kernel frames,
+  and samples count CPU time only. Add `--subprocesses` to include child
+  processes in the same trace. Spawned Python commands get
+  `PYTHONPERFSUPPORT=1` automatically; in `--pid` attach mode, Python frames
+  resolve only if the target was already started with `-X perf` or
+  `PYTHONPERFSUPPORT=1`. Otherwise Chronon warns and still records the perf
+  stacks it can. Kernel frames can be skipped with `--kernel false`. All local
+  output formats work, including binary spools that `chronon replay` can
+  reprocess with kernel frames intact.
+
 ## 0.10.0 - 2026-08-04
 
 ### Added
