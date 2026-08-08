@@ -9,6 +9,7 @@ mod frame_intern;
 mod gecko;
 mod multiplex;
 mod opcode_labels;
+mod prepared_replay;
 #[cfg(feature = "pyroscope")]
 pub mod pyroscope;
 mod speedscope;
@@ -25,6 +26,10 @@ pub use flamegraph::FlamegraphCollector;
 pub use gecko::{GeckoCollector, GeckoOptions};
 pub use multiplex::MultiplexCollector;
 pub use opcode_labels::{OpcodeLabels, OpcodeNameTable};
+pub use prepared_replay::{
+    PreparedReplay, PreparedReplayError, PreparedSample, PreparedSampleBatch,
+    PreparedSampleBatchPushError, PreparedStackId,
+};
 pub use speedscope::SpeedscopeCollector;
 pub use stackcollapse::StackCollapseCollector;
 pub use stacks::{is_importlib_frame, FrameFilters};
@@ -157,6 +162,7 @@ fn effective_sample_interval_us(interval: SampleInterval) -> u64 {
 }
 
 /// Replay metadata for one logical sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplaySampleInfo {
     pub timestamp_us: u64,
     pub status: ThreadStatus,

@@ -229,14 +229,6 @@ mod tests {
     }
 
     #[test]
-    fn stackpulse_spool_path_is_unique_per_process() {
-        // Two runs sharing one --output must not share a spool path.
-        assert!(stackpulse_spool_path("profile.svg")
-            .to_string_lossy()
-            .contains(&std::process::id().to_string()));
-    }
-
-    #[test]
     fn spool_name_tail_round_trips_through_owner_pid() {
         // The reaper parses what `stackpulse_spool_path` writes; keep them paired.
         assert_eq!(

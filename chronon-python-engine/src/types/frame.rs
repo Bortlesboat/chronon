@@ -12,10 +12,10 @@ pub const SYNTHETIC_FILENAME: &str = "~";
 
 /// Source code location information.
 ///
-/// Every field uses `-1` for "unknown": synthetic frames have no location at
-/// all, and frames recovered from a Python perf map carry a function and file
-/// but no line. Read them through the accessors rather than the raw fields so
-/// the sentinel never reaches output as if it were a real position.
+/// Negative values mean "unknown": synthetic frames have no location at all,
+/// and frames recovered from a Python perf map carry a function and file but
+/// no line. Read them through the accessors rather than the raw fields so an
+/// unknown value never reaches output as if it were a real position.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LocationInfo {
     pub lineno: i32,

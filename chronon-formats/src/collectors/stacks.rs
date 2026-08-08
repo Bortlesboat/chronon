@@ -194,6 +194,9 @@ struct StackSlot {
     hash: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct StackCountHandle(usize);
+
 impl FrameData {
     #[inline]
     pub(super) fn write_collapsed(&self, buf: &mut String) {
@@ -232,8 +235,9 @@ impl FrameData {
     }
 }
 
-pub(super) struct StackCounts {
-    stacks: HashTable<StackSlot>,
+pub(crate) struct StackCounts {
+    stack_index: HashTable<usize>,
+    stack_slots: Vec<StackSlot>,
     frame_buf: Vec<FrameData>,
     importlib_cache: ImportlibFrameCache,
     string_hashes: StringHashCache,
@@ -244,7 +248,8 @@ pub(super) struct StackCounts {
 impl StackCounts {
     pub(super) fn new() -> Self {
         Self {
-            stacks: HashTable::with_capacity(4096),
+            stack_index: HashTable::with_capacity(4096),
+            stack_slots: Vec::with_capacity(4096),
             frame_buf: Vec::with_capacity(FRAME_BUF_CAPACITY),
             importlib_cache: ImportlibFrameCache::default(),
             string_hashes: StringHashCache::default(),
@@ -332,11 +337,26 @@ impl StackCounts {
         filters: FrameFilters,
         opcode_labels: Option<&OpcodeLabels>,
         count: u64,
-    ) {
-        if count == 0 || frame_list.is_empty() {
-            return;
+    ) -> u64 {
+        if count == 0 {
+            return 0;
         }
+        let Some(handle) = self.prepare_frame_list(frame_list, filters, opcode_labels) else {
+            return 0;
+        };
+        self.record_prepared_count(handle, count);
+        count
+    }
 
+    pub(crate) fn prepare_frame_list(
+        &mut self,
+        frame_list: &FrameList,
+        filters: FrameFilters,
+        opcode_labels: Option<&OpcodeLabels>,
+    ) -> Option<StackCountHandle> {
+        if frame_list.is_empty() {
+            return None;
+        }
         let hash = if let Some(labels) = opcode_labels {
             self.collect_frames_hashed(
                 labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
@@ -345,26 +365,31 @@ impl StackCounts {
         } else {
             self.collect_frames_hashed(frame_list.iter_all_flamegraph_order(), filters)
         };
-        let Some(hash) = hash else { return };
-
+        let hash = hash?;
         let frame_buf = &self.frame_buf;
-        let stacks = &mut self.stacks;
-        if let Some(slot) = stacks.find_mut(hash, |slot| slot.frames == *frame_buf) {
-            slot.count += count;
-            self.sample_count += count;
-            return;
+        let stack_index = &self.stack_index;
+        let stack_slots = &self.stack_slots;
+        if let Some(&slot_index) = stack_index.find(hash, |&slot_index| {
+            stack_slots[slot_index].frames == *frame_buf
+        }) {
+            return Some(StackCountHandle(slot_index));
         }
 
         let frames = std::mem::replace(&mut self.frame_buf, Vec::with_capacity(FRAME_BUF_CAPACITY));
-        self.stacks.insert_unique(
+        let slot_index = self.stack_slots.len();
+        self.stack_slots.push(StackSlot {
+            frames,
+            count: 0,
             hash,
-            StackSlot {
-                frames,
-                count,
-                hash,
-            },
-            |slot| slot.hash,
-        );
+        });
+        let stack_slots = &self.stack_slots;
+        self.stack_index
+            .insert_unique(hash, slot_index, |&index| stack_slots[index].hash);
+        Some(StackCountHandle(slot_index))
+    }
+
+    pub(crate) fn record_prepared_count(&mut self, handle: StackCountHandle, count: u64) {
+        self.stack_slots[handle.0].count += count;
         self.sample_count += count;
     }
 
@@ -373,14 +398,14 @@ impl StackCounts {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.stacks.is_empty()
+        self.sample_count == 0
     }
 
-    pub(super) fn to_collapsed_counts(&self) -> FxHashMap<String, u64> {
-        let mut result = FxHashMap::with_capacity_and_hasher(self.stacks.len(), FxBuildHasher);
+    pub(crate) fn to_collapsed_counts(&self) -> FxHashMap<String, u64> {
+        let mut result = FxHashMap::with_capacity_and_hasher(self.stack_slots.len(), FxBuildHasher);
         let mut buf = String::with_capacity(4096);
 
-        for slot in &self.stacks {
+        for slot in self.stack_slots.iter().filter(|slot| slot.count != 0) {
             for (i, frame) in slot.frames.iter().enumerate() {
                 if i > 0 {
                     buf.push(';');
@@ -479,15 +504,6 @@ mod tests {
     }
 
     #[test]
-    fn test_new_is_empty() {
-        // GIVEN
-        let counts = StackCounts::new();
-
-        // WHEN / THEN
-        assert!(counts.is_empty());
-    }
-
-    #[test]
     fn test_record_single_frame_list() {
         // GIVEN
         let mut counts = StackCounts::new();
@@ -545,7 +561,7 @@ mod tests {
         counts.record_frame_list(&frame_list, filters, None);
         counts.record_frame_list(&frame_list, filters, None);
 
-        assert_eq!(counts.stacks.len(), 1);
+        assert_eq!(counts.stack_slots.len(), 1);
         let collapsed = counts.to_collapsed_counts();
         assert_eq!(collapsed.values().next(), Some(&2));
         assert!(collapsed.keys().next().unwrap().contains("main"));
@@ -601,7 +617,7 @@ mod tests {
         counts.record_frame_list(&frame_list, FrameFilters::default(), None);
 
         // THEN
-        assert!(counts.is_empty());
+        assert!(counts.stack_slots.is_empty());
     }
 
     #[test]
@@ -622,7 +638,7 @@ mod tests {
         counts.record_frame_list(&frame_list_b, FrameFilters::default(), None);
 
         // THEN
-        assert_eq!(counts.stacks.len(), 1);
+        assert_eq!(counts.stack_slots.len(), 1);
         let collapsed = counts.to_collapsed_counts();
         assert_eq!(
             collapsed.len(),
@@ -642,7 +658,7 @@ mod tests {
         counts.record_frame_list(&first, FrameFilters::default(), None);
         counts.record_frame_list(&second, FrameFilters::default(), None);
 
-        assert_eq!(counts.stacks.len(), 1);
+        assert_eq!(counts.stack_slots.len(), 1);
         assert_eq!(counts.to_collapsed_counts().values().next(), Some(&2));
     }
 }

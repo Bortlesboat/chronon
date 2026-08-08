@@ -22,7 +22,9 @@ rustc-hash = "2.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.29", features = ["process"] }
-stackpulse = "0.5.1"
+stackpulse = "0.6.0"
+thiserror.workspace = true
+tracing = { workspace = true, features = ["release_max_level_debug"] }
 
 [features]
 default = []

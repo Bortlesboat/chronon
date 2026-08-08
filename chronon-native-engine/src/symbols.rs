@@ -446,18 +446,12 @@ impl ImageKey {
 /// exactly as it was before sharing.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Default)]
-pub struct SharedSymbolMaps {
+struct SharedSymbolMapCache {
     maps: HashMap<ImageKey, LoadState<Weak<WholeSymbolMap>>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-impl SharedSymbolMaps {
-    #[must_use]
-    pub fn new_ref() -> SharedSymbolMapsRef {
-        Rc::new(RefCell::new(Self::default()))
-    }
-
-    /// Number of images still held by at least one symbolizer.
+impl SharedSymbolMapCache {
     #[cfg(test)]
     fn live_len(&self) -> usize {
         self.maps
@@ -469,9 +463,6 @@ impl SharedSymbolMaps {
             .count()
     }
 
-    /// Cached outcome for `key`, dropping entries whose map has already been
-    /// released by every symbolizer that held it. `Unloaded` means "not
-    /// cached", so the caller can hand the result straight to `ImageState`.
     fn take_cached(&mut self, key: &ImageKey) -> LoadState<Rc<WholeSymbolMap>> {
         match self.maps.get(key) {
             Some(LoadState::Loaded(weak)) => match weak.upgrade() {
@@ -491,9 +482,35 @@ impl SharedSymbolMaps {
     }
 }
 
-/// Handle to a [`SharedSymbolMaps`] shared by several `SymbolizerWrapper`s.
+/// Cloneable handle to symbol maps shared by several `SymbolizerWrapper`s.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub type SharedSymbolMapsRef = Rc<RefCell<SharedSymbolMaps>>;
+#[derive(Clone, Default)]
+pub struct SharedSymbolMaps(Rc<RefCell<SharedSymbolMapCache>>);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl SharedSymbolMaps {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of images still held by at least one symbolizer.
+    #[cfg(test)]
+    fn live_len(&self) -> usize {
+        self.0.borrow().live_len()
+    }
+
+    /// Cached outcome for `key`, dropping entries whose map has already been
+    /// released by every symbolizer that held it. `Unloaded` means "not
+    /// cached", so the caller can hand the result straight to `ImageState`.
+    fn take_cached(&self, key: &ImageKey) -> LoadState<Rc<WholeSymbolMap>> {
+        self.0.borrow_mut().take_cached(key)
+    }
+
+    fn store(&self, key: ImageKey, state: &LoadState<Rc<WholeSymbolMap>>) {
+        self.0.borrow_mut().store(key, state);
+    }
+}
 
 /// Wrapper around symbolization with caching.
 ///
@@ -536,7 +553,7 @@ pub struct SymbolizerWrapper {
     /// symbolizers profile processes running the same binaries, this keeps one
     /// copy of each image's debug info instead of one per process.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    shared_symbol_maps: Option<SharedSymbolMapsRef>,
+    shared_symbol_maps: Option<SharedSymbolMaps>,
 }
 
 #[derive(Default)]
@@ -1042,37 +1059,8 @@ impl SymbolizerWrapper {
         ))
     }
 
-    /// Create a new symbolizer for the given process.
-    #[cfg(target_os = "macos")]
-    pub fn new(pid: u32) -> crate::Result<Self> {
-        Self::with_shared_symbol_maps(pid, None)
-    }
-
-    /// Create a symbolizer that reuses `shared` for loaded symbol maps.
-    ///
-    /// Pass the same handle to every symbolizer in a profiling session so that
-    /// processes running the same binaries load each image's debug info once.
-    #[cfg(target_os = "linux")]
-    pub fn with_shared_symbol_maps(
-        pid: u32,
-        shared_symbol_maps: Option<SharedSymbolMapsRef>,
-    ) -> crate::Result<Self> {
-        Self::with_process_and_shared_symbol_maps(
-            chronon_process::LinuxProcess::without_liveness_check(pid as i32),
-            shared_symbol_maps,
-        )
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) fn with_process(process: chronon_process::LinuxProcess) -> crate::Result<Self> {
-        Self::with_process_and_shared_symbol_maps(process, None)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn with_process_and_shared_symbol_maps(
-        process: chronon_process::LinuxProcess,
-        shared_symbol_maps: Option<SharedSymbolMapsRef>,
-    ) -> crate::Result<Self> {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()?;
@@ -1091,16 +1079,13 @@ impl SymbolizerWrapper {
             symbol_manager,
             runtime,
             process,
-            shared_symbol_maps,
+            shared_symbol_maps: None,
         })
     }
 
-    /// Create a symbolizer that reuses `shared` for loaded symbol maps.
+    /// Create a new symbolizer for the given process.
     #[cfg(target_os = "macos")]
-    pub fn with_shared_symbol_maps(
-        _pid: u32,
-        shared_symbol_maps: Option<SharedSymbolMapsRef>,
-    ) -> crate::Result<Self> {
+    pub fn new(_pid: u32) -> crate::Result<Self> {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()?;
@@ -1115,8 +1100,27 @@ impl SymbolizerWrapper {
             dyld_shared_caches: None,
             symbol_manager,
             runtime,
-            shared_symbol_maps,
+            shared_symbol_maps: None,
         })
+    }
+
+    /// Create a symbolizer that reuses `shared` for loaded symbol maps.
+    ///
+    /// Pass the same handle to every symbolizer in a profiling session so that
+    /// processes running the same binaries load each image's debug info once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the underlying symbolizer or its async runtime
+    /// cannot be initialized.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn with_shared_symbol_maps(
+        pid: u32,
+        shared_symbol_maps: SharedSymbolMaps,
+    ) -> crate::Result<Self> {
+        let mut symbolizer = Self::new(pid)?;
+        symbolizer.shared_symbol_maps = Some(shared_symbol_maps);
+        Ok(symbolizer)
     }
 
     /// Enable or disable inline frame expansion
@@ -1612,15 +1616,13 @@ impl SymbolizerWrapper {
             return;
         }
 
-        // `and_then` rather than `zip` so the stat only runs when there is a
-        // cache to consult.
         let shared = self
             .shared_symbol_maps
             .clone()
             .and_then(|maps| Some((maps, ImageKey::for_path(path)?)));
 
         if let Some((maps, key)) = &shared {
-            let cached = maps.borrow_mut().take_cached(key);
+            let cached = maps.take_cached(key);
             if cached.is_attempted() {
                 self.image_states
                     .entry(path.to_path_buf())
@@ -1654,7 +1656,7 @@ impl SymbolizerWrapper {
             Err(_) => LoadState::Failed,
         };
         if let Some((maps, key)) = shared {
-            maps.borrow_mut().store(key, &state.symbol_map);
+            maps.store(key, &state.symbol_map);
         }
         tracing::debug!(
             target: "chronon::native::symbols",
@@ -2158,13 +2160,13 @@ mod tests {
         // The real binary is a convenient image that is guaranteed to exist and
         // to have something loadable for wholesym.
         let path = std::env::current_exe().expect("test binary path");
-        let shared = SharedSymbolMaps::new_ref();
+        let shared = SharedSymbolMaps::new();
 
-        let mut first = SymbolizerWrapper::with_shared_symbol_maps(0, Some(Rc::clone(&shared)))?;
+        let mut first = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
         first.ensure_symbol_map_loaded(&path);
         let loaded_by_first = first.image_states[&path].symbol_map.get().cloned();
 
-        let mut second = SymbolizerWrapper::with_shared_symbol_maps(0, Some(Rc::clone(&shared)))?;
+        let mut second = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
         second.ensure_symbol_map_loaded(&path);
         let loaded_by_second = second.image_states[&path].symbol_map.get().cloned();
 
@@ -2174,10 +2176,10 @@ mod tests {
                     Rc::ptr_eq(&a, &b),
                     "second symbolizer should reuse the first symbolizer's map"
                 );
-                assert_eq!(shared.borrow().live_len(), 1);
+                assert_eq!(shared.live_len(), 1);
             }
             // wholesym could not load this image here; sharing is untestable.
-            _ => assert_eq!(shared.borrow().live_len(), 0),
+            _ => assert_eq!(shared.live_len(), 0),
         }
         Ok(())
     }
@@ -2186,15 +2188,14 @@ mod tests {
     #[test]
     fn shared_symbol_maps_release_maps_once_every_holder_drops() -> crate::Result<()> {
         let path = std::env::current_exe().expect("test binary path");
-        let shared = SharedSymbolMaps::new_ref();
+        let shared = SharedSymbolMaps::new();
 
-        let mut symbolizer =
-            SymbolizerWrapper::with_shared_symbol_maps(0, Some(Rc::clone(&shared)))?;
+        let mut symbolizer = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
         symbolizer.ensure_symbol_map_loaded(&path);
         drop(symbolizer);
 
         // Entries are weak, so nothing is retained on the cache's behalf.
-        assert_eq!(shared.borrow().live_len(), 0);
+        assert_eq!(shared.live_len(), 0);
         Ok(())
     }
 

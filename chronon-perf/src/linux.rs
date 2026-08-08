@@ -7,12 +7,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chronon_formats::collectors::{
-    BinaryCollector, ChrometraceCollector, Collector, FlamegraphCollector, GeckoCollector,
-    GeckoOptions, ReplaySampleInfo, SpeedscopeCollector, StackCollapseCollector,
+    BinaryCollector, ChrometraceCollector, FlamegraphCollector, GeckoCollector, GeckoOptions,
+    PreparedReplay, PreparedSampleBatch, PreparedStackId, SpeedscopeCollector,
+    StackCollapseCollector,
 };
 use chronon_native_engine::{
-    NativeSymbol as ChrononNativeSymbol, SharedSymbolMaps, SharedSymbolMapsRef,
-    SymModule as ChrononSymModule, SymbolizerWrapper,
+    NativeSymbol as ChrononNativeSymbol, SharedSymbolMaps, SymModule as ChrononSymModule,
+    SymbolizerWrapper,
 };
 use chronon_unwind::{
     FrameInfo, FrameList, HybridFrame, LocationInfo, NativeFrame as ChrononNativeFrame,
@@ -25,7 +26,7 @@ use stackpulse::process::{RunningProcess, SuspendedLaunchedProcess};
 use stackpulse::{
     AttachMode, FrameFlags, FrameKind, FrameRecord, NativeSymbolizer, PerfRecorder,
     PerfRecorderOptions, PerfSpoolReader, PerfSymbolizer, PerfSymbolizerBuilder, ResolvedFrame,
-    SourceLocation as StackpulseSourceLocation, SymModule as StackpulseSymModule,
+    SampleStack, SourceLocation as StackpulseSourceLocation, SymModule as StackpulseSymModule,
     SymbolsRc as StackpulseSymbolsRc, MAX_SAMPLE_USER_STACK,
 };
 
@@ -38,6 +39,7 @@ use crate::{
 
 const MICROS_PER_SECOND: u64 = 1_000_000;
 const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
+const REPLAY_PROGRESS_CHECK_STRIDE: u64 = 4_096;
 const REPLAY_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(80);
 
 fn remove_file_quiet(path: &Path) {
@@ -94,20 +96,19 @@ fn reap_abandoned_spools(spool_path: &Path) {
         else {
             continue;
         };
-        if !process_is_alive(pid) {
+        if should_reap_spool(spool_owner_liveness(pid)) {
             remove_file_quiet(&entry.path());
         }
     }
 }
 
-fn process_is_alive(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else {
-        return false;
-    };
-    matches!(
-        chronon_process::state::process_liveness(chronon_process::Pid::from_raw(pid)),
-        Ok(chronon_process::state::ProcessLiveness::Alive)
-    )
+fn spool_owner_liveness(pid: u32) -> Option<chronon_process::state::ProcessLiveness> {
+    let pid = i32::try_from(pid).ok()?;
+    chronon_process::state::process_liveness(chronon_process::Pid::from_raw(pid)).ok()
+}
+
+fn should_reap_spool(liveness: Option<chronon_process::state::ProcessLiveness>) -> bool {
+    liveness == Some(chronon_process::state::ProcessLiveness::Gone)
 }
 
 impl Drop for SpoolCleanup {
@@ -471,7 +472,7 @@ fn replay_stackpulse_spool(
     )?;
     let mut stack_cache = FxHashMap::default();
     let mut prepared_key = None;
-    let mut prepared = Vec::with_capacity(REPLAY_PREPARED_BATCH_LIMIT.min(8));
+    let mut prepared = PreparedSampleBatch::with_capacity(REPLAY_PREPARED_BATCH_LIMIT.min(8));
     let mut filtered_stack_samples = 0;
     let mut progress = PerfReplayProgress::new(
         options.replay_progress.as_ref(),
@@ -480,71 +481,82 @@ fn replay_stackpulse_spool(
     progress.start(0, 0);
 
     for sample in reader.samples() {
-        progress.inc(1, collector.sample_count(), filtered_stack_samples);
-        if frame_list_for_stack(
-            &reader,
-            &mut symbolizer,
-            sample.process_id,
-            sample.stack_id,
-            &mut stack_cache,
-        )?
-        .is_none()
-        {
+        if progress.inc(1) {
+            progress.update(collector.sample_count(), filtered_stack_samples);
+        }
+        let stack_key = (sample.process_id, sample.stack_id);
+        let stack_lookup = match stack_cache.get(&stack_key).copied() {
+            Some(cached) => StackLookup::Cached(cached),
+            None => {
+                let sample_stack = SampleStack {
+                    sample,
+                    frames: reader.stack_frame_refs(sample.stack_id)?,
+                };
+                match resolve_frame_list(&reader, &mut symbolizer, sample_stack)? {
+                    Some(frame_list) => StackLookup::Resolved(frame_list),
+                    None => {
+                        stack_cache.insert(stack_key, CachedPreparedStack::Rejected);
+                        filtered_stack_samples += 1;
+                        continue;
+                    }
+                }
+            }
+        };
+        if matches!(
+            stack_lookup,
+            StackLookup::Cached(CachedPreparedStack::Rejected)
+        ) {
             filtered_stack_samples += 1;
             continue;
         }
 
         let timestamp_us = reader.timestamp_us(sample);
         // UNKNOWN: perf never measures GIL/exception state
-        if !collector.replay_prepare_sample(
+        let Some(prepared_sample) = collector.prepare_sample(
             sample.process_id,
             sample.thread_id,
             timestamp_us,
             ThreadStatus::ON_CPU | ThreadStatus::UNKNOWN,
-        )? {
+        )?
+        else {
             continue;
-        }
+        };
 
-        let key = (sample.process_id, sample.thread_id, sample.stack_id);
+        let cached_stack = match stack_lookup {
+            StackLookup::Cached(cached_stack) => cached_stack,
+            StackLookup::Resolved(frame_list) => {
+                let prepared = collector.prepare_stack(&frame_list)?;
+                let cached_stack =
+                    prepared.map_or(CachedPreparedStack::Filtered, CachedPreparedStack::Prepared);
+                stack_cache.insert(stack_key, cached_stack);
+                cached_stack
+            }
+        };
+        let CachedPreparedStack::Prepared(stack) = cached_stack else {
+            continue;
+        };
+
+        let key = (sample.process_id, sample.thread_id, stack);
         if prepared_key.is_some_and(|prepared_key| prepared_key != key) {
-            flush_prepared_samples(
-                collector.as_mut(),
-                &reader,
-                &mut symbolizer,
-                &mut stack_cache,
-                &mut prepared_key,
-                &mut prepared,
-            )?;
+            flush_prepared_samples(&mut collector, &mut prepared_key, &mut prepared)?;
         }
         if prepared_key.is_none() {
             prepared_key = Some(key);
         }
-        prepared.push(ReplaySampleInfo {
-            timestamp_us,
-            status: ThreadStatus::ON_CPU | ThreadStatus::UNKNOWN,
-        });
+        prepared.push(prepared_sample)?;
         if prepared.len() >= REPLAY_PREPARED_BATCH_LIMIT {
-            flush_prepared_samples(
-                collector.as_mut(),
-                &reader,
-                &mut symbolizer,
-                &mut stack_cache,
-                &mut prepared_key,
-                &mut prepared,
-            )?;
+            flush_prepared_samples(&mut collector, &mut prepared_key, &mut prepared)?;
         }
     }
-    flush_prepared_samples(
-        collector.as_mut(),
-        &reader,
-        &mut symbolizer,
-        &mut stack_cache,
-        &mut prepared_key,
-        &mut prepared,
-    )?;
+    flush_prepared_samples(&mut collector, &mut prepared_key, &mut prepared)?;
 
     let sample_count = collector.sample_count();
     progress.complete_processing(sample_count, filtered_stack_samples);
+    // Avoid overlapping replay caches with collector finalization buffers.
+    drop(prepared);
+    drop(stack_cache);
+    drop(symbolizer);
+    drop(reader);
     collector
         .finish(&options.output)
         .map_err(|err| output_error(&options.output, err))?;
@@ -577,6 +589,7 @@ struct PerfReplayProgress<'a> {
     callback: Option<&'a PerfReplayProgressCallback>,
     total_samples: u64,
     processed_samples: u64,
+    next_clock_check: u64,
     last_emit: Instant,
 }
 
@@ -586,21 +599,38 @@ impl<'a> PerfReplayProgress<'a> {
             callback,
             total_samples,
             processed_samples: 0,
+            next_clock_check: 1,
             last_emit: Instant::now(),
         }
     }
 
     fn start(&mut self, output_samples: u64, filtered_stack_samples: u64) {
+        if self.callback.is_none() {
+            return;
+        }
         self.last_emit = Instant::now();
+        self.next_clock_check = 1;
         self.emit(output_samples, filtered_stack_samples, false);
     }
 
-    fn inc(&mut self, count: u64, output_samples: u64, filtered_stack_samples: u64) {
-        self.processed_samples = self.processed_samples.saturating_add(count);
-        if !self.should_emit() {
-            return;
+    fn inc(&mut self, count: u64) -> bool {
+        if self.callback.is_none() {
+            return false;
         }
+        self.processed_samples = self.processed_samples.saturating_add(count);
+        if self.processed_samples >= self.total_samples {
+            return false;
+        }
+        if self.processed_samples < self.next_clock_check {
+            return false;
+        }
+        self.next_clock_check = self
+            .processed_samples
+            .saturating_add(REPLAY_PROGRESS_CHECK_STRIDE);
+        self.processed_samples == 1 || self.last_emit.elapsed() >= REPLAY_PROGRESS_MIN_INTERVAL
+    }
 
+    fn update(&mut self, output_samples: u64, filtered_stack_samples: u64) {
         self.emit(output_samples, filtered_stack_samples, false);
         self.last_emit = Instant::now();
     }
@@ -613,17 +643,6 @@ impl<'a> PerfReplayProgress<'a> {
     fn complete_processing(&mut self, output_samples: u64, filtered_stack_samples: u64) {
         self.processed_samples = self.total_samples;
         self.emit(output_samples, filtered_stack_samples, false);
-        self.last_emit = Instant::now();
-    }
-
-    fn should_emit(&self) -> bool {
-        if self.processed_samples >= self.total_samples {
-            return true;
-        }
-        if self.processed_samples == 1 {
-            return true;
-        }
-        self.last_emit.elapsed() >= REPLAY_PROGRESS_MIN_INTERVAL
     }
 
     fn emit(&self, output_samples: u64, filtered_stack_samples: u64, finished: bool) {
@@ -642,28 +661,18 @@ impl<'a> PerfReplayProgress<'a> {
 }
 
 fn flush_prepared_samples(
-    collector: &mut dyn Collector,
-    reader: &PerfSpoolReader,
-    symbolizer: &mut PerfSymbolizer,
-    stack_cache: &mut FxHashMap<(i32, u32), Option<Rc<FrameList>>>,
-    prepared_key: &mut Option<(i32, u64, u32)>,
-    prepared: &mut Vec<ReplaySampleInfo>,
+    collector: &mut PreparedReplay,
+    prepared_key: &mut Option<(i32, u64, PreparedStackId)>,
+    prepared: &mut PreparedSampleBatch,
 ) -> Result<()> {
-    let Some((process_id, thread_id, stack_id)) = prepared_key.take() else {
+    let Some((_, _, stack)) = prepared_key.take() else {
         return Ok(());
     };
     if prepared.is_empty() {
         return Ok(());
     }
 
-    let Some(frame_list) =
-        frame_list_for_stack(reader, symbolizer, process_id, stack_id, stack_cache)?
-    else {
-        prepared.clear();
-        return Ok(());
-    };
-    collector.replay_collect_prepared(process_id, thread_id, frame_list.as_ref(), prepared)?;
-    prepared.clear();
+    collector.collect_stack(stack, prepared)?;
     Ok(())
 }
 
@@ -672,16 +681,16 @@ fn build_collector(
     root_pid: i32,
     start_timestamp_us: u64,
     sample_interval_us: u64,
-) -> Result<Box<dyn Collector>> {
+) -> Result<PreparedReplay> {
     let filter_runtime = !options.show_python_runtime;
     let sample_interval = std::num::NonZeroU64::new(sample_interval_us);
-    let collector: Box<dyn Collector> = match options.format {
-        PerfOutputFormat::Flamegraph => Box::new(
+    let collector = match options.format {
+        PerfOutputFormat::Flamegraph => PreparedReplay::from(
             FlamegraphCollector::new(root_pid)
                 .with_filter_python_runtime(filter_runtime)
                 .with_full_filenames(options.full_filenames),
         ),
-        PerfOutputFormat::Binary => Box::new(
+        PerfOutputFormat::Binary => PreparedReplay::from(
             BinaryCollector::new(
                 &options.output,
                 (0, 0, 0),
@@ -692,7 +701,7 @@ fn build_collector(
             .map_err(|err| output_error(&options.output, err))?
             .with_filter_python_runtime(filter_runtime),
         ),
-        PerfOutputFormat::Gecko => Box::new(
+        PerfOutputFormat::Gecko => PreparedReplay::from(
             GeckoCollector::with_options(
                 &options.output,
                 start_timestamp_us,
@@ -705,19 +714,19 @@ fn build_collector(
             .map_err(|err| output_error(&options.output, err))?
             .with_filter_python_runtime(filter_runtime),
         ),
-        PerfOutputFormat::Speedscope => Box::new(
+        PerfOutputFormat::Speedscope => PreparedReplay::from(
             SpeedscopeCollector::new(&options.output, sample_interval)
                 .map_err(|err| output_error(&options.output, err))?
                 .with_filter_python_runtime(filter_runtime)
                 .with_full_filenames(options.full_filenames),
         ),
-        PerfOutputFormat::Chrometrace => Box::new(
+        PerfOutputFormat::Chrometrace => PreparedReplay::from(
             ChrometraceCollector::new(&options.output, start_timestamp_us, sample_interval)
                 .map_err(|err| output_error(&options.output, err))?
                 .with_filter_python_runtime(filter_runtime)
                 .with_full_filenames(options.full_filenames),
         ),
-        PerfOutputFormat::Stackcollapse => Box::new(
+        PerfOutputFormat::Stackcollapse => PreparedReplay::from(
             StackCollapseCollector::new()
                 .with_filter_python_runtime(filter_runtime)
                 .with_full_filenames(options.full_filenames),
@@ -726,44 +735,38 @@ fn build_collector(
     Ok(collector)
 }
 
-fn frame_list_for_stack(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedPreparedStack {
+    Rejected,
+    Filtered,
+    Prepared(PreparedStackId),
+}
+
+enum StackLookup {
+    Cached(CachedPreparedStack),
+    Resolved(FrameList),
+}
+
+fn resolve_frame_list(
     reader: &PerfSpoolReader,
     symbolizer: &mut PerfSymbolizer,
-    process_id: i32,
-    stack_id: u32,
-    stack_cache: &mut FxHashMap<(i32, u32), Option<Rc<FrameList>>>,
-) -> Result<Option<Rc<FrameList>>> {
-    let key = (process_id, stack_id);
-    if let Some(cached) = stack_cache.get(&key) {
-        return Ok(cached.as_ref().map(Rc::clone));
-    }
-
-    let raw_frames = reader
-        .stack_frame_refs(stack_id)?
-        .copied()
-        .collect::<Vec<_>>();
-    if !has_usable_stack_frames(&raw_frames) {
-        stack_cache.insert(key, None);
+    sample_stack: SampleStack<'_>,
+) -> Result<Option<FrameList>> {
+    if !has_usable_stack_frames(reader.stack_frame_refs(sample_stack.sample.stack_id)?) {
         return Ok(None);
     }
 
-    let mut frames = Vec::with_capacity(raw_frames.len());
-    symbolizer.for_each_resolved_frame_slice(process_id, &raw_frames, |frame| {
+    let mut frames = Vec::with_capacity(sample_stack.frames.len());
+    symbolizer.for_each_sample_stack_without_stack_cache(sample_stack, |frame| {
         frames.push(convert_frame(frame));
     });
 
-    let frame_list = if should_filter_stack_sample(&frames) {
-        None
-    } else {
-        Some(Rc::new(FrameList::from_hybrid(frames)))
-    };
-    stack_cache.insert(key, frame_list.clone());
-    Ok(frame_list)
+    Ok((!should_filter_stack_sample(&frames)).then(|| FrameList::from_hybrid(frames)))
 }
 
-fn has_usable_stack_frames(frames: &[FrameRecord]) -> bool {
+fn has_usable_stack_frames<'a>(frames: impl IntoIterator<Item = &'a FrameRecord>) -> bool {
     frames
-        .iter()
+        .into_iter()
         .any(|frame| !frame.is_truncated_stack_marker())
 }
 
@@ -859,16 +862,41 @@ struct ChrononNativeSymbolizer {
     symbols_buf: Vec<chronon_native_engine::SymbolsRc>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum ChrononNativeSymbolizerInitError {
+    #[error("invalid process id {pid}")]
+    InvalidProcessId { pid: i32 },
+    #[error(transparent)]
+    NativeEngine(#[from] chronon_native_engine::Error),
+}
+
 impl ChrononNativeSymbolizer {
-    fn new(pid: i32, shared_symbol_maps: SharedSymbolMapsRef) -> Self {
-        Self {
-            inner: SymbolizerWrapper::with_shared_symbol_maps(
-                u32::try_from(pid).unwrap_or(0),
-                Some(shared_symbol_maps),
-            )
-            .ok(),
-            symbols_buf: Vec::with_capacity(1),
+    fn new(pid: i32, shared_symbol_maps: SharedSymbolMaps) -> Self {
+        match Self::try_new(pid, shared_symbol_maps) {
+            Ok(symbolizer) => symbolizer,
+            Err(error) => {
+                tracing::warn!(pid, error = %error, "native symbolizer initialization failed");
+                Self {
+                    inner: None,
+                    symbols_buf: Vec::new(),
+                }
+            }
         }
+    }
+
+    fn try_new(
+        pid: i32,
+        shared_symbol_maps: SharedSymbolMaps,
+    ) -> std::result::Result<Self, ChrononNativeSymbolizerInitError> {
+        let pid = u32::try_from(pid)
+            .map_err(|_| ChrononNativeSymbolizerInitError::InvalidProcessId { pid })?;
+        Ok(Self {
+            inner: Some(SymbolizerWrapper::with_shared_symbol_maps(
+                pid,
+                shared_symbol_maps,
+            )?),
+            symbols_buf: Vec::with_capacity(1),
+        })
     }
 }
 
@@ -899,11 +927,11 @@ impl NativeSymbolizer for ChrononNativeSymbolizer {
 /// binaries, though, so the factory hands each one the same symbol-map cache:
 /// a 40-worker tree then loads libpython's debug info once instead of 40 times.
 fn native_symbolizer_factory() -> impl FnMut(i32) -> Box<dyn NativeSymbolizer> {
-    let shared_symbol_maps = SharedSymbolMaps::new_ref();
+    let shared_symbol_maps = SharedSymbolMaps::new();
     move |pid| {
         Box::new(ChrononNativeSymbolizer::new(
             pid,
-            Rc::clone(&shared_symbol_maps),
+            shared_symbol_maps.clone(),
         ))
     }
 }
@@ -966,6 +994,28 @@ impl From<nix::sys::wait::WaitStatus> for PerfExitStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abandoned_spool_cleanup_requires_positive_exit_evidence() {
+        use chronon_process::state::ProcessLiveness;
+
+        assert!(should_reap_spool(Some(ProcessLiveness::Gone)));
+        assert!(!should_reap_spool(Some(ProcessLiveness::Alive)));
+        assert!(!should_reap_spool(None));
+        assert_eq!(spool_owner_liveness(u32::MAX), None);
+    }
+
+    #[test]
+    fn native_symbolizer_rejects_negative_process_id() {
+        let Err(error) = ChrononNativeSymbolizer::try_new(-1, SharedSymbolMaps::new()) else {
+            panic!("negative process id was accepted");
+        };
+
+        assert!(matches!(
+            error,
+            ChrononNativeSymbolizerInitError::InvalidProcessId { pid: -1 }
+        ));
+    }
 
     fn perf_run_options(inherit_child_processes: bool) -> PerfRunOptions {
         PerfRunOptions {

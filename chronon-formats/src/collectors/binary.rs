@@ -19,19 +19,30 @@ use super::binary_format::{
     Result as BinaryResult, StatusFlags, WriteOptions,
 };
 use super::capture::CaptureMetadata;
+use super::prepared_replay::ReplayStrategy;
 use super::stacks::{FrameFilters, ImportlibFrameCache};
 use super::utils::{TemporaryFileGuard, ThreadKey};
 
-use super::{Collector, SampleInterval, SampleRun};
+use super::{Collector, ReplaySampleInfo, SampleInterval, SampleRun};
 
 const STACK_CACHE_CAPACITY: usize = 4096;
 // Bound retained stack storage independently of the number of cached threads.
 const STACK_CACHE_MAX_FRAME_SLOTS: usize = 65_536;
 
 enum CachedFrameKey {
-    Python { func: Rc<str>, file: Rc<str> },
-    NativeSymbol { name: Rc<str>, file: Rc<str> },
-    NativeAddress(u64),
+    Python {
+        func: Rc<str>,
+        file: Rc<str>,
+    },
+    NativeSymbol {
+        name: Rc<str>,
+        file: Rc<str>,
+        kind: NativeFrameKind,
+    },
+    NativeAddress {
+        pc: u64,
+        kind: NativeFrameKind,
+    },
 }
 
 impl CachedFrameKey {
@@ -45,8 +56,12 @@ impl CachedFrameKey {
                 Some(symbol) => Self::NativeSymbol {
                     name: Rc::clone(&symbol.name),
                     file: Rc::clone(symbol.file.as_ref().unwrap_or(&symbol.module)),
+                    kind: frame.kind,
                 },
-                None => Self::NativeAddress(frame.pc),
+                None => Self::NativeAddress {
+                    pc: frame.pc,
+                    kind: frame.kind,
+                },
             },
         }
     }
@@ -56,13 +71,13 @@ impl CachedFrameKey {
             (Self::Python { func, file }, FrameRef::Python(frame)) => {
                 func == &frame.func_name && file == &frame.file_name
             }
-            (Self::NativeSymbol { name, file }, FrameRef::Native(frame)) => {
+            (Self::NativeSymbol { name, file, kind }, FrameRef::Native(frame)) => {
                 frame.symbol.as_ref().is_some_and(|symbol| {
                     name == &symbol.name && file == symbol.file.as_ref().unwrap_or(&symbol.module)
-                })
+                }) && kind == &frame.kind
             }
-            (Self::NativeAddress(pc), FrameRef::Native(frame)) => {
-                frame.symbol.is_none() && *pc == frame.pc
+            (Self::NativeAddress { pc, kind }, FrameRef::Native(frame)) => {
+                frame.symbol.is_none() && *pc == frame.pc && kind == &frame.kind
             }
             _ => false,
         }
@@ -234,9 +249,8 @@ impl BinaryCollector {
         timestamp_us: u64,
         frame_list: &FrameList,
         status: StatusFlags,
-    ) -> BinaryResult<()> {
+    ) -> BinaryResult<bool> {
         self.frame_indices.clear();
-
         let thread_id = chronon_unwind::NativeThreadId::try_from(thread_id)
             .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;
         let process_id = ProfileProcessId::try_from(process_id)?;
@@ -245,11 +259,10 @@ impl BinaryCollector {
         self.update_cached_stack(&mut cached_stack, frame_list)?;
 
         if self.frame_indices.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         self.stack_cache.insert(owner, cached_stack);
-
         self.writer.write_sample_raw(
             thread_id,
             process_id,
@@ -257,7 +270,14 @@ impl BinaryCollector {
             status,
             &self.frame_indices,
         )?;
-        Ok(())
+        Ok(true)
+    }
+
+    fn intern_replay_frame_list(&mut self, frame_list: &FrameList) -> BinaryResult<bool> {
+        self.frame_indices.clear();
+        let mut cached_stack = CachedStack::default();
+        self.update_cached_stack(&mut cached_stack, frame_list)?;
+        Ok(!self.frame_indices.is_empty())
     }
 
     #[inline]
@@ -320,14 +340,60 @@ impl BinaryCollector {
                     symbol.file.as_deref().unwrap_or(symbol.module.as_ref())
                 });
                 let display_name = FrameRef::Native(frame).display_name();
-                self.writer.intern_native_frame_with_position(
+                let kind = match frame.kind {
+                    NativeFrameKind::Native => FrameKind::Native,
+                    NativeFrameKind::Kernel => FrameKind::Kernel,
+                };
+                self.writer.intern_frame_with_position_and_kind(
                     file_name,
                     display_name.as_ref(),
                     position,
+                    kind,
                 )?
             }
         };
         Ok((position, index))
+    }
+}
+
+impl ReplayStrategy for BinaryCollector {
+    type State = ();
+    type Stack = Box<[u32]>;
+    type Error = BinaryError;
+
+    fn prepare_stack(
+        &mut self,
+        _state: &mut Self::State,
+        frame_list: &FrameList,
+    ) -> BinaryResult<Option<Self::Stack>> {
+        if !self.intern_replay_frame_list(frame_list)? {
+            return Ok(None);
+        }
+        Ok(Some(self.frame_indices.clone().into_boxed_slice()))
+    }
+
+    fn collect_stack(
+        &mut self,
+        _state: &mut Self::State,
+        process_id: i32,
+        thread_id: u64,
+        _stack_id: super::PreparedStackId,
+        frame_indices: &Self::Stack,
+        samples: &[ReplaySampleInfo],
+    ) -> BinaryResult<()> {
+        let thread_id = chronon_unwind::NativeThreadId::try_from(thread_id)
+            .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;
+        let process_id = ProfileProcessId::try_from(process_id)?;
+        for sample in samples {
+            self.writer.write_sample_raw(
+                thread_id,
+                process_id,
+                sample.timestamp_us,
+                sample.status.into(),
+                frame_indices,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -413,7 +479,10 @@ mod tests {
     fn stack_with_capacity(frame_slots: usize) -> CachedStack {
         let mut frames = Vec::with_capacity(frame_slots);
         frames.push(CachedFrame {
-            key: CachedFrameKey::NativeAddress(1),
+            key: CachedFrameKey::NativeAddress {
+                pc: 1,
+                kind: NativeFrameKind::Native,
+            },
             position: ProfileFramePosition::line_only(-1),
             index: 0,
         });

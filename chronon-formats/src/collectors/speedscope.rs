@@ -10,13 +10,14 @@ use chronon_unwind::{FrameList, FrameRef};
 
 use super::capture::{CaptureMetadata, ProcessNames};
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
+use super::prepared_replay::ReplayStrategy;
 use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
 use super::utils::{
     read_u32, read_u64_opt, remove_file_quiet, write_atomic, write_capture_metadata_json,
     write_escaped_json, Separator, ThreadKey,
 };
 use super::FrameFilters;
-use super::{Collector, OpcodeLabels, SampleRun};
+use super::{Collector, OpcodeLabels, ReplaySampleInfo, SampleRun};
 const THREAD_SPOOL_MAGIC: &[u8] = b"CHSSTSPL2";
 
 type SpeedscopeFrame = FrameMetadata<()>;
@@ -246,6 +247,14 @@ impl SpeedscopeCollector {
         Ok(())
     }
 
+    fn process_frame_list(&mut self, frame_list: &FrameList) -> io::Result<()> {
+        match self.opcode_labels.clone() {
+            Some(labels) => self
+                .process_frames(labels.expand_flamegraph(frame_list.iter_all_flamegraph_order())),
+            None => self.process_frames(frame_list.iter_all_flamegraph_order()),
+        }
+    }
+
     fn write_frames_json(
         frames: &[SpeedscopeFrame],
         full_filenames: bool,
@@ -384,6 +393,50 @@ impl SpeedscopeCollector {
     }
 }
 
+impl ReplayStrategy for SpeedscopeCollector {
+    type State = ();
+    type Stack = Box<[u32]>;
+    type Error = io::Error;
+
+    fn prepare_stack(
+        &mut self,
+        _state: &mut Self::State,
+        frame_list: &FrameList,
+    ) -> io::Result<Option<Self::Stack>> {
+        if frame_list.is_empty() {
+            return Ok(None);
+        }
+        self.process_frame_list(frame_list)?;
+        if self.sample_buf.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.sample_buf.clone().into_boxed_slice()))
+    }
+
+    fn collect_stack(
+        &mut self,
+        _state: &mut Self::State,
+        process_id: i32,
+        thread_id: u64,
+        _stack_id: super::PreparedStackId,
+        frames: &Self::Stack,
+        samples: &[ReplaySampleInfo],
+    ) -> io::Result<()> {
+        let profile = Self::get_or_create_profile(
+            &mut self.profiles,
+            &self.spool_dir,
+            &self.process_names,
+            process_id,
+            thread_id,
+        )?;
+        for sample in samples {
+            profile.push_sample(sample.timestamp_us, self.sample_interval_us, frames)?;
+            self.sample_count += 1;
+        }
+        Ok(())
+    }
+}
+
 impl Collector for SpeedscopeCollector {
     fn collect(
         &mut self,
@@ -397,11 +450,7 @@ impl Collector for SpeedscopeCollector {
             return Ok(());
         }
 
-        match self.opcode_labels.clone() {
-            Some(labels) => self
-                .process_frames(labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()))?,
-            None => self.process_frames(frame_list.iter_all_flamegraph_order())?,
-        }
+        self.process_frame_list(frame_list)?;
         if self.sample_buf.is_empty() {
             return Ok(());
         }

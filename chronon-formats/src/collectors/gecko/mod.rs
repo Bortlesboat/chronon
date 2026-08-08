@@ -53,13 +53,14 @@ use chronon_unwind::ThreadStatus;
 use chronon_unwind::{FrameInfo, FrameList, FrameRef};
 
 use super::capture::{CaptureMetadata, ProcessNames};
+use super::prepared_replay::ReplayStrategy;
 use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
 use super::utils::{
     read_i32, read_u64, read_u64_opt, remove_file_quiet, sidecar_path, stream_file,
     unknown_pc_name, write_atomic, write_capture_metadata_json, write_escaped_json, Separator,
     ThreadKey,
 };
-use super::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo, SampleRun};
+use super::{Collector, FrameFilters, OpcodeLabels, PreparedStackId, ReplaySampleInfo, SampleRun};
 
 use state::{PendingMarker as InternalPendingMarker, ThreadState, FINAL_MARKER_NAMES};
 use strings::StringTable as InternalStringTable;
@@ -427,13 +428,13 @@ impl GeckoCollector {
         Ok(())
     }
 
-    fn process_and_add_sample<'a>(
+    fn process_and_add_sample(
         &mut self,
         process_id: i32,
         tid: u64,
         timestamp_us: u64,
         time_ms: f64,
-        frames: impl Iterator<Item = FrameRef<'a>>,
+        frame_list: &FrameList,
         status: ThreadStatus,
     ) -> io::Result<()> {
         self.observe_thread_status(process_id, tid, status, time_ms)?;
@@ -443,15 +444,18 @@ impl GeckoCollector {
         }
 
         let mut frame_data = std::mem::take(&mut self.frame_data_buf);
-        self.collect_frame_data_into(frames, &mut frame_data)?;
-        let result = self.add_sample_with_stack_data(
-            process_id,
-            tid,
-            timestamp_us,
-            time_ms,
-            &frame_data,
-            status,
-        );
+        let result = self
+            .collect_frame_list_data(frame_list, &mut frame_data)
+            .and_then(|()| {
+                self.add_sample_with_stack_data(
+                    process_id,
+                    tid,
+                    timestamp_us,
+                    time_ms,
+                    &frame_data,
+                    status,
+                )
+            });
         self.frame_data_buf = frame_data;
         result
     }
@@ -473,11 +477,28 @@ impl GeckoCollector {
         }
 
         let thread_key = ThreadKey::new(process_id, tid);
+        let stack_idx = {
+            let thread = self
+                .threads
+                .get_mut(&thread_key)
+                .ok_or_else(|| io::Error::other("thread state was not initialized"))?;
+            Self::build_stack_idx(&mut thread.data, frame_data.iter())?
+        };
+        self.add_sample_with_stack_idx(thread_key, timestamp_us, time_ms, stack_idx, status)
+    }
+
+    fn add_sample_with_stack_idx(
+        &mut self,
+        thread_key: ThreadKey,
+        timestamp_us: u64,
+        time_ms: f64,
+        stack_idx: Option<StackIdx>,
+        status: ThreadStatus,
+    ) -> io::Result<()> {
         let thread = self
             .threads
             .get_mut(&thread_key)
             .ok_or_else(|| io::Error::other("thread state was not initialized"))?;
-        let stack_idx = Self::build_stack_idx(&mut thread.data, frame_data)?;
         let created_sample = thread.push_sample(
             &self.spool_dir,
             thread_key,
@@ -521,26 +542,22 @@ impl GeckoCollector {
         }
 
         let mut frame_data = std::mem::take(&mut self.frame_data_buf);
-        match self.opcode_labels.clone() {
-            Some(labels) => self.collect_frame_data_into(
-                labels.expand_stack(frame_list.iter_all()),
-                &mut frame_data,
-            ),
-            None => self.collect_frame_data_into(frame_list.iter_all(), &mut frame_data),
-        }?;
-
-        let result = samples.iter().try_for_each(|sample| {
-            let elapsed_us = sample.timestamp_us.saturating_sub(self.start_timestamp_us);
-            let time_ms = elapsed_us as f64 / 1000.0;
-            self.add_sample_with_stack_data(
-                process_id,
-                tid,
-                elapsed_us,
-                time_ms,
-                &frame_data,
-                sample.status,
-            )
-        });
+        let result = self
+            .collect_frame_list_data(frame_list, &mut frame_data)
+            .and_then(|()| {
+                samples.iter().try_for_each(|sample| {
+                    let elapsed_us = sample.timestamp_us.saturating_sub(self.start_timestamp_us);
+                    let time_ms = elapsed_us as f64 / 1000.0;
+                    self.add_sample_with_stack_data(
+                        process_id,
+                        tid,
+                        elapsed_us,
+                        time_ms,
+                        &frame_data,
+                        sample.status,
+                    )
+                })
+            });
         self.frame_data_buf = frame_data;
         result
     }
@@ -601,12 +618,12 @@ impl GeckoCollector {
         true
     }
 
-    fn build_stack_idx(
+    fn build_stack_idx<'a>(
         thread: &mut InternalThreadData,
-        frame_data: &[FrameData],
+        frame_data: impl DoubleEndedIterator<Item = &'a FrameData>,
     ) -> io::Result<Option<StackIdx>> {
         let mut prefix: Option<StackIdx> = None;
-        for fd in frame_data.iter().rev() {
+        for fd in frame_data.rev() {
             prefix = Some(match fd {
                 FrameData::Python {
                     name_idx,
@@ -676,6 +693,19 @@ impl GeckoCollector {
             out.push(frame_data);
         }
         Ok(())
+    }
+
+    fn collect_frame_list_data(
+        &mut self,
+        frame_list: &FrameList,
+        out: &mut Vec<FrameData>,
+    ) -> io::Result<()> {
+        match self.opcode_labels.clone() {
+            Some(labels) => {
+                self.collect_frame_data_into(labels.expand_stack(frame_list.iter_all()), out)
+            }
+            None => self.collect_frame_data_into(frame_list.iter_all(), out),
+        }
     }
 
     fn python_frame_data(&mut self, frame: &FrameInfo) -> io::Result<FrameData> {
@@ -1234,6 +1264,105 @@ enum FrameData {
     },
 }
 
+#[derive(Default)]
+pub(super) struct GeckoReplayState {
+    frames: Vec<FrameData>,
+    frame_index: FxHashMap<FrameData, u32>,
+    thread_stacks: FxHashMap<(PreparedStackId, ThreadKey), Option<StackIdx>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum GeckoReplayError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("prepared Gecko frame table exceeds u32::MAX")]
+    FrameTableOverflow,
+    #[error("Gecko thread {process_id}:{thread_id} was not prepared")]
+    ThreadNotPrepared { process_id: i32, thread_id: u64 },
+}
+
+impl ReplayStrategy for GeckoCollector {
+    type State = GeckoReplayState;
+    type Stack = Box<[u32]>;
+    type Error = GeckoReplayError;
+
+    fn prepare_stack(
+        &mut self,
+        state: &mut Self::State,
+        frame_list: &FrameList,
+    ) -> Result<Option<Self::Stack>, Self::Error> {
+        let mut frame_data = std::mem::take(&mut self.frame_data_buf);
+        let result = (|| {
+            self.collect_frame_list_data(frame_list, &mut frame_data)?;
+            if frame_data.is_empty() {
+                return Ok(None);
+            }
+            let mut prepared_stack = Vec::with_capacity(frame_data.len());
+            for frame in &frame_data {
+                let frame_idx = if let Some(&frame_idx) = state.frame_index.get(frame) {
+                    frame_idx
+                } else {
+                    let frame_idx = u32::try_from(state.frames.len())
+                        .map_err(|_| GeckoReplayError::FrameTableOverflow)?;
+                    state.frames.push(*frame);
+                    state.frame_index.insert(*frame, frame_idx);
+                    frame_idx
+                };
+                prepared_stack.push(frame_idx);
+            }
+            Ok(Some(prepared_stack.into_boxed_slice()))
+        })();
+        self.frame_data_buf = frame_data;
+        result
+    }
+
+    fn collect_stack(
+        &mut self,
+        state: &mut Self::State,
+        process_id: i32,
+        tid: u64,
+        stack_id: PreparedStackId,
+        stack: &Self::Stack,
+        samples: &[ReplaySampleInfo],
+    ) -> Result<(), Self::Error> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let thread_key = ThreadKey::new(process_id, tid);
+        let cache_key = (stack_id, thread_key);
+        let stack_idx = if let Some(stack_idx) = state.thread_stacks.get(&cache_key) {
+            *stack_idx
+        } else {
+            let thread =
+                self.threads
+                    .get_mut(&thread_key)
+                    .ok_or(GeckoReplayError::ThreadNotPrepared {
+                        process_id,
+                        thread_id: tid,
+                    })?;
+            let frame_data = stack
+                .iter()
+                .map(|&frame_idx| &state.frames[frame_idx as usize]);
+            let stack_idx = Self::build_stack_idx(&mut thread.data, frame_data)?;
+            state.thread_stacks.insert(cache_key, stack_idx);
+            stack_idx
+        };
+
+        for sample in samples {
+            let elapsed_us = sample.timestamp_us.saturating_sub(self.start_timestamp_us);
+            let time_ms = elapsed_us as f64 / 1000.0;
+            self.add_sample_with_stack_idx(
+                thread_key,
+                elapsed_us,
+                time_ms,
+                stack_idx,
+                sample.status,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 impl Collector for GeckoCollector {
     fn collect(
         &mut self,
@@ -1246,24 +1375,9 @@ impl Collector for GeckoCollector {
         let elapsed_us = timestamp_us.saturating_sub(self.start_timestamp_us);
         // Microsecond timestamps converted to millisecond f64 for Gecko metadata and markers.
         let time_ms = elapsed_us as f64 / 1000.0;
-        match self.opcode_labels.clone() {
-            Some(labels) => self.process_and_add_sample(
-                process_id,
-                thread_id,
-                elapsed_us,
-                time_ms,
-                labels.expand_stack(frame_list.iter_all()),
-                status,
-            ),
-            None => self.process_and_add_sample(
-                process_id,
-                thread_id,
-                elapsed_us,
-                time_ms,
-                frame_list.iter_all(),
-                status,
-            ),
-        }
+        self.process_and_add_sample(
+            process_id, thread_id, elapsed_us, time_ms, frame_list, status,
+        )
     }
 
     fn collect_run(

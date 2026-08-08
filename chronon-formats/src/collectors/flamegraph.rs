@@ -55,6 +55,8 @@ fn flamegraph_subtitle(metadata: &CaptureMetadata) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("  "))
 }
 
+super::prepared_replay::impl_count_replay_strategy!(FlamegraphCollector);
+
 impl Collector for FlamegraphCollector {
     super::stack_count_collector!();
 

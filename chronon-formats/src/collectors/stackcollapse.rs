@@ -51,6 +51,8 @@ impl StackCollapseCollector {
     }
 }
 
+super::prepared_replay::impl_count_replay_strategy!(StackCollapseCollector);
+
 impl Default for StackCollapseCollector {
     fn default() -> Self {
         Self::new()
@@ -94,5 +96,76 @@ impl Collector for StackCollapseCollector {
 
     fn snapshot(&mut self, output: &str) -> io::Result<()> {
         self.write_collapsed(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collectors::{PreparedReplay, PreparedSampleBatch, ReplaySampleInfo};
+    use chronon_unwind::{FrameInfo, FrameList, LocationInfo, ThreadStatus};
+
+    fn frame_list() -> FrameList {
+        FrameList::owned(vec![FrameInfo {
+            file_name: "worker.py".into(),
+            location: LocationInfo {
+                lineno: 12,
+                end_lineno: 12,
+                column: 0,
+                end_column: 0,
+            },
+            func_name: "work".into(),
+            opcode: None,
+            is_entry: false,
+            basename_start: 0,
+        }])
+    }
+
+    #[test]
+    fn prepared_replay_matches_normal_collection() {
+        let temp = tempfile::tempdir().unwrap();
+        let normal_path = temp.path().join("normal.collapsed");
+        let prepared_path = temp.path().join("prepared.collapsed");
+        let frames = frame_list();
+        let samples = [
+            ReplaySampleInfo {
+                timestamp_us: 10,
+                status: ThreadStatus::UNKNOWN,
+            },
+            ReplaySampleInfo {
+                timestamp_us: 20,
+                status: ThreadStatus::UNKNOWN,
+            },
+        ];
+
+        let mut normal = StackCollapseCollector::new();
+        for sample in samples {
+            normal
+                .collect(1, 2, sample.timestamp_us, &frames, sample.status)
+                .unwrap();
+        }
+        Box::new(normal)
+            .finish(normal_path.to_str().unwrap())
+            .unwrap();
+
+        let mut prepared = PreparedReplay::from(StackCollapseCollector::new());
+        let stack = prepared.prepare_stack(&frames).unwrap().unwrap();
+        let mut prepared_samples = PreparedSampleBatch::with_capacity(samples.len());
+        for sample in samples {
+            let sample = prepared
+                .prepare_sample(1, 2, sample.timestamp_us, sample.status)
+                .unwrap()
+                .unwrap();
+            prepared_samples.push(sample).unwrap();
+        }
+        prepared
+            .collect_stack(stack, &mut prepared_samples)
+            .unwrap();
+        prepared.finish(prepared_path.to_str().unwrap()).unwrap();
+
+        assert_eq!(
+            std::fs::read(normal_path).unwrap(),
+            std::fs::read(prepared_path).unwrap()
+        );
     }
 }

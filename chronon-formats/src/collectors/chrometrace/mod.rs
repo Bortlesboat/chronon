@@ -14,8 +14,12 @@ use lru::LruCache;
 
 use super::capture::CaptureMetadata;
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
+use super::prepared_replay::ReplayStrategy;
 use super::utils::{write_atomic, TemporaryFileGuard, ThreadKey};
-use super::{is_blocked_syscall_frame, Collector, FrameFilters, OpcodeLabels, SampleRun};
+use super::{
+    is_blocked_syscall_frame, Collector, FrameFilters, OpcodeLabels, PreparedStackId,
+    ReplaySampleInfo, SampleRun,
+};
 use writer::{ThreadTrack, TraceWriter};
 
 const MAX_INTERNED_FRAMES: usize = 4 * 1_024;
@@ -60,13 +64,16 @@ impl StackInterner {
     fn intern<'a>(
         &mut self,
         frames: impl Iterator<Item = FrameRef<'a>>,
-        status: ThreadStatus,
         filters: FrameFilters,
     ) -> io::Result<()> {
         self.sample.clear();
         for frame in frames.filter(|frame| !filters.skip_frame(frame)) {
             self.sample.push(self.frames.intern_ref(frame)?);
         }
+        Ok(())
+    }
+
+    fn append_thread_state(&mut self, status: ThreadStatus) -> io::Result<()> {
         if self.sample.is_empty() {
             return Ok(());
         }
@@ -197,40 +204,32 @@ impl ChrometraceCollector {
         self.stacks = StackInterner::new();
         Ok(())
     }
-}
 
-impl Collector for ChrometraceCollector {
-    fn collect(
+    fn process_frame_list(&mut self, frame_list: &FrameList) -> io::Result<()> {
+        match self.opcode_labels.as_deref() {
+            Some(labels) => self.stacks.intern(
+                labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
+                self.filters,
+            ),
+            None => self
+                .stacks
+                .intern(frame_list.iter_all_flamegraph_order(), self.filters),
+        }
+    }
+
+    fn record_processed_sample(
         &mut self,
         process_id: i32,
         thread_id: u64,
         timestamp_us: u64,
-        frame_list: &FrameList,
         status: ThreadStatus,
     ) -> io::Result<()> {
-        if frame_list.is_empty() {
-            return Ok(());
-        }
-
         if !self.capture_metadata_written {
             self.trace.write_capture_metadata(&self.capture_metadata)?;
             self.capture_metadata_written = true;
         }
 
         let key = ThreadKey::new(process_id, thread_id);
-        self.reset_interning_if_full(key, timestamp_us)?;
-        match self.opcode_labels.as_deref() {
-            Some(labels) => self.stacks.intern(
-                labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
-                status,
-                self.filters,
-            )?,
-            None => {
-                self.stacks
-                    .intern(frame_list.iter_all_flamegraph_order(), status, self.filters)?
-            }
-        }
-
         if self.stacks.sample.is_empty() {
             if let Some(track) = self.threads.get_mut(&key) {
                 if track.has_open_stack() {
@@ -279,6 +278,78 @@ impl Collector for ChrometraceCollector {
         self.threads.put(key, track);
         self.sample_count = self.sample_count.saturating_add(1);
         Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PreparedChrometraceState {
+    sample_key: Option<(PreparedStackId, ThreadStatus)>,
+}
+
+impl ReplayStrategy for ChrometraceCollector {
+    type State = PreparedChrometraceState;
+    type Stack = Box<[u32]>;
+    type Error = io::Error;
+
+    fn prepare_stack(
+        &mut self,
+        state: &mut Self::State,
+        frame_list: &FrameList,
+    ) -> io::Result<Option<Self::Stack>> {
+        if frame_list.is_empty() {
+            return Ok(None);
+        }
+        self.process_frame_list(frame_list)?;
+        state.sample_key = None;
+        Ok(Some(self.stacks.sample.clone().into_boxed_slice()))
+    }
+
+    fn collect_stack(
+        &mut self,
+        state: &mut Self::State,
+        process_id: i32,
+        thread_id: u64,
+        stack_id: PreparedStackId,
+        stack: &Self::Stack,
+        samples: &[ReplaySampleInfo],
+    ) -> io::Result<()> {
+        for sample in samples {
+            let sample_key = (stack_id, sample.status);
+            if state.sample_key != Some(sample_key) {
+                self.stacks.sample.clear();
+                self.stacks.sample.extend_from_slice(stack);
+                self.stacks.append_thread_state(sample.status)?;
+                state.sample_key = Some(sample_key);
+            }
+            self.record_processed_sample(
+                process_id,
+                thread_id,
+                sample.timestamp_us,
+                sample.status,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Collector for ChrometraceCollector {
+    fn collect(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        timestamp_us: u64,
+        frame_list: &FrameList,
+        status: ThreadStatus,
+    ) -> io::Result<()> {
+        if frame_list.is_empty() {
+            return Ok(());
+        }
+
+        let key = ThreadKey::new(process_id, thread_id);
+        self.reset_interning_if_full(key, timestamp_us)?;
+        self.process_frame_list(frame_list)?;
+        self.stacks.append_thread_state(status)?;
+        self.record_processed_sample(process_id, thread_id, timestamp_us, status)
     }
 
     fn collect_run(
@@ -376,7 +447,11 @@ impl Collector for ChrometraceCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon_unwind::{FrameInfo, LocationInfo};
+    use crate::collectors::{PreparedReplay, PreparedSampleBatch};
+    use chronon_unwind::{
+        FrameInfo, HybridFrame, LocationInfo, NativeFrame, NativeSymbol, NativeSymbolFlags,
+        SourceLocation,
+    };
     use perfetto_protos::trace::Trace;
     use perfetto_protos::trace_packet::trace_packet;
     use perfetto_protos::track_event::track_event::Type;
@@ -394,6 +469,78 @@ mod tests {
         }])
     }
 
+    fn native_stack(name: &str, is_python_runtime: bool) -> FrameList {
+        let frame = NativeFrame {
+            pc: 0x1234,
+            sp: 0,
+            symbol: Some(
+                NativeSymbol::with_flags(
+                    name,
+                    SourceLocation::default(),
+                    "libexample.so",
+                    0,
+                    NativeSymbolFlags::default(),
+                )
+                .into(),
+            ),
+            is_python_runtime,
+            kind: Default::default(),
+        };
+        FrameList::from_hybrid(vec![HybridFrame::Native(frame)])
+    }
+
+    fn render_trace(path: &Path, prepared: bool) -> Vec<u8> {
+        let user_stack = native_stack("work", false);
+        let filtered_stack = native_stack("runtime", true);
+        let samples = [
+            (
+                100,
+                &user_stack,
+                ThreadStatus::ON_CPU | ThreadStatus::HAS_GIL,
+            ),
+            (200, &filtered_stack, ThreadStatus::ON_CPU),
+            (300, &user_stack, ThreadStatus::ON_CPU),
+        ];
+        let mut collector = ChrometraceCollector::new(path, 0, std::num::NonZeroU64::new(100))
+            .unwrap()
+            .with_filter_python_runtime(true);
+
+        if prepared {
+            let mut replay = PreparedReplay::from(collector);
+            let mut batch = PreparedSampleBatch::with_capacity(1);
+            let user = replay.prepare_stack(&user_stack).unwrap().unwrap();
+            let first = replay
+                .prepare_sample(1, 2, samples[0].0, samples[0].2)
+                .unwrap()
+                .unwrap();
+            batch.push(first).unwrap();
+            replay.collect_stack(user, &mut batch).unwrap();
+
+            let filtered = replay.prepare_stack(&filtered_stack).unwrap().unwrap();
+            let second = replay
+                .prepare_sample(1, 2, samples[1].0, samples[1].2)
+                .unwrap()
+                .unwrap();
+            batch.push(second).unwrap();
+            replay.collect_stack(filtered, &mut batch).unwrap();
+
+            let third = replay
+                .prepare_sample(1, 2, samples[2].0, samples[2].2)
+                .unwrap()
+                .unwrap();
+            batch.push(third).unwrap();
+            replay.collect_stack(user, &mut batch).unwrap();
+            replay.finish(path.to_str().unwrap()).unwrap();
+        } else {
+            for (timestamp, frames, status) in samples {
+                collector.collect(1, 2, timestamp, frames, status).unwrap();
+            }
+            Box::new(collector).finish(path.to_str().unwrap()).unwrap();
+        }
+
+        std::fs::read(path).unwrap()
+    }
+
     #[test]
     fn syscall_frame_remains_the_leaf_after_gil_state() {
         // GIVEN
@@ -403,12 +550,11 @@ mod tests {
 
         // WHEN
         interner
-            .intern(
-                stack.iter_all_flamegraph_order(),
-                ThreadStatus::empty(),
-                FrameFilters::default(),
-            )
+            .intern(stack.iter_all_flamegraph_order(), FrameFilters::default())
             .expect("intern stack");
+        interner
+            .append_thread_state(ThreadStatus::empty())
+            .expect("append thread state");
 
         // THEN
         let names = interner
@@ -417,6 +563,25 @@ mod tests {
             .map(|index| interner.frames.frames()[*index as usize].name.as_ref())
             .collect::<Vec<_>>();
         assert_eq!(names, ["<module>", "<NO GIL>", "syscall: read(/tmp/input)"]);
+    }
+
+    #[test]
+    fn prepared_replay_preserves_gil_state_and_filtered_gaps() {
+        let temp = tempfile::tempdir().unwrap();
+        let normal = render_trace(&temp.path().join("normal.pftrace"), false);
+        let prepared = render_trace(&temp.path().join("prepared.pftrace"), true);
+
+        assert_eq!(normal, prepared);
+        let trace = Trace::parse_from_bytes(&prepared).unwrap();
+        let names = trace
+            .packet
+            .iter()
+            .filter_map(|packet| packet.interned_data.as_ref())
+            .flat_map(|data| &data.event_names)
+            .filter_map(|event| event.name.as_deref())
+            .collect::<HashSet<_>>();
+        assert!(names.contains("<HAS GIL>"));
+        assert!(names.contains("<NO GIL>"));
     }
 
     #[test]
