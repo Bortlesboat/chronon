@@ -397,7 +397,7 @@ pub(super) fn calculate_sample_interval(target_per_thread_rate: SampleRate) -> O
 }
 
 /// Format rate with appropriate unit (Hz, kHz, MHz)
-fn format_rate(rate: u64) -> String {
+pub(super) fn format_rate(rate: u64) -> String {
     if rate >= 1_000_000 {
         format!("{:.1}MHz", rate as f64 / 1_000_000.0)
     } else if rate >= 1000 {

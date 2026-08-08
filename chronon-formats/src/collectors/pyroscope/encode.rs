@@ -327,7 +327,7 @@ impl RemoteFrame {
         Self {
             name: arc_from_rc(&frame.func_name),
             file: arc_display_path(&frame.file_name, frame.basename_start, full_filenames),
-            line: i64::from(frame.location.lineno),
+            line: frame.location.line().map_or(0, i64::from),
             start_line: 0,
         }
     }

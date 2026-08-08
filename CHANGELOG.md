@@ -24,6 +24,29 @@ page](https://hudson-trading.github.io/chronon/changelog/).
   output formats work, including binary spools that `chronon replay` can
   reprocess with kernel frames intact.
 
+### Changed
+
+- **Frames with no known line number no longer render as line `-1`.** Perf-map
+  and synthetic frames carry no source line, and `-1` was previously emitted
+  verbatim. Collapsed and flamegraph output now write `func (file.py)` instead
+  of `func (file.py:-1)`, which changes the stack identity string. Gecko emits
+  `null` for `lineNumber`/`func_line`, Speedscope omits `line`, and Pyroscope
+  emits pprof's `0`-means-unknown. Real line numbers are unaffected.
+- **`chronon::Frame::line()` returns `None` instead of `Some(-1)`** when a frame
+  has no line, matching the existing `end_line()`, `column()`, and
+  `end_column()` accessors.
+
+### Fixed
+
+- **Concurrent `chronon run --perf` runs sharing one `--output` no longer
+  destroy each other.** The raw perf spool is a sidecar file next to the output;
+  its name now carries the recorder's pid, so two runs no longer truncate one
+  another's spool and fail while decoding it. Spools abandoned by killed runs
+  are swept on the next run.
+- **`chronon run --perf --subprocesses` no longer scales memory with the process
+  count.** Processes running the same binaries now share one loaded copy of
+  each image's debug information.
+
 ## 0.10.0 - 2026-08-04
 
 ### Added

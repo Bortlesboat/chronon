@@ -11,12 +11,52 @@ use super::address::FrameAddr;
 pub const SYNTHETIC_FILENAME: &str = "~";
 
 /// Source code location information.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+///
+/// Every field uses `-1` for "unknown": synthetic frames have no location at
+/// all, and frames recovered from a Python perf map carry a function and file
+/// but no line. Read them through the accessors rather than the raw fields so
+/// the sentinel never reaches output as if it were a real position.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LocationInfo {
     pub lineno: i32,
     pub end_lineno: i32,
     pub column: i32,
     pub end_column: i32,
+}
+
+impl LocationInfo {
+    /// Starting line, or `None` when unknown.
+    #[inline]
+    #[must_use]
+    pub fn line(&self) -> Option<i32> {
+        Self::known(self.lineno)
+    }
+
+    /// Ending line, or `None` when unknown.
+    #[inline]
+    #[must_use]
+    pub fn end_line(&self) -> Option<i32> {
+        Self::known(self.end_lineno)
+    }
+
+    /// Starting column, or `None` when unknown.
+    #[inline]
+    #[must_use]
+    pub fn column(&self) -> Option<i32> {
+        Self::known(self.column)
+    }
+
+    /// Ending column, or `None` when unknown.
+    #[inline]
+    #[must_use]
+    pub fn end_column(&self) -> Option<i32> {
+        Self::known(self.end_column)
+    }
+
+    #[inline]
+    fn known(value: i32) -> Option<i32> {
+        (value >= 0).then_some(value)
+    }
 }
 
 /// Python stack frame information.

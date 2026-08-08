@@ -611,25 +611,22 @@ impl GeckoCollector {
                 FrameData::Python {
                     name_idx,
                     file_idx,
-                    lineno,
+                    line,
                     column,
-                } => {
-                    let col = (*column >= 0).then_some(*column);
-                    thread.intern_stack_frame(
-                        thread::GeckoFrameArgs {
-                            name_idx: *name_idx,
-                            file_idx: *file_idx,
-                            resource_name_idx: *file_idx,
-                            line: Some(*lineno),
-                            column: col,
-                            func_line: Some(*lineno),
-                            func_column: None,
-                            address: None,
-                            category: Category::Python,
-                        },
-                        prefix,
-                    )?
-                }
+                } => thread.intern_stack_frame(
+                    thread::GeckoFrameArgs {
+                        name_idx: *name_idx,
+                        file_idx: *file_idx,
+                        resource_name_idx: *file_idx,
+                        line: *line,
+                        column: *column,
+                        func_line: *line,
+                        func_column: None,
+                        address: None,
+                        category: Category::Python,
+                    },
+                    prefix,
+                )?,
                 FrameData::Native {
                     name_idx,
                     file_idx,
@@ -691,8 +688,8 @@ impl GeckoCollector {
         Ok(FrameData::Python {
             name_idx,
             file_idx,
-            lineno: frame.location.lineno,
-            column: frame.location.column,
+            line: frame.location.line(),
+            column: frame.location.column(),
         })
     }
 
@@ -1220,8 +1217,9 @@ enum FrameData {
     Python {
         name_idx: StringIdx,
         file_idx: StringIdx,
-        lineno: i32,
-        column: i32,
+        /// `None` when the source position is unknown.
+        line: Option<i32>,
+        column: Option<i32>,
     },
     Native {
         name_idx: StringIdx,

@@ -32,7 +32,9 @@ fn write_collapsed_component(component: &str, buf: &mut String) {
 
 /// Write a Python frame in collapsed format for flamegraph output.
 ///
-/// Format: "`func_name` (filename:line)" or just "`func_name`" for synthetic frames.
+/// Format: "`func_name` (filename:line)", "`func_name` (filename)" when the
+/// line is unknown (negative, as with perf-map frames), or just "`func_name`"
+/// for synthetic frames.
 #[inline]
 pub(crate) fn write_python_frame_collapsed(
     func_name: &str,
@@ -45,9 +47,17 @@ pub(crate) fn write_python_frame_collapsed(
     if !is_synthetic && !basename.is_empty() {
         buf.push_str(" (");
         write_collapsed_component(basename, buf);
-        buf.push(':');
-        buf.push_str(itoa::Buffer::new().format(lineno));
+        write_optional_line(buf, (lineno >= 0).then_some(lineno));
         buf.push(')');
+    }
+}
+
+/// Append `:line` when the line is known, and nothing when it is not.
+#[inline]
+fn write_optional_line(buf: &mut String, line: Option<i32>) {
+    if let Some(line) = line {
+        buf.push(':');
+        buf.push_str(itoa::Buffer::new().format(line));
     }
 }
 
@@ -64,10 +74,7 @@ pub(crate) fn write_native_frame_collapsed(
     write_collapsed_component(func_name, buf);
     buf.push_str(" [");
     write_collapsed_component(module_basename, buf);
-    if let Some(line) = line {
-        buf.push(':');
-        buf.push_str(itoa::Buffer::new().format(line));
-    }
+    write_optional_line(buf, line);
     buf.push(']');
 }
 
@@ -164,9 +171,18 @@ mod tests {
 
     #[test]
     fn test_python_frame_collapsed_negative_line() {
+        // Perf-map frames carry no line info; `-1` means unknown and must not
+        // be rendered as if it were a real line number.
         let mut buf = String::new();
         write_python_frame_collapsed("unknown", "file.py", -1, false, &mut buf);
-        assert_eq!(buf, "unknown (file.py:-1)");
+        assert_eq!(buf, "unknown (file.py)");
+    }
+
+    #[test]
+    fn test_python_frame_collapsed_zero_line_is_kept() {
+        let mut buf = String::new();
+        write_python_frame_collapsed("mod", "file.py", 0, false, &mut buf);
+        assert_eq!(buf, "mod (file.py:0)");
     }
 
     #[test]

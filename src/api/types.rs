@@ -62,12 +62,12 @@ impl Frame {
         }
     }
 
-    /// Get the line number.
+    /// Get the line number (`None` when unknown, i.e. `-1`).
     #[inline]
     #[must_use]
     pub fn line(&self) -> Option<i32> {
         match self {
-            Frame::Python { line, .. } => Some(*line),
+            Frame::Python { line, .. } => (*line >= 0).then_some(*line),
             Frame::Native { line, .. } => *line,
         }
     }
@@ -82,50 +82,32 @@ impl Frame {
         }
     }
 
-    /// Get the end line number (Python frames only, -1 if not available).
+    /// Get the end line number (Python frames only; `None` when unknown, i.e. `-1`).
     #[inline]
     #[must_use]
     pub fn end_line(&self) -> Option<i32> {
         match self {
-            Frame::Python { end_line, .. } => {
-                if *end_line >= 0 {
-                    Some(*end_line)
-                } else {
-                    None
-                }
-            }
+            Frame::Python { end_line, .. } => (*end_line >= 0).then_some(*end_line),
             Frame::Native { .. } => None,
         }
     }
 
-    /// Get the column offset (Python frames only, -1 if not available).
+    /// Get the column offset (Python frames only; `None` when unknown, i.e. `-1`).
     #[inline]
     #[must_use]
     pub fn column(&self) -> Option<i32> {
         match self {
-            Frame::Python { column, .. } => {
-                if *column >= 0 {
-                    Some(*column)
-                } else {
-                    None
-                }
-            }
+            Frame::Python { column, .. } => (*column >= 0).then_some(*column),
             Frame::Native { .. } => None,
         }
     }
 
-    /// Get the end column offset (Python frames only, -1 if not available).
+    /// Get the end column offset (Python frames only; `None` when unknown, i.e. `-1`).
     #[inline]
     #[must_use]
     pub fn end_column(&self) -> Option<i32> {
         match self {
-            Frame::Python { end_column, .. } => {
-                if *end_column >= 0 {
-                    Some(*end_column)
-                } else {
-                    None
-                }
-            }
+            Frame::Python { end_column, .. } => (*end_column >= 0).then_some(*end_column),
             Frame::Native { .. } => None,
         }
     }

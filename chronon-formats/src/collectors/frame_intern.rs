@@ -97,8 +97,8 @@ impl<K: Copy> FrameInternTable<K> {
                     module: None,
                     file_basename_start,
                     module_basename_start: 0,
-                    line: Some(frame.location.lineno),
-                    col: (frame.location.column >= 0).then_some(frame.location.column),
+                    line: frame.location.line(),
+                    col: frame.location.column(),
                     offset: None,
                     kind,
                 });

@@ -170,9 +170,11 @@ fn warn_if_rate_clamped(config: &RunConfig) {
         .is_some_and(|rate| rate.get() > kernel_max)
     {
         warn_with(
+            // Both rates render their own unit, so neither gets one appended.
             CliDiagnostic::warning(format!(
-                "Requested rate {} Hz exceeds the kernel limit; sampling at {kernel_max} Hz.",
-                config.rate
+                "Requested rate {} exceeds the kernel limit; sampling at {}.",
+                config.rate,
+                super::config::format_rate(kernel_max)
             ))
             .detail(format!(
                 "`kernel.perf_event_max_sample_rate` = {kernel_max}."
