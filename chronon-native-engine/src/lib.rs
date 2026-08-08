@@ -134,6 +134,8 @@ pub use linux::{CoreModuleLoader, ModuleManager, RDebugReader};
 pub use macos::{find_thread_act, get_thread_identifier, DyldModuleManager, ThreadIdentifierInfo};
 pub(crate) use module_base::ModuleImageBase;
 pub use module_traits::{ModuleInfoRecord, ModuleSource};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use symbols::{SharedSymbolMaps, SharedSymbolMapsRef};
 pub use symbols::{SymModule, SymbolizerWrapper, SymbolsRc};
 pub use types::{
     NativeConfig, NativeFrame, NativeFrameKind, NativeFramehopErrorKind, NativeStack, NativeSymbol,
