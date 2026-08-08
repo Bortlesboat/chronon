@@ -126,6 +126,7 @@ fn options_from_config(config: &RunConfig) -> Result<PerfRunOptions, CliDiagnost
         gecko_skip_idle: config.opts.gecko_skip_idle,
         full_filenames: config.opts.full_filenames,
         show_python_runtime: config.opts.capture.show_python_runtime(),
+        hide_importlib: config.opts.capture.hide_importlib(),
         python_version: (0, 0, 0),
         include_kernel: config.opts.capture.kernel(),
         inherit_child_processes: config.subprocesses,

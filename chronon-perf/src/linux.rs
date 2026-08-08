@@ -711,6 +711,7 @@ fn build_collector(
         PerfOutputFormat::Flamegraph => PreparedReplay::from(
             FlamegraphCollector::new(root_pid)
                 .with_filter_python_runtime(filter_runtime)
+                .with_hide_importlib(options.hide_importlib)
                 .with_full_filenames(options.full_filenames),
         ),
         PerfOutputFormat::Binary => PreparedReplay::from(
@@ -722,7 +723,8 @@ fn build_collector(
                 options.binary_compression,
             )
             .map_err(|err| output_error(&options.output, err))?
-            .with_filter_python_runtime(filter_runtime),
+            .with_filter_python_runtime(filter_runtime)
+            .with_hide_importlib(options.hide_importlib),
         ),
         PerfOutputFormat::Gecko => PreparedReplay::from(
             GeckoCollector::with_options(
@@ -735,23 +737,27 @@ fn build_collector(
                 },
             )
             .map_err(|err| output_error(&options.output, err))?
-            .with_filter_python_runtime(filter_runtime),
+            .with_filter_python_runtime(filter_runtime)
+            .with_hide_importlib(options.hide_importlib),
         ),
         PerfOutputFormat::Speedscope => PreparedReplay::from(
             SpeedscopeCollector::new(&options.output, sample_interval)
                 .map_err(|err| output_error(&options.output, err))?
                 .with_filter_python_runtime(filter_runtime)
+                .with_hide_importlib(options.hide_importlib)
                 .with_full_filenames(options.full_filenames),
         ),
         PerfOutputFormat::Chrometrace => PreparedReplay::from(
             ChrometraceCollector::new(&options.output, start_timestamp_us, sample_interval)
                 .map_err(|err| output_error(&options.output, err))?
                 .with_filter_python_runtime(filter_runtime)
+                .with_hide_importlib(options.hide_importlib)
                 .with_full_filenames(options.full_filenames),
         ),
         PerfOutputFormat::Stackcollapse => PreparedReplay::from(
             StackCollapseCollector::new()
                 .with_filter_python_runtime(filter_runtime)
+                .with_hide_importlib(options.hide_importlib)
                 .with_full_filenames(options.full_filenames),
         ),
     };
@@ -1050,6 +1056,7 @@ mod tests {
             gecko_skip_idle: false,
             full_filenames: false,
             show_python_runtime: false,
+            hide_importlib: false,
             python_version: (0, 0, 0),
             include_kernel: false,
             inherit_child_processes,

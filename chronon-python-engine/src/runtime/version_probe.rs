@@ -90,6 +90,7 @@ pub fn detect_python_version_from_executable(executable: &str) -> Option<Detecte
     let resolved = chronon_process::startup::resolve_executable(executable)?;
     let resolved = resolved.to_string_lossy();
     detect_python_version_from_binary(resolved.as_ref())
+        .or_else(|| parse_version_from_module_name(module_basename(&resolved)))
 }
 
 #[cfg(target_os = "linux")]
@@ -176,7 +177,7 @@ fn version_regex() -> Option<&'static Regex> {
     VERSION_REGEX
         .get_or_init(|| {
             Regex::new(
-                r"((?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2}))(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+)?(?: (?:experimental )?free-threading build)? (\(.{1,64}\))",
+                r"((?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2}))(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+(?:[A-Za-z0-9._-]+)?)?(?: (?:experimental )?free-threading build)? (\(.{1,64}\))",
             )
             .ok()
         })
@@ -192,7 +193,7 @@ fn rodata_version_regex() -> Option<&'static Regex> {
     RODATA_VERSION_REGEX
         .get_or_init(|| {
             Regex::new(
-                r"(?:^|\x00)(?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2})(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+)?\x00",
+                r"(?:^|\x00)(?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2})(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+(?:[A-Za-z0-9._-]+)?)?\x00",
             )
             .ok()
         })
@@ -321,6 +322,35 @@ fn binary_probe_priority(kind: SectionKind) -> u8 {
     }
 }
 
+fn parse_version_from_module_name(name: &str) -> Option<DetectedPythonVersion> {
+    if let Some(version) = parse_version_after_prefix(name, "libpython") {
+        return Some(version);
+    }
+    parse_version_after_prefix(name, "python")
+}
+
+fn parse_version_after_prefix(name: &str, prefix: &str) -> Option<DetectedPythonVersion> {
+    let lowered = name.to_ascii_lowercase();
+    let rest = lowered.strip_prefix(prefix)?;
+    let major_end = rest.find(|c: char| !c.is_ascii_digit())?;
+    let major = rest.get(..major_end)?.parse().ok()?;
+
+    let rest = rest.get(major_end..)?;
+    let rest = rest.strip_prefix('.')?;
+    let minor_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let minor = rest.get(..minor_end)?.parse().ok()?;
+
+    Some(DetectedPythonVersion {
+        major,
+        minor,
+        patch: None,
+        release_flags: None,
+        build_suffix: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +419,17 @@ mod tests {
         let data = b"\0\x003.14.0+\0";
         let version = scan_rodata_version(data).expect("should match dev build");
         assert_eq!(version.build_suffix.as_deref(), Some("+"));
+    }
+
+    #[test]
+    fn matches_named_dev_build_suffix() {
+        let data = b"\0\x003.15.0b3+dev\0";
+        let version = scan_rodata_version(data).expect("should match named dev build");
+        assert_eq!(version.major, 3);
+        assert_eq!(version.minor, 15);
+        assert_eq!(version.patch, Some(0));
+        assert_eq!(version.release_flags.as_deref(), Some("b3"));
+        assert_eq!(version.build_suffix.as_deref(), Some("+dev"));
     }
 
     #[test]

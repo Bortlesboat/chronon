@@ -115,6 +115,7 @@ pub struct PerfRunOptions {
     pub gecko_skip_idle: bool,
     pub full_filenames: bool,
     pub show_python_runtime: bool,
+    pub hide_importlib: bool,
     pub python_version: (u8, u8, u8),
     pub include_kernel: bool,
     pub inherit_child_processes: bool,
