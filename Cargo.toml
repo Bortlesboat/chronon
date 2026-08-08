@@ -90,7 +90,7 @@ tracing-error = "0.2"
 colored = "2.1"
 indicatif = "0.17"
 clap = { version = "4", features = ["derive", "wrap_help", "suggestions", "error-context"] }
-ctrlc = "3.4"
+ctrlc = { version = "3.4", features = ["termination"] }
 rustc-hash.workspace = true
 miette = { version = "7", default-features = false, features = ["fancy-no-backtrace"] }
 syslog = "7"

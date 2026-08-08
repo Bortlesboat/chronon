@@ -39,7 +39,7 @@ use crate::{
 
 const MICROS_PER_SECOND: u64 = 1_000_000;
 const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
-const REPLAY_PROGRESS_CHECK_STRIDE: u64 = 4_096;
+const REPLAY_PROGRESS_CHECK_STRIDE: u64 = 64;
 const REPLAY_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(80);
 
 fn remove_file_quiet(path: &Path) {
@@ -163,6 +163,7 @@ pub fn run_attach_with_target<G>(
         &running,
         options.duration,
         None,
+        false,
         options.progress.as_ref(),
     )?;
     let summary = recorder.finish()?;
@@ -253,6 +254,7 @@ pub fn run_spawn_with_target<G>(
         &running,
         options.duration,
         Some(&process),
+        options.inherit_child_processes,
         options.progress.as_ref(),
     );
     let exit_status = match recording_result {
@@ -402,17 +404,12 @@ fn run_recording_loop(
     running: &AtomicBool,
     duration: Duration,
     process: Option<&RunningProcess>,
+    wait_for_descendants: bool,
     progress: Option<&PerfProgressCallback>,
 ) -> Result<Option<nix::sys::wait::WaitStatus>> {
     let start = Instant::now();
+    let mut exit_status = None;
     loop {
-        if let Some(process) = process {
-            if let Some(status) = process.try_wait()? {
-                return Ok(Some(status));
-            }
-        } else if !recorder.process_is_active(pid) && !recorder.has_active_processes_except(pid) {
-            return Ok(None);
-        }
         if !running.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -426,7 +423,33 @@ fn run_recording_loop(
             recorder.refresh_threads(pid_u32)?;
         }
         emit_progress(progress, start, recorder);
+
+        if let Some(process) = process {
+            if exit_status.is_none() {
+                exit_status = process.try_wait()?;
+            }
+            let active_descendants = recorder.has_active_processes_except(pid);
+            if spawned_recording_complete(
+                exit_status.is_some(),
+                wait_for_descendants,
+                active_descendants,
+                recorder.has_pending_events(),
+            ) {
+                return Ok(exit_status);
+            }
+        } else if !recorder.process_is_active(pid) && !recorder.has_active_processes_except(pid) {
+            return Ok(None);
+        }
     }
+}
+
+fn spawned_recording_complete(
+    root_exited: bool,
+    wait_for_descendants: bool,
+    active_descendants: bool,
+    pending_events: bool,
+) -> bool {
+    root_exited && (!wait_for_descendants || (!active_descendants && !pending_events))
 }
 
 fn emit_progress(
@@ -693,7 +716,7 @@ fn build_collector(
         PerfOutputFormat::Binary => PreparedReplay::from(
             BinaryCollector::new(
                 &options.output,
-                (0, 0, 0),
+                options.python_version,
                 start_timestamp_us,
                 sample_interval,
                 options.binary_compression,
@@ -1027,6 +1050,7 @@ mod tests {
             gecko_skip_idle: false,
             full_filenames: false,
             show_python_runtime: false,
+            python_version: (0, 0, 0),
             include_kernel: false,
             inherit_child_processes,
             native_stack_size: None,
@@ -1135,6 +1159,14 @@ mod tests {
 
         assert!(!without_children.inherit_child_processes);
         assert!(with_children.inherit_child_processes);
+    }
+
+    #[test]
+    fn spawned_recording_waits_for_inherited_descendants() {
+        assert!(!spawned_recording_complete(true, true, true, false));
+        assert!(!spawned_recording_complete(true, true, false, true));
+        assert!(spawned_recording_complete(true, true, false, false));
+        assert!(spawned_recording_complete(true, false, true, true));
     }
 
     #[test]

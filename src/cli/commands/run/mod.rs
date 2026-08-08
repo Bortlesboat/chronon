@@ -39,7 +39,7 @@ pub(crate) enum RunTarget {
 
 /// Entry point for the `run` subcommand.
 ///
-/// Validates options, installs a Ctrl-C handler, and dispatches to either
+/// Validates options, installs an interrupt handler, and dispatches to either
 /// [`attach::run_attach`] or [`spawn::run_spawn`]. Returns the spawned child's exit code when
 /// available; falls back to [`ExitCode::SUCCESS`] for attach mode and for
 /// spawned children that Chronon had to force-kill.
@@ -50,7 +50,8 @@ pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
         UiVerbosity::Normal
     });
 
-    if let Some(diagnostic) = output_formats_diagnostic(&config.formats) {
+    if let Some(diagnostic) = output_formats_diagnostic(&config.formats, config.opts.capture.perf())
+    {
         fatal_with(diagnostic);
     }
     if let Err(error) = config.validate_format_options() {
@@ -153,7 +154,7 @@ pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
         move || running.store(false, Ordering::SeqCst)
     }) {
         warn_with(
-            CliDiagnostic::warning("Chronon could not install its Ctrl-C handler.")
+            CliDiagnostic::warning("Chronon could not install its interrupt handler.")
                 .cause(err.to_string())
                 .fix("You can still stop profiling by terminating the process directly."),
         );
@@ -261,7 +262,10 @@ fn validate_perf_config(config: &RunConfig) {
     }
 }
 
-fn output_formats_diagnostic(formats: &[OutputFormat]) -> Option<CliDiagnostic> {
+fn output_formats_diagnostic(
+    formats: &[OutputFormat],
+    perf_enabled: bool,
+) -> Option<CliDiagnostic> {
     for (index, format) in formats.iter().enumerate() {
         if formats[..index].contains(format) {
             return Some(
@@ -274,16 +278,26 @@ fn output_formats_diagnostic(formats: &[OutputFormat]) -> Option<CliDiagnostic> 
         }
     }
 
-    if formats
+    let local_format_count = formats
         .iter()
         .filter(|format| format.writes_local_file())
-        .count()
-        > 1
-    {
+        .count();
+    if local_format_count > 1 {
+        let (detail, fix) = if perf_enabled {
+            (
+                "`--perf` writes exactly one local profile and does not support Pyroscope streaming.",
+                "Keep exactly one local `--format` value.",
+            )
+        } else {
+            (
+                "Repeated `--format` is supported for one local format plus `pyroscope`.",
+                "Keep one local `--format` value and add `--format pyroscope`.",
+            )
+        };
         return Some(
             CliDiagnostic::error("A run can write only one local output format at a time.")
-                .detail("Repeated `--format` is supported for one local format plus `pyroscope`.")
-                .fix("Keep one local `--format` value and add `--format pyroscope`."),
+                .detail(detail)
+                .fix(fix),
         );
     }
 
@@ -352,16 +366,31 @@ mod tests {
 
     #[test]
     fn accepts_local_output_with_pyroscope() {
-        assert!(
-            output_formats_diagnostic(&[OutputFormat::Flamegraph, OutputFormat::Pyroscope,])
-                .is_none()
-        );
+        assert!(output_formats_diagnostic(
+            &[OutputFormat::Flamegraph, OutputFormat::Pyroscope],
+            false,
+        )
+        .is_none());
     }
 
     #[test]
     fn rejects_two_local_outputs() {
-        assert!(
-            output_formats_diagnostic(&[OutputFormat::Flamegraph, OutputFormat::Binary,]).is_some()
-        );
+        assert!(output_formats_diagnostic(
+            &[OutputFormat::Flamegraph, OutputFormat::Binary],
+            false,
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn perf_multiple_output_diagnostic_does_not_suggest_pyroscope() {
+        let rendered =
+            output_formats_diagnostic(&[OutputFormat::Flamegraph, OutputFormat::Binary], true)
+                .unwrap()
+                .render();
+
+        assert!(rendered.contains("Keep exactly one local"));
+        assert!(rendered.contains("does not support Pyroscope"));
+        assert!(!rendered.contains("add `--format pyroscope`"));
     }
 }

@@ -11,6 +11,9 @@ use chronon_perf::{
     ErrorStatsFormatter, PerfOutputFormat, PerfProgressCallback, PerfProgressSnapshot,
     PerfReplayProgressCallback, PerfReplayProgressSnapshot, PerfRunOptions,
 };
+use chronon_python_engine::runtime::{
+    detect_live_python_version, detect_python_version_from_executable, DetectedPythonVersion,
+};
 use colored::{Color, Colorize};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
@@ -24,6 +27,7 @@ use crate::cli::stats_output::{print_section_header, print_stat};
 use super::{format_command, RunConfig};
 
 const PERF_PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
+const HIGH_PERF_LOSS_PERCENT: u64 = 1;
 
 pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig) {
     let pid = chronon_perf::thread_group_id(pid);
@@ -35,10 +39,13 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
     print_perf_mode_banner(config);
     warn_if_rate_clamped(config);
 
-    let options = match options_from_config(config) {
+    let mut options = match options_from_config(config) {
         Ok(options) => options,
         Err(diagnostic) => fatal_with(diagnostic),
     };
+    options.python_version = detect_live_python_version(pid)
+        .and_then(python_version_tuple)
+        .unwrap_or_default();
     let result = chronon_perf::run_attach(pid, running, options);
 
     match result {
@@ -61,10 +68,15 @@ pub(super) fn run_spawn(
     print_perf_mode_banner(config);
     warn_if_rate_clamped(config);
 
-    let options = match options_from_config(config) {
+    let mut options = match options_from_config(config) {
         Ok(options) => options,
         Err(diagnostic) => fatal_with(diagnostic),
     };
+    options.python_version = command
+        .first()
+        .and_then(|program| detect_python_version_from_executable(program))
+        .and_then(python_version_tuple)
+        .unwrap_or_default();
     let result = chronon_perf::run_spawn_with_target(command, running, options, |pid, _options| {
         print_attaching(pid);
         Ok(())
@@ -114,6 +126,7 @@ fn options_from_config(config: &RunConfig) -> Result<PerfRunOptions, CliDiagnost
         gecko_skip_idle: config.opts.gecko_skip_idle,
         full_filenames: config.opts.full_filenames,
         show_python_runtime: config.opts.capture.show_python_runtime(),
+        python_version: (0, 0, 0),
         include_kernel: config.opts.capture.kernel(),
         inherit_child_processes: config.subprocesses,
         native_stack_size: config
@@ -125,6 +138,14 @@ fn options_from_config(config: &RunConfig) -> Result<PerfRunOptions, CliDiagnost
         progress: perf_progress_callback(config),
         replay_progress: perf_replay_progress_callback(config),
     })
+}
+
+fn python_version_tuple(version: DetectedPythonVersion) -> Option<(u8, u8, u8)> {
+    Some((
+        u8::try_from(version.major).ok()?,
+        u8::try_from(version.minor).ok()?,
+        u8::try_from(version.patch.unwrap_or(0)).ok()?,
+    ))
 }
 
 fn warn_kernel_unavailable() {
@@ -194,9 +215,9 @@ fn finish_perf_run(config: &RunConfig, outcome: chronon_perf::PerfRunOutcome) {
 fn write_perf_summary(outcome: &chronon_perf::PerfRunOutcome, config: &RunConfig) {
     write_status_line(format_args!(""));
     let output_samples = outcome.replay.output_samples;
-    let sources = if config.stats_format.is_some() {
+    let sources = if config.stats_format.is_some() || outcome.summary.lost_events > 0 {
         format!(
-            " from {} perf events ({} lost)",
+            " from {} recorded perf events ({} lost)",
             outcome.summary.sample_events.to_string().cyan(),
             outcome.summary.lost_events.to_string().yellow()
         )
@@ -213,12 +234,39 @@ fn write_perf_summary(outcome: &chronon_perf::PerfRunOutcome, config: &RunConfig
     if output_samples == 0 {
         warn_with(zero_perf_samples_diagnostic(outcome));
     }
+    if let Some(diagnostic) = high_perf_loss_diagnostic(outcome) {
+        warn_with(diagnostic);
+    }
 
     match config.stats_format {
         Some(crate::cli::StatsFormat::Text) => print_perf_stats(outcome),
         Some(crate::cli::StatsFormat::Json) => print_perf_stats_json(outcome),
         None => {}
     }
+}
+
+fn high_perf_loss_diagnostic(outcome: &chronon_perf::PerfRunOutcome) -> Option<CliDiagnostic> {
+    let lost = outcome.summary.lost_events;
+    let total = outcome.summary.sample_events.saturating_add(lost);
+    if lost == 0
+        || total == 0
+        || u128::from(lost) * 100 < u128::from(total) * u128::from(HIGH_PERF_LOSS_PERCENT)
+    {
+        return None;
+    }
+
+    Some(
+        CliDiagnostic::warning(format!(
+            "Linux perf dropped {lost} of {total} sampling events ({:.1}%).",
+            percentage(lost, total)
+        ))
+        .detail(
+            "The profile is valid, but it may underrepresent the busiest threads because the recorder could not drain events fast enough.",
+        )
+        .fix(
+            "Lower `--rate`, profile fewer subprocesses, or reserve CPU capacity for Chronon.",
+        ),
+    )
 }
 
 fn zero_perf_samples_diagnostic(outcome: &chronon_perf::PerfRunOutcome) -> CliDiagnostic {
@@ -721,9 +769,9 @@ mod tests {
     use crate::cli::{OutputFormat, StartupMethod};
 
     use super::{
-        exit_code_from_perf_status, options_from_config, perf_error_diagnostic,
-        perf_progress_callback, perf_replay_progress_callback, perf_stats_json_value,
-        validate_spawn_command, zero_perf_samples_diagnostic, RunConfig,
+        exit_code_from_perf_status, high_perf_loss_diagnostic, options_from_config,
+        perf_error_diagnostic, perf_progress_callback, perf_replay_progress_callback,
+        perf_stats_json_value, validate_spawn_command, zero_perf_samples_diagnostic, RunConfig,
     };
 
     fn quiet_config() -> RunConfig {
@@ -962,5 +1010,25 @@ mod tests {
         assert!(rendered.contains("Python perf support"));
         assert!(rendered.contains("--show-stats"));
         assert!(!rendered.contains("idle, sleeping, or blocked"));
+    }
+
+    #[test]
+    fn high_perf_loss_warning_uses_recorded_and_lost_events() {
+        let mut outcome = perf_outcome(100, 100, 100, 0);
+        outcome.summary.lost_events = 25;
+
+        let rendered = high_perf_loss_diagnostic(&outcome).unwrap().render();
+
+        assert!(rendered.contains("dropped 25 of 125"));
+        assert!(rendered.contains("20.0%"));
+        assert!(rendered.contains("Lower `--rate`"));
+    }
+
+    #[test]
+    fn low_perf_loss_does_not_emit_warning() {
+        let mut outcome = perf_outcome(10_000, 10_000, 10_000, 0);
+        outcome.summary.lost_events = 1;
+
+        assert!(high_perf_loss_diagnostic(&outcome).is_none());
     }
 }
